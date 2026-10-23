@@ -1513,7 +1513,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<ExitCode> {
     setup::init_telemetry(&stack.config.telemetry);
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
-    setup::report_startup(setup::MODE_TUI, &stack.model, &cwd);
+    setup::report_startup(setup::MODE_TUI, Some(&stack.model), &cwd);
     if !workcell_runtime.is_remote() {
         super::adopt_checkout_state(&storage, &cwd);
         moved_back.extend(super::reconcile_worktrees(&storage, &cwd));

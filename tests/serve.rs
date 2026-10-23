@@ -1,0 +1,301 @@
+//! `caudra serve` as a user runs it, in a home of its own: one server per
+//! state directory, and a second start that points at the first.
+
+#![cfg(unix)]
+
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+use caudra_serve::{
+    HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, READY_LINE, RECORD_FILE,
+    RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE, STOPPED_LINE, pid_line,
+};
+use tempfile::TempDir;
+use test_case::test_case;
+use wait_timeout::ChildExt;
+
+const BINARY: &str = env!("CARGO_BIN_EXE_caudra");
+const CAUDRA_ENV_PREFIX: &str = "CAUDRA_";
+const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
+const NAMESPACE: &str = "caudra-serve-it";
+const XDG_HOMES: [(&str, &str); 4] = [
+    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_STATE_HOME", "state"),
+    ("XDG_DATA_HOME", "data"),
+    ("XDG_CACHE_HOME", "cache"),
+];
+const OWNER_ONLY: u32 = 0o700;
+const STATE_HOME: &str = "state";
+const SERVE_ANY_PORT: [&str; 3] = ["serve", "--port", "0"];
+const LOOPBACK_ADDRESS: &str = "127.0.0.1:";
+const LINE_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_LINE: &str = "caudra serve printed no line in time";
+const EXIT_TIMEOUT: Duration = Duration::from_secs(60);
+const NO_EXIT: &str = "caudra serve did not exit in time";
+/// `HTTP/1.1 <status> <reason>`: the field after the version.
+const STATUS_FIELD: usize = 1;
+const SIGNED_IN: &str = "200";
+const REFUSED: &str = "401";
+/// The ready line and the login link.
+const STARTED_LINES: usize = 2;
+
+struct Home(TempDir);
+
+impl Home {
+    /// Owner-only, as the state directory a user's Caudra trusts must be.
+    fn new() -> Self {
+        let home = TempDir::new().expect("tempdir");
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(OWNER_ONLY))
+            .expect("owner-only home");
+        Self(home)
+    }
+
+    fn serve(&self) -> Command {
+        let mut command = Command::new(BINARY);
+        for (variable, _) in env::vars_os() {
+            if variable
+                .to_str()
+                .is_some_and(|name| name.starts_with(CAUDRA_ENV_PREFIX))
+            {
+                command.env_remove(variable);
+            }
+        }
+        command
+            .args(SERVE_ANY_PORT)
+            .env(NAMESPACE_ENV, NAMESPACE)
+            .current_dir(self.0.path());
+        for (variable, dir) in XDG_HOMES {
+            command.env(variable, self.0.path().join(dir));
+        }
+        command
+    }
+
+    /// The command with SIGHUP ignored, as `nohup` runs it.
+    fn serve_under_nohup(&self) -> Command {
+        let mut command = self.serve();
+        // SAFETY: between fork and exec the child only calls `signal`, which
+        // is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| match libc::signal(libc::SIGHUP, libc::SIG_IGN) {
+                libc::SIG_ERR => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        command
+    }
+
+    fn start(&self) -> Server {
+        Self::spawn(self.serve(), None)
+    }
+
+    /// With `read_only`, closes its stdout after that many lines, as a
+    /// terminal that went away does, before it passes them on.
+    fn spawn(mut command: Command, read_only: Option<usize>) -> Server {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("caudra serve starts");
+        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || match read_only {
+            None => {
+                for line in stdout.lines().map_while(Result::ok) {
+                    if sender.send(line).is_err() {
+                        break;
+                    }
+                }
+            }
+            Some(count) => {
+                let read: Vec<_> = stdout.lines().map_while(Result::ok).take(count).collect();
+                for line in read {
+                    sender.send(line).ok();
+                }
+            }
+        });
+        Server { child, lines }
+    }
+
+    fn run_to_exit(&self) -> Output {
+        let mut child = self
+            .serve()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("a second caudra serve runs");
+        exit_status(&mut child);
+        child.wait_with_output().expect("output")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.0.path().join(STATE_HOME).join(NAMESPACE)
+    }
+
+    /// What a running server keeps in the state directory.
+    fn served(&self) -> [PathBuf; 2] {
+        let state = self.state();
+        [
+            state.join(RECORD_FILE),
+            state.join(SOCKET_DIRECTORY).join(SOCKET_FILE),
+        ]
+    }
+}
+
+/// A running `caudra serve`, killed if the test fails before it stops it.
+struct Server {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Server {
+    fn next_line(&self) -> String {
+        self.lines.recv_timeout(LINE_TIMEOUT).expect(NO_LINE)
+    }
+
+    fn signal(&self, signal: libc::c_int) {
+        let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits");
+        // SAFETY: `pid` is this test's own child, not yet reaped.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    fn stop(&mut self, signal: libc::c_int) -> (ExitStatus, Vec<String>) {
+        self.signal(signal);
+        let status = exit_status(&mut self.child);
+        (status, self.lines.iter().collect())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            self.child.kill().ok();
+            self.child.wait().ok();
+        }
+    }
+}
+
+/// Kills `child` and fails the test when it does not exit in time.
+fn exit_status(child: &mut Child) -> ExitStatus {
+    if let Some(status) = child.wait_timeout(EXIT_TIMEOUT).expect("wait") {
+        return status;
+    }
+    child.kill().ok();
+    child.wait().ok();
+    panic!("{NO_EXIT}");
+}
+
+/// Trades `code` for a device token the way the page does, and returns the
+/// status code the server answered.
+fn redeem(origin: &str, code: &str) -> String {
+    let address = origin.strip_prefix(HTTP_SCHEME).expect(origin);
+    let body = format!(r#"{{"{LOGIN_CODE_FIELD}":"{code}"}}"#);
+    let mut stream = TcpStream::connect(address).expect("connect to caudra serve");
+    stream
+        .set_read_timeout(Some(LINE_TIMEOUT))
+        .expect("read timeout");
+    write!(
+        stream,
+        "POST {LOGIN_PATH} HTTP/1.1\r\nhost: {address}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("send the login request");
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).expect("read the reply");
+    reply
+        .split_whitespace()
+        .nth(STATUS_FIELD)
+        .expect(&reply)
+        .to_owned()
+}
+
+#[test]
+fn second_start_points_at_the_running_server() {
+    let home = Home::new();
+    let mut server = home.start();
+    assert_eq!(server.next_line(), READY_LINE);
+    let login_url = server.next_line();
+    assert!(
+        login_url.starts_with(&format!("{HTTP_SCHEME}{LOOPBACK_ADDRESS}")),
+        "{login_url}"
+    );
+    let (origin, first_code) = login_url.split_once(LOGIN_FRAGMENT).expect(&login_url);
+
+    assert_eq!(redeem(origin, first_code), SIGNED_IN);
+    assert_eq!(server.next_line(), SIGNED_IN_LINE);
+    assert_eq!(redeem(origin, first_code), REFUSED);
+
+    let second = home.run_to_exit();
+
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let stdout = String::from_utf8(second.stdout).expect("utf-8 output");
+    let lines: Vec<_> = stdout.lines().collect();
+    let [running, fresh_url, pid] = lines[..] else {
+        panic!("{stdout}");
+    };
+    assert_eq!(running, RUNNING_LINE);
+    assert_eq!(pid, pid_line(server.child.id()));
+    let (fresh_origin, fresh_code) = fresh_url.split_once(LOGIN_FRAGMENT).expect(fresh_url);
+    assert_eq!(fresh_origin, origin);
+    assert_eq!(redeem(origin, fresh_code), SIGNED_IN);
+    assert_eq!(server.next_line(), SIGNED_IN_LINE);
+    let record = home.state().join(RECORD_FILE);
+    let socket = home.state().join(SOCKET_DIRECTORY).join(SOCKET_FILE);
+    assert!(record.exists() && socket.exists());
+
+    let (status, rest) = server.stop(libc::SIGTERM);
+    assert!(status.success(), "{status}");
+    assert_eq!(rest, [STOPPED_LINE]);
+    assert!(!record.exists());
+    assert!(!socket.exists());
+}
+
+#[test_case(None, &[STOPPED_LINE] ; "stdout_still_read")]
+#[test_case(Some(STARTED_LINES), &[] ; "stdout_closed")]
+fn hangup_runs_the_same_stop(read_only: Option<usize>, after_stop: &[&str]) {
+    let home = Home::new();
+    let mut server = Home::spawn(home.serve(), read_only);
+    assert_eq!(server.next_line(), READY_LINE);
+    server.next_line();
+    let served = home.served();
+    assert!(served.iter().all(|path| path.exists()));
+
+    let (status, rest) = server.stop(libc::SIGHUP);
+
+    assert!(status.success(), "{status}");
+    assert_eq!(rest, after_stop);
+    assert!(served.iter().all(|path| !path.exists()));
+}
+
+#[test]
+fn hangup_under_nohup_leaves_the_server_running() {
+    let home = Home::new();
+    let mut server = Home::spawn(home.serve_under_nohup(), None);
+    assert_eq!(server.next_line(), READY_LINE);
+    server.next_line();
+
+    server.signal(libc::SIGHUP);
+    let second = home.run_to_exit();
+
+    let stdout = String::from_utf8(second.stdout).expect("utf-8 output");
+    let lines: Vec<_> = stdout.lines().collect();
+    let [running, _, pid] = lines[..] else {
+        panic!("{stdout}");
+    };
+    assert_eq!(running, RUNNING_LINE);
+    assert_eq!(pid, pid_line(server.child.id()));
+    let (status, rest) = server.stop(libc::SIGTERM);
+    assert!(status.success(), "{status}");
+    assert_eq!(rest, [STOPPED_LINE]);
+}

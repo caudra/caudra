@@ -75,8 +75,8 @@ pub use words::{
 };
 
 pub use sessions::{
-    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, hold_instance, open_instances,
-    try_instance_lock,
+    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, ServeLock, hold_instance, open_instances,
+    try_instance_lock, try_serve_lock,
 };
 
 use std::env;

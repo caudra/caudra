@@ -233,7 +233,7 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
     setup::init_telemetry(&config.telemetry);
     setup::install_panic_log_hook();
     setup::warn_ignored_provider_fields();
-    setup::report_startup(setup::MODE_ACP, &model, &cwd);
+    setup::report_startup(setup::MODE_ACP, Some(&model), &cwd);
     tracing::info!(
         state_dir_ms,
         model_registry_ms,

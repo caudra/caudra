@@ -1,0 +1,613 @@
+//! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
+//! own beside the smol agent side.
+
+mod auth;
+mod client;
+mod holder;
+mod instance;
+mod routes;
+#[cfg(test)]
+mod test_server;
+
+use std::fmt::Display;
+#[cfg(unix)]
+use std::future;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::mem::MaybeUninit;
+use std::net::{self, SocketAddr};
+use std::panic;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::process;
+#[cfg(unix)]
+use std::ptr;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::serve::Listener;
+use caudra_storage::StorageError;
+use http::StatusCode;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
+use jiff::Timestamp;
+use tokio::net::TcpListener;
+#[cfg(unix)]
+use tokio::net::UnixListener;
+use tokio::runtime::Builder;
+#[cfg(unix)]
+use tokio::signal::unix::{Signal, SignalKind, signal};
+#[cfg(windows)]
+use tokio::signal::windows::{CtrlC, CtrlClose, ctrl_c, ctrl_close};
+use tokio::sync::Semaphore;
+use tokio::time;
+use tokio_util::sync::CancellationToken;
+
+use auth::{Auth, Secret};
+use holder::{PortHolder, by_holder, port_holder};
+use instance::ServerUrl;
+use routes::{AppState, ServerInfo};
+
+pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
+pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
+#[cfg(unix)]
+pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
+pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
+
+/// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
+/// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an
+/// outgoing connection never takes it first.
+const DEFAULT_PORT: u16 = 22837;
+const DEBUG_PORT: u16 = 22838;
+/// Debug builds keep a state directory of their own and a port of their own,
+/// so a development server runs beside an installed one.
+pub const BUILD_PORT: u16 = if cfg!(debug_assertions) {
+    DEBUG_PORT
+} else {
+    DEFAULT_PORT
+};
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The line a started server prints before its login link. Scripts wait for it.
+pub const READY_LINE: &str = "Caudra server ready";
+pub const RUNNING_LINE: &str = "Caudra server already running";
+pub const STOPPED_LINE: &str = "Caudra server stopped";
+pub const SIGNED_IN_LINE: &str = "A browser signed in";
+const PID_LINE_PREFIX: &str = "PID ";
+const THREAD_NAME: &str = "caudra-serve";
+const WORKER_THREADS: usize = 2;
+/// How long open connections may finish once a stop is requested, or once
+/// they reach their lifetime. Whatever is still open after it is dropped, so
+/// a stop always ends.
+const DRAIN_BUDGET: Duration = Duration::from_secs(1);
+/// Every request a client of this server makes takes milliseconds, so a
+/// connection that is still open after this long is winding down: one that
+/// sends its head or body a byte at a time, never sends them, or never reads
+/// what it was sent. Its slot frees within this and the drain budget.
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
+/// Far below a default descriptor limit of 1024, so the process never runs
+/// out of descriptors and stops accepting altogether.
+const MAX_CONNECTIONS: u32 = 256;
+pub(crate) const SERVE_LIMITS: Limits = Limits {
+    lifetime: CONNECTION_LIFETIME,
+    connections: MAX_CONNECTIONS,
+};
+/// Only this user's command line connects to the socket, one request at a
+/// time, so a few slots leave room for scripts.
+#[cfg(unix)]
+const CONTROL_CONNECTIONS: u32 = 8;
+#[cfg(unix)]
+const CONTROL_LIMITS: Limits = Limits {
+    lifetime: CONNECTION_LIFETIME,
+    connections: CONTROL_CONNECTIONS,
+};
+#[cfg(unix)]
+const SIGINT: &str = "SIGINT";
+#[cfg(unix)]
+const SIGTERM: &str = "SIGTERM";
+#[cfg(unix)]
+const SIGHUP: &str = "SIGHUP";
+#[cfg(windows)]
+const CTRL_C: &str = "Ctrl+C";
+#[cfg(windows)]
+const CTRL_CLOSE: &str = "console closed";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServeError {
+    #[error(
+        "{addr} is already in use{}; pass --port <PORT> for another port, or --port 0 for any free one",
+        by_holder(.holder)
+    )]
+    PortInUse {
+        addr: SocketAddr,
+        holder: Option<PortHolder>,
+    },
+    #[error("listen on {addr}: {source}")]
+    Bind { addr: SocketAddr, source: io::Error },
+    #[error("control socket {}: {source}", .path.display())]
+    BindSocket { path: PathBuf, source: io::Error },
+    #[error("no secure random source: {0}")]
+    Random(getrandom::Error),
+    #[error("serve record {}: {source}", .path.display())]
+    Record {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+    #[error(
+        "another caudra serve holds this state directory but published no address in {path} within {budget:?}"
+    )]
+    Unpublished { path: PathBuf, budget: Duration },
+    #[error("the Caudra server (PID {pid}) was asked to stop but still runs after {budget:?}")]
+    StillServing { pid: u32, budget: Duration },
+    #[error("the Caudra server (PID {pid}) did not answer: {source}")]
+    Unreachable { pid: u32, source: io::Error },
+    #[error("the Caudra server (PID {pid}) answered {status}")]
+    Refused { pid: u32, status: StatusCode },
+    #[error("serve.json names PID {recorded}, but the server that answered is PID {answered}")]
+    Impostor { recorded: u32, answered: u32 },
+    #[error(
+        "the Caudra server (PID {pid}) answered with something other than a login code: {source}"
+    )]
+    Reply { pid: u32, source: serde_json::Error },
+    #[error(
+        "{} is served by user {uid}, not by you, so the server secret is not sent there",
+        .path.display()
+    )]
+    NotYours { path: PathBuf, uid: u32 },
+    #[error(
+        "{} holds a server secret but belongs to user {uid}, so it is not trusted; remove it: rm {}",
+        .path.display(),
+        .path.display()
+    )]
+    RecordNotYours { path: PathBuf, uid: u32 },
+    #[error(
+        "{} holds the server secret but other users may read or write it (mode {mode:o}); run: chmod 600 {}",
+        .path.display(),
+        .path.display()
+    )]
+    RecordNotPrivate { path: PathBuf, mode: u32 },
+    #[error("{} is not a regular file, so it is not a serve record", .path.display())]
+    RecordNotFile { path: PathBuf },
+    #[error(
+        "the state directory {} belongs to user {uid}, so caudra serve keeps no secret or socket there; set XDG_STATE_HOME to a directory of your own",
+        .path.display()
+    )]
+    StateDirNotYours { path: PathBuf, uid: u32 },
+    #[error(
+        "other users may write to the state directory {} (mode {mode:o}), so caudra serve keeps no secret or socket there; run: chmod go-w {}",
+        .path.display(),
+        .path.display()
+    )]
+    StateDirNotPrivate { path: PathBuf, mode: u32 },
+    #[error(
+        "{} is in the way of the server's socket and is not one caudra serve made for you, so it is left in place; remove it and run caudra serve again",
+        .path.display()
+    )]
+    SocketInTheWay { path: PathBuf },
+    #[error(
+        "the server's socket would be {}, which is {} bytes long, and this system takes at most {max}; set XDG_STATE_HOME to a shorter directory",
+        .path.display(),
+        .path.as_os_str().len()
+    )]
+    SocketPathTooLong { path: PathBuf, max: usize },
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// The line after the login link of a running server, naming its process.
+pub fn pid_line(pid: u32) -> String {
+    format!("{PID_LINE_PREFIX}{pid}")
+}
+
+/// Prints `line` on the terminal the server runs in, while there is one. A
+/// terminal that hung up fails every write, and the server carries on, or
+/// finishes its stop, all the same.
+pub fn print_line(line: impl Display) {
+    if let Err(error) = writeln!(io::stdout(), "{line}") {
+        tracing::debug!(%error, "terminal output lost");
+    }
+}
+
+/// A server listening on its own runtime until SIGINT, SIGTERM, SIGHUP,
+/// `POST /api/shutdown`, or drop, which all run the same stop.
+pub struct Server {
+    url: ServerUrl,
+    auth: Arc<Auth>,
+    stop: CancellationToken,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// What the clients of one listener may hold: how long a connection lasts,
+/// and how many connections they share.
+pub(crate) struct Limits {
+    pub lifetime: Duration,
+    pub connections: u32,
+}
+
+impl Server {
+    /// Listens on `addr` before it returns, so a client may connect at once.
+    /// With a `claim`, it also listens on the claim's socket on Unix, and
+    /// then publishes both. Port 0 picks a free port.
+    pub(crate) fn start(
+        addr: SocketAddr,
+        claim: Option<Instance>,
+        limits: Limits,
+    ) -> Result<Self, ServeError> {
+        let listener = net::TcpListener::bind(addr).map_err(|source| match source.kind() {
+            io::ErrorKind::AddrInUse => ServeError::PortInUse {
+                addr,
+                holder: port_holder(addr),
+            },
+            _ => ServeError::Bind { addr, source },
+        })?;
+        listener.set_nonblocking(true)?;
+        let url = ServerUrl::from(listener.local_addr()?);
+        #[cfg(unix)]
+        let mut claim = claim;
+        #[cfg(unix)]
+        let control = claim.as_mut().map(Instance::listen).transpose()?;
+        let auth = Arc::new(Auth::new(Secret::generate()?));
+        let stop = CancellationToken::new();
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(WORKER_THREADS)
+            .thread_name(THREAD_NAME)
+            .enable_all()
+            .build()?;
+        let (serving, signals) = {
+            let _context = runtime.enter();
+            let serving = Serving {
+                web: Pool::new(TcpListener::from_std(listener)?, limits),
+                #[cfg(unix)]
+                control: control
+                    .map(UnixListener::from_std)
+                    .transpose()?
+                    .map(|control| Pool::new(control, CONTROL_LIMITS)),
+                claim,
+                stop: stop.clone(),
+            };
+            (serving, StopSignals::register()?)
+        };
+        let router = routes::router(AppState {
+            auth: Arc::clone(&auth),
+            info: ServerInfo {
+                version: VERSION.to_owned(),
+                pid: process::id(),
+                started_at: Timestamp::now(),
+            },
+            stop: stop.clone(),
+        });
+        if let Some(instance) = &serving.claim {
+            instance.publish(&url, auth.secret())?;
+        }
+        let thread = thread::Builder::new()
+            .name(THREAD_NAME.to_owned())
+            .spawn(move || runtime.block_on(serving.run(router, signals)))?;
+        Ok(Self {
+            url,
+            auth,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn url(&self) -> &ServerUrl {
+        &self.url
+    }
+
+    #[cfg(test)]
+    pub(crate) fn secret(&self) -> &Secret {
+        self.auth.secret()
+    }
+
+    /// A fresh link that signs one browser in.
+    pub fn login_url(&self) -> Result<String, ServeError> {
+        Ok(self
+            .auth
+            .mint_login_code(Instant::now())?
+            .login_url(&self.url))
+    }
+
+    /// Blocks until a stop is requested and the server has wound down.
+    pub fn wait(mut self) {
+        self.join();
+    }
+
+    fn join(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        if let Err(payload) = thread.join() {
+            if thread::panicking() {
+                tracing::error!("the server thread panicked while this one unwound");
+            } else {
+                panic::resume_unwind(payload);
+            }
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.join();
+    }
+}
+
+/// The bound listeners and what their accept loops need, moved onto the
+/// server thread.
+struct Serving {
+    web: Pool<TcpListener>,
+    #[cfg(unix)]
+    control: Option<Pool<UnixListener>>,
+    claim: Option<Instance>,
+    stop: CancellationToken,
+}
+
+impl Serving {
+    async fn run(self, router: Router, mut signals: StopSignals) {
+        let Self {
+            mut web,
+            #[cfg(unix)]
+            mut control,
+            claim,
+            stop,
+        } = self;
+        let on_signal = stop.clone();
+        tokio::spawn(async move {
+            let signal = signals.recv().await;
+            tracing::info!(signal, "stop requested");
+            on_signal.cancel();
+        });
+        tokio::join!(web.serve(&router, &stop), async {
+            #[cfg(unix)]
+            if let Some(control) = &mut control {
+                control.serve(&router, &stop).await;
+            }
+        });
+        if let Some(instance) = &claim {
+            instance.withdraw();
+        }
+        let drained = async {
+            tokio::join!(web.drain(), async {
+                #[cfg(unix)]
+                if let Some(control) = control {
+                    control.drain().await;
+                }
+            })
+        };
+        if time::timeout(DRAIN_BUDGET, drained).await.is_err() {
+            tracing::warn!(budget = ?DRAIN_BUDGET, "dropped connections still open at stop");
+        }
+    }
+}
+
+/// A listener and the connection slots its clients share.
+struct Pool<L> {
+    listener: L,
+    slots: Arc<Semaphore>,
+    limits: Limits,
+}
+
+impl<L: Listener> Pool<L> {
+    fn new(listener: L, limits: Limits) -> Self {
+        Self {
+            listener,
+            slots: Arc::new(Semaphore::new(limits.connections as usize)),
+            limits,
+        }
+    }
+
+    /// Takes a free slot before each accept, so a full pool leaves new
+    /// connections in the listen backlog, until a stop is requested.
+    async fn serve(&mut self, router: &Router, stop: &CancellationToken) {
+        let http = http1::Builder::new();
+        loop {
+            let accepted = async {
+                let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
+                let (stream, _) = self.listener.accept().await;
+                Some((stream, slot))
+            };
+            let (stream, slot) = tokio::select! {
+                () = stop.cancelled() => break,
+                accepted = accepted => match accepted {
+                    Some(accepted) => accepted,
+                    None => break,
+                },
+            };
+            let connection = http.serve_connection(
+                TokioIo::new(stream),
+                TowerToHyperService::new(router.clone()),
+            );
+            let stop = stop.clone();
+            let lifetime = self.limits.lifetime;
+            tokio::spawn(async move {
+                let mut connection = pin!(connection);
+                let result = tokio::select! {
+                    result = connection.as_mut() => result,
+                    _ = time::timeout(lifetime, stop.cancelled()) => {
+                        connection.as_mut().graceful_shutdown();
+                        time::timeout(DRAIN_BUDGET, connection).await.unwrap_or_else(|_| {
+                            tracing::debug!(?lifetime, "dropped a connection that did not wind down");
+                            Ok(())
+                        })
+                    }
+                };
+                if let Err(error) = result {
+                    tracing::debug!(%error, "connection ended with an error");
+                }
+                drop(slot);
+            });
+        }
+    }
+
+    /// Closes the listener and waits until its last connection has ended.
+    async fn drain(self) {
+        drop(self.listener);
+        let _all_free = self.slots.acquire_many(self.limits.connections).await;
+    }
+}
+
+#[cfg(unix)]
+struct StopSignals {
+    interrupt: Signal,
+    terminate: Signal,
+    /// None under `nohup`, which asks for the server to outlive its terminal.
+    hangup: Option<Signal>,
+}
+
+#[cfg(unix)]
+impl StopSignals {
+    fn register() -> io::Result<Self> {
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: (!ignored(libc::SIGHUP)?)
+                .then(|| signal(SignalKind::hangup()))
+                .transpose()?,
+        })
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        let Self {
+            interrupt,
+            terminate,
+            hangup,
+        } = self;
+        let hangup = async {
+            match hangup {
+                Some(hangup) => hangup.recv().await,
+                None => future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = interrupt.recv() => SIGINT,
+            _ = terminate.recv() => SIGTERM,
+            _ = hangup => SIGHUP,
+        }
+    }
+}
+
+/// Whether this process started with `signal` ignored. Listening for it would
+/// undo that.
+#[cfg(unix)]
+fn ignored(signal: libc::c_int) -> io::Result<bool> {
+    let mut action = MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: with no new action, sigaction only writes the current one to `action`.
+    if unsafe { libc::sigaction(signal, ptr::null(), action.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: sigaction succeeded, so it filled `action`.
+    Ok(unsafe { action.assume_init() }.sa_sigaction == libc::SIG_IGN)
+}
+
+#[cfg(windows)]
+struct StopSignals {
+    ctrl_c: CtrlC,
+    close: CtrlClose,
+}
+
+#[cfg(windows)]
+impl StopSignals {
+    fn register() -> io::Result<Self> {
+        Ok(Self {
+            ctrl_c: ctrl_c()?,
+            close: ctrl_close()?,
+        })
+    }
+
+    async fn recv(&mut self) -> &'static str {
+        tokio::select! {
+            _ = self.ctrl_c.recv() => CTRL_C,
+            _ = self.close.recv() => CTRL_CLOSE,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::net::TcpStream;
+    use std::sync::mpsc;
+
+    use http::Method;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::test_server::TestServer;
+
+    const HELD_CONNECTIONS: u32 = 2;
+    const SHORT_LIFETIME: Duration = Duration::from_millis(500);
+    const HELD_FOR: Duration = Duration::from_secs(3600);
+    const ONE_SLOT: u32 = 1;
+    const WHILE_HELD: Duration = Duration::from_millis(200);
+    const ANSWERED_EARLY: &str = "answered while every slot was held";
+    const UNFINISHED_HEAD: &str = "GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n";
+    const UNFINISHED_BODY: &str = "POST /auth/login HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"code\":";
+    const UNREAD_REQUEST: &str = "GET /placeholder.js HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+
+    enum Holder {
+        UnfinishedHead,
+        UnfinishedBody,
+        NeverReads,
+    }
+
+    fn hold(addr: SocketAddr, holder: &Holder) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        match holder {
+            Holder::UnfinishedHead => stream.write_all(UNFINISHED_HEAD.as_bytes()).unwrap(),
+            Holder::UnfinishedBody => stream.write_all(UNFINISHED_BODY.as_bytes()).unwrap(),
+            Holder::NeverReads => {
+                let mut writer = stream.try_clone().unwrap();
+                thread::spawn(move || while writer.write_all(UNREAD_REQUEST.as_bytes()).is_ok() {});
+            }
+        }
+        stream
+    }
+
+    #[test]
+    fn full_pool_keeps_the_next_connection_waiting_until_a_slot_frees() {
+        let server = &TestServer::start_with(Limits {
+            lifetime: HELD_FOR,
+            connections: ONE_SLOT,
+        });
+        let held = TcpStream::connect(server.server.url().addr()).unwrap();
+        let (answered, answer) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let reply = server.send(Method::GET, routes::INFO_PATH, |request| {
+                    request.bearer_auth(server.server.secret().expose())
+                });
+                answered.send(reply.status).unwrap();
+            });
+            assert!(answer.recv_timeout(WHILE_HELD).is_err(), "{ANSWERED_EARLY}");
+
+            drop(held);
+
+            assert_eq!(answer.recv().unwrap(), StatusCode::OK);
+        });
+    }
+
+    #[test_case(Holder::UnfinishedHead ; "head_never_finished")]
+    #[test_case(Holder::UnfinishedBody ; "body_never_finished")]
+    #[test_case(Holder::NeverReads ; "replies_never_read")]
+    fn connections_that_never_end_free_their_slots(holder: Holder) {
+        let server = TestServer::start_with(Limits {
+            lifetime: SHORT_LIFETIME,
+            connections: HELD_CONNECTIONS,
+        });
+        let addr = server.server.url().addr();
+        let _held: Vec<TcpStream> = (0..HELD_CONNECTIONS).map(|_| hold(addr, &holder)).collect();
+
+        let reply = server.send(Method::GET, routes::INFO_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+}

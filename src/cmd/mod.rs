@@ -7,6 +7,7 @@ mod message;
 mod permissions;
 mod sandbox;
 mod sandbox_transfer;
+mod serve;
 mod storage;
 mod subcmd;
 mod tui;
@@ -645,6 +646,11 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
         }) => {
             acp::run(model.as_deref(), &cli)?;
         }
+        Some(Command::Serve {
+            port,
+            bind,
+            replace,
+        }) => return serve::run(port, bind, replace, &cli),
         Some(Command::Tools {
             enabled_only,
             json,

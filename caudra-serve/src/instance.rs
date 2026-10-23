@@ -1,0 +1,1059 @@
+use std::fmt;
+use std::fs::{self, OpenOptions};
+#[cfg(unix)]
+use std::fs::{DirBuilder, File, Metadata};
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::mem::offset_of;
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(unix)]
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
+#[cfg(unix)]
+use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+#[cfg(unix)]
+use rustix::io::Errno;
+#[cfg(unix)]
+use rustix::process::geteuid;
+use serde::{Deserialize, Serialize};
+
+use crate::auth::Secret;
+use crate::client::Client;
+use crate::{SERVE_LIMITS, ServeError, Server, VERSION};
+
+pub const RECORD_FILE: &str = "serve.json";
+const RECORD_MODE: u32 = 0o600;
+#[cfg(unix)]
+pub const SOCKET_DIRECTORY: &str = "serve";
+#[cfg(unix)]
+const SOCKET_DIRECTORY_MODE: u32 = 0o700;
+#[cfg(unix)]
+pub const SOCKET_FILE: &str = "socket";
+/// The longest path `bind` takes: the size of `sun_path` less its closing NUL.
+#[cfg(unix)]
+const MAX_SOCKET_PATH: usize =
+    size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path) - 1;
+#[cfg(unix)]
+const OTHERS_ACCESS: u32 = 0o077;
+#[cfg(unix)]
+const OTHERS_WRITE: u32 = 0o022;
+#[cfg(unix)]
+const MODE_BITS: u32 = 0o777;
+const MAX_RECORD_BYTES: u64 = 4096;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Every attempt after the first starts with at least this long left, so the
+/// deadline never cuts short a request that a live server would answer and
+/// turns its answer into a timeout.
+const LEAST_ATTEMPT: Duration = Duration::from_millis(50);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub const HTTP_SCHEME: &str = "http://";
+const NOT_LOOPBACK_URL: &str = "is not an http:// URL of a loopback address and port";
+
+/// Where a server listens: plain HTTP on a loopback address, the only kind a
+/// client trusts `serve.json` to name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ServerUrl(SocketAddr);
+
+impl From<SocketAddr> for ServerUrl {
+    fn from(addr: SocketAddr) -> Self {
+        Self(addr)
+    }
+}
+
+impl TryFrom<String> for ServerUrl {
+    type Error = String;
+
+    fn try_from(url: String) -> Result<Self, Self::Error> {
+        url.strip_prefix(HTTP_SCHEME)
+            .and_then(|authority| authority.parse::<SocketAddr>().ok())
+            .filter(|addr| addr.ip().is_loopback())
+            .map(Self)
+            .ok_or_else(|| format!("{url} {NOT_LOOPBACK_URL}"))
+    }
+}
+
+impl ServerUrl {
+    #[cfg(any(windows, test))]
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.0
+    }
+}
+
+impl From<ServerUrl> for String {
+    fn from(url: ServerUrl) -> Self {
+        url.to_string()
+    }
+}
+
+impl fmt::Display for ServerUrl {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{HTTP_SCHEME}{}", self.0)
+    }
+}
+
+/// Where the server of a state directory listens, for a client that wants to
+/// reach it. Holding the serve lock decides which process is the server. On
+/// Unix the command line reaches it over `socket`, which no other user can
+/// connect to, and browsers over `url`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ServeRecord {
+    pub pid: u32,
+    pub version: String,
+    pub(crate) url: ServerUrl,
+    #[cfg(unix)]
+    pub(crate) socket: PathBuf,
+    pub(crate) secret: Secret,
+}
+
+/// A server that answered as the process its record names, and the sign-in
+/// link it minted while answering.
+#[derive(Debug)]
+pub struct Running {
+    pub record: ServeRecord,
+    pub login_url: String,
+}
+
+/// What a `caudra serve` finds when it asks to serve its state directory.
+#[derive(Debug)]
+pub enum Claim {
+    Won(Instance),
+    Running(Running),
+}
+
+/// This process's claim to serve its state directory, held until drop. The
+/// drop withdraws the record it published while the record still names this
+/// process, and the socket.
+#[derive(Debug)]
+pub struct Instance {
+    _lock: ServeLock,
+    record_path: PathBuf,
+    #[cfg(unix)]
+    socket_directory: PathBuf,
+    /// Where this instance bound its socket, the only socket it removes.
+    #[cfg(unix)]
+    bound_in: Option<File>,
+}
+
+impl Instance {
+    /// Serves `state_dir`, or finds the server that does. A record can name a
+    /// server that died and left it, or one that stopped listening and is
+    /// about to let go, so a server that does not answer, or refuses the
+    /// record's secret, is asked again until `budget` runs out.
+    pub fn claim(state_dir: &StateDir, budget: Duration) -> Result<Claim, ServeError> {
+        let path = record_path(state_dir);
+        let client = Client::new()?;
+        let mut last_miss = None;
+        let claim = poll(Instant::now() + budget, |remaining| {
+            if let Some(instance) = Self::try_claim(state_dir)? {
+                return Ok(Some(Claim::Won(instance)));
+            }
+            let Some(record) = read_record(&path)? else {
+                last_miss = None;
+                return Ok(None);
+            };
+            match confirm(&client, record, remaining) {
+                Ok(running) => Ok(Some(Claim::Running(running))),
+                Err(miss @ (ServeError::Unreachable { .. } | ServeError::Refused { .. })) => {
+                    last_miss = Some(miss);
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        })?;
+        claim.ok_or_else(|| last_miss.unwrap_or(ServeError::Unpublished { path, budget }))
+    }
+
+    /// Stops the server `running` names, or lets it finish a stop it began
+    /// since the claim, and serves `state_dir` in its place once it lets go,
+    /// waiting up to `budget`.
+    pub fn replace(
+        state_dir: &StateDir,
+        running: &ServeRecord,
+        budget: Duration,
+    ) -> Result<Self, ServeError> {
+        let deadline = Instant::now() + budget;
+        match Client::new()?.shutdown(running, REQUEST_TIMEOUT.min(budget)) {
+            Ok(()) | Err(ServeError::Unreachable { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        poll(deadline, |_| Self::try_claim(state_dir))?.ok_or(ServeError::StillServing {
+            pid: running.pid,
+            budget,
+        })
+    }
+
+    /// Listens on `addr` and publishes where. The server withdraws the record
+    /// before it stops listening, so the record never names a port another
+    /// process could take, and lets go of the claim once it has stopped.
+    pub fn serve(self, addr: SocketAddr) -> Result<Server, ServeError> {
+        Server::start(addr, Some(self), SERVE_LIMITS)
+    }
+
+    /// A record left while nobody holds the lock is from a server that died,
+    /// so it goes before a client can read it. Nothing in the state directory
+    /// is touched until it is known that no other user may write there.
+    fn try_claim(state_dir: &StateDir) -> Result<Option<Self>, ServeError> {
+        #[cfg(unix)]
+        ensure_state_dir_private(state_dir.persistent_path())?;
+        let Some(lock) = try_serve_lock(state_dir)? else {
+            return Ok(None);
+        };
+        let instance = Self {
+            _lock: lock,
+            record_path: record_path(state_dir),
+            #[cfg(unix)]
+            socket_directory: socket_directory(state_dir),
+            #[cfg(unix)]
+            bound_in: None,
+        };
+        remove_if_present(&instance.record_path)?;
+        Ok(Some(instance))
+    }
+
+    /// Binds the socket the command line reaches this server over, in a
+    /// directory only this user may enter. The umask sets the socket's own
+    /// mode, so that directory is what keeps other users from connecting,
+    /// from the moment the socket exists. Nothing names it until
+    /// [`Self::publish`].
+    #[cfg(unix)]
+    pub(crate) fn listen(&mut self) -> Result<UnixListener, ServeError> {
+        let path = self.socket_path();
+        if path.as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(ServeError::SocketPathTooLong {
+                path,
+                max: MAX_SOCKET_PATH,
+            });
+        }
+        let directory = open_socket_directory(&self.socket_directory)?;
+        remove_own_socket(&directory, &path)?;
+        let listener =
+            UnixListener::bind(&path).map_err(|source| ServeError::BindSocket { path, source })?;
+        self.bound_in = Some(directory);
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
+
+    #[cfg(unix)]
+    fn socket_path(&self) -> PathBuf {
+        self.socket_directory.join(SOCKET_FILE)
+    }
+
+    pub(crate) fn publish(&self, url: &ServerUrl, secret: &Secret) -> Result<(), ServeError> {
+        let record = ServeRecord {
+            pid: process::id(),
+            version: VERSION.to_owned(),
+            url: url.clone(),
+            #[cfg(unix)]
+            socket: self.socket_path(),
+            secret: secret.clone(),
+        };
+        let json = serde_json::to_vec(&record).map_err(|source| ServeError::Record {
+            path: self.record_path.clone(),
+            source,
+        })?;
+        atomic_write_permissions(&self.record_path, &json, RECORD_MODE)?;
+        Ok(())
+    }
+
+    pub(crate) fn withdraw(&self) {
+        if let Err(error) = remove_own_record(&self.record_path) {
+            tracing::warn!(path = %self.record_path.display(), %error, "serve record left in place");
+        }
+        #[cfg(unix)]
+        if let Some(directory) = &self.bound_in {
+            let socket = self.socket_path();
+            if let Err(error) = remove_own_socket(directory, &socket) {
+                tracing::warn!(path = %socket.display(), %error, "serve socket left in place");
+            }
+        }
+    }
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        self.withdraw();
+    }
+}
+
+fn record_path(state_dir: &StateDir) -> PathBuf {
+    state_dir.persistent_path().join(RECORD_FILE)
+}
+
+#[cfg(unix)]
+fn socket_directory(state_dir: &StateDir) -> PathBuf {
+    state_dir.persistent_path().join(SOCKET_DIRECTORY)
+}
+
+/// Whoever may write to the state directory may replace what the server
+/// keeps there, so it must be this user's and closed to other writers.
+#[cfg(unix)]
+fn ensure_state_dir_private(path: &Path) -> Result<(), ServeError> {
+    let metadata = fs::metadata(path)?;
+    let uid = metadata.uid();
+    if uid != geteuid().as_raw() {
+        return Err(ServeError::StateDirNotYours {
+            path: path.to_owned(),
+            uid,
+        });
+    }
+    let mode = metadata.mode() & MODE_BITS;
+    if mode & OTHERS_WRITE != 0 {
+        return Err(ServeError::StateDirNotPrivate {
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    Ok(())
+}
+
+/// Opens the socket's directory, creating it when missing, and refuses a link
+/// or a directory another user may enter. Removals are named relative to the
+/// directory opened, so nothing put at `path` later redirects one.
+#[cfg(unix)]
+fn open_socket_directory(path: &Path) -> Result<File, ServeError> {
+    let failed = |source| ServeError::BindSocket {
+        path: path.to_owned(),
+        source,
+    };
+    let in_the_way = || ServeError::SocketInTheWay {
+        path: path.to_owned(),
+    };
+    match DirBuilder::new().mode(SOCKET_DIRECTORY_MODE).create(path) {
+        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(failed(error)),
+        _ => {}
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(libc::ELOOP | libc::ENOTDIR) => in_the_way(),
+            _ => failed(error),
+        })?;
+    let metadata = directory.metadata().map_err(failed)?;
+    if metadata.uid() != geteuid().as_raw() || metadata.mode() & OTHERS_ACCESS != 0 {
+        return Err(in_the_way());
+    }
+    Ok(directory)
+}
+
+/// Removes only a socket this user bound in `directory`, so a server that
+/// died leaves nothing behind that keeps the next one from binding, and
+/// anything else at `path` stays.
+#[cfg(unix)]
+fn remove_own_socket(directory: &File, path: &Path) -> Result<(), ServeError> {
+    let failed = |errno: Errno| ServeError::BindSocket {
+        path: path.to_owned(),
+        source: errno.into(),
+    };
+    let entry = match statat(directory, SOCKET_FILE, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(entry) => entry,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(errno) => return Err(failed(errno)),
+    };
+    if FileType::from_raw_mode(entry.st_mode) != FileType::Socket
+        || entry.st_uid != geteuid().as_raw()
+    {
+        return Err(ServeError::SocketInTheWay {
+            path: path.to_owned(),
+        });
+    }
+    match unlinkat(directory, SOCKET_FILE, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(errno) => Err(failed(errno)),
+    }
+}
+
+/// Asks the server `record` names for a login code, which only a server that
+/// holds the record's secret mints, and checks that it is the process the
+/// record names.
+fn confirm(
+    client: &Client,
+    record: ServeRecord,
+    remaining: Duration,
+) -> Result<Running, ServeError> {
+    let reply = client.login_code(&record, REQUEST_TIMEOUT.min(remaining))?;
+    if reply.pid != record.pid {
+        return Err(ServeError::Impostor {
+            recorded: record.pid,
+            answered: reply.pid,
+        });
+    }
+    Ok(Running {
+        login_url: reply.code.login_url(&record.url),
+        record,
+    })
+}
+
+/// Checks the file it opened rather than the path, so nothing can be swapped
+/// in between. `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer.
+fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ServeError::RecordNotFile {
+            path: path.to_owned(),
+        });
+    }
+    #[cfg(unix)]
+    ensure_private(&metadata, path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_RECORD_BYTES).read_to_end(&mut bytes)?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|source| ServeError::Record {
+            path: path.to_owned(),
+            source,
+        })
+}
+
+/// The record holds the secret, so one another user owns or may read is not
+/// trusted. The check runs on the open file, the one that is then read.
+#[cfg(unix)]
+fn ensure_private(metadata: &Metadata, path: &Path) -> Result<(), ServeError> {
+    let uid = metadata.uid();
+    if uid != geteuid().as_raw() {
+        return Err(ServeError::RecordNotYours {
+            path: path.to_owned(),
+            uid,
+        });
+    }
+    let mode = metadata.mode() & MODE_BITS;
+    if mode & OTHERS_ACCESS != 0 {
+        return Err(ServeError::RecordNotPrivate {
+            path: path.to_owned(),
+            mode,
+        });
+    }
+    Ok(())
+}
+
+fn remove_own_record(path: &Path) -> Result<(), ServeError> {
+    if read_record(path)?.is_some_and(|record| record.pid == process::id()) {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn remove_if_present(path: &Path) -> Result<(), ServeError> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Calls `attempt` with the time left until `deadline` until it finds
+/// something or too little time is left for another try. It runs at least
+/// once.
+fn poll<T>(
+    deadline: Instant,
+    mut attempt: impl FnMut(Duration) -> Result<Option<T>, ServeError>,
+) -> Result<Option<T>, ServeError> {
+    loop {
+        if let Some(found) = attempt(deadline.saturating_duration_since(Instant::now()))? {
+            return Ok(Some(found));
+        }
+        let Some(spare) = deadline
+            .saturating_duration_since(Instant::now())
+            .checked_sub(LEAST_ATTEMPT)
+        else {
+            return Ok(None);
+        };
+        thread::sleep(POLL_INTERVAL.min(spare));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::ffi::CString;
+    use std::net::{IpAddr, Ipv4Addr, TcpStream};
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
+
+    use http::StatusCode;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::LOGIN_FRAGMENT;
+    #[cfg(unix)]
+    use crate::Limits;
+    use crate::test_server::{answer_always, answer_once, closed, raw_reply};
+
+    const ANY_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    const SHORT_BUDGET: Duration = Duration::from_millis(200);
+    const LONG_BUDGET: Duration = Duration::from_secs(30);
+    const NEVER_ASKED: &str = "the claimant never asked the recorded server";
+    const TOOK_THE_REPLY: &str = "the client took a reply it should have refused";
+    const ALREADY_SERVED: &str = "the state directory was served already";
+    const SECOND_CLAIMANT_WON: &str = "a second claimant won while the first held the lock";
+    const NOT_WHAT_THE_SUCCESSOR_LEFT: &str = "the claim ended other than the successor left it";
+    const UNAUTHORIZED: &str = "401 Unauthorized";
+    const REDIRECT: &str = "307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/api/login-code";
+    const JSON_OK: &str = "200 OK\r\ncontent-type: application/json";
+    const OTHER_PROCESS_CODE: &str =
+        r#"{"pid":4294967295,"code":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#;
+    const ESCAPE_SEQUENCE_CODE: &str = r#"{"pid":1,"code":"\u001b[2JOpen http://evil.example"}"#;
+    const SHORT_CODE: &str = r#"{"pid":1,"code":"AAAA"}"#;
+    const OTHER_ALPHABET_CODE: &str =
+        r#"{"pid":1,"code":"+/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#;
+    #[cfg(unix)]
+    const READABLE_BY_OTHERS: u32 = 0o644;
+    #[cfg(unix)]
+    const REAL_HOME: &str = "var-home";
+    #[cfg(unix)]
+    const LINKED_HOME: &str = "home";
+    #[cfg(unix)]
+    const STATE_DIRECTORY: &str = "state";
+    /// Longer than any claim budget here, so only the socket can answer a
+    /// claimant while these connections hold every port slot.
+    #[cfg(unix)]
+    const HELD_FOR: Duration = Duration::from_secs(3600);
+    #[cfg(unix)]
+    const PORT_SLOTS: u32 = 2;
+    #[cfg(unix)]
+    const FIFO_MODE: libc::mode_t = 0o600;
+    #[cfg(unix)]
+    const PRIVATE_MODE: u32 = 0o700;
+    #[cfg(unix)]
+    const OTHERS_MAY_ENTER: u32 = 0o755;
+    #[cfg(unix)]
+    const GROUP_MAY_WRITE: u32 = 0o775;
+    #[cfg(unix)]
+    const ANYONE_MAY_WRITE: u32 = 0o777;
+    #[cfg(unix)]
+    const ELSEWHERE: &str = "elsewhere";
+    #[cfg(unix)]
+    const LONG_NAME_PART: &str = "s";
+    #[cfg(unix)]
+    const OWNER_MAY_ONLY_LIST: u32 = 0o400;
+    #[cfg(unix)]
+    const SERVED_ANYWAY: &str = "served although something stood in the way";
+
+    #[cfg(unix)]
+    enum InTheWay {
+        File,
+        Directory,
+        LinkToASocket,
+        OpenSocketDirectory,
+        FileForSocketDirectory,
+        LinkedSocketDirectory,
+        LinkedDirectoryOfALiveSocket,
+    }
+
+    enum Successor {
+        Publishes,
+        LetsGo,
+    }
+
+    #[cfg(unix)]
+    enum NotAFile {
+        Directory,
+        Fifo,
+    }
+
+    fn state_dir() -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        #[cfg(unix)]
+        set_mode(temp.path(), PRIVATE_MODE);
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        (temp, state_dir)
+    }
+
+    fn write_record(state_dir: &StateDir, record: &ServeRecord) {
+        atomic_write_permissions(
+            &record_path(state_dir),
+            &serde_json::to_vec(record).unwrap(),
+            RECORD_MODE,
+        )
+        .unwrap();
+    }
+
+    fn won(state_dir: &StateDir) -> Instance {
+        match Instance::claim(state_dir, SHORT_BUDGET).unwrap() {
+            Claim::Won(instance) => instance,
+            Claim::Running(running) => panic!("{ALREADY_SERVED}: {running:?}"),
+        }
+    }
+
+    fn running(state_dir: &StateDir) -> Running {
+        match Instance::claim(state_dir, LONG_BUDGET).unwrap() {
+            Claim::Running(running) => running,
+            Claim::Won(_) => panic!("{SECOND_CLAIMANT_WON}"),
+        }
+    }
+
+    fn recorded(state_dir: &StateDir) -> Option<ServeRecord> {
+        read_record(&record_path(state_dir)).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn socket_path(state_dir: &StateDir) -> PathBuf {
+        socket_directory(state_dir).join(SOCKET_FILE)
+    }
+
+    #[cfg(unix)]
+    fn private_directory(path: &Path) {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(PRIVATE_MODE)
+            .create(path)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn entry(path: &Path) -> Option<(fs::FileType, u32)> {
+        fs::symlink_metadata(path)
+            .ok()
+            .map(|metadata| (metadata.file_type(), metadata.mode() & MODE_BITS))
+    }
+
+    #[test]
+    fn second_claimant_gets_a_login_link_from_the_holder() {
+        let (_temp, state_dir) = state_dir();
+        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+
+        let running = running(&state_dir);
+
+        assert_eq!(running.record.pid, process::id());
+        assert_eq!(&running.record.url, server.url());
+        let link_prefix = format!("{}{LOGIN_FRAGMENT}", server.url());
+        assert!(running.login_url.starts_with(&link_prefix), "{running:?}");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(record_path(&state_dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & MODE_BITS,
+            RECORD_MODE
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_claimant_is_answered_while_browsers_hold_every_port_slot() {
+        let (_temp, state_dir) = state_dir();
+        let limits = Limits {
+            lifetime: HELD_FOR,
+            connections: PORT_SLOTS,
+        };
+        let server = Server::start(ANY_PORT, Some(won(&state_dir)), limits).unwrap();
+        let _held: Vec<TcpStream> = (0..=PORT_SLOTS)
+            .map(|_| TcpStream::connect(server.url().addr()).unwrap())
+            .collect();
+
+        assert_eq!(running(&state_dir).record.pid, process::id());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_sits_where_only_its_owner_may_enter() {
+        let (_temp, state_dir) = state_dir();
+        let _server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let socket = recorded(&state_dir).unwrap().socket;
+
+        let directory = fs::symlink_metadata(socket.parent().unwrap()).unwrap();
+        let metadata = fs::symlink_metadata(&socket).unwrap();
+
+        assert!(directory.is_dir());
+        assert_eq!(directory.mode() & MODE_BITS, SOCKET_DIRECTORY_MODE);
+        assert_eq!(directory.uid(), geteuid().as_raw());
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.uid(), geteuid().as_raw());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_directory_others_may_enter_is_served() {
+        let (_temp, state_dir) = state_dir();
+        set_mode(state_dir.persistent_path(), OTHERS_MAY_ENTER);
+        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+
+        assert_eq!(&running(&state_dir).record.url, server.url());
+    }
+
+    #[cfg(unix)]
+    #[test_case(GROUP_MAY_WRITE ; "group_may_write")]
+    #[test_case(ANYONE_MAY_WRITE ; "anyone_may_write")]
+    fn state_directory_others_may_write_is_refused_untouched(mode: u32) {
+        let (_temp, state_dir) = state_dir();
+        set_mode(state_dir.persistent_path(), mode);
+
+        let error = Instance::claim(&state_dir, SHORT_BUDGET).unwrap_err();
+
+        assert!(
+            matches!(error, ServeError::StateDirNotPrivate { mode: refused, .. } if refused == mode),
+            "{error}"
+        );
+        assert!(
+            fs::read_dir(state_dir.persistent_path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(InTheWay::File ; "file")]
+    #[test_case(InTheWay::Directory ; "directory")]
+    #[test_case(InTheWay::LinkToASocket ; "link_to_a_socket")]
+    #[test_case(InTheWay::OpenSocketDirectory ; "socket_directory_others_may_enter")]
+    #[test_case(InTheWay::FileForSocketDirectory ; "file_where_the_socket_directory_goes")]
+    #[test_case(InTheWay::LinkedSocketDirectory ; "linked_socket_directory")]
+    #[test_case(InTheWay::LinkedDirectoryOfALiveSocket ; "linked_directory_of_a_live_socket")]
+    fn what_stands_where_the_socket_goes_is_left_in_place(in_the_way: InTheWay) {
+        let (temp, state_dir) = state_dir();
+        let directory = socket_directory(&state_dir);
+        let socket = socket_path(&state_dir);
+        let elsewhere = temp.path().join(ELSEWHERE);
+        let socket_elsewhere = elsewhere.join(SOCKET_FILE);
+        let (blocked, _live) = match in_the_way {
+            InTheWay::File => {
+                private_directory(&directory);
+                fs::write(&socket, "").unwrap();
+                (socket, None)
+            }
+            InTheWay::Directory => {
+                private_directory(&socket);
+                (socket, None)
+            }
+            InTheWay::LinkToASocket => {
+                private_directory(&directory);
+                drop(UnixListener::bind(&elsewhere).unwrap());
+                symlink(&elsewhere, &socket).unwrap();
+                (socket, None)
+            }
+            InTheWay::OpenSocketDirectory => {
+                private_directory(&directory);
+                set_mode(&directory, OTHERS_MAY_ENTER);
+                (directory, None)
+            }
+            InTheWay::FileForSocketDirectory => {
+                fs::write(&directory, "").unwrap();
+                (directory, None)
+            }
+            InTheWay::LinkedSocketDirectory => {
+                private_directory(&elsewhere);
+                symlink(&elsewhere, &directory).unwrap();
+                (directory, None)
+            }
+            InTheWay::LinkedDirectoryOfALiveSocket => {
+                private_directory(&elsewhere);
+                let live = UnixListener::bind(&socket_elsewhere).unwrap();
+                symlink(&elsewhere, &directory).unwrap();
+                (directory, Some(live))
+            }
+        };
+        let blocked_before = entry(&blocked).unwrap();
+        let elsewhere_before = entry(&socket_elsewhere);
+
+        let error = won(&state_dir).serve(ANY_PORT).err().expect(SERVED_ANYWAY);
+
+        assert!(
+            matches!(&error, ServeError::SocketInTheWay { path } if *path == blocked),
+            "{error}"
+        );
+        assert_eq!(entry(&blocked), Some(blocked_before));
+        assert_eq!(entry(&socket_elsewhere), elsewhere_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_directory_its_owner_may_not_search_is_reported_with_the_socket_path() {
+        if geteuid().is_root() {
+            return;
+        }
+        let (_temp, state_dir) = state_dir();
+        let directory = socket_directory(&state_dir);
+        private_directory(&directory);
+        set_mode(&directory, OWNER_MAY_ONLY_LIST);
+
+        let error = won(&state_dir).serve(ANY_PORT).err().expect(SERVED_ANYWAY);
+
+        assert!(
+            matches!(
+                &error,
+                ServeError::BindSocket { path, source }
+                    if *path == socket_path(&state_dir) && source.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_longer_than_bind_takes_is_refused() {
+        let (temp, _) = state_dir();
+        let long = temp.path().join(LONG_NAME_PART.repeat(MAX_SOCKET_PATH));
+        private_directory(&long);
+        let state_dir = StateDir::from_path(long);
+
+        let error = won(&state_dir).serve(ANY_PORT).err().expect(SERVED_ANYWAY);
+
+        assert!(
+            matches!(
+                error,
+                ServeError::SocketPathTooLong {
+                    max: MAX_SOCKET_PATH,
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_directory_below_a_link_is_found() {
+        let (temp, _) = state_dir();
+        let home = temp.path().join(REAL_HOME);
+        private_directory(&home.join(STATE_DIRECTORY));
+        let linked_home = temp.path().join(LINKED_HOME);
+        symlink(&home, &linked_home).unwrap();
+        let state_dir = StateDir::from_path(linked_home.join(STATE_DIRECTORY));
+        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+
+        assert_eq!(&running(&state_dir).record.url, server.url());
+    }
+
+    #[test]
+    fn what_a_server_that_died_left_is_replaced() {
+        let (_temp, state_dir) = state_dir();
+        write_record(&state_dir, &closed().record(process::id().wrapping_add(1)));
+        #[cfg(unix)]
+        {
+            private_directory(&socket_directory(&state_dir));
+            drop(UnixListener::bind(socket_path(&state_dir)).unwrap());
+        }
+
+        let instance = won(&state_dir);
+        assert!(recorded(&state_dir).is_none());
+        let server = instance.serve(ANY_PORT).unwrap();
+
+        let running = running(&state_dir);
+        assert_eq!(running.record.pid, process::id());
+        assert_eq!(&running.record.url, server.url());
+    }
+
+    #[test]
+    fn record_naming_another_process_is_never_removed() {
+        let (_temp, state_dir) = state_dir();
+        let instance = won(&state_dir);
+        let foreign = process::id().wrapping_add(1);
+        write_record(&state_dir, &closed().record(foreign));
+
+        drop(instance);
+
+        assert_eq!(recorded(&state_dir).unwrap().pid, foreign);
+    }
+
+    #[test]
+    fn stopped_server_withdraws_its_record_and_lets_go() {
+        let (_temp, state_dir) = state_dir();
+        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+
+        drop(server);
+
+        assert!(recorded(&state_dir).is_none());
+        #[cfg(unix)]
+        assert!(!socket_path(&state_dir).exists());
+        won(&state_dir);
+    }
+
+    #[test]
+    fn record_is_gone_before_the_port_closes() {
+        let (_temp, state_dir) = state_dir();
+        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let record = recorded(&state_dir).unwrap();
+        let addr = record.url.addr();
+
+        Client::new()
+            .unwrap()
+            .shutdown(&record, REQUEST_TIMEOUT)
+            .unwrap();
+
+        while TcpStream::connect_timeout(&addr, REQUEST_TIMEOUT).is_ok() {}
+        assert!(recorded(&state_dir).is_none());
+        #[cfg(unix)]
+        assert!(!record.socket.exists());
+        server.wait();
+    }
+
+    #[test]
+    fn holder_that_never_publishes_is_reported() {
+        let (_temp, state_dir) = state_dir();
+        let _holder = try_serve_lock(&state_dir).unwrap().unwrap();
+
+        let error = Instance::claim(&state_dir, SHORT_BUDGET).unwrap_err();
+
+        assert!(matches!(error, ServeError::Unpublished { .. }), "{error}");
+    }
+
+    #[test_case(Some(raw_reply(UNAUTHORIZED, "")), Successor::Publishes ; "stale_record_of_a_crashed_server")]
+    #[test_case(None, Successor::LetsGo ; "server_that_stopped_listening")]
+    fn claimant_polls_past_a_record_that_does_not_answer(
+        reply: Option<String>,
+        successor: Successor,
+    ) {
+        let (_served_temp, served) = state_dir();
+        let (_temp, state_dir) = state_dir();
+        let lock = try_serve_lock(&state_dir).unwrap().unwrap();
+        let (fake, asked) = answer_once(reply);
+        write_record(&state_dir, &fake.record(process::id()));
+        let server = won(&served).serve(ANY_PORT).unwrap();
+
+        let claim = thread::scope(|scope| {
+            let claimant = scope.spawn(|| Instance::claim(&state_dir, LONG_BUDGET));
+            asked.recv_timeout(LONG_BUDGET).expect(NEVER_ASKED);
+            match successor {
+                Successor::Publishes => write_record(&state_dir, &recorded(&served).unwrap()),
+                Successor::LetsGo => drop(lock),
+            }
+            claimant.join().unwrap().unwrap()
+        });
+
+        match (successor, claim) {
+            (Successor::Publishes, Claim::Running(running)) => {
+                assert_eq!(&running.record.url, server.url());
+            }
+            (Successor::LetsGo, Claim::Won(_)) => {}
+            (_, claim) => panic!("{NOT_WHAT_THE_SUCCESSOR_LEFT}: {claim:?}"),
+        }
+    }
+
+    #[test]
+    fn claimant_reports_a_record_answered_by_another_process() {
+        let (_temp, state_dir) = state_dir();
+        let _lock = try_serve_lock(&state_dir).unwrap().unwrap();
+        let fake = answer_always(raw_reply(JSON_OK, OTHER_PROCESS_CODE));
+        write_record(&state_dir, &fake.record(process::id()));
+
+        let error = Instance::claim(&state_dir, LONG_BUDGET).unwrap_err();
+
+        assert!(
+            matches!(error, ServeError::Impostor { recorded, .. } if recorded == process::id()),
+            "{error}"
+        );
+    }
+
+    #[test_case(ESCAPE_SEQUENCE_CODE ; "escape_sequence")]
+    #[test_case(SHORT_CODE ; "too_short")]
+    #[test_case(OTHER_ALPHABET_CODE ; "other_alphabet")]
+    fn command_line_never_takes_what_is_not_a_login_code(reply: &str) {
+        let fake = answer_always(raw_reply(JSON_OK, reply));
+
+        let error = Client::new()
+            .unwrap()
+            .login_code(&fake.record(process::id()), REQUEST_TIMEOUT)
+            .err()
+            .expect(TOOK_THE_REPLY);
+
+        assert!(matches!(error, ServeError::Reply { .. }), "{error}");
+    }
+
+    #[test]
+    fn client_follows_no_redirect() {
+        let (fake, _asked) = answer_once(Some(raw_reply(REDIRECT, "")));
+
+        let error = Client::new()
+            .unwrap()
+            .login_code(&fake.record(process::id()), REQUEST_TIMEOUT)
+            .err()
+            .expect(TOOK_THE_REPLY);
+
+        assert!(
+            matches!(error, ServeError::Refused { status, .. } if status == StatusCode::TEMPORARY_REDIRECT),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_others_may_read_is_not_trusted() {
+        let (_temp, state_dir) = state_dir();
+        let _lock = try_serve_lock(&state_dir).unwrap().unwrap();
+        write_record(&state_dir, &closed().record(process::id()));
+        fs::set_permissions(
+            record_path(&state_dir),
+            fs::Permissions::from_mode(READABLE_BY_OTHERS),
+        )
+        .unwrap();
+
+        let error = Instance::claim(&state_dir, LONG_BUDGET).unwrap_err();
+
+        assert!(
+            matches!(error, ServeError::RecordNotPrivate { mode, .. } if mode == READABLE_BY_OTHERS),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test_case(NotAFile::Directory ; "directory")]
+    #[test_case(NotAFile::Fifo ; "fifo_without_a_writer")]
+    fn record_that_is_not_a_file_is_refused(kind: NotAFile) {
+        let (_temp, state_dir) = state_dir();
+        let _lock = try_serve_lock(&state_dir).unwrap().unwrap();
+        let path = record_path(&state_dir);
+        match kind {
+            NotAFile::Directory => fs::create_dir(&path).unwrap(),
+            NotAFile::Fifo => {
+                let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+                // SAFETY: `path` is a NUL-terminated string that outlives the call.
+                assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), FIFO_MODE) }, 0);
+            }
+        }
+
+        let error = Instance::claim(&state_dir, LONG_BUDGET).unwrap_err();
+
+        assert!(matches!(error, ServeError::RecordNotFile { .. }), "{error}");
+    }
+
+    #[test_case("http://127.0.0.1:22837", true ; "ipv4_loopback")]
+    #[test_case("http://[::1]:22837", true ; "ipv6_loopback")]
+    #[test_case("http://10.0.0.1:22837", false ; "other_address")]
+    #[test_case("https://127.0.0.1:22837", false ; "other_scheme")]
+    #[test_case("http://localhost:22837", false ; "name")]
+    #[test_case("http://user@127.0.0.1:22837", false ; "user_info")]
+    #[test_case("http://127.0.0.1:22837/elsewhere", false ; "path")]
+    #[test_case("http://127.0.0.1", false ; "no_port")]
+    fn record_names_only_a_loopback_http_address(url: &str, trusted: bool) {
+        assert_eq!(ServerUrl::try_from(url.to_owned()).is_ok(), trusted);
+    }
+
+    #[test]
+    fn replace_serves_once_the_running_server_stops() {
+        let (_temp, state_dir) = state_dir();
+        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let running = recorded(&state_dir).unwrap();
+
+        let _successor = Instance::replace(&state_dir, &running, LONG_BUDGET).unwrap();
+
+        server.wait();
+        assert!(recorded(&state_dir).is_none());
+    }
+}

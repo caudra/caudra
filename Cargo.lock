@@ -889,6 +889,7 @@ dependencies = [
  "caudra-otel",
  "caudra-providers",
  "caudra-sandbox",
+ "caudra-serve",
  "caudra-storage",
  "caudra-terminal-host",
  "caudra-ui",
@@ -918,6 +919,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "wait-timeout",
 ]
 
 [[package]]
@@ -1361,6 +1363,33 @@ dependencies = [
  "sha2 0.11.1",
  "test-case",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "caudra-serve"
+version = "0.2.0-preview.12"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "caudra-storage",
+ "getrandom 0.4.3",
+ "http",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "libc",
+ "reqwest",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]

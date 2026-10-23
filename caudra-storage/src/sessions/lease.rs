@@ -9,11 +9,15 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::exclusive_state_lock;
 use crate::id::CaudraId;
-use crate::{StateClass, StateDir, StorageError, shared_state_lock, try_exclusive_state_lock};
+use crate::{
+    StateClass, StateDir, StorageError, shared_state_lock, try_exclusive_existing_state_lock,
+    try_exclusive_state_lock,
+};
 
 use super::{SESSIONS_DB_LOCK_FILE, SessionError};
 
 pub const INSTANCES_LOCK_FILE: &str = "caudra.instances.lock";
+const SERVE_LOCK_FILE: &str = "caudra.serve.lock";
 const ACTIVE_LEASE_PREFIX: &str = "caudra.db.active-";
 const ACTIVE_LEASE_SUFFIX: &str = ".lock";
 const ACTIVE_LEASE_CATALOG: &str = "caudra.db.active.lock";
@@ -181,6 +185,45 @@ pub fn hold_instance(state_dir: &StateDir) -> Result<InstanceHold, StorageError>
             &state_dir.persistent_path().join(INSTANCES_LOCK_FILE),
             OWNER_FILE_MODE,
         )?,
+    })
+}
+
+/// Proof that this process is the one `caudra serve` of its state directory,
+/// held for the life of the server. The lock file names the holder, so a
+/// blocked migration can say which server to stop.
+#[derive(Debug)]
+pub struct ServeLock {
+    _file: File,
+}
+
+/// Takes the [`ServeLock`] in the persistent root of `state_dir`, and returns
+/// `None` without waiting while another server holds it.
+pub fn try_serve_lock(state_dir: &StateDir) -> Result<Option<ServeLock>, StorageError> {
+    let path = state_dir.persistent_path().join(SERVE_LOCK_FILE);
+    let Some(file) = try_exclusive_state_lock(&path, OWNER_FILE_MODE)? else {
+        return Ok(None);
+    };
+    if let Err(error) = record_owner(&file) {
+        tracing::warn!(
+            path = %path.display(),
+            %error,
+            "could not record the process ID in the serve lock"
+        );
+    }
+    Ok(Some(ServeLock { _file: file }))
+}
+
+/// A running `caudra serve`, and its process when the lock file says so.
+pub(crate) struct HeldServer {
+    pub pid: Option<u32>,
+}
+
+/// The server holding the [`ServeLock`] of `state_dir`, if one runs. Best
+/// effort, and it never creates the lock file.
+pub(crate) fn held_server(state_dir: &StateDir) -> Option<HeldServer> {
+    let path = state_dir.persistent_path().join(SERVE_LOCK_FILE);
+    matches!(try_exclusive_existing_state_lock(&path), Ok(None)).then(|| HeldServer {
+        pid: read_owner_pid(&path),
     })
 }
 

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
@@ -22,6 +23,7 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
 use caudra_config::{Feature, FeatureDisabled, FeatureFlags, is_disableable_tool};
 use caudra_providers::accounts::parse_account_override;
+use caudra_serve::{BUILD_PORT, LOCALHOST};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
 use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
@@ -46,6 +48,10 @@ const AUTOMATION_REPEATED: &str = "is given more than once";
 const AUTOMATION_NAME: &str = "automation name";
 const AUTOMATION_ARGS_UNREADABLE: &str = "cannot read the args file";
 const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
+const NOT_LOOPBACK: &str = "is not a loopback address; serving other addresses needs device pairing, which is not available yet";
+const NAME_NOT_ADDRESS: &str =
+    "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost";
+const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -466,6 +472,20 @@ fn parse_automation(value: &str) -> Result<ProfileArming, String> {
     })
 }
 
+fn parse_loopback(value: &str) -> Result<IpAddr, String> {
+    if value.eq_ignore_ascii_case(LOCALHOST) {
+        return Err(NAME_NOT_ADDRESS.to_owned());
+    }
+    let ip = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
+    match ip {
+        IpAddr::V6(mapped) if let Some(ipv4) = mapped.to_ipv4_mapped() => {
+            Err(format!("{ip} {IPV4_MAPPED} {ipv4}"))
+        }
+        ip if ip.is_loopback() => Ok(ip),
+        ip => Err(format!("{ip} {NOT_LOOPBACK}")),
+    }
+}
+
 fn automation_args(given: &str) -> Result<Value, String> {
     let parsed = match given.strip_prefix(AUTOMATION_ARGS_FILE) {
         Some(path) => {
@@ -615,6 +635,18 @@ pub enum Command {
         #[arg(long)]
         login: bool,
     },
+    /// Start this user's Caudra web server, or show the one already running
+    Serve {
+        /// Port to listen on; 0 picks a free one
+        #[arg(long, default_value_t = BUILD_PORT)]
+        port: u16,
+        /// Loopback address to listen on
+        #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), value_parser = parse_loopback)]
+        bind: IpAddr,
+        /// Stop the running server and start this one in its place
+        #[arg(long)]
+        replace: bool,
+    },
     /// Show the rendered system prompt or tool definitions
     Prompt {
         /// Prompt variant: system (default), research, general
@@ -743,6 +775,7 @@ impl Command {
             Self::Index { .. }
                 | Self::Models { .. }
                 | Self::Acp { .. }
+                | Self::Serve { .. }
                 | Self::Prompt { .. }
                 | Self::Tools { .. }
                 | Self::Skills { .. }
@@ -1647,6 +1680,8 @@ pub fn normalize_tool_name(name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
     use caudra_agent::peers::script::INVALID_LABEL;
     use caudra_agent::peers::topics::INVALID_PATTERN;
@@ -1713,6 +1748,36 @@ mod tests {
                 .map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
+    }
+
+    #[test_case(&["caudra", "serve"], IpAddr::V4(Ipv4Addr::LOCALHOST), BUILD_PORT ; "defaults")]
+    #[test_case(&["caudra", "serve", "--bind", "::1", "--port", "0"], IpAddr::V6(Ipv6Addr::LOCALHOST), 0 ; "ipv6_loopback_any_port")]
+    fn serve_listens_on_loopback(args: &[&str], ip: IpAddr, expected_port: u16) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve { bind, port, replace: false }) if bind == ip && port == expected_port
+        ));
+    }
+
+    #[test_case("0.0.0.0" ; "unspecified")]
+    #[test_case("100.64.0.2" ; "tailnet")]
+    fn serve_refuses_other_addresses(bind: &str) {
+        let error = Cli::try_parse_from(["caudra", "serve", "--bind", bind])
+            .err()
+            .expect("a non-loopback bind is refused");
+        assert!(error.to_string().contains(NOT_LOOPBACK), "{error}");
+    }
+
+    #[test_case("localhost", NAME_NOT_ADDRESS ; "name_for_loopback")]
+    #[test_case("::ffff:127.0.0.1", IPV4_MAPPED ; "ipv4_mapped_loopback")]
+    fn serve_points_loopback_spellings_at_an_address(bind: &str, message: &str) {
+        let error = Cli::try_parse_from(["caudra", "serve", "--bind", bind])
+            .err()
+            .expect("the spelling is refused");
+        let error = error.to_string();
+        assert!(error.contains(message), "{error}");
+        assert!(!error.contains(NOT_LOOPBACK), "{error}");
     }
 
     #[test_case("stats"; "stats")]

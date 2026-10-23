@@ -57,7 +57,7 @@ mod source_code_rename;
 pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
 use super::change_stores::{ChangeStores, registered_change_stores, release_everywhere};
-use super::lease::{SessionLease, held_sessions};
+use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
     ProjectUsageRelocation, SESSION_VERSION, Session, SessionError, SessionListing,
@@ -183,6 +183,8 @@ const INVALID_PERMISSION_REPAIR: &str =
 const NO_NAMED_HOLDERS: &str =
     "another Caudra process, a storage command, or a reader has it open; close it and start again";
 const NAMED_HOLDERS: &str = "close these open sessions and start again:";
+const STOP_SERVER: &str = "stop the Caudra server";
+const START_AGAIN: &str = "and start again";
 const UNKNOWN_SESSION_TITLE: &str = "<untitled>";
 const PID_HEADER: &str = "PID";
 const SESSION_HEADER: &str = "SESSION";
@@ -5276,11 +5278,25 @@ fn holder_table(rows: &[[String; 3]]) -> String {
 
 /// [`describe_migration_holders`] for whatever holds the instance lock on the
 /// persistent database of `state_dir`, for a command that refuses to rewrite
-/// a shared file while another Caudra runs.
+/// a shared file while another Caudra runs. A running `caudra serve` holds
+/// that lock without a session, so it is named first.
 pub fn describe_open_sessions(state_dir: &StateDir) -> String {
     let persistent = state_dir.for_class(StateClass::Persistent);
     let path = persistent.path().join(SESSIONS_DB_FILE);
-    describe_migration_holders(&persistent, &path)
+    let Some(server) = held_server(&persistent) else {
+        return describe_migration_holders(&persistent, &path);
+    };
+    let pid = server
+        .pid
+        .map_or_else(|| UNKNOWN_PID.to_owned(), |pid| pid.to_string());
+    if held_sessions(&persistent).is_empty() {
+        format!("{STOP_SERVER} (PID {pid}) {START_AGAIN}")
+    } else {
+        format!(
+            "{STOP_SERVER} (PID {pid}), then {}",
+            describe_migration_holders(&persistent, &path)
+        )
+    }
 }
 
 /// The title of every session in the persistent database of `state_dir`,
@@ -6888,6 +6904,8 @@ mod tests {
     use crate::permission_state::StructuredPermissionEffect;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
     use crate::sessions::sweep::LEGACY_SNAPSHOT_DIRS;
+    #[cfg(unix)]
+    use crate::sessions::try_serve_lock;
     use crate::sessions::{
         PermissionMode, RecordCoverage, Session, StoredSubagentOutcome, TitleSource,
     };
@@ -14201,6 +14219,18 @@ CREATE TABLE subagents (
 
         assert_eq!(table, expected);
         assert!(table.lines().all(|line| line == line.trim_end()), "{table}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_sessions_name_a_running_server_by_pid() {
+        let (_temp, state_dir) = state_dir();
+        let _server = try_serve_lock(&state_dir).unwrap().unwrap();
+
+        assert_eq!(
+            describe_open_sessions(&state_dir),
+            format!("{STOP_SERVER} (PID {}) {START_AGAIN}", process::id())
+        );
     }
 
     fn schema_objects(database: &SessionDatabase) -> Vec<(String, String, Option<String>)> {

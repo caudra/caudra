@@ -26,7 +26,8 @@
         "automations",
         "autopilot",
         "headless",
-        "acp"
+        "acp",
+        "serve"
       ]
     },
     {
