@@ -18,6 +18,9 @@ rust-version = "1.99"
 name = "caudra"
 path = "src/main.rs"
 
+[features]
+web-ui = ["caudra-serve/web-ui"]
+
 [dependencies]
 async-trait = { workspace = true }
 caudra-ui = { workspace = true }

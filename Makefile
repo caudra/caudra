@@ -5,6 +5,8 @@ SHELL := bash
 CARGO ?= cargo
 PYTHON ?= python3
 ARGS ?=
+WEB_DIR := caudra-serve/web
+BUN := bun --no-env-file
 
 include scripts/cargo-cache.mk
 
@@ -16,7 +18,7 @@ endif
 
 export WORKCELL_BUNDLED_MONTY_WORKER := $(CURDIR)/target/code-worker/bin/$(MONTY_WORKER_NAME)
 
-.PHONY: help code-worker install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests gen-docs gen-docs-check model-watch sync-pstack workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete ci
+.PHONY: help code-worker install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests gen-docs gen-docs-check model-watch sync-pstack workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -45,6 +47,8 @@ help:
 		'  make workcell-check-native  Check native Workcell features' \
 		'  make workcell-doc-test  Run Workcell doctests' \
 		'  make machete        Check unused dependencies' \
+		'  make web            Build the web UI that --features web-ui embeds (needs bun)' \
+		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
@@ -133,5 +137,11 @@ workcell-doc-test: code-worker
 
 machete:
 	$(CARGO) machete
+
+web:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run typecheck && $(BUN) run test && $(BUN) run build
+
+web-dev:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run dev
 
 ci: fmt-check lint pylint distribution-tests workcell-check-native test workcell-doc-test gen-docs-check machete

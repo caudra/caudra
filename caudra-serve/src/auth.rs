@@ -253,7 +253,7 @@ impl Auth {
     }
 }
 
-fn random_token() -> Result<String, ServeError> {
+pub(crate) fn random_token() -> Result<String, ServeError> {
     let mut bytes = [0; TOKEN_BYTES];
     getrandom::fill(&mut bytes).map_err(ServeError::Random)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
@@ -366,8 +366,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, PAGE_PATH, SHUTDOWN_PATH};
-    use crate::test_server::{TOKEN_FIELD, TestServer};
+    use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, SHUTDOWN_PATH};
+    use crate::test_server::{PAGE_PATH, TOKEN_FIELD, TestServer};
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const LOWERCASE_SCHEME: &str = "bearer";

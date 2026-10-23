@@ -164,6 +164,15 @@
           "path_in_vcs": "aws-lc-sys"
         }
       }
+    },
+    "react-remove-scroll-bar@2.3.8": {
+      "reason": "The npm package declares MIT and names Anton Korzunov as its author, but ships no license text, and its v2.3.8 tag has none. The text is the MIT LICENSE the same upstream repository, github.com/theKashey/react-remove-scroll-bar, added later on its default branch.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/ReactRemoveScrollBar.txt",
+          "sha256": "a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84"
+        }
+      ]
     }
   },
   "native_license_reviews": {
@@ -663,5 +672,15 @@
         }
       }
     ]
+  },
+  "web_ui": {
+    "root": "caudra-serve/web",
+    "reason": "With --features web-ui the binary embeds caudra-serve/web/dist. Its notices cover the closure of the dependencies in caudra-serve/web/package.json, which the bundle imports, and each build tool below, whose own code or CSS the bundle carries.",
+    "bundled_tools": {
+      "rolldown": "Vite's bundler writes its module runtime helpers into the script.",
+      "shadcn": "src/index.css imports shadcn/tailwind.css into the stylesheet.",
+      "tailwindcss": "Its preflight and theme are compiled into the stylesheet.",
+      "vite": "Writes its module preload polyfill into the entry script."
+    }
   }
 }

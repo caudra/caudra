@@ -26,6 +26,8 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const FAKE_SOCKET: &str = "fake.sock";
 pub(crate) const TOKEN_FIELD: &str = "token";
+/// The page every build serves, with or without the web UI.
+pub(crate) const PAGE_PATH: &str = "/";
 
 pub(crate) struct Reply {
     pub status: StatusCode,

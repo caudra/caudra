@@ -64,7 +64,7 @@ Rust workspace, key crates in root dir:
 - caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) for Caudra's own HTTP clients
 - caudra-lua: Lua plugin system (API mirrored from neovim for plugin compatibility), built-in plugins in ./plugins dir
 - caudra-acp: ACP ndjson stdio server
-- caudra-serve: The per-user web server behind `caudra serve`: axum on a tokio runtime thread of its own beside the smol agent side, the serve lock and `serve.json` record that keep one server per state directory, the secret, one-time login codes, and device tokens that authenticate `/api` (never a cookie), and the client a second `caudra serve` uses to reach the running one (over the state directory's Unix socket, checked by peer uid; TCP on Windows)
+- caudra-serve: The per-user web server behind `caudra serve`: axum on a tokio runtime thread of its own beside the smol agent side, the serve lock and `serve.json` record that keep one server per state directory, the secret, one-time login codes, and device tokens that authenticate `/api` (never a cookie), and the client a second `caudra serve` uses to reach the running one (over the state directory's Unix socket, checked by peer uid; TCP on Windows). Its React frontend lives in `caudra-serve/web` (Vite, Tailwind, shadcn/ui components added with the shadcn CLI into `web/src/components/ui/`, state in the one zustand store `web/src/store.ts`); the `web-ui` feature builds it and embeds `web/dist`, and a build without the feature serves a placeholder page
 - caudra-workcell: Native Workcell adapter, Caudra authorization integration, and tool-result presentation
 - caudra-docs: The user docs as data: pages, section addresses, the model index, the TUI display text, and full-text search. It embeds nothing. The binary embeds `docs/content` and `docs/navigation.json` (`src/docs.rs`, root `build.rs`), installs the `caudra-docs` builtin skill, and hands the same `Library` to caudra-ui for the `/docs` modal
 - caudra-workflow: Durable workflow scripting engine (Rhai behind a `WorkflowEngine` trait), replay journal, and the neutral catalog/run/request types; the session manager, catalog discovery, storage actor, and native `workflow` tool live in `caudra-agent/src/workflow`
@@ -143,7 +143,7 @@ User-authored TOML configs upgrade themselves like `caudra.db` does (`caudra-con
 
 ## Docs
 
-The website is maintained separately and consumes the canonical docs from this repository. Application development, docs generation, and native builds require no JavaScript tooling or website build.
+The website is maintained separately and consumes the canonical docs from this repository. Application development, docs generation, and native builds require no JavaScript tooling or website build. Only the `web-ui` cargo feature needs bun: `caudra-serve/build.rs` then runs `bun install --frozen-lockfile` and `bun run build` in `caudra-serve/web`. `make web` builds and tests the frontend, and `make web-dev` serves it with hot reload against a running debug `caudra serve` (`CAUDRA_SERVE_URL` picks another).
 
 Canonical user docs live in `docs/content/*.md`, with YAML titles/descriptions and shared ordering in `docs/navigation.json`. Native builds and offline docs read these checked-in sources directly and must never depend on network access.
 

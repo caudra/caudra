@@ -603,6 +603,81 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(attribution.AttributionError, "license"):
             attribution.package_licenses(package, self.root, {})
 
+    def npm_package(self, directory, name, version, license=MIT, **fields):
+        directory.mkdir(parents=True)
+        (directory / "package.json").write_text(
+            json.dumps({"name": name, "version": version, "license": "MIT", **fields})
+        )
+        if license is not None:
+            (directory / "LICENSE").write_text(license)
+
+    def web_fixture(self):
+        web = self.root / "web"
+        modules = web / "node_modules"
+        self.npm_package(web, "app", "1.0.0", license=None, dependencies={"lib": "^1"})
+        self.npm_package(
+            modules / "lib",
+            "lib",
+            "1.0.0",
+            dependencies={"helper": "^2"},
+            optionalDependencies={"absent": "^1"},
+            peerDependencies={"peer": "^1"},
+        )
+        self.npm_package(modules / "lib/node_modules/helper", "helper", "2.0.0")
+        self.npm_package(modules / "helper", "helper", "1.0.0")
+        self.npm_package(modules / "peer", "peer", "1.0.0")
+        self.npm_package(
+            modules / "bundler", "bundler", "3.0.0", dependencies={"compiler": "^1"}
+        )
+        self.npm_package(modules / "compiler", "compiler", "1.0.0")
+        (web / "bun.lock").write_text(
+            " ".join(
+                f'"{p}"'
+                for p in (
+                    "lib@1.0.0",
+                    "helper@2.0.0",
+                    "helper@1.0.0",
+                    "peer@1.0.0",
+                    "bundler@3.0.0",
+                    "compiler@1.0.0",
+                )
+            )
+        )
+        return {"web_ui": {"root": "web", "bundled_tools": {"bundler": "fixture"}}}
+
+    def test_web_graph_is_the_dependency_closure_and_bundled_tools_alone(self):
+        policy = self.web_fixture()
+        web = attribution.load_web_graph(self.root, policy)
+        self.assertEqual(
+            [(p["name"], p["version"]) for p in web["packages"]],
+            [("bundler", "3.0.0"), ("helper", "2.0.0"), ("lib", "1.0.0")],
+        )
+        output = self.root / "bundle"
+        manifest = {"files": [], "graphs": [], "packages": []}
+        self.assertEqual(
+            attribution.include_web_ui(output, self.root, web, manifest, policy), []
+        )
+        self.assertEqual(manifest["graphs"][0]["name"], "web-ui")
+        self.assertEqual(
+            {p["selected_license"][0] for p in manifest["packages"]}, {"MIT"}
+        )
+
+    def test_web_graph_refuses_unlocked_and_unlicensed_packages(self):
+        policy = self.web_fixture()
+        (self.root / "web/node_modules/bundler/LICENSE").unlink()
+        web = attribution.load_web_graph(self.root, policy)
+        errors = attribution.include_web_ui(
+            self.root / "bundle",
+            self.root,
+            web,
+            {"files": [], "graphs": [], "packages": []},
+            policy,
+        )
+        self.assertEqual(errors, ["web-ui: bundler@3.0.0: Missing license texts"])
+        (self.root / "web/bun.lock").write_text('"lib@1.0.0"')
+        with self.assertRaisesRegex(attribution.AttributionError, "bun.lock"):
+            attribution.load_web_graph(self.root, policy)
+
     def test_symlink_and_parent_escape_refused(self):
         outside = self.root / "secret"
         outside.write_text(MIT)

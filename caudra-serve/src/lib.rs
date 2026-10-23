@@ -1,10 +1,14 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+#[cfg(feature = "web-ui")]
+mod assets;
 mod auth;
 mod client;
 mod holder;
 mod instance;
+#[cfg(not(feature = "web-ui"))]
+mod placeholder;
 mod routes;
 #[cfg(test)]
 mod test_server;

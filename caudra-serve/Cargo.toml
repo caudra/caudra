@@ -6,6 +6,9 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+web-ui = ["dep:include_dir"]
+
 [dependencies]
 caudra-storage = { workspace = true }
 axum = { workspace = true }
@@ -14,6 +17,7 @@ getrandom = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+include_dir = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

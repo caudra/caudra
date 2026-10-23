@@ -4,39 +4,35 @@ use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
-use axum::response::{Html, Response};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use http::{HeaderValue, StatusCode};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "web-ui")]
+use crate::assets::pages;
 use crate::auth::{
     Auth, DeviceToken, LoginCode, LoginRefusal, require_cli, require_credential,
     require_loopback_host,
 };
+#[cfg(not(feature = "web-ui"))]
+use crate::placeholder::pages;
 use crate::{SIGNED_IN_LINE, print_line};
 
-pub(crate) const PAGE_PATH: &str = "/";
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
 pub(crate) const LOGIN_CODE_PATH: &str = "/api/login-code";
 pub const LOGIN_PATH: &str = "/auth/login";
 /// The field of a login request that carries the code.
 pub const LOGIN_CODE_FIELD: &str = "code";
-const PLACEHOLDER_SCRIPT_PATH: &str = "/placeholder.js";
-const PLACEHOLDER_STYLE_PATH: &str = "/placeholder.css";
-const PLACEHOLDER_PAGE: &str = include_str!("placeholder/index.html");
-const PLACEHOLDER_SCRIPT: &str = include_str!("placeholder/placeholder.js");
-const PLACEHOLDER_STYLE: &str = include_str!("placeholder/placeholder.css");
-const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
-const CSS: &str = "text/css; charset=utf-8";
 const NO_STORE: &str = "no-store";
-const ONLY_OWN_RESOURCES: &str =
+pub(crate) const ONLY_OWN_RESOURCES: &str =
     "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 const NO_SNIFF: &str = "nosniff";
 const NO_REFERRER: &str = "no-referrer";
@@ -86,16 +82,7 @@ pub(crate) fn router(state: AppState) -> Router {
             Arc::clone(&state),
             require_credential,
         ));
-    Router::new()
-        .route(PAGE_PATH, get(Html(PLACEHOLDER_PAGE)))
-        .route(
-            PLACEHOLDER_SCRIPT_PATH,
-            get(([(CONTENT_TYPE, JAVASCRIPT)], PLACEHOLDER_SCRIPT)),
-        )
-        .route(
-            PLACEHOLDER_STYLE_PATH,
-            get(([(CONTENT_TYPE, CSS)], PLACEHOLDER_STYLE)),
-        )
+    pages(Router::new())
         .route(
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
@@ -106,12 +93,20 @@ pub(crate) fn router(state: AppState) -> Router {
         .layer(middleware::from_fn(harden_responses))
 }
 
+/// Caching and the CSP default to the strictest values; only the web UI's
+/// own files set theirs.
 async fn harden_responses(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     for (name, value) in [
         (CACHE_CONTROL, NO_STORE),
         (CONTENT_SECURITY_POLICY, ONLY_OWN_RESOURCES),
+    ] {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
+    for (name, value) in [
         (X_CONTENT_TYPE_OPTIONS, NO_SNIFF),
         (REFERRER_POLICY, NO_REFERRER),
     ] {
@@ -160,15 +155,29 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use http::Method;
+    #[cfg(not(feature = "web-ui"))]
     use test_case::test_case;
 
     use super::*;
+    #[cfg(not(feature = "web-ui"))]
+    use crate::placeholder::SCRIPT_PATH;
+    #[cfg(not(feature = "web-ui"))]
+    use crate::test_server::PAGE_PATH;
     use crate::test_server::TestServer;
 
+    #[test]
+    fn api_responses_are_never_cached_framed_or_sniffed() {
+        assert_hardened(INFO_PATH);
+    }
+
+    #[cfg(not(feature = "web-ui"))]
     #[test_case(PAGE_PATH ; "page")]
-    #[test_case(PLACEHOLDER_SCRIPT_PATH ; "script")]
-    #[test_case(INFO_PATH ; "api_without_a_credential")]
-    fn responses_are_never_cached_framed_or_sniffed(path: &str) {
+    #[test_case(SCRIPT_PATH ; "script")]
+    fn placeholder_is_never_cached_framed_or_sniffed(path: &str) {
+        assert_hardened(path);
+    }
+
+    fn assert_hardened(path: &str) {
         let server = TestServer::start();
 
         let reply = server.send(Method::GET, path, |request| request);
