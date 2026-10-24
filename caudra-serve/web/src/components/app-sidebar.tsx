@@ -8,15 +8,18 @@ import {
   SidebarHeader,
 } from "@/components/ui/sidebar"
 import { serverVersion } from "@/lib/server-status"
-import { useShell } from "@/store"
+import { useApp } from "@/store"
 
+/** Each group would list the open session or its project, so neither says
+ * it is empty while a session is open. */
 const GROUPS = [
   { label: "Projects", empty: "No projects yet." },
   { label: "Sessions", empty: "No sessions yet." },
 ]
 
 export function AppSidebar() {
-  const version = useShell(serverVersion)
+  const version = useApp(serverVersion)
+  const sessionOpen = useApp((state) => state.activeSessionId !== null)
   return (
     <Sidebar>
       <SidebarHeader className="px-4 py-3 text-sm font-semibold">
@@ -27,7 +30,7 @@ export function AppSidebar() {
           <SidebarGroup key={label}>
             <SidebarGroupLabel>{label}</SidebarGroupLabel>
             <SidebarGroupContent className="px-2 text-xs text-muted-foreground">
-              {empty}
+              {!sessionOpen && empty}
             </SidebarGroupContent>
           </SidebarGroup>
         ))}

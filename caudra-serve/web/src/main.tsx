@@ -1,11 +1,14 @@
+import "@/lib/zod-jitless"
 import { setNonce } from "get-nonce"
 import { StrictMode } from "react"
 import { createRoot } from "react-dom/client"
 
 import "./index.css"
 import { App } from "@/App"
+import { openAcpSocket, socketUrl } from "@/acp/socket"
+import { locationRoute } from "@/lib/session-route"
 import { takeLoginCode } from "@/lib/login-link"
-import { createShellStore, ShellContext } from "@/store"
+import { createAppStore, StoreContext } from "@/store"
 
 const styleNonce = document.querySelector<HTMLMetaElement>(
   'meta[property="csp-nonce"]'
@@ -14,19 +17,27 @@ if (styleNonce) {
   setNonce(styleNonce)
 }
 
-const shell = createShellStore(
-  (path, init) => fetch(path, init),
-  localStorage
-)
-const redeem = () => void shell.getState().connect(takeLoginCode())
+const store = createAppStore({
+  fetch: (path, init) => fetch(path, init),
+  storage: localStorage,
+  openSocket: (ticket) => openAcpSocket(socketUrl(location), ticket),
+  route: locationRoute(),
+  schedule: (flush) => requestAnimationFrame(flush),
+  newPromptId: () => crypto.randomUUID(),
+  setTimeout: (run, ms) => {
+    const timer = setTimeout(run, ms)
+    return () => clearTimeout(timer)
+  },
+})
+const redeem = () => void store.getState().connect(takeLoginCode())
 addEventListener("hashchange", redeem)
 redeem()
-shell.getState().watch()
+store.getState().watch()
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <ShellContext.Provider value={shell}>
+    <StoreContext.Provider value={store}>
       <App />
-    </ShellContext.Provider>
+    </StoreContext.Provider>
   </StrictMode>
 )

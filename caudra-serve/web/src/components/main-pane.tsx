@@ -1,13 +1,26 @@
+import { ChatPane } from "@/chat/chat-pane"
 import { ServerText } from "@/components/server-text"
 import { serverSummary } from "@/lib/server-status"
-import { useShell } from "@/store"
+import { useApp } from "@/store"
 
 const SIGN_IN = "Run `caudra serve` and open the link it prints to sign in."
 
 export function MainPane() {
-  const connection = useShell((state) => state.connection)
-  const summary = useShell(serverSummary)
-  const refusal = useShell((state) => state.refusal)
+  const connection = useApp((state) => state.connection)
+  const summary = useApp(serverSummary)
+  const refusal = useApp((state) => state.refusal)
+  if (connection === "online") {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {refusal && (
+          <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground">
+            <ServerText message={refusal} /> You are still signed in.
+          </p>
+        )}
+        <ChatPane intro={summary && <p data-testid="server-summary">{summary}</p>} />
+      </div>
+    )
+  }
   return (
     <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm">
       {connection === "signed-out" && (
@@ -16,16 +29,6 @@ export function MainPane() {
         </p>
       )}
       {summary && <p data-testid="server-summary">{summary}</p>}
-      {connection === "online" && (
-        <>
-          <p className="text-muted-foreground">Sessions will open here.</p>
-          {refusal && (
-            <p role="status" className="text-muted-foreground">
-              <ServerText message={refusal} /> You are still signed in.
-            </p>
-          )}
-        </>
-      )}
     </div>
   )
 }

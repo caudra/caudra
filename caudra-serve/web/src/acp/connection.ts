@@ -1,0 +1,142 @@
+import {
+  client,
+  PROTOCOL_VERSION,
+  type ClientContext,
+  type CreateElicitationResponse,
+  type ElicitationFormMode,
+  type ElicitationSessionScope,
+  type InitializeResponse,
+  type ListSessionsResponse,
+  type LoadSessionResponse,
+  type NewSessionResponse,
+  type PromptResponse,
+  type RequestPermissionResponse,
+  type SessionConfigOption,
+  type SessionNotification,
+} from "@agentclientprotocol/sdk"
+
+import {
+  resolvedRequest,
+  subagentReport,
+  turnNotice,
+  type SubagentReport,
+  type TurnNotice,
+} from "@/acp/meta"
+import type { AcpSocket } from "@/acp/socket"
+import {
+  CHILD_WORK_METHODS,
+  CLIENT_CAPABILITIES,
+  REQUEST_RESOLVED,
+  STEER_DELIVERY,
+  TURN_ENDED,
+  TURN_STARTED,
+} from "@/acp/wire"
+import type { Ask, RequestId } from "@/chat/types"
+
+const CLIENT_NAME = "caudra-web"
+const CLIENT_TITLE = "Caudra web"
+const CLIENT_VERSION = "0"
+
+/** What the agent tells the page, each call one frame in arrival order. */
+export interface AcpEvents {
+  update: (notification: SessionNotification) => void
+  /** Settles with the person's answer. `signal` aborts when the agent
+   * withdraws the question. */
+  ask: (sessionId: string, ask: Ask, signal: AbortSignal) => Promise<AskAnswer>
+  turnStarted: (notice: TurnNotice) => void
+  turnEnded: (notice: TurnNotice) => void
+  resolved: (requestId: RequestId) => void
+  subagent: (report: SubagentReport) => void
+}
+
+export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
+
+/** The requests the chat sends over one socket. */
+export interface AcpChannel {
+  initialize: () => Promise<InitializeResponse>
+  newSession: (cwd: string) => Promise<NewSessionResponse>
+  loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
+  listSessions: (cursor?: string) => Promise<ListSessionsResponse>
+  prompt: (sessionId: string, promptId: string, text: string, steer: boolean) => Promise<PromptResponse>
+  cancel: (sessionId: string) => Promise<void>
+  setConfigOption: (
+    sessionId: string,
+    configId: string,
+    value: string
+  ) => Promise<{ configOptions: SessionConfigOption[] }>
+  closed: Promise<void>
+  close: () => void
+}
+
+function identity(params: unknown): unknown {
+  return params
+}
+
+export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
+  const app = client({ name: CLIENT_NAME })
+    .onNotification("session/update", ({ params }) => events.update(params))
+    .onRequest("session/request_permission", ({ params, requestId, signal }) =>
+      events.ask(
+        params.sessionId,
+        { kind: "permission", requestId, toolCall: params.toolCall, options: params.options },
+        signal
+      ) as Promise<RequestPermissionResponse>
+    )
+    .onRequest("elicitation/create", ({ params, requestId, signal }) => {
+      if (params.mode !== "form" || !("sessionId" in params)) {
+        return { action: "cancel" }
+      }
+      const form = params as ElicitationFormMode & ElicitationSessionScope & { message: string }
+      return events.ask(
+        form.sessionId,
+        { kind: "form", requestId, message: form.message, schema: form.requestedSchema },
+        signal
+      ) as Promise<CreateElicitationResponse>
+    })
+    .onNotification(TURN_STARTED, identity, ({ params }) => {
+      const notice = turnNotice(params)
+      if (notice) events.turnStarted(notice)
+    })
+    .onNotification(TURN_ENDED, identity, ({ params }) => {
+      const notice = turnNotice(params)
+      if (notice) events.turnEnded(notice)
+    })
+    .onNotification(REQUEST_RESOLVED, identity, ({ params }) => {
+      const requestId = resolvedRequest(params)
+      if (requestId !== null) events.resolved(requestId)
+    })
+  for (const method of CHILD_WORK_METHODS) {
+    app.onNotification(method, identity, ({ params }) => {
+      const report = subagentReport(params)
+      if (report) events.subagent(report)
+    })
+  }
+  const connection = app.connect(socket.stream)
+  const agent: ClientContext = connection.agent
+  return {
+    initialize: () =>
+      agent.request("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: CLIENT_CAPABILITIES,
+        clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
+      }),
+    newSession: (cwd) => agent.request("session/new", { cwd, mcpServers: [] }),
+    loadSession: (sessionId, cwd) =>
+      agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
+    listSessions: (cursor) => agent.request("session/list", cursor === undefined ? {} : { cursor }),
+    prompt: (sessionId, promptId, text, steer) =>
+      agent.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text }],
+        _meta: steer ? { promptId, caudra: { delivery: STEER_DELIVERY } } : { promptId },
+      }),
+    cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),
+    setConfigOption: (sessionId, configId, value) =>
+      agent.request("session/set_config_option", { sessionId, configId, value }),
+    closed: socket.closed,
+    close: () => {
+      connection.close()
+      socket.close()
+    },
+  }
+}

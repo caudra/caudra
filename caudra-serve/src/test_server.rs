@@ -4,10 +4,13 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::os::unix::net::UnixListener;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
+use futures_lite::future;
+use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{HeaderMap, Method, StatusCode};
 use reqwest::{Client, RequestBuilder};
 use serde_json::json;
@@ -15,10 +18,14 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
+use crate::acp_socket::{SOCKET_LIMITS, SocketLimits};
 use crate::auth::{LOGIN_FRAGMENT, Secret};
 use crate::instance::ServerUrl;
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
-use crate::{Limits, SERVE_LIMITS, ServeRecord, Server, VERSION};
+use crate::{
+    AcpConnector, AcpInput, AcpOutput, AcpStopError, Limits, SERVE_LIMITS, ServeRecord, Server,
+    VERSION,
+};
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
@@ -49,9 +56,17 @@ impl TestServer {
     }
 
     pub(crate) fn start_with(limits: Limits) -> Self {
+        Self::start_serving(limits, SOCKET_LIMITS, echo())
+    }
+
+    pub(crate) fn start_serving(
+        limits: Limits,
+        socket_limits: SocketLimits,
+        acp: Arc<dyn AcpConnector>,
+    ) -> Self {
         let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         Self {
-            server: Server::start(any_port, None, limits).unwrap(),
+            server: Server::start(any_port, None, limits, socket_limits, acp).unwrap(),
             client: Client::builder()
                 .no_proxy()
                 .timeout(CLIENT_TIMEOUT)
@@ -92,6 +107,46 @@ impl TestServer {
             request.json(&json!({ LOGIN_CODE_FIELD: code }))
         })
     }
+}
+
+/// Stands in for the ACP host: writes each line it reads back twice in one
+/// write, as the host batches frames, and reports each client whose input
+/// ended.
+pub(crate) struct Echo {
+    detached: Sender<()>,
+}
+
+impl Echo {
+    pub(crate) fn new() -> (Arc<Self>, Receiver<()>) {
+        let (detached, detaches) = mpsc::channel();
+        (Arc::new(Self { detached }), detaches)
+    }
+}
+
+impl AcpConnector for Echo {
+    fn connect(&self, mut input: AcpInput, mut output: AcpOutput) {
+        let detached = self.detached.clone();
+        thread::spawn(move || {
+            future::block_on(async {
+                let mut line = String::new();
+                while input.read_line(&mut line).await.is_ok_and(|read| read > 0) {
+                    if output.write_all(line.repeat(2).as_bytes()).await.is_err() {
+                        break;
+                    }
+                    line.clear();
+                }
+            });
+            let _ = detached.send(());
+        });
+    }
+
+    fn shutdown(&self) -> Result<(), AcpStopError> {
+        Ok(())
+    }
+}
+
+pub(crate) fn echo() -> Arc<dyn AcpConnector> {
+    Echo::new().0
 }
 
 /// An HTTP/1.1 response with `status_and_headers` after the version and

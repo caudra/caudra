@@ -2,7 +2,7 @@ import { afterEach, expect, jest, test } from "bun:test"
 
 import { serverSummary, serverVersion } from "@/lib/server-status"
 import {
-  createShellStore,
+  createAppStore,
   DEVICE_TOKEN,
   INFO_PATH,
   LOGIN_PATH,
@@ -10,6 +10,7 @@ import {
   UNAUTHORIZED,
   type Fetch,
   type ServerInfo,
+  type TokenStorage,
 } from "@/store"
 
 const INFO: ServerInfo = {
@@ -43,6 +44,19 @@ function server() {
     return Response.json(INFO, { status: state.status })
   }
   return { state, fetch }
+}
+
+/** The shell alone: no session is open, so the chat never connects. */
+function createShellStore(fetch: Fetch, storage: TokenStorage) {
+  return createAppStore({
+    fetch,
+    storage,
+    openSocket: () => Promise.reject(new Error("no socket in a shell test")),
+    route: { read: () => null, write: () => {} },
+    schedule: (flush) => flush(),
+    newPromptId: () => "",
+    setTimeout: () => () => undefined,
+  })
 }
 
 function storage(token: string | null) {

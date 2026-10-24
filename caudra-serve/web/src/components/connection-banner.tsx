@@ -1,10 +1,10 @@
 import { UnplugIcon } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { useShell } from "@/store"
+import { useApp } from "@/store"
 
 export function ConnectionBanner() {
-  const unreachable = useShell((state) => state.connection === "unreachable")
+  const unreachable = useApp((state) => state.connection === "unreachable")
   if (!unreachable) {
     return null
   }

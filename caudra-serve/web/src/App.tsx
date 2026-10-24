@@ -11,9 +11,9 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 export function App() {
   return (
     <TooltipProvider>
-      <SidebarProvider>
+      <SidebarProvider className="h-svh">
         <AppSidebar />
-        <SidebarInset>
+        <SidebarInset className="min-h-0">
           <header className="flex h-12 shrink-0 items-center gap-2 border-b px-3">
             <SidebarTrigger />
             <h1 className="text-sm font-medium">Caudra</h1>

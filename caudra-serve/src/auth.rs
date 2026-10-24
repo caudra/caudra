@@ -39,6 +39,8 @@ pub const LOCALHOST: &str = "localhost";
 /// What precedes the login code in the URL a person opens.
 pub const LOGIN_FRAGMENT: &str = "/#code=";
 const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// A page asks for a ticket right before it opens its socket.
+pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
 
 type Fingerprint = [u8; SHA256_BYTES];
 
@@ -131,6 +133,18 @@ impl fmt::Debug for LoginCode {
 #[serde(transparent)]
 pub(crate) struct DeviceToken(String);
 
+/// Opens one WebSocket, once, within [`TICKET_LIFETIME`] of being minted,
+/// because a browser cannot send a bearer token when it opens one.
+#[derive(Serialize)]
+#[serde(transparent)]
+pub(crate) struct Ticket(String);
+
+impl fmt::Debug for Ticket {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Ticket(..)")
+    }
+}
+
 /// Random codes that each work once before they expire, kept only as
 /// fingerprints.
 struct OneTimeCodes {
@@ -164,6 +178,7 @@ impl OneTimeCodes {
 struct SignIn {
     login_codes: OneTimeCodes,
     devices: HashSet<Fingerprint>,
+    tickets: OneTimeCodes,
 }
 
 /// Who sent a request to `/api`. A browser may read, but only the command
@@ -205,6 +220,7 @@ impl Auth {
             sign_in: Mutex::new(SignIn {
                 login_codes: OneTimeCodes::new(LOGIN_CODE_LIFETIME),
                 devices: HashSet::new(),
+                tickets: OneTimeCodes::new(TICKET_LIFETIME),
             }),
         }
     }
@@ -229,6 +245,14 @@ impl Auth {
         })?;
         sign_in.devices.insert(fingerprint(&token));
         Ok(DeviceToken(token))
+    }
+
+    pub(crate) fn mint_ticket(&self, now: Instant) -> Result<Ticket, ServeError> {
+        self.sign_in().tickets.mint(now).map(Ticket)
+    }
+
+    pub(crate) fn redeem_ticket(&self, ticket: &str, now: Instant) -> bool {
+        self.sign_in().tickets.redeem(ticket, now)
     }
 
     fn principal(&self, headers: &HeaderMap) -> Option<Principal> {
@@ -468,6 +492,36 @@ mod tests {
         let code = auth.mint_login_code(minted).unwrap();
 
         assert_eq!(auth.redeem(&code.0, minted + age).is_ok(), admitted);
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(TICKET_LIFETIME, false ; "expired")]
+    fn ticket_works_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let ticket = auth.mint_ticket(minted).unwrap();
+
+        assert_eq!(auth.redeem_ticket(&ticket.0, minted + age), admitted);
+    }
+
+    #[test]
+    fn ticket_works_once() {
+        let now = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let ticket = auth.mint_ticket(now).unwrap();
+
+        assert!(auth.redeem_ticket(&ticket.0, now));
+        assert!(!auth.redeem_ticket(&ticket.0, now));
+    }
+
+    #[test]
+    fn login_code_is_never_a_ticket() {
+        let now = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let code = auth.mint_login_code(now).unwrap();
+
+        assert!(!auth.redeem_ticket(&code.0, now));
     }
 
     #[test]

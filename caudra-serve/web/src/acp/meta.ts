@@ -1,0 +1,109 @@
+/**
+ * Caudra's own fields: `_meta.caudra` on updates and responses, and the
+ * params of its `_caudra/*` notifications. Which fields to read follows
+ * Orca's Caudra dialect; anything malformed reads as absent.
+ */
+
+type Json = Record<string, unknown>
+
+export interface CaudraMeta {
+  promptId: string | null
+  toolName: string | null
+  subagentId: string | null
+}
+
+function record(value: unknown): Json | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Json)
+    : null
+}
+
+function text(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null
+}
+
+function count(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null
+}
+
+export function caudraMeta(meta: unknown): CaudraMeta {
+  const caudra = record(record(meta)?.caudra)
+  return {
+    promptId: text(caudra?.promptId),
+    toolName: text(caudra?.toolName),
+    subagentId: text(caudra?.subagentId),
+  }
+}
+
+export interface TurnNotice {
+  sessionId: string
+  promptId: string | null
+  stopReason: string | null
+  error: string | null
+}
+
+export function turnNotice(params: unknown): TurnNotice | null {
+  const notice = record(params)
+  const sessionId = text(notice?.sessionId)
+  if (sessionId === null) {
+    return null
+  }
+  const error = notice?.error
+  return {
+    sessionId,
+    promptId: text(notice?.promptId),
+    stopReason: text(notice?.stopReason),
+    error: text(error) ?? text(record(error)?.message),
+  }
+}
+
+export function resolvedRequest(params: unknown): string | number | null {
+  const id = record(params)?.requestId
+  return typeof id === "string" || typeof id === "number" ? id : null
+}
+
+export type SubagentState = "working" | "completed" | "failed" | "stopped"
+
+const FINISHED_STATES: ReadonlyMap<string, SubagentState> = new Map([
+  ["completed", "completed"],
+  ["failed", "failed"],
+  ["cancelled", "stopped"],
+])
+
+/** One `_caudra/subagent/*` notification, as a change to its row. */
+export interface SubagentReport {
+  sessionId: string
+  subagentId: string
+  label?: string
+  promptId?: string
+  state?: SubagentState
+  tokens?: number
+  activity?: string
+  error?: string
+}
+
+export function subagentReport(params: unknown): SubagentReport | null {
+  const report = record(params)
+  const sessionId = text(report?.sessionId)
+  const subagentId = text(report?.subagentId)
+  if (sessionId === null || subagentId === null) {
+    return null
+  }
+  const fields: SubagentReport = { sessionId, subagentId }
+  const label = text(report?.description)
+  const promptId = text(report?.parentPromptId)
+  const status = text(report?.status)
+  const state = status === null ? undefined : FINISHED_STATES.get(status)
+  const tokens = count(report?.tokensUsed)
+  const activity = text(report?.activity)
+  const error = text(report?.error)
+  return {
+    ...fields,
+    ...(label === null ? {} : { label }),
+    ...(promptId === null ? {} : { promptId }),
+    ...(state === undefined ? {} : { state }),
+    ...(tokens === null ? {} : { tokens }),
+    ...(activity === null ? {} : { activity }),
+    ...(error === null ? {} : { error }),
+  }
+}

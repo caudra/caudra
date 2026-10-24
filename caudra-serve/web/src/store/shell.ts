@@ -1,6 +1,6 @@
-import { createContext, useContext } from "react"
-import { useStore } from "zustand"
-import { createStore, type StoreApi } from "zustand/vanilla"
+import type { StateCreator } from "zustand/vanilla"
+
+import type { AppState } from "@/store"
 
 export const DEVICE_TOKEN = "caudra-device-token"
 export const INFO_PATH = "/api/info"
@@ -32,10 +32,11 @@ export interface ShellState {
 
 type Outcome = Pick<ShellState, "connection"> & Partial<Pick<ShellState, "info">>
 
-export type ShellStore = StoreApi<ShellState>
-
-export function createShellStore(fetch: Fetch, storage: TokenStorage): ShellStore {
-  return createStore<ShellState>()((set, get) => {
+export function createShellSlice(
+  fetch: Fetch,
+  storage: TokenStorage
+): StateCreator<AppState, [], [], ShellState> {
+  return (set, get) => {
     let latest = 0
     let watching = false
     let timer: ReturnType<typeof setInterval> | null = null
@@ -141,15 +142,5 @@ export function createShellStore(fetch: Fetch, storage: TokenStorage): ShellStor
         }
       },
     }
-  })
-}
-
-export const ShellContext = createContext<ShellStore | null>(null)
-
-export function useShell<T>(select: (state: ShellState) => T): T {
-  const store = useContext(ShellContext)
-  if (store === null) {
-    throw new Error("useShell needs a ShellContext provider")
   }
-  return useStore(store, select)
 }

@@ -3,6 +3,7 @@ use std::fs::{self, OpenOptions};
 #[cfg(unix)]
 use std::fs::{DirBuilder, File, Metadata};
 use std::io::{self, Read};
+use std::mem;
 #[cfg(unix)]
 use std::mem::offset_of;
 use std::net::SocketAddr;
@@ -12,6 +13,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -24,9 +26,10 @@ use rustix::io::Errno;
 use rustix::process::geteuid;
 use serde::{Deserialize, Serialize};
 
+use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
-use crate::{SERVE_LIMITS, ServeError, Server, VERSION};
+use crate::{AcpConnector, SERVE_LIMITS, ServeError, Server, VERSION};
 
 pub const RECORD_FILE: &str = "serve.json";
 const RECORD_MODE: u32 = 0o600;
@@ -193,8 +196,8 @@ impl Instance {
     /// Listens on `addr` and publishes where. The server withdraws the record
     /// before it stops listening, so the record never names a port another
     /// process could take, and lets go of the claim once it has stopped.
-    pub fn serve(self, addr: SocketAddr) -> Result<Server, ServeError> {
-        Server::start(addr, Some(self), SERVE_LIMITS)
+    pub fn serve(self, addr: SocketAddr, acp: Arc<dyn AcpConnector>) -> Result<Server, ServeError> {
+        Server::start(addr, Some(self), SERVE_LIMITS, SOCKET_LIMITS, acp)
     }
 
     /// A record left while nobody holds the lock is from a server that died,
@@ -261,6 +264,13 @@ impl Instance {
         })?;
         atomic_write_permissions(&self.record_path, &json, RECORD_MODE)?;
         Ok(())
+    }
+
+    /// Keeps the lock for as long as the process lives, for a stop that left
+    /// sessions running: no server may start beside them, and the OS lets go
+    /// of the lock once the process, every thread in it, is gone.
+    pub(crate) fn hold_until_exit(self) {
+        mem::forget(self);
     }
 
     pub(crate) fn withdraw(&self) {
@@ -488,16 +498,19 @@ mod tests {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(unix)]
     use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Receiver, Sender};
 
     use http::StatusCode;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::LOGIN_FRAGMENT;
     #[cfg(unix)]
     use crate::Limits;
-    use crate::test_server::{answer_always, answer_once, closed, raw_reply};
+    use crate::acp_socket::SocketLimits;
+    use crate::test_server::{answer_always, answer_once, closed, echo, raw_reply};
+    use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, LOGIN_FRAGMENT};
 
     const ANY_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     const SHORT_BUDGET: Duration = Duration::from_millis(200);
@@ -507,6 +520,13 @@ mod tests {
     const ALREADY_SERVED: &str = "the state directory was served already";
     const SECOND_CLAIMANT_WON: &str = "a second claimant won while the first held the lock";
     const NOT_WHAT_THE_SUCCESSOR_LEFT: &str = "the claim ended other than the successor left it";
+    const SESSIONS_STILL_STOPPING: &str = "a claimant won while the sessions were still stopping";
+    const SESSIONS_LEFT_RUNNING: &str = "a claimant won while sessions that did not stop ran on";
+    const STOP_HUNG: &str = "the server's stop never ended";
+    const STOP_REFUSED: &str = "a session would not stop";
+    /// Long enough for a stop that returns at once, far too short for one
+    /// that waits to be let finish.
+    const TINY_DEADLINE: Duration = Duration::from_millis(50);
     const UNAUTHORIZED: &str = "401 Unauthorized";
     const REDIRECT: &str = "307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/api/login-code";
     const JSON_OK: &str = "200 OK\r\ncontent-type: application/json";
@@ -635,7 +655,7 @@ mod tests {
     #[test]
     fn second_claimant_gets_a_login_link_from_the_holder() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
 
         let running = running(&state_dir);
 
@@ -662,7 +682,14 @@ mod tests {
             lifetime: HELD_FOR,
             connections: PORT_SLOTS,
         };
-        let server = Server::start(ANY_PORT, Some(won(&state_dir)), limits).unwrap();
+        let server = Server::start(
+            ANY_PORT,
+            Some(won(&state_dir)),
+            limits,
+            SOCKET_LIMITS,
+            echo(),
+        )
+        .unwrap();
         let _held: Vec<TcpStream> = (0..=PORT_SLOTS)
             .map(|_| TcpStream::connect(server.url().addr()).unwrap())
             .collect();
@@ -674,7 +701,7 @@ mod tests {
     #[test]
     fn socket_sits_where_only_its_owner_may_enter() {
         let (_temp, state_dir) = state_dir();
-        let _server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let _server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
         let socket = recorded(&state_dir).unwrap().socket;
 
         let directory = fs::symlink_metadata(socket.parent().unwrap()).unwrap();
@@ -692,7 +719,7 @@ mod tests {
     fn state_directory_others_may_enter_is_served() {
         let (_temp, state_dir) = state_dir();
         set_mode(state_dir.persistent_path(), OTHERS_MAY_ENTER);
-        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
     }
@@ -772,7 +799,10 @@ mod tests {
         let blocked_before = entry(&blocked).unwrap();
         let elsewhere_before = entry(&socket_elsewhere);
 
-        let error = won(&state_dir).serve(ANY_PORT).err().expect(SERVED_ANYWAY);
+        let error = won(&state_dir)
+            .serve(ANY_PORT, echo())
+            .err()
+            .expect(SERVED_ANYWAY);
 
         assert!(
             matches!(&error, ServeError::SocketInTheWay { path } if *path == blocked),
@@ -793,7 +823,10 @@ mod tests {
         private_directory(&directory);
         set_mode(&directory, OWNER_MAY_ONLY_LIST);
 
-        let error = won(&state_dir).serve(ANY_PORT).err().expect(SERVED_ANYWAY);
+        let error = won(&state_dir)
+            .serve(ANY_PORT, echo())
+            .err()
+            .expect(SERVED_ANYWAY);
 
         assert!(
             matches!(
@@ -813,7 +846,10 @@ mod tests {
         private_directory(&long);
         let state_dir = StateDir::from_path(long);
 
-        let error = won(&state_dir).serve(ANY_PORT).err().expect(SERVED_ANYWAY);
+        let error = won(&state_dir)
+            .serve(ANY_PORT, echo())
+            .err()
+            .expect(SERVED_ANYWAY);
 
         assert!(
             matches!(
@@ -836,7 +872,7 @@ mod tests {
         let linked_home = temp.path().join(LINKED_HOME);
         symlink(&home, &linked_home).unwrap();
         let state_dir = StateDir::from_path(linked_home.join(STATE_DIRECTORY));
-        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
     }
@@ -853,7 +889,7 @@ mod tests {
 
         let instance = won(&state_dir);
         assert!(recorded(&state_dir).is_none());
-        let server = instance.serve(ANY_PORT).unwrap();
+        let server = instance.serve(ANY_PORT, echo()).unwrap();
 
         let running = running(&state_dir);
         assert_eq!(running.record.pid, process::id());
@@ -875,7 +911,7 @@ mod tests {
     #[test]
     fn stopped_server_withdraws_its_record_and_lets_go() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
 
         drop(server);
 
@@ -888,7 +924,7 @@ mod tests {
     #[test]
     fn record_is_gone_before_the_port_closes() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
         let record = recorded(&state_dir).unwrap();
         let addr = record.url.addr();
 
@@ -901,7 +937,7 @@ mod tests {
         assert!(recorded(&state_dir).is_none());
         #[cfg(unix)]
         assert!(!record.socket.exists());
-        server.wait();
+        server.wait().unwrap();
     }
 
     #[test]
@@ -925,7 +961,7 @@ mod tests {
         let lock = try_serve_lock(&state_dir).unwrap().unwrap();
         let (fake, asked) = answer_once(reply);
         write_record(&state_dir, &fake.record(process::id()));
-        let server = won(&served).serve(ANY_PORT).unwrap();
+        let server = won(&served).serve(ANY_PORT, echo()).unwrap();
 
         let claim = thread::scope(|scope| {
             let claimant = scope.spawn(|| Instance::claim(&state_dir, LONG_BUDGET));
@@ -1048,12 +1084,122 @@ mod tests {
     #[test]
     fn replace_serves_once_the_running_server_stops() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT).unwrap();
+        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
         let running = recorded(&state_dir).unwrap();
 
         let _successor = Instance::replace(&state_dir, &running, LONG_BUDGET).unwrap();
 
-        server.wait();
+        server.wait().unwrap();
         assert!(recorded(&state_dir).is_none());
+    }
+
+    /// Stands in for a host whose sessions take a while to stop: its stop
+    /// says it began, then waits to be let finish.
+    struct Stalling {
+        began: Sender<()>,
+        finish: Mutex<Receiver<()>>,
+    }
+
+    impl AcpConnector for Stalling {
+        fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
+
+        fn shutdown(&self) -> Result<(), AcpStopError> {
+            self.began.send(())?;
+            self.finish.lock().unwrap().recv()?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn claim_is_held_until_the_sessions_stopped() {
+        let (_temp, state_dir) = state_dir();
+        let (began, stopping) = mpsc::channel();
+        let (finish, finishing) = mpsc::channel();
+        let host = Arc::new(Stalling {
+            began,
+            finish: Mutex::new(finishing),
+        });
+        let server = won(&state_dir).serve(ANY_PORT, host).unwrap();
+        let stopped = thread::spawn(move || drop(server));
+
+        stopping.recv_timeout(LONG_BUDGET).unwrap();
+        let claimed_while_stopping = Instance::try_claim(&state_dir).unwrap().is_some();
+        finish.send(()).unwrap();
+        stopped.join().unwrap();
+
+        assert!(!claimed_while_stopping, "{SESSIONS_STILL_STOPPING}");
+        assert!(recorded(&state_dir).is_none());
+        won(&state_dir);
+    }
+
+    /// Stands in for a host whose sessions do not stop.
+    struct Refusing;
+
+    impl AcpConnector for Refusing {
+        fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
+
+        fn shutdown(&self) -> Result<(), AcpStopError> {
+            Err(STOP_REFUSED.into())
+        }
+    }
+
+    /// Asks `server` to stop and waits for it, failing rather than blocking
+    /// when its stop never ends.
+    fn stop_within(server: Server) -> Result<(), ServeError> {
+        server.stop.cancel();
+        let (stopped, stopping) = mpsc::channel();
+        thread::spawn(move || stopped.send(server.wait()));
+        stopping.recv_timeout(LONG_BUDGET).expect(STOP_HUNG)
+    }
+
+    #[test]
+    fn failed_stop_keeps_the_claim_while_the_process_lives() {
+        let (_temp, state_dir) = state_dir();
+        let server = won(&state_dir).serve(ANY_PORT, Arc::new(Refusing)).unwrap();
+
+        let stopped = stop_within(server);
+
+        assert!(
+            matches!(&stopped, Err(ServeError::AcpStop(error)) if error.to_string() == STOP_REFUSED),
+            "{stopped:?}"
+        );
+        assert!(
+            Instance::try_claim(&state_dir).unwrap().is_none(),
+            "{SESSIONS_LEFT_RUNNING}"
+        );
+        assert!(recorded(&state_dir).is_none());
+    }
+
+    #[test]
+    fn stop_past_its_deadline_keeps_the_claim_while_the_process_lives() {
+        let (_temp, state_dir) = state_dir();
+        let (began, _stopping) = mpsc::channel();
+        let (finish, finishing) = mpsc::channel();
+        let host = Arc::new(Stalling {
+            began,
+            finish: Mutex::new(finishing),
+        });
+        let socket_limits = SocketLimits {
+            stop_deadline: TINY_DEADLINE,
+            ..SOCKET_LIMITS
+        };
+        let server = Server::start(
+            ANY_PORT,
+            Some(won(&state_dir)),
+            SERVE_LIMITS,
+            socket_limits,
+            host,
+        )
+        .unwrap();
+
+        let stopped = stop_within(server);
+        let claimed_after = Instance::try_claim(&state_dir).unwrap().is_some();
+        finish.send(()).unwrap();
+
+        assert!(
+            matches!(stopped, Err(ServeError::AcpStopTimedOut { deadline }) if deadline == TINY_DEADLINE),
+            "{stopped:?}"
+        );
+        assert!(!claimed_after, "{SESSIONS_LEFT_RUNNING}");
     }
 }

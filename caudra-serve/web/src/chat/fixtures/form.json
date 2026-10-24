@@ -1,0 +1,98 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1002,
+  "method": "elicitation/create",
+  "params": {
+    "mode": "form",
+    "sessionId": "CgK3cLHyhgY3m6T8Tjx34",
+    "toolCallId": "call_1792752888555",
+    "requestedSchema": {
+      "type": "object",
+      "properties": {
+        "branch": {
+          "type": "string",
+          "title": "Branch",
+          "minLength": 1
+        },
+        "confirm": {
+          "type": "boolean",
+          "title": "Confirm",
+          "default": true
+        },
+        "count": {
+          "type": "integer",
+          "title": "Count",
+          "minimum": 1,
+          "maximum": 9,
+          "default": 3
+        },
+        "env": {
+          "type": "string",
+          "title": "Environment",
+          "oneOf": [
+            {
+              "const": "prod",
+              "title": "Production"
+            },
+            {
+              "const": "dev",
+              "title": "Development"
+            }
+          ]
+        },
+        "labels": {
+          "type": "array",
+          "title": "Labels",
+          "items": {
+            "anyOf": [
+              {
+                "const": "x",
+                "title": "Ex"
+              },
+              {
+                "const": "y",
+                "title": "Why"
+              }
+            ]
+          }
+        },
+        "ratio": {
+          "type": "number",
+          "title": "Ratio",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "region": {
+          "type": "string",
+          "title": "Region",
+          "default": "eu",
+          "enum": [
+            "eu",
+            "us"
+          ]
+        },
+        "tags": {
+          "type": "array",
+          "title": "Tags",
+          "items": {
+            "type": "string",
+            "enum": [
+              "a",
+              "b",
+              "c"
+            ]
+          },
+          "default": [
+            "a"
+          ]
+        }
+      },
+      "required": [
+        "branch",
+        "count",
+        "env"
+      ]
+    },
+    "message": "Fill the deployment form"
+  }
+}

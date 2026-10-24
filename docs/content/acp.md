@@ -176,6 +176,8 @@ Tool permission prompts arrive as `session/request_permission`. "Allow exact cal
 
 The `question` tool becomes a native form in an editor that supports ACP form elicitation. An editor without it that sets `clientCapabilities._meta["caudra/questionsViaPermission"]: true` gets a question with a single choice list as a `session/request_permission` instead, with the tool call id `interaction_<call id>` and one option per answer, `answer_0`, `answer_1`, and so on. The `openmausbot` client gets this too, matched by its `clientInfo.name`, because it used this convention before the flag existed. If the client supports neither, the tool is dropped and the model asks in plain text. URL-mode MCP elicitations send `elicitation/complete` when they finish.
 
+When several connections share sessions, as in `caudra serve`, a session keeps the client capabilities of the connection that opened it. Which updates it sends and which questions its agent may ask stay the same as other connections attach and leave. A permission prompt or question goes to every attached connection that advertised it can show one, including a connection that attaches while it is open. The first answer settles it, and the other connections get `_caudra/request/resolved`.
+
 ## Subagents and background tasks
 
 Subagents and background shell commands work as they do in the TUI, so the `auto` and `async` [execution policies](/docs/sessions/#background-tasks) can move them to the background. Workflows are not available over ACP. Cancelling a turn cancels its subagents and stops the session's background work. Closing a session stops both too.
@@ -205,6 +207,11 @@ Caudra advertises `agentCapabilities._meta.caudra.childWork: true`. An editor th
 | `_caudra/task/completed` | Notification | `sessionId`, `taskId`, `state` (such as `succeeded`, `failed`, or `cancelled`), `exitCode`, `signal`, `output`, `truncated`, `outputTotalBytes` |
 | `_caudra/subagent/cancel` | Request | `sessionId`, `subagentId`. Cancels that subagent and answers `{"outcome": "stopped"}`. |
 | `_caudra/task/kill` | Request | `sessionId`, `taskId`. Stops that background shell command and answers `{"outcome": "stopped"}` once it has stopped. |
+| `_caudra/turn/started` | Notification | `sessionId`, `promptId`. Sent to every connection attached to the session except the one whose prompt started the turn. A connection that attaches mid-turn gets it on attach. |
+| `_caudra/turn/ended` | Notification | `sessionId`, `promptId`, and either `stopReason` or `error` (an ACP error object), as the prompt was answered. Sent to every connection told the turn started. |
+| `_caudra/request/resolved` | Notification | `requestId`. Another connection answered a permission prompt or question this one was asked too, so this one should clear it. |
+
+The `turn` and `request` notifications matter only when several connections share sessions, as the browser tabs of [`caudra serve`](/docs/serve/#chat) do. `caudra acp` over stdio has one connection, so it never sends them.
 
 `parentPromptId` is the id of the prompt whose turn spawned the subagent. `progress` is sent only when a count or the activity changed, and at most every 2 seconds per subagent. `finished` carries the final answer as `output`, or the partial answer of a subagent that failed or was cancelled. `truncated` is `true` when `output` holds less than the `outputTotalBytes` the command wrote. A cancel or kill naming a subagent or task that already ended answers `{"outcome": "not_running", "status": ...}` instead, with the `status` its `finished` notification carried or the `state` of its `completed` one. A session remembers its last 256 ended subagents and every background command it ran. A cancel or kill naming a subagent or task the session never ran, or none at all, gets an `invalid_params` (`-32602`) error. `session/cancel` naming the child session of a subagent that already ended does nothing.
 

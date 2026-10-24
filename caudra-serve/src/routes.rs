@@ -15,6 +15,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
@@ -67,6 +68,7 @@ pub(crate) struct AppState {
     pub auth: Arc<Auth>,
     pub info: ServerInfo,
     pub stop: CancellationToken,
+    pub sockets: Arc<Sockets>,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -77,6 +79,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(require_cli));
     let api = Router::new()
         .route(INFO_PATH, get(info))
+        .route(TICKET_PATH, post(acp_socket::ticket))
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -87,6 +90,7 @@ pub(crate) fn router(state: AppState) -> Router {
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
+        .route(ACP_PATH, get(acp_socket::upgrade))
         .merge(api)
         .with_state(state)
         .layer(middleware::from_fn(require_loopback_host))

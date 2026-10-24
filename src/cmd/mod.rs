@@ -14,6 +14,7 @@ mod tui;
 mod workcell_runtime;
 mod worktree;
 
+use std::any::Any;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -48,6 +49,17 @@ const INIT_LUA_SKIPPED: &str = "init.lua not loaded, because Lua plugins are exp
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
 const ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
+
+/// Guards a command hands back because work they guard may outlive it:
+/// `main` drops them last, after the final telemetry and log flushes.
+#[derive(Default)]
+pub struct HeldToExit(Vec<Box<dyn Any>>);
+
+impl HeldToExit {
+    pub fn hold(&mut self, guard: impl Any) {
+        self.0.push(Box::new(guard));
+    }
+}
 
 /// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
 /// hold for this process only.
@@ -500,7 +512,11 @@ fn report_upgrade_notices(cli: &Cli) {
     }
 }
 
-pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Result<ExitCode> {
+pub fn dispatch(
+    mut cli: Cli,
+    startup: Result<Startup, ConfigFileError>,
+    held: &mut HeldToExit,
+) -> Result<ExitCode> {
     caudra_storage::paths::check_namespace_override()?;
     cli.startup = match startup {
         Ok(startup) => startup,
@@ -650,7 +666,7 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
             port,
             bind,
             replace,
-        }) => return serve::run(port, bind, replace, &cli),
+        }) => return serve::run(port, bind, replace, &cli, held),
         Some(Command::Tools {
             enabled_only,
             json,

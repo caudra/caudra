@@ -1,0 +1,523 @@
+import { RequestError, type SessionInfo } from "@agentclientprotocol/sdk"
+import type { StateCreator } from "zustand/vanilla"
+
+import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
+import type { OpenSocket } from "@/acp/socket"
+import { TICKET_PATH } from "@/acp/wire"
+import { emptySession, reduce } from "@/chat/reducer"
+import type { Ask, ChatEvent, ChatSession, RequestId } from "@/chat/types"
+import type { AppState } from "@/store"
+import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+
+export const RETRY_FIRST_MS = 500
+export const RETRY_MAX_MS = 8000
+const NO_TICKET = "The Caudra server gave no chat ticket"
+/** How many pages of the server's session list a reload looks through for
+ * the session its address names. */
+const MAX_LIST_PAGES = 50
+/** The server's answer to a request it cannot take yet, which changed
+ * nothing: it still sends this connection the replay of an earlier load, or
+ * it is busy starting other sessions. */
+export const TRY_AGAIN = -32003
+/** How long a refused request first waits before it is sent again, doubling
+ * each time, and how many times it is sent in all. */
+export const TRY_AGAIN_FIRST_MS = 250
+export const TRY_AGAIN_ATTEMPTS = 6
+
+export type ChatConnection = "idle" | "connecting" | "open" | "reconnecting"
+
+/** Which session is open, kept across reloads and shared with other tabs. */
+export interface SessionRoute {
+  read: () => string | null
+  write: (sessionId: string) => void
+}
+
+export interface ChatDeps {
+  fetch: Fetch
+  storage: TokenStorage
+  openSocket: OpenSocket
+  route: SessionRoute
+  /** Runs `flush` once before the next paint, so a burst of frames costs one render. */
+  schedule: (flush: () => void) => void
+  newPromptId: () => string
+  /** Runs `run` after `ms`, unless the cancel it returns runs first. */
+  setTimeout: (run: () => void, ms: number) => () => void
+  /** Hears how many events a load of the session holds, as each arrives. */
+  held?: (sessionId: string, count: number) => void
+}
+
+export interface ChatState {
+  chatConnection: ChatConnection
+  sessions: Record<string, ChatSession>
+  activeSessionId: string | null
+  chatError: string | null
+  /** Opens a fresh session in `cwd` and shows it. */
+  newSession: (cwd: string) => Promise<void>
+  /** Prompts the open session, or steers its running turn. False when the
+   * session takes no prompt yet, so the text is not sent. */
+  send: (text: string) => boolean
+  stop: () => void
+  setOption: (configId: string, value: string) => Promise<void>
+  answer: (requestId: RequestId, answer: AskAnswer) => void
+  /** Reopens the session the route names, once the server is reachable. */
+  resume: () => void
+  /** Opens the shown session in `cwd`, when the server does not list it. */
+  openIn: (cwd: string) => void
+}
+
+function refusedForNow(error: unknown): boolean {
+  return error instanceof RequestError && error.code === TRY_AGAIN
+}
+
+function tryAgainDelay(attempt: number): number {
+  return TRY_AGAIN_FIRST_MS * 2 ** (attempt - 1)
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function cancelAnswer(ask: Ask): AskAnswer {
+  return ask.kind === "permission"
+    ? { outcome: { outcome: "cancelled" } }
+    : { action: "cancel" }
+}
+
+export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], ChatState> {
+  return (set, get) => {
+    let channel: AcpChannel | null = null
+    let connecting: Promise<AcpChannel> | null = null
+    let retryMs = RETRY_FIRST_MS
+    let queued: [string, ChatEvent][] = []
+    const pending = new Map<RequestId, { ask: Ask; settle: (answer: AskAnswer) => void }>()
+    /** What arrives for each session a load is fetching, held until the
+     * load succeeds so the view keeps what it shows meanwhile. */
+    const loading = new Map<string, ChatEvent[]>()
+    /** Each session's latest restoration, and the channel it runs on. One
+     * that a later one replaced drops what it learns. */
+    const restorations = new Map<string, { channel: number }>()
+    /** Counts the channels opened, so a restoration names its channel
+     * without keeping a dropped one alive. */
+    let channelNumber = 0
+
+    function flush() {
+      const batch = queued
+      if (batch.length === 0) {
+        return
+      }
+      queued = []
+      const grouped = new Map<string, ChatEvent[]>()
+      for (const [sessionId, event] of batch) {
+        const events = grouped.get(sessionId)
+        if (events === undefined) {
+          grouped.set(sessionId, [event])
+        } else {
+          events.push(event)
+        }
+      }
+      const sessions = { ...get().sessions }
+      for (const [sessionId, events] of grouped) {
+        const session = sessions[sessionId]
+        if (session) {
+          sessions[sessionId] = reduce(session, events)
+        }
+      }
+      set({ sessions })
+    }
+
+    function enqueue(sessionId: string, event: ChatEvent) {
+      if (queued.length === 0) {
+        deps.schedule(flush)
+      }
+      queued.push([sessionId, event])
+    }
+
+    function deliver(sessionId: string, event: ChatEvent) {
+      const held = loading.get(sessionId)
+      if (held === undefined) {
+        enqueue(sessionId, event)
+      } else {
+        const count = held.push(event)
+        deps.held?.(sessionId, count)
+      }
+    }
+
+    function settle(requestId: RequestId, answer: AskAnswer | null) {
+      const open = pending.get(requestId)
+      if (open === undefined) {
+        return
+      }
+      pending.delete(requestId)
+      open.settle(answer ?? cancelAnswer(open.ask))
+      for (const sessionId of Object.keys(get().sessions)) {
+        deliver(sessionId, { type: "ask-settled", requestId })
+      }
+    }
+
+    const events: AcpEvents = {
+      update: ({ sessionId, update }) => deliver(sessionId, { type: "update", update }),
+      ask: (sessionId, ask, signal) =>
+        new Promise((resolve) => {
+          pending.set(ask.requestId, { ask, settle: resolve })
+          signal.addEventListener("abort", () => settle(ask.requestId, null))
+          deliver(sessionId, { type: "ask", ask })
+        }),
+      turnStarted: ({ sessionId, promptId }) =>
+        deliver(sessionId, { type: "turn-started", promptId }),
+      turnEnded: ({ sessionId, promptId, stopReason, error }) =>
+        deliver(sessionId, { type: "turn-ended", promptId, stopReason, error }),
+      resolved: (requestId) => settle(requestId, null),
+      subagent: (report) => deliver(report.sessionId, { type: "subagent", report }),
+    }
+
+    async function ticket(): Promise<string> {
+      const token = deps.storage.getItem(DEVICE_TOKEN)
+      const response = await deps.fetch(TICKET_PATH, {
+        method: "POST",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      })
+      if (!response.ok) {
+        throw new Error(`${NO_TICKET}: ${response.status}`)
+      }
+      return ((await response.json()) as { ticket: string }).ticket
+    }
+
+    /** A dropped socket costs the page its live view, not its sessions, which
+     * run on in the server. The next socket loads each of them again. */
+    function closed(lost: AcpChannel) {
+      if (channel !== lost) {
+        return
+      }
+      channel = null
+      for (const requestId of [...pending.keys()]) {
+        settle(requestId, null)
+      }
+      set({ chatConnection: "reconnecting" })
+      retry()
+    }
+
+    /** Backs off while the server is away, and waits out a signed-out page. */
+    function retry() {
+      const delay = retryMs
+      retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
+      deps.setTimeout(() => {
+        if (get().connection === "signed-out") {
+          retry()
+        } else {
+          void connect().catch(() => undefined)
+        }
+      }, delay)
+    }
+
+    /** Opens a channel. It is done once the channel is up, so a channel
+     * that drops while its sessions still load leaves the next connect to
+     * open one afresh. */
+    async function open(): Promise<AcpChannel> {
+      const opened = connectAcp(await deps.openSocket(await ticket()), events)
+      await opened.initialize()
+      channel = opened
+      channelNumber++
+      retryMs = RETRY_FIRST_MS
+      const sessions = Object.fromEntries(
+        Object.entries(get().sessions).map(([id, session]) => [id, { ...session, readiness: "loading" as const }])
+      )
+      set({ chatConnection: "open", chatError: null, sessions })
+      void opened.closed.then(() => closed(opened))
+      void loadAll(opened, channelNumber)
+      return opened
+    }
+
+    /** Loads every session `through`, channel `number`, has not restored
+     * yet: one the user opened meanwhile already has its turn and questions,
+     * which the server does not send a connection twice. */
+    async function loadAll(through: AcpChannel, number: number) {
+      for (const sessionId of Object.keys(get().sessions)) {
+        if (channel !== through) {
+          return
+        }
+        if (restorations.get(sessionId)?.channel !== number) {
+          await load(through, sessionId)
+        }
+      }
+    }
+
+    function connect(): Promise<AcpChannel> {
+      if (channel !== null) {
+        return Promise.resolve(channel)
+      }
+      if (get().chatConnection === "idle") {
+        set({ chatConnection: "connecting" })
+      }
+      connecting ??= open()
+        .catch((error: unknown) => {
+          set({ chatConnection: "reconnecting", chatError: message(error) })
+          retry()
+          throw error
+        })
+        .finally(() => {
+          connecting = null
+        })
+      return connecting
+    }
+
+    function patch(sessionId: string, change: Partial<ChatSession>) {
+      const session = get().sessions[sessionId]
+      if (session) {
+        set({ sessions: { ...get().sessions, [sessionId]: { ...session, ...change } } })
+      }
+    }
+
+    /** The server's own entry for a session: where it runs and its name. */
+    async function locate(through: AcpChannel, sessionId: string): Promise<SessionInfo | null> {
+      let cursor: string | undefined
+      for (let page = 0; page < MAX_LIST_PAGES; page++) {
+        const listed = await through.listSessions(cursor)
+        const found = listed.sessions.find((info) => info.sessionId === sessionId)
+        if (found) {
+          return found
+        }
+        if (!listed.nextCursor) {
+          return null
+        }
+        cursor = listed.nextCursor
+      }
+      return null
+    }
+
+    /** Loads a session once, and says whether what it replayed shows. It
+     * shows only once the server accepts the load and while the restoration
+     * is `current`, in place of what the session showed and at once, so no
+     * later restoration starts before the session takes prompts; otherwise
+     * the view stays as it was, but for the questions that came meanwhile. */
+    async function replay(through: AcpChannel, sessionId: string, cwd: string, current: () => boolean) {
+      const held: ChatEvent[] = []
+      loading.set(sessionId, held)
+      let shown = false
+      try {
+        const loaded = await through.loadSession(sessionId, cwd)
+        if (current()) {
+          for (const event of [{ type: "reset" } as const, ...held]) {
+            enqueue(sessionId, event)
+          }
+          enqueue(sessionId, { type: "config", configOptions: loaded.configOptions ?? [] })
+          enqueue(sessionId, { type: "ready" })
+          flush()
+          shown = true
+        }
+        return shown
+      } finally {
+        if (loading.get(sessionId) === held) {
+          loading.delete(sessionId)
+        }
+        if (!shown) {
+          for (const event of held) {
+            if (event.type === "ask" || event.type === "ask-settled") {
+              deliver(sessionId, event)
+            }
+          }
+        }
+      }
+    }
+
+    /** Waits `ms`, or less when `through` closes first. A promise cannot drop
+     * a listener, so each wait leaves one on `through.closed`: at most
+     * `TRY_AGAIN_ATTEMPTS` for each request. */
+    function backOff(through: AcpChannel, ms: number): Promise<void> {
+      return new Promise((resolve) => {
+        const cancel = deps.setTimeout(resolve, ms)
+        void through.closed.then(() => {
+          cancel()
+          resolve()
+        })
+      })
+    }
+
+    /** Fetches a session again rather than replaying what the page missed:
+     * the load replays the transcript, then the running turn. A load the
+     * server cannot take yet waits and tries again, unless the channel drops
+     * meanwhile and the next one loads it. A session the address named
+     * loads where the server says it runs, under the name the server lists:
+     * loading a session the server still holds open replays no name. Each
+     * load replaces the session's earlier restoration, which then changes
+     * nothing more, and the session takes prompts only once a load shows.
+     * `through` is the open channel. */
+    async function load(through: AcpChannel, sessionId: string) {
+      const session = get().sessions[sessionId]
+      if (session === undefined) {
+        return
+      }
+      const restoration = { channel: channelNumber }
+      restorations.set(sessionId, restoration)
+      const latest = () => restorations.get(sessionId) === restoration
+      const current = () => latest() && channel === through
+      patch(sessionId, { readiness: "loading" })
+      try {
+        const listed = session.cwd === null ? await locate(through, sessionId) : null
+        if (!current()) {
+          return
+        }
+        const cwd = session.cwd ?? listed?.cwd ?? null
+        if (cwd === null) {
+          patch(sessionId, { missing: true, readiness: "failed" })
+          return
+        }
+        patch(sessionId, { cwd, missing: false, title: listed?.title ?? session.title })
+        for (let attempt = 1; ; attempt++) {
+          try {
+            if (await replay(through, sessionId, cwd, current)) {
+              patch(sessionId, { catchingUp: false })
+            }
+            return
+          } catch (error) {
+            if (!refusedForNow(error) || attempt === TRY_AGAIN_ATTEMPTS) {
+              throw error
+            }
+          }
+          if (!current()) {
+            return
+          }
+          patch(sessionId, { catchingUp: true })
+          await backOff(through, tryAgainDelay(attempt))
+          if (!current()) {
+            if (latest()) {
+              patch(sessionId, { catchingUp: false })
+            }
+            return
+          }
+        }
+      } catch (error) {
+        if (!latest()) {
+          return
+        }
+        patch(sessionId, { catchingUp: false })
+        if (channel === through) {
+          patch(sessionId, { readiness: "failed" })
+          set({ chatError: message(error) })
+        }
+      }
+    }
+
+    /** Opens a session in `cwd`, again after a wait while the server cannot
+     * start one yet, on the next channel when this one drops meanwhile. */
+    async function started(cwd: string) {
+      for (let attempt = 1; ; attempt++) {
+        const through = await connect()
+        try {
+          return await through.newSession(cwd)
+        } catch (error) {
+          if (!refusedForNow(error) || attempt === TRY_AGAIN_ATTEMPTS) {
+            throw error
+          }
+        }
+        await backOff(through, tryAgainDelay(attempt))
+      }
+    }
+
+    async function prompt(through: AcpChannel, session: ChatSession, text: string) {
+      const steer = session.turn !== null
+      const promptId = deps.newPromptId()
+      enqueue(session.id, { type: "prompt-sent", promptId, text, steer })
+      try {
+        const answered = await through.prompt(session.id, promptId, text, steer)
+        if (!steer) {
+          enqueue(session.id, { type: "turn-ended", promptId, stopReason: answered.stopReason, error: null })
+        }
+      } catch (error) {
+        if (channel === through) {
+          enqueue(session.id, { type: "turn-ended", promptId, stopReason: null, error: message(error) })
+        }
+      }
+    }
+
+    function active(): ChatSession | null {
+      const { activeSessionId, sessions } = get()
+      return activeSessionId === null ? null : (sessions[activeSessionId] ?? null)
+    }
+
+    /** The open session and the channel to it, while it takes prompts. */
+    function ready(): [ChatSession, AcpChannel] | null {
+      const session = active()
+      return session?.readiness === "ready" && channel !== null ? [session, channel] : null
+    }
+
+    return {
+      chatConnection: "idle",
+      sessions: {},
+      activeSessionId: null,
+      chatError: null,
+      newSession: async (cwd) => {
+        try {
+          const opened = await started(cwd)
+          const session = {
+            ...emptySession(opened.sessionId, cwd),
+            configOptions: opened.configOptions ?? [],
+            readiness: "ready" as const,
+          }
+          set({
+            sessions: { ...get().sessions, [session.id]: session },
+            activeSessionId: session.id,
+            chatError: null,
+          })
+          deps.route.write(session.id)
+        } catch (error) {
+          set({ chatError: message(error) })
+        }
+      },
+      send: (text) => {
+        const open = ready()
+        if (open === null) {
+          return false
+        }
+        void prompt(open[1], open[0], text)
+        return true
+      },
+      stop: () => {
+        const open = ready()
+        if (open !== null) {
+          void open[1].cancel(open[0].id)
+        }
+      },
+      setOption: async (configId, value) => {
+        const open = ready()
+        if (open === null) {
+          return
+        }
+        const [session, through] = open
+        try {
+          const { configOptions } = await through.setConfigOption(session.id, configId, value)
+          enqueue(session.id, { type: "config", configOptions })
+        } catch (error) {
+          set({ chatError: message(error) })
+        }
+      },
+      answer: (requestId, answer) => settle(requestId, answer),
+      resume: () => {
+        const sessionId = deps.route.read()
+        if (sessionId === null || get().sessions[sessionId]) {
+          return
+        }
+        set({
+          sessions: { ...get().sessions, [sessionId]: emptySession(sessionId, null) },
+          activeSessionId: sessionId,
+        })
+        if (channel === null) {
+          void connect().catch(() => undefined)
+        } else {
+          void load(channel, sessionId)
+        }
+      },
+      openIn: (cwd) => {
+        const session = active()
+        if (session === null || session.cwd !== null) {
+          return
+        }
+        patch(session.id, { cwd, missing: false })
+        if (channel === null) {
+          void connect().catch(() => undefined)
+        } else {
+          void load(channel, session.id)
+        }
+      },
+    }
+  }
+}

@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
 #[cfg(target_os = "linux")]
@@ -75,12 +75,18 @@ pub(crate) fn port_holder(wanted: SocketAddr) -> Option<PortHolder> {
 /// runs, and reaped, before this returns.
 #[cfg(target_os = "linux")]
 fn bounded_output(command: &mut Command) -> Option<Vec<u8>> {
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+    output_within_deadline(
+        &mut command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn output_within_deadline(child: &mut Child) -> Option<Vec<u8>> {
     let stdout = child.stdout.take()?;
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
@@ -188,6 +194,7 @@ fn socket_link(inode: u64) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::io::{self, BufRead, BufReader, PipeReader};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::fs::symlink;
 
@@ -209,8 +216,67 @@ mod tests {
     const NOT_A_PROCESS: &str = "self";
     const DESCRIPTOR: &str = "3";
     const ENDLESS_OUTPUT: &str = "yes";
-    const WAIT: &str = "sleep";
-    const AN_HOUR_IN_SECONDS: &str = "3600";
+    const SHELL: &str = "sh";
+    /// Far longer than any test runs.
+    const NEVER_SECONDS: &str = "3600";
+    const READY: &str = "ready";
+    /// How long the command may take to say it is ready.
+    const READY_DEADLINE: Duration = Duration::from_secs(10);
+    const NOT_READY: &str = "the command did not say it ignores stray signals";
+    /// How long a command that never says it is ready is waited for here.
+    const SILENCE: Duration = Duration::from_millis(50);
+    const SILENT_UNTIL_KILLED: [&str; 4] = ["-c", "exec sleep \"$1\"", SHELL, NEVER_SECONDS];
+    const ENDING_UNREADY: [&str; 2] = ["-c", "exit 0"];
+    const NOT_REAPED: &str = "the command outlived its test";
+    /// A command that never finishes: once it says it is ready on stderr, it
+    /// ignores what a stray `kill` or `pkill` on this machine sends, so only
+    /// the `SIGKILL` that giving up sends ends it.
+    const WAIT_THROUGH_SIGNALS: [&str; 5] = [
+        "-c",
+        "trap '' HUP INT QUIT TERM USR1 USR2; echo \"$2\" >&2; exec sleep \"$1\"",
+        SHELL,
+        NEVER_SECONDS,
+        READY,
+    ];
+
+    /// Kills and reaps the child it holds once dropped, however the test ends.
+    struct Reaped(Child);
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            self.0.kill().ok();
+            self.0.wait().ok();
+        }
+    }
+
+    /// The first line `reader` gives within `deadline`, if it gives one
+    /// before it ends.
+    fn line_within_deadline(reader: PipeReader, deadline: Duration) -> Option<String> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let mut line = String::new();
+            let read = BufReader::new(reader).read_line(&mut line);
+            sender.send(read.map(|_| line)).ok();
+        });
+        receiver
+            .recv_timeout(deadline)
+            .ok()?
+            .ok()
+            .filter(|line| !line.is_empty())
+    }
+
+    /// Runs the shell with `args`, its stderr the pipe it returns the end of.
+    fn announcing(args: &[&str]) -> (Reaped, PipeReader) {
+        let (ready, says_ready) = io::pipe().unwrap();
+        let child = Command::new(SHELL)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(says_ready)
+            .spawn()
+            .unwrap();
+        (Reaped(child), ready)
+    }
 
     fn listener(local: &str) -> String {
         format!("LISTEN 0 5 {local} 0.0.0.0:* uid:1000 ino:{INODE} sk:900b cgroup:/ <->\n")
@@ -286,10 +352,29 @@ mod tests {
         assert_eq!(output.len() as u64, MAX_SS_OUTPUT);
     }
 
+    #[test_case(&SILENT_UNTIL_KILLED; "silent_until_killed")]
+    #[test_case(&ENDING_UNREADY; "ending_before_it_says_so")]
+    fn command_that_never_says_it_is_ready_is_given_up_on_and_reaped(args: &[&str]) {
+        let (child, ready) = announcing(args);
+        let process = Path::new(PROC).join(child.0.id().to_string());
+
+        let said = line_within_deadline(ready, SILENCE);
+        drop(child);
+
+        assert_eq!(said, None);
+        assert!(!process.exists(), "{NOT_REAPED}");
+    }
+
     #[test]
     fn command_that_never_finishes_is_given_up_on() {
-        let output = bounded_output(Command::new(WAIT).arg(AN_HOUR_IN_SECONDS));
+        let (mut child, ready) = announcing(&WAIT_THROUGH_SIGNALS);
 
-        assert_eq!(output, None);
+        let said = line_within_deadline(ready, READY_DEADLINE);
+        assert_eq!(
+            said.as_deref().map(str::trim_end),
+            Some(READY),
+            "{NOT_READY}"
+        );
+        assert_eq!(output_within_deadline(&mut child.0), None);
     }
 }

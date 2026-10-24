@@ -1,0 +1,124 @@
+import type {
+  ElicitationSchema,
+  PermissionOption,
+  PlanEntry,
+  SessionConfigOption,
+  SessionUpdate,
+  StopReason,
+  ToolCallContent,
+  ToolCallStatus,
+  ToolCallUpdate,
+  ToolKind,
+} from "@agentclientprotocol/sdk"
+
+import type { SubagentReport, SubagentState } from "@/acp/meta"
+
+export type RequestId = string | number | null
+export type Role = "user" | "agent" | "thought"
+
+export interface MessageItem {
+  type: "message"
+  key: string
+  role: Role
+  text: string
+}
+
+export interface ToolCallState {
+  title: string
+  toolName: string | null
+  kind: ToolKind | null
+  status: ToolCallStatus
+  content: ToolCallContent[]
+  rawInput: unknown
+  rawOutput: unknown
+  subagentId: string | null
+}
+
+export interface ToolItem {
+  type: "tool"
+  key: string
+  id: string
+  call: ToolCallState
+  /** What updates set before the `tool_call` itself arrived, if it has not. */
+  early: Partial<ToolCallState> | null
+}
+
+export interface NoticeItem {
+  type: "notice"
+  key: string
+  text: string
+}
+
+export type ChatItem = MessageItem | ToolItem | NoticeItem
+
+export type Ask =
+  | {
+      kind: "permission"
+      requestId: RequestId
+      toolCall: ToolCallUpdate
+      options: PermissionOption[]
+    }
+  | {
+      kind: "form"
+      requestId: RequestId
+      message: string
+      schema: ElicitationSchema
+    }
+
+export interface Subagent {
+  id: string
+  label: string
+  state: SubagentState
+  tokens: number | null
+  activity: string | null
+  error: string | null
+}
+
+export interface Turn {
+  promptId: string | null
+}
+
+/** Whether a session takes prompts: only once what it shows is current. */
+export type Readiness = "loading" | "ready" | "failed"
+
+export interface ChatSession {
+  id: string
+  /** Where the session runs; `null` while the server's list is consulted. */
+  cwd: string | null
+  /** The server does not list the session the address named. */
+  missing: boolean
+  /** A load waits to try again while the connection still receives earlier
+   * replays, showing what it showed before. */
+  catchingUp: boolean
+  readiness: Readiness
+  title: string | null
+  items: ChatItem[]
+  /** Item position by key, so a chunk finds its message without a scan. */
+  positions: Record<string, number>
+  plan: PlanEntry[]
+  configOptions: SessionConfigOption[]
+  /** The turn running now, whoever prompted it. */
+  turn: Turn | null
+  asks: Ask[]
+  subagents: Subagent[]
+  usage: { used: number; size: number } | null
+}
+
+export type ChatEvent =
+  | { type: "reset" }
+  | { type: "update"; update: SessionUpdate; meta?: unknown }
+  | { type: "prompt-sent"; promptId: string; text: string; steer: boolean }
+  | { type: "turn-started"; promptId: string | null }
+  | {
+      type: "turn-ended"
+      promptId: string | null
+      stopReason: StopReason | string | null
+      error: string | null
+    }
+  | { type: "ask"; ask: Ask }
+  | { type: "ask-settled"; requestId: RequestId }
+  | { type: "subagent"; report: SubagentReport }
+  | { type: "config"; configOptions: SessionConfigOption[] }
+  /** The session's replay is in, so what it shows is current. */
+  | { type: "ready" }
+  | { type: "notice"; text: string }

@@ -48,6 +48,8 @@ pub mod sandbox_auth;
 pub mod sessions;
 pub mod shell_history;
 pub mod shell_runs;
+#[cfg(unix)]
+mod stale_ephemeral;
 pub mod state;
 pub mod theme;
 pub mod thinking;
@@ -79,14 +81,18 @@ pub use sessions::{
     try_instance_lock, try_serve_lock,
 };
 
+#[cfg(unix)]
+use rustix::process::getuid;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::mem;
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::process;
 use std::sync::OnceLock;
 #[cfg(windows)]
@@ -101,7 +107,13 @@ const RENAME_ATTEMPTS: usize = 20;
 #[cfg(windows)]
 const NUL_IN_PATH: &str = "path contains an embedded NUL";
 const XDG_RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
-const EPHEMERAL_DIR_PREFIX: &str = "caudra";
+const EPHEMERAL_DIR_PREFIX: &str = "caudra-ephemeral";
+/// Held locked in an ephemeral root by the run that made it, for as long as
+/// that run lives.
+#[cfg(unix)]
+const EPHEMERAL_LOCK_FILE: &str = "alive.lock";
+#[cfg(unix)]
+const PRIVATE_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const STATE_DIRECTORY_MODE: u32 = 0o700;
 const SESSION_ARTIFACT_LOCK_FILE: &str = "caudra.db.artifacts.lock";
@@ -128,21 +140,33 @@ pub enum StateClass {
 }
 
 /// Removes the volatile root when dropped. Held by the process that
-/// activated ephemeral mode for as long as the run lasts.
-pub struct EphemeralRoot(PathBuf);
+/// activated ephemeral mode for as long as the run lasts, together with the
+/// lock in the root that tells a later run this one still lives.
+pub struct EphemeralRoot {
+    path: PathBuf,
+    #[cfg(unix)]
+    _alive: File,
+}
 
 impl EphemeralRoot {
     pub fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    /// Leaves the root in place, still locked, for something that may write
+    /// to it after this process lets go. The next ephemeral start removes it
+    /// once this process is gone and the lock with it.
+    pub fn leave_behind(self) {
+        mem::forget(self);
     }
 }
 
 impl Drop for EphemeralRoot {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0)
+        if let Err(error) = fs::remove_dir_all(&self.path)
             && error.kind() != io::ErrorKind::NotFound
         {
-            tracing::warn!(path = %self.0.display(), %error, "ephemeral state root not removed");
+            tracing::warn!(path = %self.path.display(), %error, "ephemeral state root not removed");
         }
     }
 }
@@ -202,18 +226,29 @@ impl StateDir {
         Ok((dir, root))
     }
 
-    fn ephemeral_in(
+    /// A volatile root in `parent` beside `persistent`, after removing the
+    /// roots dead runs left there, without making this process ephemeral.
+    pub fn ephemeral_in(
         persistent: &Self,
         parent: &Path,
     ) -> Result<(Self, EphemeralRoot), StorageError> {
-        let prefix = format!("{EPHEMERAL_DIR_PREFIX}-{}-", process::id());
+        #[cfg(unix)]
+        let (volatile, alive) = {
+            stale_ephemeral::remove_stale_roots(parent, getuid().as_raw());
+            stale_ephemeral::create_root(parent, File::try_lock, stale_ephemeral::random_suffix)?
+        };
+        #[cfg(not(unix))]
         let volatile = tempfile::Builder::new()
-            .prefix(&prefix)
+            .prefix(&format!("{EPHEMERAL_DIR_PREFIX}-{}-", process::id()))
             .tempdir_in(parent)?
             .keep();
         Ok((
             Self::split(volatile.clone(), persistent.persistent_path().to_path_buf()),
-            EphemeralRoot(volatile),
+            EphemeralRoot {
+                path: volatile,
+                #[cfg(unix)]
+                _alive: alive,
+            },
         ))
     }
 

@@ -1,6 +1,7 @@
 //! `caudra serve`: one Caudra web server per user, on a tokio runtime of its
 //! own beside the smol agent side.
 
+mod acp_socket;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
@@ -27,6 +28,7 @@ use std::process;
 #[cfg(unix)]
 use std::ptr;
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -50,11 +52,13 @@ use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+use acp_socket::{SocketLimits, Sockets};
 use auth::{Auth, Secret};
 use holder::{PortHolder, by_holder, port_holder};
 use instance::ServerUrl;
 use routes::{AppState, ServerInfo};
 
+pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
 pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
@@ -81,15 +85,19 @@ pub const STOPPED_LINE: &str = "Caudra server stopped";
 pub const SIGNED_IN_LINE: &str = "A browser signed in";
 const PID_LINE_PREFIX: &str = "PID ";
 const THREAD_NAME: &str = "caudra-serve";
+const STOP_THREAD_NAME: &str = "caudra-serve-stop";
+const STOP_PANICKED: &str = "the sessions' stop panicked";
 const WORKER_THREADS: usize = 2;
-/// How long open connections may finish once a stop is requested, or once
-/// they reach their lifetime. Whatever is still open after it is dropped, so
-/// a stop always ends.
+/// How long open connections and sockets may finish once a stop is
+/// requested, or once they reach their lifetime. Whatever is still open after
+/// it is dropped, so a stop always ends.
 const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 /// Every request a client of this server makes takes milliseconds, so a
 /// connection that is still open after this long is winding down: one that
 /// sends its head or body a byte at a time, never sends them, or never reads
-/// what it was sent. Its slot frees within this and the drain budget.
+/// what it was sent. Its slot frees within this and the drain budget. A
+/// connection upgraded to a socket leaves its slot and this lifetime behind
+/// once the upgrade is answered, and lives by the socket's own pings.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 /// Far below a default descriptor limit of 1024, so the process never runs
 /// out of descriptors and stops accepting altogether.
@@ -196,10 +204,21 @@ pub enum ServeError {
         .path.as_os_str().len()
     )]
     SocketPathTooLong { path: PathBuf, max: usize },
+    #[error("the ACP sessions did not stop cleanly: {0}")]
+    AcpStop(AcpStopError),
+    #[error("the ACP sessions did not stop within {deadline:?}")]
+    AcpStopTimedOut { deadline: Duration },
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
     Io(#[from] io::Error),
+}
+
+/// Whether sessions may still run once a server stopped as `stopped` says.
+/// Every failed stop may have left some, so the serve lock, and every other
+/// sign that this Caudra runs, stays until the process exits.
+pub fn sessions_may_run(stopped: &Result<(), ServeError>) -> bool {
+    stopped.is_err()
 }
 
 /// The line after the login link of a running server, naming its process.
@@ -222,7 +241,7 @@ pub struct Server {
     url: ServerUrl,
     auth: Arc<Auth>,
     stop: CancellationToken,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<Result<(), ServeError>>>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -235,11 +254,14 @@ pub(crate) struct Limits {
 impl Server {
     /// Listens on `addr` before it returns, so a client may connect at once.
     /// With a `claim`, it also listens on the claim's socket on Unix, and
-    /// then publishes both. Port 0 picks a free port.
+    /// then publishes both. Port 0 picks a free port. Each ACP socket is one
+    /// more client of `acp`.
     pub(crate) fn start(
         addr: SocketAddr,
         claim: Option<Instance>,
         limits: Limits,
+        socket_limits: SocketLimits,
+        acp: Arc<dyn AcpConnector>,
     ) -> Result<Self, ServeError> {
         let listener = net::TcpListener::bind(addr).map_err(|source| match source.kind() {
             io::ErrorKind::AddrInUse => ServeError::PortInUse {
@@ -256,6 +278,8 @@ impl Server {
         let control = claim.as_mut().map(Instance::listen).transpose()?;
         let auth = Arc::new(Auth::new(Secret::generate()?));
         let stop = CancellationToken::new();
+        let stop_deadline = socket_limits.stop_deadline;
+        let sockets = Arc::new(Sockets::new(Arc::clone(&acp), socket_limits, stop.clone()));
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -271,6 +295,7 @@ impl Server {
                     .transpose()?
                     .map(|control| Pool::new(control, CONTROL_LIMITS)),
                 claim,
+                sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
             };
             (serving, StopSignals::register()?)
@@ -283,13 +308,28 @@ impl Server {
                 started_at: Timestamp::now(),
             },
             stop: stop.clone(),
+            sockets,
         });
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
         }
         let thread = thread::Builder::new()
             .name(THREAD_NAME.to_owned())
-            .spawn(move || runtime.block_on(serving.run(router, signals)))?;
+            .spawn(move || {
+                let claim = runtime.block_on(serving.run(router, signals));
+                drop(runtime);
+                let stopped = stop_sessions(acp, stop_deadline);
+                if sessions_may_run(&stopped) {
+                    tracing::error!(
+                        ?stopped,
+                        "sessions still running; the serve lock stays held until the process exits"
+                    );
+                    if let Some(claim) = claim {
+                        claim.hold_until_exit();
+                    }
+                }
+                stopped
+            })?;
         Ok(Self {
             url,
             auth,
@@ -316,21 +356,23 @@ impl Server {
             .login_url(&self.url))
     }
 
-    /// Blocks until a stop is requested and the server has wound down.
-    pub fn wait(mut self) {
-        self.join();
+    /// Blocks until a stop is requested and the server has wound down: its
+    /// sockets closed, its sessions stopped, and its claim let go.
+    pub fn wait(mut self) -> Result<(), ServeError> {
+        self.join()
     }
 
-    fn join(&mut self) {
+    fn join(&mut self) -> Result<(), ServeError> {
         let Some(thread) = self.thread.take() else {
-            return;
+            return Ok(());
         };
-        if let Err(payload) = thread.join() {
-            if thread::panicking() {
+        match thread.join() {
+            Ok(stopped) => stopped,
+            Err(_) if thread::panicking() => {
                 tracing::error!("the server thread panicked while this one unwound");
-            } else {
-                panic::resume_unwind(payload);
+                Ok(())
             }
+            Err(payload) => panic::resume_unwind(payload),
         }
     }
 }
@@ -338,7 +380,25 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.cancel();
-        self.join();
+        if let Err(error) = self.join() {
+            tracing::error!(%error, "the server stopped uncleanly");
+        }
+    }
+}
+
+/// Stops the sessions on a thread of their own, so a stop that never
+/// returns costs the server `deadline`, not its exit.
+fn stop_sessions(acp: Arc<dyn AcpConnector>, deadline: Duration) -> Result<(), ServeError> {
+    let (stopped, stopping) = mpsc::channel();
+    thread::Builder::new()
+        .name(STOP_THREAD_NAME.to_owned())
+        .spawn(move || {
+            let _ = stopped.send(acp.shutdown());
+        })?;
+    match stopping.recv_timeout(deadline) {
+        Ok(stopped) => stopped.map_err(ServeError::AcpStop),
+        Err(RecvTimeoutError::Timeout) => Err(ServeError::AcpStopTimedOut { deadline }),
+        Err(RecvTimeoutError::Disconnected) => Err(ServeError::AcpStop(STOP_PANICKED.into())),
     }
 }
 
@@ -349,16 +409,20 @@ struct Serving {
     #[cfg(unix)]
     control: Option<Pool<UnixListener>>,
     claim: Option<Instance>,
+    sockets: Arc<Sockets>,
     stop: CancellationToken,
 }
 
 impl Serving {
-    async fn run(self, router: Router, mut signals: StopSignals) {
+    /// Serves until a stop, then withdraws the record and drains, and hands
+    /// back the claim for the caller to let go of once the sessions stopped.
+    async fn run(self, router: Router, mut signals: StopSignals) -> Option<Instance> {
         let Self {
             mut web,
             #[cfg(unix)]
             mut control,
             claim,
+            sockets,
             stop,
         } = self;
         let on_signal = stop.clone();
@@ -377,7 +441,7 @@ impl Serving {
             instance.withdraw();
         }
         let drained = async {
-            tokio::join!(web.drain(), async {
+            tokio::join!(web.drain(), sockets.drain(), async {
                 #[cfg(unix)]
                 if let Some(control) = control {
                     control.drain().await;
@@ -387,6 +451,7 @@ impl Serving {
         if time::timeout(DRAIN_BUDGET, drained).await.is_err() {
             tracing::warn!(budget = ?DRAIN_BUDGET, "dropped connections still open at stop");
         }
+        claim
     }
 }
 
@@ -423,10 +488,12 @@ impl<L: Listener> Pool<L> {
                     None => break,
                 },
             };
-            let connection = http.serve_connection(
-                TokioIo::new(stream),
-                TowerToHyperService::new(router.clone()),
-            );
+            let connection = http
+                .serve_connection(
+                    TokioIo::new(stream),
+                    TowerToHyperService::new(router.clone()),
+                )
+                .with_upgrades();
             let stop = stop.clone();
             let lifetime = self.limits.lifetime;
             tokio::spawn(async move {
