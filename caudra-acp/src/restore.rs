@@ -2,11 +2,13 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
+use agent_client_protocol_schema::v1::{
+    Error as AcpError, SessionId, SessionInfoUpdate, SessionUpdate,
+};
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{AgentMode, History, open_stored_session};
+use caudra_agent::{AgentMode, History, StoredSession, open_stored_session};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
@@ -15,16 +17,17 @@ use caudra_providers::{
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
-    PermissionMode, SessionDatabase, StoredMode, StoredPlanTarget, StoredTokenUsage,
+    PermissionMode, SessionDatabase, SessionError, StoredMode, StoredPlanTarget, StoredTokenUsage,
 };
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
-use caudra_storage::{StateDir, paths};
+use caudra_storage::{StateDir, StorageError, paths};
 use caudra_workspace::LocalDocumentRef;
 use tracing::{debug, warn};
 
-use crate::errors::{internal, json_str};
+use crate::errors::{internal, json_str, still_replaying};
 use crate::listing::rfc3339;
+use crate::outbound::ReservedReplay;
 use crate::{AcpRuntime, translate};
 
 #[derive(Debug)]
@@ -91,15 +94,40 @@ pub(crate) fn stored_bytes(storage: &StateDir, session_id: CaudraId) -> Option<u
         .ok()
 }
 
-/// Remote cwd stays logical; only local legacy relative recordings fall back
-/// to the caller's cwd when replayed.
+fn stored_not_found(session_id: CaudraId, error: &SessionError) -> AcpError {
+    AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(error))
+}
+
+/// Opens a stored session as the user opening it, which records the
+/// activity retention keys on.
 pub(crate) fn load_history_from(
     storage: &StateDir,
     session_id: CaudraId,
 ) -> Result<Restored, AcpError> {
-    let session = open_stored_session(session_id, storage).map_err(|e| {
-        AcpError::resource_not_found(Some(format!("session/{session_id}"))).data(json_str(&e))
-    })?;
+    let session = open_stored_session(session_id, storage)
+        .map_err(|error| stored_not_found(session_id, &error))?;
+    restored(session)
+}
+
+/// Reads a stored session on a read-only connection, recording nothing, so
+/// a read never writes to a session another process holds. Only a session
+/// or store that is not there is not found; a store that cannot be read is
+/// an internal error.
+fn read_history_from(storage: &StateDir, session_id: CaudraId) -> Result<Restored, AcpError> {
+    let session: StoredSession = SessionDatabase::open_read_only(storage)
+        .and_then(|database| database.load(session_id))
+        .map_err(|error| match error {
+            SessionError::Storage(StorageError::NotFound(_)) => {
+                stored_not_found(session_id, &error)
+            }
+            error => internal(&error),
+        })?;
+    restored(session)
+}
+
+/// Remote cwd stays logical; only local legacy relative recordings fall back
+/// to the caller's cwd when replayed.
+fn restored(session: StoredSession) -> Result<Restored, AcpError> {
     let recorded = if session
         .workspace_binding()
         .is_some_and(|binding| !binding.is_local())
@@ -156,6 +184,45 @@ pub(crate) fn replay_stored(
         &history,
         restored.cwd.as_deref().unwrap_or(request_cwd),
     ))
+}
+
+/// Counts a read of `session` as what its conversation holds as stored, as a
+/// load does before it reads it, where storage can say at once.
+pub(crate) fn size_stored(
+    storage: &StateDir,
+    session: &SessionRef,
+    reserved: ReservedReplay,
+) -> Result<ReservedReplay, AcpError> {
+    if reserved.refusable()
+        && let Some(stored) = stored_bytes(storage, session.id())
+    {
+        return reserved.recount(stored).ok_or_else(still_replaying);
+    }
+    Ok(reserved)
+}
+
+/// Holds the replay of `session` as stored, counted as what it read, without
+/// its lease: what another process runs shows as far as it has stored, its
+/// tools by the kinds `tools` registers them as.
+pub(crate) fn read_stored(
+    tools: &ToolRegistry,
+    storage: &StateDir,
+    session: &SessionRef,
+    sized: ReservedReplay,
+    request_cwd: &Path,
+) -> Result<ReservedReplay, AcpError> {
+    let restored = read_history_from(storage, session.id())?;
+    let mut reserved = sized
+        .recount(restored.history_bytes()?)
+        .ok_or_else(still_replaying)?;
+    let history = History::restored(restored.history).map_err(|e| internal(&e))?;
+    let updates = replay(
+        tools,
+        &history,
+        restored.cwd.as_deref().unwrap_or(request_cwd),
+    );
+    reserved.hold(&SessionId::from(session.to_string()), updates);
+    Ok(reserved)
 }
 
 /// The model the session was recorded on, unless policy now forbids it or it

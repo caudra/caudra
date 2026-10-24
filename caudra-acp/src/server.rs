@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,6 +12,7 @@ use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
+use caudra_storage::sessions::OpenSession;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::Value;
@@ -62,8 +64,20 @@ pub(crate) enum Incoming {
     Authenticated(Box<AuthOutcome>),
     Started(Box<StartOutcome>),
     Closed(Box<CloseOutcome>),
+    /// Asks which sessions the host has open or is starting.
+    Sessions(Sender<Vec<OpenSession>>),
     /// The host's owner stopped it.
     Shutdown,
+}
+
+#[cfg(test)]
+impl SessionSlot {
+    pub(crate) fn starting() -> Self {
+        Self::Starting {
+            cwd: PathBuf::new(),
+            queued: Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct Queued {
@@ -72,11 +86,19 @@ pub(crate) struct Queued {
 }
 
 pub(crate) enum SessionSlot {
-    /// Requests that arrived while the session started, handled once it settles.
-    Starting(Vec<Queued>),
+    /// A session starting in `cwd`, and the requests that arrived meanwhile,
+    /// handled once it settles.
+    Starting {
+        cwd: PathBuf,
+        queued: Vec<Queued>,
+    },
     Active(Box<SessionState>),
-    /// Requests that arrived while the session closed, handled once it is gone.
-    Closing(Vec<Queued>),
+    /// Requests that arrived while the session closed, handled once it is
+    /// gone, and the directory it ran in when this host ran it.
+    Closing {
+        cwd: Option<PathBuf>,
+        queued: Vec<Queued>,
+    },
 }
 
 pub(crate) struct Connection {
@@ -261,6 +283,15 @@ impl AcpHost {
         connection
     }
 
+    /// Every session whose lease the host holds: those it is starting,
+    /// running, or closing, each with the directory it runs in, and a stored
+    /// session it is deleting, with none. Empty once the host stopped.
+    pub fn sessions(&self) -> impl Future<Output = Vec<OpenSession>> + Send + 'static {
+        let (reply, answer) = flume::bounded(1);
+        let _ = self.events.send(Incoming::Sessions(reply));
+        async move { answer.recv_async().await.unwrap_or_default() }
+    }
+
     /// Stops every session, answering its prompts, waits for the clients to
     /// read what they are owed, and reports runtimes that would not stop.
     /// Dropped before it finishes, the host still stops, as when dropped.
@@ -427,6 +458,7 @@ impl Server {
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
+            Incoming::Sessions(reply) => self.answer_sessions(&reply),
             _ => {}
         }
     }
@@ -487,6 +519,7 @@ impl Server {
             Incoming::Authenticated(outcome) => self.settle_authenticate(*outcome),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
+            Incoming::Sessions(reply) => self.answer_sessions(&reply),
             Incoming::Shutdown => return ControlFlow::Break(Stop::Shutdown),
         }
         ControlFlow::Continue(())
@@ -624,7 +657,7 @@ impl Server {
         if let Some(failure) = failure {
             self.retain_failed(failure);
         }
-        let Some(SessionSlot::Starting(queued)) = self.sessions.get_mut(&session) else {
+        let Some(SessionSlot::Starting { queued, .. }) = self.sessions.get_mut(&session) else {
             error!(%session, "ACP start settled for a session that is not starting");
             if let Ok(started) = result {
                 smol::spawn(close_unrun(started.state)).detach();
@@ -678,7 +711,7 @@ impl Server {
     pub(crate) fn settle_close(&mut self, outcome: CloseOutcome) {
         let CloseOutcome { session, failure } = outcome;
         let queued = match self.sessions.remove(&session) {
-            Some(SessionSlot::Closing(queued)) => queued,
+            Some(SessionSlot::Closing { queued, .. }) => queued,
             _ => Vec::new(),
         };
         if let Some(failure) = failure {
@@ -687,6 +720,30 @@ impl Server {
         for Queued { from, message } in queued {
             self.handle_message(from, message);
         }
+    }
+
+    fn answer_sessions(&self, reply: &Sender<Vec<OpenSession>>) {
+        let _ = reply.send(self.open_sessions());
+    }
+
+    /// Every session whose lease this host holds: those starting, running,
+    /// or closing here, and a stored session being deleted, which has no
+    /// directory since it never opened here.
+    pub(crate) fn open_sessions(&self) -> Vec<OpenSession> {
+        self.sessions
+            .iter()
+            .filter_map(|(id, slot)| {
+                let cwd = match slot {
+                    SessionSlot::Starting { cwd, .. } => Some(cwd),
+                    SessionSlot::Active(state) => Some(&state.cwd),
+                    SessionSlot::Closing { cwd, .. } => cwd.as_ref(),
+                };
+                Some(OpenSession {
+                    id: id.0.parse().ok()?,
+                    cwd: cwd.cloned(),
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn retain_failed(&mut self, failure: FailedRuntime) {
@@ -714,11 +771,14 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use std::io;
+    use std::path::PathBuf;
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
     use caudra_agent::Envelope;
     use caudra_agent::types::AgentEvent;
     use caudra_providers::accounts::{Reroute, RerouteReason};
+    use caudra_storage::id::CaudraId;
+    use caudra_storage::sessions::OpenSession;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -745,6 +805,9 @@ mod tests {
     const USAGE_UPDATE: &str = "usage_update";
     const WAITING_TEXT: &str = "sent before the session was announced";
     const CUT_BUDGET: usize = 1024;
+    const ACTIVE_DIR: &str = "/projects/active";
+    const STARTING_DIR: &str = "/projects/starting";
+    const CLOSING_DIR: &str = "/projects/closing";
 
     fn hang_up(test: &mut TestServer, connection: ConnectionId) {
         assert!(
@@ -788,6 +851,59 @@ mod tests {
             matches!(reports[..], [report] if report.contains(test.sid.0.as_ref())),
             "{logs}"
         );
+    }
+
+    /// What starts, runs, or closes here holds its lease here, and so does a
+    /// stored session being deleted, which runs nowhere.
+    #[test]
+    fn open_sessions_are_those_holding_a_lease_here() {
+        let mut test = TestServer::with_session();
+        test.session_mut().cwd = PathBuf::from(ACTIVE_DIR);
+        let [starting, closing, deleting] = [(); 3].map(|()| CaudraId::generate());
+        let slots = [
+            (
+                starting,
+                SessionSlot::Starting {
+                    cwd: PathBuf::from(STARTING_DIR),
+                    queued: Vec::new(),
+                },
+            ),
+            (
+                closing,
+                SessionSlot::Closing {
+                    cwd: Some(PathBuf::from(CLOSING_DIR)),
+                    queued: Vec::new(),
+                },
+            ),
+            (
+                deleting,
+                SessionSlot::Closing {
+                    cwd: None,
+                    queued: Vec::new(),
+                },
+            ),
+        ];
+        for (id, slot) in slots {
+            test.server
+                .sessions
+                .insert(SessionId::from(id.to_string()), slot);
+        }
+
+        let mut open = test.server.open_sessions();
+
+        open.sort_by_key(|session| session.id);
+        let mut expected = [
+            (test.sid.0.parse().unwrap(), Some(ACTIVE_DIR)),
+            (starting, Some(STARTING_DIR)),
+            (closing, Some(CLOSING_DIR)),
+            (deleting, None),
+        ]
+        .map(|(id, cwd)| OpenSession {
+            id,
+            cwd: cwd.map(PathBuf::from),
+        });
+        expected.sort_by_key(|session| session.id);
+        assert_eq!(open, expected);
     }
 
     #[test]
@@ -874,7 +990,7 @@ mod tests {
         let Some(SessionSlot::Active(mut state)) = test
             .server
             .sessions
-            .insert(sid.clone(), SessionSlot::Starting(Vec::new()))
+            .insert(sid.clone(), SessionSlot::starting())
         else {
             panic!("the session was active");
         };

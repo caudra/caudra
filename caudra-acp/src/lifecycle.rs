@@ -49,6 +49,7 @@ const UNKNOWN_PANIC: &str = "unknown panic";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
+pub(crate) const NO_DIRECTORY: &str = "does not exist";
 
 /// A runtime that would not stop. It stays alive, lease and all, and only
 /// the session it served is refused until the server restarts.
@@ -138,6 +139,17 @@ pub(crate) enum StartRequest {
         /// The live mode of a source this server runs; a stored source keeps its own.
         permission_mode: Option<PermissionMode>,
     },
+}
+
+impl StartRequest {
+    /// The directory the started session runs in.
+    pub(crate) fn cwd(&self) -> &Path {
+        match self {
+            Self::New(request) => &request.cwd,
+            Self::Load { cwd, .. } | Self::Resume { cwd, .. } => cwd,
+            Self::Fork { request, .. } => &request.cwd,
+        }
+    }
 }
 
 pub(crate) struct Started {
@@ -926,8 +938,15 @@ fn session_lease_error(error: SessionError) -> AcpError {
     }
 }
 
+fn no_directory(cwd: &Path) -> AcpError {
+    invalid_params(&format!("the directory {} {NO_DIRECTORY}", cwd.display()))
+}
+
 /// Parks the resolved runtime's guard in `resolved` before anything else
-/// can fail, so the start shuts down whatever it resolved.
+/// can fail, so the start shuts down whatever it resolved. A local runtime
+/// runs in `cwd`, so one whose `cwd` is gone is refused naming it, as is a
+/// resolution that failed for it; a remote one runs in its environment's
+/// directory instead.
 async fn resolve_runtime(
     resolver: &AcpRuntimeResolver,
     cwd: PathBuf,
@@ -937,10 +956,21 @@ async fn resolve_runtime(
 ) -> Result<AcpRuntime, AcpError> {
     let resolver = Arc::clone(resolver);
     let expected = stored.clone();
-    let mut runtime = smol::unblock(move || resolver(cwd, stored))
+    let stored_locally = stored.as_ref().is_none_or(StoredWorkspaceBinding::is_local);
+    let resolving = cwd.clone();
+    let mut runtime = smol::unblock(move || resolver(resolving, stored))
         .await
-        .map_err(|error| invalid_params(&error))?;
+        .map_err(|error| {
+            if stored_locally && !cwd.is_dir() {
+                no_directory(&cwd)
+            } else {
+                invalid_params(&error)
+            }
+        })?;
     *resolved = runtime.guard.take();
+    if runtime.remote_environment.is_none() && !cwd.is_dir() {
+        return Err(no_directory(&cwd));
+    }
     if restoring
         && StoredWorkspaceBinding::validate_resume_identity(
             expected.as_ref(),
@@ -958,7 +988,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::headless::RemoteEnvironment;
     use caudra_providers::Message;
+    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -972,26 +1004,34 @@ mod tests {
     };
 
     const SANDBOX_ANCHOR: &str = "https://sandbox.test";
+    const GONE_DIRECTORY: &str = "gone";
+    const NO_RUNTIME: &str = "this test resolves no runtime";
+    const REMOTE_CWD: &str = "/workspace";
+    const REMOTE_PLATFORM: &str = "linux";
     const FORK_CWD: &str = "/project";
     const FORK_PROMPT: &str = "rename foo to bar";
     /// A budget two loads are admitted under side by side.
     const LOAD_BUDGET: usize = 2 * LOAD_ADMITTED_BYTES;
     const PAST_THE_LOAD_BUDGET: usize = LOAD_BUDGET + 1;
 
-    #[test_case(false; "fresh_server_restores_sandbox_provenance")]
-    #[test_case(true; "mismatched_runtime_is_refused")]
-    fn runtime_resolver_precedes_restore_identity_validation(mismatch: bool) {
-        let temp = TempDir::new().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
+    fn sandbox_binding() -> StoredWorkspaceBinding {
         let local = StoredWorkspaceBinding::local_from_cwd(".");
-        let remote = serde_json::from_str::<StoredWorkspaceBinding>(
+        serde_json::from_str::<StoredWorkspaceBinding>(
             &serde_json::to_string(&local)
                 .unwrap()
                 .replace(local.trust_anchor().as_str(), SANDBOX_ANCHOR),
         )
         .unwrap()
         .with_sandbox_record(CaudraId::generate())
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test_case(false; "fresh_server_restores_sandbox_provenance")]
+    #[test_case(true; "mismatched_runtime_is_refused")]
+    fn runtime_resolver_precedes_restore_identity_validation(mismatch: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let remote = sandbox_binding();
         let mut session =
             caudra_agent::StoredSession::new_with_workspace(OFFLINE_SPEC, ".", remote.clone());
         session.save(&storage).unwrap();
@@ -1040,6 +1080,82 @@ mod tests {
         .unwrap();
         assert!(runtime.workspace_binding.is_none());
         assert!(runtime.remote_environment.is_none());
+    }
+
+    fn data_of(result: Result<AcpRuntime, AcpError>) -> Option<Value> {
+        result.err().and_then(|error| error.data)
+    }
+
+    /// A local runtime would run in a directory that is gone, so its start
+    /// is refused naming it, keeping what it resolved to stop; a remote one
+    /// runs in its environment's directory, so the local one is not asked.
+    #[test_case(false, false ; "local_new_is_refused")]
+    #[test_case(false, true ; "local_restore_is_refused")]
+    #[test_case(true, false ; "remote_new_is_resolved")]
+    #[test_case(true, true ; "remote_sandbox_restore_is_resolved")]
+    fn a_local_directory_that_is_gone_refuses_only_a_local_runtime(remote: bool, restoring: bool) {
+        let temp = TempDir::new().unwrap();
+        let gone = temp.path().join(GONE_DIRECTORY);
+        let stored = (remote && restoring).then(sandbox_binding);
+        let binding = stored.clone();
+        let resolver: AcpRuntimeResolver = Arc::new(move |_, _| {
+            Ok(AcpRuntime {
+                workspace_binding: binding.clone(),
+                remote_environment: remote.then(|| RemoteEnvironment {
+                    cwd: REMOTE_CWD.into(),
+                    platform: REMOTE_PLATFORM.into(),
+                }),
+                guard: Some(Box::new(RefusingGuard)),
+                ..Default::default()
+            })
+        });
+        let mut resolved = None;
+
+        let result = smol::block_on(resolve_runtime(
+            &resolver,
+            gone.clone(),
+            stored,
+            restoring,
+            &mut resolved,
+        ));
+
+        let refusal = format!("the directory {} {NO_DIRECTORY}", gone.display());
+        assert_eq!(data_of(result), (!remote).then(|| json_str(&refusal)));
+        assert!(
+            resolved.is_some(),
+            "the start keeps what it resolved to stop"
+        );
+    }
+
+    /// A resolution that failed in a local directory that is gone names the
+    /// directory, and any other says why it failed.
+    #[test_case(false, true ; "local_in_a_directory_that_is_gone_names_it")]
+    #[test_case(false, false ; "local_in_a_directory_says_why")]
+    #[test_case(true, true ; "sandbox_with_a_local_directory_that_is_gone_says_why")]
+    fn a_failed_resolution_names_a_local_directory_that_is_gone(sandbox: bool, gone: bool) {
+        let temp = TempDir::new().unwrap();
+        let cwd = if gone {
+            temp.path().join(GONE_DIRECTORY)
+        } else {
+            temp.path().to_path_buf()
+        };
+        let resolver: AcpRuntimeResolver = Arc::new(|_, _| Err(NO_RUNTIME.into()));
+
+        let result = smol::block_on(resolve_runtime(
+            &resolver,
+            cwd.clone(),
+            sandbox.then(sandbox_binding),
+            sandbox,
+            &mut None,
+        ));
+
+        let refusal = format!("the directory {} {NO_DIRECTORY}", cwd.display());
+        let expected = if gone && !sandbox {
+            refusal.as_str()
+        } else {
+            NO_RUNTIME
+        };
+        assert_eq!(data_of(result), Some(json_str(expected)));
     }
 
     #[test]

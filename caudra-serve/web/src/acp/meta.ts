@@ -35,6 +35,11 @@ export function caudraMeta(meta: unknown): CaudraMeta {
   }
 }
 
+/** The first prompt `session/list` names a session by. */
+export function firstPrompt(meta: unknown): string | null {
+  return text(record(record(meta)?.caudra)?.firstPrompt)
+}
+
 export interface TurnNotice {
   sessionId: string
   promptId: string | null

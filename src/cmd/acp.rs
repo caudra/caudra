@@ -9,7 +9,7 @@ use color_eyre::eyre::Context;
 
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::{ProviderConfig, load_permissions};
+use caudra_config::{FeatureFlags, ProviderConfig, load_permissions};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
@@ -81,6 +81,16 @@ fn resolve_acp_model(
         }
         setup::signed_out_model(&provider.model_policy).ok_or(error)
     })
+}
+
+/// The tools every session registers, by name and kind and with no host to
+/// run them, so a stored session read shows its calls as a running one does.
+fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
+    let tools = Arc::new(ToolRegistry::default());
+    caudra_workcell::register_presentation(&tools)
+        .and_then(|()| caudra_agent::tools::native::register(&tools, features))
+        .context("register the tools a stored session shows")?;
+    Ok(tools)
 }
 
 fn runtime_resolver(
@@ -278,6 +288,7 @@ pub(super) fn prepare(
         .unwrap_or_default();
 
     plugin_host.shutdown_checked()?;
+    let stored_tools = stored_tools(cli.startup.features)?;
     let accounts = Arc::new(CliAccounts {
         model_arg: model_arg.map(str::to_owned),
         provider: config.provider.clone(),
@@ -292,6 +303,7 @@ pub(super) fn prepare(
             permission_mode: cli.permission_mode_override(),
             model_policy: Arc::new(config.provider.model_policy.clone()),
             accounts,
+            stored_tools,
             runtime_resolver: runtime_resolver(
                 storage.clone(),
                 cli.workcell.clone(),
@@ -307,4 +319,24 @@ pub(super) fn prepare(
             logging,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_agent::tools::VIEW_IMAGE_TOOL_NAME;
+    use test_case::test_case;
+
+    use super::*;
+
+    const READ_KIND: &str = "read";
+    const EDIT_KIND: &str = "edit";
+
+    #[test_case("file_read", READ_KIND ; "workcell_read")]
+    #[test_case("file_edit", EDIT_KIND ; "workcell_edit")]
+    #[test_case(VIEW_IMAGE_TOOL_NAME, READ_KIND ; "native")]
+    fn stored_tools_carry_the_kinds_a_session_registers(name: &str, kind: &str) {
+        let tools = stored_tools(FeatureFlags::all()).unwrap();
+        let entry = tools.get(name).expect("registered");
+        assert_eq!(entry.tool.tool_kind(), Some(kind));
+    }
 }

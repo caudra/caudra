@@ -137,6 +137,7 @@ pub enum Claim {
 #[derive(Debug)]
 pub struct Instance {
     _lock: ServeLock,
+    state_dir: StateDir,
     record_path: PathBuf,
     #[cfg(unix)]
     socket_directory: PathBuf,
@@ -197,7 +198,15 @@ impl Instance {
     /// before it stops listening, so the record never names a port another
     /// process could take, and lets go of the claim once it has stopped.
     pub fn serve(self, addr: SocketAddr, acp: Arc<dyn AcpConnector>) -> Result<Server, ServeError> {
-        Server::start(addr, Some(self), SERVE_LIMITS, SOCKET_LIMITS, acp)
+        let state_dir = self.state_dir.clone();
+        Server::start(
+            addr,
+            state_dir,
+            Some(self),
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            acp,
+        )
     }
 
     /// A record left while nobody holds the lock is from a server that died,
@@ -211,6 +220,7 @@ impl Instance {
         };
         let instance = Self {
             _lock: lock,
+            state_dir: state_dir.clone(),
             record_path: record_path(state_dir),
             #[cfg(unix)]
             socket_directory: socket_directory(state_dir),
@@ -501,6 +511,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc::{self, Receiver, Sender};
 
+    use caudra_storage::sessions::OpenSession;
     use http::StatusCode;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -510,7 +521,7 @@ mod tests {
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
     use crate::test_server::{answer_always, answer_once, closed, echo, raw_reply};
-    use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, LOGIN_FRAGMENT};
+    use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostSessions, LOGIN_FRAGMENT};
 
     const ANY_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     const SHORT_BUDGET: Duration = Duration::from_millis(200);
@@ -684,6 +695,7 @@ mod tests {
         };
         let server = Server::start(
             ANY_PORT,
+            state_dir.clone(),
             Some(won(&state_dir)),
             limits,
             SOCKET_LIMITS,
@@ -1100,6 +1112,12 @@ mod tests {
         finish: Mutex<Receiver<()>>,
     }
 
+    impl HostSessions for Stalling {
+        fn open_sessions(&self) -> Vec<OpenSession> {
+            Vec::new()
+        }
+    }
+
     impl AcpConnector for Stalling {
         fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
 
@@ -1134,6 +1152,12 @@ mod tests {
 
     /// Stands in for a host whose sessions do not stop.
     struct Refusing;
+
+    impl HostSessions for Refusing {
+        fn open_sessions(&self) -> Vec<OpenSession> {
+            Vec::new()
+        }
+    }
 
     impl AcpConnector for Refusing {
         fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
@@ -1185,6 +1209,7 @@ mod tests {
         };
         let server = Server::start(
             ANY_PORT,
+            state_dir.clone(),
             Some(won(&state_dir)),
             SERVE_LIMITS,
             socket_limits,

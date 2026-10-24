@@ -12,6 +12,8 @@ export const REQUEST_RESOLVED = "_caudra/request/resolved"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"
+/** Caudra's request that replays a stored session without opening it. */
+export const SESSION_READ = "_caudra/session/read"
 export const CHILD_WORK_METHODS = [
   SUBAGENT_SPAWNED,
   SUBAGENT_PROGRESS,

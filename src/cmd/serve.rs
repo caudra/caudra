@@ -6,9 +6,11 @@ use std::time::{Duration, Instant};
 
 use caudra_acp::AcpHost;
 use caudra_serve::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, Claim, Instance, READY_LINE, RUNNING_LINE,
-    Running, STOPPED_LINE, ServeError, VERSION, pid_line, print_line, sessions_may_run,
+    AcpConnector, AcpInput, AcpOutput, AcpStopError, Claim, HostSessions, Instance, READY_LINE,
+    RUNNING_LINE, Running, STOPPED_LINE, ServeError, VERSION, pid_line, print_line,
+    sessions_may_run,
 };
+use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
@@ -32,6 +34,14 @@ struct SharedHost(Mutex<Option<AcpHost>>);
 impl SharedHost {
     fn host(&self) -> MutexGuard<'_, Option<AcpHost>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl HostSessions for SharedHost {
+    /// Asks the host without holding it, so a stop never waits on the answer.
+    fn open_sessions(&self) -> Vec<OpenSession> {
+        let asked = self.host().as_ref().map(AcpHost::sessions);
+        asked.map(smol::block_on).unwrap_or_default()
     }
 }
 
@@ -156,6 +166,12 @@ mod tests {
     /// Stands in for a host whose sessions stop, or do not.
     struct Host {
         stops: bool,
+    }
+
+    impl HostSessions for Host {
+        fn open_sessions(&self) -> Vec<OpenSession> {
+            Vec::new()
+        }
     }
 
     impl AcpConnector for Host {

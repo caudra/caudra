@@ -21,6 +21,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
+import { HeldBanner } from "@/sessions/held-banner"
 import { useApp } from "@/store"
 
 const PICKERS = [MODEL_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
@@ -37,6 +38,7 @@ const SUBAGENT_LABELS: Record<Subagent["state"], string> = {
 }
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
 const STEER_PLACEHOLDER = "Steer the running turn. Enter sends."
+export const HELD_PLACEHOLDER = "Read-only while it is open in a terminal."
 const CWD_PLACEHOLDER = "/path/to/project"
 export const UNTITLED_SESSION = "New session"
 
@@ -121,7 +123,14 @@ function Subagents({ rows }: { rows: Subagent[] }) {
   )
 }
 
-function PromptBox({ running, ready }: { running: boolean; ready: boolean }) {
+interface PromptBoxProps {
+  running: boolean
+  ready: boolean
+  /** Another process holds the session, so it takes no prompt at all. */
+  held: boolean
+}
+
+function PromptBox({ running, ready, held }: PromptBoxProps) {
   const send = useApp((state) => state.send)
   const stop = useApp((state) => state.stop)
   const [text, setText] = useState("")
@@ -148,7 +157,8 @@ function PromptBox({ running, ready }: { running: boolean; ready: boolean }) {
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={onKeyDown}
-        placeholder={running ? STEER_PLACEHOLDER : PROMPT_PLACEHOLDER}
+        disabled={held}
+        placeholder={held ? HELD_PLACEHOLDER : running ? STEER_PLACEHOLDER : PROMPT_PLACEHOLDER}
         className="max-h-48 min-h-10 flex-1 resize-none"
         data-testid="prompt"
       />
@@ -232,6 +242,9 @@ function Session({ session }: { session: ChatSession }) {
       </header>
       <MessageList items={session.items} />
       <div className="flex flex-col gap-2 px-4 empty:hidden">
+        {session.readiness === "held" && session.heldBy !== null && (
+          <HeldBanner session={session} holder={session.heldBy} />
+        )}
         {session.missing && <MissingSession />}
         {session.catchingUp && (
           <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">
@@ -249,7 +262,7 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         )}
       </div>
-      <PromptBox running={running} ready={ready} />
+      <PromptBox running={running} ready={ready} held={session.readiness === "held"} />
     </div>
   )
 }
@@ -260,7 +273,7 @@ export function ChatPane({ intro }: { intro: ReactNode }) {
     state.activeSessionId === null ? null : (state.sessions[state.activeSessionId] ?? null)
   )
   const newSession = useApp((state) => state.newSession)
-  const error = useApp((state) => state.chatError)
+  const error = useApp((state) => session?.failure ?? state.chatError)
   const connection = useApp((state) => state.chatConnection)
   return (
     <div className="flex min-h-0 flex-1 flex-col">

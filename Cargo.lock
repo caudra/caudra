@@ -936,6 +936,7 @@ dependencies = [
  "color-eyre",
  "flume",
  "jiff",
+ "rusqlite",
  "serde",
  "serde_json",
  "smol",
@@ -1396,6 +1397,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]

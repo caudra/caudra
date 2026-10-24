@@ -67,11 +67,13 @@ pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
 
 /// Holds each start where `held` says, until the test lets it go on, and
-/// counts the starts that came to read a stored size and a conversation.
+/// counts the starts that came to read a stored size and a conversation,
+/// and to launch.
 pub(crate) struct HeldStarts {
     entered: Receiver<Held>,
     sized: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
+    launches: Arc<AtomicUsize>,
 }
 
 /// A start held where it got to, which goes on once this is dropped.
@@ -87,12 +89,18 @@ impl HeldStarts {
         let (entered_tx, entered) = flume::unbounded();
         let sized = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
-        let counts = (Arc::clone(&sized), Arc::clone(&reads));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counts = (
+            Arc::clone(&sized),
+            Arc::clone(&reads),
+            Arc::clone(&launches),
+        );
         params.start_steps = Some(Arc::new(move |id, step| {
             let reached = match step {
-                StartStep::Opening | StartStep::Launching => None,
+                StartStep::Opening => None,
                 StartStep::SizingStored => Some(&counts.0),
                 StartStep::ReadingHistory => Some(&counts.1),
+                StartStep::Launching => Some(&counts.2),
             };
             if let Some(reached) = reached {
                 reached.fetch_add(1, Ordering::SeqCst);
@@ -107,6 +115,7 @@ impl HeldStarts {
             entered,
             sized,
             reads,
+            launches,
         }
     }
 
@@ -128,6 +137,10 @@ impl HeldStarts {
 
     pub(crate) fn reads(&self) -> usize {
         self.reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn launches(&self) -> usize {
+        self.launches.load(Ordering::SeqCst)
     }
 }
 
@@ -320,6 +333,15 @@ pub(crate) fn state_dir() -> StateDir {
     )
 }
 
+/// The directory every test session that starts runs in.
+pub(crate) fn project_dir() -> &'static str {
+    static DIR: OnceLock<TempDir> = OnceLock::new();
+    DIR.get_or_init(|| TempDir::new().unwrap())
+        .path()
+        .to_str()
+        .expect("a temporary directory with a UTF-8 path")
+}
+
 /// Accounts that are signed in or out as the test says, never the machine's.
 pub(crate) struct TestAccounts {
     signed_in: AtomicBool,
@@ -366,6 +388,7 @@ fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
         accounts,
+        stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
     }

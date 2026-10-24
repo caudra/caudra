@@ -5,7 +5,8 @@ import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/a
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { emptySession, reduce } from "@/chat/reducer"
-import type { Ask, ChatEvent, ChatSession, RequestId } from "@/chat/types"
+import type { Ask, ChatEvent, ChatSession, Holder, RequestId } from "@/chat/types"
+import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -23,6 +24,8 @@ export const TRY_AGAIN = -32003
  * each time, and how many times it is sent in all. */
 export const TRY_AGAIN_FIRST_MS = 250
 export const TRY_AGAIN_ATTEMPTS = 6
+/** The server's answer to a load of a session another process holds open. */
+export const SESSION_IN_USE = -32001
 
 export type ChatConnection = "idle" | "connecting" | "open" | "reconnecting"
 
@@ -63,18 +66,47 @@ export interface ChatState {
   resume: () => void
   /** Opens the shown session in `cwd`, when the server does not list it. */
   openIn: (cwd: string) => void
+  /** Shows a session the server lists, loading it unless it shows already;
+   * one that failed or showed read-only is loaded again. */
+  open: (session: Pick<ListedSession, "id" | "cwd" | "title">) => void
+  /** A page of the server's sessions, newest first, only those in `cwd`
+   * when it is given: the newest page, or the one `cursor` starts. */
+  listSessions: (cwd: string | null, cursor?: string) => Promise<SessionPage>
+}
+
+/** A load's failure, naming where the session runs. */
+export function openFailure(cwd: string, error: string): string {
+  return `Could not open the session in ${cwd}: ${error}`
 }
 
 function refusedForNow(error: unknown): boolean {
   return error instanceof RequestError && error.code === TRY_AGAIN
 }
 
+function heldElsewhere(error: unknown): boolean {
+  return error instanceof RequestError && error.code === SESSION_IN_USE
+}
+
 function tryAgainDelay(attempt: number): number {
   return TRY_AGAIN_FIRST_MS * 2 ** (attempt - 1)
 }
 
+/** The reason a server error carries beside its bare JSON-RPC message, as
+ * Caudra puts it: the whole `data`, or its `details`. */
+function reason(data: unknown): string | null {
+  if (typeof data === "string") {
+    return data
+  }
+  const details = typeof data === "object" && data !== null ? (data as { details?: unknown }).details : undefined
+  return typeof details === "string" ? details : null
+}
+
 function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  if (!(error instanceof Error)) {
+    return String(error)
+  }
+  const why = error instanceof RequestError ? reason(error.data) : null
+  return why === null || why === error.message ? error.message : `${error.message}: ${why}`
 }
 
 export function cancelAnswer(ask: Ask): AskAnswer {
@@ -99,6 +131,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Counts the channels opened, so a restoration names its channel
      * without keeping a dropped one alive. */
     let channelNumber = 0
+    const api = sessionsApi(deps.fetch, deps.storage)
 
     function flush() {
       const batch = queued
@@ -236,7 +269,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           return
         }
         if (restorations.get(sessionId)?.channel !== number) {
-          await load(through, sessionId)
+          await load(through, number, sessionId)
         }
       }
     }
@@ -284,23 +317,45 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return null
     }
 
-    /** Loads a session once, and says whether what it replayed shows. It
-     * shows only once the server accepts the load and while the restoration
-     * is `current`, in place of what the session showed and at once, so no
-     * later restoration starts before the session takes prompts; otherwise
-     * the view stays as it was, but for the questions that came meanwhile. */
-    async function replay(through: AcpChannel, sessionId: string, cwd: string, current: () => boolean) {
+    /** Loads a session, then says how it settles. */
+    function loaded(through: AcpChannel, sessionId: string, cwd: string) {
+      return async (): Promise<ChatEvent[]> => {
+        const { configOptions } = await through.loadSession(sessionId, cwd)
+        return [{ type: "config", configOptions: configOptions ?? [] }, { type: "ready" }]
+      }
+    }
+
+    /** Reads what a session another process holds stored, which then shows
+     * read-only. */
+    function read(through: AcpChannel, sessionId: string, cwd: string, holder: Holder) {
+      return async (): Promise<ChatEvent[]> => {
+        await through.readSession(sessionId, cwd)
+        return [{ type: "held", holder }]
+      }
+    }
+
+    /** The process the server says holds `sessionId`, or one it cannot name. */
+    async function holderOf(sessionId: string): Promise<Holder> {
+      const held = await api.held().catch(() => [])
+      return { pid: held.find((session) => session.id === sessionId)?.pid ?? null }
+    }
+
+    /** Replays a session once, and says whether what it replayed shows. It
+     * shows only once the server answers `request` and while the restoration
+     * is `current`, in place of what the session showed and at once, then
+     * settles as `request` says, so no later restoration starts before the
+     * session takes prompts; otherwise the view stays as it was, but for the
+     * questions that came meanwhile. */
+    async function replay(sessionId: string, request: () => Promise<ChatEvent[]>, current: () => boolean) {
       const held: ChatEvent[] = []
       loading.set(sessionId, held)
       let shown = false
       try {
-        const loaded = await through.loadSession(sessionId, cwd)
+        const settled = await request()
         if (current()) {
-          for (const event of [{ type: "reset" } as const, ...held]) {
+          for (const event of [{ type: "reset" } as const, ...held, ...settled]) {
             enqueue(sessionId, event)
           }
-          enqueue(sessionId, { type: "config", configOptions: loaded.configOptions ?? [] })
-          enqueue(sessionId, { type: "ready" })
           flush()
           shown = true
         }
@@ -335,41 +390,56 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Fetches a session again rather than replaying what the page missed:
      * the load replays the transcript, then the running turn. A load the
      * server cannot take yet waits and tries again, unless the channel drops
-     * meanwhile and the next one loads it. A session the address named
+     * meanwhile and the next one loads it, up to `TRY_AGAIN_ATTEMPTS` times
+     * for the load and as many for the read of a session held elsewhere. A
+     * failure stays with its session, so it shows only while that session
+     * is open, and the next load clears it. A session the address named
      * loads where the server says it runs, under the name the server lists:
      * loading a session the server still holds open replays no name. Each
      * load replaces the session's earlier restoration, which then changes
      * nothing more, and the session takes prompts only once a load shows.
-     * `through` is the open channel. */
-    async function load(through: AcpChannel, sessionId: string) {
+     * `through` is the open channel, and `number` the count it opened as. */
+    async function load(through: AcpChannel, number: number, sessionId: string) {
       const session = get().sessions[sessionId]
       if (session === undefined) {
         return
       }
-      const restoration = { channel: channelNumber }
+      const restoration = { channel: number }
       restorations.set(sessionId, restoration)
       const latest = () => restorations.get(sessionId) === restoration
       const current = () => latest() && channel === through
-      patch(sessionId, { readiness: "loading" })
+      patch(sessionId, { readiness: "loading", failure: null })
+      let cwd: string | null = null
       try {
         const listed = session.cwd === null ? await locate(through, sessionId) : null
         if (!current()) {
           return
         }
-        const cwd = session.cwd ?? listed?.cwd ?? null
+        cwd = session.cwd ?? listed?.cwd ?? null
         if (cwd === null) {
           patch(sessionId, { missing: true, readiness: "failed" })
           return
         }
         patch(sessionId, { cwd, missing: false, title: listed?.title ?? session.title })
+        let request = loaded(through, sessionId, cwd)
+        let reading = false
         for (let attempt = 1; ; attempt++) {
           try {
-            if (await replay(through, sessionId, cwd, current)) {
+            if (await replay(sessionId, request, current)) {
               patch(sessionId, { catchingUp: false })
             }
             return
           } catch (error) {
-            if (!refusedForNow(error) || attempt === TRY_AGAIN_ATTEMPTS) {
+            if (!reading && heldElsewhere(error)) {
+              reading = true
+              request = read(through, sessionId, cwd, await holderOf(sessionId))
+              if (!current()) {
+                return
+              }
+              attempt = 0
+              continue
+            }
+            if (!refusedForNow(error) || attempt >= TRY_AGAIN_ATTEMPTS) {
               throw error
             }
           }
@@ -391,8 +461,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
         patch(sessionId, { catchingUp: false })
         if (channel === through) {
-          patch(sessionId, { readiness: "failed" })
-          set({ chatError: message(error) })
+          const failure = cwd === null ? message(error) : openFailure(cwd, message(error))
+          patch(sessionId, { readiness: "failed", failure })
         }
       }
     }
@@ -405,7 +475,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         try {
           return await through.newSession(cwd)
         } catch (error) {
-          if (!refusedForNow(error) || attempt === TRY_AGAIN_ATTEMPTS) {
+          if (!refusedForNow(error) || attempt >= TRY_AGAIN_ATTEMPTS) {
             throw error
           }
         }
@@ -503,7 +573,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (channel === null) {
           void connect().catch(() => undefined)
         } else {
-          void load(channel, sessionId)
+          void load(channel, channelNumber, sessionId)
         }
       },
       openIn: (cwd) => {
@@ -515,8 +585,28 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (channel === null) {
           void connect().catch(() => undefined)
         } else {
-          void load(channel, session.id)
+          void load(channel, channelNumber, session.id)
         }
+      },
+      open: (listed) => {
+        const shown = get().sessions[listed.id]
+        set({ activeSessionId: listed.id, chatError: null })
+        deps.route.write(listed.id)
+        if (shown?.readiness === "loading" || shown?.readiness === "ready") {
+          return
+        }
+        const session = shown ?? { ...emptySession(listed.id, listed.cwd), title: listed.title }
+        set({ sessions: { ...get().sessions, [listed.id]: { ...session, cwd: session.cwd ?? listed.cwd, missing: false } } })
+        if (channel === null) {
+          void connect().catch(() => undefined)
+        } else {
+          void load(channel, channelNumber, listed.id)
+        }
+      },
+      listSessions: async (cwd, cursor) => {
+        const through = await connect()
+        const listed = await through.listSessions(cursor, cwd ?? undefined)
+        return { sessions: listed.sessions.map(listedSession), nextCursor: listed.nextCursor ?? null }
       },
     }
   }

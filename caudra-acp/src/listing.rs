@@ -14,7 +14,7 @@ use crate::errors::{internal, invalid_params};
 use crate::translate::META_NAMESPACE;
 
 const PAGE_SIZE: usize = 100;
-const RELATIVE_CWD: &str = "cwd must be an absolute path";
+pub(crate) const RELATIVE_CWD: &str = "cwd must be an absolute path";
 const INVALID_CURSOR: &str = "cursor was not issued by session/list";
 const UNTITLED: &str = "Untitled session";
 const CURSOR_SEPARATOR: char = '.';
@@ -94,7 +94,10 @@ fn encode_cursor(row: &SessionListing) -> String {
 fn decode_cursor(cursor: &str) -> Result<(u64, CaudraId), AcpError> {
     cursor
         .split_once(CURSOR_SEPARATOR)
-        .and_then(|(updated_at, id)| Some((updated_at.parse().ok()?, id.parse().ok()?)))
+        .and_then(|(updated_at, id)| {
+            let updated_at = u64::try_from(updated_at.parse::<i64>().ok()?).ok()?;
+            Some((updated_at, id.parse().ok()?))
+        })
         .ok_or_else(|| invalid_params(INVALID_CURSOR))
 }
 
@@ -145,6 +148,11 @@ mod tests {
             .save(&session, None)
             .unwrap();
         SessionId::from(SessionRef::from(session.id).to_string())
+    }
+
+    /// A cursor naming a fresh id at `updated_at`.
+    fn cursor_at(updated_at: u64) -> String {
+        format!("{updated_at}{CURSOR_SEPARATOR}{}", CaudraId::generate())
     }
 
     fn listed(storage: &StateDir, request: ListSessionsRequest) -> ListSessionsResponse {
@@ -242,6 +250,8 @@ mod tests {
 
     #[test_case(ListSessionsRequest::new().cwd(PathBuf::from("relative/project")), RELATIVE_CWD ; "relative_cwd")]
     #[test_case(ListSessionsRequest::new().cursor("not-a-cursor".to_owned()), INVALID_CURSOR ; "foreign_cursor")]
+    #[test_case(ListSessionsRequest::new().cursor(cursor_at(i64::MAX.unsigned_abs() + 1)), INVALID_CURSOR ; "cursor_past_the_stored_times")]
+    #[test_case(ListSessionsRequest::new().cursor(format!("-1{CURSOR_SEPARATOR}{}", CaudraId::generate())), INVALID_CURSOR ; "cursor_before_the_epoch")]
     fn a_malformed_request_is_invalid_params(request: ListSessionsRequest, detail: &str) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());

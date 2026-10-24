@@ -9,12 +9,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
 
+use caudra_storage::StateDir;
+use caudra_storage::sessions::OpenSession;
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{HeaderMap, Method, StatusCode};
 use reqwest::{Client, RequestBuilder};
-use serde_json::json;
-#[cfg(unix)]
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::runtime::{Builder, Runtime};
 
@@ -23,8 +24,8 @@ use crate::auth::{LOGIN_FRAGMENT, Secret};
 use crate::instance::ServerUrl;
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, Limits, SERVE_LIMITS, ServeRecord, Server,
-    VERSION,
+    AcpConnector, AcpInput, AcpOutput, AcpStopError, HostSessions, Limits, SERVE_LIMITS,
+    ServeRecord, Server, VERSION,
 };
 
 /// Long enough for any request a test makes, so a server that never answers
@@ -32,7 +33,7 @@ use crate::{
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(unix)]
 const FAKE_SOCKET: &str = "fake.sock";
-pub(crate) const TOKEN_FIELD: &str = "token";
+const TOKEN_FIELD: &str = "token";
 /// The page every build serves, with or without the web UI.
 pub(crate) const PAGE_PATH: &str = "/";
 
@@ -42,12 +43,14 @@ pub(crate) struct Reply {
     pub body: String,
 }
 
-/// A server on a free loopback port, and a client that reaches it the way a
-/// browser on this machine would.
+/// A server on a free loopback port over a state directory of its own, and a
+/// client that reaches it the way a browser on this machine would.
 pub(crate) struct TestServer {
     pub server: Server,
+    pub state_dir: StateDir,
     client: Client,
     runtime: Runtime,
+    _state: TempDir,
 }
 
 impl TestServer {
@@ -65,14 +68,26 @@ impl TestServer {
         acp: Arc<dyn AcpConnector>,
     ) -> Self {
         let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_path_buf());
         Self {
-            server: Server::start(any_port, None, limits, socket_limits, acp).unwrap(),
+            server: Server::start(
+                any_port,
+                state_dir.clone(),
+                None,
+                limits,
+                socket_limits,
+                acp,
+            )
+            .unwrap(),
+            state_dir,
             client: Client::builder()
                 .no_proxy()
                 .timeout(CLIENT_TIMEOUT)
                 .build()
                 .unwrap(),
             runtime: Builder::new_current_thread().enable_all().build().unwrap(),
+            _state: state,
         }
     }
 
@@ -107,19 +122,37 @@ impl TestServer {
             request.json(&json!({ LOGIN_CODE_FIELD: code }))
         })
     }
+
+    /// A browser's credential: a fresh login code, redeemed.
+    pub(crate) fn device_token(&self) -> String {
+        let reply = self.redeem(&self.login_code());
+        let body: Value = serde_json::from_str(&reply.body).unwrap();
+        body[TOKEN_FIELD].as_str().unwrap().to_owned()
+    }
 }
 
 /// Stands in for the ACP host: writes each line it reads back twice in one
-/// write, as the host batches frames, and reports each client whose input
-/// ended.
+/// write, as the host batches frames, reports each client whose input
+/// ended, and says it has `open` open.
 pub(crate) struct Echo {
     detached: Sender<()>,
+    open: Vec<OpenSession>,
 }
 
 impl Echo {
     pub(crate) fn new() -> (Arc<Self>, Receiver<()>) {
+        Self::hosting(Vec::new())
+    }
+
+    pub(crate) fn hosting(open: Vec<OpenSession>) -> (Arc<Self>, Receiver<()>) {
         let (detached, detaches) = mpsc::channel();
-        (Arc::new(Self { detached }), detaches)
+        (Arc::new(Self { detached, open }), detaches)
+    }
+}
+
+impl HostSessions for Echo {
+    fn open_sessions(&self) -> Vec<OpenSession> {
+        self.open.clone()
     }
 }
 

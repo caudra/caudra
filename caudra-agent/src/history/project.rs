@@ -1,10 +1,8 @@
 //! Which sessions count as one project's history, shared by the `history` module and the UI.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use caudra_storage::checkout;
 use caudra_storage::history_search::{ProjectScope, WorkspaceIdentity};
-use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
 
@@ -19,24 +17,10 @@ impl HistoryProject {
     /// A local project: its main checkout and every verified linked worktree, named by the main
     /// checkout. Outside a repository, the directory alone. Reads the filesystem.
     pub fn local(cwd: &Path) -> Self {
-        let Some(found) = checkout::discover(cwd) else {
-            let root = canonicalize_clean(cwd);
-            return Self {
-                label: root.display().to_string(),
-                scope: ProjectScope::Local(vec![root]),
-            };
-        };
-        let mut roots: Vec<PathBuf> = checkout::members(&found.repository)
-            .into_iter()
-            .filter(|member| !member.prunable)
-            .map(|member| member.root)
-            .collect();
-        if !roots.contains(&found.root) {
-            roots.push(found.root);
-        }
+        let (root, scope) = ProjectScope::local(cwd);
         Self {
-            label: found.main_root.display().to_string(),
-            scope: ProjectScope::Local(roots),
+            label: root.display().to_string(),
+            scope,
         }
     }
 

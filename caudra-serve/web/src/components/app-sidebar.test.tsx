@@ -1,14 +1,131 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, mock, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { AppSidebar } from "@/components/app-sidebar"
 import { SidebarProvider } from "@/components/ui/sidebar"
-import { createAppStore, StoreContext } from "@/store"
+import { HELD_PATH, type ListedSession, type SessionPage } from "@/sessions/api"
+import { NO_PROJECTS, NO_SESSIONS } from "@/sessions/session-list"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
 
-const NO_SESSIONS = "No sessions yet."
-const NO_PROJECTS = "No projects yet."
+const APP = "/work/app"
+const LISTED: ListedSession = { id: "s1", cwd: APP, title: null, name: "fix the build" }
+/** How many sessions the server lists a page at a time. */
+const PAGE = 100
+const PAST_A_PAGE = PAGE + PAGE / 2
+const FIRST_CURSOR = String(PAGE)
+const SHOW_MORE_BUTTON = '[data-testid="show-more-sessions"]'
+const REFRESH_BUTTON = '[data-testid="refresh-sessions"]'
+const SESSION_ROW = '[data-testid="session-row"]'
+/** A session the list has not held. */
+const NEW_SESSION = "fresh"
 
-function sidebarWith(activeSessionId: string | null): string {
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) {
+    act(() => root.unmount())
+  }
+  document.body.replaceChildren()
+})
+
+const listedIn = (prefix: string, index: number): ListedSession => ({
+  id: `${prefix}${index}`,
+  cwd: APP,
+  title: null,
+  name: `session ${prefix}${index}`,
+})
+/** Sessions `from` to `to`, excluded, of the list `prefix` names. */
+const run = (prefix: string, from: number, to: number) =>
+  Array.from({ length: to - from }, (_, index) => listedIn(prefix, from + index))
+const ids = (sessions: ListedSession[]) => sessions.map((session) => session.id)
+
+/** A store whose server is reachable, its chat as `chatConnection` says. */
+function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore {
+  const store = createAppStore({
+    fetch: (async (path: string) => Response.json(path === HELD_PATH ? [] : [APP])) as typeof globalThis.fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ connection: "online", chatConnection })
+  return store
+}
+
+/** Lets every answer on its way land, and the sidebar render what it says. */
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+function mountSidebar(store: AppStore): HTMLElement {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() =>
+    root.render(
+      <StoreContext.Provider value={store}>
+        <SidebarProvider>
+          <AppSidebar />
+        </SidebarProvider>
+      </StoreContext.Provider>
+    )
+  )
+  return container
+}
+
+function click(container: HTMLElement, selector: string) {
+  const element = container.querySelector(selector)
+  expect(element).toBeInstanceOf(HTMLElement)
+  act(() => (element as HTMLElement).click())
+}
+
+const rowIds = (container: HTMLElement) =>
+  [...container.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id"))
+
+/** `sessions`, newest first, served a page at a time as the server serves them. */
+function paged(sessions: ListedSession[]) {
+  return mock((_cwd: string | null, cursor?: string) => {
+    const start = Number(cursor ?? 0)
+    const end = start + PAGE
+    return Promise.resolve({
+      sessions: sessions.slice(start, end),
+      nextCursor: end < sessions.length ? String(end) : null,
+    })
+  })
+}
+
+/** A list asked for, answered when the test says. */
+interface Asked {
+  cursor: string | undefined
+  answer: (page: SessionPage) => Promise<void>
+}
+
+function deferredLists(store: AppStore): Asked[] {
+  const asked: Asked[] = []
+  store.setState({
+    listSessions: (_cwd, cursor) =>
+      new Promise((resolve) =>
+        asked.push({
+          cursor,
+          answer: async (page) => {
+            resolve(page)
+            await settle()
+          },
+        })
+      ),
+  })
+  return asked
+}
+
+function sidebarWith(listed: ListedSession[] | null): string {
   const store = createAppStore({
     fetch: async () => Response.json({}),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -18,7 +135,7 @@ function sidebarWith(activeSessionId: string | null): string {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ activeSessionId })
+  store.setState({ listed, projects: (listed ?? []).map((session) => session.cwd) })
   // A server render reads the store's initial state; this one renders now.
   store.getInitialState = store.getState
   return renderToStaticMarkup(
@@ -30,9 +147,91 @@ function sidebarWith(activeSessionId: string | null): string {
   )
 }
 
-test("the sidebar says there are no projects or sessions only while none is open", () => {
-  expect(sidebarWith(null)).toContain(NO_SESSIONS)
-  expect(sidebarWith(null)).toContain(NO_PROJECTS)
-  expect(sidebarWith("s1")).not.toContain(NO_SESSIONS)
-  expect(sidebarWith("s1")).not.toContain(NO_PROJECTS)
+test("the sidebar says there are no projects or sessions only once an empty list arrives", () => {
+  expect(sidebarWith([])).toContain(NO_SESSIONS)
+  expect(sidebarWith([])).toContain(NO_PROJECTS)
+  for (const listed of [null, [LISTED]]) {
+    expect(sidebarWith(listed)).not.toContain(NO_SESSIONS)
+    expect(sidebarWith(listed)).not.toContain(NO_PROJECTS)
+  }
+  expect(sidebarWith([LISTED])).toContain(LISTED.name)
+})
+
+test("Show more keeps the pages it found when the open session is on the second", async () => {
+  const sessions = run("p", 0, PAST_A_PAGE)
+  const store = onlineStore()
+  const listSessions = paged(sessions)
+  store.setState({ listSessions, activeSessionId: sessions[PAGE + 1]!.id })
+  const container = mountSidebar(store)
+  await settle()
+
+  click(container, SHOW_MORE_BUTTON)
+  await settle()
+  await settle()
+
+  expect(listSessions.mock.calls).toEqual([[null], [null, FIRST_CURSOR]])
+  expect(rowIds(container)).toEqual(ids(sessions))
+})
+
+test("opening a session the list does not hold lists again", async () => {
+  const store = onlineStore()
+  const listSessions = paged([LISTED])
+  store.setState({ listSessions })
+  mountSidebar(store)
+  await settle()
+
+  act(() => store.setState({ activeSessionId: NEW_SESSION }))
+  await settle()
+
+  expect(listSessions.mock.calls).toEqual([[null], [null]])
+})
+
+const listAgain: [string, "open" | "reconnecting", (store: AppStore, container: HTMLElement) => void][] = [
+  ["the refresh button", "open", (_, container) => click(container, REFRESH_BUTTON)],
+  ["a reconnect", "reconnecting", (store) => act(() => store.setState({ chatConnection: "open" }))],
+]
+
+test.each(listAgain)("a page asked for before %s lists again leaves the new list as it is", async (_, chat, again) => {
+  const store = onlineStore(chat)
+  const asked = deferredLists(store)
+  const container = mountSidebar(store)
+  await asked[0]!.answer({ sessions: run("a", 0, PAGE), nextCursor: FIRST_CURSOR })
+
+  click(container, SHOW_MORE_BUTTON)
+  again(store, container)
+  const [, page, list] = asked
+  await list!.answer({ sessions: run("b", 0, PAGE), nextCursor: FIRST_CURSOR })
+  await page!.answer({ sessions: run("a", PAGE, PAST_A_PAGE), nextCursor: null })
+
+  expect(page!.cursor).toBe(FIRST_CURSOR)
+  expect(rowIds(container)).toEqual(ids(run("b", 0, PAGE)))
+  expect(container.querySelector(SHOW_MORE_BUTTON)).not.toBeNull()
+})
+
+test.each(listAgain)("Show more while %s lists again asks for nothing until the new list shows", async (_, chat, again) => {
+  const store = onlineStore(chat)
+  const asked = deferredLists(store)
+  const container = mountSidebar(store)
+  await asked[0]!.answer({ sessions: run("a", 0, PAGE), nextCursor: FIRST_CURSOR })
+
+  again(store, container)
+  click(container, SHOW_MORE_BUTTON)
+  const [, list, page] = asked
+  await list!.answer({ sessions: run("b", 0, PAGE), nextCursor: FIRST_CURSOR })
+  await page?.answer({ sessions: run("a", PAGE, PAST_A_PAGE), nextCursor: null })
+
+  expect(asked).toHaveLength(2)
+  expect(rowIds(container)).toEqual(ids(run("b", 0, PAGE)))
+})
+
+test("a page that starts with sessions already listed adds only the new ones", async () => {
+  const store = onlineStore()
+  const asked = deferredLists(store)
+  const container = mountSidebar(store)
+  await asked[0]!.answer({ sessions: run("a", 0, PAGE), nextCursor: FIRST_CURSOR })
+
+  click(container, SHOW_MORE_BUTTON)
+  await asked[1]!.answer({ sessions: run("a", PAGE - 1, PAST_A_PAGE), nextCursor: null })
+
+  expect(rowIds(container)).toEqual(ids(run("a", 0, PAST_A_PAGE)))
 })

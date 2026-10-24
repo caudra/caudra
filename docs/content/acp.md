@@ -83,8 +83,9 @@ ACP session ids are Caudra session ids, the same ones the TUI's session picker a
 | `session/fork` | Copies a stored session into a new one that carries the conversation and permission mode, without its conversation approvals. |
 | `session/close` | Cancels a running turn, then closes the session. |
 | `session/delete` | Deletes a stored session, and closes it first when it is open. |
+| `_caudra/session/read` | Takes `sessionId` and `cwd`. Replays a stored session as `session/load` does, then answers `{}`, without opening it. It works while another process has the session open, and shows what that process has saved so far. `cwd` places a session that recorded no absolute directory. |
 
-A prompt, close, or option change naming a session that is not open fails with `-32002` (resource not found), and so does a load, resume, or fork of a session that does not exist. Extra directories an editor asks for are checked but grant nothing: a session reaches only its working directory.
+A prompt, close, or option change naming a session that is not open fails with `-32002` (resource not found), and so does a load, resume, fork, or read of a session that does not exist. A load or resume of a session another Caudra process has open fails with `-32001` (session in use). Read it with `_caudra/session/read` instead, or close it there first. A new, load, resume, or fork of a session that runs on this machine, in a working directory that does not exist here, fails with `-32602` (invalid params) and `the directory <path> does not exist`. Extra directories an editor asks for are checked but grant nothing: a session reaches only its working directory.
 
 The model-written session name reaches the editor as a `session_info_update`. Loading, resuming, or forking a named session that is not open yet sends its stored title and last-update time right after the response. With a single editor connected, loading or resuming a session it already has open sends no title, because the editor got the title when the session opened or was named. Where several clients share a session, loading it sends its latest title and last-update time, and so does resuming it from a client that does not have it open yet.
 
@@ -222,8 +223,9 @@ A failed request carries its text in both `message` and `data.details`, so an ed
 | Code | When |
 | --- | --- |
 | `-32000` (`auth_required`) | The model's provider has no credentials, or rejected them. See [Authentication](#authentication). |
+| `-32001` (session in use) | Another Caudra process has the session open. See [Sessions](#sessions). |
 | `-32002` (resource not found) | The request names a session that is not open, or a stored session that does not exist. |
-| `-32003` (try again) | Caudra refused the request for now, and the request changes nothing. A `session/load` or `session/resume` gets this while this client has too much left to read of the sessions it loaded or is still loading. Keep reading what was sent, then send the request again. A request that opens a session (`session/new`, `session/load`, `session/resume`, or `session/fork`) also gets this while Caudra is busy starting many other sessions. Send it again once one of those sessions has started. |
+| `-32003` (try again) | Caudra refused the request for now, and the request changes nothing. A `session/load`, `session/resume`, or `_caudra/session/read` gets this while this client has too much left to read of the sessions it loaded or is still loading. Keep reading what was sent, then send the request again. A request that opens a session (`session/new`, `session/load`, `session/resume`, or `session/fork`) also gets this while Caudra is busy starting many other sessions. Send it again once one of those sessions has started. |
 | `-32600` (invalid request) | A request before `initialize`, a second prompt to a busy session, or a request line over the stdin limit. |
 | `-32601` (method not found) | An unknown method. |
 | `-32602` (invalid params) | Malformed params, an unknown config option or value, or a subagent or task that is not running. |

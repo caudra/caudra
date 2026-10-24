@@ -13,8 +13,8 @@ use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_storage::id::SessionRef;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use serde_json::value::to_raw_value;
+use serde_json::{Value, json};
 use tracing::{debug, warn};
 
 use crate::asks::{ClientProfile, settle};
@@ -27,14 +27,16 @@ use crate::errors::{
     INITIALIZE_FIRST, SHUTTING_DOWN, busy_starting, internal, invalid_params, invalid_request,
     params, parse_params, request_cancelled, still_replaying, unknown_session,
 };
+#[cfg(test)]
+use crate::lifecycle::StartStep;
 use crate::lifecycle::{
     CloseContext, Closing, FailedRuntime, Reopen, StartContext, StartRequest, load_response,
     resume_response, spawn_close, spawn_start,
 };
-use crate::listing::list_sessions;
+use crate::listing::{RELATIVE_CWD, list_sessions};
 use crate::methods;
 use crate::outbound::{Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound};
-use crate::restore::replay_stored;
+use crate::restore::{read_stored, replay_stored, size_stored};
 use crate::server::{Queued, Server, SessionSlot};
 use crate::session::SessionState;
 
@@ -50,6 +52,7 @@ const SESSION_PROMPT: &str = "session/prompt";
 const SESSION_SET_MODE: &str = "session/set_mode";
 const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
+pub(crate) const SESSION_READ: &str = "_caudra/session/read";
 const SESSION_METHOD_PREFIX: &str = "session/";
 const VALUE_ID_EXPECTED: &str = "config option expects a value id";
 const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
@@ -73,6 +76,15 @@ struct SessionScoped {
 struct SubagentTarget {
     session_id: SessionId,
     subagent_id: String,
+}
+
+/// A stored session to replay without opening it; `cwd` resolves the
+/// paths of one that recorded no absolute directory.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadTarget {
+    session_id: SessionId,
+    cwd: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -121,7 +133,9 @@ impl Server {
             let result = self.initialize(caller.connection, &raw);
             return self.respond(caller, result);
         }
-        if self.client(caller.connection).is_none() && method.starts_with(SESSION_METHOD_PREFIX) {
+        if self.client(caller.connection).is_none()
+            && (method.starts_with(SESSION_METHOD_PREFIX) || method == SESSION_READ)
+        {
             return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
         }
         match method {
@@ -135,6 +149,7 @@ impl Server {
                     .map(AgentResponse::ListSessionsResponse);
                 self.respond(caller, result);
             }
+            SESSION_READ => self.read_session(caller, &raw),
             SESSION_CLOSE => self.close_session(caller, raw, Closing::Close),
             SESSION_DELETE => self.close_session(caller, raw, Closing::Delete),
             SESSION_PROMPT | SESSION_SET_MODE | SESSION_SET_CONFIG_OPTION => {
@@ -323,6 +338,57 @@ impl Server {
         self.start(caller, fork, start);
     }
 
+    /// Replays a stored session to the caller, counted against its replay
+    /// budget like a load, but takes no lease and starts no agent, so a
+    /// session another process holds still shows, read-only.
+    fn read_session(&self, caller: Caller, raw: &Value) {
+        let target = match parse_params::<ReadTarget>(raw) {
+            Ok(target) if !target.cwd.is_absolute() => {
+                return self.respond(caller, Err(invalid_params(RELATIVE_CWD)));
+            }
+            Ok(target) => target,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Ok(session) = target.session_id.0.parse::<SessionRef>() else {
+            return self.respond(caller, Err(unknown_session(&target.session_id)));
+        };
+        let Some(connection) = self.reach(caller.connection).cloned() else {
+            return;
+        };
+        let Some(reserved) = connection.reserve_load() else {
+            return connection.respond(caller.request, Err(still_replaying()));
+        };
+        let storage = self.storage.clone();
+        let tools = Arc::clone(&self.params.stored_tools);
+        #[cfg(test)]
+        let steps = self.params.start_steps.clone();
+        smol::spawn(async move {
+            let read = smol::unblock(move || {
+                #[cfg(test)]
+                let reached = |step| {
+                    if let Some(reached) = &steps {
+                        reached(session.id(), step);
+                    }
+                };
+                #[cfg(test)]
+                if reserved.refusable() {
+                    reached(StartStep::SizingStored);
+                }
+                let sized = size_stored(&storage, &session, reserved)?;
+                #[cfg(test)]
+                reached(StartStep::ReadingHistory);
+                read_stored(&tools, &storage, &session, sized, &target.cwd)
+            })
+            .await;
+            let result = read.and_then(|replay| {
+                replay.send();
+                ext_response(&json!({}))
+            });
+            connection.respond(caller.request, result);
+        })
+        .detach();
+    }
+
     /// Closing cancels any turn and answers its prompt before the response;
     /// deleting closes first, then removes the stored session. A session the
     /// server runs is closed or deleted only by a connection attached to it.
@@ -356,14 +422,16 @@ impl Server {
             }
             Err(error) => return connection.respond(caller.request, Err(error)),
         };
-        let closing_slot = SessionSlot::Closing(Vec::new());
-        let state = match self
-            .sessions
-            .insert(SessionId::from(session.to_string()), closing_slot)
-        {
+        let key = SessionId::from(session.to_string());
+        let state = match self.sessions.remove(&key) {
             Some(SessionSlot::Active(state)) => Some(*state),
             _ => None,
         };
+        let closing_slot = SessionSlot::Closing {
+            cwd: state.as_ref().map(|state| state.cwd.clone()),
+            queued: Vec::new(),
+        };
+        self.sessions.insert(key, closing_slot);
         let ctx = CloseContext {
             connection,
             storage: self.storage.clone(),
@@ -378,7 +446,7 @@ impl Server {
         let starting = self
             .sessions
             .values()
-            .filter(|slot| matches!(slot, SessionSlot::Starting(_)))
+            .filter(|slot| matches!(slot, SessionSlot::Starting { .. }))
             .count();
         if starting >= MAX_STARTS_IN_FLIGHT {
             return self.respond(caller, Err(busy_starting()));
@@ -388,7 +456,10 @@ impl Server {
         };
         self.sessions.insert(
             SessionId::from(session.to_string()),
-            SessionSlot::Starting(Vec::new()),
+            SessionSlot::Starting {
+                cwd: request.cwd().to_path_buf(),
+                queued: Vec::new(),
+            },
         );
         spawn_start(ctx, caller, session, request);
     }
@@ -415,7 +486,7 @@ impl Server {
         };
         let state = match self.sessions.get_mut(&sid) {
             Some(SessionSlot::Active(state)) if state.outbound.attached(caller.connection) => state,
-            Some(SessionSlot::Starting(queued) | SessionSlot::Closing(queued)) => {
+            Some(SessionSlot::Starting { queued, .. } | SessionSlot::Closing { queued, .. }) => {
                 return queued.push(Queued {
                     from: caller.connection,
                     message: raw,
@@ -529,8 +600,12 @@ impl Server {
             Some(SessionSlot::Active(_)) => {
                 debug!(session = %sid, connection = %from, "session/cancel from a detached connection");
             }
-            Some(SessionSlot::Starting(queued)) => queued.push(Queued { from, message: raw }),
-            Some(SessionSlot::Closing(_)) => debug!(session = %sid, "session/cancel while closing"),
+            Some(SessionSlot::Starting { queued, .. }) => {
+                queued.push(Queued { from, message: raw })
+            }
+            Some(SessionSlot::Closing { .. }) => {
+                debug!(session = %sid, "session/cancel while closing")
+            }
             None => self.cancel_child_session(from, &sid),
         }
     }
@@ -575,7 +650,7 @@ impl Server {
             match slot {
                 SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
                 SessionSlot::Active(_) => {}
-                SessionSlot::Starting(queued) | SessionSlot::Closing(queued) => {
+                SessionSlot::Starting { queued, .. } | SessionSlot::Closing { queued, .. } => {
                     let before = queued.len();
                     queued.retain(|queued| {
                         queued.from != from
@@ -633,7 +708,14 @@ fn target<'a>(
         return Err(failure.refusal());
     }
     match sessions.get_mut(&sid) {
-        Some(SessionSlot::Starting(waiting) | SessionSlot::Closing(waiting)) => {
+        Some(
+            SessionSlot::Starting {
+                queued: waiting, ..
+            }
+            | SessionSlot::Closing {
+                queued: waiting, ..
+            },
+        ) => {
             waiting.push(queued);
             Ok(Target::Queued)
         }
@@ -779,7 +861,7 @@ fn value_id(value: &SessionConfigOptionValue) -> Result<&str, AcpError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::fs::File;
+    use std::fs::{self, File};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
@@ -787,19 +869,25 @@ mod tests {
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::permissions::PermissionManager;
-    use caudra_agent::tools::PermissionScopes;
+    use caudra_agent::tools::native;
     use caudra_agent::tools::native::plan::PlanTarget;
+    use caudra_agent::tools::{PermissionScopes, ToolRegistry, VIEW_IMAGE_TOOL_NAME};
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{
         AgentInput, CancelToken, DoneReason, ElicitAction, Envelope, EventSender, ExtractedCommand,
         InterruptSource, QueueItemId, SteeringQueueReceiver, StoredSession, ToolOutput,
         steering_queue,
     };
+    use caudra_config::FeatureFlags;
+    use caudra_providers::{ContentBlock, Message, Role, TokenUsage};
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
-    use caudra_providers::{Message, TokenUsage};
     use caudra_storage::id::CaudraId;
-    use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
+    use caudra_storage::sessions::{
+        OpenSession, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session, SessionDatabase,
+        SessionLease,
+    };
     use flume::Receiver;
+    use rusqlite::{Connection, TransactionBehavior};
     use serde_json::json;
     use test_case::test_case;
 
@@ -809,7 +897,7 @@ mod tests {
         DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED, TRY_AGAIN_ERROR_CODE,
         UNKNOWN_SESSION,
     };
-    use crate::lifecycle::{StartOutcome, StartStep, close_session};
+    use crate::lifecycle::{NO_DIRECTORY, StartOutcome, StartStep, close_session};
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES};
     use crate::test_support::{
@@ -818,7 +906,7 @@ mod tests {
         MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PLAN_FILE, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, allow_once, caller,
         effort_model, history_items, mcp_form, no_server, owed, owed_request, permission_manager,
-        selected_permission, state_dir,
+        project_dir, selected_permission, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
@@ -830,7 +918,6 @@ mod tests {
     const ANSWER_CHANNEL_CLEAR: &str =
         "an MCP answer must never reach the session's answer channel";
     const PROMPT_TEXT: &str = "rename foo to bar";
-    const PROJECT: &str = "/project";
     const STEER_TEXT: &str = "rename baz too";
     const STEER_PROMPT_ID: &str = "steer-prompt";
     const TURN_RUN: u64 = 1;
@@ -839,6 +926,8 @@ mod tests {
     const ANSWERED_ONCE: &str = "a prompt is answered exactly once";
     const MCP_COMMAND: &str = "deploys-mcp";
     const REMOTE_PLATFORM: &str = "linux";
+    const WAL_SUFFIX: &str = "-wal";
+    const SHM_SUFFIX: &str = "-shm";
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -856,7 +945,15 @@ mod tests {
         request(
             id,
             SESSION_LOAD,
-            json!({"sessionId": sid, "cwd": PROJECT, "mcpServers": []}),
+            json!({"sessionId": sid, "cwd": project_dir(), "mcpServers": []}),
+        )
+    }
+
+    fn read(id: i64, sid: &SessionId) -> Value {
+        request(
+            id,
+            SESSION_READ,
+            json!({"sessionId": sid, "cwd": project_dir()}),
         )
     }
 
@@ -1202,7 +1299,7 @@ mod tests {
         let sid = SessionId::from(UNKNOWN_SESSION);
         test.server
             .sessions
-            .insert(sid.clone(), SessionSlot::Starting(Vec::new()));
+            .insert(sid.clone(), SessionSlot::starting());
         test.server.handle_message(prompt(PROMPT_ID, &sid));
 
         test.server.handle_message(cancel_request(PROMPT_ID));
@@ -1215,7 +1312,7 @@ mod tests {
         );
         assert!(matches!(
             test.server.sessions.get(&sid),
-            Some(SessionSlot::Starting(queued)) if queued.is_empty()
+            Some(SessionSlot::Starting { queued, .. }) if queued.is_empty()
         ));
     }
 
@@ -1479,9 +1576,10 @@ mod tests {
         assert_eq!(owed_request(&test.session().pending), None);
     }
 
-    #[test_case(request(PROMPT_ID, SESSION_NEW, json!({"cwd": PROJECT, "mcpServers": []})) ; "new")]
+    #[test_case(request(PROMPT_ID, SESSION_NEW, json!({"cwd": project_dir(), "mcpServers": []})) ; "new")]
     #[test_case(load(PROMPT_ID, &SessionId::from(UNKNOWN_SESSION)) ; "load")]
     #[test_case(prompt(PROMPT_ID, &SessionId::from(UNKNOWN_SESSION)) ; "prompt")]
+    #[test_case(read(PROMPT_ID, &SessionId::from(UNKNOWN_SESSION)) ; "read")]
     fn session_methods_wait_for_initialize(message: Value) {
         let mut test = TestServer::initialized();
         *test.server.client() = None;
@@ -1511,7 +1609,7 @@ mod tests {
         let sid = SessionId::from(UNKNOWN_SESSION);
         test.server
             .sessions
-            .insert(sid.clone(), SessionSlot::Starting(Vec::new()));
+            .insert(sid.clone(), SessionSlot::starting());
 
         test.server.handle_message(prompt(SECOND_PROMPT_ID, &sid));
         assert!(test.frames.is_empty(), "the prompt waits for the start");
@@ -1533,7 +1631,7 @@ mod tests {
     fn loading_a_live_session_replays_it_without_a_second_agent() {
         let mut test = TestServer::with_session();
         let mut stored: Session<HistoryItem, TokenUsage, ToolOutput> =
-            Session::new(crate::test_support::SELECTED_SPEC, PROJECT);
+            Session::new(crate::test_support::SELECTED_SPEC, project_dir());
         stored.id = test.session().handle.session_id.id();
         stored.replace_messages(history_items(&[Message::user(PROMPT_TEXT.into())]));
         stored.save(&state_dir()).unwrap();
@@ -1559,6 +1657,40 @@ mod tests {
         assert_eq!(test.server.sessions.len(), 1);
     }
 
+    /// Reading a stored session replays it and answers without taking its
+    /// lease or starting it, so one another process holds still shows.
+    #[test]
+    fn reading_a_session_another_process_holds_replays_it_as_stored() {
+        let mut test = TestServer::initialized();
+        let id = CaudraId::generate();
+        store_history(id);
+        let _held_elsewhere = SessionLease::acquire(&state_dir(), id).unwrap();
+        let sid = stored_sid(id);
+
+        test.server.handle_message(read(PROMPT_ID, &sid));
+
+        let replayed = test.frames.recv().unwrap().message();
+        assert_eq!(replayed["params"]["sessionId"], sid.0.as_ref());
+        assert_eq!(replayed["params"]["update"]["content"]["text"], PROMPT_TEXT);
+        let answer = test.frames.recv().unwrap().message();
+        assert_eq!(
+            (answer["id"].as_i64(), &answer["result"]),
+            (Some(PROMPT_ID), &json!({}))
+        );
+        assert!(test.server.sessions.is_empty(), "a read starts no session");
+    }
+
+    #[test_case(UNKNOWN_SESSION.to_owned() ; "not_a_session_id")]
+    #[test_case(stored_sid(CaudraId::generate()).0.to_string() ; "never_stored")]
+    fn reading_a_session_nobody_stored_is_resource_not_found(sid: String) {
+        let test = TestServer::initialized();
+        let mut server = test.server;
+        server.handle_message(read(PROMPT_ID, &SessionId::from(sid)));
+
+        let answer = test.frames.recv().unwrap().message();
+        assert_eq!(error_of(&answer).0, i32::from(ErrorCode::ResourceNotFound));
+    }
+
     const CLOSE_ID: i64 = 21;
     const OUTSIDE: &str = "/outside";
     const RELATIVE: &str = "relative/dir";
@@ -1572,11 +1704,213 @@ mod tests {
     }
 
     fn store_prompt(sid: CaudraId, text: &str) {
+        store_messages(sid, &[Message::user(text.into())]);
+    }
+
+    fn store_messages(sid: CaudraId, messages: &[Message]) {
         let mut stored: Session<HistoryItem, TokenUsage, ToolOutput> =
-            Session::new(crate::test_support::SELECTED_SPEC, PROJECT);
+            Session::new(crate::test_support::SELECTED_SPEC, project_dir());
         stored.id = sid;
-        stored.replace_messages(history_items(&[Message::user(text.into())]));
+        stored.replace_messages(history_items(messages));
         stored.save(&state_dir()).unwrap();
+    }
+
+    /// What `frames` carried up to and with the answer to `id`.
+    fn through_answer(frames: &Receiver<Frame>, id: i64) -> Vec<Value> {
+        let mut carried = Vec::new();
+        while carried
+            .last()
+            .is_none_or(|message: &Value| message["id"] != id)
+        {
+            let frame = frames
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("answered within FRAME_TIMEOUT");
+            carried.push(frame.message());
+        }
+        carried
+    }
+
+    const VIEW_CALL: &str = "toolu_view";
+    const TOOL_CALL_UPDATE: &str = "tool_call";
+
+    /// A read shows a stored call by the kind a running session registers
+    /// its tool as, though it starts no runtime to register it.
+    #[test]
+    fn reading_a_session_shows_its_calls_by_their_registered_kind() {
+        let mut test = TestServer::initialized();
+        let tools = ToolRegistry::default();
+        native::register(&tools, FeatureFlags::all()).unwrap();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        params.stored_tools = Arc::new(tools);
+        let id = CaudraId::generate();
+        let call = ContentBlock::tool_use(VIEW_CALL, VIEW_IMAGE_TOOL_NAME, json!({}));
+        let viewed = Message {
+            role: Role::Assistant,
+            content: vec![call],
+            ..Default::default()
+        };
+        store_messages(id, &[Message::user(PROMPT_TEXT.into()), viewed]);
+
+        test.server.handle_message(read(PROMPT_ID, &stored_sid(id)));
+
+        let carried = through_answer(&test.frames, PROMPT_ID);
+        let call = carried
+            .iter()
+            .find(|message| message["params"]["update"]["sessionUpdate"] == TOOL_CALL_UPDATE)
+            .expect("the stored call is replayed");
+        assert_eq!(call["params"]["update"]["toolCallId"], VIEW_CALL);
+        assert_eq!(call["params"]["update"]["kind"], "read");
+    }
+
+    /// A read writes nothing: it shows a session while another process holds
+    /// the store's write lock, and marks the session opened by nobody.
+    #[test]
+    fn reading_a_session_writes_nothing_to_the_store() {
+        let mut test = TestServer::initialized();
+        let id = CaudraId::generate();
+        store_history(id);
+        let mut writer = Connection::open(state_dir().path().join(SESSIONS_DB_FILE)).unwrap();
+        let writing = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        test.server.handle_message(read(PROMPT_ID, &stored_sid(id)));
+        let carried = through_answer(&test.frames, PROMPT_ID);
+        drop(writing);
+
+        assert_eq!(carried.last().unwrap()["result"], json!({}), "{carried:?}");
+        let facts = SessionDatabase::open(&state_dir())
+            .unwrap()
+            .session_facts(None)
+            .unwrap();
+        let [read] = facts.as_slice() else {
+            panic!("{facts:?}");
+        };
+        assert_eq!(read.last_opened_at, None);
+    }
+
+    /// A store a read cannot open yet, as while its sidecars are half there,
+    /// is an internal error, not a session that does not exist.
+    #[test]
+    fn a_read_of_a_store_it_cannot_open_is_internal() {
+        let mut test = TestServer::initialized();
+        let id = CaudraId::generate();
+        store_history(id);
+        let database = state_dir().path().join(SESSIONS_DB_FILE);
+        let sidecar = |suffix: &str| {
+            let mut path = database.clone().into_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        File::create(sidecar(WAL_SUFFIX)).unwrap();
+        let _ = fs::remove_file(sidecar(SHM_SUFFIX));
+
+        test.server.handle_message(read(PROMPT_ID, &stored_sid(id)));
+
+        let answer = through_answer(&test.frames, PROMPT_ID);
+        assert_eq!(
+            error_of(answer.last().unwrap()).0,
+            i32::from(ErrorCode::InternalError)
+        );
+    }
+
+    /// A read places a session that recorded no absolute directory in
+    /// `cwd`, so a relative one is refused before anything is read.
+    #[test]
+    fn a_read_in_a_relative_directory_is_invalid_params() {
+        let mut test = TestServer::initialized();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let counted = HeldStarts::count(params);
+        let id = CaudraId::generate();
+        store_history(id);
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_READ,
+            json!({"sessionId": stored_sid(id), "cwd": RELATIVE}),
+        ));
+
+        let refused = test.next_message();
+        assert_eq!(
+            refused["error"]["code"],
+            i32::from(ErrorCode::InvalidParams)
+        );
+        assert_eq!(refused["error"]["data"], RELATIVE_CWD);
+        assert_eq!([counted.sized(), counted.reads()], [0, 0]);
+    }
+
+    /// A read admitted beside one whose stored conversation then fills its
+    /// connection's budget is refused once it reads its own stored size,
+    /// without reading its conversation.
+    #[test]
+    fn a_read_its_connection_has_no_room_for_once_sized_is_refused_unread() {
+        let mut test = TestServer::initialized();
+        let [filling, small] = [CaudraId::generate(), CaudraId::generate()];
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let held = HeldStarts::hold(params, move |id, step| {
+            step == StartStep::SizingStored || (id == filling && step == StartStep::ReadingHistory)
+        });
+        store_prompt(filling, &"x".repeat(LOAD_ADMITTED_BYTES));
+        store_prompt(small, PROMPT_TEXT);
+        let (stalled, frames) = test.connect_within(LOAD_ADMITTED_BYTES);
+
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            read(ADMITTED_ID, &stored_sid(filling)),
+        );
+        let sizing_filling = held.next();
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            read(REFUSED_ID, &stored_sid(small)),
+        );
+        let sizing_small = held.next();
+        drop(sizing_filling);
+        let reading_filling = held.next();
+        drop(sizing_small);
+        let refused = through_answer(&frames, REFUSED_ID);
+        assert_eq!(refused.len(), 1, "the refused read sends nothing");
+        assert_eq!(refused[0]["error"]["code"], TRY_AGAIN_ERROR_CODE);
+        assert_eq!(held.reads(), 1, "the refused read read nothing");
+        drop(reading_filling);
+
+        let filled = through_answer(&frames, ADMITTED_ID);
+        assert_eq!(filled.last().unwrap()["result"], json!({}));
+    }
+
+    /// A read sized while its connection had room is refused once what it
+    /// read finds that room taken meanwhile, and sends nothing of it.
+    #[test]
+    fn a_read_its_connection_has_no_room_for_once_read_is_refused() {
+        let mut test = TestServer::initialized();
+        let [small, filling] = [CaudraId::generate(), CaudraId::generate()];
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let held = HeldStarts::hold(params, move |id, step| {
+            id == small && step == StartStep::ReadingHistory
+        });
+        store_prompt(small, PROMPT_TEXT);
+        store_prompt(filling, &"x".repeat(LOAD_ADMITTED_BYTES));
+        let (stalled, frames) = test.connect_within(LOAD_ADMITTED_BYTES);
+
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            read(REFUSED_ID, &stored_sid(small)),
+        );
+        let reading_small = held.next();
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            read(ADMITTED_ID, &stored_sid(filling)),
+        );
+        let filled = through_answer(&frames, ADMITTED_ID);
+        drop(reading_small);
+        let refused = through_answer(&frames, REFUSED_ID);
+
+        assert_eq!(filled.last().unwrap()["result"], json!({}));
+        assert_eq!(refused.len(), 1, "the refused read sends nothing of it");
+        assert_eq!(refused[0]["error"]["code"], TRY_AGAIN_ERROR_CODE);
     }
 
     #[test]
@@ -1641,6 +1975,37 @@ mod tests {
         assert!(caudra_agent::open_stored_session(id, &state_dir()).is_err());
     }
 
+    /// A session closing here holds its lease until its close settles, so
+    /// it is listed until then: where it ran, or nowhere for a stored one
+    /// being deleted, which never opened here.
+    #[test_case(true ; "live_session")]
+    #[test_case(false ; "stored_session")]
+    fn a_closing_session_is_listed_until_its_close_settles(live: bool) {
+        let mut test = TestServer::initialized();
+        let sid = if live {
+            test.add_session()
+        } else {
+            SessionId::from(SessionRef::generate().to_string())
+        };
+        if let Some(SessionSlot::Active(state)) = test.server.sessions.get_mut(&sid) {
+            state.cwd = PathBuf::from(project_dir());
+        }
+        let id = sid.0.parse::<SessionRef>().unwrap().id();
+        store_history(id);
+
+        test.server
+            .handle_message(close(CLOSE_ID, SESSION_DELETE, &sid));
+        let closing = test.server.open_sessions();
+        test.settle_next();
+
+        let listed = OpenSession {
+            id,
+            cwd: live.then(|| PathBuf::from(project_dir())),
+        };
+        assert_eq!(closing, [listed]);
+        assert!(test.server.open_sessions().is_empty());
+    }
+
     /// A session the server runs is closed or deleted only by a connection
     /// attached to it; to any other it is as unknown as one nobody runs.
     #[test_case(SESSION_CLOSE ; "close")]
@@ -1697,7 +2062,7 @@ mod tests {
         test.server.handle_message(request(
             PROMPT_ID,
             SESSION_RESUME,
-            json!({"sessionId": sid, "cwd": PROJECT}),
+            json!({"sessionId": sid, "cwd": project_dir()}),
         ));
 
         let resumed = test.next_message();
@@ -1730,6 +2095,7 @@ mod tests {
     /// request it could never retry is told what is wrong with it instead.
     #[test_case(SESSION_LOAD ; "load")]
     #[test_case(SESSION_RESUME ; "resume")]
+    #[test_case(SESSION_READ ; "read")]
     fn a_connection_behind_on_its_replays_is_asked_to_try_again(method: &str) {
         let mut test = TestServer::with_session();
         let sid = test.sid.clone();
@@ -1743,10 +2109,10 @@ mod tests {
         let again = request(
             REFUSED_ID,
             method,
-            json!({"sessionId": sid, "cwd": PROJECT, "mcpServers": []}),
+            json!({"sessionId": sid, "cwd": project_dir(), "mcpServers": []}),
         );
         Server::handle_message(&mut test.server, stalled, again);
-        let malformed = request(MALFORMED_ID, method, json!({"cwd": PROJECT}));
+        let malformed = request(MALFORMED_ID, method, json!({"cwd": project_dir()}));
         Server::handle_message(&mut test.server, stalled, malformed);
 
         let sent: Vec<Value> = frames.drain().map(|frame| frame.message()).collect();
@@ -1952,7 +2318,13 @@ mod tests {
             counting.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }));
-        let new_session = |id| request(id, SESSION_NEW, json!({"cwd": PROJECT, "mcpServers": []}));
+        let new_session = |id| {
+            request(
+                id,
+                SESSION_NEW,
+                json!({"cwd": project_dir(), "mcpServers": []}),
+            )
+        };
         let mut starting: Vec<_> = (0..MAX_STARTS_IN_FLIGHT)
             .map(|_| {
                 test.server.handle_message(new_session(PROMPT_ID));
@@ -1987,7 +2359,7 @@ mod tests {
         test.server.handle_message(request(
             PROMPT_ID,
             SESSION_FORK,
-            json!({"sessionId": source.to_string(), "cwd": PROJECT}),
+            json!({"sessionId": source.to_string(), "cwd": project_dir()}),
         ));
         test.settle_next();
 
@@ -2004,9 +2376,9 @@ mod tests {
     #[test_case(SESSION_FORK, true ; "fork")]
     fn a_session_without_credentials_is_auth_required(method: &str, stored: bool) {
         let mut test = TestServer::signed_out();
-        let mut params = json!({"cwd": PROJECT, "mcpServers": []});
+        let mut params = json!({"cwd": project_dir(), "mcpServers": []});
         if stored {
-            let mut session = StoredSession::new(OFFLINE_SPEC, PROJECT);
+            let mut session = StoredSession::new(OFFLINE_SPEC, project_dir());
             session.save(&state_dir()).unwrap();
             params["sessionId"] = json!(SessionRef::from(session.id).to_string());
         }
@@ -2022,6 +2394,72 @@ mod tests {
         );
         assert_eq!(refused["error"]["data"][DATA_DETAILS], LOGIN_MISSING);
         assert!(test.server.sessions.is_empty());
+    }
+
+    const GONE_DIRECTORY: &str = "gone";
+
+    /// A local start in a directory that is gone says so, naming it, once
+    /// its runtime resolves local: before it forks, reads the fork or
+    /// launches, stopping that runtime and letting its lease go. A load or
+    /// resume reads the stored conversation first, for the workspace its
+    /// runtime resolves from.
+    #[test_case(SESSION_NEW, false, 0 ; "new")]
+    #[test_case(SESSION_LOAD, true, 1 ; "load")]
+    #[test_case(SESSION_RESUME, true, 1 ; "resume")]
+    #[test_case(SESSION_FORK, true, 0 ; "fork")]
+    fn a_local_start_in_a_directory_that_is_gone_names_it(
+        method: &str,
+        stored: bool,
+        reads: usize,
+    ) {
+        let mut test = TestServer::initialized();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let stops = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&stops);
+        params.runtime_resolver = Arc::new(move |_, _| {
+            Ok(AcpRuntime {
+                guard: Some(Box::new(CountingGuard(Arc::clone(&counting)))),
+                ..Default::default()
+            })
+        });
+        let counted = HeldStarts::count(params);
+        let counting_steps = params.start_steps.clone().expect("counted steps");
+        let (opened_tx, opened) = flume::unbounded();
+        params.start_steps = Some(Arc::new(move |id, step| {
+            if step == StartStep::Opening {
+                let _ = opened_tx.send(id);
+            }
+            counting_steps(id, step);
+        }));
+        let gone = Path::new(project_dir()).join(GONE_DIRECTORY);
+        let mut params = json!({"cwd": gone, "mcpServers": []});
+        let mut session = StoredSession::new(OFFLINE_SPEC, project_dir());
+        if stored {
+            session.save(&state_dir()).unwrap();
+            params["sessionId"] = json!(SessionRef::from(session.id).to_string());
+        }
+
+        test.server
+            .handle_message(request(PROMPT_ID, method, params));
+        test.settle_next();
+
+        let refused = test.next_message();
+        assert_eq!(
+            refused["error"]["code"],
+            i32::from(ErrorCode::InvalidParams)
+        );
+        assert_eq!(
+            refused["error"]["data"],
+            format!("the directory {} {NO_DIRECTORY}", gone.display())
+        );
+        assert_eq!([counted.reads(), counted.launches()], [reads, 0]);
+        assert_eq!(stops.load(Ordering::SeqCst), 1, "its runtime is stopped");
+        assert!(test.frames.is_empty(), "nothing is replayed");
+        assert!(test.server.sessions.is_empty());
+        let started = opened.try_recv().expect("the start opened its session");
+        assert!(SessionLease::acquire(&state_dir(), started).is_ok());
+        let written = StoredSession::list(gone.to_str().unwrap(), &state_dir()).unwrap();
+        assert!(written.is_empty(), "no fork is written");
     }
 
     #[test]
@@ -2058,9 +2496,9 @@ mod tests {
         );
     }
 
-    #[test_case(SESSION_NEW, json!({"cwd": PROJECT, "mcpServers": [], "additionalDirectories": [RELATIVE]}) ; "new")]
-    #[test_case(SESSION_RESUME, json!({"sessionId": SessionRef::generate().to_string(), "cwd": PROJECT, "additionalDirectories": [RELATIVE]}) ; "resume")]
-    #[test_case(SESSION_FORK, json!({"sessionId": SessionRef::generate().to_string(), "cwd": PROJECT, "additionalDirectories": [RELATIVE]}) ; "fork")]
+    #[test_case(SESSION_NEW, json!({"cwd": project_dir(), "mcpServers": [], "additionalDirectories": [RELATIVE]}) ; "new")]
+    #[test_case(SESSION_RESUME, json!({"sessionId": SessionRef::generate().to_string(), "cwd": project_dir(), "additionalDirectories": [RELATIVE]}) ; "resume")]
+    #[test_case(SESSION_FORK, json!({"sessionId": SessionRef::generate().to_string(), "cwd": project_dir(), "additionalDirectories": [RELATIVE]}) ; "fork")]
     fn a_relative_additional_directory_is_invalid_params(method: &str, params: Value) {
         let mut test = TestServer::initialized();
 
@@ -2075,10 +2513,11 @@ mod tests {
 
     #[test]
     fn additional_directories_are_deduplicated_without_the_cwd() {
-        let requested = [OUTSIDE, PROJECT, OUTSIDE].map(PathBuf::from);
+        let requested = [OUTSIDE, project_dir(), OUTSIDE].map(PathBuf::from);
 
         let directories =
-            check_additional_directories(UNKNOWN_SESSION, Path::new(PROJECT), &requested).unwrap();
+            check_additional_directories(UNKNOWN_SESSION, Path::new(project_dir()), &requested)
+                .unwrap();
 
         assert_eq!(directories, [PathBuf::from(OUTSIDE)]);
     }
@@ -2127,7 +2566,7 @@ mod tests {
             Ok(AcpRuntime {
                 guard: Some(guard()),
                 remote_environment: Some(RemoteEnvironment {
-                    cwd: PROJECT.into(),
+                    cwd: project_dir().into(),
                     platform: REMOTE_PLATFORM.into(),
                 }),
                 ..Default::default()
@@ -2137,7 +2576,7 @@ mod tests {
         test.server.handle_message(request(
             PROMPT_ID,
             SESSION_NEW,
-            json!({"cwd": PROJECT, "mcpServers": [server]}),
+            json!({"cwd": project_dir(), "mcpServers": [server]}),
         ));
         test.settle_next();
         test

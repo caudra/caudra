@@ -232,18 +232,35 @@ pub(crate) fn held_server(state_dir: &StateDir) -> Option<HeldServer> {
 /// without one, so this can be empty even when [`try_instance_lock`] returns
 /// `None`.
 pub fn open_instances(state_dir: &StateDir) -> Vec<CaudraId> {
-    held_sessions(&state_dir.for_class(StateClass::Persistent))
+    session_holders(state_dir)
         .into_iter()
         .map(|held| held.id)
         .collect()
 }
 
+/// The sessions open right now on the persistent database, each with the
+/// process that holds its lease when the lease file says so.
+pub fn session_holders(state_dir: &StateDir) -> Vec<HeldSession> {
+    held_sessions(&state_dir.for_class(StateClass::Persistent))
+}
+
 /// A session whose lease is held, and the process that holds it when its
 /// lease file says so.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct HeldSession {
+pub struct HeldSession {
     pub id: CaudraId,
     pub pid: Option<u32>,
+}
+
+/// A session whose lease a process holds, and the directory it runs in. Its
+/// lease names the process only where the platform says, so this is how a
+/// process tells its own sessions from those it finds held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenSession {
+    pub id: CaudraId,
+    /// `None` for a stored session being deleted that never opened here,
+    /// which runs nowhere.
+    pub cwd: Option<PathBuf>,
 }
 
 /// Writes this process's ID into a lease file it holds the lock on, so a

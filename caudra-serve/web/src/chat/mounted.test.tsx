@@ -6,11 +6,12 @@ import type { ElicitationSchema } from "@agentclientprotocol/sdk"
 
 import { FormCard } from "@/chat/ask-card"
 import { SHOWN_LINES } from "@/chat/budget"
-import { ChatPane } from "@/chat/chat-pane"
+import { ChatPane, HELD_PLACEHOLDER } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { emptySession } from "@/chat/reducer"
-import type { ChatItem, Readiness } from "@/chat/types"
+import type { ChatItem, Holder, Readiness } from "@/chat/types"
+import { HELD_DETAIL, HELD_UNNAMED_DETAIL, heldTitle } from "@/sessions/held-banner"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const SHOW_MORE = '[data-testid="show-more"]'
@@ -25,6 +26,10 @@ const DIR = "/proj"
 const DRAFT = "a prompt typed while the session loads"
 const PROMPT = '[data-testid="prompt"]'
 const SEND = '[data-testid="send"]'
+const HELD_BANNER = '[data-testid="held-banner"]'
+const OPEN_HERE = '[data-testid="open-here"]'
+const HOLDER_PID = 4242
+const TITLE = "Explain the build"
 const manyLines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index}`).join("\n")
 
 declare global {
@@ -262,5 +267,51 @@ describe("a session's composer", () => {
 
     expect(send.mock.calls).toEqual([[DRAFT]])
     expect(prompt(container)).toBe(DRAFT)
+  })
+})
+
+describe("a session another process holds", () => {
+  /** Shows session `SESSION` read-only, held by `holder`, and records what it opens. */
+  function heldPane(holder: Holder) {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    const open = mock((_: unknown) => undefined)
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: TITLE, readiness: "held", heldBy: holder } },
+      activeSessionId: SESSION,
+      open,
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+    return { container, open }
+  }
+
+  test.each([
+    ["a process it names", HOLDER_PID, HELD_DETAIL],
+    ["a process the platform does not name", null, HELD_UNNAMED_DETAIL],
+  ])("held by %s, it says so, takes no prompt, and opens here again on asking", (_, pid, detail) => {
+    const { container, open } = heldPane({ pid })
+    const banner = container.querySelector(HELD_BANNER)
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+
+    expect(banner?.textContent).toContain(heldTitle({ pid }))
+    expect(banner?.textContent).toContain(detail)
+    expect(prompt.disabled).toBe(true)
+    expect(prompt.placeholder).toBe(HELD_PLACEHOLDER)
+    expect(container.querySelector<HTMLButtonElement>(SEND)!.disabled).toBe(true)
+    click(container.querySelector(OPEN_HERE))
+
+    expect(open.mock.calls).toEqual([[{ id: SESSION, cwd: DIR, title: TITLE }]])
   })
 })

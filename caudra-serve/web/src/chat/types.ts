@@ -78,8 +78,15 @@ export interface Turn {
   promptId: string | null
 }
 
-/** Whether a session takes prompts: only once what it shows is current. */
-export type Readiness = "loading" | "ready" | "failed"
+/** Whether a session takes prompts: only once what it shows is current.
+ * One another process holds shows what it stored and takes none. */
+export type Readiness = "loading" | "ready" | "held" | "failed"
+
+/** The process that holds a session open, which names its pid only where
+ * the platform says. */
+export interface Holder {
+  pid: number | null
+}
 
 export interface ChatSession {
   id: string
@@ -91,6 +98,10 @@ export interface ChatSession {
    * replays, showing what it showed before. */
   catchingUp: boolean
   readiness: Readiness
+  /** Who holds the session, while it shows read-only. */
+  heldBy: Holder | null
+  /** Why the session's latest load failed, until it loads again. */
+  failure: string | null
   title: string | null
   items: ChatItem[]
   /** Item position by key, so a chunk finds its message without a scan. */
@@ -121,4 +132,6 @@ export type ChatEvent =
   | { type: "config"; configOptions: SessionConfigOption[] }
   /** The session's replay is in, so what it shows is current. */
   | { type: "ready" }
+  /** What the session stored is in, but another process holds it. */
+  | { type: "held"; holder: Holder }
   | { type: "notice"; text: string }

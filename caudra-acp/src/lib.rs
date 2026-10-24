@@ -61,6 +61,9 @@ pub struct AcpParams {
     pub model_policy: Arc<ModelPolicy>,
     pub runtime_resolver: AcpRuntimeResolver,
     pub accounts: Arc<dyn AcpAccounts>,
+    /// The tools a session registers, by name and kind, which show a stored
+    /// session read without starting it as a running session shows it.
+    pub stored_tools: Arc<ToolRegistry>,
     #[cfg(test)]
     pub(crate) start_steps: Option<StartHook>,
     #[cfg(test)]

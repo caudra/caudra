@@ -300,6 +300,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
         accounts: TestAccounts::new(true),
+        stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
     }
@@ -793,7 +794,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
-    use std::{env, fs, io, thread};
+    use std::{env, fs, io, slice, thread};
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
@@ -801,7 +802,7 @@ mod tests {
     use caudra_providers::Message;
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
-    use caudra_storage::sessions::SESSIONS_DB_LOCK_FILE;
+    use caudra_storage::sessions::{OpenSession, SESSIONS_DB_LOCK_FILE};
     use serde_json::{Value, json};
     use smol::{Timer, future};
     use tempfile::TempDir;
@@ -2286,6 +2287,43 @@ mod tests {
             let started = &frames[position(&frames, |frame| is_response(frame, starting))];
             assert!(held.stopped.try_recv().is_ok(), "the runtime shut down");
             assert!(lease_is_free(&started["result"]["sessionId"]));
+        });
+    }
+
+    /// The host names a session with its directory from the start it begins
+    /// until its close settles.
+    #[test]
+    fn host_lists_its_sessions_from_start_until_closed() {
+        isolated(|| {
+            let mut held = None;
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut params = params(SELECTED_SPEC, models);
+                held = Some(HeldStart::hold(&mut params));
+                params
+            });
+            let held = held.unwrap();
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let listed = || smol::block_on(host.host.sessions());
+            let starting =
+                client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+            held.entered.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            let while_starting = listed();
+            held.release.send(()).unwrap();
+            let sid = client.response(starting)["result"]["sessionId"].take();
+            let open = listed();
+            let close = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+            let settled = client.request(methods::SESSION_CLOSE, json!({"sessionId": sid}));
+            client.responses(&[close, settled]);
+            let closed = listed();
+            host.shutdown();
+
+            let id = sid.as_str().unwrap().parse().unwrap();
+            let session = OpenSession { id, cwd: Some(cwd) };
+            assert_eq!(while_starting, slice::from_ref(&session));
+            assert_eq!(open, [session]);
+            assert!(closed.is_empty(), "{closed:?}");
         });
     }
 

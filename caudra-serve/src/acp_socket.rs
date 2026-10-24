@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::Ticket;
 use crate::routes::AppState;
+use crate::sessions::HostSessions;
 
 pub(crate) const ACP_PATH: &str = "/api/acp";
 pub(crate) const TICKET_PATH: &str = "/api/acp/ticket";
@@ -99,7 +100,7 @@ pub type AcpOutput = Box<dyn AsyncWrite + Unpin + Send>;
 pub type AcpStopError = Box<dyn Error + Send + Sync>;
 
 /// What serves ACP to the sockets: in `caudra serve`, its one shared host.
-pub trait AcpConnector: Send + Sync {
+pub trait AcpConnector: HostSessions {
     /// Serves one more client: requests in on `input`, frames out on
     /// `output`. Either one ending detaches the client.
     fn connect(&self, input: AcpInput, output: AcpOutput);
@@ -135,6 +136,11 @@ pub(crate) struct Sockets {
 }
 
 impl Sockets {
+    /// The host the sockets connect to.
+    pub(crate) fn host(&self) -> Arc<dyn AcpConnector> {
+        Arc::clone(&self.connector)
+    }
+
     pub(crate) fn new(
         connector: Arc<dyn AcpConnector>,
         limits: SocketLimits,

@@ -27,6 +27,7 @@ import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
   REQUEST_RESOLVED,
+  SESSION_READ,
   STEER_DELIVERY,
   TURN_ENDED,
   TURN_STARTED,
@@ -56,7 +57,12 @@ export interface AcpChannel {
   initialize: () => Promise<InitializeResponse>
   newSession: (cwd: string) => Promise<NewSessionResponse>
   loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
-  listSessions: (cursor?: string) => Promise<ListSessionsResponse>
+  /** The server's sessions, newest first, a page at a time; only those in
+   * `cwd` when it is given. */
+  listSessions: (cursor?: string, cwd?: string) => Promise<ListSessionsResponse>
+  /** Replays a stored session without opening it, so one another process
+   * holds still shows; `cwd` places a session that recorded no directory. */
+  readSession: (sessionId: string, cwd: string) => Promise<unknown>
   prompt: (sessionId: string, promptId: string, text: string, steer: boolean) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
   setConfigOption: (
@@ -123,7 +129,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     newSession: (cwd) => agent.request("session/new", { cwd, mcpServers: [] }),
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
-    listSessions: (cursor) => agent.request("session/list", cursor === undefined ? {} : { cursor }),
+    listSessions: (cursor, cwd) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }) }),
+    readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd }),
     prompt: (sessionId, promptId, text, steer) =>
       agent.request("session/prompt", {
         sessionId,

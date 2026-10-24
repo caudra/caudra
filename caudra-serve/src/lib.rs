@@ -11,6 +11,7 @@ mod instance;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
 mod routes;
+mod sessions;
 #[cfg(test)]
 mod test_server;
 
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::serve::Listener;
-use caudra_storage::StorageError;
+use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -64,6 +65,7 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
+pub use sessions::HostSessions;
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
 /// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an
@@ -255,9 +257,10 @@ impl Server {
     /// Listens on `addr` before it returns, so a client may connect at once.
     /// With a `claim`, it also listens on the claim's socket on Unix, and
     /// then publishes both. Port 0 picks a free port. Each ACP socket is one
-    /// more client of `acp`.
+    /// more client of `acp`. The session routes read `state_dir`.
     pub(crate) fn start(
         addr: SocketAddr,
+        state_dir: StateDir,
         claim: Option<Instance>,
         limits: Limits,
         socket_limits: SocketLimits,
@@ -309,6 +312,7 @@ impl Server {
             },
             stop: stop.clone(),
             sockets,
+            state_dir,
         });
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;

@@ -59,8 +59,9 @@ pub use database::{
     persistent_session_titles, set_eager_load_limit,
 };
 pub use lease::{
-    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, ServeLock, SessionLease, hold_instance,
-    open_instances, try_instance_lock, try_serve_lock,
+    HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
+    SessionLease, hold_instance, open_instances, session_holders, try_instance_lock,
+    try_serve_lock,
 };
 pub use prompts::SessionPreview;
 pub use types::PermissionMode;

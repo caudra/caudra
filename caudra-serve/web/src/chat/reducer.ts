@@ -29,6 +29,8 @@ export function emptySession(id: string, cwd: string | null): ChatSession {
     missing: false,
     catchingUp: false,
     readiness: "loading",
+    heldBy: null,
+    failure: null,
     title: null,
     items: [],
     positions: {},
@@ -49,6 +51,7 @@ export function clearedSession(session: ChatSession): ChatSession {
     title: session.title,
     configOptions: session.configOptions,
     readiness: session.readiness,
+    heldBy: session.heldBy,
   }
 }
 
@@ -276,6 +279,11 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       return
     case "ready":
       session.readiness = "ready"
+      session.heldBy = null
+      return
+    case "held":
+      session.readiness = "held"
+      session.heldBy = event.holder
       return
     case "notice":
       push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.text })

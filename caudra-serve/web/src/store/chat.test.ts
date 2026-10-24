@@ -1,11 +1,15 @@
 import { expect, test } from "bun:test"
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AcpSocket } from "@/acp/socket"
-import { STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
+import { SESSION_READ, STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
+import { ChatPane } from "@/chat/chat-pane"
 import { locationRoute } from "@/lib/session-route"
-import { createAppStore, RETRY_FIRST_MS, type AppStore, type StoreDeps, type TokenStorage } from "@/store"
-import { TRY_AGAIN_ATTEMPTS, TRY_AGAIN_FIRST_MS, TRY_AGAIN } from "@/store/chat"
+import { createAppStore, RETRY_FIRST_MS, StoreContext, type AppStore, type StoreDeps, type TokenStorage } from "@/store"
+import { HELD_PATH } from "@/sessions/api"
+import { openFailure, SESSION_IN_USE, TRY_AGAIN_ATTEMPTS, TRY_AGAIN_FIRST_MS, TRY_AGAIN } from "@/store/chat"
 
 const SESSION = "s1"
 const REFUSED = "still sending an earlier replay"
@@ -40,10 +44,21 @@ const ALLOW = { optionId: "allow", name: "Allow", kind: "allow_once" as const }
 const ALLOWED = { outcome: { outcome: "selected" as const, optionId: ALLOW.optionId } }
 /** JSON-RPC's code for a request the agent failed to answer. */
 const INTERNAL_ERROR = -32603
+const HELD_SESSION = "s7"
+const HOLDER_PID = 4242
+const IN_USE = "session is in use by another process"
+const INVALID_PARAMS = -32602
+const BARE_INVALID = "Invalid params"
+const NO_DIRECTORY = "No such file or directory (os error 2)"
+const OTHER_SESSION = "s8"
+const CHAT_STATUS = '[data-testid="chat-status"]'
+/** More waits than a load and a read may take together, so a retry that
+ * never gives up fails the test instead of hanging it. */
+const WAITS_BOUND = 4 * TRY_AGAIN_ATTEMPTS
 
 type Request = { id: number; method: string; params: Record<string, unknown> }
-type Listed = { sessionId: string; cwd: string; title?: string }
-type RefusedWith = { code: number; message: string }
+type Listed = { sessionId: string; cwd: string; title?: string; _meta?: unknown }
+type RefusedWith = { code: number; message: string; data?: unknown }
 
 function chunk(sessionId: string, sessionUpdate: string, text: string): AnyMessage {
   return {
@@ -77,6 +92,8 @@ class ScriptedAgent {
   /** How many loads to come the agent refuses for now, and why. */
   refusals = 0
   refusedWith = REFUSED
+  /** How many reads to come the agent refuses for now, as it does loads. */
+  readRefusals = 0
   /** How many new sessions to come the agent refuses as busy starting others. */
   busyStarts = 0
   /** Answers to loads held back until released, when set: each answers
@@ -86,6 +103,10 @@ class ScriptedAgent {
   heldLists: (() => void)[] | null = null
   /** The pickers a load answers with. */
   loadedOptions: unknown[] = []
+  /** Sessions another process holds, whose loads are refused as in use. */
+  heldElsewhere = new Set<string>()
+  /** What every load to come fails with, when set. */
+  failedLoads: RefusedWith | null = null
   private opened = 0
   private controllers: ReadableStreamDefaultController<AnyMessage>[] = []
   private closers: (() => void)[] = []
@@ -111,12 +132,25 @@ class ScriptedAgent {
           controller.enqueue({ jsonrpc: "2.0", id: request.id, error: { code: TRY_AGAIN, message: this.refusedWith } })
           return
         }
+        if (request.method === SESSION_READ && this.readRefusals > 0) {
+          this.readRefusals--
+          controller.enqueue({ jsonrpc: "2.0", id: request.id, error: { code: TRY_AGAIN, message: this.refusedWith } })
+          return
+        }
+        if (request.method === "session/load" && this.failedLoads !== null) {
+          controller.enqueue({ jsonrpc: "2.0", id: request.id, error: this.failedLoads } as AnyMessage)
+          return
+        }
+        if (request.method === "session/load" && this.heldElsewhere.has(request.params.sessionId as string)) {
+          controller.enqueue({ jsonrpc: "2.0", id: request.id, error: { code: SESSION_IN_USE, message: IN_USE } })
+          return
+        }
         if (request.method === "session/new" && this.busyStarts > 0) {
           this.busyStarts--
           controller.enqueue({ jsonrpc: "2.0", id: request.id, error: { code: TRY_AGAIN, message: BUSY } })
           return
         }
-        if (request.method === "session/load") {
+        if (request.method === "session/load" || request.method === SESSION_READ) {
           const sessionId = request.params.sessionId as string
           controller.enqueue(chunk(sessionId, "user_message_chunk", SAID))
           controller.enqueue(chunk(sessionId, "agent_message_chunk", REPLIED))
@@ -148,6 +182,8 @@ class ScriptedAgent {
         return { sessionId: `s${++this.opened}` }
       case "session/load":
         return { configOptions: this.loadedOptions }
+      case SESSION_READ:
+        return {}
       case "session/list": {
         const page = Number(params.cursor ?? 0)
         const nextCursor = page + 1 < this.listed.length ? String(page + 1) : null
@@ -177,7 +213,11 @@ class ScriptedAgent {
   }
 
   loads(): Request["params"][] {
-    return this.received.filter((request) => request.method === "session/load").map((request) => request.params)
+    return this.requests("session/load")
+  }
+
+  requests(method: string): Request["params"][] {
+    return this.received.filter((request) => request.method === method).map((request) => request.params)
   }
 }
 
@@ -391,11 +431,14 @@ test("a load refused every time gives up after its last attempt and says why", a
     await until(() => agent.loads().length === 1 + attempt && store.getState().sessions[SESSION]!.catchingUp)
     fireTimers()
   }
-  await until(() => store.getState().chatError !== null)
+  await until(() => store.getState().sessions[SESSION]!.failure !== null)
 
   expect(agent.loads().length).toBe(1 + TRY_AGAIN_ATTEMPTS)
-  expect(store.getState().chatError).toBe(REFUSED)
-  expect(store.getState().sessions[SESSION]).toMatchObject({ catchingUp: false, readiness: "failed" })
+  expect(store.getState().sessions[SESSION]).toMatchObject({
+    catchingUp: false,
+    readiness: "failed",
+    failure: openFailure(DIR, REFUSED),
+  })
   expect(store.getState().send(FIRST_PROMPT)).toBe(false)
 })
 
@@ -739,4 +782,203 @@ test("a directory picked while a reconnect still looks the session up keeps the 
   expect(store.getState().sessions[SESSION]).toMatchObject({ cwd: PICKED_DIR, missing: false, readiness: "ready" })
   expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: PICKED_DIR })])
   expect(store.getState().chatError).toBeNull()
+})
+
+/** A store whose server says another process, `HOLDER_PID`, holds `HELD_SESSION`. */
+function heldStart(agent: ScriptedAgent, overrides: Partial<StoreDeps> = {}) {
+  agent.heldElsewhere.add(HELD_SESSION)
+  const fetch = async (path: string | URL | Request) =>
+    path === HELD_PATH ? Response.json([{ id: HELD_SESSION, pid: HOLDER_PID }]) : Response.json({ ticket: "ticket" })
+  return start(agent, { fetch: fetch as typeof globalThis.fetch, ...overrides })
+}
+
+const heldSession = (store: AppStore) => store.getState().sessions[HELD_SESSION]!
+const heldTranscript = (store: AppStore) =>
+  heldSession(store).items.map((item) => (item.type === "message" ? [item.role, item.text] : item.type))
+
+test("a session another process holds shows read-only from storage and names that process", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  expect(agent.received.filter((request) => request.method !== "initialize").map(({ method, params }) => [method, params])).toEqual([
+    ["session/load", { sessionId: HELD_SESSION, cwd: DIR, mcpServers: [] }],
+    [SESSION_READ, { sessionId: HELD_SESSION, cwd: DIR }],
+  ])
+  expect(heldTranscript(store)).toEqual([
+    ["user", SAID],
+    ["agent", REPLIED],
+  ])
+  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID })
+  expect(store.getState().chatError).toBeNull()
+  expect(store.getState().send(FIRST_PROMPT)).toBe(false)
+})
+
+test("opening a held session again loads it, and it takes prompts once its holder let go", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  agent.heldElsewhere.delete(HELD_SESSION)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "ready")
+
+  expect(agent.loads().length).toBe(2)
+  expect(heldSession(store).heldBy).toBeNull()
+  expect(heldTranscript(store)).toEqual([
+    ["user", SAID],
+    ["agent", REPLIED],
+  ])
+  expect(store.getState().send(FIRST_PROMPT)).toBe(true)
+})
+
+test("a link to a held session shows it read-only where the server lists it", async () => {
+  const agent = new ScriptedAgent()
+  agent.listed = [[{ sessionId: HELD_SESSION, cwd: LINKED_DIR }]]
+  const { store } = heldStart(agent, { route: { read: () => HELD_SESSION, write: () => undefined } })
+
+  store.getState().resume()
+  await until(() => heldSession(store)?.readiness === "held")
+
+  expect(agent.received.find((request) => request.method === SESSION_READ)!.params).toEqual({
+    sessionId: HELD_SESSION,
+    cwd: LINKED_DIR,
+  })
+  expect(store.getState().activeSessionId).toBe(HELD_SESSION)
+  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID })
+})
+
+test.each([
+  ["its whole data", NO_DIRECTORY, `${BARE_INVALID}: ${NO_DIRECTORY}`],
+  ["the details of its data", { details: NO_DIRECTORY }, `${BARE_INVALID}: ${NO_DIRECTORY}`],
+  ["details its message already says", { details: BARE_INVALID }, BARE_INVALID],
+  ["no reason", undefined, BARE_INVALID],
+])("a load that fails with %s says why once, where it tried", async (_, data, said) => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  agent.failedLoads = { code: INVALID_PARAMS, message: BARE_INVALID, data }
+
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).failure !== null)
+
+  expect(heldSession(store)).toMatchObject({ readiness: "failed", failure: openFailure(DIR, said) })
+})
+
+/** What the chat pane's status line says for the open session, if anything. */
+function chatStatus(store: AppStore): string | null {
+  store.getInitialState = store.getState
+  const page = document.createElement("div")
+  page.innerHTML = renderToStaticMarkup(createElement(StoreContext.Provider, { value: store }, createElement(ChatPane, { intro: null })))
+  return page.querySelector(CHAT_STATUS)?.textContent ?? null
+}
+
+test("a held session's read gets its own tries, however many its load used", async () => {
+  const agent = new ScriptedAgent()
+  const { store, retries, pendingTimers, fireTimers } = heldStart(agent)
+  agent.refusals = TRY_AGAIN_ATTEMPTS - 1
+  agent.readRefusals = TRY_AGAIN_ATTEMPTS
+
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  for (let waits = 0; waits < WAITS_BOUND && heldSession(store).failure === null; waits++) {
+    await until(() => pendingTimers().length > 0 || heldSession(store).failure !== null)
+    fireTimers()
+  }
+
+  const backOffs = Array.from({ length: TRY_AGAIN_ATTEMPTS - 1 }, (_, index) => TRY_AGAIN_FIRST_MS * 2 ** index)
+  expect(retries).toEqual([...backOffs, ...backOffs])
+  expect(agent.loads()).toHaveLength(TRY_AGAIN_ATTEMPTS)
+  expect(agent.requests(SESSION_READ)).toHaveLength(TRY_AGAIN_ATTEMPTS)
+  expect(heldSession(store)).toMatchObject({ readiness: "failed", catchingUp: false, failure: openFailure(DIR, REFUSED) })
+})
+
+test("a failed load's reason shows only while its session is open", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  agent.failedLoads = { code: INVALID_PARAMS, message: BARE_INVALID }
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).failure !== null)
+  expect(chatStatus(store)).toBe(openFailure(DIR, BARE_INVALID))
+
+  agent.failedLoads = null
+  store.getState().open({ id: OTHER_SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[OTHER_SESSION]!.readiness === "ready")
+
+  expect(chatStatus(store)).toBeNull()
+  expect(heldSession(store).failure).toBe(openFailure(DIR, BARE_INVALID))
+})
+
+test("a session opened again after its load failed stops showing why while it loads", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  agent.failedLoads = { code: INVALID_PARAMS, message: BARE_INVALID }
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).failure !== null)
+
+  agent.failedLoads = null
+  agent.heldLoads = []
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldLoads!.length === 1)
+  expect(heldSession(store).readiness).toBe("loading")
+  expect(chatStatus(store)).toBeNull()
+  agent.heldLoads[0]!()
+  await until(() => heldSession(store).readiness === "ready")
+
+  expect(heldSession(store).failure).toBeNull()
+  expect(chatStatus(store)).toBeNull()
+})
+
+test("a load that fails once another session is open leaves the open session's status alone", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await store.getState().listSessions(null)
+  agent.heldLoads = []
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  store.getState().open({ id: OTHER_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldLoads!.length === 2)
+  const [inactive, active] = agent.heldLoads
+
+  active!()
+  await until(() => store.getState().sessions[OTHER_SESSION]!.readiness === "ready")
+  inactive!({ code: INVALID_PARAMS, message: BARE_INVALID })
+  await until(() => heldSession(store).failure !== null)
+
+  expect(store.getState().activeSessionId).toBe(OTHER_SESSION)
+  expect(chatStatus(store)).toBeNull()
+})
+
+test("the list names a session by its first prompt, keeps its title, and pages where the server says", async () => {
+  const agent = new ScriptedAgent()
+  agent.listed = [
+    [{ sessionId: SESSION, cwd: DIR, title: LISTED_TITLE, _meta: { caudra: { firstPrompt: FIRST_PROMPT } } }],
+    [{ sessionId: HELD_SESSION, cwd: DIR }],
+  ]
+  const { store } = start(agent)
+
+  const first = await store.getState().listSessions(DIR)
+  const next = await store.getState().listSessions(DIR, first.nextCursor!)
+
+  expect(first).toEqual({ sessions: [{ id: SESSION, cwd: DIR, title: LISTED_TITLE, name: FIRST_PROMPT }], nextCursor: "1" })
+  expect(next).toEqual({ sessions: [{ id: HELD_SESSION, cwd: DIR, title: null, name: HELD_SESSION }], nextCursor: null })
+  expect(agent.requests("session/list")).toEqual([{ cwd: DIR }, { cursor: "1", cwd: DIR }])
+})
+
+test("a new session that could not start stops saying why once a session opens", async () => {
+  const agent = new ScriptedAgent()
+  const { store, retries, fireTimers } = start(agent)
+  agent.busyStarts = TRY_AGAIN_ATTEMPTS
+  const opening = store.getState().newSession(DIR)
+  for (let waits = 1; waits < TRY_AGAIN_ATTEMPTS; waits++) {
+    await until(() => retries.length === waits)
+    fireTimers()
+  }
+  await opening
+  expect(chatStatus(store)).toBe(BUSY)
+
+  store.getState().open({ id: OTHER_SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[OTHER_SESSION]!.readiness === "ready")
+
+  expect(chatStatus(store)).toBeNull()
 })

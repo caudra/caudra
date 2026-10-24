@@ -386,14 +386,15 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
 mod tests {
     use http::header::{AUTHORIZATION, COOKIE, HOST, SET_COOKIE};
     use http::{HeaderName, Method, StatusCode};
-    use serde_json::Value;
     use test_case::test_case;
 
     use super::*;
     use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, SHUTDOWN_PATH};
-    use crate::test_server::{PAGE_PATH, TOKEN_FIELD, TestServer};
+    use crate::sessions::{HELD_PATH, PROJECTS_PATH, search_path};
+    use crate::test_server::{PAGE_PATH, TestServer};
 
     const WRONG_TOKEN: &str = "not-a-credential";
+    const SEARCHED_WORD: &str = "deploy";
     const LOWERCASE_SCHEME: &str = "bearer";
     const COOKIE_NAME: &str = "caudra_serve";
     const ONE_SECOND: Duration = Duration::from_secs(1);
@@ -407,12 +408,6 @@ mod tests {
         TwoSpaces,
         DeviceToken,
         SecretInCookie,
-    }
-
-    fn device_token(server: &TestServer) -> String {
-        let reply = server.redeem(&server.login_code());
-        let body: Value = serde_json::from_str(&reply.body).unwrap();
-        body[TOKEN_FIELD].as_str().unwrap().to_owned()
     }
 
     fn header(credential: &Credential, server: &TestServer) -> Option<(HeaderName, String)> {
@@ -429,7 +424,7 @@ mod tests {
             Credential::TwoSpaces => Some((AUTHORIZATION, format!("{BEARER_SCHEME}  {secret}"))),
             Credential::DeviceToken => Some((
                 AUTHORIZATION,
-                format!("{BEARER_SCHEME} {}", device_token(server)),
+                format!("{BEARER_SCHEME} {}", server.device_token()),
             )),
             Credential::SecretInCookie => Some((COOKIE, format!("{COOKIE_NAME}={secret}"))),
         }
@@ -445,9 +440,13 @@ mod tests {
     fn api_answers_by_who_asks(credential: Credential, principal: Option<Principal>) {
         let server = TestServer::start();
         let header = header(&credential, &server);
+        let search = search_path(SEARCHED_WORD, None);
 
         for (method, path, browsers_may) in [
             (Method::GET, INFO_PATH, true),
+            (Method::GET, &search, true),
+            (Method::GET, HELD_PATH, true),
+            (Method::GET, PROJECTS_PATH, true),
             (Method::POST, LOGIN_CODE_PATH, false),
             (Method::POST, SHUTDOWN_PATH, false),
         ] {

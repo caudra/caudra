@@ -75,7 +75,7 @@ A request without a credential, or with a wrong one, gets `401 Unauthorized`.
 
 ## Web UI
 
-The web UI has a sidebar for projects and sessions, a main pane with the [chat](#chat), and the server's version. The sidebar lists no projects or sessions yet.
+The web UI has a sidebar for projects and sessions, a main pane with the [chat](#chat), and the server's version.
 
 The page asks the server for `/api/info` every two seconds. When the server stops, a banner says that it is unreachable within a few seconds, and it clears once the server answers again. A restarted server has signed every browser out, so the page then asks you to open the link the new server prints.
 
@@ -88,6 +88,10 @@ A `caudra` built without the web UI serves a page that says so in its place. To 
 ## Chat
 
 Type a project directory in the main pane and press **New session**. The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session: the page asks the server's session list where the session runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
+
+The sidebar lists your sessions newest first, 100 at a time, each named by its first prompt. **Show more** below the list loads the next 100, older ones, of the same project. Above the list are the projects: the directory of every session on this machine that the list can show, the most recently used first, even one whose sessions are too old to be on the list yet. Pick a project to list only its sessions, or **All projects** to list them all. Click a session to open it. The list refreshes when the page reconnects, when a session opens that the list does not show yet, and when you come back to the tab. The search box searches the conversations of the picked project, or of every project, as [Session search](#session-search) describes. Each match shows its title and the passage that matched, with the searched words marked.
+
+A session that another process, such as a TUI, has open is marked **In a terminal**. Opening it shows what that process has saved so far, read-only, under a banner that names the process ID where the platform names it. It takes no prompt. Quit it in the other process, then press **Open here** to open it in the browser. When a session fails to load, the page names the directory it tried to open it in.
 
 - **Prompts.** Enter sends the prompt and Shift+Enter adds a line. The reply and the model's reasoning stream in as they arrive. Replies and tool output show as Markdown. HTML in them shows as text. Web and email links open in a new tab, and a link to anywhere else shows as plain text. A footnote mark jumps to its note in the same reply, and the note's arrow jumps back. An image shows as a link to it rather than loading. While a turn runs, the button reads **Steer**: what you send joins the running turn, as a message typed into the TUI does. **Stop** cancels the turn.
 - **Tool calls.** Each tool call is a card with the tool's name, its title, and its status. Open a card to see its output, or the diff of a file it changed.
@@ -113,8 +117,17 @@ The server opens a socket only for a page it served. The browser names the page'
 | `POST /api/shutdown` | Stops the server and answers `202 Accepted` first |
 | `POST /api/acp/ticket` | Returns a one-time ticket for the chat socket as `{"ticket": "…"}` |
 | `GET /api/acp` | Opens the chat socket, as [Chat](#chat) describes. It takes the ticket instead of a bearer token |
+| `GET /api/sessions/search?q=…&project=…` | Searches stored sessions, as [Session search](#session-search) describes |
+| `GET /api/sessions/held` | Lists the sessions another process holds open, as `[{"id": "…", "pid": …}]` |
+| `GET /api/sessions/projects` | Lists the directory of every session on this machine that the sidebar can list, the most recently used first, as a list of absolute paths |
 
 Every `/api` route except `GET /api/acp` needs the secret or a device token, sent as `Authorization: Bearer <token>`. `GET /api/acp` takes a ticket instead, and the pages and `POST /auth/login` need neither. `POST /api/login-code` and `POST /api/shutdown` take only the secret, so a signed-in browser gets `403 Forbidden` from them. No response may be cached except the web UI's files, as [Web UI](#web-ui) describes. The page loads only its own scripts and styles, no other site may frame it, and it sends no referrer.
+
+### Session search
+
+`GET /api/sessions/search` searches the same history index as `/search-history` in the TUI. Before it searches, it indexes sessions that are new or changed since the last search, for up to 1.5 seconds, so a session you just started is found too. `q` holds the words to search for, and a request without them gets `400 Bad Request`. `project` is optional. It takes the absolute path of a directory and keeps the sessions of the project that directory is in, with its linked worktrees. Without it, every project is searched. Only sessions the sidebar can list match, so a session that runs in a remote environment never does. The reply lists up to 50 sessions, best match first, each once, as `id`, `title`, `cwd`, the directory the sidebar lists the session in, `time` of the match, and `snippet`. The snippet is a list of `{"text": "…", "matched": true}` parts, where `matched` marks the searched words, so a page shows it as text rather than markup. No match is an empty list.
+
+`GET /api/sessions/held` lists the sessions that another live process, such as a TUI, holds open, so the page can show that it cannot open them. Sessions the server runs itself are left out. On Windows a session's lock does not name its process, so `pid` is `null` there.
 
 ## Stopping
 
