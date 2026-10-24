@@ -657,6 +657,20 @@ Cargo-compiling targets build the Python worker automatically. `make code-worker
 
 Canonical docs live in `docs/content/`, with navigation in `docs/navigation.json` and generated config examples in `docs/examples/`. The pages are compiled into the binary for `/docs`. The website is maintained separately and consumes these same sources. Application development and docs generation do not require JavaScript tooling.
 
+### Web UI
+
+The web UI that `caudra serve` shows is a React app in `caudra-serve/web`. The binary embeds it only when built with the `web-ui` feature, which needs [bun](https://bun.sh) on `PATH`. Other builds never run bun and serve a placeholder page instead.
+
+```sh
+cargo build --features web-ui   # runs bun install --frozen-lockfile and bun run build
+make web                        # build and test the frontend
+make web-dev                    # hot reload against a running debug caudra serve
+```
+
+A feature build runs bun again only when `caudra-serve/web/src`, `index.html`, `package.json`, `bun.lock`, `vite.config.ts`, `tsconfig.json`, or `components.json` changed. It hands bun no `VITE_*` variable from its environment, and Vite reads no `.env` file, so nothing outside the sources reaches the bundle.
+
+`make web-dev` serves the app at `http://localhost:5173` and forwards `/api` and `/auth` to the debug server at `127.0.0.1:22838`; set `CAUDRA_SERVE_URL` to reach another. Sign in by opening `http://localhost:5173/` with the `#code=` part of the link the server printed.
+
 ## Credits
 
 Caudra was created by [Thorsten Born](https://thorstenborn.com), who develops and maintains it. It stands on the shoulders of [Maki](https://github.com/tontinton/maki) and has grown in its own direction since the fork. The repository keeps Maki's history and includes work by Maki contributors. Caudra is independently maintained and is not affiliated with or endorsed by the original project.

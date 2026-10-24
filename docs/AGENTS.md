@@ -32,6 +32,7 @@ Fine when genuine: anaphora in scannable checklists ("No prompt text / No model 
 
 - [Diátaxis](https://diataxis.fr/): guides for goals, reference for lookup, concepts for understanding.
 - One canonical home per topic; link instead of duplicating.
+- The docs are for people who use Caudra. How to build, test, or develop Caudra itself (Cargo features, `make` targets, bun, source paths, dev servers) belongs in `README.md` or `CONTRIBUTING.md`; a page may link there in one sentence.
 - Generated pages (tools, providers, configuration, reference-configs, lua-api, plugins, keybindings, commands, release-notes) come from `caudra-docgen`: edit the source, run `make gen-docs`, never edit output by hand. The release-notes page comes from `release-notes/*.md`.
 - Hand-written pages can hold generated regions between `<!-- caudra-docgen:NAME -->` and `<!-- /caudra-docgen:NAME -->`. Write around the markers, never between them. The `*.example.toml` files in `examples/` are generated too.
 

@@ -3,7 +3,7 @@ title: "Web server"
 description: "Start one Caudra web server per user with caudra serve."
 ---
 
-`caudra serve` starts your Caudra web server. It is experimental. It serves a small API and, in a build with the `web-ui` feature, the [web UI](#web-ui). Other builds serve a placeholder page that names the feature.
+`caudra serve` starts your Caudra web server. It is experimental. It serves a small API and the [web UI](#web-ui).
 
 ```bash
 caudra serve
@@ -75,7 +75,7 @@ A request without a credential, or with a wrong one, gets `401 Unauthorized`.
 
 ## Web UI
 
-The web UI is a React app that the `caudra` binary embeds when you build it with the `web-ui` feature. It has a sidebar for projects and sessions, a main pane, and the server's version. This release shows the shell: the sidebar lists no projects or sessions yet.
+The web UI has a sidebar for projects and sessions, a main pane, and the server's version. This release shows the shell: the sidebar lists no projects or sessions yet.
 
 The page asks the server for `/api/info` every two seconds. When the server stops, a banner says that it is unreachable within a few seconds, and it clears once the server answers again. A restarted server has signed every browser out, so the page then asks you to open the link the new server prints.
 
@@ -83,17 +83,7 @@ Every path outside `/api` and `/auth` loads the app, so a link such as `/session
 
 The page may load only the server's own scripts, styles, images, and fonts, and connect only to the server, including WebSockets to the same host and port. Inline scripts are blocked. The only inline styles allowed are the ones the page adds itself, such as the scroll lock while the sidebar is open on a narrow screen. Those carry a nonce that changes on every load.
 
-### Build with the web UI
-
-The feature needs [bun](https://bun.sh) on `PATH`. The build runs `bun install --frozen-lockfile` and `bun run build` in `caudra-serve/web`, and builds without the feature never run bun.
-
-```bash
-cargo build --features web-ui
-```
-
-A later build runs bun again only when `caudra-serve/web/src`, `index.html`, `package.json`, `bun.lock`, `vite.config.ts`, `tsconfig.json`, or `components.json` changed. The feature build hands bun no `VITE_*` variable from its environment, and Vite reads no `.env` file, so nothing outside the sources reaches the bundle. When bun is missing, the build fails with an error that names bun and how to install it.
-
-To work on the frontend, run a debug `caudra serve`, then `make web-dev`. It serves the app with hot reload at `http://localhost:5173` and forwards `/api` and `/auth` to the server at `127.0.0.1:22838`. Set `CAUDRA_SERVE_URL` to reach another. Vite listens on `localhost` only, which may resolve to `[::1]` rather than `127.0.0.1`. Sign in by opening `http://localhost:5173/` with the `#code=` part of the link the server printed.
+A `caudra` built without the web UI serves a page that says so in its place. To build it from source, see the [README](https://github.com/caudra/caudra#web-ui).
 
 ## API
 
