@@ -12,7 +12,14 @@ pub(crate) const REQUEST_CANCELLED: &str = "request cancelled";
 pub(crate) const UNKNOWN_SESSION: &str = "unknown session";
 pub(crate) const SESSION_ENDED: &str = "session ended";
 pub(crate) const SHUTTING_DOWN: &str = "the ACP server is shutting down";
+pub(crate) const START_FAILED: &str = "session start failed unexpectedly";
 pub(crate) const LINE_TOO_LONG: &str = "message exceeds the stdin line limit";
+pub(crate) const STILL_REPLAYING: &str =
+    "this connection is still receiving an earlier replay; try again once it has read it";
+pub(crate) const BUSY_STARTING: &str =
+    "the server is busy starting other sessions; try again once one of them has started";
+/// A request refused for now, which changed nothing and may be sent again.
+pub(crate) const TRY_AGAIN_ERROR_CODE: i32 = -32003;
 pub(crate) const AUTH_REQUIRED_DETAILS: &str =
     "The provider rejected its credentials. Run `caudra auth login`, then send the prompt again.";
 /// Where a failure's human text lives in `data`, beside `message`.
@@ -83,6 +90,26 @@ pub(crate) fn unknown_session(id: &SessionId) -> AcpError {
     AcpError::new(
         ErrorCode::ResourceNotFound.into(),
         format!("{UNKNOWN_SESSION}: {id}"),
+    )
+}
+
+/// A load or resume refused for now, which the client may send again once
+/// it has read the replays it asked for before.
+pub(crate) fn still_replaying() -> AcpError {
+    try_again(STILL_REPLAYING)
+}
+
+/// A start refused for now, which the client may send again once one of
+/// the starts ahead of it has settled.
+pub(crate) fn busy_starting() -> AcpError {
+    try_again(BUSY_STARTING)
+}
+
+fn try_again(text: &str) -> AcpError {
+    described(
+        ErrorCode::Other(TRY_AGAIN_ERROR_CODE),
+        text,
+        json!({ DATA_DETAILS: text }),
     )
 }
 

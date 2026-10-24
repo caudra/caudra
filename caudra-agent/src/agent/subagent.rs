@@ -6,6 +6,7 @@
 //! through here. The task path resolves its prompt and tools from a profile;
 //! both paths use the Subagent model purpose unless explicitly overridden.
 
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -578,6 +579,30 @@ pub struct PromptFailure {
     pub partial: Option<String>,
 }
 
+/// Tells the parent how a run of the subagent ended once it is dropped,
+/// cancelled unless the run said otherwise, so a run dropped midway, such
+/// as an early call of an attempt thrown away, is not shown working forever.
+struct Ending {
+    events: EventSender,
+    end: SubagentEnd,
+}
+
+impl Ending {
+    fn cancelled(events: EventSender) -> Self {
+        Self {
+            events,
+            end: SubagentEnd::Cancelled { partial: None },
+        }
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let end = mem::replace(&mut self.end, SubagentEnd::Cancelled { partial: None });
+        let _ = self.events.send(AgentEvent::SubagentFinished { end });
+    }
+}
+
 impl Subagent {
     pub fn id(&self) -> &str {
         &self.task_id
@@ -716,6 +741,7 @@ impl Subagent {
                 steer_tx: self.steer_tx.take(),
             });
         }
+        let mut ending = Ending::cancelled(self.sub_event_tx.clone());
 
         let interrupt_source: Arc<dyn InterruptSource> = self.interrupt_source.clone();
         let mut agent = Agent::new(
@@ -774,6 +800,7 @@ impl Subagent {
                 thinking: self.thinking.clone(),
                 fast: self.fast,
                 prompt: None,
+                message_id: None,
             })
             .await;
         // Compaction can replace the transcript, invalidating its old length as
@@ -805,7 +832,7 @@ impl Subagent {
             Ok(_) => None,
         };
         let partial = (!text.is_empty()).then(|| text.clone());
-        let end = match &cut_short {
+        ending.end = match &cut_short {
             None => SubagentEnd::Completed {
                 output: text.clone(),
             },
@@ -817,7 +844,7 @@ impl Subagent {
                 partial: partial.clone(),
             },
         };
-        let _ = self.sub_event_tx.send(AgentEvent::SubagentFinished { end });
+        drop(ending);
         if let Some(error) = cut_short {
             return Err(PromptFailure { error, partial });
         }

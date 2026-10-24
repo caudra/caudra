@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use agent_client_protocol_schema::v1::{Error as AcpError, SessionUpdate};
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionInfoUpdate, SessionUpdate};
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -13,12 +14,14 @@ use caudra_providers::{
 };
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
-use caudra_storage::sessions::{PermissionMode, StoredMode, StoredPlanTarget, StoredTokenUsage};
+use caudra_storage::sessions::{
+    PermissionMode, SessionDatabase, StoredMode, StoredPlanTarget, StoredTokenUsage,
+};
 use caudra_storage::thinking::StoredThinking;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, paths};
 use caudra_workspace::LocalDocumentRef;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::errors::{internal, json_str};
 use crate::listing::rfc3339;
@@ -50,11 +53,42 @@ pub(crate) struct Restored {
 impl Restored {
     /// The stored name the client is told once the session is open, unless
     /// the session was never named.
-    pub(crate) fn info(&self) -> Option<SessionUpdate> {
+    pub(crate) fn info(&self) -> Option<SessionInfoUpdate> {
         let title = self.title.trim();
         (!title.is_empty())
             .then(|| translate::session_info(title.to_owned(), rfc3339(self.updated_at)))
     }
+
+    /// The bytes the conversation takes as stored, about as many as its
+    /// replay takes.
+    pub(crate) fn history_bytes(&self) -> Result<usize, AcpError> {
+        let mut counted = ByteCount(0);
+        serde_json::to_writer(&mut counted, &self.history).map_err(|e| internal(&e))?;
+        Ok(counted.0)
+    }
+}
+
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the stored conversation of `session_id` holds, unless storage
+/// cannot say at once without loading the conversation: it waits on no
+/// lock and no writer.
+pub(crate) fn stored_bytes(storage: &StateDir, session_id: CaudraId) -> Option<usize> {
+    SessionDatabase::open_read_only_nonblocking(storage)
+        .and_then(|database| database.logical_bytes(session_id))
+        .inspect_err(|error| debug!(%session_id, %error, "stored conversation size not read"))
+        .ok()
 }
 
 /// Remote cwd stays logical; only local legacy relative recordings fall back
@@ -206,10 +240,13 @@ pub(crate) fn restored_mode(stored: Option<StoredMode>, plan: Option<&PlanTarget
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    use std::thread;
+
     use caudra_agent::ToolOutput;
     use caudra_agent::permissions::PermissionRequest;
     use caudra_providers::{ContentBlock as MsgBlock, Message, Role, expand_message};
-    use caudra_storage::sessions::Session;
+    use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::PlanRef;
     use tempfile::TempDir;
@@ -217,7 +254,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        OFFLINE_SPEC, PLAN_FILE, SELECTED_SPEC, history_items, stored_local_plan,
+        FRAME_TIMEOUT, OFFLINE_SPEC, PLAN_FILE, SELECTED_SPEC, history_items, stored_local_plan,
     };
 
     /// Neither resolves in the price tables, so nothing can re-price a restored
@@ -459,5 +496,34 @@ mod tests {
         let dir = StateDir::from_path(tmp.path().to_path_buf());
         let err = load_history_from(&dir, CaudraId::generate()).unwrap_err();
         assert_eq!(err.code, AcpError::resource_not_found(None).code);
+    }
+
+    /// Storage held for itself, as a migration or a backup holds it, leaves
+    /// a stored size unread at once instead of waited for.
+    #[test]
+    fn a_stored_size_is_not_waited_for_while_storage_is_held_for_itself() {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let mut session: Session<HistoryItem, TokenUsage, ToolOutput> =
+            Session::new(OFFLINE_SPEC, "/project");
+        session.save(&storage).unwrap();
+        let held = File::open(storage.path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
+        held.lock().unwrap();
+        let (read_tx, read) = flume::unbounded();
+
+        let while_held = thread::scope(|scope| {
+            scope.spawn(|| {
+                let _ = read_tx.send(stored_bytes(&storage, session.id));
+            });
+            let answer = read.recv_timeout(FRAME_TIMEOUT);
+            held.unlock().unwrap();
+            answer
+        });
+
+        assert_eq!(while_held, Ok(None));
+        assert!(
+            stored_bytes(&storage, session.id).is_some(),
+            "free storage says"
+        );
     }
 }

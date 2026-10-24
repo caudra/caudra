@@ -44,7 +44,12 @@ use caudra_storage::sessions::PermissionMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
 
+#[cfg(test)]
+use lifecycle::{StartHook, ThreadHook};
+
 pub use auth::{AcpAccounts, check_credentials};
+pub use outbound::ConnectionId;
+pub use server::{AcpHost, host};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.
@@ -56,6 +61,10 @@ pub struct AcpParams {
     pub model_policy: Arc<ModelPolicy>,
     pub runtime_resolver: AcpRuntimeResolver,
     pub accounts: Arc<dyn AcpAccounts>,
+    #[cfg(test)]
+    pub(crate) start_steps: Option<StartHook>,
+    #[cfg(test)]
+    pub(crate) start_threads: Option<ThreadHook>,
 }
 
 pub type AcpRuntimeResolver = Arc<

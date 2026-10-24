@@ -1,22 +1,27 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::io;
+use std::mem;
 use std::pin::Pin;
 use std::task::{Poll, ready};
 
 use agent_client_protocol_schema::v1::RequestId;
-use flume::Receiver;
 use serde::Deserializer;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
+use smol::future;
 use smol::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tracing::warn;
 
-use crate::outbound::Frame;
+use crate::outbound::{Frame, Frames, Written};
 
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const FELL_BEHIND: &str = "the client fell too far behind reading";
 /// Enough of an oversized line to find the id of a request that leads with it.
 const OVERSIZED_HEAD_BYTES: usize = 64 * 1024;
+/// Batches many small frames into one write, while a writer holds no more
+/// than this between writes however much its client is sent.
+const BATCH_BYTES: usize = 1024 * 1024;
 const NEWLINE: u8 = b'\n';
 const ID_FIELD: &str = "id";
 const METHOD_FIELD: &str = "method";
@@ -169,20 +174,87 @@ impl<'de> Visitor<'de> for &mut RequestHead {
     }
 }
 
-/// Ends with the first failed write: a client that stopped reading is gone.
+/// Writes what is queued until an `End` frame. Ends with the first failed
+/// write, since a client that stopped reading is gone, or once the client
+/// fell further behind than its queue's budget.
 pub(crate) async fn write_frames(
-    frames: Receiver<Frame>,
+    frames: Frames,
     mut out: impl AsyncWrite + Unpin,
 ) -> io::Result<()> {
-    let mut buffer = Vec::new();
-    while let Ok(frame) = frames.recv_async().await {
-        buffer.clear();
-        serde_json::to_writer(&mut buffer, &frame.message)?;
-        buffer.push(NEWLINE);
-        out.write_all(&buffer).await?;
-        out.flush().await?;
-        frame.mark_written();
+    let mut batch = Vec::new();
+    let write = write_batches(&frames, &mut out, &mut batch);
+    let cut = async {
+        frames.cut().await;
+        Err(io::Error::other(FELL_BEHIND))
+    };
+    future::or(write, cut).await
+}
+
+/// Writes queued lines in batches of at most [`BATCH_BYTES`] through `batch`,
+/// each handed over once the next line would not fit or nothing more is
+/// queued, so `batch` never grows past that. A line that alone fills a batch
+/// is written as it is. Each write retires what it handed the client.
+async fn write_batches(
+    frames: &Frames,
+    out: &mut (impl AsyncWrite + Unpin),
+    batch: &mut Vec<u8>,
+) -> io::Result<()> {
+    let mut written = Written::default();
+    loop {
+        let frame = match frames.queue.try_recv() {
+            Ok(frame) => frame,
+            Err(_) if !batch.is_empty() => {
+                hand_over(frames, out, batch, &mut written).await?;
+                continue;
+            }
+            Err(_) => match frames.queue.recv_async().await {
+                Ok(frame) => frame,
+                Err(_) => return Ok(()),
+            },
+        };
+        let (line, flush, replayed) = match frame {
+            Frame::Line { line, flush } => (line, flush, false),
+            Frame::Replay(line) => (line, false, true),
+            Frame::End => return hand_over(frames, out, batch, &mut written).await,
+        };
+        if !batch.is_empty() && batch.len() + line.len() >= BATCH_BYTES {
+            hand_over(frames, out, batch, &mut written).await?;
+        }
+        if replayed {
+            written.replay += line.len();
+        } else {
+            written.live += line.len();
+        }
+        if line.len() >= BATCH_BYTES {
+            out.write_all(line.as_bytes()).await?;
+            out.write_all(&[NEWLINE]).await?;
+            hand_over(frames, out, batch, &mut written).await?;
+            continue;
+        }
+        let needed = batch.len() + line.len() + 1;
+        if needed > batch.capacity() {
+            batch.reserve_exact(needed.next_power_of_two().min(BATCH_BYTES) - batch.len());
+        }
+        batch.extend_from_slice(line.as_bytes());
+        batch.push(NEWLINE);
+        if flush {
+            hand_over(frames, out, batch, &mut written).await?;
+        }
     }
+}
+
+/// Writes `batch` and retires `written`, the lines it and the writes since
+/// the last hand-over held.
+async fn hand_over(
+    frames: &Frames,
+    out: &mut (impl AsyncWrite + Unpin),
+    batch: &mut Vec<u8>,
+    written: &mut Written,
+) -> io::Result<()> {
+    out.write_all(batch).await?;
+    out.flush().await?;
+    frames.wrote(&mem::take(written));
+    batch.clear();
     Ok(())
 }
 
@@ -190,16 +262,27 @@ pub(crate) async fn write_frames(
 mod tests {
     use std::task::Context;
 
-    use agent_client_protocol_schema::v1::{AgentResponse, SetSessionModeResponse};
+    use agent_client_protocol_schema::v1::{
+        AgentResponse, ContentBlock, ContentChunk, Error as AcpError, SessionId, SessionUpdate,
+        SetSessionModeResponse, TextContent,
+    };
     use serde_json::json;
     use smol::io::{AsyncRead, Cursor};
     use test_case::test_case;
 
     use super::*;
-    use crate::outbound::Outbound;
+    use crate::outbound::{ConnectionId, Outbound};
 
     const SMALL_LIMIT: usize = 64;
     const OVERSIZED_ID: i64 = 7;
+    const KEPT_LINES: usize = 3;
+    const SENT_LINES: i64 = 10;
+    const REPLAYED_BUDGETS: usize = 10;
+    const BATCHED_LINES: usize = 40;
+    const BATCHED_LINE_BYTES: usize = 100 * 1024;
+    const OVERSIZED_LINE_BYTES: usize = 3 * BATCH_BYTES;
+    const HALF_BATCH_PLUS_LINE_BYTES: usize = 600 * 1024;
+    const FED_LINES: usize = 10;
 
     fn read(input: &[u8], max_line: usize) -> Vec<Inbound> {
         let mut delivered = Vec::new();
@@ -310,21 +393,255 @@ mod tests {
         assert_eq!(messages(&delivered).len(), 1);
     }
 
+    /// Each write the client was handed, as it was handed.
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+
+    impl AsyncWrite for Writes {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.0.push(bytes.to_vec());
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn connection(budget: usize) -> (Outbound, Frames) {
+        Outbound::connection(ConnectionId::TEST, budget)
+    }
+
+    fn mode_set() -> Result<AgentResponse, AcpError> {
+        Ok(AgentResponse::SetSessionModeResponse(
+            SetSessionModeResponse::new(),
+        ))
+    }
+
+    /// A flushed answer reaches the client in a write of its own, and what
+    /// was queued after it in one batch, up to where the writer was ended.
     #[test]
-    fn written_settles_once_the_frame_is_flushed() {
-        let (outbound, frames) = Outbound::channel();
-        let written = outbound.respond_written(
-            RequestId::Number(1),
-            Ok(AgentResponse::SetSessionModeResponse(
-                SetSessionModeResponse::new(),
-            )),
+    fn a_flushed_line_is_written_alone_and_the_rest_in_one_batch() {
+        let (outbound, frames) = connection(usize::MAX);
+        outbound.respond_flushed(RequestId::Number(1), mode_set());
+        outbound.respond(RequestId::Number(2), mode_set());
+        outbound.respond(RequestId::Number(3), mode_set());
+        outbound.end();
+        outbound.respond(RequestId::Number(4), mode_set());
+        let mut writes = Writes::default();
+
+        smol::block_on(write_frames(frames, &mut writes)).unwrap();
+
+        let ids: Vec<Vec<Value>> = writes
+            .0
+            .iter()
+            .map(|write| {
+                write
+                    .split(|&byte| byte == NEWLINE)
+                    .filter(|line| !line.is_empty())
+                    .map(|line| serde_json::from_slice::<Value>(line).unwrap()["id"].clone())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(ids, [vec![json!(1)], vec![json!(2), json!(3)]]);
+    }
+
+    /// Never takes a byte, as a client that stopped reading.
+    struct Frozen;
+
+    impl AsyncWrite for Frozen {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    /// A client that stops reading costs at most its budget: what is sent
+    /// past it is dropped, and its writer ends so the host can let it go.
+    #[test]
+    fn a_client_that_stops_reading_is_cut_off_at_its_budget() {
+        let (measured, measuring) = connection(usize::MAX);
+        measured.respond(RequestId::Number(0), mode_set());
+        let budget = measuring.queued() * KEPT_LINES;
+        let (outbound, frames) = connection(budget);
+        for id in 0..SENT_LINES {
+            outbound.respond(RequestId::Number(id), mode_set());
+        }
+
+        assert_eq!(frames.queued(), budget);
+        assert_eq!(frames.queue.len(), KEPT_LINES);
+        let error = smol::block_on(write_frames(frames, Frozen)).unwrap_err();
+        assert_eq!(error.to_string(), FELL_BEHIND);
+    }
+
+    fn chunk(bytes: usize) -> SessionUpdate {
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            "x".repeat(bytes),
+        ))))
+    }
+
+    fn sid() -> SessionId {
+        SessionId::from(String::new())
+    }
+
+    fn replay(outbound: &Outbound, updates: Vec<SessionUpdate>) {
+        let mut replay = outbound.reserve_load().unwrap();
+        replay.hold(&sid(), updates);
+        replay.send();
+    }
+
+    /// Once its client read a replay past the budget, a connection that
+    /// stalls is cut off at its plain budget again.
+    #[test]
+    fn a_client_that_read_its_replay_is_cut_off_at_its_plain_budget() {
+        let (measured, measuring) = connection(usize::MAX);
+        measured.respond(RequestId::Number(0), mode_set());
+        let budget = measuring.queued() * KEPT_LINES;
+        let (outbound, frames) = connection(budget);
+        replay(&outbound, vec![chunk(budget * REPLAYED_BUDGETS)]);
+        outbound.end();
+        smol::block_on(write_batches(
+            &frames,
+            &mut Writes::default(),
+            &mut Vec::new(),
+        ))
+        .unwrap();
+
+        for id in 0..SENT_LINES {
+            outbound.respond(RequestId::Number(id), mode_set());
+        }
+
+        assert_eq!(frames.queued(), budget);
+        assert!(future::block_on(future::poll_once(frames.cut())).is_some());
+    }
+
+    /// A replay many batches long reaches the client whole, in writes of
+    /// about a batch each, with a line that alone fills a batch handed over
+    /// as it is, and leaves the writer holding no more than a batch.
+    #[test]
+    fn a_large_replay_leaves_the_writer_holding_one_batch_at_most() {
+        let (outbound, frames) = connection(usize::MAX);
+        let updates = (0..BATCHED_LINES)
+            .map(|_| chunk(BATCHED_LINE_BYTES))
+            .chain([chunk(OVERSIZED_LINE_BYTES)])
+            .collect();
+        replay(&outbound, updates);
+        outbound.end();
+        let mut writes = Writes::default();
+        let mut batch = Vec::new();
+
+        smol::block_on(write_batches(&frames, &mut writes, &mut batch)).unwrap();
+
+        let (whole, batched): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
+            writes.0.iter().partition(|write| !write.contains(&NEWLINE));
+        let lines = writes.0.concat();
+        assert_eq!(
+            lines.split(|&byte| byte == NEWLINE).count(),
+            BATCHED_LINES + 2
         );
-        drop(outbound);
-        let mut out = Vec::new();
-        smol::block_on(write_frames(frames, &mut out)).unwrap();
-        smol::block_on(written.wait());
-        let line: Value = serde_json::from_slice(out.trim_ascii_end()).unwrap();
-        assert_eq!(line["id"], 1);
+        assert!(matches!(whole[..], [line] if line.len() > OVERSIZED_LINE_BYTES));
+        assert!(batched.iter().all(|write| write.len() < 2 * BATCH_BYTES));
+        assert!(batch.capacity() <= BATCH_BYTES, "{}", batch.capacity());
+    }
+
+    /// Lines that each fill more than half a batch go one per write, so no
+    /// write and no batch ever holds more than [`BATCH_BYTES`].
+    #[test]
+    fn lines_past_half_a_batch_never_grow_the_batch_past_its_bound() {
+        let (outbound, frames) = connection(usize::MAX);
+        replay(
+            &outbound,
+            vec![chunk(HALF_BATCH_PLUS_LINE_BYTES); BATCHED_LINES],
+        );
+        outbound.end();
+        let mut writes = Writes::default();
+        let mut batch = Vec::new();
+
+        smol::block_on(write_batches(&frames, &mut writes, &mut batch)).unwrap();
+
+        assert_eq!(writes.0.len(), BATCHED_LINES);
+        assert!(writes.0.iter().all(|write| write.len() <= BATCH_BYTES));
+        assert!(batch.capacity() <= BATCH_BYTES, "{}", batch.capacity());
+    }
+
+    /// Queues another line that alone fills a batch each time the client
+    /// takes one whole, `left` more times or until the connection is cut
+    /// off, then ends the writer.
+    struct FeedsWholeLines {
+        outbound: Outbound,
+        left: usize,
+    }
+
+    impl AsyncWrite for FeedsWholeLines {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if bytes.contains(&NEWLINE) && self.left > 0 {
+                self.outbound.send(whole_line());
+                self.left = match self.outbound.fell_behind() {
+                    Some(_) => 0,
+                    None => self.left - 1,
+                };
+                if self.left == 0 {
+                    self.outbound.end();
+                }
+            }
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn whole_line() -> Value {
+        json!({"pad": "x".repeat(OVERSIZED_LINE_BYTES)})
+    }
+
+    /// Lines that each alone fill a batch, queued one behind another for as
+    /// long as the client reads, are each retired once written, so a client
+    /// that keeps reading is never cut off.
+    #[test]
+    fn whole_lines_queued_back_to_back_are_retired_as_each_is_written() {
+        let (measured, measuring) = connection(usize::MAX);
+        measured.send(whole_line());
+        let budget = 2 * measuring.queued();
+        let (outbound, frames) = connection(budget);
+        outbound.send(whole_line());
+        let mut client = FeedsWholeLines {
+            outbound,
+            left: FED_LINES,
+        };
+
+        smol::block_on(write_batches(&frames, &mut client, &mut Vec::new())).unwrap();
+
+        assert!(future::block_on(future::poll_once(frames.cut())).is_none());
+        assert_eq!(frames.queued(), 0);
     }
 
     struct BrokenPipe;
@@ -349,7 +666,7 @@ mod tests {
 
     #[test]
     fn a_failed_write_ends_the_writer() {
-        let (outbound, frames) = Outbound::channel();
+        let (outbound, frames) = connection(usize::MAX);
         outbound.send(json!({}));
         let error = smol::block_on(write_frames(frames, BrokenPipe)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);

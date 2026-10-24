@@ -89,6 +89,7 @@ pub use subagent_history::{
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use caudra_storage::id::CaudraId;
 use tools::native::plan::PlanTarget;
 
 pub use caudra_providers::AgentError;
@@ -204,6 +205,9 @@ pub struct McpPromptRef {
 
 pub struct AgentInput {
     pub message: String,
+    /// The id `message` is stored under, for a caller that shows it before
+    /// the agent takes it. Without one the agent picks it.
+    pub message_id: Option<CaudraId>,
     pub mode: AgentMode,
     /// The session's plan, which outlives planning. A planning `mode` names
     /// its own target, and that one wins while planning.

@@ -6,17 +6,18 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, DirBuilder, Permissions};
-use std::io::{self, BufRead, BufReader, PipeWriter, Write};
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
 
 use caudra_agent::AgentConfig;
-use caudra_agent::tools::ToolRegistry;
+use caudra_agent::prompt::TITLE_SYSTEM;
+use caudra_agent::tools::native::task::TaskTool;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
+use caudra_agent::tools::{TASK_TOOL_NAME, ToolEffect, ToolRegistry};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -25,14 +26,15 @@ use caudra_providers::{
     StopReason, StreamResponse, Timeouts, TokenUsage,
 };
 use caudra_storage::StateDir;
+use caudra_storage::sessions::SessionLease;
 use color_eyre::Result as ServeResult;
 use flume::{Receiver, RecvTimeoutError, Sender};
 use serde_json::{Value, json};
 use smol::Unblock;
 use tempfile::TempDir;
 
-use crate::server::{Discovery, serve_on};
-use crate::test_support::{SELECTED_SPEC, TestAccounts};
+use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
+use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
 use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
@@ -49,15 +51,16 @@ const FAKE_API_KEY: &str = "sk-e2e-never-sent";
 const ONE_PASSED: &str = "1 passed";
 /// Caudra writes plans only below directories no one else can write to.
 const PRIVATE_DIR_MODE: u32 = 0o700;
-/// How long a frame may take before the test fails instead of hanging.
-const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
 const INPUT_TOKENS: u32 = 120;
 const OUTPUT_TOKENS: u32 = 8;
 const PROTOCOL_VERSION: u64 = 1;
-const EMPTY_INPUT: &str = "{}";
+const SUBAGENT_DESCRIPTION: &str = "Find the callers";
+const SUBAGENT_PROMPT: &str = "List every caller of foo.";
+const SESSION_TITLE: &str = "Renaming foo";
 /// Arguments cut off mid-value, which still name the call's title.
 const PARTIAL_INPUT: &str = r#"{"path": "READ"#;
 
+const SESSION_ID_FIELD: &[u8] = br#""sessionId""#;
 const SESSION_UPDATE: &str = "session/update";
 const REQUEST_PERMISSION: &str = "session/request_permission";
 const PERMISSION_OUTCOME_SELECTED: &str = "selected";
@@ -65,6 +68,11 @@ const PERMISSION_OUTCOME_SELECTED: &str = "selected";
 /// Runs `scenario` in a child copy of this test binary, so nothing it stores
 /// reaches the machine's own directories.
 fn isolated(scenario: impl FnOnce()) {
+    isolated_with(&[], scenario);
+}
+
+/// [`isolated`], in a child that also has `vars` set.
+fn isolated_with(vars: &[(&str, &str)], scenario: impl FnOnce()) {
     if env::var_os(CHILD_ENV).is_some() {
         return scenario();
     }
@@ -81,6 +89,7 @@ fn isolated(scenario: impl FnOnce()) {
         .args(["--exact", &name, "--nocapture"])
         .env(CHILD_ENV, "1")
         .env(API_KEY_ENV, FAKE_API_KEY)
+        .envs(vars.iter().copied())
         .env_remove(NAMESPACE_ENV);
     for dir in ISOLATED_DIRS {
         let path = home.path().join(dir);
@@ -112,10 +121,14 @@ enum Reply {
     },
     /// Never answers, as a model still thinking when the turn is cancelled.
     Hang,
+    /// Delegates to a subagent, which asks the model for its own replies.
+    Task {
+        id: &'static str,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
-/// one when none is queued.
+/// one when none is queued. A request for a title is answered at once.
 struct ScriptedModel {
     replies: Receiver<Reply>,
     requests: Sender<()>,
@@ -126,15 +139,19 @@ impl Provider for ScriptedModel {
         &'a self,
         _: &'a Model,
         _: &'a [Message],
-        _: &'a str,
+        system: &'a str,
         _: &'a Value,
         event_tx: &'a Sender<ProviderEvent>,
         _: RequestOptions,
         _: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
-            let _ = self.requests.send(());
-            let reply = self.replies.recv_async().await.expect("the script ended");
+            let reply = if system == TITLE_SYSTEM {
+                Reply::Text(SESSION_TITLE)
+            } else {
+                let _ = self.requests.send(());
+                self.replies.recv_async().await.expect("the script ended")
+            };
             let (content, stop_reason) = match reply {
                 Reply::Text(text) => {
                     let _ = event_tx.send(ProviderEvent::TextDelta { text: text.into() });
@@ -143,26 +160,13 @@ impl Provider for ScriptedModel {
                         StopReason::EndTurn,
                     )
                 }
-                Reply::Tool { id } => {
-                    let _ = event_tx.send(ProviderEvent::ToolUseStart {
-                        id: id.into(),
-                        name: GUARDED_TOOL_NAME.into(),
-                        source_ordinal: None,
-                    });
-                    let _ = event_tx.send(ProviderEvent::ToolInputDelta {
-                        id: id.into(),
-                        delta: EMPTY_INPUT.into(),
-                    });
-                    (
-                        ContentBlock::ToolUse {
-                            id: id.into(),
-                            name: GUARDED_TOOL_NAME.into(),
-                            input: json!({}),
-                            thought_signature: None,
-                        },
-                        StopReason::ToolUse,
-                    )
-                }
+                Reply::Tool { id } => call(event_tx, id, GUARDED_TOOL_NAME, json!({})),
+                Reply::Task { id } => call(
+                    event_tx,
+                    id,
+                    TASK_TOOL_NAME,
+                    json!({"description": SUBAGENT_DESCRIPTION, "prompt": SUBAGENT_PROMPT}),
+                ),
                 Reply::StreamingTool { id } => {
                     let _ = event_tx.send(ProviderEvent::ToolUseStart {
                         id: id.into(),
@@ -199,6 +203,31 @@ impl Provider for ScriptedModel {
     }
 }
 
+/// Streams a call to `name` with `input`, then ends the reply on it.
+fn call(
+    event_tx: &Sender<ProviderEvent>,
+    id: &str,
+    name: &str,
+    input: Value,
+) -> (ContentBlock, StopReason) {
+    let _ = event_tx.send(ProviderEvent::ToolUseStart {
+        id: id.into(),
+        name: name.into(),
+        source_ordinal: None,
+    });
+    let _ = event_tx.send(ProviderEvent::ToolInputDelta {
+        id: id.into(),
+        delta: input.to_string(),
+    });
+    let block = ContentBlock::ToolUse {
+        id: id.into(),
+        name: name.into(),
+        input,
+        thought_signature: None,
+    };
+    (block, StopReason::ToolUse)
+}
+
 /// The model behind every session opened in one project directory.
 struct Script {
     replies: Sender<Reply>,
@@ -223,6 +252,21 @@ impl Script {
 
 type Models = Arc<Mutex<HashMap<PathBuf, Arc<ScriptedModel>>>>;
 
+/// The script sessions in `cwd` answer from, among `models`.
+fn script_for(models: &Models, cwd: &Path) -> Script {
+    let (replies_tx, replies) = flume::unbounded();
+    let (requests_tx, requests) = flume::unbounded();
+    let model = ScriptedModel {
+        replies,
+        requests: requests_tx,
+    };
+    locked(models).insert(cwd.to_path_buf(), Arc::new(model));
+    Script {
+        replies: replies_tx,
+        requests,
+    }
+}
+
 fn runtime_for(models: &Models, cwd: &Path) -> Result<AcpRuntime, String> {
     let model = locked(models)
         .get(cwd)
@@ -244,14 +288,218 @@ fn runtime_for(models: &Models, cwd: &Path) -> Result<AcpRuntime, String> {
     })
 }
 
+fn params(spec: &str, models: &Models) -> AcpParams {
+    let models = Arc::clone(models);
+    let resolver: AcpRuntimeResolver = Arc::new(move |cwd, _| runtime_for(&models, &cwd));
+    AcpParams {
+        model: Model::from_spec(spec).unwrap(),
+        timeouts: Timeouts::default(),
+        thinking: Default::default(),
+        system_prompt_profile_override: None,
+        permission_mode: None,
+        model_policy: Arc::new(ModelPolicy::default()),
+        runtime_resolver: resolver,
+        accounts: TestAccounts::new(true),
+        start_steps: None,
+        start_threads: None,
+    }
+}
+
+/// `params` whose sessions can also delegate to subagents.
+fn delegating(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let runtime = resolve(cwd, stored)?;
+        runtime
+            .registry
+            .register_audited(
+                Arc::new(TaskTool),
+                NamedMock::source(),
+                ToolEffect::Orchestrator,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(runtime)
+    });
+    params
+}
+
+/// `params` whose sessions are named after the prompt that opens them.
+fn titling(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let mut runtime = resolve(cwd, stored)?;
+        runtime.config.generate_titles = true;
+        Ok(runtime)
+    });
+    params
+}
+
+/// The server's ends of a connection's pipes, and the client's.
+struct Pipes {
+    server_in: PipeReader,
+    server_out: PipeWriter,
+    input: PipeWriter,
+    /// Each line the server wrote, as it wrote it.
+    frames: Receiver<String>,
+}
+
+impl Pipes {
+    fn new() -> Self {
+        let (server_in, input) = io::pipe().unwrap();
+        let (output, server_out) = io::pipe().unwrap();
+        let (frame_tx, frames) = flume::unbounded();
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                if frame_tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            server_in,
+            server_out,
+            input,
+            frames,
+        }
+    }
+}
+
+/// Hands the client every write up to the first holding `marker`, then never
+/// finishes flushing it, as a client that stopped reading right there.
+struct StopsReadingAt {
+    pipe: PipeWriter,
+    marker: &'static [u8],
+    marked: bool,
+    /// Never sent on: the flush waits until the test ends.
+    released: Receiver<()>,
+}
+
+impl Write for StopsReadingAt {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.marked |= bytes
+            .windows(self.marker.len())
+            .any(|window| window == self.marker);
+        self.pipe.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.marked {
+            let _ = self.released.recv();
+        }
+        self.pipe.flush()
+    }
+}
+
+/// A start that waits once its runtime resolves, on a runtime that reports
+/// when it is shut down.
+struct HeldStart {
+    entered: Receiver<()>,
+    release: Sender<()>,
+    stopped: Receiver<()>,
+}
+
+impl HeldStart {
+    fn hold(params: &mut AcpParams) -> Self {
+        let (entered_tx, entered) = flume::bounded(1);
+        let (release, released) = flume::bounded::<()>(1);
+        let (stopped_tx, stopped) = flume::unbounded();
+        let resolve = Arc::clone(&params.runtime_resolver);
+        params.runtime_resolver = Arc::new(move |cwd, stored| {
+            let _ = entered_tx.send(());
+            let _ = released.recv();
+            Ok(AcpRuntime {
+                guard: Some(Box::new(StopsInto(stopped_tx.clone()))),
+                ..resolve(cwd, stored)?
+            })
+        });
+        Self {
+            entered,
+            release,
+            stopped,
+        }
+    }
+}
+
+/// Whether nothing holds the lease of session `sid` any longer.
+fn lease_is_free(sid: &Value) -> bool {
+    let id = sid.as_str().unwrap().parse().unwrap();
+    SessionLease::acquire(&StateDir::resolve().unwrap(), id).is_ok()
+}
+
+/// Clients connecting to one host and sharing its sessions.
+struct Host {
+    host: AcpHost,
+    models: Models,
+    projects: Arc<TempDir>,
+}
+
+impl Host {
+    fn start() -> Self {
+        Self::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            params(SELECTED_SPEC, models)
+        })
+    }
+
+    /// A host whose connections each queue at most `budget` unread bytes.
+    fn start_with(budget: usize, params: impl FnOnce(&Models) -> AcpParams) -> Self {
+        let models = Models::default();
+        let storage = StateDir::resolve().unwrap();
+        let host = AcpHost::start(params(&models), storage, Discovery::Off, budget);
+        Self {
+            host,
+            models,
+            projects: Arc::new(TempDir::new().unwrap()),
+        }
+    }
+
+    /// A client past `initialize`.
+    fn connect(&self) -> Client {
+        self.connect_as(&json!({}))
+    }
+
+    /// A client past an `initialize` that also claimed `capabilities`.
+    fn connect_as(&self, capabilities: &Value) -> Client {
+        let mut client = self.connect_through(|pipe| pipe);
+        client.initialize_as(capabilities);
+        client
+    }
+
+    /// A client the host writes to through what `output` makes of the pipe
+    /// the client reads.
+    fn connect_through<W: Write + Send + 'static>(
+        &self,
+        output: impl FnOnce(PipeWriter) -> W,
+    ) -> Client {
+        let pipes = Pipes::new();
+        self.host.connect(
+            smol::io::BufReader::new(Unblock::new(pipes.server_in)),
+            Unblock::new(output(pipes.server_out)),
+        );
+        Client {
+            input: Some(pipes.input),
+            frames: pipes.frames,
+            next_id: 0,
+            models: Arc::clone(&self.models),
+            served: None,
+            projects: Arc::clone(&self.projects),
+        }
+    }
+
+    fn shutdown(self) {
+        smol::block_on(self.host.shutdown()).unwrap();
+    }
+}
+
 /// A JSON-RPC client on the other end of the server's pipes.
 struct Client {
     input: Option<PipeWriter>,
-    frames: Receiver<Value>,
+    frames: Receiver<String>,
     next_id: i64,
     models: Models,
-    served: Receiver<ServeResult<()>>,
-    projects: TempDir,
+    /// How serving ended, for the one client a stdio loop serves.
+    served: Option<Receiver<ServeResult<()>>>,
+    projects: Arc<TempDir>,
 }
 
 impl Client {
@@ -261,51 +509,37 @@ impl Client {
 
     /// A server whose new sessions open on `spec`.
     fn opening_on(spec: &str) -> Self {
-        let (server_in, input) = io::pipe().unwrap();
-        let (output, server_out) = io::pipe().unwrap();
+        Self::serving(|models| params(spec, models))
+    }
+
+    /// A server whose sessions are named after the prompt that opens them.
+    fn titling() -> Self {
+        Self::serving(|models| titling(params(SELECTED_SPEC, models)))
+    }
+
+    fn serving(params: impl FnOnce(&Models) -> AcpParams) -> Self {
+        let pipes = Pipes::new();
         let models = Models::default();
-        let resolver_models = Arc::clone(&models);
-        let resolver: AcpRuntimeResolver =
-            Arc::new(move |cwd, _| runtime_for(&resolver_models, &cwd));
-        let params = AcpParams {
-            model: Model::from_spec(spec).unwrap(),
-            timeouts: Timeouts::default(),
-            thinking: Default::default(),
-            system_prompt_profile_override: None,
-            permission_mode: None,
-            model_policy: Arc::new(ModelPolicy::default()),
-            runtime_resolver: resolver,
-            accounts: TestAccounts::new(true),
-        };
+        let params = params(&models);
         let storage = StateDir::resolve().unwrap();
         let (served_tx, served) = flume::bounded(1);
         thread::spawn(move || {
             let served = smol::block_on(serve_on(
                 params,
                 storage,
-                smol::io::BufReader::new(Unblock::new(server_in)),
-                Unblock::new(server_out),
+                smol::io::BufReader::new(Unblock::new(pipes.server_in)),
+                Unblock::new(pipes.server_out),
                 Discovery::Off,
             ));
             let _ = served_tx.send(served);
         });
-        let (frame_tx, frames) = flume::unbounded();
-        thread::spawn(move || {
-            for line in BufReader::new(output).lines() {
-                let Ok(line) = line else { break };
-                let frame = serde_json::from_str(&line).expect("every frame is JSON");
-                if frame_tx.send(frame).is_err() {
-                    break;
-                }
-            }
-        });
         Self {
-            input: Some(input),
-            frames,
+            input: Some(pipes.input),
+            frames: pipes.frames,
             next_id: 0,
             models,
-            served,
-            projects: TempDir::new().unwrap(),
+            served: Some(served),
+            projects: Arc::new(TempDir::new().unwrap()),
         }
     }
 
@@ -313,23 +547,8 @@ impl Client {
     fn project(&self, name: &str) -> (PathBuf, Script) {
         let cwd = self.projects.path().join(name);
         fs::create_dir_all(&cwd).unwrap();
-        let script = self.script_for(&cwd);
+        let script = script_for(&self.models, &cwd);
         (cwd, script)
-    }
-
-    /// The script sessions in `cwd` answer from on this server.
-    fn script_for(&self, cwd: &Path) -> Script {
-        let (replies_tx, replies) = flume::unbounded();
-        let (requests_tx, requests) = flume::unbounded();
-        let model = ScriptedModel {
-            replies,
-            requests: requests_tx,
-        };
-        locked(&self.models).insert(cwd.to_path_buf(), Arc::new(model));
-        Script {
-            replies: replies_tx,
-            requests,
-        }
     }
 
     fn send_raw(&mut self, line: &[u8]) {
@@ -354,8 +573,12 @@ impl Client {
     }
 
     fn next(&self) -> Value {
+        parse(&self.next_line())
+    }
+
+    fn next_line(&self) -> String {
         match self.frames.recv_timeout(FRAME_TIMEOUT) {
-            Ok(frame) => frame,
+            Ok(line) => line,
             Err(RecvTimeoutError::Timeout) => panic!("no frame within {FRAME_TIMEOUT:?}"),
             Err(RecvTimeoutError::Disconnected) => panic!("the server closed its output"),
         }
@@ -402,9 +625,7 @@ impl Client {
         loop {
             let frame = self.next();
             if frame["method"] == REQUEST_PERMISSION {
-                let option = option_of_kind(&frame, answer);
-                let outcome = json!({"outcome": {"outcome": PERMISSION_OUTCOME_SELECTED, "optionId": option}});
-                self.send(&json!({"jsonrpc": "2.0", "id": frame["id"], "result": outcome}));
+                self.answer(&frame, answer);
             }
             let done = is_response(&frame, id);
             frames.push(frame);
@@ -414,8 +635,23 @@ impl Client {
         }
     }
 
+    /// Answers the permission request `ask` with its option of kind `kind`.
+    fn answer(&mut self, ask: &Value, kind: &str) {
+        let option = option_of_kind(ask, kind);
+        let outcome =
+            json!({"outcome": {"outcome": PERMISSION_OUTCOME_SELECTED, "optionId": option}});
+        self.send(&json!({"jsonrpc": "2.0", "id": ask["id"], "result": outcome}));
+    }
+
     fn initialize(&mut self) -> Value {
-        let id = self.request(methods::INITIALIZE, orca_initialize());
+        self.initialize_as(&json!({}))
+    }
+
+    fn initialize_as(&mut self, capabilities: &Value) -> Value {
+        let mut params = orca_initialize();
+        let claimed = params["clientCapabilities"].as_object_mut().unwrap();
+        claimed.extend(capabilities.as_object().unwrap().clone());
+        let id = self.request(methods::INITIALIZE, params);
         self.response(id)["result"].take()
     }
 
@@ -442,19 +678,47 @@ impl Client {
         self.notify(methods::SESSION_CANCEL, json!({"sessionId": sid}));
     }
 
-    /// Closes the server's input and waits for the loop to end, returning
-    /// what it ended with and every frame it wrote on the way out.
+    /// Every frame until the server lets go of this connection's output.
+    fn rest(&self) -> Vec<Value> {
+        self.rest_lines().iter().map(|line| parse(line)).collect()
+    }
+
+    fn rest_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            match self.frames.recv_timeout(FRAME_TIMEOUT) {
+                Ok(line) => lines.push(line),
+                Err(RecvTimeoutError::Disconnected) => return lines,
+                Err(RecvTimeoutError::Timeout) => panic!("the server kept the connection open"),
+            }
+        }
+    }
+
+    /// Closes this connection's input and returns every frame written until
+    /// the server let go of its output, and how a stdio loop ended.
     fn hang_up(&mut self) -> (ServeResult<()>, Vec<Value>) {
         drop(self.input.take());
-        let served = self
-            .served
-            .recv_timeout(FRAME_TIMEOUT)
-            .expect("the server ends once its input does");
-        let mut frames = Vec::new();
-        while let Ok(frame) = self.frames.recv_timeout(FRAME_TIMEOUT) {
-            frames.push(frame);
-        }
+        let frames = self.rest();
+        let served = self.served.as_ref().map_or(Ok(()), |served| {
+            served
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("the server ends once its input does")
+        });
         (served, frames)
+    }
+
+    /// Attaches to `sid` and returns every frame up to the response.
+    fn load(&mut self, sid: &Value, cwd: &Path) -> Vec<Value> {
+        self.reopen(methods::SESSION_LOAD, sid, cwd)
+    }
+
+    /// Reopens `sid` with `method` and returns every frame up to the response.
+    fn reopen(&mut self, method: &str, sid: &Value, cwd: &Path) -> Vec<Value> {
+        let id = self.request(
+            method,
+            json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+        );
+        self.until_response(id)
     }
 }
 
@@ -464,6 +728,7 @@ mod methods {
     pub(super) const SESSION_PROMPT: &str = "session/prompt";
     pub(super) const SESSION_CANCEL: &str = "session/cancel";
     pub(super) const SESSION_LOAD: &str = "session/load";
+    pub(super) const SESSION_RESUME: &str = "session/resume";
     pub(super) const SESSION_LIST: &str = "session/list";
     pub(super) const SESSION_FORK: &str = "session/fork";
     pub(super) const SESSION_CLOSE: &str = "session/close";
@@ -479,6 +744,12 @@ mod updates {
     pub(super) const AVAILABLE_COMMANDS: &str = "available_commands_update";
     pub(super) const CONFIG_OPTION: &str = "config_option_update";
     pub(super) const CURRENT_MODE: &str = "current_mode_update";
+    pub(super) const SUBAGENT: &str = "subagent_update";
+    pub(super) const SESSION_INFO: &str = "session_info_update";
+}
+
+fn parse(line: &str) -> Value {
+    serde_json::from_str(line).expect("every frame is JSON")
 }
 
 fn is_response(frame: &Value, id: i64) -> bool {
@@ -517,32 +788,85 @@ fn orca_initialize() -> Value {
 }
 
 mod tests {
-    use std::path::Path;
+    use std::fs::File;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+    use std::{env, fs, io, thread};
 
+    use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::StoredSession;
+    use caudra_agent::tools::ToolRegistry;
+    use caudra_providers::Message;
+    use caudra_storage::StateDir;
+    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::sessions::SESSIONS_DB_LOCK_FILE;
     use serde_json::{Value, json};
+    use smol::{Timer, future};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
-        Client, INPUT_TOKENS, OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply,
-        SESSION_UPDATE, Script, is_response, isolated, methods, option_of_kind, prompt_params,
-        update_kind, updates,
+        Client, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models, OUTPUT_TOKENS,
+        PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD, SESSION_TITLE,
+        SESSION_UPDATE, Script, StopsReadingAt, delegating, is_response, isolated, isolated_with,
+        lease_is_free, methods, option_of_kind, orca_initialize, params, parse, prompt_params,
+        script_for, titling, update_kind, updates,
     };
-    use crate::outbound::CANCEL_REQUEST_METHOD;
-    use crate::test_support::{CANCELLED, OFFLINE_SPEC, SELECTED_SPEC};
+    use crate::child_work::{CLIENT_CHILD_WORK, SUBAGENT_FINISHED, SUBAGENT_SPAWNED};
+    use crate::errors::{
+        DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, TRY_AGAIN_ERROR_CODE,
+    };
+    use crate::lifecycle::StartStep;
+    use crate::outbound::{
+        CANCEL_REQUEST_METHOD, REQUEST_RESOLVED_METHOD, TURN_ENDED_METHOD, TURN_STARTED_METHOD,
+    };
+    use crate::restore::replay_stored;
+    use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
+    use crate::test_support::{
+        CANCELLED, CountingGuard, GUARD_PANICKED, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC,
+        PanickingGuard, RefusingGuard, SELECTED_SPEC, TestServer, history_items,
+    };
     use crate::transport::MAX_LINE_BYTES;
+    use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
     const PROJECT: &str = "project";
     const OTHER_PROJECT: &str = "other";
     const PROMPT: &str = "rename foo to bar";
     const REPLY: &str = "Renamed.";
     const OTHER_REPLY: &str = "Nothing to rename.";
+    const STEER: &str = "and rename baz too";
+    /// Fields whose values differ from run to run.
+    const VOLATILE_FIELDS: [&str; 6] = [
+        "sessionId",
+        "messageId",
+        "promptId",
+        "durationMs",
+        "updatedAt",
+        "version",
+    ];
+    const CWD_MASK: &str = "<cwd>";
+    const EXE_MASK: &str = "<exe>";
+    const BLESS_ENV: &str = "CAUDRA_ACP_BLESS";
+    const GOLDEN_STDIO_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/stdio_conversation.jsonl"
+    );
+    const GOLDEN_STDIO_RELOAD_PATH: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/stdio_reload.jsonl");
+    const RELOADS: usize = 2;
     const CLIENT_PROMPT_ID: &str = "client-prompt-1";
     const STEER_PROMPT_ID: &str = "client-prompt-2";
     const TOOL_ID: &str = "toolu_guarded";
+    const TASK_CALL_ID: &str = "toolu_task";
+    const RUNNING: &str = "running";
+    const IDLE: &str = "idle";
     const END_TURN: &str = "end_turn";
     const COMPLETED: &str = "completed";
     const FAILED: &str = "failed";
     const ALLOW_ONCE: &str = "allow_once";
+    const REJECT_ONCE: &str = "reject_once";
     const RESOURCE_NOT_FOUND: i64 = -32002;
     const INVALID_REQUEST: i64 = -32600;
     const UNKNOWN_SESSION: &str = "no-such-session";
@@ -553,7 +877,15 @@ mod tests {
     const EFFORT_LEVEL: &str = "low";
     /// Out of the range the client numbers its own requests from.
     const OVERSIZED_ID: i64 = 9_000;
+    const START_ID: i64 = 1;
     const GARBAGE: &[u8] = b"{ this is not json";
+    const SMALL_BUDGET_BYTES: usize = 64 * 1024;
+    const LOAD_IDS: [i64; 3] = [41, 42, 43];
+    const BLOCKING_MAX_THREADS_ENV: &str = "BLOCKING_MAX_THREADS";
+    /// The blocking pool's size in a test that runs more starts than that.
+    const POOL_THREADS: usize = 2;
+    const NO_THREAD: &str = "no thread for this start";
+    const START_PANIC: &str = "this start broke";
 
     fn kinds(frames: &[Value]) -> Vec<&str> {
         frames.iter().filter_map(update_kind).collect()
@@ -804,7 +1136,7 @@ mod tests {
             first.hang_up().0.unwrap();
             let mut client = Client::start();
             client.initialize();
-            client.script_for(&cwd);
+            script_for(&client.models, &cwd);
 
             let load = client.request(
                 methods::SESSION_LOAD,
@@ -933,6 +1265,170 @@ mod tests {
         });
     }
 
+    /// Every line up to the response to `id`, as written, allowing each call
+    /// the turn asks about.
+    fn lines_until_response(client: &mut Client, id: i64) -> Vec<String> {
+        lines_until(client, |frame| is_response(frame, id))
+    }
+
+    /// Waits, up to [`FRAME_TIMEOUT`], until loading `sid` would replay
+    /// `replies`: a prompt is answered before storage holds its run, and
+    /// stdio replays what storage holds.
+    fn until_stored(sid: &Value, cwd: &Path, replies: &[&str]) {
+        let session: CaudraId = sid.as_str().unwrap().parse().unwrap();
+        let storage = StateDir::resolve().unwrap();
+        let registry = ToolRegistry::default();
+        let deadline = Instant::now() + FRAME_TIMEOUT;
+        loop {
+            let stored = replay_stored(&registry, &storage, session, cwd).map(|replayed| {
+                replayed
+                    .into_iter()
+                    .map(|update| serde_json::to_value(update).unwrap())
+                    .filter(|update| update["sessionUpdate"] == updates::AGENT_MESSAGE_CHUNK)
+                    .map(|mut update| update["content"]["text"].take())
+                    .collect::<Vec<_>>()
+            });
+            if stored.as_ref().is_ok_and(|stored| stored == replies) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "storage never held {replies:?}: {stored:?}"
+            );
+            thread::yield_now();
+        }
+    }
+
+    /// Every line up to the first that `last` accepts, as
+    /// [`lines_until_response`] reads them.
+    fn lines_until(client: &mut Client, last: impl Fn(&Value) -> bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        loop {
+            let line = client.next_line();
+            let frame = parse(&line);
+            lines.push(line);
+            if frame["method"] == REQUEST_PERMISSION {
+                client.answer(&frame, ALLOW_ONCE);
+            }
+            if last(&frame) {
+                return lines;
+            }
+        }
+    }
+
+    /// `lines`, masked, are the expectation at `golden`, or become it when
+    /// `CAUDRA_ACP_BLESS` is set.
+    fn assert_golden(golden: &str, lines: &[String], cwd: &Path) {
+        let transcript: String = lines.iter().map(|line| masked(line, cwd) + "\n").collect();
+        if env::var_os(BLESS_ENV).is_some() {
+            fs::write(golden, &transcript).unwrap();
+        } else {
+            assert_eq!(transcript, fs::read_to_string(golden).unwrap());
+        }
+    }
+
+    /// Masks what differs from run to run: each volatile field's value, the
+    /// project directory, and the binary the login command names.
+    fn masked(line: &str, cwd: &Path) -> String {
+        let mut found = Vec::new();
+        volatile_fields(&parse(line), &mut found);
+        let exe = env::current_exe().unwrap();
+        let line = line
+            .replace(cwd.to_str().unwrap(), CWD_MASK)
+            .replace(exe.to_str().unwrap(), EXE_MASK);
+        found.into_iter().fold(line, |line, (key, value)| {
+            line.replace(
+                &format!(r#""{key}":{value}"#),
+                &format!(r#""{key}":"<{key}>""#),
+            )
+        })
+    }
+
+    fn volatile_fields(value: &Value, found: &mut Vec<(String, String)>) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    if VOLATILE_FIELDS.contains(&key.as_str()) {
+                        found.push((key.clone(), value.to_string()));
+                    } else {
+                        volatile_fields(value, found);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    volatile_fields(item, found);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Stdio writes the bytes it always has for one scripted conversation,
+    /// once what differs per run is masked. Run with `CAUDRA_ACP_BLESS` set
+    /// to write what it writes now as the expectation.
+    #[test]
+    fn stdio_writes_the_bytes_it_always_has() {
+        isolated(|| {
+            let mut client = Client::start();
+            let (cwd, script) = client.project(PROJECT);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            script.reply(Reply::Text(REPLY));
+            let mut lines = Vec::new();
+            let initialize = client.request(methods::INITIALIZE, orca_initialize());
+            lines.extend(lines_until_response(&mut client, initialize));
+            let opened =
+                client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+            lines.extend(lines_until_response(&mut client, opened));
+            let sid = parse(lines.last().unwrap())["result"]["sessionId"].clone();
+            let id = prompt_named(&mut client, &sid);
+            lines.extend(lines_until_response(&mut client, id));
+            drop(client.input.take());
+            lines.extend(client.rest_lines());
+
+            assert_golden(GOLDEN_STDIO_PATH, &lines, &cwd);
+        });
+    }
+
+    /// Stdio loading the named session it already serves, twice, writes what
+    /// it always has: the stored conversation and the answer each time, and
+    /// nothing it told the client of the session before, such as its name.
+    #[test]
+    fn stdio_reloads_a_named_session_as_it_always_has() {
+        isolated(|| {
+            let mut client = Client::titling();
+            let (cwd, script) = client.project(PROJECT);
+            let mut lines = Vec::new();
+            let initialize = client.request(methods::INITIALIZE, orca_initialize());
+            lines.extend(lines_until_response(&mut client, initialize));
+            let opened =
+                client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+            lines.extend(lines_until_response(&mut client, opened));
+            let sid = parse(lines.last().unwrap())["result"]["sessionId"].clone();
+            let id = client.request(methods::SESSION_PROMPT, prompt_params(&sid, PROMPT));
+            lines.extend(lines_until(&mut client, |frame| {
+                update_kind(frame) == Some(updates::SESSION_INFO)
+            }));
+            script.reply(Reply::Text(REPLY));
+            lines.extend(lines_until_response(&mut client, id));
+            script.reply(Reply::Text(OTHER_REPLY));
+            let id = client.request(methods::SESSION_PROMPT, prompt_params(&sid, PROMPT));
+            lines.extend(lines_until_response(&mut client, id));
+            until_stored(&sid, &cwd, &[REPLY, OTHER_REPLY]);
+            for _ in 0..RELOADS {
+                let id = client.request(
+                    methods::SESSION_LOAD,
+                    json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+                );
+                lines.extend(lines_until_response(&mut client, id));
+            }
+            drop(client.input.take());
+            lines.extend(client.rest_lines());
+
+            assert_golden(GOLDEN_STDIO_RELOAD_PATH, &lines, &cwd);
+        });
+    }
+
     #[test]
     fn garbage_and_oversized_lines_leave_the_server_serving() {
         isolated(|| {
@@ -954,22 +1450,30 @@ mod tests {
         });
     }
 
-    #[test]
-    fn end_of_input_answers_the_running_prompt_and_ends_serving() {
+    /// Stdio ending its input stops every session it opened, answering the
+    /// prompt each was running.
+    #[test_case(&[PROJECT] ; "one_session")]
+    #[test_case(&[PROJECT, OTHER_PROJECT] ; "two_sessions")]
+    fn end_of_input_answers_the_running_prompts_and_ends_serving(projects: &[&str]) {
         isolated(|| {
             let mut client = Client::start();
             client.initialize();
-            let (cwd, script) = client.project(PROJECT);
-            let (sid, _) = client.open(&cwd);
-            script.reply(Reply::Hang);
-            let id = client.prompt(&sid, PROMPT);
-            script.requested();
+            let mut ids = Vec::new();
+            for project in projects {
+                let (cwd, script) = client.project(project);
+                let (sid, _) = client.open(&cwd);
+                script.reply(Reply::Hang);
+                ids.push(client.prompt(&sid, PROMPT));
+                script.requested();
+            }
 
             let (served, frames) = client.hang_up();
 
             served.unwrap();
-            let answered = &frames[position(&frames, |frame| is_response(frame, id))];
-            assert_eq!(answered["result"]["stopReason"], CANCELLED);
+            for id in ids {
+                let answered = &frames[position(&frames, |frame| is_response(frame, id))];
+                assert_eq!(answered["result"]["stopReason"], CANCELLED);
+            }
         });
     }
 
@@ -1103,6 +1607,1379 @@ mod tests {
             let frames = client.until_response(steering);
             let answered = frames.last().unwrap();
             assert_eq!(answered["result"]["stopReason"], END_TURN, "{answered}");
+        });
+    }
+
+    fn session_updates(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| {
+                update_kind(frame).is_some_and(|kind| kind != updates::AVAILABLE_COMMANDS)
+            })
+            .map(|frame| &frame["params"])
+            .collect()
+    }
+
+    /// Asks `client` for something unrelated and returns every frame it read
+    /// before the answer, which is everything sent to it until then.
+    fn drained(client: &mut Client) -> Vec<Value> {
+        let id = client.request(methods::SESSION_LIST, json!({}));
+        let mut frames = client.until_response(id);
+        frames.pop();
+        frames
+    }
+
+    /// The text of each user message chunk in `frames`.
+    fn prompts_in(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK))
+            .map(|frame| &frame["params"]["update"]["content"]["text"])
+            .collect()
+    }
+
+    fn is_completed_call(frame: &Value) -> bool {
+        update_kind(frame) == Some(updates::TOOL_CALL_UPDATE)
+            && frame["params"]["update"]["status"] == COMPLETED
+    }
+
+    /// Every connection attached sees the turn whichever one prompts: the
+    /// others read the prompt first, the prompter only what answers it.
+    #[test_case(false ; "opener_prompts")]
+    #[test_case(true ; "observer_prompts")]
+    fn two_connections_see_one_turn(observer_prompts: bool) {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            observer.load(&sid, &cwd);
+            assert_eq!(
+                update_kind(&observer.next()),
+                Some(updates::AVAILABLE_COMMANDS)
+            );
+            let (prompter, watcher) = if observer_prompts {
+                (&mut observer, &mut opener)
+            } else {
+                (&mut opener, &mut observer)
+            };
+
+            script.reply(Reply::Text(REPLY));
+            let id = prompter.prompt(&sid, PROMPT);
+            let mut frames = prompter.until_response(id);
+            let answered = frames.pop().unwrap();
+            let seen = drained(watcher);
+
+            assert_eq!(answered["result"]["stopReason"], END_TURN);
+            assert_eq!(
+                kinds(&frames),
+                [updates::AGENT_MESSAGE_CHUNK, updates::USAGE]
+            );
+            let watched = session_updates(&seen);
+            let (echo, rest) = watched.split_first().expect("the watcher sees the turn");
+            assert_eq!(echo["update"]["sessionUpdate"], updates::USER_MESSAGE_CHUNK);
+            assert_eq!(echo["update"]["content"]["text"], PROMPT);
+            assert_eq!(echo["_meta"], rest[0]["_meta"], "the prompt names its turn");
+            assert_eq!(rest, session_updates(&frames).as_slice());
+            assert!(
+                seen.iter().all(|frame| frame.get("result").is_none()),
+                "only the prompting connection hears the answer: {seen:#?}"
+            );
+            host.shutdown();
+        });
+    }
+
+    /// The message id of each update of `kind` in `frames`.
+    fn message_ids<'a>(frames: &'a [Value], kind: &str) -> Vec<&'a Value> {
+        frames
+            .iter()
+            .filter(|frame| update_kind(frame) == Some(kind))
+            .map(|frame| &frame["params"]["update"]["messageId"])
+            .collect()
+    }
+
+    /// The prompt the other connections are shown carries the id a load
+    /// from storage gives it, so a client that dedupes by id shows it once.
+    #[test]
+    fn a_prompt_echo_carries_the_id_storage_gives_it() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            observer.load(&sid, &cwd);
+            script.reply(Reply::Text(REPLY));
+            let id = opener.prompt(&sid, PROMPT);
+            opener.until_response(id);
+            let seen = drained(&mut observer);
+            host.shutdown();
+
+            let host = Host::start();
+            script_for(&host.models, &cwd);
+            let replayed = host.connect().load(&sid, &cwd);
+
+            let echoed = message_ids(&seen, updates::USER_MESSAGE_CHUNK);
+            assert_eq!(
+                echoed.len(),
+                1,
+                "the observer is shown the prompt: {seen:#?}"
+            );
+            assert_eq!(echoed, message_ids(&replayed, updates::USER_MESSAGE_CHUNK));
+            host.shutdown();
+        });
+    }
+
+    #[test]
+    fn first_answer_resolves_the_ask_for_everyone() {
+        isolated(|| {
+            let host = Host::start();
+            let mut first = host.connect();
+            let mut second = host.connect();
+            let (cwd, script) = first.project(PROJECT);
+            let (sid, _) = first.open(&cwd);
+            second.load(&sid, &cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            script.reply(Reply::Text(REPLY));
+            let id = first.prompt(&sid, PROMPT);
+            let asked = first
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+            let also_asked = second
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+            assert_eq!(also_asked["id"], asked["id"]);
+
+            second.answer(&also_asked, ALLOW_ONCE);
+            let mut frames = first.until(|frame| frame["method"] == REQUEST_RESOLVED_METHOD);
+            first.answer(&asked, REJECT_ONCE);
+            frames.extend(first.until_response(id));
+
+            let resolved = position(&frames, |frame| frame["method"] == REQUEST_RESOLVED_METHOD);
+            assert_eq!(frames[resolved]["params"]["requestId"], asked["id"]);
+            position(&frames, is_completed_call);
+            assert_eq!(frames.last().unwrap()["result"]["stopReason"], END_TURN);
+            assert!(
+                drained(&mut second)
+                    .iter()
+                    .all(|frame| frame["method"] != REQUEST_RESOLVED_METHOD),
+                "the connection that answered is not told it was answered"
+            );
+            host.shutdown();
+        });
+    }
+
+    /// A connection that attaches mid-turn reads the stored conversation,
+    /// then what the turn sent so far, its prompt first, then the rest of it
+    /// live: exactly what a connection attached all along read of the turn.
+    #[test]
+    fn late_attach_replays_then_streams_without_gap() {
+        isolated(|| {
+            let host = Host::start();
+            let mut first = host.connect();
+            let (cwd, script) = first.project(PROJECT);
+            let sid = prompted(&mut first, &cwd, &script);
+            let mut watcher = host.connect();
+            watcher.load(&sid, &cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            let id = first.prompt(&sid, PROMPT);
+            let asked = first
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+            first.answer(&asked, ALLOW_ONCE);
+            first.until(is_completed_call);
+
+            let mut late = host.connect();
+            let attached = late.load(&sid, &cwd);
+            script.reply(Reply::Text(OTHER_REPLY));
+            first.until_response(id);
+            let streamed = drained(&mut late);
+            let watched = drained(&mut watcher);
+
+            let started = position(&attached, |frame| frame["method"] == TURN_STARTED_METHOD);
+            let (stored, kept) = attached.split_at(started);
+            assert_eq!(prompts_in(stored), [&json!(PROMPT)]);
+            assert!(
+                stored.iter().all(|frame| !names_call(frame, TOOL_ID)),
+                "storage does not hold the running turn yet: {stored:#?}"
+            );
+            let mut seen = session_updates(kept);
+            seen.extend(session_updates(&streamed));
+            let live = session_updates(&watched);
+            assert_eq!(live[0]["update"]["content"]["text"], PROMPT);
+            assert_eq!(seen, live);
+            host.shutdown();
+        });
+    }
+
+    /// Loading again mid-turn replays the conversation again, but tells of
+    /// the turn and its open question only once, and repeats nothing live.
+    #[test]
+    fn a_repeated_load_mid_turn_tells_of_the_turn_once() {
+        isolated(|| {
+            let host = Host::start();
+            let mut prompter = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            script.reply(Reply::Text(REPLY));
+            let id = prompt_named(&mut prompter, &sid);
+            let asked = prompter
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+
+            let loads = [observer.load(&sid, &cwd), observer.load(&sid, &cwd)];
+            prompter.answer(&asked, ALLOW_ONCE);
+            prompter.until_response(id);
+            let mut after = observer.until(|frame| frame["method"] == TURN_ENDED_METHOD);
+            after.extend(drained(&mut observer));
+
+            for load in &loads {
+                assert_eq!(prompts_in(load), [&json!(PROMPT)], "{load:#?}");
+            }
+            assert!(prompts_in(&after).is_empty(), "{after:#?}");
+            let seen = [loads.concat(), after].concat();
+            assert_eq!(
+                turn_notices(&seen),
+                started_then_ended(&sid, END_TURN).each_ref()
+            );
+            let asks = seen
+                .iter()
+                .filter(|frame| frame["method"] == REQUEST_PERMISSION)
+                .count();
+            assert_eq!(asks, 1, "{seen:#?}");
+            host.shutdown();
+        });
+    }
+
+    /// What a frame tells a client of a subagent, in either shape a client
+    /// reads subagents in. A progress report leaves it working as it was.
+    #[derive(Debug, PartialEq)]
+    enum Shown {
+        Working,
+        Ended,
+    }
+
+    fn shown(frame: &Value) -> Option<Shown> {
+        if update_kind(frame) == Some(updates::SUBAGENT) {
+            return match frame["params"]["update"]["state"]["state"].as_str() {
+                Some(RUNNING) => Some(Shown::Working),
+                Some(IDLE) => Some(Shown::Ended),
+                _ => None,
+            };
+        }
+        match frame["method"].as_str() {
+            Some(SUBAGENT_SPAWNED) => Some(Shown::Working),
+            Some(SUBAGENT_FINISHED) => Some(Shown::Ended),
+            _ => None,
+        }
+    }
+
+    fn subagent_frames(frames: &[Value]) -> Vec<(Shown, &Value)> {
+        frames
+            .iter()
+            .filter_map(|frame| shown(frame).map(|shown| (shown, frame)))
+            .collect()
+    }
+
+    /// A connection that attaches while a subagent works is shown it
+    /// working, then its end, as a connection attached all along was shown
+    /// it, and that one is sent nothing twice.
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_LOAD ; "vendor_load")]
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_RESUME ; "vendor_resume")]
+    #[test_case(json!({"subagents": {}}), methods::SESSION_LOAD ; "standard_load")]
+    #[test_case(json!({"subagents": {}}), methods::SESSION_RESUME ; "standard_resume")]
+    fn a_connection_attaching_mid_subagent_is_shown_it_working_then_ended(
+        capabilities: Value,
+        reopen: &str,
+    ) {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter = host.connect_as(&capabilities);
+            let mut watcher = host.connect_as(&capabilities);
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            watcher.load(&sid, &cwd);
+            script.reply(Reply::Task { id: TASK_CALL_ID });
+            let id = prompter.prompt(&sid, PROMPT);
+            let mut watched = watcher.until(|frame| shown(frame) == Some(Shown::Working));
+
+            let mut late = host.connect_as(&capabilities);
+            let mut attached = late.reopen(reopen, &sid, &cwd);
+            attached.extend(drained(&mut late));
+            watched.extend(drained(&mut watcher));
+            script.reply(Reply::Text(REPLY));
+            script.reply(Reply::Text(OTHER_REPLY));
+            prompter.turn(id, ALLOW_ONCE);
+            let after = late.until(|frame| frame["method"] == TURN_ENDED_METHOD);
+            watched.extend(watcher.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+
+            let watched = subagent_frames(&watched);
+            let kinds: Vec<&Shown> = watched.iter().map(|(shown, _)| shown).collect();
+            assert_eq!(kinds, [&Shown::Working, &Shown::Ended], "{watched:#?}");
+            let attached = subagent_frames(&attached);
+            assert_eq!(attached, watched[..1], "shown it working on attach");
+            assert_eq!(subagent_frames(&after), watched[1..], "then shown its end");
+            host.shutdown();
+        });
+    }
+
+    /// What every frame of a subagent's work carries to name it, in the
+    /// shape `announce` shows it in: the subagent id a vendor client reads
+    /// it by, or the child session a standard one reads it on.
+    fn subagent_marker(announce: &Value) -> String {
+        let params = &announce["params"];
+        params["subagentId"]
+            .as_str()
+            .or(params["update"]["sessionId"].as_str())
+            .expect("an announce names its subagent")
+            .to_owned()
+    }
+
+    /// A connection attaching after a subagent ran a call is introduced to
+    /// the subagent before anything it did, in either shape a client reads
+    /// subagents in.
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_LOAD ; "vendor_load")]
+    #[test_case(json!({"_meta": {CLIENT_CHILD_WORK: true}}), methods::SESSION_RESUME ; "vendor_resume")]
+    #[test_case(json!({"subagents": {}}), methods::SESSION_LOAD ; "standard_load")]
+    #[test_case(json!({"subagents": {}}), methods::SESSION_RESUME ; "standard_resume")]
+    fn a_connection_attaching_mid_subagent_is_introduced_to_it_before_its_work(
+        capabilities: Value,
+        reopen: &str,
+    ) {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter = host.connect_as(&capabilities);
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::Task { id: TASK_CALL_ID });
+            script.reply(Reply::Tool { id: TOOL_ID });
+            let id = prompter.prompt(&sid, PROMPT);
+            lines_until(&mut prompter, |frame| {
+                update_kind(frame) == Some(updates::TOOL_CALL_UPDATE)
+                    && [COMPLETED, FAILED].contains(
+                        &frame["params"]["update"]["status"]
+                            .as_str()
+                            .unwrap_or_default(),
+                    )
+            });
+
+            let mut late = host.connect_as(&capabilities);
+            let mut seen = late.reopen(reopen, &sid, &cwd);
+            script.reply(Reply::Text(REPLY));
+            script.reply(Reply::Text(OTHER_REPLY));
+            prompter.turn(id, ALLOW_ONCE);
+            seen.extend(late.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+
+            let (_, announce) = subagent_frames(&seen)
+                .into_iter()
+                .next()
+                .expect("the subagent is shown");
+            let marker = subagent_marker(announce);
+            let naming: Vec<&Value> = seen
+                .iter()
+                .filter(|frame| frame.to_string().contains(&marker))
+                .collect();
+            assert_eq!(naming.first(), Some(&announce), "{seen:#?}");
+            assert!(
+                naming.iter().any(|frame| shown(frame).is_none()),
+                "{seen:#?}"
+            );
+            host.shutdown();
+        });
+    }
+
+    fn titling_host() -> Host {
+        Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+            titling(params(SELECTED_SPEC, models))
+        })
+    }
+
+    fn titles(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| update_kind(frame) == Some(updates::SESSION_INFO))
+            .map(|frame| &frame["params"]["update"]["title"])
+            .collect()
+    }
+
+    /// A session its first prompt named, past a second turn: a turn starts
+    /// only once storage holds the one before it, so nothing kept of the
+    /// first run reaches a connection attaching now.
+    fn named(client: &mut Client, cwd: &Path, script: &Script) -> Value {
+        let (sid, _) = client.open(cwd);
+        let id = client.prompt(&sid, PROMPT);
+        client.until(|frame| update_kind(frame) == Some(updates::SESSION_INFO));
+        script.reply(Reply::Text(REPLY));
+        client.until_response(id);
+        script.reply(Reply::Text(OTHER_REPLY));
+        let id = client.prompt(&sid, PROMPT);
+        client.until_response(id);
+        sid
+    }
+
+    /// A connection attaching to a named session is told its name once, as
+    /// the one attached already was, which is told nothing again.
+    #[test_case(false, methods::SESSION_LOAD ; "load")]
+    #[test_case(false, methods::SESSION_RESUME ; "resume")]
+    #[test_case(true, methods::SESSION_LOAD ; "load_after_a_restart")]
+    #[test_case(true, methods::SESSION_RESUME ; "resume_after_a_restart")]
+    fn a_connection_attaching_to_a_named_session_is_told_its_name(restarted: bool, reopen: &str) {
+        isolated(|| {
+            let host = titling_host();
+            let mut opener = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let sid = named(&mut opener, &cwd, &script);
+            let (host, mut first) = if restarted {
+                host.shutdown();
+                let host = titling_host();
+                script_for(&host.models, &cwd);
+                let mut first = host.connect();
+                let mut opened = first.reopen(reopen, &sid, &cwd);
+                opened.extend(drained(&mut first));
+                assert_eq!(titles(&opened), [SESSION_TITLE], "{opened:#?}");
+                (host, first)
+            } else {
+                (host, opener)
+            };
+
+            let mut late = host.connect();
+            let mut attached = late.reopen(reopen, &sid, &cwd);
+            attached.extend(drained(&mut late));
+            let after = drained(&mut first);
+
+            assert_eq!(titles(&attached), [SESSION_TITLE], "{attached:#?}");
+            assert!(titles(&after).is_empty(), "{after:#?}");
+            host.shutdown();
+        });
+    }
+
+    /// A prompt steered into a running turn reaches the other connections
+    /// once the turn takes it in, ahead of what answers it.
+    #[test]
+    fn a_steer_reaches_the_other_connections_when_the_turn_takes_it() {
+        isolated(|| {
+            let host = Host::start();
+            let mut prompter = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            observer.load(&sid, &cwd);
+            script.reply(Reply::Tool { id: TOOL_ID });
+            let id = prompter.prompt(&sid, PROMPT);
+            let asked = prompter
+                .until(|frame| frame["method"] == REQUEST_PERMISSION)
+                .pop()
+                .unwrap();
+
+            let mut params = prompt_params(&sid, STEER);
+            params["_meta"] = json!({"promptId": STEER_PROMPT_ID, "caudra": {"delivery": "steer"}});
+            let steered = prompter.request(methods::SESSION_PROMPT, params);
+            script.reply(Reply::Text(REPLY));
+            prompter.answer(&asked, ALLOW_ONCE);
+            let mut frames = prompter.until_response(id);
+            frames.extend(prompter.until_response(steered));
+            let seen = drained(&mut observer);
+
+            assert!(prompts_in(&frames).is_empty(), "{frames:#?}");
+            assert_eq!(prompts_in(&seen), [&json!(PROMPT), &json!(STEER)]);
+            let steer = position(&seen, |frame| {
+                update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK)
+                    && frame["params"]["update"]["content"]["text"] == STEER
+            });
+            let reply = position(&seen, |frame| {
+                frame["params"]["update"]["content"]["text"] == REPLY
+            });
+            assert!(steer < reply, "{seen:#?}");
+            host.shutdown();
+        });
+    }
+
+    /// The last connection leaves a turn running, and the session runs on:
+    /// one that attaches after finds it still busy with that turn.
+    #[test]
+    fn a_session_runs_on_after_its_last_connection_leaves() {
+        isolated(|| {
+            let host = Host::start();
+            let mut first = host.connect();
+            let (cwd, script) = first.project(PROJECT);
+            let sid = prompted(&mut first, &cwd, &script);
+            script.reply(Reply::Hang);
+            first.prompt(&sid, PROMPT);
+            script.requested();
+
+            first.hang_up().0.unwrap();
+            let mut second = host.connect();
+            second.load(&sid, &cwd);
+            let id = second.prompt(&sid, PROMPT);
+            let refused = second.response(id);
+
+            assert_eq!(refused["error"]["code"], INVALID_REQUEST, "{refused}");
+            assert_eq!(refused["error"]["message"], PROMPT_ACTIVE);
+            host.shutdown();
+        });
+    }
+
+    /// The opener stops reading as its session opens, then leaves. The
+    /// session goes on serving the connection still there.
+    #[test]
+    fn a_session_whose_opener_stopped_reading_serves_the_rest() {
+        isolated(|| {
+            let host = Host::start();
+            let (_release, released) = flume::bounded(0);
+            let mut opener = host.connect_through(|pipe| StopsReadingAt {
+                pipe,
+                marker: SESSION_ID_FIELD,
+                marked: false,
+                released,
+            });
+            opener.initialize();
+            let (cwd, script) = opener.project(PROJECT);
+            let id = opener.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+            let sid = opener.response(id)["result"]["sessionId"].take();
+            drop(opener.input.take());
+
+            let mut other = host.connect();
+            other.load(&sid, &cwd);
+            script.reply(Reply::Text(REPLY));
+            let id = other.prompt(&sid, PROMPT);
+            let frames = other.until_response(id);
+
+            position(&frames, |frame| {
+                update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK)
+            });
+            assert_eq!(frames.last().unwrap()["result"]["stopReason"], END_TURN);
+            host.shutdown();
+        });
+    }
+
+    /// A host whose connections each queue at most [`SMALL_BUDGET_BYTES`].
+    fn small_host() -> Host {
+        Host::start_with(SMALL_BUDGET_BYTES, |models| params(SELECTED_SPEC, models))
+    }
+
+    /// A prompt that alone outgrows [`SMALL_BUDGET_BYTES`].
+    fn past_the_budget() -> String {
+        PROMPT.repeat(2 * SMALL_BUDGET_BYTES / PROMPT.len())
+    }
+
+    /// A conversation larger than the connection's budget loads for a client
+    /// that keeps reading, and the next turn reaches it after the replay.
+    #[test]
+    fn a_conversation_past_the_budget_loads_for_a_client_that_reads() {
+        isolated(|| {
+            let host = small_host();
+            let mut opener = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            let long_prompt = past_the_budget();
+            script.reply(Reply::Text(REPLY));
+            let id = opener.prompt(&sid, &long_prompt);
+            opener.until_response(id);
+
+            let mut loader = host.connect();
+            let replayed = loader.load(&sid, &cwd);
+            script.reply(Reply::Text(OTHER_REPLY));
+            let id = opener.prompt(&sid, PROMPT);
+            opener.until_response(id);
+            let live = drained(&mut loader);
+
+            assert_eq!(prompts_in(&replayed), [&json!(long_prompt)]);
+            assert_eq!(prompts_in(&live), [&json!(PROMPT)]);
+            host.shutdown();
+        });
+    }
+
+    /// A stored conversation larger than the connection's budget loads for
+    /// a client that keeps reading once the host restarted, which runs the
+    /// session no more.
+    #[test]
+    fn a_conversation_past_the_budget_loads_cold_after_a_restart() {
+        isolated(|| {
+            let host = small_host();
+            let mut opener = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            let long_prompt = past_the_budget();
+            script.reply(Reply::Text(REPLY));
+            let id = opener.prompt(&sid, &long_prompt);
+            opener.until_response(id);
+            host.shutdown();
+
+            let host = small_host();
+            let _script = script_for(&host.models, &cwd);
+            let mut loader = host.connect();
+            let replayed = loader.load(&sid, &cwd);
+
+            assert_eq!(prompts_in(&replayed), [&json!(long_prompt)]);
+            host.shutdown();
+        });
+    }
+
+    /// Polls a shutdown once, which asks the host to stop, then drops it.
+    fn shut_down_midway(host: AcpHost) {
+        let _ = future::block_on(future::poll_once(host.shutdown()));
+    }
+
+    /// Dropping the host, or a shutdown of it before that finished, stops it
+    /// as shutting it down does: the running prompt is answered, the session
+    /// lets go of its lease, and the client is hung up on.
+    #[test_case(drop ; "dropped")]
+    #[test_case(shut_down_midway ; "shutdown_dropped_midway")]
+    fn dropping_the_host_stops_its_sessions(stop: fn(AcpHost)) {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            script.reply(Reply::Hang);
+            let id = client.prompt(&sid, PROMPT);
+            script.requested();
+
+            stop(host.host);
+            let frames = client.rest();
+
+            let answered = &frames[position(&frames, |frame| is_response(frame, id))];
+            assert_eq!(answered["result"]["stopReason"], CANCELLED);
+            assert!(lease_is_free(&sid));
+        });
+    }
+
+    /// A session still starting when the host shuts down is started and
+    /// stopped with the rest: its runtime shuts down and its lease is free.
+    /// What arrives meanwhile is refused.
+    #[test]
+    fn shutdown_settles_a_session_still_starting() {
+        isolated(|| {
+            let mut held = None;
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut params = params(SELECTED_SPEC, models);
+                held = Some(HeldStart::hold(&mut params));
+                params
+            });
+            let held = held.unwrap();
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let starting =
+                client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+            held.entered.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            let mut stopping = Box::pin(host.host.shutdown());
+            let _ = future::block_on(future::poll_once(&mut stopping));
+            let listed = client.request(methods::SESSION_LIST, json!({}));
+            let refused = client.response(listed);
+            held.release.send(()).unwrap();
+            smol::block_on(stopping).unwrap();
+            let frames = client.rest();
+
+            assert_eq!(refused["error"]["data"][DATA_DETAILS], SHUTTING_DOWN);
+            let started = &frames[position(&frames, |frame| is_response(frame, starting))];
+            assert!(held.stopped.try_recv().is_ok(), "the runtime shut down");
+            assert!(lease_is_free(&started["result"]["sessionId"]));
+        });
+    }
+
+    /// A start that ends once its server stopped listening stops the session
+    /// it started rather than leave it running unseen.
+    #[test]
+    fn a_start_its_server_no_longer_hears_stops_its_session() {
+        isolated(|| {
+            let models = Models::default();
+            let cwd = TempDir::new().unwrap();
+            let _script = script_for(&models, cwd.path());
+            let mut params = params(SELECTED_SPEC, &models);
+            let held = HeldStart::hold(&mut params);
+            let storage = StateDir::resolve().unwrap();
+            let mut test = TestServer::initialized();
+            test.server.params = Arc::new(params);
+            test.server.storage = storage.clone();
+            test.server.handle_message(json!({
+                "jsonrpc": "2.0",
+                "id": START_ID,
+                "method": methods::SESSION_NEW,
+                "params": {"cwd": cwd.path(), "mcpServers": []},
+            }));
+            held.entered.recv_timeout(FRAME_TIMEOUT).unwrap();
+
+            drop(test);
+            held.release.send(()).unwrap();
+
+            held.stopped
+                .recv_timeout(FRAME_TIMEOUT)
+                .expect("the started session's runtime shut down");
+            let started = StoredSession::list(cwd.path().to_str().unwrap(), &storage).unwrap();
+            assert_eq!(started.len(), 1, "the session started");
+        });
+    }
+
+    /// Sessions holding conversations past [`SMALL_BUDGET_BYTES`], stored by
+    /// a host since shut down, and a server to load them that `held` holds
+    /// each read of them for.
+    struct StoredPastTheBudget {
+        test: TestServer,
+        held: HeldStarts,
+        sids: Vec<Value>,
+        cwd: PathBuf,
+        /// Keeps the project the sessions ran in.
+        _opener: Client,
+        _script: Script,
+    }
+
+    impl StoredPastTheBudget {
+        fn new(sessions: usize) -> Self {
+            let host = small_host();
+            let mut opener = host.connect();
+            let (cwd, script) = opener.project(PROJECT);
+            let long_prompt = past_the_budget();
+            let sids = (0..sessions)
+                .map(|_| {
+                    let (sid, _) = opener.open(&cwd);
+                    script.reply(Reply::Text(REPLY));
+                    let id = opener.prompt(&sid, &long_prompt);
+                    opener.until_response(id);
+                    sid
+                })
+                .collect();
+            host.shutdown();
+            let models = Models::default();
+            let script = script_for(&models, &cwd);
+            let mut params = params(SELECTED_SPEC, &models);
+            let held = HeldStarts::hold(&mut params, |_, step| step == StartStep::ReadingHistory);
+            let mut test = TestServer::initialized();
+            test.server.params = Arc::new(params);
+            test.server.storage = StateDir::resolve().unwrap();
+            Self {
+                test,
+                held,
+                sids,
+                cwd,
+                _opener: opener,
+                _script: script,
+            }
+        }
+
+        fn load(&self, id: i64, sid: &Value) -> Value {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": methods::SESSION_LOAD,
+                "params": {"sessionId": sid, "cwd": self.cwd, "mcpServers": []},
+            })
+        }
+    }
+
+    /// A load counts against the budget of a connection that stopped
+    /// reading from its admission: while one past the budget waits to read
+    /// its conversation, the loads after it are asked to try again at once,
+    /// none reads its conversation, and none is left running.
+    #[test]
+    fn loads_past_a_stalled_connections_budget_are_refused_before_reading_their_conversations() {
+        isolated(|| {
+            let mut stored = StoredPastTheBudget::new(LOAD_IDS.len());
+            let (stalled, frames) = stored.test.connect_within(SMALL_BUDGET_BYTES);
+            let answered = || -> Vec<(i64, Value)> {
+                frames
+                    .drain()
+                    .map(|frame| frame.message())
+                    .filter_map(|message| {
+                        Some((message["id"].as_i64()?, message["error"]["code"].clone()))
+                    })
+                    .collect()
+            };
+
+            let [first, later @ ..] = LOAD_IDS;
+            let load = stored.load(first, &stored.sids[0]);
+            Server::handle_message(&mut stored.test.server, stalled, load);
+            let reading = stored.held.next();
+            for (&id, sid) in later.iter().zip(&stored.sids[1..]) {
+                let load = stored.load(id, sid);
+                Server::handle_message(&mut stored.test.server, stalled, load);
+            }
+            let refused: Vec<(i64, Value)> = later
+                .iter()
+                .map(|&id| (id, json!(TRY_AGAIN_ERROR_CODE)))
+                .collect();
+            assert_eq!(answered(), refused);
+            drop(reading);
+            stored.test.settle_start();
+
+            assert_eq!(answered(), [(first, Value::Null)]);
+            assert_eq!(
+                stored.held.reads(),
+                1,
+                "no refused load read its conversation"
+            );
+            assert!(stored.sids[1..].iter().all(lease_is_free));
+            assert_eq!(stored.test.server.sessions.len(), 1);
+        });
+    }
+
+    /// A connection that closes while its load waits to read the
+    /// conversation leaves nothing of that load counted once it ends.
+    #[test]
+    fn a_load_counts_no_more_once_it_ends_after_its_connection_closed() {
+        isolated(|| {
+            let mut stored = StoredPastTheBudget::new(1);
+            stored.test.server.hosting = Hosting::Shared {
+                budget: SMALL_BUDGET_BYTES,
+            };
+            let (closing, frames) = stored.test.connect_within(SMALL_BUDGET_BYTES);
+            let counted = stored.test.server.reach(closing).unwrap().clone();
+            let load = stored.load(LOAD_IDS[0], &stored.sids[0]);
+
+            Server::handle_message(&mut stored.test.server, closing, load);
+            let reading = stored.held.next();
+            let counted_while_held = counted.behind_on_replays();
+            drop(frames);
+            let closed = stored
+                .test
+                .server
+                .handle_incoming(Incoming::Disconnected(closing));
+            drop(reading);
+            stored.test.settle_start();
+
+            assert!(closed.is_continue());
+            assert!(counted_while_held, "the load counts from its admission");
+            assert_eq!(counted.replays_counted(), 0);
+            assert_eq!(stored.test.server.sessions.len(), 1, "the load runs on");
+        });
+    }
+
+    /// Stores a session that ran in `cwd` and that no process has open.
+    fn stored_in(cwd: &Path) -> Value {
+        let mut stored = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
+        stored.replace_messages(history_items(&[Message::user(PROMPT.into())]));
+        stored.save(&StateDir::resolve().unwrap()).unwrap();
+        json!(SessionRef::from(stored.id).to_string())
+    }
+
+    /// A stored session no process has open, and a host serving its project
+    /// whose starts `held` holds where it says.
+    struct StoredOnAHost {
+        host: Host,
+        held: HeldStarts,
+        opening: Client,
+        cwd: PathBuf,
+        stored: Value,
+        _script: Script,
+    }
+
+    impl StoredOnAHost {
+        fn new(held: impl Fn(CaudraId, StartStep) -> bool + Send + Sync + 'static) -> Self {
+            let mut holding = None;
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut params = params(SELECTED_SPEC, models);
+                holding = Some(HeldStarts::hold(&mut params, held));
+                params
+            });
+            let opening = host.connect();
+            let (cwd, script) = opening.project(PROJECT);
+            Self {
+                held: holding.expect("the host was given its params"),
+                host,
+                opening,
+                stored: stored_in(&cwd),
+                cwd,
+                _script: script,
+            }
+        }
+
+        /// What `method` is sent with: a new session in the stored one's
+        /// project, or the stored session itself.
+        fn params_of(&self, method: &str) -> Value {
+            let mut params = json!({"cwd": self.cwd, "mcpServers": []});
+            if method != methods::SESSION_NEW {
+                params["sessionId"] = self.stored.clone();
+            }
+            params
+        }
+
+        /// Whether a connection opened now is answered within
+        /// [`FRAME_TIMEOUT`].
+        fn answers_another_connection(&self) -> bool {
+            let mut other = self.host.connect_through(|pipe| pipe);
+            let id = other.request(methods::INITIALIZE, orca_initialize());
+            other
+                .frames
+                .recv_timeout(FRAME_TIMEOUT)
+                .is_ok_and(|line| is_response(&parse(&line), id))
+        }
+    }
+
+    /// A start held reading the stored conversation it opens, as a long
+    /// one takes, holds up no other connection.
+    #[test_case(methods::SESSION_LOAD ; "load")]
+    #[test_case(methods::SESSION_RESUME ; "resume")]
+    #[test_case(methods::SESSION_FORK ; "fork")]
+    fn a_start_reading_a_stored_conversation_holds_up_no_other_connection(method: &str) {
+        isolated(|| {
+            let mut reopened = StoredOnAHost::new(|_, step| step == StartStep::ReadingHistory);
+
+            let id = reopened.opening.request(method, reopened.params_of(method));
+            let reading = reopened.held.next();
+            let answered = reopened.answers_another_connection();
+            assert!(answered, "another connection is answered meanwhile");
+            drop(reading);
+            let opened = reopened.opening.response(id);
+
+            assert!(opened.get("error").is_none(), "{opened}");
+            reopened.host.shutdown();
+        });
+    }
+
+    /// A start waiting on storage held for itself, as a migration or a
+    /// backup holds it, holds up no other connection, and goes on once
+    /// storage is free.
+    #[test_case(methods::SESSION_NEW ; "new")]
+    #[test_case(methods::SESSION_LOAD ; "load")]
+    #[test_case(methods::SESSION_RESUME ; "resume")]
+    #[test_case(methods::SESSION_FORK ; "fork")]
+    fn a_start_waiting_on_held_storage_holds_up_no_other_connection(method: &str) {
+        isolated(|| {
+            let mut reopened = StoredOnAHost::new(|_, step| step == StartStep::Opening);
+            let lock = StateDir::resolve()
+                .unwrap()
+                .path()
+                .join(SESSIONS_DB_LOCK_FILE);
+            let storage = File::open(lock).unwrap();
+            storage
+                .try_lock()
+                .expect("nothing has storage open but the test");
+
+            let id = reopened.opening.request(method, reopened.params_of(method));
+            drop(reopened.held.next());
+            let answered = reopened.answers_another_connection();
+            assert!(answered, "another connection is answered meanwhile");
+            let opened_early = reopened
+                .opening
+                .frames
+                .try_iter()
+                .any(|line| is_response(&parse(&line), id));
+            assert!(!opened_early, "the start waits on storage");
+            storage.unlock().unwrap();
+            let opened = reopened.opening.response(id);
+
+            assert!(opened.get("error").is_none(), "{opened}");
+            reopened.host.shutdown();
+        });
+    }
+
+    /// More starts than the blocking pool has threads run side by side, and
+    /// while every one of them waits the pool still runs what else is asked
+    /// of it.
+    #[test]
+    fn more_starts_than_the_blocking_pool_has_threads_leave_it_free() {
+        let pool_threads = POOL_THREADS.to_string();
+        isolated_with(&[(BLOCKING_MAX_THREADS_ENV, &pool_threads)], || {
+            let models = Models::default();
+            let cwd = TempDir::new().unwrap();
+            let _script = script_for(&models, cwd.path());
+            let mut params = params(SELECTED_SPEC, &models);
+            let held = HeldStarts::hold(&mut params, |_, step| step == StartStep::Opening);
+            let mut test = TestServer::initialized();
+            test.server.params = Arc::new(params);
+            test.server.storage = StateDir::resolve().unwrap();
+            let ids: Vec<i64> = (START_ID..).take(POOL_THREADS + 1).collect();
+
+            for &id in &ids {
+                test.server.handle_message(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": methods::SESSION_NEW,
+                    "params": {"cwd": cwd.path(), "mcpServers": []},
+                }));
+            }
+            let waiting: Vec<_> = ids.iter().map(|_| held.next()).collect();
+            let (ran, pooled) = flume::bounded(1);
+            smol::unblock(move || ran.send(())).detach();
+            let pool_ran = pooled.recv_timeout(FRAME_TIMEOUT).is_ok();
+            assert!(pool_ran, "the pool runs other work while every start waits");
+            drop(waiting);
+            for _ in &ids {
+                test.settle_start();
+            }
+
+            let mut started: Vec<i64> = test
+                .frames
+                .try_iter()
+                .map(|frame| frame.message())
+                .filter(|message| message.get("result").is_some())
+                .filter_map(|message| message["id"].as_i64())
+                .collect();
+            started.sort_unstable();
+            assert_eq!(started, ids);
+        });
+    }
+
+    /// How the first start fails before it can run to its end.
+    #[derive(Clone, Copy)]
+    enum StartFailure {
+        NoThread,
+        /// Once its lease is taken and its load counted.
+        Panics,
+    }
+
+    impl StartFailure {
+        const fn text(self) -> &'static str {
+            match self {
+                Self::NoThread => NO_THREAD,
+                Self::Panics => START_FAILED,
+            }
+        }
+
+        /// Fails the first start `params` runs this way, and lets the rest run.
+        fn fail_first(self, params: &mut AcpParams) {
+            let failed = AtomicBool::new(false);
+            let first = move || !failed.swap(true, Ordering::SeqCst);
+            match self {
+                Self::NoThread => {
+                    params.start_threads = Some(Arc::new(move || {
+                        if first() {
+                            return Err(io::Error::other(NO_THREAD));
+                        }
+                        Ok(())
+                    }));
+                }
+                Self::Panics => {
+                    params.start_steps = Some(Arc::new(move |_, step| {
+                        if step == StartStep::ReadingHistory && first() {
+                            panic!("{START_PANIC}");
+                        }
+                    }));
+                }
+            }
+        }
+    }
+
+    /// A start that gets no thread, or panics, is answered as failed: the
+    /// replay its load was counted for from its admission is let go, and so
+    /// is the session, which the next load starts.
+    #[test_case(StartFailure::NoThread ; "with_no_thread")]
+    #[test_case(StartFailure::Panics ; "that_panics")]
+    fn a_start_that_cannot_run_fails_counts_nothing_and_frees_its_session(failure: StartFailure) {
+        isolated(|| {
+            let models = Models::default();
+            let cwd = TempDir::new().unwrap();
+            let _script = script_for(&models, cwd.path());
+            let mut params = params(SELECTED_SPEC, &models);
+            failure.fail_first(&mut params);
+            let mut test = TestServer::initialized();
+            test.server.params = Arc::new(params);
+            test.server.storage = StateDir::resolve().unwrap();
+            let (loading, frames) = test.connect_within(SMALL_BUDGET_BYTES);
+            let counted = test.server.reach(loading).unwrap().clone();
+            let sid = stored_in(cwd.path());
+            let load = |id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": methods::SESSION_LOAD,
+                    "params": {"sessionId": sid, "cwd": cwd.path(), "mcpServers": []},
+                })
+            };
+
+            Server::handle_message(&mut test.server, loading, load(LOAD_IDS[0]));
+            test.settle_start();
+            let failed = frames.try_recv().expect("the load is answered").message();
+            assert_eq!(failed["id"], LOAD_IDS[0]);
+            assert_eq!(failed["error"]["code"], i32::from(ErrorCode::InternalError));
+            assert_eq!(failed["error"]["message"], failure.text());
+            assert_eq!(counted.replays_counted(), 0);
+
+            Server::handle_message(&mut test.server, loading, load(LOAD_IDS[1]));
+            test.settle_start();
+            let reloaded = frames
+                .try_iter()
+                .map(|frame| frame.message())
+                .find(|message| message["id"] == LOAD_IDS[1])
+                .expect("the next load is answered");
+            assert!(reloaded.get("error").is_none(), "{reloaded}");
+        });
+    }
+
+    /// A host whose start panicked answers it as failed and still shuts down.
+    #[test]
+    fn a_host_whose_start_panicked_shuts_down() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut params = params(SELECTED_SPEC, models);
+                StartFailure::Panics.fail_first(&mut params);
+                params
+            });
+            let mut loading = host.connect();
+            let (cwd, _script) = loading.project(PROJECT);
+            let sid = stored_in(&cwd);
+
+            let id = loading.request(
+                methods::SESSION_LOAD,
+                json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+            );
+            let failed = loading.response(id);
+            let shut_down = smol::block_on(future::or(
+                async move { host.host.shutdown().await.is_ok() },
+                async {
+                    Timer::after(FRAME_TIMEOUT).await;
+                    false
+                },
+            ));
+
+            assert_eq!(failed["error"]["code"], i32::from(ErrorCode::InternalError));
+            assert!(shut_down, "the host shuts down within FRAME_TIMEOUT");
+        });
+    }
+
+    /// A server that has settled a start, asked for with `method`, of a
+    /// stored session, which panicked at `step` past resolving a runtime
+    /// that `guard` guards.
+    fn panicked_past_its_runtime(
+        method: &str,
+        step: StartStep,
+        guard: impl Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync + 'static,
+    ) -> TestServer {
+        let models = Models::default();
+        let cwd = TempDir::new().unwrap();
+        let _script = script_for(&models, cwd.path());
+        let mut params = params(SELECTED_SPEC, &models);
+        let resolve = Arc::clone(&params.runtime_resolver);
+        params.runtime_resolver = Arc::new(move |cwd, stored| {
+            Ok(AcpRuntime {
+                guard: Some(guard()),
+                ..resolve(cwd, stored)?
+            })
+        });
+        params.start_steps = Some(Arc::new(move |_, reached| {
+            if reached == step {
+                panic!("{START_PANIC}");
+            }
+        }));
+        let mut test = TestServer::initialized();
+        test.server.params = Arc::new(params);
+        test.server.storage = StateDir::resolve().unwrap();
+        let sid = stored_in(cwd.path());
+        test.server.handle_message(json!({
+            "jsonrpc": "2.0",
+            "id": START_ID,
+            "method": method,
+            "params": {"sessionId": sid, "cwd": cwd.path(), "mcpServers": []},
+        }));
+        test.settle_start();
+        test
+    }
+
+    /// A start that panics past resolving its runtime is answered as failed,
+    /// lets its session go, and shuts that runtime down once, as a failed
+    /// start does.
+    #[test_case(methods::SESSION_LOAD, StartStep::Launching ; "load")]
+    #[test_case(methods::SESSION_FORK, StartStep::ReadingHistory ; "fork")]
+    fn a_start_that_panics_past_its_runtime_shuts_it_down_once(method: &str, step: StartStep) {
+        isolated(|| {
+            let stops = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&stops);
+            let test = panicked_past_its_runtime(method, step, move || {
+                Box::new(CountingGuard(Arc::clone(&counted)))
+            });
+
+            let failed = test.next_message();
+            assert_eq!(failed["id"], START_ID);
+            assert_eq!(failed["error"]["code"], i32::from(ErrorCode::InternalError));
+            assert_eq!(failed["error"]["message"], START_FAILED);
+            assert!(test.server.sessions.is_empty(), "the session is let go");
+            assert_eq!(stops.load(Ordering::SeqCst), 1);
+            assert!(test.server.failed.is_empty());
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum WouldNotStop {
+        Refuses,
+        Panics,
+    }
+
+    impl WouldNotStop {
+        fn guard(self) -> Box<dyn AcpRuntimeGuard> {
+            match self {
+                Self::Refuses => Box::new(RefusingGuard),
+                Self::Panics => Box::new(PanickingGuard),
+            }
+        }
+
+        const fn error(self) -> &'static str {
+            match self {
+                Self::Refuses => GUARD_REFUSED,
+                Self::Panics => GUARD_PANICKED,
+            }
+        }
+    }
+
+    /// A runtime that would not stop for a start that panicked is kept, as
+    /// one is for a start that failed, and the start is still answered.
+    #[test_case(methods::SESSION_LOAD, StartStep::Launching, WouldNotStop::Refuses ; "load_on_a_runtime_that_refuses")]
+    #[test_case(methods::SESSION_FORK, StartStep::ReadingHistory, WouldNotStop::Refuses ; "fork_on_a_runtime_that_refuses")]
+    #[test_case(methods::SESSION_LOAD, StartStep::Launching, WouldNotStop::Panics ; "load_on_a_runtime_that_panics")]
+    #[test_case(methods::SESSION_FORK, StartStep::ReadingHistory, WouldNotStop::Panics ; "fork_on_a_runtime_that_panics")]
+    fn a_panicked_start_keeps_a_runtime_that_would_not_stop(
+        method: &str,
+        step: StartStep,
+        stopping: WouldNotStop,
+    ) {
+        isolated(|| {
+            let test = panicked_past_its_runtime(method, step, move || stopping.guard());
+
+            assert_eq!(test.next_message()["error"]["message"], START_FAILED);
+            assert!(test.server.sessions.is_empty(), "the session is let go");
+            let kept: Vec<&str> = test
+                .server
+                .failed
+                .values()
+                .map(|failure| failure.error.as_str())
+                .collect();
+            assert_eq!(kept, [stopping.error()]);
+        });
+    }
+
+    fn prompt_named(client: &mut Client, sid: &Value) -> i64 {
+        let mut params = prompt_params(sid, PROMPT);
+        params["_meta"] = json!({"promptId": CLIENT_PROMPT_ID});
+        client.request(methods::SESSION_PROMPT, params)
+    }
+
+    fn turn_notices(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| {
+                frame["method"] == TURN_STARTED_METHOD || frame["method"] == TURN_ENDED_METHOD
+            })
+            .collect()
+    }
+
+    fn turn_notice(method: &str, sid: &Value, stop: Option<&str>) -> Value {
+        let mut notice = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": {"sessionId": sid, "promptId": CLIENT_PROMPT_ID},
+        });
+        if let Some(stop) = stop {
+            notice["params"]["stopReason"] = json!(stop);
+        }
+        notice
+    }
+
+    fn started_then_ended(sid: &Value, stop: &str) -> [Value; 2] {
+        [
+            turn_notice(TURN_STARTED_METHOD, sid, None),
+            turn_notice(TURN_ENDED_METHOD, sid, Some(stop)),
+        ]
+    }
+
+    /// A connection that did not prompt is told the turn started and how it
+    /// ended; the prompter reads only its answer, and a connection attaching
+    /// after the end reads only the stored conversation.
+    #[test_case(Reply::Text(REPLY), false, END_TURN ; "when_it_ends")]
+    #[test_case(Reply::Hang, true, CANCELLED ; "when_the_observer_cancels")]
+    fn an_observer_is_told_the_turn_started_and_how_it_ended(
+        reply: Reply,
+        observer_cancels: bool,
+        stop: &str,
+    ) {
+        isolated(|| {
+            let host = Host::start();
+            let mut prompter = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            observer.load(&sid, &cwd);
+
+            script.reply(reply);
+            let id = prompt_named(&mut prompter, &sid);
+            let mut seen = observer.until(|frame| frame["method"] == TURN_STARTED_METHOD);
+            if observer_cancels {
+                script.requested();
+                observer.cancel(&sid);
+            }
+            let mut answered = prompter.until_response(id);
+            let answer = answered.pop().unwrap();
+            answered.extend(drained(&mut prompter));
+            seen.extend(observer.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+            seen.extend(drained(&mut observer));
+            let attached = host.connect().load(&sid, &cwd);
+
+            assert_eq!(answer["result"]["stopReason"], stop);
+            assert_eq!(
+                turn_notices(&seen),
+                started_then_ended(&sid, stop).each_ref()
+            );
+            assert!(turn_notices(&answered).is_empty(), "{answered:#?}");
+            assert!(turn_notices(&attached).is_empty(), "{attached:#?}");
+            host.shutdown();
+        });
+    }
+
+    /// The prompter leaves mid-turn, and the turn still starts and ends for
+    /// a connection that watched it, or that attached after the prompter left.
+    #[test_case(false ; "for_one_watching")]
+    #[test_case(true ; "for_one_attaching_after")]
+    fn a_turn_its_prompter_left_ends_for_the_connections_attached(attaches_after: bool) {
+        isolated(|| {
+            let host = Host::start();
+            let mut prompter = host.connect();
+            let mut observer = host.connect();
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            if !attaches_after {
+                observer.load(&sid, &cwd);
+            }
+
+            prompt_named(&mut prompter, &sid);
+            script.requested();
+            prompter.hang_up().0.unwrap();
+            let mut seen = if attaches_after {
+                observer.load(&sid, &cwd)
+            } else {
+                Vec::new()
+            };
+            script.reply(Reply::Text(REPLY));
+            seen.extend(observer.until(|frame| frame["method"] == TURN_ENDED_METHOD));
+            seen.extend(drained(&mut observer));
+
+            assert_eq!(
+                turn_notices(&seen),
+                started_then_ended(&sid, END_TURN).each_ref()
+            );
+            host.shutdown();
+        });
+    }
+
+    #[test_case(Reply::Text(REPLY), false, END_TURN ; "when_it_ends")]
+    #[test_case(Reply::Hang, true, CANCELLED ; "when_cancelled")]
+    fn stdio_sends_no_turn_notices(reply: Reply, cancels: bool, stop: &str) {
+        isolated(|| {
+            let mut client = Client::start();
+            client.initialize();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+
+            script.reply(reply);
+            let id = prompt_named(&mut client, &sid);
+            if cancels {
+                script.requested();
+                client.cancel(&sid);
+            }
+            let mut frames = client.until_response(id);
+            let answer = frames.pop().unwrap();
+            frames.extend(drained(&mut client));
+
+            assert_eq!(answer["result"]["stopReason"], stop);
+            assert!(turn_notices(&frames).is_empty(), "{frames:#?}");
         });
     }
 }

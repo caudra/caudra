@@ -4234,6 +4234,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         };
         let id = tx.push(input);
         self.pending_subagent_steers

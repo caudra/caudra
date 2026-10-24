@@ -13,7 +13,7 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::{
     TodoPriority, TodoStatus, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
 };
-use caudra_agent::{DoneReason, History};
+use caudra_agent::{AgentInput, DoneReason, History};
 use caudra_providers::{
     CaudraId, ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole, TokenUsage,
     add_cost,
@@ -154,6 +154,27 @@ impl MessageCursor {
 
 fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
     ContentChunk::new(content).message_id(message_id)
+}
+
+/// A prompt as a replay of the stored conversation shows it: its text, then
+/// its images, under the id it is stored with.
+pub(crate) fn prompt_echo(input: &AgentInput) -> Vec<SessionUpdate> {
+    let id = input
+        .message_id
+        .unwrap_or_else(CaudraId::generate)
+        .to_string();
+    let message = &input.message;
+    let text = (!message.is_empty()).then(|| ContentBlock::Text(TextContent::new(message)));
+    let images = input.images.iter().map(|image| {
+        ContentBlock::Image(ImageContent::new(
+            image.data.to_string(),
+            mime_type(&image.media_type),
+        ))
+    });
+    text.into_iter()
+        .chain(images)
+        .map(|block| SessionUpdate::UserMessageChunk(chunk(block, &id)))
+        .collect()
 }
 
 fn tool_meta(name: &str) -> Meta {
@@ -522,12 +543,12 @@ pub fn context_usage(used: u32, size: u32, cost_total: Option<f64>) -> SessionUp
 }
 
 /// The session's name, and when the session last changed when that is known.
-pub fn session_info(title: String, updated_at: Option<String>) -> SessionUpdate {
-    let mut update = SessionInfoUpdate::new().title(title);
-    if let Some(updated_at) = updated_at {
-        update = update.updated_at(updated_at);
+pub fn session_info(title: String, updated_at: Option<String>) -> SessionInfoUpdate {
+    let update = SessionInfoUpdate::new().title(title);
+    match updated_at {
+        Some(updated_at) => update.updated_at(updated_at),
+        None => update,
     }
-    SessionUpdate::SessionInfoUpdate(update)
 }
 
 /// Where compaction `id` stands; `error` says why a failed one failed.

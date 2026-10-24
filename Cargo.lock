@@ -942,6 +942,7 @@ dependencies = [
  "tempfile",
  "test-case",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

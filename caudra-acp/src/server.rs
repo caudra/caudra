@@ -1,33 +1,56 @@
 use std::collections::HashMap;
 use std::io;
+use std::mem;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::time::Duration;
 
-use agent_client_protocol_schema::v1::SessionId;
+use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
 use caudra_agent::mcp::McpHandle;
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_storage::StateDir;
 use color_eyre::eyre::{Context, eyre};
-use flume::WeakSender;
+use flume::{Receiver, Sender, WeakSender};
 use serde_json::Value;
-use smol::Unblock;
 use smol::io::{AsyncBufRead, AsyncWrite, BufReader};
-use tracing::{error, warn};
+use smol::{Task, Timer, Unblock, future};
+use tracing::{debug, error, warn};
 
 use crate::AcpParams;
 use crate::asks::ClientProfile;
 use crate::auth::AuthOutcome;
 use crate::catalog::{MODELS_CHANGED, ModelCatalog};
 use crate::errors::{LINE_TOO_LONG, invalid_request};
-use crate::lifecycle::{CloseOutcome, FailedRuntime, StartOutcome, Started, close_session};
-use crate::outbound::Outbound;
+use crate::lifecycle::{
+    CloseOutcome, FailedRuntime, StartOutcome, Started, close_session, close_unrun,
+};
+use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::session::SessionState;
 use crate::transport::{Inbound, MAX_LINE_BYTES, read_messages, write_frames};
 
+/// What a host connection may queue that its client has not read yet, on
+/// top of the stored conversations it asked to load. A client further
+/// behind is cut off.
+pub(crate) const CONNECTION_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Stdio never cuts its one client off, however far behind it reads.
+const STDIO_BUDGET_BYTES: usize = usize::MAX;
+const CUT_OFF: &str = "cut off an ACP connection that fell behind reading";
+/// How long a stopping host waits for its clients to read what it still owes them.
+const HANG_UP_TIMEOUT: Duration = Duration::from_secs(5);
+
+type Input = Box<dyn AsyncBufRead + Unpin + Send>;
+type Output = Box<dyn AsyncWrite + Unpin + Send>;
+
 pub(crate) enum Incoming {
-    Inbound(Inbound),
+    /// A client the host serves from now on.
+    Connected(ConnectionId, Box<(Input, Output)>),
+    Inbound(ConnectionId, Inbound),
+    /// The connection's input ended.
+    Disconnected(ConnectionId),
+    /// The connection stopped taking frames.
+    OutputClosed(ConnectionId, io::Error),
     Models(Vec<String>),
     /// The agent moved the session's conversation onto another model.
     ModelRerouted {
@@ -39,34 +62,73 @@ pub(crate) enum Incoming {
     Authenticated(Box<AuthOutcome>),
     Started(Box<StartOutcome>),
     Closed(Box<CloseOutcome>),
-    OutputClosed(io::Error),
+    /// The host's owner stopped it.
+    Shutdown,
+}
+
+pub(crate) struct Queued {
+    pub(crate) from: ConnectionId,
+    pub(crate) message: Value,
 }
 
 pub(crate) enum SessionSlot {
     /// Requests that arrived while the session started, handled once it settles.
-    Starting(Vec<Value>),
+    Starting(Vec<Queued>),
     Active(Box<SessionState>),
     /// Requests that arrived while the session closed, handled once it is gone.
-    Closing(Vec<Value>),
+    Closing(Vec<Queued>),
+}
+
+pub(crate) struct Connection {
+    pub(crate) outbound: Outbound,
+    /// `None` until the client calls `initialize`.
+    pub(crate) client: Option<ClientProfile>,
+    /// What reads and writes a host connection, cancelled with it. The stdio
+    /// connection's belong to its loop.
+    pub(crate) io: Option<Io>,
+}
+
+pub(crate) struct Io {
+    reader: Task<()>,
+    writer: Task<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hosting {
+    /// The one connection `caudra acp` serves on stdio. Its sessions run until
+    /// the loop ends, which stops them with their prompts answered.
+    Single,
+    /// Connections that come and go until the host shuts down, each queueing
+    /// at most `budget` bytes its client has not read besides the replays it
+    /// asked for. Sessions outlive the connections attached to them.
+    Shared { budget: usize },
+}
+
+/// Why the loop stopped before its input ran out.
+pub(crate) enum Stop {
+    OutputClosed(io::Error),
+    Shutdown,
 }
 
 /// The main loop's state. Only the loop touches it, so nothing here locks;
 /// work that waits runs in its own task and reports back as [`Incoming`].
 pub(crate) struct Server {
-    pub(crate) outbound: Outbound,
+    pub(crate) connections: HashMap<ConnectionId, Connection>,
+    pub(crate) hosting: Hosting,
     pub(crate) params: Arc<AcpParams>,
     pub(crate) storage: StateDir,
     pub(crate) model_specs: Vec<String>,
     /// What a new session opens on: the startup model, until a sign-in
     /// resolves it again.
     pub(crate) default_model: Model,
-    /// `None` until the client calls `initialize`.
-    pub(crate) client: Option<ClientProfile>,
     pub(crate) sessions: HashMap<SessionId, SessionSlot>,
     /// Runtimes that would not stop, kept against the session they served.
     pub(crate) failed: HashMap<SessionId, FailedRuntime>,
-    /// Weak, so the loop ends once stdin and every start have finished.
+    /// Weak, so the loop ends once every input and every start have finished.
     pub(crate) events: WeakSender<Incoming>,
+    /// The loop stopped: the starts and closes still running settle, and
+    /// every new request is refused.
+    pub(crate) stopping: bool,
 }
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
@@ -89,7 +151,8 @@ pub(crate) enum Discovery {
     Off,
 }
 
-/// The server loop over any byte streams: requests in on `input`, frames out on `output`.
+/// The loop over one connection's byte streams: requests in on `input`,
+/// frames out on `output`.
 pub(crate) async fn serve_on(
     params: AcpParams,
     storage: StateDir,
@@ -97,62 +160,166 @@ pub(crate) async fn serve_on(
     output: impl AsyncWrite + Unpin + Send + 'static,
     discovery: Discovery,
 ) -> color_eyre::Result<()> {
-    let (outbound, frames) = Outbound::channel();
     let (events, inbox) = flume::unbounded::<Incoming>();
-
-    let writer_events = events.downgrade();
-    let writer = smol::spawn(async move {
-        if let Err(error) = write_frames(frames, output).await
-            && let Some(events) = writer_events.upgrade()
-        {
-            let _ = events.send(Incoming::OutputClosed(error));
-        }
-    });
-    let reader_events = events.clone();
-    let reader = smol::spawn(read_messages(input, MAX_LINE_BYTES, move |inbound| {
-        reader_events.send(Incoming::Inbound(inbound)).is_ok()
-    }));
+    let connection = ConnectionId::next();
+    let (outbound, frames) = Outbound::connection(connection, STDIO_BUDGET_BYTES);
+    let writer = spawn_writer(connection, frames, output, events.downgrade());
+    let reader = smol::spawn(read_from(connection, input, events.clone()));
     if discovery == Discovery::Live {
         discover_models(Arc::clone(&params.model_policy), events.downgrade());
     }
-
-    let mut server = Server {
-        outbound,
-        model_specs: params.accounts.model_specs(),
-        default_model: params.model.clone(),
-        params: Arc::new(params),
-        storage,
-        client: None,
-        sessions: HashMap::new(),
-        failed: HashMap::new(),
-        events: events.downgrade(),
-    };
+    let mut server = Server::new(params, storage, events.downgrade(), Hosting::Single);
+    server.connections.insert(
+        connection,
+        Connection {
+            outbound,
+            client: None,
+            io: None,
+        },
+    );
     drop(events);
 
-    let mut output_error = None;
-    while let Ok(incoming) = inbox.recv_async().await {
-        if let ControlFlow::Break(error) = server.handle_incoming(incoming) {
-            output_error = Some(error);
-            break;
-        }
-    }
-    // A start still running when output failed must not wait on this loop.
-    drop(inbox);
-
-    let failures = server.close_all().await;
-    drop(server);
-    for failure in &failures {
-        error!(session = %failure.session, error = %failure.error, "ACP runtime shutdown failed");
-    }
-    match output_error {
-        Some(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+    let (stop, failures) = server.serve(inbox).await;
+    let shut_down = shutdown_result(&failures);
+    match stop {
+        Some(Stop::OutputClosed(error)) if error.kind() != io::ErrorKind::BrokenPipe => {
             return Err(error).context("write stdout");
         }
-        Some(error) => warn!(%error, "ACP client stopped reading; shutting down"),
-        None => {
+        Some(Stop::OutputClosed(error)) => {
+            warn!(%error, "ACP client stopped reading; shutting down");
+        }
+        Some(Stop::Shutdown) | None => {
             writer.await;
             reader.await.context("read stdin")?;
         }
+    }
+    shut_down
+}
+
+/// Serves ACP to any number of connections over one set of sessions, which
+/// run on after every connection detached, for one that attaches again.
+///
+/// A connection attaches to a session by opening or loading it, then sees
+/// every update. Only a connection attached to a session the host runs may
+/// prompt, cancel, configure, close, or delete it, or stop its subagents and
+/// tasks; from any other, such a request names an unknown session. A stored
+/// session the host does not run, any connection may load or delete. Each
+/// session keeps the client profile of the connection that opened it, so
+/// which updates it sends and which questions its agent may ask do not change
+/// as connections come and go; a question goes only to the attached
+/// connections that said they render it, and the first answer settles it.
+/// Caudra calls no client file system or terminal method, since tools run on
+/// this host, so connections cannot disagree on those.
+///
+/// Dropping the host stops it as [`AcpHost::shutdown`] does, without waiting.
+pub struct AcpHost {
+    events: Sender<Incoming>,
+    /// `None` once it stopped.
+    served: Option<Task<(Option<Stop>, Vec<FailedRuntime>)>>,
+}
+
+/// A host that discovers models in the background and serves connections
+/// until [`AcpHost::shutdown`].
+pub fn host(params: AcpParams, storage: StateDir) -> AcpHost {
+    AcpHost::start(params, storage, Discovery::Live, CONNECTION_BUDGET_BYTES)
+}
+
+impl AcpHost {
+    pub(crate) fn start(
+        params: AcpParams,
+        storage: StateDir,
+        discovery: Discovery,
+        budget: usize,
+    ) -> Self {
+        let (events, inbox) = flume::unbounded();
+        if discovery == Discovery::Live {
+            discover_models(Arc::clone(&params.model_policy), events.downgrade());
+        }
+        let server = Server::new(
+            params,
+            storage,
+            events.downgrade(),
+            Hosting::Shared { budget },
+        );
+        Self {
+            events,
+            served: Some(smol::spawn(server.serve(inbox))),
+        }
+    }
+
+    /// Serves one more client: requests in on `input`, frames out on `output`.
+    pub fn connect(
+        &self,
+        input: impl AsyncBufRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> ConnectionId {
+        let connection = ConnectionId::next();
+        let streams: (Input, Output) = (Box::new(input), Box::new(output));
+        let _ = self
+            .events
+            .send(Incoming::Connected(connection, Box::new(streams)));
+        connection
+    }
+
+    /// Stops every session, answering its prompts, waits for the clients to
+    /// read what they are owed, and reports runtimes that would not stop.
+    /// Dropped before it finishes, the host still stops, as when dropped.
+    pub async fn shutdown(mut self) -> color_eyre::Result<()> {
+        let _ = self.events.send(Incoming::Shutdown);
+        let Some(served) = self.served.as_mut() else {
+            return Ok(());
+        };
+        let (_, failures) = served.await;
+        self.served = None;
+        shutdown_result(&failures)
+    }
+}
+
+impl Drop for AcpHost {
+    fn drop(&mut self) {
+        let Some(served) = self.served.take() else {
+            return;
+        };
+        let _ = self.events.send(Incoming::Shutdown);
+        smol::spawn(async move {
+            let (_, failures) = served.await;
+            let _ = shutdown_result(&failures);
+        })
+        .detach();
+    }
+}
+
+fn spawn_writer(
+    connection: ConnectionId,
+    frames: Frames,
+    output: impl AsyncWrite + Unpin + Send + 'static,
+    events: WeakSender<Incoming>,
+) -> Task<()> {
+    smol::spawn(async move {
+        if let Err(error) = write_frames(frames, output).await
+            && let Some(events) = events.upgrade()
+        {
+            let _ = events.send(Incoming::OutputClosed(connection, error));
+        }
+    })
+}
+
+async fn read_from(
+    connection: ConnectionId,
+    input: impl AsyncBufRead + Unpin + Send + 'static,
+    events: Sender<Incoming>,
+) -> io::Result<()> {
+    let read = read_messages(input, MAX_LINE_BYTES, |inbound| {
+        events.send(Incoming::Inbound(connection, inbound)).is_ok()
+    })
+    .await;
+    let _ = events.send(Incoming::Disconnected(connection));
+    read
+}
+
+fn shutdown_result(failures: &[FailedRuntime]) -> color_eyre::Result<()> {
+    for failure in failures {
+        error!(session = %failure.session, error = %failure.error, "ACP runtime shutdown failed");
     }
     if failures.is_empty() {
         return Ok(());
@@ -197,25 +364,199 @@ fn announce_when_ready(mcp: McpHandle, session: SessionId, events: WeakSender<In
 }
 
 impl Server {
-    pub(crate) fn handle_incoming(&mut self, incoming: Incoming) -> ControlFlow<io::Error> {
+    pub(crate) fn new(
+        params: AcpParams,
+        storage: StateDir,
+        events: WeakSender<Incoming>,
+        hosting: Hosting,
+    ) -> Self {
+        Self {
+            connections: HashMap::new(),
+            hosting,
+            model_specs: params.accounts.model_specs(),
+            default_model: params.model.clone(),
+            params: Arc::new(params),
+            storage,
+            sessions: HashMap::new(),
+            failed: HashMap::new(),
+            events,
+            stopping: false,
+        }
+    }
+
+    /// Runs the loop until its input runs out or it stops, settles the
+    /// starts and closes still running, stops every session, then lets each
+    /// client read what it is still owed.
+    async fn serve(mut self, inbox: Receiver<Incoming>) -> (Option<Stop>, Vec<FailedRuntime>) {
+        let mut stop = None;
+        while let Ok(incoming) = inbox.recv_async().await {
+            if let ControlFlow::Break(stopped) = self.handle_incoming(incoming) {
+                stop = Some(stopped);
+                break;
+            }
+        }
+        self.stopping = true;
+        self.settle_in_flight(&inbox).await;
+        drop(inbox);
+        let failures = self.close_all().await;
+        self.hang_up().await;
+        (stop, failures)
+    }
+
+    /// Waits for every start and close still running: a session that starts
+    /// now is stopped with the rest, and its lease and runtime with it. What
+    /// was received by then is handled too, so each request is refused.
+    async fn settle_in_flight(&mut self, inbox: &Receiver<Incoming>) {
+        while self
+            .sessions
+            .values()
+            .any(|slot| !matches!(slot, SessionSlot::Active(_)))
+        {
+            let Ok(incoming) = inbox.recv_async().await else {
+                return;
+            };
+            self.settle(incoming);
+        }
+        for incoming in inbox.drain() {
+            self.settle(incoming);
+        }
+    }
+
+    fn settle(&mut self, incoming: Incoming) {
         match incoming {
-            Incoming::Inbound(Inbound::Message(raw)) => self.handle_message(raw),
-            Incoming::Inbound(Inbound::Oversized(id)) => self
-                .outbound
-                .respond(id, Err(invalid_request(LINE_TOO_LONG))),
+            Incoming::Started(outcome) => self.settle_start(*outcome),
+            Incoming::Closed(outcome) => self.settle_close(*outcome),
+            Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
+            _ => {}
+        }
+    }
+
+    /// Stops each writer once what is queued is written, and cancels each
+    /// reader. A host's writers get a bounded wait; a client that does not
+    /// read by then loses the rest.
+    async fn hang_up(&mut self) {
+        let writers: Vec<Task<()>> = self
+            .connections
+            .drain()
+            .filter_map(|(_, connection)| {
+                connection.outbound.end();
+                connection.io.map(|Io { reader, writer }| {
+                    drop(reader);
+                    writer
+                })
+            })
+            .collect();
+        let written = async {
+            for writer in writers {
+                writer.await;
+            }
+        };
+        let timeout = async {
+            Timer::after(HANG_UP_TIMEOUT).await;
+            warn!("ACP clients did not read everything before the host stopped");
+        };
+        future::or(written, timeout).await;
+    }
+
+    pub(crate) fn handle_incoming(&mut self, incoming: Incoming) -> ControlFlow<Stop> {
+        match incoming {
+            Incoming::Connected(connection, streams) => self.connect(connection, *streams),
+            Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
+            Incoming::Inbound(from, Inbound::Oversized(request)) => self.respond(
+                Caller {
+                    connection: from,
+                    request,
+                },
+                Err(invalid_request(LINE_TOO_LONG)),
+            ),
+            Incoming::Disconnected(connection) => self.disconnect(connection),
+            Incoming::OutputClosed(connection, error) => match self.hosting {
+                Hosting::Single => return ControlFlow::Break(Stop::OutputClosed(error)),
+                Hosting::Shared { .. } => {
+                    debug!(%connection, %error, "ACP connection stopped reading");
+                    self.disconnect(connection);
+                }
+            },
             Incoming::Models(specs) => self.refresh_models(specs),
             Incoming::ModelRerouted { session, spec } => self.follow_reroute(&session, &spec),
             Incoming::CommandsChanged(session) => {
                 if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
-                    state.announce_commands(&self.outbound);
+                    state.announce_commands();
                 }
             }
             Incoming::Authenticated(outcome) => self.settle_authenticate(*outcome),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
-            Incoming::OutputClosed(error) => return ControlFlow::Break(error),
+            Incoming::Shutdown => return ControlFlow::Break(Stop::Shutdown),
         }
         ControlFlow::Continue(())
+    }
+
+    /// Starts reading and writing a host connection, which the server owns
+    /// from now on.
+    fn connect(&mut self, connection: ConnectionId, (input, output): (Input, Output)) {
+        let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
+        else {
+            return;
+        };
+        let (outbound, frames) = Outbound::connection(connection, budget);
+        let writer = spawn_writer(connection, frames, output, self.events.clone());
+        let reader = smol::spawn(async move {
+            if let Err(error) = read_from(connection, input, events).await {
+                warn!(%connection, %error, "ACP connection input failed");
+            }
+        });
+        self.connections.insert(
+            connection,
+            Connection {
+                outbound,
+                client: None,
+                io: Some(Io { reader, writer }),
+            },
+        );
+    }
+
+    /// Reaches `connection` alone, while it is connected.
+    pub(crate) fn reach(&self, connection: ConnectionId) -> Option<&Outbound> {
+        let reached = self.connections.get(&connection).map(|c| &c.outbound);
+        if reached.is_none() {
+            debug!(%connection, "dropped a frame for a closed connection");
+        }
+        reached
+    }
+
+    pub(crate) fn respond(&self, caller: Caller, result: Result<AgentResponse, AcpError>) {
+        if let Some(outbound) = self.reach(caller.connection) {
+            outbound.respond(caller.request, result);
+        }
+    }
+
+    /// A host drops the connection, cancelling its reader and writer, and
+    /// detaches it from every session, which runs on. The single connection
+    /// keeps its sessions until the loop ends.
+    fn disconnect(&mut self, connection: ConnectionId) {
+        if self.hosting == Hosting::Single {
+            return;
+        }
+        let Some(gone) = self.connections.remove(&connection) else {
+            return;
+        };
+        if let Some(queued_bytes) = gone.outbound.fell_behind() {
+            let sessions: Vec<&SessionId> = self
+                .sessions
+                .iter()
+                .filter(|(_, slot)| {
+                    matches!(slot, SessionSlot::Active(state) if state.outbound.attached(connection))
+                })
+                .map(|(session, _)| session)
+                .collect();
+            warn!(%connection, ?sessions, queued_bytes, "{CUT_OFF}");
+        }
+        for slot in self.sessions.values() {
+            if let SessionSlot::Active(state) = slot {
+                state.outbound.detach(|id| id == connection);
+            }
+        }
     }
 
     /// Discovery lands in batches after the client built its selector from the
@@ -234,13 +575,18 @@ impl Server {
         // Merged even with no session yet, since session/new builds its selector from this list.
         for slot in self.sessions.values_mut() {
             if let SessionSlot::Active(session) = slot {
-                session.announce_options(&self.outbound, &self.model_specs);
+                session.announce_options(&self.model_specs);
             }
         }
-        if self.client.is_some() {
-            match serde_json::to_value(self.model_catalog()) {
-                Ok(catalog) => self.outbound.notify_ext(MODELS_CHANGED, catalog),
-                Err(error) => warn!(%error, "model catalog does not serialize"),
+        let catalog = match serde_json::to_value(self.model_catalog()) {
+            Ok(catalog) => catalog,
+            Err(error) => return warn!(%error, "model catalog does not serialize"),
+        };
+        for connection in self.connections.values() {
+            if connection.client.is_some() {
+                connection
+                    .outbound
+                    .notify_ext(MODELS_CHANGED, catalog.clone());
             }
         }
     }
@@ -258,63 +604,79 @@ impl Server {
         match Model::from_spec(spec) {
             Ok(model) => {
                 state.follow_model(model);
-                state.announce_options(&self.outbound, &self.model_specs);
+                state.announce_options(&self.model_specs);
             }
             Err(error) => warn!(%session, spec, %error, "rerouted model does not resolve"),
         }
     }
 
+    /// The caller hears how the start went, ahead of everything a started
+    /// session sends. Only a session still starting settles: a start
+    /// reported for any other keeps the runtime it could not stop, and stops
+    /// the session it started rather than leave it running unseen.
     pub(crate) fn settle_start(&mut self, outcome: StartOutcome) {
         let StartOutcome {
-            request_id,
+            caller,
             session,
             result,
             failure,
         } = outcome;
-        let queued = match self.sessions.remove(&session) {
-            Some(SessionSlot::Starting(queued)) => queued,
-            _ => Vec::new(),
-        };
-        match result {
-            Ok(Started {
-                mut state,
-                response,
-                initial_cost,
-                updates,
-            }) => {
-                let announced = self.outbound.respond_written(request_id, Ok(response));
-                // Queued behind the response, so the client reads them after it.
-                state.announce_commands(&self.outbound);
-                for update in updates {
-                    self.outbound.session_update(&session, update);
-                }
-                if let Some(mcp) = state.mcp.clone() {
-                    announce_when_ready(mcp, session.clone(), self.events.clone());
-                }
-                state
-                    .event_pump(self.outbound.clone(), self.events.clone(), initial_cost)
-                    .spawn(announced);
-                self.sessions
-                    .insert(session, SessionSlot::Active(Box::new(state)));
-            }
-            Err(error) => self.outbound.respond(request_id, Err(error)),
-        }
         if let Some(failure) = failure {
             self.retain_failed(failure);
         }
-        for raw in queued {
-            self.handle_message(raw);
+        let Some(SessionSlot::Starting(queued)) = self.sessions.get_mut(&session) else {
+            error!(%session, "ACP start settled for a session that is not starting");
+            if let Ok(started) = result {
+                smol::spawn(close_unrun(started.state)).detach();
+            }
+            return;
+        };
+        let queued = mem::take(queued);
+        self.sessions.remove(&session);
+        match result {
+            Ok(started) => self.activate(&session, caller, started),
+            Err(error) => self.respond(caller, Err(error)),
         }
+        for Queued { from, message } in queued {
+            self.handle_message(from, message);
+        }
+    }
+
+    fn activate(&mut self, session: &SessionId, caller: Caller, started: Started) {
+        let Started {
+            mut state,
+            response,
+            initial_cost,
+            info,
+            updates,
+        } = started;
+        // Its own write, so the client reads it ahead of anything the session sends.
+        state.outbound.respond_flushed(caller.request, Ok(response));
+        if let Hosting::Shared { .. } = self.hosting {
+            state.outbound.keep_runs(state.handle.saved_run.clone());
+            // The caller may have gone while the session started.
+            state
+                .outbound
+                .detach(|id| !self.connections.contains_key(&id));
+        }
+        state.announce_commands();
+        if let Some(info) = info {
+            state.outbound.session_info(session, info, None);
+        }
+        for update in updates {
+            state.outbound.session_update(session, update);
+        }
+        if let Some(mcp) = state.mcp.clone() {
+            announce_when_ready(mcp, session.clone(), self.events.clone());
+        }
+        state.event_pump(self.events.clone(), initial_cost).spawn();
+        self.sessions
+            .insert(session.clone(), SessionSlot::Active(Box::new(state)));
     }
 
     /// The session is gone by now, so what waited on it sees that.
     pub(crate) fn settle_close(&mut self, outcome: CloseOutcome) {
-        let CloseOutcome {
-            request_id,
-            session,
-            result,
-            failure,
-        } = outcome;
+        let CloseOutcome { session, failure } = outcome;
         let queued = match self.sessions.remove(&session) {
             Some(SessionSlot::Closing(queued)) => queued,
             _ => Vec::new(),
@@ -322,9 +684,8 @@ impl Server {
         if let Some(failure) = failure {
             self.retain_failed(failure);
         }
-        self.outbound.respond(request_id, result);
-        for raw in queued {
-            self.handle_message(raw);
+        for Queued { from, message } in queued {
+            self.handle_message(from, message);
         }
     }
 
@@ -343,7 +704,7 @@ impl Server {
         let mut failures = Vec::new();
         for (_, entry) in self.sessions.drain() {
             if let SessionSlot::Active(state) = entry {
-                failures.extend(close_session(*state, &self.outbound).await);
+                failures.extend(close_session(*state).await);
             }
         }
         failures
@@ -352,22 +713,29 @@ impl Server {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol_schema::v1::{AgentResponse, RequestId};
+    use std::io;
+
+    use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
     use caudra_agent::Envelope;
     use caudra_agent::types::AgentEvent;
     use caudra_providers::accounts::{Reroute, RerouteReason};
-    use serde_json::Value;
+    use serde_json::{Value, json};
+    use test_case::test_case;
 
-    use super::{Incoming, SessionSlot};
-    use crate::catalog::MODELS_CHANGED;
+    use super::{CUT_OFF, Hosting, Inbound, Incoming, SessionSlot};
+    use crate::catalog::{MODELS_CHANGED, MODELS_LIST};
     use crate::commands::COMPACT_COMMAND;
-    use crate::lifecycle::{StartOutcome, Started};
-    use crate::outbound::{AskKind, Written};
+    use crate::errors::{DATA_DETAILS, SHUTTING_DOWN, START_FAILED, internal};
+    use crate::lifecycle::{StartOutcome, Started, close_session};
+    use crate::outbound::{AskKind, ConnectionId};
+    use crate::session::SessionState;
     use crate::test_support::{
-        AVAILABLE_COMMANDS_UPDATE, CANCELLED, DISCOVERED_SPEC, OFFLINE_SPEC, PROMPT_ID,
-        SECOND_PROMPT_ID, SELECTED_SPEC, TestServer, owed,
+        AVAILABLE_COMMANDS_UPDATE, CANCELLED, DISCOVERED_SPEC, FRAME_TIMEOUT, GUARD_REFUSED,
+        OFFLINE_SPEC, PROMPT_ID, RefusingGuard, SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto,
+        TestServer, caller, logged, owed,
     };
-    use crate::{locked, methods, translate};
+    use crate::transport::FELL_BEHIND;
+    use crate::{AcpRuntimeGuard, locked, methods, translate};
 
     const START_REQUEST_ID: i64 = 3;
     const TITLE: &str = "Rename foo to bar";
@@ -375,6 +743,52 @@ mod tests {
     const RESTORED_WINDOW: u32 = 200_000;
     const RESTORED_COST: f64 = 0.5;
     const USAGE_UPDATE: &str = "usage_update";
+    const WAITING_TEXT: &str = "sent before the session was announced";
+    const CUT_BUDGET: usize = 1024;
+
+    fn hang_up(test: &mut TestServer, connection: ConnectionId) {
+        assert!(
+            test.server
+                .handle_incoming(Incoming::Disconnected(connection))
+                .is_continue()
+        );
+    }
+
+    fn stop_writing(test: &mut TestServer, connection: ConnectionId) {
+        let closed = Incoming::OutputClosed(connection, io::Error::other(FELL_BEHIND));
+        assert!(test.server.handle_incoming(closed).is_continue());
+    }
+
+    /// A connection cut off for falling behind is reported once, with the
+    /// sessions it was cut off from, whether its client hung up before its
+    /// writer stopped or after.
+    #[test_case([hang_up, stop_writing] ; "hung_up_first")]
+    #[test_case([stop_writing, hang_up] ; "writer_stopped_first")]
+    fn a_cut_off_connection_is_reported_with_its_sessions(
+        closes: [fn(&mut TestServer, ConnectionId); 2],
+    ) {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: CUT_BUDGET };
+        let (connection, _frames) = test.connect_within(CUT_BUDGET);
+        let outbound = test.server.reach(connection).unwrap().clone();
+        test.session().outbound.join(&outbound);
+        let title = TITLE.repeat(CUT_BUDGET);
+        test.session()
+            .outbound
+            .session_info(&test.sid, translate::session_info(title, None), None);
+
+        let logs = logged(|| {
+            for close in closes {
+                close(&mut test, connection);
+            }
+        });
+
+        let reports: Vec<&str> = logs.lines().filter(|line| line.contains(CUT_OFF)).collect();
+        assert!(
+            matches!(reports[..], [report] if report.contains(test.sid.0.as_ref())),
+            "{logs}"
+        );
+    }
 
     #[test]
     fn discovered_models_are_pushed_to_the_client() {
@@ -423,13 +837,9 @@ mod tests {
     fn a_reroute_moves_the_model_option_to_where_the_agent_went() {
         let mut test = TestServer::with_session();
         let (event_tx, events) = flume::unbounded();
-        let mut pump = test.session().event_pump(
-            test.server.outbound.clone(),
-            test.server.events.clone(),
-            None,
-        );
+        let mut pump = test.session().event_pump(test.server.events.clone(), None);
         pump.events = events;
-        pump.spawn(Written::settled());
+        pump.spawn();
         let reroute = Reroute {
             from: SELECTED_SPEC.into(),
             to: OFFLINE_SPEC.into(),
@@ -455,28 +865,45 @@ mod tests {
         assert_eq!(test.session().model.spec(), OFFLINE_SPEC);
     }
 
+    /// What the agent sent before its session was announced follows the
+    /// announcement.
     #[test]
-    fn a_started_session_learns_its_commands_title_and_usage_after_its_response() {
+    fn a_started_session_learns_its_commands_title_usage_and_events_after_its_response() {
         let mut test = TestServer::initialized();
         let sid = test.add_session();
-        let Some(SessionSlot::Active(state)) = test
+        let Some(SessionSlot::Active(mut state)) = test
             .server
             .sessions
             .insert(sid.clone(), SessionSlot::Starting(Vec::new()))
         else {
             panic!("the session was active");
         };
+        let (event_tx, events) = flume::unbounded();
+        state.handle.event_rx = events;
+        event_tx
+            .send(Envelope {
+                event: AgentEvent::TextDelta {
+                    text: WAITING_TEXT.into(),
+                },
+                task: None,
+                subagent: None,
+                run_id: 0,
+                workflow: None,
+            })
+            .unwrap();
         test.server.settle_start(StartOutcome {
-            request_id: RequestId::Number(START_REQUEST_ID),
+            caller: caller(START_REQUEST_ID),
             session: sid.clone(),
             result: Ok(Started {
                 state: *state,
                 response: AgentResponse::NewSessionResponse(methods::new_session_response(&sid.0)),
                 initial_cost: None,
-                updates: vec![
-                    translate::session_info(TITLE.into(), None),
-                    translate::context_usage(RESTORED_USED, RESTORED_WINDOW, Some(RESTORED_COST)),
-                ],
+                info: Some(translate::session_info(TITLE.into(), None)),
+                updates: vec![translate::context_usage(
+                    RESTORED_USED,
+                    RESTORED_WINDOW,
+                    Some(RESTORED_COST),
+                )],
             }),
             failure: None,
         });
@@ -491,6 +918,82 @@ mod tests {
         assert_eq!(usage["used"], RESTORED_USED);
         assert_eq!(usage["size"], RESTORED_WINDOW);
         assert_eq!(usage["cost"]["amount"], RESTORED_COST);
+        let waiting = test.frames.recv().unwrap().message();
+        assert_eq!(waiting["params"]["update"]["content"]["text"], WAITING_TEXT);
+    }
+
+    /// A session `test` built and no longer runs, on a runtime `guard` guards.
+    fn unrun(test: &mut TestServer, guard: impl AcpRuntimeGuard + 'static) -> SessionState {
+        let sid = test.add_session();
+        let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&sid) else {
+            panic!("the added session is active");
+        };
+        state.runtime.guard = Some(Box::new(guard));
+        *state
+    }
+
+    fn running(test: &TestServer, sid: &SessionId) -> bool {
+        matches!(test.server.sessions.get(sid), Some(SessionSlot::Active(_)))
+    }
+
+    /// A start reported for a session that already runs leaves it running,
+    /// and its caller unanswered, but keeps the runtime it could not stop.
+    #[test]
+    fn a_start_reported_for_a_running_session_leaves_it_running() {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let failure = smol::block_on(close_session(unrun(&mut test, RefusingGuard)));
+
+        test.server.settle_start(StartOutcome {
+            caller: caller(START_REQUEST_ID),
+            session: sid.clone(),
+            result: Err(internal(START_FAILED)),
+            failure,
+        });
+
+        assert!(running(&test, &sid), "the session runs on");
+        assert!(test.frames.is_empty(), "the caller is not answered");
+        let kept: Vec<&str> = test
+            .server
+            .failed
+            .values()
+            .map(|failure| failure.error.as_str())
+            .collect();
+        assert_eq!(kept, [GUARD_REFUSED]);
+    }
+
+    /// A start reported for a session that already runs stops the session
+    /// it started rather than leave it running unseen.
+    #[test]
+    fn a_start_reported_for_a_running_session_stops_the_one_it_started() {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let (stops, stopped) = flume::unbounded();
+        let state = unrun(&mut test, StopsInto(stops));
+        let response = methods::new_session_response(&state.id().0);
+
+        test.server.settle_start(StartOutcome {
+            caller: caller(START_REQUEST_ID),
+            session: sid.clone(),
+            result: Ok(Started {
+                state,
+                response: AgentResponse::NewSessionResponse(response),
+                initial_cost: None,
+                info: None,
+                updates: Vec::new(),
+            }),
+            failure: None,
+        });
+
+        stopped
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("the started session's runtime shut down");
+        assert!(running(&test, &sid), "the session runs on");
+        assert_eq!(
+            test.server.sessions.len(),
+            1,
+            "the started session never runs"
+        );
     }
 
     #[test]
@@ -525,11 +1028,36 @@ mod tests {
             .frames
             .drain()
             .map(|frame| {
-                assert_eq!(frame.message["result"]["stopReason"], CANCELLED);
-                frame.message["id"].as_i64().unwrap()
+                assert_eq!(frame.message()["result"]["stopReason"], CANCELLED);
+                frame.message()["id"].as_i64().unwrap()
             })
             .collect();
         answered.sort_unstable();
         assert_eq!(answered, [PROMPT_ID, SECOND_PROMPT_ID]);
+    }
+
+    /// A request received right behind the shutdown is refused as shutting
+    /// down, though no session is still starting or closing.
+    #[test]
+    fn a_request_received_behind_shutdown_is_refused() {
+        let test = TestServer::with_session();
+        let (events, inbox) = flume::unbounded();
+        let list = json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": MODELS_LIST});
+        for incoming in [
+            Incoming::Shutdown,
+            Incoming::Inbound(ConnectionId::TEST, Inbound::Message(list)),
+        ] {
+            events.send(incoming).unwrap();
+        }
+
+        smol::block_on(test.server.server.serve(inbox));
+
+        let refusal = test
+            .frames
+            .drain()
+            .map(|frame| frame.message())
+            .find(|message| message["id"] == PROMPT_ID)
+            .expect("the request is answered");
+        assert_eq!(refusal["error"]["data"][DATA_DETAILS], SHUTTING_DOWN);
     }
 }

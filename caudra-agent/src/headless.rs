@@ -3,7 +3,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
@@ -1720,6 +1720,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     fast,
                     prompt: None,
                     resume: false,
+                    message_id: None,
                 })
                 .await;
             drop(agent);
@@ -1856,6 +1857,9 @@ pub struct InteractiveHandle {
     /// Where the session's database lives, for the host's own reads of it.
     pub state_dir: StateDir,
     pub permissions: Arc<PermissionManager>,
+    /// The last run storage holds, for a host that streams a run to some
+    /// clients and replays it from storage to others.
+    pub saved_run: SavedRun,
     /// The session's workflow runtime, when `workflow_mode` asked for one.
     pub workflow: Option<WorkflowHandle>,
     /// The session's goal, the one every run of it pursues.
@@ -1886,6 +1890,43 @@ pub struct InteractiveRun {
     pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
     pub automation_events: Vec<AutomationEventOrigin>,
+}
+
+/// The last run the session's storage holds. A run is stored while this is
+/// locked, so a host that reads storage under the lock knows which runs that
+/// read holds.
+#[derive(Clone, Default)]
+pub struct SavedRun(Arc<Saved>);
+
+#[derive(Default)]
+struct Saved {
+    run: StdMutex<Option<u64>>,
+    on_saved: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl SavedRun {
+    pub fn lock(&self) -> MutexGuard<'_, Option<u64>> {
+        self.0.run.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Calls `saved` each time storage took a run, after the lock is
+    /// released. Only the first call sets it.
+    pub fn on_saved(&self, saved: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.on_saved.set(Box::new(saved));
+    }
+
+    /// Runs `store`, which stores run `run_id`, under the lock.
+    pub fn record<E>(&self, run_id: u64, store: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        {
+            let mut saved = self.lock();
+            store()?;
+            *saved = Some(run_id);
+        }
+        if let Some(on_saved) = self.0.on_saved.get() {
+            on_saved();
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -2186,6 +2227,7 @@ fn automatic_input(
         preamble,
         prompt: None,
         resume: false,
+        message_id: None,
     }
 }
 
@@ -2725,6 +2767,7 @@ impl InteractiveHandle {
             session_lease,
             state_dir,
             permissions,
+            saved_run: SavedRun::default(),
             workflow: None,
             goal: GoalHandle::default(),
             automations: None,
@@ -3566,9 +3609,11 @@ async fn spawn_prepared_session(
         })
     });
 
+    let saved_run = SavedRun::default();
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
         let permissions = Arc::clone(&permissions);
+        let saved_run = saved_run.clone();
         let workflow = workflow.clone();
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
@@ -3923,6 +3968,7 @@ async fn spawn_prepared_session(
                         continue;
                     }
                     NextInput::Compact => {
+                        let compaction_run = run_id;
                         let event_tx = EventSender::new(agent_tx.clone(), run_id);
                         run_id += 1;
                         let compacted = compact_conversation(
@@ -3948,8 +3994,9 @@ async fn spawn_prepared_session(
                             continue;
                         }
                         if let Some(store) = &mut *store.lock().await
-                            && let Err(error) =
+                            && let Err(error) = saved_run.record(compaction_run, || {
                                 store.record_turn(&history, model.spec(), &permissions)
+                            })
                         {
                             let _ = event_tx.send(AgentEvent::Error {
                                 message: format!("{PERSIST_FAILED}: {error}"),
@@ -4647,7 +4694,9 @@ async fn spawn_prepared_session(
                     if matches!(result, Ok(DoneReason::Cancelled)) {
                         store.kill_unfinished_subagents();
                     }
-                    if let Err(error) = store.record_turn(&history, model.spec(), &permissions) {
+                    if let Err(error) = saved_run.record(run_id, || {
+                        store.record_turn(&history, model.spec(), &permissions)
+                    }) {
                         let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                             message: format!("{PERSIST_FAILED}: {error}"),
                         });
@@ -4748,6 +4797,7 @@ async fn spawn_prepared_session(
         session_lease,
         state_dir,
         permissions,
+        saved_run,
         workflow,
         goal,
         automations: automations.map(|automations| automations.handle.clone()),
@@ -4977,6 +5027,7 @@ mod tests {
     use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
     use caudra_workspace::PlanRef;
+    use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -6334,6 +6385,13 @@ complete(#{ report: first.output });
     const AGENT_NEVER_STARTED: &str = "the workflow agent never reached the provider";
     const REPORTED_ONCE: &str = "a completion is reported in one prompt only";
     const UPDATED_MODEL_ID: &str = "updated-chat-model";
+    const TITLE_STILL_ASKED: &str =
+        "the session must stop while its title request is still unanswered";
+    const TITLE_TEST_DEADLINE: Duration = Duration::from_secs(30);
+    const TURN_NEVER_ENDED: &str = "the turn never ended";
+    const TITLE_NEVER_ASKED: &str = "the title was never asked for";
+    const TITLE_NEVER_ARRIVED: &str = "the title never arrived";
+    const SESSION_NEVER_STOPPED: &str = "the session never stopped";
 
     /// Answers every request with `ANSWER`, or parks forever once built to
     /// hang. Each request's messages are kept, and `started` fires per
@@ -6345,6 +6403,9 @@ complete(#{ report: first.output });
         requests: std::sync::Mutex<Vec<Vec<Message>>>,
         models: std::sync::Mutex<Vec<String>>,
         systems: std::sync::Mutex<Vec<String>>,
+        /// Taken by the first title request, which sends on it once and then
+        /// never answers, so the sender lives exactly as long as the request.
+        title_hold: StdMutex<Option<flume::Sender<()>>>,
     }
 
     impl ScriptedProvider {
@@ -6390,6 +6451,13 @@ complete(#{ report: first.output });
             _: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
+                let title_hold = (system == crate::prompt::TITLE_SYSTEM)
+                    .then(|| self.title_hold.lock().unwrap().take())
+                    .flatten();
+                if let Some(hold) = title_hold {
+                    let _ = hold.send_async(()).await;
+                    futures_lite::future::pending::<()>().await;
+                }
                 self.requests.lock().unwrap().push(messages.to_vec());
                 self.models.lock().unwrap().push(model.id.clone());
                 self.systems.lock().unwrap().push(system.to_owned());
@@ -6436,6 +6504,7 @@ complete(#{ report: first.output });
         /// working directory.
         host_cwd: Option<PathBuf>,
         registry: Arc<ToolRegistry>,
+        titles: bool,
     }
 
     impl WorkflowSession {
@@ -6460,12 +6529,14 @@ complete(#{ report: first.output });
                     requests: std::sync::Mutex::new(Vec::new()),
                     models: std::sync::Mutex::new(Vec::new()),
                     systems: std::sync::Mutex::new(Vec::new()),
+                    title_hold: StdMutex::new(None),
                 }),
                 started,
                 features: FeatureFlags::all(),
                 local_documents: None,
                 host_cwd: None,
                 registry: Arc::new(ToolRegistry::default()),
+                titles: false,
                 _temp: temp,
             }
         }
@@ -6537,7 +6608,7 @@ complete(#{ report: first.output });
             let params = InteractiveParams {
                 model: Model::from_spec(MODEL_SPEC).unwrap(),
                 config: AgentConfig {
-                    generate_titles: false,
+                    generate_titles: self.titles,
                     summarize_memory: false,
                     features: self.features,
                     ..AgentConfig::default()
@@ -6595,6 +6666,16 @@ complete(#{ report: first.output });
             .await
             .unwrap()
         }
+    }
+
+    /// Settles `waited`, failing the test as soon as it takes longer than
+    /// [`TITLE_TEST_DEADLINE`] rather than hanging until the runner's limit.
+    async fn within<T>(failure: &str, waited: impl Future<Output = T>) -> T {
+        let deadline = async {
+            Timer::after(TITLE_TEST_DEADLINE).await;
+            panic!("{failure} within {TITLE_TEST_DEADLINE:?}");
+        };
+        futures_lite::future::or(waited, deadline).await
     }
 
     async fn shutdown_interactive(handle: InteractiveHandle) {
@@ -6843,6 +6924,55 @@ complete(#{ report: first.output });
             let handle = session.spawn_session(false, None, enabled).await;
             assert_eq!(handle.background.is_some(), enabled);
             shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_session_stops_without_waiting_for_its_title() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                titles: true,
+                ..WorkflowSession::new(false)
+            };
+            let (hold, held) = flume::bounded(0);
+            *session.provider.title_hold.lock().unwrap() = Some(hold);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            within(TITLE_NEVER_ASKED, held.recv_async()).await.unwrap();
+
+            within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
+
+            assert!(!held.is_disconnected(), "{TITLE_STILL_ASKED}");
+        });
+    }
+
+    #[test]
+    fn a_title_answered_before_the_session_stops_is_stored() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                titles: true,
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            let titled = within(TITLE_NEVER_ARRIVED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::SessionTitle {
+                        title: Some(title), ..
+                    } = envelope.event
+                    {
+                        break title;
+                    }
+                }
+            })
+            .await;
+
+            within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.title, titled);
         });
     }
 
@@ -7822,6 +7952,7 @@ complete(#{ report: first.output });
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 

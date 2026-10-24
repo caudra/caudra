@@ -952,11 +952,11 @@ mod tests {
         AgentError, CacheKey, ContentBlock, Message, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
+    use futures_lite::future;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
-    use crate::AgentEvent;
     use crate::agent::history::is_run_failure_marker;
     use crate::cancel::CancelTrigger;
     use crate::permissions::PermissionMode;
@@ -967,6 +967,7 @@ mod tests {
     };
     use crate::tools::test_support::{MOCK_TOOL_OUTPUT, NamedMock, stub_ctx_with};
     use crate::workflow::{RuntimeDeps, WorkflowRuntime, WorkspaceRebind};
+    use crate::{AgentEvent, SubagentEnd};
     use caudra_storage::{StateDir, id::CaudraId};
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
@@ -3154,6 +3155,40 @@ mod tests {
             );
             assert_eq!(outcome.output, Value::Null);
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
+        });
+    }
+
+    /// A run dropped while the subagent works, as an early call of an
+    /// attempt thrown away is, still tells the parent the subagent ended.
+    #[test]
+    fn a_run_dropped_midway_tells_the_parent_its_subagent_ended() {
+        smol::block_on(async {
+            let (stalls, _unheeded) = CancelToken::new();
+            let mut ctx = ctx_with(AgentMode::Build, ScriptedProvider::cancelling(stalls));
+            let (events_tx, events) = flume::unbounded();
+            ctx.event_tx = EventSender::new(events_tx, 0);
+            let run = run_task(&ctx, request(TaskIdentity::Derive, None));
+            let working = async { while events.recv_async().await.unwrap().subagent.is_none() {} };
+
+            let finished = future::or(async { Some(run.await) }, async {
+                working.await;
+                None
+            })
+            .await;
+            drop(ctx);
+
+            assert!(finished.is_none(), "the subagent never finishes on its own");
+            let ends: Vec<AgentEvent> = events
+                .into_iter()
+                .map(|envelope| envelope.event)
+                .filter(|event| matches!(event, AgentEvent::SubagentFinished { .. }))
+                .collect();
+            assert!(matches!(
+                ends.as_slice(),
+                [AgentEvent::SubagentFinished {
+                    end: SubagentEnd::Cancelled { partial: None }
+                }]
+            ));
         });
     }
 

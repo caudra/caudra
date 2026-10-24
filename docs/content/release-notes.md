@@ -28,6 +28,8 @@ To install Caudra, follow the [Quick Start](/docs/quick-start/). To update, run 
 
 - **Providers are listed in name order**: The provider picker in `/login`, `caudra auth login`, and `caudra auth status` listed built-in providers in the order the build happened to link them, so the order could change from one build to the next. They are now sorted by name.
 
+- **`caudra acp` stops without waiting for a session title**: `caudra acp` could take up to 20 seconds to stop while a session title was still being written. It now stops at once, and a session stopped before its title arrived keeps no generated title.
+
 ## Caudra 0.2 Preview 12 {#v0-2-0-preview-12}
 
 [v0.2.0-preview.12 on GitHub](https://github.com/caudra/caudra/releases/tag/v0.2.0-preview.12)

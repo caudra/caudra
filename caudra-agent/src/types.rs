@@ -27,7 +27,7 @@ use caudra_workflow::{
     AgentRosterEntry, LogLine, PhaseRecord, RosterState, RunSnapshot, RunStatus, RunUsage,
 };
 use caudra_workspace::LocalDocumentRef;
-use flume::Sender;
+use flume::{Sender, WeakSender};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
@@ -4174,6 +4174,37 @@ impl EventSender {
             workflow: self.workflow.clone(),
             task: self.task.clone(),
         }
+    }
+
+    /// The same run and provenance, without keeping the channel open.
+    pub fn downgrade(&self) -> WeakEventSender {
+        WeakEventSender {
+            tx: self.tx.downgrade(),
+            run_id: self.run_id,
+            workflow: self.workflow.clone(),
+            task: self.task.clone(),
+        }
+    }
+}
+
+/// An [`EventSender`] whose channel closes once every [`EventSender`] on it
+/// is gone, whatever this one still has to say.
+pub struct WeakEventSender {
+    tx: WeakSender<Envelope>,
+    run_id: u64,
+    workflow: Option<WorkflowProvenance>,
+    task: Option<Arc<TaskProvenance>>,
+}
+
+impl WeakEventSender {
+    /// `None` once the channel closed.
+    pub fn upgrade(self) -> Option<EventSender> {
+        Some(EventSender {
+            tx: self.tx.upgrade()?,
+            run_id: self.run_id,
+            workflow: self.workflow,
+            task: self.task,
+        })
     }
 }
 

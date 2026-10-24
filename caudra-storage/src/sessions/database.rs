@@ -2416,6 +2416,21 @@ impl SessionDatabase {
         Ok(facts)
     }
 
+    /// What session `id` holds uncompressed, read without loading it: the
+    /// figure its next load weighs itself against.
+    pub fn logical_bytes(&self, id: CaudraId) -> Result<usize, SessionError> {
+        let bytes = self
+            .connection
+            .query_row(
+                "SELECT logical_bytes FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        from_i64_usize(bytes, "sessions.logical_bytes")
+    }
+
     /// Demotes a session to the transcript tier. The lease proves nobody has
     /// the session open, so the counters this rewrites cannot race a writer.
     pub fn trim(&mut self, lease: &SessionLease) -> Result<TrimReport, SessionError> {
@@ -6946,6 +6961,8 @@ mod tests {
     const EAGER_LOAD_CONFIG_KEY: &str = "storage.max_eager_load_mb";
     const CEILING_REFUSED_AT_OR_BELOW: &str = "a session at or below the ceiling must still load";
     const CEILING_ADMITTED_ABOVE: &str = "a session above the ceiling must be refused";
+    /// Repeats [`ARTIFACT_NAME`] into a message zstd stores in far less.
+    const COMPRESSIBLE_REPEATS: usize = 64 * 1024;
     const REMEDY_MISSING: &str = "the refusal must name a way out of it";
     const FOREIGN_APPLICATION_ID: i64 = 1;
     const INITIALIZER_COUNT: usize = 2;
@@ -11315,6 +11332,48 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             validate_json_depth(&nested),
             Err(SessionError::LimitExceeded { .. })
         ));
+    }
+
+    /// A session's stored size reads, without loading it, as the
+    /// uncompressed figure its load weighs itself against, not the
+    /// compressed bytes its rows hold.
+    #[test]
+    fn logical_bytes_reads_what_a_load_weighs_not_the_compressed_rows() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let message = ARTIFACT_NAME.repeat(COMPRESSIBLE_REPEATS);
+        session.push_message(TestMessage(message.clone()));
+        database.save(&session, None).unwrap();
+        let compressed: i64 = database
+            .connection
+            .query_row(
+                "SELECT sum(length(payload)) FROM main_history_items WHERE session_id = ?1",
+                params![session.id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let weighed = root_on(&database.connection, session.id)
+            .unwrap()
+            .logical_bytes;
+
+        let read = database.logical_bytes(session.id).unwrap();
+
+        assert_eq!(read, weighed);
+        assert!(read > message.len() && usize::try_from(compressed).unwrap() < message.len());
+    }
+
+    #[test]
+    fn logical_bytes_of_a_session_never_stored_is_not_found() {
+        let (_temp, state_dir) = state_dir();
+        let database = SessionDatabase::open(&state_dir).unwrap();
+        let missing = CaudraId::generate();
+
+        let read = database.logical_bytes(missing);
+
+        let not_found = matches!(&read, Err(SessionError::Storage(StorageError::NotFound(id)))
+            if *id == missing.to_string());
+        assert!(not_found, "{read:?}");
     }
 
     /// A session only grows through saves, which carry no budget of their own,

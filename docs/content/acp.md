@@ -86,7 +86,7 @@ ACP session ids are Caudra session ids, the same ones the TUI's session picker a
 
 A prompt, close, or option change naming a session that is not open fails with `-32002` (resource not found), and so does a load, resume, or fork of a session that does not exist. Extra directories an editor asks for are checked but grant nothing: a session reaches only its working directory.
 
-The model-written session name reaches the editor as a `session_info_update`. Loading, resuming, or forking a named session sends its stored title and last-update time right after the response.
+The model-written session name reaches the editor as a `session_info_update`. Loading, resuming, or forking a named session that is not open yet sends its stored title and last-update time right after the response. With a single editor connected, loading or resuming a session it already has open sends no title, because the editor got the title when the session opened or was named. Where several clients share a session, loading it sends its latest title and last-update time, and so does resuming it from a client that does not have it open yet.
 
 MCP servers the editor passes on `session/new` and `session/load` join the servers from `mcp.toml`. Caudra connects to stdio and HTTP servers and drops other transports with a warning. A remote Workcell session refuses editor servers with `invalid_params`. Project MCP startup trust must already be approved through `/mcp` in the TUI. ACP returns an actionable session error instead of silently omitting a parked server.
 
@@ -216,6 +216,7 @@ A failed request carries its text in both `message` and `data.details`, so an ed
 | --- | --- |
 | `-32000` (`auth_required`) | The model's provider has no credentials, or rejected them. See [Authentication](#authentication). |
 | `-32002` (resource not found) | The request names a session that is not open, or a stored session that does not exist. |
+| `-32003` (try again) | Caudra refused the request for now, and the request changes nothing. A `session/load` or `session/resume` gets this while this client has too much left to read of the sessions it loaded or is still loading. Keep reading what was sent, then send the request again. A request that opens a session (`session/new`, `session/load`, `session/resume`, or `session/fork`) also gets this while Caudra is busy starting many other sessions. Send it again once one of those sessions has started. |
 | `-32600` (invalid request) | A request before `initialize`, a second prompt to a busy session, or a request line over the stdin limit. |
 | `-32601` (method not found) | An unknown method. |
 | `-32602` (invalid params) | Malformed params, an unknown config option or value, or a subagent or task that is not running. |

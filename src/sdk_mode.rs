@@ -1611,6 +1611,7 @@ impl PromptContext<'_> {
             fast: self.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 }

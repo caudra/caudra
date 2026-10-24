@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, Meta, PromptResponse, RequestId, StopReason,
+    AgentResponse, Error as AcpError, Meta, PromptResponse, SessionId, SessionUpdate, StopReason,
 };
 use caudra_agent::{AgentInput, QueueItemId, SteeringQueue};
 use caudra_storage::id::CaudraId;
@@ -9,7 +9,7 @@ use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Map, Value, json};
 
 use crate::errors::session_ended;
-use crate::outbound::Outbound;
+use crate::outbound::{Caller, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
 
 /// How long a cancelled turn may take to report its own end before the
@@ -82,11 +82,13 @@ impl PromptDirective {
 
 /// A prompt that joined a running turn through the agent's steering queue.
 pub(crate) struct Steer {
-    pub(crate) request: RequestId,
+    pub(crate) request: Caller,
     pub(crate) identity: PromptIdentity,
     pub(crate) item: QueueItemId,
     /// Whether the turn took it in, as the agent reported.
     pub(crate) consumed: bool,
+    /// What the other connections are shown once the turn takes it in.
+    pub(crate) echo: Vec<SessionUpdate>,
 }
 
 impl Steer {
@@ -97,28 +99,35 @@ impl Steer {
             let meta = Meta::from_iter([(META_NAMESPACE.to_owned(), Value::Object(caudra))]);
             AgentResponse::PromptResponse(PromptResponse::new(stop).meta(meta))
         });
-        outbound.respond(self.request, result);
+        outbound.reply(self.request, result);
     }
 }
 
 /// A prompt no turn took: a steer withdrawn from the queue, or a prompt sent
 /// after its session's turn was cancelled. Either starts the next turn.
 pub(crate) struct Leftover {
-    request: RequestId,
+    request: Caller,
     identity: PromptIdentity,
     input: AgentInput,
+    echo: Vec<SessionUpdate>,
 }
 
 impl Leftover {
-    pub(crate) fn new(request: RequestId, identity: PromptIdentity, input: AgentInput) -> Self {
+    pub(crate) fn new(
+        request: Caller,
+        identity: PromptIdentity,
+        input: AgentInput,
+        echo: Vec<SessionUpdate>,
+    ) -> Self {
         Self {
             request,
             identity,
             input,
+            echo,
         }
     }
 
-    pub(crate) fn request(&self) -> &RequestId {
+    pub(crate) fn request(&self) -> &Caller {
         &self.request
     }
 
@@ -128,7 +137,7 @@ impl Leftover {
             let response = TurnSpend::default().into_response(stop, &self.identity);
             AgentResponse::PromptResponse(response)
         });
-        outbound.respond(self.request, result);
+        outbound.reply(self.request, result);
     }
 }
 
@@ -149,23 +158,27 @@ impl TurnEnd {
 
 /// The prompt a session's turn owes an answer, and the steers that joined it.
 pub(crate) struct OwedPrompt {
-    pub(crate) request: RequestId,
+    pub(crate) request: Caller,
     pub(crate) identity: PromptIdentity,
     /// The client cancelled, so the turn ends `cancelled` however it stops.
     pub(crate) cancelled: bool,
     pub(crate) steers: Vec<Steer>,
     /// A prompt sent after the cancel, which starts the next turn once this one ends.
     pub(crate) next: Option<Leftover>,
+    /// The prompt as a replay shows it, which every other connection is shown
+    /// once a run takes it up.
+    pub(crate) echo: Vec<SessionUpdate>,
 }
 
 impl OwedPrompt {
-    pub(crate) fn new(request: RequestId, identity: PromptIdentity) -> Self {
+    pub(crate) fn new(request: Caller, identity: PromptIdentity, echo: Vec<SessionUpdate>) -> Self {
         Self {
             request,
             identity,
             cancelled: false,
             steers: Vec::new(),
             next: None,
+            echo,
         }
     }
 
@@ -204,11 +217,11 @@ impl OwedPrompt {
                     stop
                 };
                 let response = spend.into_response(stop, &self.identity);
-                outbound.respond(self.request, Ok(AgentResponse::PromptResponse(response)));
+                outbound.reply(self.request, Ok(AgentResponse::PromptResponse(response)));
                 Ok(stop)
             }
             TurnEnd::Failed(error) => {
-                outbound.respond(self.request, Err(error.clone()));
+                outbound.reply(self.request, Err(error.clone()));
                 Err(error)
             }
         };
@@ -220,11 +233,17 @@ impl OwedPrompt {
                 .flatten();
             match untaken {
                 Some(input) if resumable => {
-                    leftovers.push(Leftover::new(steer.request, steer.identity, input));
+                    leftovers.push(Leftover::new(
+                        steer.request,
+                        steer.identity,
+                        input,
+                        steer.echo,
+                    ));
                 }
                 _ => steer.answer(outbound, &end, &self.identity.id),
             }
         }
+        outbound.turn_ended(&end);
         (end, leftovers)
     }
 }
@@ -233,6 +252,7 @@ impl OwedPrompt {
 /// rest steer that turn. `None` when there was none, or the agent is gone.
 pub(crate) fn resubmit(
     leftovers: Vec<Leftover>,
+    sid: &SessionId,
     outbound: &Outbound,
     steering: &SteeringQueue,
     input: &WeakSender<AgentInput>,
@@ -245,16 +265,18 @@ pub(crate) fn resubmit(
             identity: leftover.identity,
             item: steering.push(leftover.input),
             consumed: false,
+            echo: leftover.echo,
         })
         .collect();
     let owed = OwedPrompt {
         steers,
-        ..OwedPrompt::new(first.request, first.identity)
+        ..OwedPrompt::new(first.request, first.identity, first.echo)
     };
     if input
         .upgrade()
         .is_some_and(|input| input.send(first.input).is_ok())
     {
+        outbound.turn_started(sid, &owed.request, &owed.identity.id);
         return Some(owed);
     }
     owed.abandon(outbound, steering, TurnEnd::Failed(session_ended()));

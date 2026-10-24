@@ -1,11 +1,15 @@
+use std::any::Any;
+use std::io;
 use std::mem;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, CloseSessionResponse, DeleteSessionResponse, Error as AcpError,
     ForkSessionRequest, ForkSessionResponse, McpServer, NewSessionRequest, RequestId,
-    ResumeSessionResponse, SessionId, SessionUpdate,
+    ResumeSessionResponse, SessionId, SessionInfoUpdate, SessionUpdate,
 };
 use caudra_agent::headless::{self, InteractiveHandle, InteractiveParams, PreparedInteractive};
 use caudra_agent::mcp::McpHandle;
@@ -20,24 +24,28 @@ use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
-use flume::Sender;
+use flume::{SendError, Sender};
+use tracing::error;
 
 use crate::asks::ClientProfile;
 use crate::child_work::Children;
 use crate::errors::{
-    agent_failure, auth_required, internal, invalid_params, json_str, unknown_session,
+    START_FAILED, agent_failure, auth_required, internal, invalid_params, json_str,
+    still_replaying, unknown_session,
 };
 use crate::mcp_servers::{preflight_mcp, start_mcp};
-use crate::outbound::{Outbound, PendingState};
+use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
 use crate::restore::{
     Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
-    restored_usage, stored_model,
+    restored_usage, stored_bytes, stored_model,
 };
 use crate::server::Incoming;
 use crate::session::SessionState;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, methods};
 
 const SESSION_IN_USE_ERROR_CODE: i32 = -32001;
+const START_THREAD: &str = "acp-start";
+const UNKNOWN_PANIC: &str = "unknown panic";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
@@ -54,11 +62,24 @@ impl FailedRuntime {
     pub(crate) fn refusal(&self) -> AcpError {
         internal(&format!("{RUNTIME_SHUTDOWN_FAILED} {}", self.error))
     }
+
+    /// Logs a runtime that would not stop, which no server keeps to refuse
+    /// its session with.
+    fn lost(self) {
+        error!(session = %self.session, error = %self.error, "ACP runtime would not shut down, and no server refuses its session for it");
+    }
 }
 
-fn shut_down(session: SessionId, runtime: &mut AcpRuntime) -> Option<FailedRuntime> {
-    let mut guard = runtime.guard.take()?;
-    guard.shutdown().err().map(|error| FailedRuntime {
+/// The guard of the runtime a start resolved, kept where the start's panic
+/// cannot drop it, until the start ends: a started session takes it back,
+/// and a failed start shuts it down.
+type Resolved = Option<Box<dyn AcpRuntimeGuard>>;
+
+/// A guard whose shutdown panics would not stop either.
+fn shut_down(session: SessionId, mut guard: Box<dyn AcpRuntimeGuard>) -> Option<FailedRuntime> {
+    let stopped = panic::catch_unwind(AssertUnwindSafe(|| guard.shutdown()))
+        .unwrap_or_else(|panic| Err(panic_detail(panic.as_ref()).to_owned()));
+    stopped.err().map(|error| FailedRuntime {
         session,
         error,
         _guard: guard,
@@ -66,20 +87,25 @@ fn shut_down(session: SessionId, runtime: &mut AcpRuntime) -> Option<FailedRunti
 }
 
 /// Stops `state` and the runtime it ran on.
-pub(crate) async fn close_session(
-    state: SessionState,
-    outbound: &Outbound,
-) -> Option<FailedRuntime> {
+pub(crate) async fn close_session(state: SessionState) -> Option<FailedRuntime> {
     let session = state.id();
-    let mut runtime = state.stop(outbound).await;
-    shut_down(session, &mut runtime)
+    let runtime = state.stop().await;
+    shut_down(session, runtime.guard?)
+}
+
+/// Stops a started session no server runs.
+pub(crate) async fn close_unrun(state: SessionState) {
+    if let Some(failure) = close_session(state).await {
+        failure.lost();
+    }
 }
 
 /// What a start needs from the server, owned so it can run off the main loop.
 pub(crate) struct StartContext {
     pub(crate) params: Arc<AcpParams>,
     pub(crate) client: ClientProfile,
-    pub(crate) outbound: Outbound,
+    /// The connection that asked, which hears the stored conversation.
+    pub(crate) connection: Outbound,
     pub(crate) storage: StateDir,
     pub(crate) model_specs: Vec<String>,
     pub(crate) default_model: Model,
@@ -96,8 +122,13 @@ pub(crate) enum Reopen {
 
 pub(crate) enum StartRequest {
     New(NewSessionRequest),
-    Reopen {
-        how: Reopen,
+    /// A load, whose replay the connection counts from its admission.
+    Load {
+        cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
+        replay: ReservedReplay,
+    },
+    Resume {
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
     },
@@ -113,56 +144,162 @@ pub(crate) struct Started {
     pub(crate) state: SessionState,
     pub(crate) response: AgentResponse,
     pub(crate) initial_cost: Option<f64>,
-    /// What the client learns about the session right after the response.
+    /// The session's name, which the client learns right after the response
+    /// and, where connections attach later, each one attaching learns too.
+    pub(crate) info: Option<SessionInfoUpdate>,
+    /// What else the client learns about the session after its name.
     pub(crate) updates: Vec<SessionUpdate>,
 }
 
 pub(crate) struct StartOutcome {
-    pub(crate) request_id: RequestId,
+    pub(crate) caller: Caller,
     pub(crate) session: SessionId,
     pub(crate) result: Result<Started, AcpError>,
     pub(crate) failure: Option<FailedRuntime>,
 }
 
-/// Starts the session off the main loop. Each session resolves its own
-/// runtime and tools, so starts run side by side.
+/// Starts the session off the main loop, on a thread of its own rather than
+/// the executor the loop and every connection share, or the blocking pool
+/// the start's own calls go to: a start waits on storage, reads whole
+/// conversations and prepares its agent, and none of that may hold up
+/// another request or another start. Each session resolves its own runtime
+/// and tools, so starts run side by side. A start that gets no thread, or
+/// panics, is answered as failed, and what its request held is let go with
+/// it. A panicked start shuts the runtime it resolved down as a failed one does.
 pub(crate) fn spawn_start(
     ctx: StartContext,
-    request_id: RequestId,
+    caller: Caller,
     session: SessionRef,
     request: StartRequest,
 ) {
-    smol::spawn(async move {
-        let mut starter = Starter {
-            ctx: &ctx,
-            failure: None,
-        };
-        let result = match request {
-            StartRequest::New(request) => starter.new_session(&session, request).await,
-            StartRequest::Reopen {
-                how,
-                cwd,
-                mcp_servers,
-            } => starter.reopen(&session, how, cwd, mcp_servers).await,
-            StartRequest::Fork {
-                source,
-                request,
-                permission_mode,
-            } => {
-                starter
-                    .fork(&session, &source, request, permission_mode)
-                    .await
+    let report = StartReport {
+        events: ctx.events.clone(),
+        caller,
+        session: SessionId::from(session.to_string()),
+    };
+    let threaded = may_spawn(&ctx.params);
+    let ending = report.clone();
+    let run = move || {
+        let mut resolved = None;
+        // The locks a start shares with the loop shrug off a panic's
+        // poisoning, and what the start held drops as it unwinds.
+        let started =
+            AssertUnwindSafe(|| smol::block_on(start(ctx, session, request, &mut resolved)));
+        let result = panic::catch_unwind(started).unwrap_or_else(|panic| {
+            let detail = panic_detail(panic.as_ref());
+            error!(session = %ending.session, panic = detail, "ACP session start panicked");
+            Err(internal(START_FAILED))
+        });
+        ending.send(result, resolved);
+    };
+    let spawned =
+        threaded.and_then(|()| thread::Builder::new().name(START_THREAD.into()).spawn(run));
+    if let Err(error) = spawned {
+        error!(session = %report.session, %error, "ACP session start got no thread");
+        report.send(Err(internal(&error)), None);
+    }
+}
+
+#[cfg(test)]
+fn may_spawn(params: &AcpParams) -> io::Result<()> {
+    params
+        .start_threads
+        .as_ref()
+        .map_or(Ok(()), |spawning| spawning())
+}
+
+#[cfg(not(test))]
+fn may_spawn(_: &AcpParams) -> io::Result<()> {
+    Ok(())
+}
+
+fn panic_detail(panic: &(dyn Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or(UNKNOWN_PANIC)
+}
+
+/// Who hears how a start ended.
+#[derive(Clone)]
+struct StartReport {
+    events: Sender<Incoming>,
+    caller: Caller,
+    session: SessionId,
+}
+
+impl StartReport {
+    /// Hands the runtime `resolved` guards to the session that started, or
+    /// shuts it down for the start that failed.
+    fn send(self, mut result: Result<Started, AcpError>, resolved: Resolved) {
+        let failure = match &mut result {
+            Ok(started) => {
+                started.state.runtime.guard = resolved;
+                None
             }
+            Err(_) => resolved.and_then(|guard| shut_down(self.session.clone(), guard)),
         };
         let outcome = StartOutcome {
-            request_id,
-            session: SessionId::from(session.to_string()),
+            caller: self.caller,
+            session: self.session,
             result,
-            failure: starter.failure,
+            failure,
         };
-        let _ = ctx.events.send(Incoming::Started(Box::new(outcome)));
-    })
-    .detach();
+        // A server that stopped listening never runs the session, so it is
+        // stopped here rather than left running with its lease, nor keeps a
+        // runtime that would not stop, which is logged here instead.
+        let Err(SendError(Incoming::Started(outcome))) =
+            self.events.send(Incoming::Started(Box::new(outcome)))
+        else {
+            return;
+        };
+        match outcome.result {
+            Ok(started) => smol::block_on(close_unrun(started.state)),
+            Err(_) => {
+                if let Some(failure) = outcome.failure {
+                    failure.lost();
+                }
+            }
+        }
+    }
+}
+
+async fn start(
+    ctx: StartContext,
+    session: SessionRef,
+    request: StartRequest,
+    resolved: &mut Resolved,
+) -> Result<Started, AcpError> {
+    let mut starter = Starter {
+        ctx: &ctx,
+        resolved,
+    };
+    match request {
+        StartRequest::New(request) => starter.new_session(&session, request).await,
+        StartRequest::Load {
+            cwd,
+            mcp_servers,
+            replay,
+        } => {
+            let load = Restoring::Load(replay);
+            starter.reopen(&session, load, cwd, mcp_servers).await
+        }
+        StartRequest::Resume { cwd, mcp_servers } => {
+            starter
+                .reopen(&session, Restoring::Resume, cwd, mcp_servers)
+                .await
+        }
+        StartRequest::Fork {
+            source,
+            request,
+            permission_mode,
+        } => {
+            starter
+                .fork(&session, &source, request, permission_mode)
+                .await
+        }
+    }
 }
 
 pub(crate) enum Closing {
@@ -172,15 +309,14 @@ pub(crate) enum Closing {
 
 /// What a close needs from the server, owned so it can run off the main loop.
 pub(crate) struct CloseContext {
-    pub(crate) outbound: Outbound,
+    /// The connection that asked, which hears the answer.
+    pub(crate) connection: Outbound,
     pub(crate) storage: StateDir,
     pub(crate) events: Sender<Incoming>,
 }
 
 pub(crate) struct CloseOutcome {
-    pub(crate) request_id: RequestId,
     pub(crate) session: SessionId,
-    pub(crate) result: Result<AgentResponse, AcpError>,
     pub(crate) failure: Option<FailedRuntime>,
 }
 
@@ -196,7 +332,7 @@ pub(crate) fn spawn_close(
 ) {
     smol::spawn(async move {
         let failure = match state {
-            Some(state) => close_session(state, &ctx.outbound).await,
+            Some(state) => close_session(state).await,
             None => None,
         };
         let result = match (&failure, closing) {
@@ -211,10 +347,9 @@ pub(crate) fn spawn_close(
                     .map(|()| AgentResponse::DeleteSessionResponse(DeleteSessionResponse::new()))
             }
         };
+        ctx.connection.respond(request_id, result);
         let outcome = CloseOutcome {
-            request_id,
             session: SessionId::from(session.to_string()),
-            result,
             failure,
         };
         let _ = ctx.events.send(Incoming::Closed(Box::new(outcome)));
@@ -259,7 +394,7 @@ fn create_fork(
 
 struct Starter<'a> {
     ctx: &'a StartContext,
-    failure: Option<FailedRuntime>,
+    resolved: &'a mut Resolved,
 }
 
 struct Launch {
@@ -301,10 +436,41 @@ struct Restore {
     mcp_servers: Vec<McpServer>,
 }
 
-#[derive(Clone, Copy)]
 enum Restoring {
-    Reopen(Reopen),
+    Load(ReservedReplay),
+    Resume,
     Fork,
+}
+
+/// Where a start tells a test it got to.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StartStep {
+    /// About to open storage, before anything it reads or leases.
+    Opening,
+    /// About to read what a stored conversation holds as stored.
+    SizingStored,
+    /// About to read a stored conversation.
+    ReadingHistory,
+    /// About to launch the agent on the runtime it resolved.
+    Launching,
+}
+
+/// Runs on the thread of the start, as it reaches a [`StartStep`] of the
+/// session it opens.
+#[cfg(test)]
+pub(crate) type StartHook = Arc<dyn Fn(CaudraId, StartStep) + Send + Sync>;
+
+/// Runs on the loop as a start is about to get its thread, which it gets
+/// only if this succeeds.
+#[cfg(test)]
+pub(crate) type ThreadHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
+#[cfg(test)]
+fn reached(ctx: &StartContext, session: &SessionRef, step: StartStep) {
+    if let Some(hook) = &ctx.params.start_steps {
+        hook(session.id(), step);
+    }
 }
 
 impl Starter<'_> {
@@ -315,12 +481,15 @@ impl Starter<'_> {
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         require_credentials(ctx, &ctx.default_model).await?;
+        #[cfg(test)]
+        reached(ctx, session, StartStep::Opening);
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
         let runtime = resolve_runtime(
             &ctx.params.runtime_resolver,
             request.cwd.clone(),
             None,
             false,
+            self.resolved,
         )
         .await?;
         let mut state = self
@@ -346,20 +515,50 @@ impl Starter<'_> {
             state,
             response: AgentResponse::NewSessionResponse(response),
             initial_cost: None,
+            info: None,
             updates: Vec::new(),
         })
     }
 
+    /// A load is counted as what its conversation holds as stored before it
+    /// reads it, and as the conversation it read before its runtime is
+    /// resolved, so one past what its connection may still be sent is asked
+    /// to try again without reading it where storage can say at once, and
+    /// without a runtime to stop. A connection that cannot refuse it reads
+    /// no stored size.
     async fn reopen(
         &mut self,
         session: &SessionRef,
-        how: Reopen,
+        restoring: Restoring,
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
+        #[cfg(test)]
+        reached(ctx, session, StartStep::Opening);
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
+        let restoring = match restoring {
+            Restoring::Load(replay) if replay.refusable() => {
+                #[cfg(test)]
+                reached(ctx, session, StartStep::SizingStored);
+                let counted = match stored_bytes(&ctx.storage, session.id()) {
+                    Some(stored) => replay.recount(stored).ok_or_else(still_replaying)?,
+                    None => replay,
+                };
+                Restoring::Load(counted)
+            }
+            other => other,
+        };
+        #[cfg(test)]
+        reached(ctx, session, StartStep::ReadingHistory);
         let mut restored = load_history_from(&ctx.storage, session.id())?;
+        let restoring = match restoring {
+            Restoring::Load(replay) => {
+                let read = replay.recount(restored.history_bytes()?);
+                Restoring::Load(read.ok_or_else(still_replaying)?)
+            }
+            other => other,
+        };
         let model = stored_model(
             &ctx.params.model_policy,
             &restored.model,
@@ -373,6 +572,7 @@ impl Starter<'_> {
             cwd.clone(),
             restored.workspace_binding.clone(),
             true,
+            self.resolved,
         )
         .await?;
         let restore = Restore {
@@ -384,7 +584,7 @@ impl Starter<'_> {
             cwd,
             mcp_servers,
         };
-        self.restore(session, restore, Restoring::Reopen(how)).await
+        self.restore(session, restore, restoring).await
     }
 
     /// Forks into `session` on the request's cwd, then resumes the fork.
@@ -396,15 +596,18 @@ impl Starter<'_> {
         permission_mode: Option<PermissionMode>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
+        #[cfg(test)]
+        reached(ctx, session, StartStep::Opening);
         let stored = open_source(&ctx.storage, source)?;
         let model = stored_model(&ctx.params.model_policy, &stored.model, &ctx.default_model);
         require_credentials(ctx, &model).await?;
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
-        let mut runtime = resolve_runtime(
+        let runtime = resolve_runtime(
             &ctx.params.runtime_resolver,
             request.cwd.clone(),
             None,
             false,
+            self.resolved,
         )
         .await?;
         let stored_cwd = runtime.remote_environment.as_ref().map_or_else(
@@ -417,19 +620,12 @@ impl Starter<'_> {
             workspace_binding: runtime.workspace_binding.as_ref(),
             permission_mode,
         };
-        let forked = create_fork(&ctx.storage, &stored, target).and_then(|()| {
-            let mut restored = load_history_from(&ctx.storage, session.id())?;
-            let history =
-                History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
-            Ok((restored, history))
-        });
-        let (restored, history) = match forked {
-            Ok(forked) => forked,
-            Err(error) => {
-                self.failure = shut_down(SessionId::from(session.to_string()), &mut runtime);
-                return Err(error);
-            }
-        };
+        create_fork(&ctx.storage, &stored, target)?;
+        #[cfg(test)]
+        reached(ctx, session, StartStep::ReadingHistory);
+        let mut restored = load_history_from(&ctx.storage, session.id())?;
+        let history =
+            History::restored(mem::take(&mut restored.history)).map_err(|e| internal(&e))?;
         let restore = Restore {
             lease,
             model,
@@ -442,8 +638,10 @@ impl Starter<'_> {
         self.restore(session, restore, Restoring::Fork).await
     }
 
+    /// A load holds its replay, counted as what it sends, while its agent
+    /// starts.
     async fn restore(
-        &mut self,
+        &self,
         session: &SessionRef,
         restore: Restore,
         restoring: Restoring,
@@ -458,14 +656,20 @@ impl Starter<'_> {
             cwd,
             mcp_servers,
         } = restore;
-        let replayed = match restoring {
-            Restoring::Reopen(Reopen::Load) => replay(
-                &runtime.registry,
-                &history,
-                restored.cwd.as_deref().unwrap_or(&cwd),
-            ),
-            Restoring::Reopen(Reopen::Resume) | Restoring::Fork => Vec::new(),
-        };
+        let (replayed, start, response): (_, _, fn(&mut SessionState, &[String]) -> AgentResponse) =
+            match restoring {
+                Restoring::Load(mut replayed) => {
+                    let updates = replay(
+                        &runtime.registry,
+                        &history,
+                        restored.cwd.as_deref().unwrap_or(&cwd),
+                    );
+                    replayed.hold(&SessionId::from(session.to_string()), updates);
+                    (Some(replayed), emit::START_RESUME, load_response)
+                }
+                Restoring::Resume => (None, emit::START_RESUME, resume_response),
+                Restoring::Fork => (None, emit::START_FORK, fork_response),
+            };
         let initial_cost = restored_cost(&mut restored, &ctx.default_model);
         let usage = restored_usage(&history, &model, initial_cost);
         let mut state = self
@@ -490,16 +694,9 @@ impl Starter<'_> {
                 ),
             })
             .await?;
-        let sid = state.id();
-        for update in replayed {
-            ctx.outbound.session_update(&sid, update);
+        if let Some(replayed) = replayed {
+            replayed.send();
         }
-        let (start, response): (_, fn(&mut SessionState, &[String]) -> AgentResponse) =
-            match restoring {
-                Restoring::Reopen(Reopen::Load) => (emit::START_RESUME, load_response),
-                Restoring::Reopen(Reopen::Resume) => (emit::START_RESUME, resume_response),
-                Restoring::Fork => (emit::START_FORK, fork_response),
-            };
         emit::session_started(start, Some(session.as_str()));
         state.plan = restored_plan(
             restored.plan_target.as_ref(),
@@ -511,14 +708,17 @@ impl Starter<'_> {
         Ok(Started {
             response: response(&mut state, &ctx.model_specs),
             initial_cost,
-            updates: restored.info().into_iter().chain([usage]).collect(),
+            info: restored.info(),
+            updates: vec![usage],
             state,
         })
     }
 
-    async fn launch(&mut self, launch: Launch) -> Result<SessionState, AcpError> {
+    async fn launch(&self, launch: Launch) -> Result<SessionState, AcpError> {
+        #[cfg(test)]
+        reached(self.ctx, &launch.session, StartStep::Launching);
         let params = &self.ctx.params;
-        let mut runtime = launch.runtime;
+        let runtime = launch.runtime;
         let profile = resolve_prompt_profile(params, &runtime, launch.stored_profile.as_deref())?;
         let remote = runtime.remote_environment.is_some();
         preflight_mcp(&launch.cwd, &launch.mcp_servers, remote).await?;
@@ -526,12 +726,13 @@ impl Starter<'_> {
             || launch.cwd.clone(),
             |environment| environment.cwd.clone().into(),
         );
-        let id = SessionId::from(launch.session.to_string());
         let pending = PendingState::default();
+        let outbound = self.ctx.connection.session();
         let model = launch.model.clone();
         let interactive = interactive_params(
             self.ctx,
             &runtime,
+            &outbound,
             &pending,
             SessionStart {
                 cwd: cwd.clone(),
@@ -555,39 +756,29 @@ impl Starter<'_> {
             }
             prepared
         });
-        let started = match prepared {
-            Ok(prepared) => spawn_agent(prepared, &cwd, &launch.mcp_servers, remote).await,
-            Err(error) => Err(error),
+        let (handle, mcp) = spawn_agent(prepared?, &cwd, &launch.mcp_servers, remote).await?;
+        let mut state = SessionState {
+            cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
+            handle,
+            mcp,
+            current_mode: AgentMode::Build,
+            plan: None,
+            model,
+            thinking: launch.thinking,
+            fast: launch.fast,
+            boolean_options: self.ctx.client.boolean_options,
+            updates: self.ctx.client.updates.clone(),
+            child_tier: self.ctx.client.child_tier,
+            children: Children::default(),
+            announced: Vec::new(),
+            commands: Vec::new(),
+            pending,
+            outbound,
+            remote,
+            runtime,
         };
-        match started {
-            Ok((handle, mcp)) => {
-                let mut state = SessionState {
-                    cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
-                    handle,
-                    mcp,
-                    current_mode: AgentMode::Build,
-                    plan: None,
-                    model,
-                    thinking: launch.thinking,
-                    fast: launch.fast,
-                    boolean_options: self.ctx.client.boolean_options,
-                    updates: self.ctx.client.updates.clone(),
-                    child_tier: self.ctx.client.child_tier,
-                    children: Children::default(),
-                    announced: Vec::new(),
-                    commands: Vec::new(),
-                    pending,
-                    remote,
-                    runtime,
-                };
-                state.fit_reasoning();
-                Ok(state)
-            }
-            Err(error) => {
-                self.failure = shut_down(id, &mut runtime);
-                Err(error)
-            }
-        }
+        state.fit_reasoning();
+        Ok(state)
     }
 }
 
@@ -634,11 +825,12 @@ async fn spawn_agent(
 fn interactive_params(
     ctx: &StartContext,
     runtime: &AcpRuntime,
+    outbound: &Outbound,
     pending: &PendingState,
     start: SessionStart,
 ) -> InteractiveParams {
     let params = &ctx.params;
-    let (excluded_tools, local_tools) = ctx.client.question_tools(&ctx.outbound, pending);
+    let (excluded_tools, local_tools) = ctx.client.question_tools(outbound, pending);
     let (structured_permission_rules, session_permission_mode) = start.permissions;
     let (system_prompt_profile_name, system_prompt_profile) = start.profile;
     InteractiveParams {
@@ -669,7 +861,7 @@ fn interactive_params(
         model_policy: Arc::clone(&params.model_policy),
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,
-        mcp_elicitors: ctx.client.mcp_elicitors(&ctx.outbound, pending),
+        mcp_elicitors: ctx.client.mcp_elicitors(outbound, pending),
         // ACP has no wire shape for workflow runs, so a session under it
         // gets no runtime and the `workflow` tool reports unavailable.
         // Background tasks still run: the pump reports them.
@@ -734,17 +926,21 @@ fn session_lease_error(error: SessionError) -> AcpError {
     }
 }
 
+/// Parks the resolved runtime's guard in `resolved` before anything else
+/// can fail, so the start shuts down whatever it resolved.
 async fn resolve_runtime(
     resolver: &AcpRuntimeResolver,
     cwd: PathBuf,
     stored: Option<StoredWorkspaceBinding>,
     restoring: bool,
+    resolved: &mut Resolved,
 ) -> Result<AcpRuntime, AcpError> {
     let resolver = Arc::clone(resolver);
     let expected = stored.clone();
-    let runtime = smol::unblock(move || resolver(cwd, stored))
+    let mut runtime = smol::unblock(move || resolver(cwd, stored))
         .await
         .map_err(|error| invalid_params(&error))?;
+    *resolved = runtime.guard.take();
     if restoring
         && StoredWorkspaceBinding::validate_resume_identity(
             expected.as_ref(),
@@ -767,12 +963,20 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::errors::TRY_AGAIN_ERROR_CODE;
+    use crate::outbound::{ConnectionId, LOAD_ADMITTED_BYTES};
     use crate::server::SessionSlot;
-    use crate::test_support::{OFFLINE_SPEC, TestServer, history_items};
+    use crate::test_support::{
+        CountingGuard, GUARD_REFUSED, OFFLINE_SPEC, PROMPT_ID, RefusingGuard, TestServer, caller,
+        history_items, logged,
+    };
 
     const SANDBOX_ANCHOR: &str = "https://sandbox.test";
     const FORK_CWD: &str = "/project";
     const FORK_PROMPT: &str = "rename foo to bar";
+    /// A budget two loads are admitted under side by side.
+    const LOAD_BUDGET: usize = 2 * LOAD_ADMITTED_BYTES;
+    const PAST_THE_LOAD_BUDGET: usize = LOAD_BUDGET + 1;
 
     #[test_case(false; "fresh_server_restores_sandbox_provenance")]
     #[test_case(true; "mismatched_runtime_is_refused")]
@@ -797,16 +1001,23 @@ mod tests {
             assert_eq!(stored.as_ref(), Some(&expected));
             Ok(AcpRuntime {
                 workspace_binding: (!mismatch).then(|| expected.clone()),
+                guard: Some(Box::new(RefusingGuard)),
                 ..Default::default()
             })
         });
+        let mut resolved = None;
         let result = smol::block_on(resolve_runtime(
             &resolver,
             temp.path().to_path_buf(),
             restored.workspace_binding,
             true,
+            &mut resolved,
         ));
         assert_eq!(result.is_err(), mismatch);
+        assert!(
+            resolved.is_some(),
+            "the start keeps what it resolved to stop"
+        );
         if let Ok(runtime) = result {
             assert_eq!(runtime.workspace_binding, Some(remote));
         }
@@ -824,6 +1035,7 @@ mod tests {
             PathBuf::from("."),
             None,
             restoring,
+            &mut None,
         ))
         .unwrap();
         assert!(runtime.workspace_binding.is_none());
@@ -841,7 +1053,7 @@ mod tests {
         state.handle.task = smol::spawn(async move {
             finished.send_async(()).await.unwrap();
         });
-        let failure = smol::block_on(close_session(*state, &test.server.outbound));
+        let failure = smol::block_on(close_session(*state));
         assert!(failure.is_none());
         assert_eq!(observed.try_recv(), Ok(()));
         assert!(lease.upgrade().is_none());
@@ -906,13 +1118,21 @@ mod tests {
         assert_eq!(error.code, ErrorCode::ResourceNotFound);
     }
 
-    struct CountingGuard(Arc<AtomicUsize>);
+    /// A failed start whose server stopped listening logs the runtime it
+    /// could not stop, which no server keeps.
+    #[test]
+    fn a_failed_start_its_server_no_longer_hears_logs_the_runtime_it_could_not_stop() {
+        let report = StartReport {
+            events: flume::unbounded().0,
+            caller: caller(PROMPT_ID),
+            session: SessionId::from(SessionRef::generate().to_string()),
+        };
 
-    impl AcpRuntimeGuard for CountingGuard {
-        fn shutdown(&mut self) -> Result<(), String> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
+        let logs = logged(|| {
+            report.send(Err(internal(START_FAILED)), Some(Box::new(RefusingGuard)));
+        });
+
+        assert!(logs.contains(GUARD_REFUSED), "{logs}");
     }
 
     fn runtime(stops: &Arc<AtomicUsize>) -> AcpRuntime {
@@ -936,10 +1156,63 @@ mod tests {
         };
         other_state.runtime = runtime(&stops);
 
-        let failure = smol::block_on(close_session(*state, &test.server.outbound));
+        let failure = smol::block_on(close_session(*state));
 
         assert!(failure.is_none());
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert!(test.active(&other).runtime.guard.is_some());
+    }
+
+    /// A load admitted beside one that then read a conversation past their
+    /// connection's budget is asked to try again once it reads its own,
+    /// before its runtime is resolved, so a runtime that would not stop is
+    /// never left behind to refuse the session, and the load counts no
+    /// more.
+    #[test]
+    fn a_load_past_its_connections_budget_is_refused_before_its_runtime_resolves() {
+        let mut test = TestServer::initialized();
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let resolving = Arc::clone(&resolved);
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        params.runtime_resolver = Arc::new(move |_, _| {
+            resolving.fetch_add(1, Ordering::SeqCst);
+            Ok(AcpRuntime {
+                guard: Some(Box::new(RefusingGuard)),
+                ..Default::default()
+            })
+        });
+        let mut stored = StoredSession::new(OFFLINE_SPEC, FORK_CWD);
+        stored.replace_messages(history_items(&[Message::user(FORK_PROMPT.into())]));
+        stored.save(&test.server.storage).unwrap();
+        let (connection, frames) = Outbound::connection(ConnectionId::next(), LOAD_BUDGET);
+        let beside = connection.reserve_load().unwrap();
+        let load = connection.reserve_load().unwrap();
+        let _read_past_the_budget = beside.recount(PAST_THE_LOAD_BUDGET).unwrap();
+        let ctx = StartContext {
+            params: Arc::clone(&test.server.params),
+            client: ClientProfile::default(),
+            connection,
+            storage: test.server.storage.clone(),
+            model_specs: Vec::new(),
+            default_model: test.server.default_model.clone(),
+            events: flume::unbounded().0,
+        };
+        let mut starter = Starter {
+            ctx: &ctx,
+            resolved: &mut None,
+        };
+
+        let refused = smol::block_on(starter.reopen(
+            &SessionRef::from(stored.id),
+            Restoring::Load(load),
+            PathBuf::from(FORK_CWD),
+            Vec::new(),
+        ))
+        .err()
+        .map(|error| error.code);
+
+        assert_eq!(refused, Some(ErrorCode::Other(TRY_AGAIN_ERROR_CODE)));
+        assert_eq!(resolved.load(Ordering::SeqCst), 0);
+        assert_eq!(frames.queued(), PAST_THE_LOAD_BUDGET);
     }
 }

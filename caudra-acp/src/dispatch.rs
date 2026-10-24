@@ -24,19 +24,19 @@ use crate::child_work::{
     SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session, unknown_task,
 };
 use crate::errors::{
-    INITIALIZE_FIRST, SHUTTING_DOWN, internal, invalid_params, invalid_request, params,
-    parse_params, request_cancelled, unknown_session,
+    INITIALIZE_FIRST, SHUTTING_DOWN, busy_starting, internal, invalid_params, invalid_request,
+    params, parse_params, request_cancelled, still_replaying, unknown_session,
 };
 use crate::lifecycle::{
     CloseContext, Closing, FailedRuntime, Reopen, StartContext, StartRequest, load_response,
     resume_response, spawn_close, spawn_start,
 };
 use crate::listing::list_sessions;
-use crate::outbound::{CANCEL_REQUEST_METHOD, Outbound};
+use crate::methods;
+use crate::outbound::{Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound};
 use crate::restore::replay_stored;
-use crate::server::{Server, SessionSlot};
+use crate::server::{Queued, Server, SessionSlot};
 use crate::session::SessionState;
-use crate::{locked, methods};
 
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -49,7 +49,7 @@ const SESSION_DELETE: &str = "session/delete";
 const SESSION_PROMPT: &str = "session/prompt";
 const SESSION_SET_MODE: &str = "session/set_mode";
 const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
-const SESSION_CANCEL: &str = "session/cancel";
+pub(crate) const SESSION_CANCEL: &str = "session/cancel";
 const SESSION_METHOD_PREFIX: &str = "session/";
 const VALUE_ID_EXPECTED: &str = "config option expects a value id";
 const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
@@ -58,6 +58,7 @@ const UNKNOWN_EFFORT: &str = "the session's model offers no effort level";
 const UNKNOWN_PERMISSION_MODE: &str = "unknown permission mode";
 const MODEL_NOT_ALLOWED: &str = "model is not allowed by policy";
 const RELATIVE_DIRECTORY: &str = "additionalDirectories entries must be absolute paths";
+pub(crate) const MAX_STARTS_IN_FLIGHT: usize = 64;
 
 /// The one field every session method shares, read before the rest so the
 /// session can be found, or waited for, first.
@@ -90,79 +91,95 @@ enum Target<'a> {
 }
 
 impl Server {
-    pub(crate) fn handle_message(&mut self, raw: Value) {
+    pub(crate) fn handle_message(&mut self, from: ConnectionId, raw: Value) {
         let id = raw.get("id").map(request_id);
         if raw.get("result").is_some() || raw.get("error").is_some() {
-            self.handle_response(&raw);
+            self.handle_response(from, &raw);
             return;
         }
+        let caller = id.map(|request| Caller {
+            connection: from,
+            request,
+        });
         let Some(method) = raw.get("method").and_then(Value::as_str).map(str::to_owned) else {
-            if let Some(id) = id {
-                self.outbound.respond(id, Err(AcpError::invalid_request()));
+            if let Some(caller) = caller {
+                self.respond(caller, Err(AcpError::invalid_request()));
             }
             return;
         };
-        match id {
-            Some(id) => self.handle_request(&method, id, raw),
-            None => self.handle_notification(&method, raw),
+        match caller {
+            Some(caller) => self.handle_request(&method, caller, raw),
+            None => self.handle_notification(from, &method, raw),
         }
     }
 
-    fn handle_request(&mut self, method: &str, id: RequestId, raw: Value) {
-        if method == INITIALIZE {
-            let result = self.initialize(&raw);
-            return self.outbound.respond(id, result);
+    fn handle_request(&mut self, method: &str, caller: Caller, raw: Value) {
+        if self.stopping {
+            return self.respond(caller, Err(internal(SHUTTING_DOWN)));
         }
-        if self.client.is_none() && method.starts_with(SESSION_METHOD_PREFIX) {
-            return self
-                .outbound
-                .respond(id, Err(invalid_request(INITIALIZE_FIRST)));
+        if method == INITIALIZE {
+            let result = self.initialize(caller.connection, &raw);
+            return self.respond(caller, result);
+        }
+        if self.client(caller.connection).is_none() && method.starts_with(SESSION_METHOD_PREFIX) {
+            return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
         }
         match method {
-            SESSION_NEW => self.new_session(id, &raw),
-            SESSION_LOAD => self.reopen_session(id, raw, Reopen::Load),
-            SESSION_RESUME => self.reopen_session(id, raw, Reopen::Resume),
-            SESSION_FORK => self.fork_session(id, raw),
+            SESSION_NEW => self.new_session(caller, &raw),
+            SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
+            SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
+            SESSION_FORK => self.fork_session(caller, raw),
             SESSION_LIST => {
                 let result = parse_params::<ListSessionsRequest>(&raw)
                     .and_then(|request| list_sessions(&self.storage, &request))
                     .map(AgentResponse::ListSessionsResponse);
-                self.outbound.respond(id, result);
+                self.respond(caller, result);
             }
-            SESSION_CLOSE => self.close_session(id, raw, Closing::Close),
-            SESSION_DELETE => self.close_session(id, raw, Closing::Delete),
+            SESSION_CLOSE => self.close_session(caller, raw, Closing::Close),
+            SESSION_DELETE => self.close_session(caller, raw, Closing::Delete),
             SESSION_PROMPT | SESSION_SET_MODE | SESSION_SET_CONFIG_OPTION => {
-                self.session_request(method, id, raw)
+                self.session_request(method, caller, raw)
             }
             SUBAGENT_CANCEL => {
                 let result = parse_params::<SubagentTarget>(&raw).and_then(|target| {
                     let outcome = self
-                        .active(&target.session_id)?
+                        .attached(&target.session_id, caller.connection)?
                         .cancel_subagent(&target.subagent_id)?;
                     ext_response(&outcome)
                 });
-                self.outbound.respond(id, result);
+                self.respond(caller, result);
             }
-            TASK_KILL => self.kill_task(id, &raw),
-            AUTHENTICATE => self.authenticate(id, &raw),
+            TASK_KILL => self.kill_task(caller, &raw),
+            AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => {
                 let result = ext_response(&self.model_catalog());
-                self.outbound.respond(id, result);
+                self.respond(caller, result);
             }
-            _ => self.outbound.respond(id, Err(AcpError::method_not_found())),
+            _ => self.respond(caller, Err(AcpError::method_not_found())),
         }
     }
 
-    fn initialize(&mut self, raw: &Value) -> Result<AgentResponse, AcpError> {
+    fn initialize(
+        &mut self,
+        connection: ConnectionId,
+        raw: &Value,
+    ) -> Result<AgentResponse, AcpError> {
         let request: InitializeRequest = parse_params(raw)?;
         let client = ClientProfile::from_initialize(&request);
         let catalog = serde_json::to_value(self.model_catalog()).map_err(|e| internal(&e))?;
         let response = methods::initialize_response(auth_method(client.terminal_auth), catalog);
-        self.client = Some(client);
+        if let Some(connection) = self.connections.get_mut(&connection) {
+            connection.outbound.renders(&client.ask_caps());
+            connection.client = Some(client);
+        }
         Ok(AgentResponse::InitializeResponse(response))
     }
 
-    fn new_session(&mut self, id: RequestId, raw: &Value) {
+    fn client(&self, connection: ConnectionId) -> Option<&ClientProfile> {
+        self.connections.get(&connection)?.client.as_ref()
+    }
+
+    fn new_session(&mut self, caller: Caller, raw: &Value) {
         let session = SessionRef::generate();
         let checked = parse_params::<NewSessionRequest>(raw).and_then(|request| {
             check_additional_directories(
@@ -173,14 +190,18 @@ impl Server {
             Ok(request)
         });
         match checked {
-            Ok(request) => self.start(id, session, StartRequest::New(request)),
-            Err(error) => self.outbound.respond(id, Err(error)),
+            Ok(request) => self.start(caller, session, StartRequest::New(request)),
+            Err(error) => self.respond(caller, Err(error)),
         }
     }
 
-    /// Loading a session this process already runs replays it again rather
-    /// than starting a second agent on it; resuming one just reports it.
-    fn reopen_session(&mut self, id: RequestId, raw: Value, how: Reopen) {
+    /// Opening a session this process already runs attaches the caller to it
+    /// rather than starting a second agent on it: loading replays it first,
+    /// resuming just reports it. A caller with more of its earlier replays
+    /// left to read than its budget is asked to try again later instead; a
+    /// load of a stored session is asked so by counting against that budget
+    /// from here, without reading storage on this loop.
+    fn reopen_session(&mut self, caller: Caller, raw: Value, how: Reopen) {
         let parsed = match how {
             Reopen::Load => parse_params::<LoadSessionRequest>(&raw).map(|request| {
                 (
@@ -205,41 +226,68 @@ impl Server {
         });
         let (sid, cwd, mcp_servers) = match checked {
             Ok(checked) => checked,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
-        let result = match target(&mut self.sessions, &self.failed, &sid, raw) {
+        let queued = Queued {
+            from: caller.connection,
+            message: raw,
+        };
+        let result = match target(&mut self.sessions, &self.failed, &sid, queued) {
             Ok(Target::Queued) => return,
             Ok(Target::Active(state)) => {
+                let Some(connection) = self.connections.get(&caller.connection) else {
+                    return;
+                };
+                let connection = &connection.outbound;
                 let result = match how {
-                    Reopen::Load => replay_active(state, &self.outbound, &self.model_specs, &cwd),
-                    Reopen::Resume => Ok(resume_response(state, &self.model_specs)),
+                    _ if connection.behind_on_replays() => Err(still_replaying()),
+                    Reopen::Load => replay_active(state, connection, &self.model_specs, &cwd),
+                    Reopen::Resume => {
+                        state.outbound.join(connection);
+                        Ok(resume_response(state, &self.model_specs))
+                    }
                 };
                 let reopened = result.is_ok();
-                self.outbound.respond(id, result);
+                connection.respond(caller.request, result);
                 if reopened {
-                    state.reannounce_commands(&self.outbound);
+                    state.reannounce_commands(connection);
                 }
                 return;
             }
             Ok(Target::Stored(session)) => {
-                let request = StartRequest::Reopen {
-                    how,
-                    cwd,
-                    mcp_servers,
+                let Some(connection) = self.connections.get(&caller.connection) else {
+                    return;
                 };
-                return self.start(id, session, request);
+                let connection = &connection.outbound;
+                let request = match how {
+                    Reopen::Load => {
+                        let Some(replay) = connection.reserve_load() else {
+                            return self.respond(caller, Err(still_replaying()));
+                        };
+                        StartRequest::Load {
+                            cwd,
+                            mcp_servers,
+                            replay,
+                        }
+                    }
+                    Reopen::Resume if connection.behind_on_replays() => {
+                        return self.respond(caller, Err(still_replaying()));
+                    }
+                    Reopen::Resume => StartRequest::Resume { cwd, mcp_servers },
+                };
+                return self.start(caller, session, request);
             }
             Err(error) => Err(error),
         };
-        self.outbound.respond(id, result);
+        self.respond(caller, result);
     }
 
     /// A fork of a session this process runs carries its live permission
     /// mode; a stored one carries the mode it saved.
-    fn fork_session(&mut self, id: RequestId, raw: Value) {
+    fn fork_session(&mut self, caller: Caller, raw: Value) {
         let request: ForkSessionRequest = match parse_params(&raw) {
             Ok(request) => request,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
         let fork = SessionRef::generate();
         if let Err(error) = check_additional_directories(
@@ -247,46 +295,66 @@ impl Server {
             &request.cwd,
             &request.additional_directories,
         ) {
-            return self.outbound.respond(id, Err(error));
+            return self.respond(caller, Err(error));
         }
-        let (source, permission_mode) =
-            match target(&mut self.sessions, &self.failed, &request.session_id, raw) {
-                Ok(Target::Queued) => return,
-                Ok(Target::Active(state)) => (
-                    state.handle.session_id.clone(),
-                    Some(state.handle.permissions.mode()),
-                ),
-                Ok(Target::Stored(source)) => (source, None),
-                Err(error) => return self.outbound.respond(id, Err(error)),
-            };
+        let queued = Queued {
+            from: caller.connection,
+            message: raw,
+        };
+        let (source, permission_mode) = match target(
+            &mut self.sessions,
+            &self.failed,
+            &request.session_id,
+            queued,
+        ) {
+            Ok(Target::Queued) => return,
+            Ok(Target::Active(state)) => (
+                state.handle.session_id.clone(),
+                Some(state.handle.permissions.mode()),
+            ),
+            Ok(Target::Stored(source)) => (source, None),
+            Err(error) => return self.respond(caller, Err(error)),
+        };
         let start = StartRequest::Fork {
             source,
             request,
             permission_mode,
         };
-        self.start(id, fork, start);
+        self.start(caller, fork, start);
     }
 
     /// Closing cancels any turn and answers its prompt before the response;
-    /// deleting closes first, then removes the stored session.
-    fn close_session(&mut self, id: RequestId, raw: Value, closing: Closing) {
+    /// deleting closes first, then removes the stored session. A session the
+    /// server runs is closed or deleted only by a connection attached to it.
+    fn close_session(&mut self, caller: Caller, raw: Value, closing: Closing) {
         let sid = match closing {
             Closing::Close => parse_params::<CloseSessionRequest>(&raw).map(|r| r.session_id),
             Closing::Delete => parse_params::<DeleteSessionRequest>(&raw).map(|r| r.session_id),
         };
         let sid = match sid {
             Ok(sid) => sid,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Some(connection) = self.reach(caller.connection).cloned() else {
+            return;
         };
         let Some(events) = self.events.upgrade() else {
-            return self.outbound.respond(id, Err(internal(SHUTTING_DOWN)));
+            return connection.respond(caller.request, Err(internal(SHUTTING_DOWN)));
         };
-        let session = match target(&mut self.sessions, &self.failed, &sid, raw) {
+        let queued = Queued {
+            from: caller.connection,
+            message: raw,
+        };
+        let session = match target(&mut self.sessions, &self.failed, &sid, queued) {
             Ok(Target::Queued) => return,
-            Ok(Target::Active(state)) => state.handle.session_id.clone(),
+            Ok(Target::Active(state)) if state.outbound.attached(caller.connection) => {
+                state.handle.session_id.clone()
+            }
             Ok(Target::Stored(session)) if matches!(closing, Closing::Delete) => session,
-            Ok(Target::Stored(_)) => return self.outbound.respond(id, Err(unknown_session(&sid))),
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Ok(Target::Active(_) | Target::Stored(_)) => {
+                return connection.respond(caller.request, Err(unknown_session(&sid)));
+            }
+            Err(error) => return connection.respond(caller.request, Err(error)),
         };
         let closing_slot = SessionSlot::Closing(Vec::new());
         let state = match self
@@ -297,29 +365,42 @@ impl Server {
             _ => None,
         };
         let ctx = CloseContext {
-            outbound: self.outbound.clone(),
+            connection,
             storage: self.storage.clone(),
             events,
         };
-        spawn_close(ctx, id, session, state, closing);
+        spawn_close(ctx, caller.request, session, state, closing);
     }
 
-    fn start(&mut self, id: RequestId, session: SessionRef, request: StartRequest) {
-        let Some(ctx) = self.start_context() else {
-            return self.outbound.respond(id, Err(internal(SHUTTING_DOWN)));
+    /// Each start holds a thread until it settles, so past
+    /// [`MAX_STARTS_IN_FLIGHT`] the caller is asked to try again instead.
+    fn start(&mut self, caller: Caller, session: SessionRef, request: StartRequest) {
+        let starting = self
+            .sessions
+            .values()
+            .filter(|slot| matches!(slot, SessionSlot::Starting(_)))
+            .count();
+        if starting >= MAX_STARTS_IN_FLIGHT {
+            return self.respond(caller, Err(busy_starting()));
+        }
+        let Some(ctx) = self.start_context(caller.connection) else {
+            return self.respond(caller, Err(internal(SHUTTING_DOWN)));
         };
         self.sessions.insert(
             SessionId::from(session.to_string()),
             SessionSlot::Starting(Vec::new()),
         );
-        spawn_start(ctx, id, session, request);
+        spawn_start(ctx, caller, session, request);
     }
 
-    fn start_context(&self) -> Option<StartContext> {
+    /// The session takes the profile of the connection that opens it, and
+    /// keeps it whoever attaches later.
+    fn start_context(&self, connection: ConnectionId) -> Option<StartContext> {
+        let connection = self.connections.get(&connection)?;
         Some(StartContext {
             params: Arc::clone(&self.params),
-            client: self.client.clone()?,
-            outbound: self.outbound.clone(),
+            client: connection.client.clone()?,
+            connection: connection.outbound.clone(),
             storage: self.storage.clone(),
             model_specs: self.model_specs.clone(),
             default_model: self.default_model.clone(),
@@ -327,41 +408,43 @@ impl Server {
         })
     }
 
-    fn session_request(&mut self, method: &str, id: RequestId, raw: Value) {
+    fn session_request(&mut self, method: &str, caller: Caller, raw: Value) {
         let sid = match session_scope(&raw) {
             Ok(sid) => sid,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
         let state = match self.sessions.get_mut(&sid) {
-            Some(SessionSlot::Active(state)) => state,
+            Some(SessionSlot::Active(state)) if state.outbound.attached(caller.connection) => state,
             Some(SessionSlot::Starting(queued) | SessionSlot::Closing(queued)) => {
-                return queued.push(raw);
+                return queued.push(Queued {
+                    from: caller.connection,
+                    message: raw,
+                });
             }
-            None => {
+            _ => {
                 let error = self.missing_session(&sid);
-                return self.outbound.respond(id, Err(error));
+                return self.respond(caller, Err(error));
             }
         };
         let result = match method {
             SESSION_PROMPT => {
                 let prompted = parse_params::<PromptRequest>(&raw)
-                    .and_then(|request| state.prompt(id.clone(), &request));
+                    .and_then(|request| state.prompt(caller.clone(), &request));
                 match prompted {
                     Ok(()) => return,
                     Err(error) => Err(error),
                 }
             }
-            SESSION_SET_MODE => set_mode(state, &self.outbound, &self.model_specs, &raw),
+            SESSION_SET_MODE => set_mode(state, &self.model_specs, &raw),
             _ => {
                 let settings = ConfigContext {
-                    outbound: &self.outbound,
                     policy: &self.params.model_policy,
                     model_specs: &self.model_specs,
                 };
                 set_config(state, &settings, &raw)
             }
         };
-        self.outbound.respond(id, result);
+        self.respond(caller, result);
     }
 
     fn active(&self, sid: &SessionId) -> Result<&SessionState, AcpError> {
@@ -371,24 +454,37 @@ impl Server {
         }
     }
 
+    /// The session `sid` names, to a connection attached to it; to any other
+    /// it is as unknown as a session nobody runs.
+    fn attached(
+        &self,
+        sid: &SessionId,
+        connection: ConnectionId,
+    ) -> Result<&SessionState, AcpError> {
+        self.active(sid)
+            .ok()
+            .filter(|state| state.outbound.attached(connection))
+            .ok_or_else(|| self.missing_session(sid))
+    }
+
     /// Stops a running background shell; the answer waits until the task
     /// runtime recorded the stop. One that already ended is answered with
     /// the state it ended in.
-    fn kill_task(&self, id: RequestId, raw: &Value) {
+    fn kill_task(&self, caller: Caller, raw: &Value) {
         let target = match parse_params::<TaskTarget>(raw) {
             Ok(target) => target,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
-        let background = match self.active(&target.session_id) {
+        let background = match self.attached(&target.session_id, caller.connection) {
             Ok(state) => state.handle.background.clone(),
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
         let Some(background) = background else {
-            return self
-                .outbound
-                .respond(id, Err(unknown_task(&target.task_id)));
+            return self.respond(caller, Err(unknown_task(&target.task_id)));
         };
-        let outbound = self.outbound.clone();
+        let Some(outbound) = self.reach(caller.connection).cloned() else {
+            return;
+        };
         smol::spawn(async move {
             let card = background.status_async(&target.task_id).await.ok();
             let outcome = match shell_stop(card, &target.task_id) {
@@ -400,7 +496,10 @@ impl Server {
                     .map_err(|error| internal(&error)),
                 Err(error) => Err(error),
             };
-            outbound.respond(id, outcome.and_then(|outcome| ext_response(&outcome)));
+            outbound.respond(
+                caller.request,
+                outcome.and_then(|outcome| ext_response(&outcome)),
+            );
         })
         .detach();
     }
@@ -412,34 +511,37 @@ impl Server {
         }
     }
 
-    fn handle_notification(&mut self, method: &str, raw: Value) {
+    fn handle_notification(&mut self, from: ConnectionId, method: &str, raw: Value) {
         match method {
-            SESSION_CANCEL => self.cancel_session(raw),
-            CANCEL_REQUEST_METHOD => self.cancel_request(&raw),
+            SESSION_CANCEL => self.cancel_session(from, raw),
+            CANCEL_REQUEST_METHOD => self.cancel_request(from, &raw),
             _ => debug!(method, "unknown notification"),
         }
     }
 
-    fn cancel_session(&mut self, raw: Value) {
+    fn cancel_session(&mut self, from: ConnectionId, raw: Value) {
         let Ok(sid) = session_scope(&raw) else {
             debug!("session/cancel without a session id");
             return;
         };
         match self.sessions.get_mut(&sid) {
-            Some(SessionSlot::Active(state)) => state.cancel(&self.outbound),
-            Some(SessionSlot::Starting(queued)) => queued.push(raw),
+            Some(SessionSlot::Active(state)) if state.outbound.attached(from) => state.cancel(),
+            Some(SessionSlot::Active(_)) => {
+                debug!(session = %sid, connection = %from, "session/cancel from a detached connection");
+            }
+            Some(SessionSlot::Starting(queued)) => queued.push(Queued { from, message: raw }),
             Some(SessionSlot::Closing(_)) => debug!(session = %sid, "session/cancel while closing"),
-            None => self.cancel_child_session(&sid),
+            None => self.cancel_child_session(from, &sid),
         }
     }
 
     /// A standard-tier client cancels a subagent by its child session id.
-    fn cancel_child_session(&self, child: &SessionId) {
+    fn cancel_child_session(&self, from: ConnectionId, child: &SessionId) {
         let Some((parent, subagent)) = split_child_session(child) else {
             return debug!(session = %child, "session/cancel for an unknown session");
         };
         match self
-            .active(&parent)
+            .attached(&parent, from)
             .map(|state| state.cancel_subagent(subagent))
         {
             Ok(Ok(StopOutcome::Stopped)) => {}
@@ -456,7 +558,7 @@ impl Server {
     /// A prompt a session owes is cancelled as `session/cancel` cancels its
     /// session. A request still queued behind a starting or closing session
     /// is dropped and answered cancelled; one already running finishes.
-    fn cancel_request(&mut self, raw: &Value) {
+    fn cancel_request(&mut self, from: ConnectionId, raw: &Value) {
         let Ok(CancelRequestNotification {
             request_id: cancelled,
             ..
@@ -465,56 +567,63 @@ impl Server {
             debug!("$/cancel_request without a request id");
             return;
         };
+        let caller = Caller {
+            connection: from,
+            request: cancelled,
+        };
         for slot in self.sessions.values_mut() {
             match slot {
-                SessionSlot::Active(state) if state.owes(&cancelled) => {
-                    return state.cancel(&self.outbound);
-                }
+                SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
                 SessionSlot::Active(_) => {}
                 SessionSlot::Starting(queued) | SessionSlot::Closing(queued) => {
                     let before = queued.len();
-                    queued.retain(|message| {
-                        message.get("id").map(request_id).as_ref() != Some(&cancelled)
+                    queued.retain(|queued| {
+                        queued.from != from
+                            || queued.message.get("id").map(request_id).as_ref()
+                                != Some(&caller.request)
                     });
                     if queued.len() != before {
-                        return self.outbound.respond(cancelled, Err(request_cancelled()));
+                        return self.respond(caller, Err(request_cancelled()));
                     }
                 }
             }
         }
         debug!(
-            request_id = ?cancelled,
+            request_id = ?caller.request,
             "$/cancel_request names no request that can still be cancelled"
         );
     }
 
     /// Outgoing ids are unique across sessions, so the one that asked is the
-    /// one still waiting on this id.
-    pub(crate) fn handle_response(&self, raw: &Value) {
+    /// one still waiting on this id. The first connection to answer settles
+    /// it; a later answer from another changes nothing.
+    pub(crate) fn handle_response(&self, from: ConnectionId, raw: &Value) {
         let Some(id) = raw.get("id").and_then(Value::as_i64) else {
             return;
         };
-        let waiting = self.sessions.values().find_map(|slot| match slot {
-            SessionSlot::Active(state) => locked(&state.pending)
-                .asks
-                .remove(&id)
-                .map(|kind| (state, kind)),
-            SessionSlot::Starting(_) | SessionSlot::Closing(_) => None,
-        });
-        match waiting {
-            Some((state, kind)) => settle(state, kind, raw),
-            None => warn!(id, "response for an unknown request id"),
+        for slot in self.sessions.values() {
+            let SessionSlot::Active(state) = slot else {
+                continue;
+            };
+            match state.outbound.answer(&state.pending, id, from) {
+                Answer::First(kind) => return settle(state, kind, raw),
+                Answer::Late => {
+                    return debug!(id, connection = %from, "another connection answered first");
+                }
+                Answer::NotAsked => {}
+            }
         }
+        warn!(id, "response for an unknown request id");
     }
 }
 
-/// Finds the session `sid` names, queueing `raw` behind one that is still
+/// Finds the session `sid` names, queueing `queued` behind one that is still
 /// starting or closing.
 fn target<'a>(
     sessions: &'a mut HashMap<SessionId, SessionSlot>,
     failed: &HashMap<SessionId, FailedRuntime>,
     sid: &SessionId,
-    raw: Value,
+    queued: Queued,
 ) -> Result<Target<'a>, AcpError> {
     let Ok(session) = sid.0.parse::<SessionRef>() else {
         return Err(AcpError::resource_not_found(Some(sid.0.to_string())));
@@ -524,8 +633,8 @@ fn target<'a>(
         return Err(failure.refusal());
     }
     match sessions.get_mut(&sid) {
-        Some(SessionSlot::Starting(queued) | SessionSlot::Closing(queued)) => {
-            queued.push(raw);
+        Some(SessionSlot::Starting(waiting) | SessionSlot::Closing(waiting)) => {
+            waiting.push(queued);
             Ok(Target::Queued)
         }
         Some(SessionSlot::Active(state)) => Ok(Target::Active(state)),
@@ -579,32 +688,29 @@ fn check_additional_directories(
 
 fn replay_active(
     state: &mut SessionState,
-    outbound: &Outbound,
+    connection: &Outbound,
     model_specs: &[String],
     request_cwd: &Path,
 ) -> Result<AgentResponse, AcpError> {
-    let updates = replay_stored(
-        &state.runtime.registry,
-        &state.handle.state_dir,
-        state.handle.session_id.id(),
-        request_cwd,
-    )?;
-    let sid = state.id();
-    for update in updates {
-        outbound.session_update(&sid, update);
-    }
+    state.outbound.attach(connection, &state.id(), || {
+        replay_stored(
+            &state.runtime.registry,
+            &state.handle.state_dir,
+            state.handle.session_id.id(),
+            request_cwd,
+        )
+    })?;
     Ok(load_response(state, model_specs))
 }
 
 fn set_mode(
     state: &mut SessionState,
-    outbound: &Outbound,
     model_specs: &[String],
     raw: &Value,
 ) -> Result<AgentResponse, AcpError> {
     let request: SetSessionModeRequest = parse_params(raw)?;
-    state.set_mode(&request.mode_id.0, outbound)?;
-    state.announce_options(outbound, model_specs);
+    state.set_mode(&request.mode_id.0)?;
+    state.announce_options(model_specs);
     Ok(AgentResponse::SetSessionModeResponse(
         SetSessionModeResponse::new(),
     ))
@@ -612,7 +718,6 @@ fn set_mode(
 
 /// What applying a config option needs from the server.
 struct ConfigContext<'a> {
-    outbound: &'a Outbound,
     policy: &'a ModelPolicy,
     model_specs: &'a [String],
 }
@@ -640,7 +745,7 @@ fn set_config(
             state.thinking = methods::effort_choice(&state.model, level)
                 .ok_or_else(|| invalid_params(&format!("{UNKNOWN_EFFORT}: {level}")))?;
         }
-        methods::MODE_CONFIG_ID => state.set_mode(value_id(value)?, settings.outbound)?,
+        methods::MODE_CONFIG_ID => state.set_mode(value_id(value)?)?,
         methods::PERMISSIONS_CONFIG_ID => {
             let id = value_id(value)?;
             let mode = methods::permission_mode(id)
@@ -658,7 +763,7 @@ fn set_config(
             )));
         }
     }
-    let options = state.announce_options(settings.outbound, settings.model_specs);
+    let options = state.announce_options(settings.model_specs);
     Ok(AgentResponse::SetSessionConfigOptionResponse(
         SetSessionConfigOptionResponse::new(options),
     ))
@@ -674,9 +779,12 @@ fn value_id(value: &SessionConfigOptionValue) -> Result<&str, AcpError> {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs::File;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
 
     use agent_client_protocol_schema::v1::ErrorCode;
-    use caudra_agent::headless::PendingInputs;
+    use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::tools::PermissionScopes;
@@ -690,28 +798,31 @@ mod tests {
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
     use caudra_providers::{Message, TokenUsage};
     use caudra_storage::id::CaudraId;
-    use caudra_storage::sessions::Session;
+    use caudra_storage::sessions::{SESSIONS_DB_LOCK_FILE, Session};
     use flume::Receiver;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
-    use crate::AcpRuntimeGuard;
     use crate::asks::{McpElicitor, McpElicitors, resolve_presented_permission};
     use crate::errors::{
-        DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED, UNKNOWN_SESSION,
+        DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED, TRY_AGAIN_ERROR_CODE,
+        UNKNOWN_SESSION,
     };
-    use crate::lifecycle::{StartOutcome, close_session};
-    use crate::outbound::{AskKind, Written};
+    use crate::lifecycle::{StartOutcome, StartStep, close_session};
+    use crate::mcp_servers::REMOTE_SESSION_SERVERS;
+    use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES};
     use crate::test_support::{
-        ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, FAST_SPEC, LEVELS,
-        LOGIN_MISSING, MCP_FIELD, MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PLAN_FILE, PROMPT_ID,
-        SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, allow_once,
+        ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
+        FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
+        MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PLAN_FILE, PROMPT_ID, RefusingGuard,
+        SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, allow_once, caller,
         effort_model, history_items, mcp_form, no_server, owed, owed_request, permission_manager,
         selected_permission, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
+    use crate::{AcpRuntime, AcpRuntimeGuard, locked};
 
     const MCP_SERVER: &str = "deploys";
     const MCP_ANSWER: &str = "main";
@@ -719,7 +830,6 @@ mod tests {
     const ANSWER_CHANNEL_CLEAR: &str =
         "an MCP answer must never reach the session's answer channel";
     const PROMPT_TEXT: &str = "rename foo to bar";
-    const GUARD_REFUSED: &str = "plugin host would not stop";
     const PROJECT: &str = "/project";
     const STEER_TEXT: &str = "rename baz too";
     const STEER_PROMPT_ID: &str = "steer-prompt";
@@ -727,6 +837,8 @@ mod tests {
     const MAX_TOKENS: &str = "max_tokens";
     const END_MARKER: &str = "end of events";
     const ANSWERED_ONCE: &str = "a prompt is answered exactly once";
+    const MCP_COMMAND: &str = "deploys-mcp";
+    const REMOTE_PLATFORM: &str = "linux";
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -904,7 +1016,7 @@ mod tests {
             assert!(first.await);
             assert!(second.await);
             assert!(test.answers.is_empty());
-            let cancelled = test.frames.recv_async().await.unwrap().message;
+            let cancelled = test.frames.recv_async().await.unwrap().message();
             assert_eq!(cancelled["method"], "$/cancel_request");
             assert_eq!(cancelled["params"]["requestId"], UNKNOWN_ID);
             test.server.handle_response(&allow_once(UNKNOWN_ID));
@@ -986,11 +1098,9 @@ mod tests {
     /// pump answers prompts the way a live session does.
     fn pumped(test: &TestServer) -> flume::Sender<Envelope> {
         let (event_tx, events) = flume::unbounded();
-        let mut pump = test
-            .session()
-            .event_pump(test.server.outbound.clone(), no_server(), None);
+        let mut pump = test.session().event_pump(no_server(), None);
         pump.events = events;
-        pump.spawn(Written::settled());
+        pump.spawn();
         event_tx
     }
 
@@ -1022,7 +1132,7 @@ mod tests {
 
         assert_eq!(stops.try_recv(), Ok(()), "the agent is stopped");
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
-        let answered = test.frames.recv().unwrap().message;
+        let answered = test.frames.recv().unwrap().message();
         assert_eq!(answered["id"], PROMPT_ID);
         assert_eq!(answered["result"]["stopReason"], CANCELLED);
         assert_eq!(owed_request(&test.session().pending), None);
@@ -1031,7 +1141,7 @@ mod tests {
                 text: END_MARKER.into(),
             }))
             .unwrap();
-        let next = test.frames.recv().unwrap().message;
+        let next = test.frames.recv().unwrap().message();
         assert_eq!(
             next["params"]["update"]["content"]["text"], END_MARKER,
             "{ANSWERED_ONCE}"
@@ -1055,8 +1165,8 @@ mod tests {
             .frames
             .drain()
             .map(|frame| {
-                assert_eq!(frame.message["method"], CANCEL_REQUEST_METHOD);
-                frame.message["params"]["requestId"].as_i64().unwrap()
+                assert_eq!(frame.message()["method"], CANCEL_REQUEST_METHOD);
+                frame.message()["params"]["requestId"].as_i64().unwrap()
             })
             .collect();
         withdrawn.sort_unstable();
@@ -1126,7 +1236,7 @@ mod tests {
 
     fn answers(test: &TestServer, count: usize) -> Vec<Value> {
         (0..count)
-            .map(|_| test.frames.recv().unwrap().message)
+            .map(|_| test.frames.recv().unwrap().message())
             .collect()
     }
 
@@ -1254,7 +1364,7 @@ mod tests {
     fn mcp_elicitor(test: &TestServer) -> McpElicitor {
         McpElicitor::new(
             McpElicitors {
-                outbound: test.server.outbound.clone(),
+                outbound: test.session().outbound.clone(),
                 pending: Arc::clone(&test.session().pending),
                 form: true,
                 url: false,
@@ -1272,7 +1382,7 @@ mod tests {
         let (response, ()) = smol::block_on(smol::future::zip(
             elicitor.elicit(MCP_SERVER, mcp_form()),
             async {
-                let sent = test.frames.recv_async().await.unwrap().message;
+                let sent = test.frames.recv_async().await.unwrap().message();
                 assert_eq!(sent["method"], ELICITATION_METHOD);
                 assert_eq!(sent["params"]["message"], MCP_MESSAGE);
                 assert_eq!(sent["params"]["toolCallId"], MCP_TOOL_CALL);
@@ -1374,7 +1484,7 @@ mod tests {
     #[test_case(prompt(PROMPT_ID, &SessionId::from(UNKNOWN_SESSION)) ; "prompt")]
     fn session_methods_wait_for_initialize(message: Value) {
         let mut test = TestServer::initialized();
-        test.server.client = None;
+        *test.server.client() = None;
         test.server.handle_message(message);
         assert_eq!(
             error_of(&test.next_message()),
@@ -1387,11 +1497,11 @@ mod tests {
     #[test_case(json!({"protocolVersion": 1}) => None ; "well_formed")]
     fn initialize_checks_its_params(params: Value) -> Option<i64> {
         let mut test = TestServer::initialized();
-        test.server.client = None;
+        *test.server.client() = None;
         test.server
             .handle_message(request(PROMPT_ID, INITIALIZE, params));
         let answer = test.next_message();
-        assert_eq!(answer["error"].is_null(), test.server.client.is_some());
+        assert_eq!(answer["error"].is_null(), test.server.client().is_some());
         answer["error"]["code"].as_i64()
     }
 
@@ -1407,7 +1517,7 @@ mod tests {
         assert!(test.frames.is_empty(), "the prompt waits for the start");
 
         test.server.settle_start(StartOutcome {
-            request_id: RequestId::Number(PROMPT_ID),
+            caller: caller(PROMPT_ID),
             session: sid,
             result: Err(AcpError::internal_error()),
             failure: None,
@@ -1458,10 +1568,14 @@ mod tests {
     }
 
     fn store_history(sid: CaudraId) {
+        store_prompt(sid, PROMPT_TEXT);
+    }
+
+    fn store_prompt(sid: CaudraId, text: &str) {
         let mut stored: Session<HistoryItem, TokenUsage, ToolOutput> =
             Session::new(crate::test_support::SELECTED_SPEC, PROJECT);
         stored.id = sid;
-        stored.replace_messages(history_items(&[Message::user(PROMPT_TEXT.into())]));
+        stored.replace_messages(history_items(&[Message::user(text.into())]));
         stored.save(&state_dir()).unwrap();
     }
 
@@ -1527,6 +1641,53 @@ mod tests {
         assert!(caudra_agent::open_stored_session(id, &state_dir()).is_err());
     }
 
+    /// A session the server runs is closed or deleted only by a connection
+    /// attached to it; to any other it is as unknown as one nobody runs.
+    #[test_case(SESSION_CLOSE ; "close")]
+    #[test_case(SESSION_DELETE ; "delete")]
+    fn a_connection_not_attached_closes_no_running_session(method: &str) {
+        let mut test = TestServer::with_session();
+        let (stranger, frames) = test.connect();
+
+        Server::handle_message(
+            &mut test.server,
+            stranger,
+            close(CLOSE_ID, method, &test.sid),
+        );
+
+        let errors: Vec<Value> = frames
+            .drain()
+            .map(|frame| frame.message()["error"].clone())
+            .collect();
+        assert_eq!(
+            errors,
+            [serde_json::to_value(unknown_session(&test.sid)).unwrap()]
+        );
+        assert!(matches!(
+            test.server.sessions.get(&test.sid),
+            Some(SessionSlot::Active(_))
+        ));
+    }
+
+    /// The prompt is echoed only where another connection could see it.
+    #[test_case(false ; "alone")]
+    #[test_case(true ; "beside_another_connection")]
+    fn a_prompt_no_other_connection_could_see_is_not_echoed(beside: bool) {
+        let mut test = TestServer::with_session();
+        let (input_tx, _inputs) = flume::unbounded();
+        test.session_mut().handle.input_tx = input_tx;
+        if beside {
+            let (other, _) = test.connect();
+            let connection = test.server.reach(other).unwrap().clone();
+            test.session().outbound.join(&connection);
+        }
+
+        test.server.handle_message(prompt(PROMPT_ID, &test.sid));
+
+        let pending = locked(&test.session().pending);
+        assert_eq!(!pending.prompt.as_ref().unwrap().echo.is_empty(), beside);
+    }
+
     #[test]
     fn resuming_a_live_session_reports_it_without_replay() {
         let mut test = TestServer::with_session();
@@ -1552,6 +1713,270 @@ mod tests {
         );
         assert!(test.frames.is_empty(), "resume replays nothing");
         assert_eq!(test.server.sessions.len(), 1);
+    }
+
+    const STORED_PROMPT_BYTES: usize = 64 * 1024;
+    /// Holds one replay of a [`STORED_PROMPT_BYTES`] prompt, not two.
+    const REPLAY_BUDGET: usize = 3 * STORED_PROMPT_BYTES / 2;
+    const RELOAD_IDS: [i64; 2] = [31, 32];
+    const REFUSED_ID: i64 = 33;
+    const MALFORMED_ID: i64 = 34;
+    const ADMITTED_ID: i64 = 35;
+    const NO_RUNTIME: &str = "this test resolves no runtime";
+
+    /// A connection with more of its replays left to read than its budget
+    /// is asked to try again rather than sent the conversation once more,
+    /// so a client that stopped reading piles up no more than that. A
+    /// request it could never retry is told what is wrong with it instead.
+    #[test_case(SESSION_LOAD ; "load")]
+    #[test_case(SESSION_RESUME ; "resume")]
+    fn a_connection_behind_on_its_replays_is_asked_to_try_again(method: &str) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let stored = "x".repeat(STORED_PROMPT_BYTES);
+        store_prompt(test.session().handle.session_id.id(), &stored);
+        let (stalled, frames) = test.connect_within(REPLAY_BUDGET);
+
+        for id in RELOAD_IDS {
+            Server::handle_message(&mut test.server, stalled, load(id, &sid));
+        }
+        let again = request(
+            REFUSED_ID,
+            method,
+            json!({"sessionId": sid, "cwd": PROJECT, "mcpServers": []}),
+        );
+        Server::handle_message(&mut test.server, stalled, again);
+        let malformed = request(MALFORMED_ID, method, json!({"cwd": PROJECT}));
+        Server::handle_message(&mut test.server, stalled, malformed);
+
+        let sent: Vec<Value> = frames.drain().map(|frame| frame.message()).collect();
+        let answers: Vec<(i64, Value)> = sent
+            .iter()
+            .filter_map(|message| Some((message["id"].as_i64()?, message["error"]["code"].clone())))
+            .collect();
+        let refused = json!(TRY_AGAIN_ERROR_CODE);
+        let invalid = json!(i32::from(ErrorCode::InvalidParams));
+        assert_eq!(
+            answers,
+            [
+                (RELOAD_IDS[0], Value::Null),
+                (RELOAD_IDS[1], Value::Null),
+                (REFUSED_ID, refused),
+                (MALFORMED_ID, invalid)
+            ]
+        );
+        let replays = sent
+            .iter()
+            .filter(|message| message["params"]["update"]["content"]["text"] == stored)
+            .count();
+        assert_eq!(replays, RELOAD_IDS.len());
+    }
+
+    fn answered(frames: &Receiver<Frame>) -> Vec<(i64, Value)> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter_map(|message| Some((message["id"].as_i64()?, message["error"]["code"].clone())))
+            .collect()
+    }
+
+    fn stored_sid(id: CaudraId) -> SessionId {
+        SessionId::from(SessionRef::from(id).to_string())
+    }
+
+    /// A load is counted as what its conversation holds as stored before it
+    /// reads it: while one whose conversation passes its connection's budget
+    /// waits to read it, the next is asked to try again at its admission,
+    /// opening no storage, and once the first fails to start the connection
+    /// counts nothing.
+    #[test]
+    fn a_load_counts_its_stored_conversation_before_reading_it_until_its_start_fails() {
+        let mut test = TestServer::signed_out();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let held = HeldStarts::hold(params, |_, step| step == StartStep::ReadingHistory);
+        let [past, next] = [CaudraId::generate(), CaudraId::generate()];
+        store_prompt(past, &"x".repeat(LOAD_ADMITTED_BYTES));
+        store_prompt(next, PROMPT_TEXT);
+        let (stalled, frames) = test.connect_within(LOAD_ADMITTED_BYTES);
+        let counted = test.server.reach(stalled).unwrap().clone();
+
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            load(RELOAD_IDS[0], &stored_sid(past)),
+        );
+        let reading = held.next();
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            load(REFUSED_ID, &stored_sid(next)),
+        );
+        assert_eq!(
+            answered(&frames),
+            [(REFUSED_ID, json!(TRY_AGAIN_ERROR_CODE))]
+        );
+        assert_eq!(held.sized(), 1, "the refused load opened no storage");
+        drop(reading);
+        test.settle_next();
+
+        assert_eq!(
+            answered(&frames),
+            [(RELOAD_IDS[0], json!(i32::from(ErrorCode::AuthRequired)))]
+        );
+        assert_eq!(held.reads(), 1, "the refused load read nothing");
+        assert_eq!(counted.replays_counted(), 0);
+    }
+
+    /// A load admitted beside one whose stored conversation then fills its
+    /// connection's budget is asked to try again once it reads its own
+    /// stored size, without reading its conversation.
+    #[test]
+    fn a_load_its_connection_has_no_room_for_once_sized_is_refused_unread() {
+        let mut test = TestServer::signed_out();
+        let [past, next] = [CaudraId::generate(), CaudraId::generate()];
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let held = HeldStarts::hold(params, move |id, step| {
+            step == StartStep::SizingStored || (id == past && step == StartStep::ReadingHistory)
+        });
+        store_prompt(past, &"x".repeat(LOAD_ADMITTED_BYTES));
+        store_prompt(next, PROMPT_TEXT);
+        let (stalled, frames) = test.connect_within(LOAD_ADMITTED_BYTES);
+        let counted = test.server.reach(stalled).unwrap().clone();
+
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            load(RELOAD_IDS[0], &stored_sid(past)),
+        );
+        let sizing_past = held.next();
+        Server::handle_message(
+            &mut test.server,
+            stalled,
+            load(REFUSED_ID, &stored_sid(next)),
+        );
+        let sizing_next = held.next();
+        drop(sizing_past);
+        let reading_past = held.next();
+        drop(sizing_next);
+        test.settle_next();
+        assert_eq!(
+            answered(&frames),
+            [(REFUSED_ID, json!(TRY_AGAIN_ERROR_CODE))]
+        );
+        assert_eq!(held.reads(), 1, "the refused load read nothing");
+        drop(reading_past);
+        test.settle_next();
+
+        assert_eq!(
+            answered(&frames),
+            [(RELOAD_IDS[0], json!(i32::from(ErrorCode::AuthRequired)))]
+        );
+        assert_eq!(counted.replays_counted(), 0);
+    }
+
+    /// A connection whose budget cannot refuse a load, as stdio's, loads
+    /// without reading what the conversation holds as stored.
+    #[test]
+    fn a_load_its_connection_cannot_refuse_reads_no_stored_size() {
+        let mut test = TestServer::signed_out();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let counted = HeldStarts::count(params);
+        let stored = CaudraId::generate();
+        store_prompt(stored, PROMPT_TEXT);
+
+        test.server
+            .handle_message(load(RELOAD_IDS[0], &stored_sid(stored)));
+        test.settle_next();
+
+        assert_eq!([counted.sized(), counted.reads()], [0, 1]);
+    }
+
+    /// Storage held for itself, as a migration or a backup holds it, holds
+    /// up no connection: a load is admitted without waiting on it, another
+    /// connection is answered meanwhile, and the load goes on once storage
+    /// is free.
+    #[test]
+    fn a_load_waiting_on_storage_held_for_itself_holds_up_no_connection() {
+        let mut test = TestServer::signed_out();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let counted = HeldStarts::count(params);
+        let stored = CaudraId::generate();
+        store_prompt(stored, PROMPT_TEXT);
+        let (loading, loading_frames) = test.connect_within(LOAD_ADMITTED_BYTES);
+        let (other, other_frames) = test.connect();
+        let initialize = request(
+            PROMPT_ID,
+            INITIALIZE,
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        );
+        let storage = File::open(state_dir().path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
+        storage.lock().unwrap();
+        let (handled_tx, handled) = flume::unbounded();
+
+        let (handled_meanwhile, loading_answered, other_answered) = thread::scope(|scope| {
+            scope.spawn(|| {
+                let stored = load(RELOAD_IDS[0], &stored_sid(stored));
+                Server::handle_message(&mut test.server, loading, stored);
+                Server::handle_message(&mut test.server, other, initialize);
+                let _ = handled_tx.send(());
+            });
+            let handled_meanwhile = handled.recv_timeout(FRAME_TIMEOUT).is_ok();
+            let answers = (answered(&loading_frames), answered(&other_frames));
+            storage.unlock().unwrap();
+            (handled_meanwhile, answers.0, answers.1)
+        });
+        test.settle_next();
+
+        assert!(handled_meanwhile, "the loop waits on no storage");
+        assert!(loading_answered.is_empty(), "the load was admitted");
+        assert_eq!(other_answered, [(PROMPT_ID, Value::Null)]);
+        assert_eq!(
+            answered(&loading_frames),
+            [(RELOAD_IDS[0], json!(i32::from(ErrorCode::AuthRequired)))]
+        );
+        assert_eq!([counted.sized(), counted.reads()], [1, 1]);
+    }
+
+    /// Past [`MAX_STARTS_IN_FLIGHT`] starts, a new session is asked to try
+    /// again and given no thread, and once one of them settles the next new
+    /// session starts.
+    #[test]
+    fn a_start_past_those_in_flight_is_asked_to_try_again_without_a_thread() {
+        let mut test = TestServer::initialized();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        params.runtime_resolver = Arc::new(|_, _| Err(NO_RUNTIME.into()));
+        let held = HeldStarts::hold(params, |_, step| step == StartStep::Opening);
+        let threads = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&threads);
+        params.start_threads = Some(Arc::new(move || {
+            counting.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let new_session = |id| request(id, SESSION_NEW, json!({"cwd": PROJECT, "mcpServers": []}));
+        let mut starting: Vec<_> = (0..MAX_STARTS_IN_FLIGHT)
+            .map(|_| {
+                test.server.handle_message(new_session(PROMPT_ID));
+                held.next()
+            })
+            .collect();
+        let given = threads.load(Ordering::SeqCst);
+
+        test.server.handle_message(new_session(REFUSED_ID));
+        assert_eq!(
+            answered(&test.frames),
+            [(REFUSED_ID, json!(TRY_AGAIN_ERROR_CODE))]
+        );
+        let given_since = threads.load(Ordering::SeqCst) - given;
+        assert_eq!(given_since, 0, "the refused start got no thread");
+
+        drop(starting.pop());
+        test.settle_next();
+        test.server.handle_message(new_session(ADMITTED_ID));
+        starting.push(held.next());
+        drop(starting);
+        for _ in 0..MAX_STARTS_IN_FLIGHT {
+            test.settle_next();
+        }
     }
 
     #[test]
@@ -1658,14 +2083,6 @@ mod tests {
         assert_eq!(directories, [PathBuf::from(OUTSIDE)]);
     }
 
-    struct RefusingGuard;
-
-    impl AcpRuntimeGuard for RefusingGuard {
-        fn shutdown(&mut self) -> Result<(), String> {
-            Err(GUARD_REFUSED.into())
-        }
-    }
-
     #[test]
     fn a_runtime_that_will_not_stop_refuses_only_its_own_session() {
         let mut test = TestServer::with_session();
@@ -1675,7 +2092,7 @@ mod tests {
             panic!("the test session is active");
         };
 
-        let failure = smol::block_on(close_session(*state, &test.server.outbound));
+        let failure = smol::block_on(close_session(*state));
         test.server
             .retain_failed(failure.expect("the refusing runtime fails to stop"));
 
@@ -1697,6 +2114,59 @@ mod tests {
         };
         test.server.handle_message(prompt(SECOND_PROMPT_ID, &other));
         assert_eq!(inputs.len(), 1, "the other session still takes prompts");
+    }
+
+    /// A server whose new session failed past resolving a remote runtime that
+    /// `guard` guards, since its client asked for MCP servers there.
+    fn failed_past_its_runtime(
+        guard: impl Fn() -> Box<dyn AcpRuntimeGuard> + Send + Sync + 'static,
+    ) -> TestServer {
+        let mut test = TestServer::initialized();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        params.runtime_resolver = Arc::new(move |_, _| {
+            Ok(AcpRuntime {
+                guard: Some(guard()),
+                remote_environment: Some(RemoteEnvironment {
+                    cwd: PROJECT.into(),
+                    platform: REMOTE_PLATFORM.into(),
+                }),
+                ..Default::default()
+            })
+        });
+        let server = json!({"name": MCP_SERVER, "command": MCP_COMMAND, "args": [], "env": []});
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_NEW,
+            json!({"cwd": PROJECT, "mcpServers": [server]}),
+        ));
+        test.settle_next();
+        test
+    }
+
+    #[test]
+    fn a_start_that_fails_past_its_runtime_shuts_it_down_once() {
+        let stops = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&stops);
+        let test = failed_past_its_runtime(move || Box::new(CountingGuard(Arc::clone(&counted))));
+
+        assert_eq!(test.next_message()["error"]["data"], REMOTE_SESSION_SERVERS);
+        assert!(test.server.sessions.is_empty(), "the session is let go");
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert!(test.server.failed.is_empty());
+    }
+
+    #[test]
+    fn a_failed_start_keeps_a_runtime_that_would_not_stop() {
+        let test = failed_past_its_runtime(|| Box::new(RefusingGuard));
+
+        assert_eq!(test.next_message()["error"]["data"], REMOTE_SESSION_SERVERS);
+        let kept: Vec<&str> = test
+            .server
+            .failed
+            .values()
+            .map(|failure| failure.error.as_str())
+            .collect();
+        assert_eq!(kept, [GUARD_REFUSED]);
     }
 
     const CONFIG_OPTION_UPDATE: &str = "config_option_update";

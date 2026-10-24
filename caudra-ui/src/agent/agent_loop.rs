@@ -1686,6 +1686,7 @@ pub(super) mod tests {
                 })
             }),
             resume,
+            message_id: None,
         };
         assert_eq!(is_automatic_input(&input()), automatic);
         assert_eq!(is_peer_wake(from_ref(&input())), peer_wake);

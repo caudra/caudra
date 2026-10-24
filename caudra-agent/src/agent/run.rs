@@ -1103,17 +1103,22 @@ impl<'h> Agent<'h> {
     /// run's trigger fires when it is dropped at the end of the turn, so
     /// sharing it cancels every title that outlives the prompt it names.
     /// [`TITLE_TIMEOUT`](title) is what bounds the request instead.
+    ///
+    /// Nor does the title keep the session's events open: a session that
+    /// stops before its title answers stops without waiting, and keeps no
+    /// generated title.
     fn spawn_title(&self, prompt: String) {
         let provider = Arc::clone(&self.provider);
         let model = Arc::clone(&self.model);
         let timeouts = self.timeouts;
         let model_policy = Arc::clone(&self.model_policy);
         let cancel = CancelToken::none();
-        let event_tx = self.event_tx.clone();
+        let events = self.event_tx.downgrade();
         smol::spawn(async move {
             if let Ok((resolved, outcome)) =
                 title::for_prompt(&provider, &model, timeouts, &model_policy, &prompt, &cancel)
                     .await
+                && let Some(event_tx) = events.upgrade()
             {
                 event_tx.try_send(AgentEvent::SessionTitle {
                     title: outcome.title,
@@ -1265,7 +1270,10 @@ impl<'h> Agent<'h> {
             } else {
                 Message::user_with_images(input.message, input.images)
             };
-            self.history.push(message);
+            match input.message_id {
+                Some(id) => self.history.push_in(message, id),
+                None => self.history.push(message),
+            }
         }
         if !telemetry.is_empty()
             && let Some(autopilot) = self.main_autopilot()
@@ -7185,6 +7193,7 @@ mod tests {
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
