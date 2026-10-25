@@ -5,8 +5,9 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { AppSidebar } from "@/components/app-sidebar"
 import { SidebarProvider } from "@/components/ui/sidebar"
-import { HELD_PATH, type ListedSession, type SessionPage } from "@/sessions/api"
-import { NO_PROJECTS, NO_SESSIONS } from "@/sessions/session-list"
+import { type ListedSession, type SessionPage } from "@/sessions/api"
+import { NO_PROJECTS } from "@/projects/project-tree"
+import { NO_SESSIONS } from "@/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const APP = "/work/app"
@@ -49,7 +50,7 @@ const ids = (sessions: ListedSession[]) => sessions.map((session) => session.id)
 /** A store whose server is reachable, its chat as `chatConnection` says. */
 function onlineStore(chatConnection: "open" | "reconnecting" = "open"): AppStore {
   const store = createAppStore({
-    fetch: (async (path: string) => Response.json(path === HELD_PATH ? [] : [APP])) as typeof globalThis.fetch,
+    fetch: (async () => Response.json([])) as unknown as typeof globalThis.fetch,
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
     openSocket: () => new Promise(() => undefined),
     route: { read: () => null, write: () => undefined },
@@ -92,7 +93,7 @@ const rowIds = (container: HTMLElement) =>
 
 /** `sessions`, newest first, served a page at a time as the server serves them. */
 function paged(sessions: ListedSession[]) {
-  return mock((_cwd: string | null, cursor?: string) => {
+  return mock((cursor?: string) => {
     const start = Number(cursor ?? 0)
     const end = start + PAGE
     return Promise.resolve({
@@ -111,7 +112,7 @@ interface Asked {
 function deferredLists(store: AppStore): Asked[] {
   const asked: Asked[] = []
   store.setState({
-    listSessions: (_cwd, cursor) =>
+    listSessions: (cursor) =>
       new Promise((resolve) =>
         asked.push({
           cursor,
@@ -135,7 +136,8 @@ function sidebarWith(listed: ListedSession[] | null): string {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ listed, projects: (listed ?? []).map((session) => session.cwd) })
+  const projectTree = listed && listed.map((session) => ({ id: session.id, root: session.cwd, name: session.cwd, worktrees: null, sessions: [] }))
+  store.setState({ listed, projectTree })
   // A server render reads the store's initial state; this one renders now.
   store.getInitialState = store.getState
   return renderToStaticMarkup(
@@ -169,7 +171,7 @@ test("Show more keeps the pages it found when the open session is on the second"
   await settle()
   await settle()
 
-  expect(listSessions.mock.calls).toEqual([[null], [null, FIRST_CURSOR]])
+  expect(listSessions.mock.calls).toEqual([[undefined], [FIRST_CURSOR]])
   expect(rowIds(container)).toEqual(ids(sessions))
 })
 
@@ -183,7 +185,7 @@ test("opening a session the list does not hold lists again", async () => {
   act(() => store.setState({ activeSessionId: NEW_SESSION }))
   await settle()
 
-  expect(listSessions.mock.calls).toEqual([[null], [null]])
+  expect(listSessions.mock.calls).toEqual([[undefined], [undefined]])
 })
 
 const listAgain: [string, "open" | "reconnecting", (store: AppStore, container: HTMLElement) => void][] = [
@@ -222,6 +224,21 @@ test.each(listAgain)("Show more while %s lists again asks for nothing until the 
 
   expect(asked).toHaveLength(2)
   expect(rowIds(container)).toEqual(ids(run("b", 0, PAGE)))
+})
+
+test("the refresh button lists the projects again too, so a worktree made elsewhere shows", async () => {
+  const store = onlineStore()
+  const listSessions = paged([LISTED])
+  const refreshProjects = mock(async () => undefined)
+  store.setState({ listSessions, refreshProjects })
+  const container = mountSidebar(store)
+  await settle()
+  refreshProjects.mockClear()
+
+  click(container, REFRESH_BUTTON)
+  await settle()
+
+  expect(refreshProjects.mock.calls).toHaveLength(1)
 })
 
 test("a page that starts with sessions already listed adds only the new ones", async () => {

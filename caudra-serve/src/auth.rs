@@ -389,12 +389,16 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::acp_socket::TICKET_PATH;
+    use crate::projects::{self, PROJECT_WORKTREES_PATH, WORKTREE_PATH};
     use crate::routes::{INFO_PATH, LOGIN_CODE_PATH, SHUTDOWN_PATH};
-    use crate::sessions::{HELD_PATH, PROJECTS_PATH, search_path};
+    use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::test_server::{PAGE_PATH, TestServer};
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const SEARCHED_WORD: &str = "deploy";
+    const ID_SEGMENT: &str = "{id}";
+    const ANY_ID: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const LOWERCASE_SCHEME: &str = "bearer";
     const COOKIE_NAME: &str = "caudra_serve";
     const ONE_SECOND: Duration = Duration::from_secs(1);
@@ -465,6 +469,38 @@ mod tests {
                 }
                 Some(_) => assert!(reply.status.is_success(), "{path}: {}", reply.status),
             }
+        }
+    }
+
+    #[test_case(Credential::Missing ; "missing_token")]
+    #[test_case(Credential::WrongBearer ; "wrong_token")]
+    #[test_case(Credential::TwoSpaces ; "more_than_one_space_after_the_scheme")]
+    #[test_case(Credential::SecretInCookie ; "cookie_is_never_a_credential")]
+    fn every_api_route_refuses_whoever_cannot_prove_who_they_are(credential: Credential) {
+        let server = TestServer::start();
+        let header = header(&credential, &server);
+
+        for (method, path) in [
+            (Method::GET, INFO_PATH),
+            (Method::POST, TICKET_PATH),
+            (Method::GET, SEARCH_PATH),
+            (Method::GET, HELD_PATH),
+            (Method::GET, PROJECTS_PATH),
+            (Method::GET, projects::PROJECTS_PATH),
+            (Method::POST, projects::PROJECTS_PATH),
+            (Method::GET, PROJECT_WORKTREES_PATH),
+            (Method::POST, PROJECT_WORKTREES_PATH),
+            (Method::DELETE, WORKTREE_PATH),
+            (Method::POST, LOGIN_CODE_PATH),
+            (Method::POST, SHUTDOWN_PATH),
+        ] {
+            let path = path.replace(ID_SEGMENT, ANY_ID);
+            let reply = server.send(method.clone(), &path, |request| match &header {
+                Some((name, value)) => request.header(name, value),
+                None => request,
+            });
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{method} {path}");
+            assert_eq!(reply.body, UNAUTHORIZED, "{method} {path}");
         }
     }
 

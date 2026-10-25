@@ -179,6 +179,8 @@ The `question` tool becomes a native form in an editor that supports ACP form el
 
 When several connections share sessions, as in `caudra serve`, a session keeps the client capabilities of the connection that opened it. Which updates it sends and which questions its agent may ask stay the same as other connections attach and leave. A permission prompt or question goes to every attached connection that advertised it can show one, including a connection that attaches while it is open. The first answer settles it, and the other connections get `_caudra/request/resolved`.
 
+When `caudra serve` removes a worktree, it first closes its idle sessions there. Each connection attached to one gets the `_caudra/session/closed` notification, with the `sessionId` and the `worktree`, the path of the worktree being removed. The session is then closed, as after `session/close`. Load it again to go on: [`GET /api/sessions/<id>`](/docs/serve/#api) names the directory it works in once the removal has moved it.
+
 ## Subagents and background tasks
 
 Subagents and background shell commands work as they do in the TUI, so the `auto` and `async` [execution policies](/docs/sessions/#background-tasks) can move them to the background. Workflows are not available over ACP. Cancelling a turn cancels its subagents and stops the session's background work. Closing a session stops both too.

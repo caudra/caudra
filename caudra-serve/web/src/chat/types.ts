@@ -79,8 +79,9 @@ export interface Turn {
 }
 
 /** Whether a session takes prompts: only once what it shows is current.
- * One another process holds shows what it stored and takes none. */
-export type Readiness = "loading" | "ready" | "held" | "failed"
+ * One another process holds shows what it stored and takes none, and one
+ * the server closed takes none until it is opened again. */
+export type Readiness = "loading" | "ready" | "held" | "failed" | "closed"
 
 /** The process that holds a session open, which names its pid only where
  * the platform says. */
@@ -102,6 +103,8 @@ export interface ChatSession {
   heldBy: Holder | null
   /** Why the session's latest load failed, until it loads again. */
   failure: string | null
+  /** The worktree whose removal closed the session, until it loads again. */
+  closedFor: string | null
   title: string | null
   items: ChatItem[]
   /** Item position by key, so a chunk finds its message without a scan. */
@@ -135,3 +138,5 @@ export type ChatEvent =
   /** What the session stored is in, but another process holds it. */
   | { type: "held"; holder: Holder }
   | { type: "notice"; text: string }
+  /** The server closed the session so `worktree` could be removed. */
+  | { type: "closed"; worktree: string }

@@ -1,4 +1,5 @@
 use std::fmt::Display;
+use std::path::Path;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
 use caudra_providers::UserFailure;
@@ -18,6 +19,10 @@ pub(crate) const STILL_REPLAYING: &str =
     "this connection is still receiving an earlier replay; try again once it has read it";
 pub(crate) const BUSY_STARTING: &str =
     "the server is busy starting other sessions; try again once one of them has started";
+pub(crate) const BEING_REMOVED: &str =
+    "is being removed, so no session starts in it; open the session in another checkout";
+pub(crate) const STILL_STOPPING: &str =
+    "is still stopping since it closed; open it again once it has stopped";
 /// A request refused for now, which changed nothing and may be sent again.
 pub(crate) const TRY_AGAIN_ERROR_CODE: i32 = -32003;
 pub(crate) const AUTH_REQUIRED_DETAILS: &str =
@@ -103,6 +108,28 @@ pub(crate) fn still_replaying() -> AcpError {
 /// the starts ahead of it has settled.
 pub(crate) fn busy_starting() -> AcpError {
     try_again(BUSY_STARTING)
+}
+
+/// A start inside the worktree at `root`, which the host's owner is
+/// removing.
+pub(crate) fn being_removed(root: &Path) -> AcpError {
+    let text = format!("{} {BEING_REMOVED}", root.display());
+    described(
+        ErrorCode::InvalidRequest,
+        &text,
+        json!({ DATA_DETAILS: text }),
+    )
+}
+
+/// A session the server closed whose stop outlasted its time, so it runs
+/// on until it has stopped, and nothing opens it meanwhile.
+pub(crate) fn still_stopping(id: &SessionId) -> AcpError {
+    let text = format!("session {id} {STILL_STOPPING}");
+    described(
+        ErrorCode::InvalidRequest,
+        &text,
+        json!({ DATA_DETAILS: text }),
+    )
 }
 
 fn try_again(text: &str) -> AcpError {

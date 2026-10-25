@@ -5,6 +5,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, CloseSessionResponse, DeleteSessionResponse, Error as AcpError,
@@ -25,13 +26,15 @@ use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
 use flume::{SendError, Sender};
+use smol::{Task, Timer, future};
 use tracing::error;
 
 use crate::asks::ClientProfile;
 use crate::child_work::Children;
+use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::errors::{
-    START_FAILED, agent_failure, auth_required, internal, invalid_params, json_str,
-    still_replaying, unknown_session,
+    START_FAILED, agent_failure, auth_required, being_removed, internal, invalid_params, json_str,
+    still_replaying, still_stopping, unknown_session,
 };
 use crate::mcp_servers::{preflight_mcp, start_mcp};
 use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
@@ -46,6 +49,12 @@ use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, methods}
 const SESSION_IN_USE_ERROR_CODE: i32 = -32001;
 const START_THREAD: &str = "acp-start";
 const UNKNOWN_PANIC: &str = "unknown panic";
+/// How long a closing session gets to stop before it counts as still
+/// stopping, so a hung agent or MCP server leaves no load waiting on it and
+/// no removal waiting for it.
+pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(30);
+pub(crate) const STOPPING_AT_SHUTDOWN: &str =
+    "the session was still stopping as the server stopped";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
@@ -56,16 +65,49 @@ pub(crate) const NO_DIRECTORY: &str = "does not exist";
 pub(crate) struct FailedRuntime {
     pub(crate) session: SessionId,
     pub(crate) error: String,
-    _guard: Box<dyn AcpRuntimeGuard>,
+    _guard: Stranded,
+}
+
+/// The guard of a runtime that would not stop, `None` for a session still
+/// stopping, which keeps its runtime. Dropping a guard may block, so it is
+/// dropped off the executor, wherever its failure ends up.
+struct Stranded(Option<Box<dyn AcpRuntimeGuard>>);
+
+impl Drop for Stranded {
+    fn drop(&mut self) {
+        if let Some(guard) = self.0.take() {
+            smol::unblock(move || drop(guard)).detach();
+        }
+    }
 }
 
 impl FailedRuntime {
+    /// A runtime whose guard would not shut down.
+    #[cfg(test)]
+    pub(crate) fn failed(session: SessionId, guard: Box<dyn AcpRuntimeGuard>) -> Self {
+        Self {
+            session,
+            error: String::new(),
+            _guard: Stranded(Some(guard)),
+        }
+    }
+
     pub(crate) fn refusal(&self) -> AcpError {
         internal(&format!("{RUNTIME_SHUTDOWN_FAILED} {}", self.error))
     }
 
+    /// A session the server stopped with while it was still stopping, which
+    /// keeps its runtime and stops on in the background.
+    pub(crate) fn still_stopping(session: SessionId) -> Self {
+        Self {
+            session,
+            error: STOPPING_AT_SHUTDOWN.to_owned(),
+            _guard: Stranded(None),
+        }
+    }
+
     /// Logs a runtime that would not stop, which no server keeps to refuse
-    /// its session with.
+    /// its session with, and lets it go.
     fn lost(self) {
         error!(session = %self.session, error = %self.error, "ACP runtime would not shut down, and no server refuses its session for it");
     }
@@ -83,21 +125,102 @@ fn shut_down(session: SessionId, mut guard: Box<dyn AcpRuntimeGuard>) -> Option<
     stopped.err().map(|error| FailedRuntime {
         session,
         error,
-        _guard: guard,
+        _guard: Stranded(Some(guard)),
     })
 }
 
-/// Stops `state` and the runtime it ran on.
-pub(crate) async fn close_session(state: SessionState) -> Option<FailedRuntime> {
-    let session = state.id();
-    let runtime = state.stop().await;
-    shut_down(session, runtime.guard?)
+/// How a close went: the session stopped, its runtime with it or not, or it
+/// was still stopping once its time ran out, and stops on in the task held
+/// here, its lease held until it has.
+pub(crate) enum Closed {
+    Stopped(Option<FailedRuntime>),
+    StillStopping(Task<Option<FailedRuntime>>),
+}
+
+#[cfg(test)]
+impl Closed {
+    /// How the close went for a session that stopped in time.
+    pub(crate) fn stopped(self) -> Option<FailedRuntime> {
+        match self {
+            Self::Stopped(failure) => failure,
+            Self::StillStopping(_) => panic!("the session stops in time"),
+        }
+    }
+}
+
+/// Stops `state` and the runtime it ran on, which may take a while, so off
+/// the executor the server and its connections share, for up to `within`.
+pub(crate) async fn close_session(state: SessionState, within: Duration) -> Closed {
+    let mut stopping = smol::spawn(stop_session(state.id(), state));
+    let stopped = future::or(async { Some((&mut stopping).await) }, async {
+        Timer::after(within).await;
+        None
+    })
+    .await;
+    match stopped {
+        Some(failure) => Closed::Stopped(failure),
+        None => Closed::StillStopping(stopping),
+    }
+}
+
+/// Tells the server's loop how the close `of` a session went. One still
+/// stopping is told so at once, and that it stopped once it has, holding
+/// the loop only weakly meanwhile, so a stop that never ends keeps no loop
+/// running. A runtime that would not stop, which no loop takes any more,
+/// is let go.
+async fn report_closed(events: Sender<Incoming>, of: CloseOf, closed: Closed) {
+    let (events, failure) = match closed {
+        Closed::Stopped(failure) => (events, failure),
+        Closed::StillStopping(stopping) => {
+            let _ = events.send(Incoming::StillStopping(of.clone()));
+            let waiting = events.downgrade();
+            drop(events);
+            let failure = stopping.await;
+            let Some(events) = waiting.upgrade() else {
+                return let_go(failure);
+            };
+            (events, failure)
+        }
+    };
+    let outcome = CloseOutcome { of, failure };
+    if let Err(SendError(Incoming::Closed(unheard))) =
+        events.send(Incoming::Closed(Box::new(outcome)))
+    {
+        let_go(unheard.failure);
+    }
+}
+
+/// Lets a runtime that would not stop go, once no server refuses its
+/// session for it.
+fn let_go(failure: Option<FailedRuntime>) {
+    if let Some(failure) = failure {
+        failure.lost();
+    }
+}
+
+/// Lets a session the server stopped with stop on in the background.
+pub(crate) fn stop_on(stopping: Task<Option<FailedRuntime>>) {
+    smol::spawn(async move { let_go(stopping.await) }).detach();
+}
+
+/// Stops the session, then its runtime, holding the session's lease until
+/// both have, so no other process resumes it meanwhile.
+async fn stop_session(session: SessionId, state: SessionState) -> Option<FailedRuntime> {
+    let (runtime, lease) = state.stop().await;
+    let guard = runtime.guard?;
+    smol::unblock(move || {
+        let failure = shut_down(session, guard);
+        drop(lease);
+        failure
+    })
+    .await
 }
 
 /// Stops a started session no server runs.
 pub(crate) async fn close_unrun(state: SessionState) {
-    if let Some(failure) = close_session(state).await {
-        failure.lost();
+    match close_session(state, STOP_WITHIN).await {
+        Closed::Stopped(failure) => let_go(failure),
+        Closed::StillStopping(stopping) => stop_on(stopping),
     }
 }
 
@@ -111,6 +234,9 @@ pub(crate) struct StartContext {
     pub(crate) model_specs: Vec<String>,
     pub(crate) default_model: Model,
     pub(crate) events: Sender<Incoming>,
+    /// The worktrees claimed as the start registered, which its directory
+    /// is judged against once its symlinks are resolved.
+    pub(crate) claimed: Vec<ClaimedRoot>,
 }
 
 /// How a stored session comes back. Only a load shows the client what it
@@ -283,6 +409,9 @@ async fn start(
     request: StartRequest,
     resolved: &mut Resolved,
 ) -> Result<Started, AcpError> {
+    if let Some(claimed) = resolved_holder(&ctx.claimed, request.cwd()) {
+        return Err(being_removed(claimed.root()));
+    }
     let mut starter = Starter {
         ctx: &ctx,
         resolved,
@@ -325,10 +454,33 @@ pub(crate) struct CloseContext {
     pub(crate) connection: Outbound,
     pub(crate) storage: StateDir,
     pub(crate) events: Sender<Incoming>,
+    pub(crate) stop_within: Duration,
+    pub(crate) incarnation: Incarnation,
+}
+
+/// Counts the closes the server began, so an outcome tells the close it
+/// reports from any later one of the same session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Incarnation(u64);
+
+impl Incarnation {
+    /// This one, counting on to the next.
+    pub(crate) fn take(&mut self) -> Self {
+        let taken = *self;
+        self.0 = self.0.wrapping_add(1);
+        taken
+    }
+}
+
+/// One close of a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CloseOf {
+    pub(crate) session: SessionId,
+    pub(crate) incarnation: Incarnation,
 }
 
 pub(crate) struct CloseOutcome {
-    pub(crate) session: SessionId,
+    pub(crate) of: CloseOf,
     pub(crate) failure: Option<FailedRuntime>,
 }
 
@@ -343,28 +495,49 @@ pub(crate) fn spawn_close(
     closing: Closing,
 ) {
     smol::spawn(async move {
-        let failure = match state {
-            Some(state) => close_session(state).await,
-            None => None,
+        let sid = SessionId::from(session.to_string());
+        let closed = match state {
+            Some(state) => close_session(state, ctx.stop_within).await,
+            None => Closed::Stopped(None),
         };
-        let result = match (&failure, closing) {
-            (Some(failure), _) => Err(failure.refusal()),
-            (None, Closing::Close) => Ok(AgentResponse::CloseSessionResponse(
+        let result = match (&closed, closing) {
+            (Closed::StillStopping(_), _) => Err(still_stopping(&sid)),
+            (Closed::Stopped(Some(failure)), _) => Err(failure.refusal()),
+            (Closed::Stopped(None), Closing::Close) => Ok(AgentResponse::CloseSessionResponse(
                 CloseSessionResponse::new(),
             )),
-            (None, Closing::Delete) => {
-                let (storage, deleted) = (ctx.storage, session.clone());
+            (Closed::Stopped(None), Closing::Delete) => {
+                let (storage, deleted) = (ctx.storage, session);
                 smol::unblock(move || delete_stored(&storage, &deleted))
                     .await
                     .map(|()| AgentResponse::DeleteSessionResponse(DeleteSessionResponse::new()))
             }
         };
         ctx.connection.respond(request_id, result);
-        let outcome = CloseOutcome {
-            session: SessionId::from(session.to_string()),
-            failure,
+        let of = CloseOf {
+            session: sid,
+            incarnation: ctx.incarnation,
         };
-        let _ = ctx.events.send(Incoming::Closed(Box::new(outcome)));
+        report_closed(ctx.events, of, closed).await;
+    })
+    .detach();
+}
+
+/// Stops `state` for the server itself, which no client asked for, so only
+/// the server hears it closed.
+pub(crate) fn spawn_quiet_close(
+    events: Sender<Incoming>,
+    state: SessionState,
+    within: Duration,
+    incarnation: Incarnation,
+) {
+    smol::spawn(async move {
+        let of = CloseOf {
+            session: state.id(),
+            incarnation,
+        };
+        let closed = close_session(state, within).await;
+        report_closed(events, of, closed).await;
     })
     .detach();
 }
@@ -990,6 +1163,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::RemoteEnvironment;
     use caudra_providers::Message;
+    use flume::Receiver;
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -999,8 +1173,8 @@ mod tests {
     use crate::outbound::{ConnectionId, LOAD_ADMITTED_BYTES};
     use crate::server::SessionSlot;
     use crate::test_support::{
-        CountingGuard, GUARD_REFUSED, OFFLINE_SPEC, PROMPT_ID, RefusingGuard, TestServer, caller,
-        history_items, logged,
+        CountingGuard, FRAME_TIMEOUT, GUARD_REFUSED, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
+        TestServer, caller, history_items, logged, state_dir,
     };
 
     const SANDBOX_ANCHOR: &str = "https://sandbox.test";
@@ -1013,6 +1187,9 @@ mod tests {
     /// A budget two loads are admitted under side by side.
     const LOAD_BUDGET: usize = 2 * LOAD_ADMITTED_BYTES;
     const PAST_THE_LOAD_BUDGET: usize = LOAD_BUDGET + 1;
+    const NEVER_STOPPED: &str = "the runtime never began to stop";
+    const EXECUTOR_HELD: &str = "a runtime stopping must not hold up the executor";
+    const LEASE_FREED_EARLY: &str = "a session must keep its lease until its runtime has stopped";
 
     fn sandbox_binding() -> StoredWorkspaceBinding {
         let local = StoredWorkspaceBinding::local_from_cwd(".");
@@ -1169,7 +1346,7 @@ mod tests {
         state.handle.task = smol::spawn(async move {
             finished.send_async(()).await.unwrap();
         });
-        let failure = smol::block_on(close_session(*state));
+        let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
         assert!(failure.is_none());
         assert_eq!(observed.try_recv(), Ok(()));
         assert!(lease.upgrade().is_none());
@@ -1272,11 +1449,74 @@ mod tests {
         };
         other_state.runtime = runtime(&stops);
 
-        let failure = smol::block_on(close_session(*state));
+        let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
 
         assert!(failure.is_none());
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert!(test.active(&other).runtime.guard.is_some());
+    }
+
+    /// Says it began to stop, then stops once released.
+    struct StopsOnRelease {
+        began: Sender<()>,
+        released: Receiver<()>,
+    }
+
+    impl AcpRuntimeGuard for StopsOnRelease {
+        fn shutdown(&mut self) -> Result<(), String> {
+            let _ = self.began.send(());
+            let _ = self.released.recv();
+            Ok(())
+        }
+    }
+
+    /// A runtime slow to stop holds up no task on the executor the server
+    /// and its connections share, however many sessions a removal closes.
+    #[test]
+    fn a_runtime_slow_to_stop_leaves_the_executor_free() {
+        let mut test = TestServer::with_session();
+        let (began, stopping) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&test.sid) else {
+            panic!("the test session is active");
+        };
+        state.runtime.guard = Some(Box::new(StopsOnRelease { began, released }));
+
+        let closing =
+            smol::spawn(async move { close_session(*state, STOP_WITHIN).await.stopped() });
+        stopping.recv_timeout(FRAME_TIMEOUT).expect(NEVER_STOPPED);
+        let (ran, running) = flume::bounded(1);
+        smol::spawn(async move { ran.send(()) }).detach();
+        let free = running.recv_timeout(FRAME_TIMEOUT).is_ok();
+        let _ = release.send(());
+
+        assert!(smol::block_on(closing).is_none());
+        assert!(free, "{EXECUTOR_HELD}");
+    }
+
+    /// A closing session keeps its lease until its runtime has stopped, so
+    /// no other process resumes it while that runtime still runs.
+    #[test]
+    fn a_closing_session_keeps_its_lease_until_its_runtime_stops() {
+        let mut test = TestServer::with_session();
+        let (began, stopping) = flume::unbounded();
+        let (release, released) = flume::unbounded();
+        let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&test.sid) else {
+            panic!("the test session is active");
+        };
+        state.runtime.guard = Some(Box::new(StopsOnRelease { began, released }));
+        let id = state.handle.session_lease.id();
+
+        let closing =
+            smol::spawn(async move { close_session(*state, STOP_WITHIN).await.stopped() });
+        stopping.recv_timeout(FRAME_TIMEOUT).expect(NEVER_STOPPED);
+        let taken = SessionLease::acquire(&state_dir(), id).is_ok();
+        let _ = release.send(());
+        let failure = smol::block_on(closing);
+
+        assert!(!taken, "{LEASE_FREED_EARLY}");
+        assert!(failure.is_none());
+        assert!(SessionLease::acquire(&state_dir(), id).is_ok());
     }
 
     /// A load admitted beside one that then read a conversation past their
@@ -1312,6 +1552,7 @@ mod tests {
             model_specs: Vec::new(),
             default_model: test.server.default_model.clone(),
             events: flume::unbounded().0,
+            claimed: Vec::new(),
         };
         let mut starter = Starter {
             ctx: &ctx,

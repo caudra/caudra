@@ -16,9 +16,11 @@ import {
 } from "@agentclientprotocol/sdk"
 
 import {
+  closedNotice,
   resolvedRequest,
   subagentReport,
   turnNotice,
+  type ClosedNotice,
   type SubagentReport,
   type TurnNotice,
 } from "@/acp/meta"
@@ -27,6 +29,7 @@ import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
   REQUEST_RESOLVED,
+  SESSION_CLOSED,
   SESSION_READ,
   STEER_DELIVERY,
   TURN_ENDED,
@@ -48,6 +51,8 @@ export interface AcpEvents {
   turnEnded: (notice: TurnNotice) => void
   resolved: (requestId: RequestId) => void
   subagent: (report: SubagentReport) => void
+  /** The server closed a session because its worktree was removed. */
+  sessionClosed: (notice: ClosedNotice) => void
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
@@ -110,6 +115,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     .onNotification(REQUEST_RESOLVED, identity, ({ params }) => {
       const requestId = resolvedRequest(params)
       if (requestId !== null) events.resolved(requestId)
+    })
+    .onNotification(SESSION_CLOSED, identity, ({ params }) => {
+      const notice = closedNotice(params)
+      if (notice) events.sessionClosed(notice)
     })
   for (const method of CHILD_WORK_METHODS) {
     app.onNotification(method, identity, ({ params }) => {

@@ -12,12 +12,11 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
+import { baseName } from "@/lib/paths"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
 import { useApp } from "@/store"
 
-export const NO_PROJECTS = "No projects yet."
 export const NO_SESSIONS = "No sessions yet."
-export const ALL_PROJECTS = "All projects"
 export const IN_A_TERMINAL = "In a terminal"
 export const SHOW_MORE = "Show more"
 export const SEARCH_LABEL = "Search"
@@ -29,12 +28,7 @@ export function noMatches(words: string): string {
   return `No sessions match “${words}”.`
 }
 
-/** The last part of a directory, which names its project. */
-function baseName(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).at(-1) ?? path
-}
-
-function Note({ text, testId }: { text: string; testId?: string }) {
+export function Note({ text, testId }: { text: string; testId?: string }) {
   return (
     <p className="px-2 text-xs text-muted-foreground" data-testid={testId}>
       {text}
@@ -78,39 +72,6 @@ export function SearchBox() {
         </button>
       )}
     </form>
-  )
-}
-
-export function ProjectList() {
-  const projects = useApp((state) => state.projects)
-  const project = useApp((state) => state.project)
-  const listed = useApp((state) => state.listed)
-  const pickProject = useApp((state) => state.pickProject)
-  return (
-    <SidebarGroup>
-      <SidebarGroupLabel>Projects</SidebarGroupLabel>
-      <SidebarGroupContent>
-        {listed !== null && projects.length === 0 && project === null ? (
-          <Note text={NO_PROJECTS} />
-        ) : (
-          <SidebarMenu data-testid="projects">
-            {[null, ...projects].map((dir) => (
-              <SidebarMenuItem key={dir ?? ""}>
-                <SidebarMenuButton
-                  size="sm"
-                  isActive={dir === project}
-                  onClick={() => pickProject(dir)}
-                  title={dir ?? undefined}
-                  data-testid="project"
-                >
-                  <span>{dir === null ? ALL_PROJECTS : baseName(dir)}</span>
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            ))}
-          </SidebarMenu>
-        )}
-      </SidebarGroupContent>
-    </SidebarGroup>
   )
 }
 
@@ -200,7 +161,7 @@ function Matches() {
   )
 }
 
-/** The next page of the list, in the same project. */
+/** The next page of the list, in the same row. */
 function ShowMore() {
   const showMore = useApp((state) => state.showMore)
   return (
@@ -212,20 +173,25 @@ function ShowMore() {
   )
 }
 
-/** The newest sessions of the picked project, a page at a time, or what a
+/** The newest sessions of the picked row, a page at a time, or what a
  * search found. A page can hold none of the project's sessions and still
  * not be the last, so the list is empty only once no page is left. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const allProjects = useApp((state) => state.project === null)
+  const allProjects = useApp((state) => state.group === null)
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
   const more = useApp((state) => state.nextCursor !== null)
-  const refresh = useApp((state) => state.refreshSessions)
+  const refreshSessions = useApp((state) => state.refreshSessions)
+  const refreshProjects = useApp((state) => state.refreshProjects)
+  const refresh = () => {
+    void refreshSessions()
+    void refreshProjects()
+  }
   return (
     <SidebarGroup>
       <SidebarGroupLabel>{searching ? SEARCH_LABEL : SESSIONS_LABEL}</SidebarGroupLabel>
-      <SidebarGroupAction title="Refresh the list" onClick={() => void refresh()} data-testid="refresh-sessions">
+      <SidebarGroupAction title="Refresh the list" onClick={refresh} data-testid="refresh-sessions">
         <RefreshCwIcon />
         <span className="sr-only">Refresh the list</span>
       </SidebarGroupAction>

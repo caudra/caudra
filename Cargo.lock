@@ -1373,6 +1373,7 @@ version = "0.2.0-preview.12"
 dependencies = [
  "axum",
  "base64 0.23.1",
+ "caudra-agent",
  "caudra-storage",
  "futures-lite",
  "futures-util",

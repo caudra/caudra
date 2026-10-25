@@ -29,6 +29,7 @@ use serde::Serialize;
 use tokio::task::{self, JoinError};
 use url::form_urlencoded;
 
+use crate::removals::HostClaim;
 use crate::routes::AppState;
 
 pub(crate) const SEARCH_PATH: &str = "/api/sessions/search";
@@ -52,7 +53,12 @@ const STORE_UNREADABLE: &str = "the session store could not be read";
 /// running, closing, or being deleted. A lease names its process only on
 /// Unix, so this is how the server knows its own sessions on every platform.
 pub trait HostSessions: Send + Sync {
-    fn open_sessions(&self) -> Vec<OpenSession>;
+    /// `None` once the host is stopping, which never means none is open.
+    fn open_sessions(&self) -> Option<Vec<OpenSession>>;
+
+    /// Refuses the host's new starts inside the worktree at `root` until the
+    /// claim is dropped. `None` once the host is stopping.
+    fn claim(&self, root: &Path) -> Option<HostClaim>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -240,7 +246,7 @@ pub(crate) async fn held(
 /// lists a session from before it takes its lease until after it lets go,
 /// so asking before and after the leases are read keeps a session it closed
 /// or opened meanwhile its own. Where a lease names its process, a lease
-/// this process holds is left out too.
+/// this process holds is left out too; a stopping host names none.
 fn held_elsewhere(
     holders: impl FnOnce() -> Vec<LeasedSession>,
     host: &dyn HostSessions,
@@ -250,6 +256,7 @@ fn held_elsewhere(
     let own: HashSet<CaudraId> = before
         .into_iter()
         .chain(host.open_sessions())
+        .flatten()
         .map(|open| open.id)
         .collect();
     let this_process = process::id();
@@ -325,6 +332,7 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
 
+    use caudra_storage::id::SessionRef;
     use caudra_storage::sessions::{Session, SessionLease, TitleSource};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use http::Method;
@@ -335,6 +343,8 @@ mod tests {
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::SOCKET_LIMITS;
+    use crate::projects::SESSION_PATH;
+    use crate::removals::IdleClose;
     use crate::test_server::{Echo, Reply, TestServer};
 
     const MODEL: &str = "test/model";
@@ -484,6 +494,32 @@ mod tests {
         .with_sandbox_record(CaudraId::generate())
         .unwrap();
         Session::new_with_workspace(MODEL, REMOTE_CWD, remote)
+    }
+
+    /// A page reconnecting a chat hears where its session works and whether
+    /// that is a remote workspace, which it then loads where it was, as no
+    /// removal here moves one.
+    #[test]
+    fn a_sessions_directory_says_whether_it_is_remote() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let local = seed(&server.state_dir, &cwd, BEST);
+        let remote = save(&server.state_dir, remote_session(), BEST);
+        let directory = |id: CaudraId| {
+            get_ok::<Value>(
+                &server,
+                &SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string()),
+            )
+        };
+
+        assert_eq!(
+            directory(local),
+            json!({"cwd": cwd.to_string_lossy(), "remote": false})
+        );
+        assert_eq!(
+            directory(remote),
+            json!({"cwd": REMOTE_CWD, "remote": true})
+        );
     }
 
     /// A match opens where `session/list` lists its session, so only the
@@ -678,13 +714,17 @@ mod tests {
     }
 
     impl HostSessions for Running {
-        fn open_sessions(&self) -> Vec<OpenSession> {
+        fn open_sessions(&self) -> Option<Vec<OpenSession>> {
             let open = *self.open.lock().unwrap();
             let own = open.then_some(OpenSession {
                 id: self.own,
                 cwd: None,
             });
-            Vec::from_iter(own)
+            Some(Vec::from_iter(own))
+        }
+
+        fn claim(&self, _: &Path) -> Option<HostClaim> {
+            Some(HostClaim::new(|_| IdleClose::Closed))
         }
     }
 

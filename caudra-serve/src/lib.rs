@@ -6,10 +6,15 @@ mod acp_socket;
 mod assets;
 mod auth;
 mod client;
+mod grouped;
 mod holder;
 mod instance;
+mod lifetime;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
+mod plain_text;
+mod projects;
+mod removals;
 mod routes;
 mod sessions;
 #[cfg(test)]
@@ -33,8 +38,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use axum::serve::Listener;
+use axum::{Extension, Router};
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
@@ -57,6 +62,7 @@ use acp_socket::{SocketLimits, Sockets};
 use auth::{Auth, Secret};
 use holder::{PortHolder, by_holder, port_holder};
 use instance::ServerUrl;
+use lifetime::Lifetime;
 use routes::{AppState, ServerInfo};
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
@@ -64,6 +70,8 @@ pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
+pub use projects::{CLOSING_WITHIN, Projects};
+pub use removals::{Holders, HostClaim, IdleClose};
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::HostSessions;
 
@@ -99,7 +107,9 @@ const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 /// sends its head or body a byte at a time, never sends them, or never reads
 /// what it was sent. Its slot frees within this and the drain budget. A
 /// connection upgraded to a socket leaves its slot and this lifetime behind
-/// once the upgrade is answered, and lives by the socket's own pings.
+/// once the upgrade is answered, and lives by the socket's own pings. One
+/// creating or removing a worktree, which runs git over a whole tree, holds
+/// its connection until it answers.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 /// Far below a default descriptor limit of 1024, so the process never runs
 /// out of descriptors and stops accepting altogether.
@@ -265,6 +275,7 @@ impl Server {
         limits: Limits,
         socket_limits: SocketLimits,
         acp: Arc<dyn AcpConnector>,
+        projects: Projects,
     ) -> Result<Self, ServeError> {
         let listener = net::TcpListener::bind(addr).map_err(|source| match source.kind() {
             io::ErrorKind::AddrInUse => ServeError::PortInUse {
@@ -313,6 +324,7 @@ impl Server {
             stop: stop.clone(),
             sockets,
             state_dir,
+            projects,
         });
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
@@ -363,6 +375,12 @@ impl Server {
     /// Blocks until a stop is requested and the server has wound down: its
     /// sockets closed, its sessions stopped, and its claim let go.
     pub fn wait(mut self) -> Result<(), ServeError> {
+        self.join()
+    }
+
+    /// Runs the stop now, and blocks until it ends, as [`Self::wait`] does.
+    pub fn stop(mut self) -> Result<(), ServeError> {
+        self.stop.cancel();
         self.join()
     }
 
@@ -492,22 +510,27 @@ impl<L: Listener> Pool<L> {
                     None => break,
                 },
             };
+            let lifetime = Lifetime::starting_now(self.limits.lifetime);
             let connection = http
                 .serve_connection(
                     TokioIo::new(stream),
-                    TowerToHyperService::new(router.clone()),
+                    TowerToHyperService::new(router.clone().layer(Extension(lifetime.clone()))),
                 )
                 .with_upgrades();
             let stop = stop.clone();
-            let lifetime = self.limits.lifetime;
             tokio::spawn(async move {
                 let mut connection = pin!(connection);
                 let result = tokio::select! {
                     result = connection.as_mut() => result,
-                    _ = time::timeout(lifetime, stop.cancelled()) => {
+                    () = async {
+                        tokio::select! {
+                            () = lifetime.ended() => {}
+                            () = stop.cancelled() => {}
+                        }
+                    } => {
                         connection.as_mut().graceful_shutdown();
                         time::timeout(DRAIN_BUDGET, connection).await.unwrap_or_else(|_| {
-                            tracing::debug!(?lifetime, "dropped a connection that did not wind down");
+                            tracing::debug!("dropped a connection that did not wind down");
                             Ok(())
                         })
                     }
@@ -613,7 +636,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::test_server::TestServer;
+    use crate::test_server::{TestServer, UNFINISHED_BODY};
 
     const HELD_CONNECTIONS: u32 = 2;
     const SHORT_LIFETIME: Duration = Duration::from_millis(500);
@@ -622,7 +645,6 @@ mod tests {
     const WHILE_HELD: Duration = Duration::from_millis(200);
     const ANSWERED_EARLY: &str = "answered while every slot was held";
     const UNFINISHED_HEAD: &str = "GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n";
-    const UNFINISHED_BODY: &str = "POST /auth/login HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"code\":";
     const UNREAD_REQUEST: &str = "GET /placeholder.js HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
 
     enum Holder {

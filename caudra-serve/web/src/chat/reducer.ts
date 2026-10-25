@@ -31,6 +31,7 @@ export function emptySession(id: string, cwd: string | null): ChatSession {
     readiness: "loading",
     heldBy: null,
     failure: null,
+    closedFor: null,
     title: null,
     items: [],
     positions: {},
@@ -280,6 +281,10 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "ready":
       session.readiness = "ready"
       session.heldBy = null
+      return
+    case "closed":
+      session.readiness = "closed"
+      session.closedFor = event.worktree
       return
     case "held":
       session.readiness = "held"

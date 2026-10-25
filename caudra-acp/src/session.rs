@@ -28,6 +28,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{ThinkingConfig, add_cost};
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths;
+use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, WeakSender};
 use smol::{Timer, future};
 use tracing::{debug, warn};
@@ -395,6 +396,13 @@ impl SessionState {
             .ok_or_else(|| invalid_target(&format!("{UNKNOWN_SUBAGENT}: {subagent_id}")))
     }
 
+    /// Whether the session runs a turn, or waits on its client to answer a
+    /// question.
+    pub(crate) fn busy(&self) -> bool {
+        let pending = locked(&self.pending);
+        pending.prompt.is_some() || !pending.asks.is_empty()
+    }
+
     /// Whether `caller` is a `session/prompt` this session still owes an
     /// answer, as the prompt, a steer that joined its turn, or the prompt
     /// waiting behind a cancel.
@@ -411,8 +419,9 @@ impl SessionState {
 
     /// Stops the agent and its MCP servers. The event pump dies with the
     /// agent, so the prompt it owed an answer to is answered here or the
-    /// client waits on it forever.
-    pub(crate) async fn stop(self) -> AcpRuntime {
+    /// client waits on it forever. Answers the runtime it ran on, and the
+    /// session's lease, for the caller to keep until that has stopped too.
+    pub(crate) async fn stop(self) -> (AcpRuntime, Arc<SessionLease>) {
         if let Some(owed) = locked(&self.pending).prompt.take() {
             owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
         }
@@ -420,6 +429,7 @@ impl SessionState {
             input_tx,
             cancel_tx,
             task,
+            session_lease,
             ..
         } = self.handle;
         let _ = cancel_tx.try_send(());
@@ -428,7 +438,7 @@ impl SessionState {
         if let Some(mcp) = self.mcp {
             mcp.shutdown().await;
         }
-        self.runtime
+        (self.runtime, session_lease)
     }
 
     pub(crate) fn event_pump(

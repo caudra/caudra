@@ -1340,6 +1340,14 @@ pub struct SessionCursor {
     task_spec_bytes: usize,
 }
 
+/// Where a stored session works, and whether that is a remote workspace,
+/// whose cwd is not a path on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCwd {
+    pub cwd: String,
+    pub remote: bool,
+}
+
 #[derive(Debug)]
 pub struct SessionRecreation {
     session_id: CaudraId,
@@ -3166,9 +3174,6 @@ impl SessionDatabase {
         request: &SessionRelocation,
         destination_tabs: &Option<WorkspaceTabs>,
     ) -> Result<SessionRelocationResult, SessionError> {
-        if self.state_dir.is_ephemeral() {
-            return Err(SessionError::RelocationUnavailable);
-        }
         validate_relocation_paths(request.source_cwd.as_deref(), &request.destination)?;
         if request.include_project_usage && request.source_cwd.is_none() {
             return Err(SessionError::ProjectUsageRequiresSource);
@@ -3435,13 +3440,27 @@ impl SessionDatabase {
     /// Where a local session works. `None` for a session bound to a remote
     /// workspace, whose cwd is not a path on this machine, or for no session.
     pub fn local_session_cwd(&self, id: CaudraId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .session_cwd(id)?
+            .filter(|stored| !stored.remote)
+            .map(|stored| stored.cwd))
+    }
+
+    /// Where a session works, and whether that is in a remote workspace.
+    /// `None` for no session.
+    pub fn session_cwd(&self, id: CaudraId) -> Result<Option<StoredCwd>, SessionError> {
         let local = StoredWorkspaceBinding::local_from_cwd("");
         Ok(self
             .connection
             .query_row(
-                "SELECT cwd FROM sessions WHERE id = ?1 AND workspace_source IN ('', ?2)",
+                "SELECT cwd, workspace_source NOT IN ('', ?2) FROM sessions WHERE id = ?1",
                 params![id.as_bytes().as_slice(), local.trust_anchor().as_str()],
-                |row| row.get(0),
+                |row| {
+                    Ok(StoredCwd {
+                        cwd: row.get(0)?,
+                        remote: row.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -10392,6 +10411,36 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             database.local_session_cwd(CaudraId::generate()).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn session_cwd_tells_a_remote_session_from_a_local_one() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let local = TestSession::new(MODEL, CWD);
+        let remote = TestSession::new_with_workspace(
+            MODEL,
+            REMOTE_CWD,
+            remote_binding("origin-a", "principal-a", "project", "root"),
+        );
+        database.save(&local, None).unwrap();
+        database.save(&remote, None).unwrap();
+
+        assert_eq!(
+            database.session_cwd(local.id).unwrap(),
+            Some(StoredCwd {
+                cwd: CWD.to_owned(),
+                remote: false
+            })
+        );
+        assert_eq!(
+            database.session_cwd(remote.id).unwrap(),
+            Some(StoredCwd {
+                cwd: REMOTE_CWD.to_owned(),
+                remote: true
+            })
+        );
+        assert_eq!(database.session_cwd(CaudraId::generate()).unwrap(), None);
     }
 
     #[test]

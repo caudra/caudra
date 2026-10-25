@@ -2,15 +2,17 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
-#[cfg(unix)]
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use caudra_agent::worktree::Backend;
 use caudra_storage::StateDir;
-use caudra_storage::sessions::OpenSession;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{OpenSession, SessionLease};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
 use http::{HeaderMap, Method, StatusCode};
@@ -24,8 +26,8 @@ use crate::auth::{LOGIN_FRAGMENT, Secret};
 use crate::instance::ServerUrl;
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, HostSessions, Limits, SERVE_LIMITS,
-    ServeRecord, Server, VERSION,
+    AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions, IdleClose,
+    Limits, Projects, SERVE_LIMITS, ServeRecord, Server, VERSION,
 };
 
 /// Long enough for any request a test makes, so a server that never answers
@@ -36,6 +38,11 @@ const FAKE_SOCKET: &str = "fake.sock";
 const TOKEN_FIELD: &str = "token";
 /// The page every build serves, with or without the web UI.
 pub(crate) const PAGE_PATH: &str = "/";
+const WORKTREES_DIRECTORY: &str = "worktrees";
+/// A login whose body never arrives, so the server is still reading it when
+/// the connection reaches its lifetime, and drops it once the drain budget
+/// after that has passed.
+pub(crate) const UNFINISHED_BODY: &str = "POST /auth/login HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"code\":";
 
 pub(crate) struct Reply {
     pub status: StatusCode,
@@ -67,9 +74,27 @@ impl TestServer {
         socket_limits: SocketLimits,
         acp: Arc<dyn AcpConnector>,
     ) -> Self {
+        Self::start_full(limits, socket_limits, acp, projects_of)
+    }
+
+    /// A server whose projects `projects` makes in its state directory.
+    pub(crate) fn start_with_projects(
+        limits: Limits,
+        projects: impl FnOnce(&StateDir) -> Projects,
+    ) -> Self {
+        Self::start_full(limits, SOCKET_LIMITS, echo(), projects)
+    }
+
+    fn start_full(
+        limits: Limits,
+        socket_limits: SocketLimits,
+        acp: Arc<dyn AcpConnector>,
+        projects: impl FnOnce(&StateDir) -> Projects,
+    ) -> Self {
         let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let state = TempDir::new().unwrap();
-        let state_dir = StateDir::from_path(state.path().to_path_buf());
+        let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
+        let projects = projects(&state_dir);
         Self {
             server: Server::start(
                 any_port,
@@ -78,6 +103,7 @@ impl TestServer {
                 limits,
                 socket_limits,
                 acp,
+                projects,
             )
             .unwrap(),
             state_dir,
@@ -151,8 +177,12 @@ impl Echo {
 }
 
 impl HostSessions for Echo {
-    fn open_sessions(&self) -> Vec<OpenSession> {
-        self.open.clone()
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        Some(self.open.clone())
+    }
+
+    fn claim(&self, _: &Path) -> Option<HostClaim> {
+        Some(HostClaim::new(|_| IdleClose::Closed))
     }
 }
 
@@ -180,6 +210,180 @@ impl AcpConnector for Echo {
 
 pub(crate) fn echo() -> Arc<dyn AcpConnector> {
     Echo::new().0
+}
+
+/// Stands in for the ACP host of a server's projects: has the sessions it
+/// was given open, closes the idle ones a removal asks it to unless one is
+/// busy, keeps the worktrees claimed from it, and begins stopping when told,
+/// or as a removal asks it to close when told to. Its owner can also lose
+/// it once a worktree is claimed, after which it lists nothing, as the
+/// server's host once its stop took it, while the claim still answers.
+#[derive(Default)]
+pub(crate) struct FakeHost {
+    state: Arc<FakeState>,
+}
+
+#[derive(Default)]
+struct FakeState {
+    hosted: Mutex<Vec<Hosted>>,
+    closed: Mutex<Vec<CaudraId>>,
+    stops_when_asked: AtomicBool,
+    answers: Mutex<Option<IdleClose>>,
+    stopping: AtomicBool,
+    taken_once_claimed: AtomicBool,
+    taken: AtomicBool,
+    claimed: Mutex<Vec<PathBuf>>,
+    claims_made: AtomicUsize,
+}
+
+/// A session a [`FakeHost`] has open, and the lease it holds for it.
+pub(crate) struct Hosted {
+    pub(crate) open: OpenSession,
+    pub(crate) busy: bool,
+    /// Closed, but not stopped yet.
+    pub(crate) stopping: bool,
+    pub(crate) _lease: Option<SessionLease>,
+}
+
+/// A worktree claimed from a [`FakeHost`], which lets go once dropped.
+struct FakeClaim {
+    state: Arc<FakeState>,
+    root: PathBuf,
+}
+
+impl FakeHost {
+    pub(crate) fn hosts(&self, hosted: Hosted) {
+        self.state.hosted.lock().unwrap().push(hosted);
+    }
+
+    /// Lets every session go, as once each closed.
+    pub(crate) fn hosts_none(&self) {
+        self.state.hosted.lock().unwrap().clear();
+    }
+
+    pub(crate) fn stop(&self) {
+        self.state.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn stops_when_asked(&self) {
+        self.state.stops_when_asked.store(true, Ordering::SeqCst);
+    }
+
+    /// Answers the next removal with `answer`, closing nothing, as once its
+    /// closes outlast its wait or its host answers in a way no request here
+    /// leads to.
+    pub(crate) fn answers(&self, answer: IdleClose) {
+        *self.state.answers.lock().unwrap() = Some(answer);
+    }
+
+    pub(crate) fn taken_once_claimed(&self) {
+        self.state.taken_once_claimed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn claimed(&self) -> Vec<PathBuf> {
+        self.state.claimed.lock().unwrap().clone()
+    }
+
+    /// How many claims it ever gave out.
+    pub(crate) fn claims_made(&self) -> usize {
+        self.state.claims_made.load(Ordering::SeqCst)
+    }
+
+    /// The sessions a removal had it close, in order.
+    pub(crate) fn closed(&self) -> Vec<CaudraId> {
+        self.state.closed.lock().unwrap().clone()
+    }
+}
+
+impl FakeClaim {
+    fn close_idle(&self, sessions: &[CaudraId]) -> IdleClose {
+        let state = &self.state;
+        if state.stops_when_asked.load(Ordering::SeqCst) {
+            state.stopping.store(true, Ordering::SeqCst);
+        }
+        if state.stopping.load(Ordering::SeqCst) {
+            return IdleClose::Stopping;
+        }
+        let mut hosted = state.hosted.lock().unwrap();
+        let asked = |session: &Hosted| sessions.contains(&session.open.id);
+        let held = |holding: fn(&Hosted) -> bool| -> Vec<CaudraId> {
+            hosted
+                .iter()
+                .filter(|session| holding(session) && asked(session))
+                .map(|session| session.open.id)
+                .collect()
+        };
+        let (working, stopping) = (
+            held(|session| session.busy),
+            held(|session| session.stopping),
+        );
+        if !working.is_empty() || !stopping.is_empty() {
+            return IdleClose::Busy(Holders {
+                working,
+                stopping,
+                open: Vec::new(),
+            });
+        }
+        if let Some(answer) = state.answers.lock().unwrap().take() {
+            return answer;
+        }
+        let mut closed = state.closed.lock().unwrap();
+        hosted.retain(|session| {
+            if asked(session) {
+                closed.push(session.open.id);
+            }
+            !asked(session)
+        });
+        IdleClose::Closed
+    }
+}
+
+impl HostSessions for FakeHost {
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        let state = &self.state;
+        if state.stopping.load(Ordering::SeqCst) || state.taken.load(Ordering::SeqCst) {
+            return None;
+        }
+        let hosted = state.hosted.lock().unwrap();
+        Some(hosted.iter().map(|session| session.open.clone()).collect())
+    }
+
+    fn claim(&self, root: &Path) -> Option<HostClaim> {
+        if self.state.stopping.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.state.claimed.lock().unwrap().push(root.to_path_buf());
+        self.state.claims_made.fetch_add(1, Ordering::SeqCst);
+        if self.state.taken_once_claimed.load(Ordering::SeqCst) {
+            self.state.taken.store(true, Ordering::SeqCst);
+        }
+        let held = FakeClaim {
+            state: Arc::clone(&self.state),
+            root: root.to_path_buf(),
+        };
+        Some(HostClaim::new(move |sessions| held.close_idle(sessions)))
+    }
+}
+
+impl Drop for FakeClaim {
+    fn drop(&mut self) {
+        self.state
+            .claimed
+            .lock()
+            .unwrap()
+            .retain(|root| *root != self.root);
+    }
+}
+
+/// Projects whose worktrees git makes inside `state_dir`, beside a host
+/// with no session open.
+pub(crate) fn projects_of(state_dir: &StateDir) -> Projects {
+    projects_hosted_by(state_dir, Arc::new(FakeHost::default()))
+}
+
+pub(crate) fn projects_hosted_by(state_dir: &StateDir, host: Arc<FakeHost>) -> Projects {
+    let worktrees = state_dir.persistent_path().join(WORKTREES_DIRECTORY);
+    Projects::new(state_dir.clone(), Backend::git(Some(worktrees)), host)
 }
 
 /// An HTTP/1.1 response with `status_and_headers` after the version and

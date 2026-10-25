@@ -1,0 +1,261 @@
+//! The worktrees the host's owner is removing. No session starts inside one
+//! until its claim lets go, so a removal that finds none of the host's
+//! sessions there has nothing of the host's to wait for, and one that finds
+//! them idle closes them first.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use agent_client_protocol_schema::v1::SessionId;
+use caudra_storage::id::CaudraId;
+use caudra_storage::paths::incremental_canonicalize;
+use flume::{Sender, WeakSender};
+
+use crate::server::Incoming;
+
+/// Tells each connection attached to a session that a worktree removal
+/// closed it, with `sessionId` and the `worktree` removed.
+pub(crate) const SESSION_CLOSED_METHOD: &str = "_caudra/session/closed";
+
+/// A worktree as claimed and with each symlink in it resolved, so a start
+/// inside it counts however either is written.
+#[derive(Clone)]
+pub(crate) struct ClaimedRoot {
+    root: PathBuf,
+    resolved: PathBuf,
+}
+
+/// Refuses the host's new starts inside one worktree until dropped.
+#[must_use]
+pub struct WorktreeClaim {
+    id: u64,
+    events: WeakSender<Incoming>,
+}
+
+/// How the host answered a removal asking it to close its sessions.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IdleClose {
+    /// Each session asked about is closed, its lease free.
+    Closed,
+    /// The host closed none, since sessions asked about still run in the
+    /// worktree: `working` run a turn, wait on their client, or are starting,
+    /// and `stopping` closed before but have not stopped yet.
+    Busy {
+        working: Vec<CaudraId>,
+        stopping: Vec<CaudraId>,
+    },
+    /// The host is stopping, and keeps every session until it has stopped.
+    Stopping,
+}
+
+/// What a session the host has open is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// Runs a turn, waits on its client, or is starting.
+    Working,
+    Idle,
+    /// Closed, but has not stopped yet.
+    Stopping,
+}
+
+/// The claims the host's loop holds, and the removals waiting on the
+/// sessions it closed for them.
+#[derive(Default)]
+pub(crate) struct Claims {
+    held: HashMap<u64, ClaimedRoot>,
+    next_id: u64,
+    waiting: Vec<Waiter>,
+}
+
+/// A removal, by the ID of its claim, waiting on the sessions still closing.
+struct Waiter {
+    claim: u64,
+    closing: HashSet<SessionId>,
+    reply: Sender<IdleClose>,
+}
+
+impl ClaimedRoot {
+    /// Resolves `root` on the caller's thread, never the host's loop.
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            resolved: resolved(root),
+        }
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Whether `cwd`, as written or resolved, is inside.
+    fn holds(&self, cwd: &Path) -> bool {
+        cwd.starts_with(&self.root) || cwd.starts_with(&self.resolved)
+    }
+}
+
+impl WorktreeClaim {
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Closes each of `sessions` the host has open, in one step of its loop,
+    /// unless one is busy, then answers once each has closed. A request the
+    /// host takes later finds them closed.
+    pub fn close_idle(
+        &self,
+        sessions: &[CaudraId],
+    ) -> impl Future<Output = IdleClose> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        if let Some(events) = self.events.upgrade() {
+            let sessions = session_ids(sessions);
+            let _ = events.send(Incoming::CloseIdle {
+                claim: self.id,
+                sessions,
+                reply,
+            });
+        }
+        async move { answer.recv_async().await.unwrap_or(IdleClose::Stopping) }
+    }
+
+    /// What each of `sessions` the host still has open is doing, once its
+    /// loop has taken every request sent before, such as a close it has not
+    /// answered yet. One it has not open is left out. `None` once the host
+    /// is stopping.
+    pub fn activity(
+        &self,
+        sessions: &[CaudraId],
+    ) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        if let Some(events) = self.events.upgrade() {
+            let sessions = session_ids(sessions);
+            let _ = events.send(Incoming::Activity { sessions, reply });
+        }
+        async move { answer.recv_async().await.ok() }
+    }
+}
+
+fn session_ids(sessions: &[CaudraId]) -> Vec<SessionId> {
+    sessions
+        .iter()
+        .map(|id| SessionId::from(id.to_string()))
+        .collect()
+}
+
+impl Drop for WorktreeClaim {
+    fn drop(&mut self) {
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(Incoming::Unclaim(self.id));
+        }
+    }
+}
+
+impl Claims {
+    pub(crate) fn insert(
+        &mut self,
+        root: ClaimedRoot,
+        events: WeakSender<Incoming>,
+    ) -> WorktreeClaim {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.held.insert(id, root);
+        WorktreeClaim { id, events }
+    }
+
+    /// Lets the claim `id` go, and with it the wait of its removal, which no
+    /// longer listens. The sessions it waited on close all the same.
+    pub(crate) fn remove(&mut self, id: u64) {
+        self.held.remove(&id);
+        self.waiting.retain(|waiter| waiter.claim != id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiters(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub(crate) fn get(&self, id: u64) -> Option<&ClaimedRoot> {
+        self.held.get(&id)
+    }
+
+    /// The claimed worktree `cwd` is inside as written, judged without
+    /// touching the file system, since the host's loop asks.
+    pub(crate) fn holding(&self, cwd: &Path) -> Option<&ClaimedRoot> {
+        self.held.values().find(|root| root.holds(cwd))
+    }
+
+    /// Every claimed worktree, for a start to judge its directory against
+    /// once off the loop.
+    pub(crate) fn roots(&self) -> Vec<ClaimedRoot> {
+        self.held.values().cloned().collect()
+    }
+
+    /// The host is stopping and keeps every session until it has, so each
+    /// removal waiting on a close hears so, as one that asks from now on
+    /// does once the loop drops what it asks.
+    pub(crate) fn stop(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// Answers `reply`, for the removal holding `claim`, once each of
+    /// `closing` has closed, at once when none is closing.
+    pub(crate) fn wait(
+        &mut self,
+        claim: u64,
+        closing: HashSet<SessionId>,
+        reply: Sender<IdleClose>,
+    ) {
+        if closing.is_empty() {
+            let _ = reply.send(IdleClose::Closed);
+        } else {
+            self.waiting.push(Waiter {
+                claim,
+                closing,
+                reply,
+            });
+        }
+    }
+
+    /// `session` did not stop in time and stops on in the background, so a
+    /// removal waiting on it hears it still runs there.
+    pub(crate) fn stopping(&mut self, session: &SessionId) {
+        self.waiting.retain(|waiter| {
+            let held = waiter.closing.contains(session);
+            if held {
+                let _ = waiter.reply.send(IdleClose::Busy {
+                    working: Vec::new(),
+                    stopping: session.0.parse().into_iter().collect(),
+                });
+            }
+            !held
+        });
+    }
+
+    /// `session` closed, so a removal waiting on it alone hears it can go on.
+    pub(crate) fn closed(&mut self, session: &SessionId) {
+        self.waiting.retain_mut(|waiter| {
+            waiter.closing.remove(session);
+            let settled = waiter.closing.is_empty();
+            if settled {
+                let _ = waiter.reply.send(IdleClose::Closed);
+            }
+            !settled
+        });
+    }
+}
+
+/// The claimed worktree, among `roots`, that `cwd` is inside once each
+/// symlink in it is resolved, which a start asks on its own thread.
+pub(crate) fn resolved_holder<'a>(roots: &'a [ClaimedRoot], cwd: &Path) -> Option<&'a ClaimedRoot> {
+    if roots.is_empty() {
+        return None;
+    }
+    let cwd = resolved(cwd);
+    roots.iter().find(|root| root.holds(&cwd))
+}
+
+/// `path` with each symlink resolved in turn, and a part that is gone kept
+/// as written, as `caudra serve` judges where a session works.
+fn resolved(path: &Path) -> PathBuf {
+    incremental_canonicalize(path).unwrap_or_else(|| path.to_path_buf())
+}

@@ -10,6 +10,7 @@ license.workspace = true
 web-ui = ["dep:include_dir"]
 
 [dependencies]
+caudra-agent = { workspace = true }
 caudra-storage = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }
@@ -38,6 +39,7 @@ libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
+caudra-agent = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

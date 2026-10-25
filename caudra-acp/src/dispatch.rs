@@ -24,8 +24,9 @@ use crate::child_work::{
     SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session, unknown_task,
 };
 use crate::errors::{
-    INITIALIZE_FIRST, SHUTTING_DOWN, busy_starting, internal, invalid_params, invalid_request,
-    params, parse_params, request_cancelled, still_replaying, unknown_session,
+    INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, internal, invalid_params,
+    invalid_request, params, parse_params, request_cancelled, still_replaying, still_stopping,
+    unknown_session,
 };
 #[cfg(test)]
 use crate::lifecycle::StartStep;
@@ -427,15 +428,19 @@ impl Server {
             Some(SessionSlot::Active(state)) => Some(*state),
             _ => None,
         };
+        let incarnation = self.incarnation.take();
         let closing_slot = SessionSlot::Closing {
             cwd: state.as_ref().map(|state| state.cwd.clone()),
             queued: Vec::new(),
+            incarnation,
         };
         self.sessions.insert(key, closing_slot);
         let ctx = CloseContext {
             connection,
             storage: self.storage.clone(),
             events,
+            stop_within: self.stop_within,
+            incarnation,
         };
         spawn_close(ctx, caller.request, session, state, closing);
     }
@@ -450,6 +455,9 @@ impl Server {
             .count();
         if starting >= MAX_STARTS_IN_FLIGHT {
             return self.respond(caller, Err(busy_starting()));
+        }
+        if let Some(claimed) = self.claims.holding(request.cwd()) {
+            return self.respond(caller, Err(being_removed(claimed.root())));
         }
         let Some(ctx) = self.start_context(caller.connection) else {
             return self.respond(caller, Err(internal(SHUTTING_DOWN)));
@@ -476,6 +484,7 @@ impl Server {
             model_specs: self.model_specs.clone(),
             default_model: self.default_model.clone(),
             events: self.events.upgrade()?,
+            claimed: self.claims.roots(),
         })
     }
 
@@ -491,6 +500,9 @@ impl Server {
                     from: caller.connection,
                     message: raw,
                 });
+            }
+            Some(SessionSlot::Stopping { .. }) => {
+                return self.respond(caller, Err(still_stopping(&sid)));
             }
             _ => {
                 let error = self.missing_session(&sid);
@@ -576,9 +588,10 @@ impl Server {
     }
 
     fn missing_session(&self, sid: &SessionId) -> AcpError {
-        match self.failed.get(sid) {
-            Some(failure) => failure.refusal(),
-            None => unknown_session(sid),
+        match (self.failed.get(sid), self.sessions.get(sid)) {
+            (Some(failure), _) => failure.refusal(),
+            (None, Some(SessionSlot::Stopping { .. })) => still_stopping(sid),
+            (None, _) => unknown_session(sid),
         }
     }
 
@@ -603,7 +616,7 @@ impl Server {
             Some(SessionSlot::Starting { queued, .. }) => {
                 queued.push(Queued { from, message: raw })
             }
-            Some(SessionSlot::Closing { .. }) => {
+            Some(SessionSlot::Closing { .. } | SessionSlot::Stopping { .. }) => {
                 debug!(session = %sid, "session/cancel while closing")
             }
             None => self.cancel_child_session(from, &sid),
@@ -649,7 +662,7 @@ impl Server {
         for slot in self.sessions.values_mut() {
             match slot {
                 SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
-                SessionSlot::Active(_) => {}
+                SessionSlot::Active(_) | SessionSlot::Stopping { .. } => {}
                 SessionSlot::Starting { queued, .. } | SessionSlot::Closing { queued, .. } => {
                     let before = queued.len();
                     queued.retain(|queued| {
@@ -693,7 +706,7 @@ impl Server {
 }
 
 /// Finds the session `sid` names, queueing `queued` behind one that is still
-/// starting or closing.
+/// starting or closing. One still stopping is refused at once.
 fn target<'a>(
     sessions: &'a mut HashMap<SessionId, SessionSlot>,
     failed: &HashMap<SessionId, FailedRuntime>,
@@ -720,6 +733,7 @@ fn target<'a>(
             Ok(Target::Queued)
         }
         Some(SessionSlot::Active(state)) => Ok(Target::Active(state)),
+        Some(SessionSlot::Stopping { .. }) => Err(still_stopping(&sid)),
         None => Ok(Target::Stored(session)),
     }
 }
@@ -893,11 +907,12 @@ mod tests {
 
     use super::*;
     use crate::asks::{McpElicitor, McpElicitors, resolve_presented_permission};
+    use crate::claims::ClaimedRoot;
     use crate::errors::{
-        DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED, TRY_AGAIN_ERROR_CODE,
-        UNKNOWN_SESSION,
+        BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED,
+        TRY_AGAIN_ERROR_CODE, UNKNOWN_SESSION,
     };
-    use crate::lifecycle::{NO_DIRECTORY, StartOutcome, StartStep, close_session};
+    use crate::lifecycle::{NO_DIRECTORY, STOP_WITHIN, StartOutcome, StartStep, close_session};
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES};
     use crate::test_support::{
@@ -2351,6 +2366,37 @@ mod tests {
         }
     }
 
+    /// A start inside a claimed worktree is refused on the loop, so it is
+    /// never listed as starting there, where the removal that claimed it
+    /// would find it, and it takes no thread.
+    #[test]
+    fn a_start_inside_a_claimed_worktree_is_refused_before_it_is_listed() {
+        let mut test = TestServer::initialized();
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        let threads = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&threads);
+        params.start_threads = Some(Arc::new(move || {
+            counting.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        let root = Path::new(project_dir());
+        let events = test.server.events.clone();
+        let _claim = test.server.claims.insert(ClaimedRoot::new(root), events);
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_NEW,
+            json!({"cwd": root, "mcpServers": []}),
+        ));
+
+        let refused = test.next_message();
+        let (code, message) = error_of(&refused);
+        assert_eq!(code, i32::from(ErrorCode::InvalidRequest));
+        assert!(message.ends_with(BEING_REMOVED), "{message}");
+        assert!(test.server.sessions.is_empty());
+        assert_eq!(threads.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn forking_a_missing_session_is_resource_not_found() {
         let mut test = TestServer::initialized();
@@ -2531,7 +2577,7 @@ mod tests {
             panic!("the test session is active");
         };
 
-        let failure = smol::block_on(close_session(*state));
+        let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
         test.server
             .retain_failed(failure.expect("the refusing runtime fails to stop"));
 

@@ -5,7 +5,7 @@ use std::time::Instant;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use caudra_storage::StateDir;
 use http::header::{
@@ -23,8 +23,10 @@ use crate::auth::{
     Auth, DeviceToken, LoginCode, LoginRefusal, require_cli, require_credential,
     require_loopback_host,
 };
+use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
+use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::{SIGNED_IN_LINE, print_line};
 
@@ -72,6 +74,7 @@ pub(crate) struct AppState {
     pub stop: CancellationToken,
     pub sockets: Arc<Sockets>,
     pub state_dir: StateDir,
+    pub projects: Projects,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -86,6 +89,18 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(SEARCH_PATH, get(sessions::search))
         .route(HELD_PATH, get(sessions::held))
         .route(PROJECTS_PATH, get(sessions::projects))
+        .route(
+            projects::PROJECTS_PATH,
+            get(projects::list).post(projects::add),
+        )
+        .route(
+            PROJECT_WORKTREES_PATH,
+            get(projects::worktrees).post(projects::create),
+        )
+        .route(WORKTREE_PATH, delete(projects::remove))
+        .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
+        .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
+        .route(SESSION_PATH, get(projects::session_directory))
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

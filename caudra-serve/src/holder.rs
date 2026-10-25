@@ -18,6 +18,9 @@ use std::thread;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
+use crate::plain_text::plain;
+
+#[cfg(target_os = "linux")]
 const SS: &str = "ss";
 /// `ss` answers in milliseconds, and its answer only adds a name to an error
 /// message, so a slow or chatty one is not waited for.
@@ -167,23 +170,10 @@ fn socket_holder(proc: &Path, inode: u64) -> Option<PortHolder> {
         }
         let name = fs::read(process.path().join(COMM_FILE)).ok()?;
         Some(PortHolder {
-            name: String::from_utf8_lossy(&name)
-                .chars()
-                .filter(|&character| !character.is_control() && !is_bidi_control(character))
-                .collect(),
+            name: plain(String::from_utf8_lossy(&name).trim_end()),
             pid,
         })
     })
-}
-
-/// The marks, embeddings, overrides, and isolates that reorder the text
-/// around them, so a name could make the message read otherwise.
-#[cfg(target_os = "linux")]
-fn is_bidi_control(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
 }
 
 /// Where a descriptor for socket `inode` links under `/proc/<pid>/fd`.
@@ -318,7 +308,7 @@ mod tests {
     #[test_case("python3\n", "python3" ; "plain_name")]
     #[test_case("a\",pid=1,fd=3)\n", "a\",pid=1,fd=3)" ; "name_that_looks_like_ss_fields")]
     #[test_case("evil\u{1b}[2J\u{7}\n", "evil[2J" ; "name_with_escape_sequences")]
-    #[test_case("two\nlines\n", "twolines" ; "name_with_a_newline")]
+    #[test_case("two\nlines\n", "two\\nlines" ; "name_with_a_newline")]
     #[test_case(
         "a\u{061C}b\u{200E}c\u{200F}d\u{202A}e\u{202E}f\u{2066}g\u{2069}h\n",
         "abcdefgh" ;

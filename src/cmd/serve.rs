@@ -1,19 +1,24 @@
 use std::any::Any;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_acp::AcpHost;
+use caudra_acp::{AcpHost, Activity, IdleClose as HostClose};
+use caudra_agent::worktree::Backend;
 use caudra_serve::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, Claim, HostSessions, Instance, READY_LINE,
-    RUNNING_LINE, Running, STOPPED_LINE, ServeError, VERSION, pid_line, print_line,
-    sessions_may_run,
+    AcpConnector, AcpInput, AcpOutput, AcpStopError, CLOSING_WITHIN, Claim, Holders, HostClaim,
+    HostSessions, IdleClose, Instance, Projects, READY_LINE, RUNNING_LINE, Running, STOPPED_LINE,
+    ServeError, Server, VERSION, pid_line, print_line, sessions_may_run,
 };
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
 use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
+use smol::{Timer, future};
 
 use super::HeldToExit;
 use super::acp::{self, Served, ServedGuards};
@@ -26,23 +31,127 @@ const CLAIM_BUDGET: Duration = Duration::from_secs(5);
 const STOP_BUDGET: Duration = Duration::from_secs(5);
 const VERSION_MISMATCH: u8 = 2;
 const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
+/// The last of [`CLOSING_WITHIN`], in which a removal whose closes outlast
+/// the rest asks the host what its sessions there are doing, in case they
+/// outlast it too.
+const ASKING_WITHIN: Duration = Duration::from_secs(2);
 
 /// The server's one ACP host, which every browser socket connects to until
-/// the stop takes it.
-struct SharedHost(Mutex<Option<AcpHost>>);
+/// the stop takes it. `stopping` is set before the stop takes it, so a
+/// removal that finds no host, or a host that answers as it stops, hears the
+/// host is stopping, never that it has nothing open.
+struct SharedHost {
+    host: Mutex<Option<AcpHost>>,
+    stopping: Arc<AtomicBool>,
+}
 
 impl SharedHost {
+    fn new(host: AcpHost) -> Self {
+        Self {
+            host: Mutex::new(Some(host)),
+            stopping: Arc::default(),
+        }
+    }
+
     fn host(&self) -> MutexGuard<'_, Option<AcpHost>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.host.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 }
 
 impl HostSessions for SharedHost {
-    /// Asks the host without holding it, so a stop never waits on the answer.
-    fn open_sessions(&self) -> Vec<OpenSession> {
+    /// Asks the host without holding it, so a stop never waits on the answer,
+    /// and counts an answer that comes once the stop began as none.
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
         let asked = self.host().as_ref().map(AcpHost::sessions);
-        asked.map(smol::block_on).unwrap_or_default()
+        let open = smol::block_on(asked?);
+        (!self.stopping()).then_some(open)
     }
+
+    /// Claims through the host without holding it, as the asking does.
+    fn claim(&self, root: &Path) -> Option<HostClaim> {
+        if self.stopping() {
+            return None;
+        }
+        let asked = self.host().as_ref().map(|host| host.claim(root));
+        let claim = smol::block_on(asked?)?;
+        let stopping = Arc::clone(&self.stopping);
+        Some(HostClaim::new(move |sessions| {
+            if stopping.load(Ordering::SeqCst) {
+                return IdleClose::Stopping;
+            }
+            closed_within(
+                claim.close_idle(sessions),
+                || claim.activity(sessions),
+                sessions,
+                CLOSING_WITHIN,
+                ASKING_WITHIN,
+            )
+        }))
+    }
+}
+
+/// What the host answers about its closes of `asked` within `within`, an
+/// answer that comes at any time before then counting. Should none come,
+/// what the host said, asked within the last `asking` of it, each one it
+/// still has open is doing. One it said nothing about counts as open.
+fn closed_within<Asking>(
+    closing: impl Future<Output = HostClose>,
+    activity: impl FnOnce() -> Asking,
+    asked: &[CaudraId],
+    within: Duration,
+    asking: Duration,
+) -> IdleClose
+where
+    Asking: Future<Output = Option<Vec<(CaudraId, Activity)>>>,
+{
+    let began = Instant::now();
+    let deadline = began + within;
+    let answered = async { Ok(closing.await) };
+    let said = async {
+        Timer::at(began + within.saturating_sub(asking)).await;
+        let said = answered_by(activity(), deadline).await;
+        Timer::at(deadline).await;
+        Err(said)
+    };
+    match smol::block_on(future::or(answered, said)) {
+        Ok(HostClose::Closed) => IdleClose::Closed,
+        Ok(HostClose::Busy { working, stopping }) => IdleClose::Busy(Holders {
+            working,
+            stopping,
+            open: Vec::new(),
+        }),
+        Ok(HostClose::Stopping) => IdleClose::Stopping,
+        Err(Some(Some(activity))) if activity.is_empty() => IdleClose::Closed,
+        Err(Some(Some(activity))) => IdleClose::StillClosing(holders(activity)),
+        Err(Some(None)) => IdleClose::Stopping,
+        Err(None) => IdleClose::StillClosing(Holders::open(asked.to_vec())),
+    }
+}
+
+/// What `answering` answers by `deadline`, else `None`.
+async fn answered_by<T>(answering: impl Future<Output = T>, deadline: Instant) -> Option<T> {
+    let answered = async { Some(answering.await) };
+    let ran_out = async {
+        Timer::at(deadline).await;
+        None
+    };
+    future::or(answered, ran_out).await
+}
+
+fn holders(activity: Vec<(CaudraId, Activity)>) -> Holders {
+    let mut holders = Holders::default();
+    for (session, doing) in activity {
+        match doing {
+            Activity::Working => holders.working.push(session),
+            Activity::Stopping => holders.stopping.push(session),
+            Activity::Idle => holders.open.push(session),
+        }
+    }
+    holders
 }
 
 impl AcpConnector for SharedHost {
@@ -54,6 +163,7 @@ impl AcpConnector for SharedHost {
 
     /// Stops every session, answering its prompts and releasing its lease.
     fn shutdown(&self) -> Result<(), AcpStopError> {
+        self.stopping.store(true, Ordering::SeqCst);
         let Some(host) = self.host().take() else {
             return Ok(());
         };
@@ -81,18 +191,45 @@ pub fn run(
     let Served {
         params,
         storage,
+        worktrees,
         guards: ServedGuards {
             ephemeral_root,
             logging,
         },
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
-    let host = SharedHost(Mutex::new(Some(caudra_acp::host(params, storage))));
+    let host = Arc::new(SharedHost::new(caudra_acp::host(params, storage.clone())));
+    let projects = Projects::new(
+        storage,
+        Backend::select(&worktrees, None),
+        Arc::clone(&host) as Arc<dyn HostSessions>,
+    );
 
-    let server = instance.serve(SocketAddr::new(bind, port), Arc::new(host))?;
-    print_line(format_args!("{READY_LINE}\n{}", server.login_url()?));
-    held_while_running(server.wait(), ephemeral_root, (logging, hold), held)?;
+    let server = instance.serve(SocketAddr::new(bind, port), host, projects)?;
+    let login_url = server.login_url();
+    served(server, login_url, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prints `login_url`, then waits for the server to stop. Without a link,
+/// stops it at once. Either stop passes on as [`held_while_running`] says,
+/// before the link's error.
+fn served(
+    server: Server,
+    login_url: Result<String, ServeError>,
+    ephemeral_root: Option<EphemeralRoot>,
+    guards: impl Any,
+    held: &mut HeldToExit,
+) -> Result<(), ServeError> {
+    let stopped = match &login_url {
+        Ok(login_url) => {
+            print_line(format_args!("{READY_LINE}\n{login_url}"));
+            server.wait()
+        }
+        Err(_) => server.stop(),
+    };
+    held_while_running(stopped, ephemeral_root, guards, held)?;
+    login_url.map(drop)
 }
 
 /// Passes on how the server stopped. A stop that may have left sessions
@@ -142,8 +279,12 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
     use std::thread;
 
+    use caudra_acp::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeResolver};
+    use caudra_providers::Timeouts;
+    use caudra_providers::model::Model;
     use caudra_storage::try_instance_lock;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -155,6 +296,7 @@ mod tests {
 
     const STOP_REFUSED: &str = "a session would not stop";
     const STOP_THREAD_FAILED: &str = "no thread to stop the sessions on";
+    const NO_LOGIN_LINK: &str = "no login link could be made";
     const LEFT_RUNNING: &str = "a session that did not stop ran without the signs that Caudra runs";
     const HELD_PAST_EXIT: &str = "the process kept a sign that Caudra runs after main let go";
     const REMOVED_UNDER_SESSIONS: &str =
@@ -162,6 +304,238 @@ mod tests {
     const LEFT_BEHIND: &str = "a clean stop left its ephemeral root behind";
     const NOT_A_SERVER: &str = "the state directory already had a server";
     const STOP_DEADLINE: Duration = Duration::from_secs(10);
+    const MODEL_SPEC: &str = "openai/gpt-5";
+    const NO_HOST_CLAIM: &str = "a running host must take a claim";
+    const READ_AS_NONE_OPEN: &str = "a stopping host must never read as having nothing open";
+    const CLAIMED_WHILE_STOPPING: &str = "a stopping host must take no new claim";
+    const CLOSED_WHILE_STOPPING: &str = "a stopping host must close nothing for a removal";
+    const HEARD_WITHIN: Duration = Duration::from_secs(5);
+    const NOT_RESOLVING: &str = "the claim never began resolving its path";
+    const CONNECT_WAITED: &str = "a connect must not wait on a claim resolving its path";
+    const SHORT_WAIT: Duration = Duration::from_millis(20);
+    const WAITED_PAST: &str = "a removal must stop waiting on closes once its wait runs out";
+    const CLOSE_IN_TIME_REFUSED: &str =
+        "a close that ends before the wait runs out must count as closed";
+
+    /// Accounts that are signed in, never the machine's.
+    struct SignedIn;
+
+    impl AcpAccounts for SignedIn {
+        fn check(&self, _model: &Model) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn default_model(&self) -> Result<Model, String> {
+            Model::from_spec(MODEL_SPEC).map_err(|error| error.to_string())
+        }
+
+        fn model_specs(&self) -> Vec<String> {
+            vec![MODEL_SPEC.to_owned()]
+        }
+    }
+
+    /// The host `caudra serve` shares, with no session open, keeping its
+    /// state in `storage`.
+    fn idle_host(storage: StateDir) -> SharedHost {
+        let runtime_resolver: AcpRuntimeResolver = Arc::new(|_, _| Ok(AcpRuntime::default()));
+        let params = AcpParams {
+            model: Model::from_spec(MODEL_SPEC).unwrap(),
+            timeouts: Timeouts::default(),
+            thinking: Default::default(),
+            system_prompt_profile_override: None,
+            permission_mode: None,
+            model_policy: Arc::default(),
+            runtime_resolver,
+            accounts: Arc::new(SignedIn),
+            stored_tools: Arc::default(),
+        };
+        SharedHost::new(caudra_acp::host(params, storage))
+    }
+
+    /// From the moment the stop begins, before it takes the host, and after,
+    /// each removal hears the host is stopping: its listing never reads as
+    /// nothing open, it gets no claim, and a claim it holds closes nothing.
+    #[test]
+    fn a_host_whose_stop_began_tells_every_removal_so() {
+        let temp = TempDir::new().unwrap();
+        let host = idle_host(StateDir::from_path(temp.path().to_owned()));
+        let claim = host.claim(temp.path()).expect(NO_HOST_CLAIM);
+        assert_eq!(host.open_sessions().map(|open| open.len()), Some(0));
+
+        host.stopping.store(true, Ordering::SeqCst);
+
+        assert!(host.open_sessions().is_none(), "{READ_AS_NONE_OPEN}");
+        assert!(
+            host.claim(temp.path()).is_none(),
+            "{CLAIMED_WHILE_STOPPING}"
+        );
+        assert_eq!(
+            claim.close_idle(&[]),
+            IdleClose::Stopping,
+            "{CLOSED_WHILE_STOPPING}"
+        );
+        drop(claim);
+        host.shutdown().unwrap();
+        assert!(host.open_sessions().is_none(), "{READ_AS_NONE_OPEN}");
+        assert!(
+            host.claim(temp.path()).is_none(),
+            "{CLAIMED_WHILE_STOPPING}"
+        );
+    }
+
+    /// A claim resolving its worktree's path leaves the host free, so a
+    /// browser that connects meanwhile is served at once.
+    #[test]
+    fn a_connect_while_a_claim_resolves_its_path_is_served_at_once() {
+        let temp = TempDir::new().unwrap();
+        let host = idle_host(StateDir::from_path(temp.path().to_owned()));
+        let (entered, resolving) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        host.host().as_mut().unwrap().resolving_claims(move || {
+            let _ = entered.send(());
+            let _ = released.lock().unwrap().recv();
+        });
+        let (connected, served) = mpsc::channel();
+
+        let (claimed, served_at_once) = thread::scope(|scope| {
+            let claiming = scope.spawn(|| host.claim(temp.path()));
+            resolving.recv_timeout(HEARD_WITHIN).expect(NOT_RESOLVING);
+            scope.spawn(|| {
+                host.connect(Box::new(smol::io::empty()), Box::new(smol::io::sink()));
+                let _ = connected.send(());
+            });
+            let served_at_once = served.recv_timeout(HEARD_WITHIN).is_ok();
+            let _ = release.send(());
+            (claiming.join().unwrap(), served_at_once)
+        });
+
+        assert!(served_at_once, "{CONNECT_WAITED}");
+        assert!(claimed.is_some(), "{NO_HOST_CLAIM}");
+        drop(claimed);
+        host.shutdown().unwrap();
+    }
+
+    /// What a removal hears once its closes outlast its wait.
+    enum Late {
+        /// The host says what each is doing.
+        Says(Vec<Activity>),
+        /// The host says nothing in time either.
+        Silent,
+    }
+
+    /// A removal whose closes outlast its wait hears what the host says
+    /// each session still open there is doing, so one whose answer that it
+    /// is busy came too late is named as busy, never as stopping. Each the
+    /// host says nothing about in time counts as open, and none left open
+    /// as closed.
+    #[test_case(Late::Says(vec![Activity::Working, Activity::Stopping]) ; "busy_and_stopping")]
+    #[test_case(Late::Says(vec![Activity::Idle]) ; "idle")]
+    #[test_case(Late::Says(Vec::new()) ; "none_left")]
+    #[test_case(Late::Silent ; "silent")]
+    fn closes_that_outlast_the_wait_name_what_the_host_says(late: Late) {
+        let asked: Vec<CaudraId> = match &late {
+            Late::Says(doing) => doing.iter().map(|_| CaudraId::generate()).collect(),
+            Late::Silent => vec![CaudraId::generate()],
+        };
+        let doing_so = |doing: &[Activity], so: Activity| -> Vec<CaudraId> {
+            asked
+                .iter()
+                .zip(doing)
+                .filter(|(_, doing)| **doing == so)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let expected = match &late {
+            Late::Says(doing) if doing.is_empty() => IdleClose::Closed,
+            Late::Says(doing) => IdleClose::StillClosing(Holders {
+                working: doing_so(doing, Activity::Working),
+                stopping: doing_so(doing, Activity::Stopping),
+                open: doing_so(doing, Activity::Idle),
+            }),
+            Late::Silent => IdleClose::StillClosing(Holders::open(asked.clone())),
+        };
+        let says = match late {
+            Late::Says(doing) => Some(asked.iter().copied().zip(doing).collect::<Vec<_>>()),
+            Late::Silent => None,
+        };
+        let (answered, answer) = mpsc::channel();
+        let closing = asked.clone();
+        thread::spawn(move || {
+            let heard = closed_within(
+                future::pending(),
+                move || async move {
+                    match says {
+                        Some(says) => Some(says),
+                        None => future::pending().await,
+                    }
+                },
+                &closing,
+                SHORT_WAIT,
+                SHORT_WAIT,
+            );
+            let _ = answered.send(heard);
+        });
+
+        assert_eq!(
+            answer.recv_timeout(HEARD_WITHIN),
+            Ok(expected),
+            "{WAITED_PAST}"
+        );
+    }
+
+    /// A close that ends once the host was asked what its sessions are
+    /// doing, but before the wait runs out, counts as closed, though the
+    /// host said it was still stopping.
+    #[test]
+    fn a_close_that_ends_in_the_last_of_the_wait_counts_as_closed() {
+        let id = CaudraId::generate();
+        let (release, released) = smol::channel::bounded::<()>(1);
+        let closing = async move {
+            let _ = released.recv().await;
+            HostClose::Closed
+        };
+        let activity = move || {
+            let _ = release.try_send(());
+            future::ready(Some(vec![(id, Activity::Stopping)]))
+        };
+
+        let heard = closed_within(
+            closing,
+            activity,
+            &[id],
+            HEARD_WITHIN,
+            HEARD_WITHIN.saturating_sub(SHORT_WAIT),
+        );
+
+        assert_eq!(heard, IdleClose::Closed, "{CLOSE_IN_TIME_REFUSED}");
+    }
+
+    #[test]
+    fn a_busy_answer_in_time_names_who_holds_the_worktree() {
+        let (working, stopping) = (CaudraId::generate(), CaudraId::generate());
+        let busy = HostClose::Busy {
+            working: vec![working],
+            stopping: vec![stopping],
+        };
+
+        let heard = closed_within(
+            future::ready(busy),
+            future::pending,
+            &[working, stopping],
+            HEARD_WITHIN,
+            HEARD_WITHIN,
+        );
+
+        assert_eq!(
+            heard,
+            IdleClose::Busy(Holders {
+                working: vec![working],
+                stopping: vec![stopping],
+                open: Vec::new(),
+            })
+        );
+    }
 
     /// Stands in for a host whose sessions stop, or do not.
     struct Host {
@@ -169,8 +543,12 @@ mod tests {
     }
 
     impl HostSessions for Host {
-        fn open_sessions(&self) -> Vec<OpenSession> {
-            Vec::new()
+        fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+            Some(Vec::new())
+        }
+
+        fn claim(&self, _: &Path) -> Option<HostClaim> {
+            Some(HostClaim::new(|_| IdleClose::Closed))
         }
     }
 
@@ -195,14 +573,16 @@ mod tests {
         (root, path)
     }
 
-    /// Serves a state directory with `host`, asks it to stop as `caudra serve
-    /// --replace` does, and returns how it stopped, what it left for `main`,
-    /// its state directory, and where its ephemeral root was. The replace
-    /// runs on a thread of its own and is never waited for, so a stop that
-    /// keeps the serve lock costs the test no replace budget.
+    /// Serves a state directory with `host`, with `login_url` its link, asks
+    /// it to stop as `caudra serve --replace` does, and returns how it
+    /// stopped, what it left for `main`, its state directory, and where its
+    /// ephemeral root was. The replace runs on a thread of its own and is
+    /// never waited for, so a stop that keeps the serve lock costs the test
+    /// no replace budget.
     fn stop_server(
         temp: &TempDir,
         host: Host,
+        login_url: Result<String, ServeError>,
     ) -> (Result<(), ServeError>, HeldToExit, StateDir, PathBuf) {
         #[cfg(unix)]
         fs::set_permissions(temp.path(), Permissions::from_mode(PRIVATE_MODE)).unwrap();
@@ -212,10 +592,17 @@ mod tests {
         let Claim::Won(instance) = Instance::claim(&storage, CLAIM_BUDGET).unwrap() else {
             panic!("{NOT_A_SERVER}");
         };
+        let host = Arc::new(host);
+        let projects = Projects::new(
+            storage.clone(),
+            Backend::git(None),
+            Arc::clone(&host) as Arc<dyn HostSessions>,
+        );
         let server = instance
             .serve(
                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
-                Arc::new(host),
+                host,
+                projects,
             )
             .unwrap();
         let Claim::Running(running) = Instance::claim(&storage, CLAIM_BUDGET).unwrap() else {
@@ -224,7 +611,7 @@ mod tests {
         let replacing = storage.clone();
         thread::spawn(move || Instance::replace(&replacing, &running.record, STOP_BUDGET));
         let mut held = HeldToExit::default();
-        let stopped = held_while_running(server.wait(), Some(root), hold, &mut held);
+        let stopped = served(server, login_url, Some(root), hold, &mut held);
         (stopped, held, storage, root_path)
     }
 
@@ -251,7 +638,8 @@ mod tests {
     fn failed_stop_keeps_the_signs_of_a_running_caudra_and_leaves_its_state_behind() {
         let temp = TempDir::new().unwrap();
 
-        let (stopped, held, storage, root) = stop_server(&temp, Host { stops: false });
+        let (stopped, held, storage, root) =
+            stop_server(&temp, Host { stops: false }, Ok(String::new()));
 
         assert!(
             matches!(&stopped, Err(ServeError::AcpStop(error)) if error.to_string() == STOP_REFUSED),
@@ -267,11 +655,38 @@ mod tests {
     fn clean_stop_lets_every_guard_go() {
         let temp = TempDir::new().unwrap();
 
-        let (stopped, _held, storage, root) = stop_server(&temp, Host { stops: true });
+        let (stopped, _held, storage, root) =
+            stop_server(&temp, Host { stops: true }, Ok(String::new()));
 
         assert!(stopped.is_ok(), "{stopped:?}");
         assert!(!instances_held(&storage));
         assert!(!root.exists(), "{LEFT_BEHIND}");
+    }
+
+    /// A server whose login link cannot be made stops at once, and that stop
+    /// passes on as any other does: one that may have left sessions running
+    /// keeps every sign that Caudra runs and its state, and fails as it
+    /// did; a clean one lets both go, and fails for the link.
+    #[test_case(false ; "sessions_that_refused_to_stop")]
+    #[test_case(true ; "sessions_that_stopped")]
+    fn a_server_without_a_login_link_stops_as_any_other(stops: bool) {
+        let temp = TempDir::new().unwrap();
+        let no_link = ServeError::Io(io::Error::other(NO_LOGIN_LINK));
+
+        let (stopped, held, storage, root) = stop_server(&temp, Host { stops }, Err(no_link));
+
+        let failed_for = |error: &ServeError, expected: &str| error.to_string().contains(expected);
+        let expected = if stops { NO_LOGIN_LINK } else { STOP_REFUSED };
+        assert!(
+            stopped
+                .as_ref()
+                .is_err_and(|error| failed_for(error, expected)),
+            "{stopped:?}"
+        );
+        assert_eq!(instances_held(&storage), !stops, "{LEFT_RUNNING}");
+        assert_eq!(root.exists(), !stops, "{REMOVED_UNDER_SESSIONS}");
+        drop(held);
+        assert!(!instances_held(&storage), "{HELD_PAST_EXIT}");
     }
 
     #[test_case(ServeError::Io(io::Error::other(STOP_THREAD_FAILED)); "a_stop_thread_that_never_started")]

@@ -9,7 +9,7 @@ use color_eyre::eyre::Context;
 
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::{FeatureFlags, ProviderConfig, load_permissions};
+use caudra_config::{FeatureFlags, ProviderConfig, WorktreesConfig, load_permissions};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
@@ -199,6 +199,7 @@ pub fn run(model_arg: Option<&str>, cli: &Cli) -> Result<()> {
 pub(super) struct Served {
     pub params: AcpParams,
     pub storage: StateDir,
+    pub worktrees: WorktreesConfig,
     pub guards: ServedGuards,
 }
 
@@ -314,6 +315,7 @@ pub(super) fn prepare(
             ),
         },
         storage,
+        worktrees: config.worktrees,
         guards: ServedGuards {
             ephemeral_root,
             logging,

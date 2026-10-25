@@ -7,12 +7,14 @@ import {
   SidebarHeader,
 } from "@/components/ui/sidebar"
 import { serverVersion } from "@/lib/server-status"
-import { ProjectList, SearchBox, SessionList } from "@/sessions/session-list"
+import { ProjectTree } from "@/projects/project-tree"
+import { SearchBox, SessionList } from "@/sessions/session-list"
 import { useApp } from "@/store"
 
-/** Lists the sessions again once the server is reachable, once the chat
- * reconnects, when a session opens that the list does not hold, and when
- * the page comes back into focus, so a session a terminal let go of shows. */
+/** Lists the sessions and projects again once the server is reachable,
+ * once the chat reconnects, and when the page comes back into focus, so a
+ * session a terminal let go of, or a worktree it made, shows; and the
+ * sessions when one opens that the list does not hold. */
 function useListedSessions() {
   const online = useApp((state) => state.connection === "online")
   const chatOpen = useApp((state) => state.chatConnection === "open")
@@ -23,27 +25,32 @@ function useListedSessions() {
       state.listed !== null &&
       !state.listed.some((session) => session.id === state.activeSessionId)
   )
-  const refresh = useApp((state) => state.refreshSessions)
+  const refreshSessions = useApp((state) => state.refreshSessions)
+  const refreshProjects = useApp((state) => state.refreshProjects)
   useEffect(() => {
     if (online) {
-      void refresh()
+      void refreshSessions()
+      void refreshProjects()
     }
-  }, [online, chatOpen, refresh])
+  }, [online, chatOpen, refreshSessions, refreshProjects])
   // Only opening a session asks: a list that finds the open session on a
   // later page, or loses it to a refresh, must not list again from the top.
   useEffect(() => {
     if (online && unlisted) {
-      void refresh()
+      void refreshSessions()
     }
   }, [activeSessionId])
   useEffect(() => {
     if (!online) {
       return
     }
-    const refreshed = () => void refresh()
+    const refreshed = () => {
+      void refreshSessions()
+      void refreshProjects()
+    }
     window.addEventListener("focus", refreshed)
     return () => window.removeEventListener("focus", refreshed)
-  }, [online, refresh])
+  }, [online, refreshSessions, refreshProjects])
 }
 
 export function AppSidebar() {
@@ -56,7 +63,7 @@ export function AppSidebar() {
         <SearchBox />
       </SidebarHeader>
       <SidebarContent>
-        <ProjectList />
+        <ProjectTree />
         <SessionList />
       </SidebarContent>
       <SidebarFooter

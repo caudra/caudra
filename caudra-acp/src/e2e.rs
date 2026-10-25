@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
+use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::AgentConfig;
 use caudra_agent::prompt::TITLE_SYSTEM;
 use caudra_agent::tools::native::task::TaskTool;
@@ -33,9 +35,10 @@ use serde_json::{Value, json};
 use smol::Unblock;
 use tempfile::TempDir;
 
+use crate::lifecycle::STOP_WITHIN;
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
-use crate::{AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
+use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
@@ -64,6 +67,7 @@ const SESSION_ID_FIELD: &[u8] = br#""sessionId""#;
 const SESSION_UPDATE: &str = "session/update";
 const REQUEST_PERMISSION: &str = "session/request_permission";
 const PERMISSION_OUTCOME_SELECTED: &str = "selected";
+const LATE_STOP_FAILED: &str = "the runtime failed once its stop was let go on";
 
 /// Runs `scenario` in a child copy of this test binary, so nothing it stores
 /// reaches the machine's own directories.
@@ -303,6 +307,7 @@ fn params(spec: &str, models: &Models) -> AcpParams {
         stored_tools: Arc::default(),
         start_steps: None,
         start_threads: None,
+        stopped: None,
     }
 }
 
@@ -422,6 +427,49 @@ impl HeldStart {
     }
 }
 
+/// How a runtime [`stopping_slowly`] gives ends its stop once released.
+#[derive(Clone, Copy)]
+enum Ending {
+    Stops,
+    Fails,
+}
+
+/// A runtime whose shutdown waits until the sender beside its receiver
+/// drops, then ends as told.
+struct StopsOnceReleased(Receiver<()>, Ending);
+
+impl AcpRuntimeGuard for StopsOnceReleased {
+    fn shutdown(&mut self) -> Result<(), String> {
+        let _ = self.0.recv();
+        match self.1 {
+            Ending::Stops => Ok(()),
+            Ending::Fails => Err(LATE_STOP_FAILED.to_owned()),
+        }
+    }
+}
+
+/// What a test holds of the runtimes [`stopping_slowly`] gives: none stops
+/// until `release` drops, and `stopped` hears each session that was still
+/// stopping once the host settled its stop.
+struct SlowStops {
+    release: Sender<()>,
+    stopped: Receiver<SessionId>,
+}
+
+fn stopping_slowly(mut params: AcpParams, ending: Ending) -> (AcpParams, SlowStops) {
+    let (release, released) = flume::bounded(1);
+    let (heard, stopped) = flume::unbounded();
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        Ok(AcpRuntime {
+            guard: Some(Box::new(StopsOnceReleased(released.clone(), ending))),
+            ..resolve(cwd, stored)?
+        })
+    });
+    params.stopped = Some(heard);
+    (params, SlowStops { release, stopped })
+}
+
 /// Whether nothing holds the lease of session `sid` any longer.
 fn lease_is_free(sid: &Value) -> bool {
     let id = sid.as_str().unwrap().parse().unwrap();
@@ -444,9 +492,18 @@ impl Host {
 
     /// A host whose connections each queue at most `budget` unread bytes.
     fn start_with(budget: usize, params: impl FnOnce(&Models) -> AcpParams) -> Self {
+        Self::stopping_within(STOP_WITHIN, budget, params)
+    }
+
+    /// A host that gives each closing session `within` to stop.
+    fn stopping_within(
+        within: Duration,
+        budget: usize,
+        params: impl FnOnce(&Models) -> AcpParams,
+    ) -> Self {
         let models = Models::default();
         let storage = StateDir::resolve().unwrap();
-        let host = AcpHost::start(params(&models), storage, Discovery::Off, budget);
+        let host = AcpHost::start(params(&models), storage, Discovery::Off, budget, within);
         Self {
             host,
             models,
@@ -790,10 +847,11 @@ fn orca_initialize() -> Value {
 
 mod tests {
     use std::fs::File;
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
     use std::{env, fs, io, slice, thread};
 
     use agent_client_protocol_schema::v1::ErrorCode;
@@ -809,15 +867,17 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Client, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models, OUTPUT_TOKENS,
+        Client, Ending, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models, OUTPUT_TOKENS,
         PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD, SESSION_TITLE,
-        SESSION_UPDATE, Script, StopsReadingAt, delegating, is_response, isolated, isolated_with,
-        lease_is_free, methods, option_of_kind, orca_initialize, params, parse, prompt_params,
-        script_for, titling, update_kind, updates,
+        SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response, isolated,
+        isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params, parse,
+        prompt_params, script_for, stopping_slowly, titling, update_kind, updates,
     };
     use crate::child_work::{CLIENT_CHILD_WORK, SUBAGENT_FINISHED, SUBAGENT_SPAWNED};
+    use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
     use crate::errors::{
-        DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, TRY_AGAIN_ERROR_CODE,
+        BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
+        TRY_AGAIN_ERROR_CODE,
     };
     use crate::lifecycle::StartStep;
     use crate::outbound::{
@@ -834,6 +894,17 @@ mod tests {
 
     const PROJECT: &str = "project";
     const OTHER_PROJECT: &str = "other";
+    const LINKED_PROJECT: &str = "linked";
+    const RAN_AFTER_CLOSE: &str = "a prompt the host got after the close must never run";
+    const LEASE_KEPT: &str = "a session closed for a removal must let go of its lease";
+    const CLAIMED_WHILE_STOPPING: &str = "a stopping host must refuse a new claim";
+    const SHORT_STOP: Duration = Duration::from_millis(50);
+    const STOPPING_LEASE_FREED: &str = "a session still stopping must keep its lease";
+    const STOPPED_AFTER_LATE_FAILURE: &str =
+        "a shutdown must fail while a runtime whose late stop failed still runs";
+    const STOPPED_WHILE_STOPPING: &str = "a shutdown must fail while a session is still stopping, so the server keeps its signs of running";
+    const RESOLVED_WHEN_ASKED: &str =
+        "a claim must resolve its path once awaited, never while its caller holds the host";
     const PROMPT: &str = "rename foo to bar";
     const REPLY: &str = "Renamed.";
     const OTHER_REPLY: &str = "Nothing to rename.";
@@ -2324,6 +2395,329 @@ mod tests {
             assert_eq!(while_starting, slice::from_ref(&session));
             assert_eq!(open, [session]);
             assert!(closed.is_empty(), "{closed:?}");
+        });
+    }
+
+    /// A start the host took before a removal claimed its worktree is
+    /// listed there, holding the removal off, and one sent after the claim
+    /// is refused: exactly one of the two goes ahead, in either order. The
+    /// start is held before it opens storage, so no lease names it yet.
+    #[test_case(true ; "start_first")]
+    #[test_case(false ; "claim_first")]
+    fn a_start_and_a_claim_on_one_worktree_never_both_go_ahead(start_first: bool) {
+        isolated(|| {
+            let mut held = None;
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut params = params(SELECTED_SPEC, models);
+                held = Some(HeldStarts::hold(&mut params, |_, step| {
+                    step == StartStep::Opening
+                }));
+                params
+            });
+            let held = held.unwrap();
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let new_session = json!({"cwd": cwd, "mcpServers": []});
+            let claim = || smol::block_on(host.host.claim(&cwd)).unwrap();
+            let listed = || smol::block_on(host.host.sessions());
+
+            let (answer, listing, _claim) = if start_first {
+                let starting = client.request(methods::SESSION_NEW, new_session);
+                let paused = held.next();
+                let claimed = claim();
+                let listing = listed();
+                drop(paused);
+                (client.response(starting), listing, claimed)
+            } else {
+                let claimed = claim();
+                let starting = client.request(methods::SESSION_NEW, new_session);
+                (client.response(starting), listed(), claimed)
+            };
+
+            let held_off = listing
+                .iter()
+                .any(|open| open.cwd.as_ref().is_some_and(|open| open.starts_with(&cwd)));
+            let refused = answer["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(BEING_REMOVED));
+            assert_eq!((held_off, refused), (start_first, !start_first), "{answer}");
+        });
+    }
+
+    /// A claim covers its worktree however the start or the claim reaches
+    /// it, and lets starts in again once dropped.
+    #[test_case(true ; "start_through_a_symlink")]
+    #[test_case(false ; "claim_through_a_symlink")]
+    fn a_claim_refuses_starts_where_a_symlink_leads(start_through_link: bool) {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let link = cwd.with_file_name(LINKED_PROJECT);
+            symlink(&cwd, &link).unwrap();
+            let _link_script = script_for(&client.models, &link);
+            let (claimed, started) = if start_through_link {
+                (&cwd, &link)
+            } else {
+                (&link, &cwd)
+            };
+            let new_session = json!({"cwd": started, "mcpServers": []});
+            let claim = smol::block_on(host.host.claim(claimed)).unwrap();
+
+            let refused = client.request(methods::SESSION_NEW, new_session.clone());
+            let refused = client.response(refused);
+            drop(claim);
+            let started = client.request(methods::SESSION_NEW, new_session);
+            let started = client.response(started);
+
+            let message = refused["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.ends_with(BEING_REMOVED), "{refused}");
+            assert!(started["result"]["sessionId"].is_string(), "{started}");
+            host.shutdown();
+        });
+    }
+
+    /// A turn the session took first keeps it open, named, and a prompt the
+    /// host gets after the close is answered as for any closed session,
+    /// never run: whichever comes first, the other does not go ahead.
+    #[test_case(true ; "prompt_first")]
+    #[test_case(false ; "close_first")]
+    fn a_prompt_and_a_removal_close_never_both_go_ahead(prompt_first: bool) {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let sid = prompted(&mut client, &cwd, &script);
+            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            let claim = smol::block_on(host.host.claim(&cwd)).unwrap();
+
+            if prompt_first {
+                script.reply(Reply::Hang);
+                let running = client.prompt(&sid, PROMPT);
+                script.requested();
+                let answer = smol::block_on(claim.close_idle(&[id]));
+                client.cancel(&sid);
+                let ended = client.response(running);
+
+                assert_eq!(
+                    answer,
+                    IdleClose::Busy {
+                        working: vec![id],
+                        stopping: Vec::new()
+                    }
+                );
+                assert_eq!(ended["result"]["stopReason"], CANCELLED);
+            } else {
+                script.reply(Reply::Text(REPLY));
+                let closing = claim.close_idle(&[id]);
+                let refused = client.prompt(&sid, PROMPT);
+                let answer = smol::block_on(closing);
+                let frames = client.until_response(refused);
+
+                assert_eq!(answer, IdleClose::Closed);
+                let told = frames
+                    .iter()
+                    .find(|frame| frame["method"] == SESSION_CLOSED_METHOD)
+                    .unwrap_or_else(|| panic!("no close notice in {frames:#?}"));
+                assert_eq!(told["params"], json!({"sessionId": sid, "worktree": cwd}));
+                let refused = frames.last().unwrap();
+                assert_eq!(refused["error"]["code"], RESOURCE_NOT_FOUND, "{refused}");
+                assert!(script.requests.is_empty(), "{RAN_AFTER_CLOSE}");
+                assert!(lease_is_free(&sid), "{LEASE_KEPT}");
+            }
+            host.shutdown();
+        });
+    }
+
+    /// A stopping host closes nothing for a removal, since it keeps each
+    /// session until it has stopped, and says so.
+    #[test]
+    fn a_stopping_host_closes_nothing_for_a_removal() {
+        isolated(|| {
+            let mut held = None;
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                let mut params = params(SELECTED_SPEC, models);
+                held = Some(HeldStarts::hold(&mut params, |_, step| {
+                    step == StartStep::Opening
+                }));
+                params
+            });
+            let held = held.unwrap();
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let (other, _other_script) = client.project(OTHER_PROJECT);
+            let claim = smol::block_on(host.host.claim(&other)).unwrap();
+            let running = smol::block_on(claim.close_idle(&[]));
+            let claimed_late = host.host.claim(&other);
+            client.request(methods::SESSION_NEW, json!({"cwd": cwd, "mcpServers": []}));
+            let paused = held.next();
+
+            let mut stopping = Box::pin(host.host.shutdown());
+            let _ = future::block_on(future::poll_once(&mut stopping));
+            let listed = client.request(methods::SESSION_LIST, json!({}));
+            let refused = client.response(listed);
+            let while_stopping = smol::block_on(claim.close_idle(&[]));
+            let late = smol::block_on(claimed_late);
+            drop(paused);
+            smol::block_on(stopping).unwrap();
+
+            assert_eq!(refused["error"]["data"][DATA_DETAILS], SHUTTING_DOWN);
+            assert_eq!(running, IdleClose::Closed);
+            assert_eq!(while_stopping, IdleClose::Stopping);
+            assert!(late.is_none(), "{CLAIMED_WHILE_STOPPING}");
+        });
+    }
+
+    /// A host whose sessions stop once the test lets them, giving each
+    /// [`SHORT_STOP`] first, with a client and a stored session it runs in
+    /// `cwd`.
+    fn slow_to_stop(ending: Ending) -> (Host, SlowStops, Client, PathBuf, Value) {
+        let mut slow = None;
+        let host = Host::stopping_within(SHORT_STOP, CONNECTION_BUDGET_BYTES, |models| {
+            let (params, stops) = stopping_slowly(params(SELECTED_SPEC, models), ending);
+            slow = Some(stops);
+            params
+        });
+        let mut client = host.connect();
+        let (cwd, script) = client.project(PROJECT);
+        let sid = prompted(&mut client, &cwd, &script);
+        (host, slow.unwrap(), client, cwd, sid)
+    }
+
+    /// Has the host close `id` for a removal of `cwd`, and returns its answer.
+    fn close_for_removal(host: &Host, cwd: &Path, id: CaudraId) -> IdleClose {
+        let claim = smol::block_on(host.host.claim(cwd)).unwrap();
+        smol::block_on(claim.close_idle(&[id]))
+    }
+
+    fn still_stopping(id: CaudraId) -> IdleClose {
+        IdleClose::Busy {
+            working: Vec::new(),
+            stopping: vec![id],
+        }
+    }
+
+    /// A session whose stop outlasts its time still runs in its worktree:
+    /// the host lists it there and keeps its lease, a removal hears it is
+    /// still stopping however often it asks, and a load is refused at once.
+    /// Once its stop ends, the removal goes ahead and the session loads
+    /// again, with no restart.
+    #[test]
+    fn a_session_still_stopping_holds_its_worktree_until_its_stop_ends() {
+        isolated(|| {
+            let (host, SlowStops { release, stopped }, mut client, cwd, sid) =
+                slow_to_stop(Ending::Stops);
+            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+
+            let first = close_for_removal(&host, &cwd, id);
+            let listed = smol::block_on(host.host.sessions());
+            let refused = client.load(&sid, &cwd).pop().unwrap();
+            let again = close_for_removal(&host, &cwd, id);
+            let leased = !lease_is_free(&sid);
+            drop(release);
+            let settled = stopped
+                .recv_timeout(FRAME_TIMEOUT)
+                .map(|session| session.0.to_string());
+            let after = close_for_removal(&host, &cwd, id);
+            let reloaded = client.load(&sid, &cwd).pop().unwrap();
+
+            assert_eq!(first, still_stopping(id));
+            assert_eq!(
+                listed,
+                [OpenSession {
+                    id,
+                    cwd: Some(cwd.clone())
+                }]
+            );
+            let message = refused["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.ends_with(STILL_STOPPING), "{refused}");
+            assert_eq!(again, still_stopping(id));
+            assert!(leased, "{STOPPING_LEASE_FREED}");
+            assert_eq!(settled.as_deref(), Ok(sid.as_str().unwrap()));
+            assert_eq!(after, IdleClose::Closed);
+            assert!(reloaded["result"].is_object(), "{reloaded}");
+            host.shutdown();
+        });
+    }
+
+    /// A shutdown fails while a session is still stopping, whether its stop
+    /// outlasted its time before or as the host stops it, so the server
+    /// keeps every sign that it runs, and the session keeps its lease.
+    #[test_case(true ; "closed_before")]
+    #[test_case(false ; "stopped_by_the_shutdown")]
+    fn a_shutdown_while_a_session_is_still_stopping_fails(closed_before: bool) {
+        isolated(|| {
+            let (host, SlowStops { release, .. }, _client, cwd, sid) = slow_to_stop(Ending::Stops);
+            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            if closed_before {
+                assert_eq!(close_for_removal(&host, &cwd, id), still_stopping(id));
+            }
+
+            let stopped = smol::block_on(host.host.shutdown());
+            let leased = !lease_is_free(&sid);
+            drop(release);
+
+            assert!(stopped.is_err(), "{STOPPED_WHILE_STOPPING}");
+            assert!(leased, "{STOPPING_LEASE_FREED}");
+        });
+    }
+
+    /// A session whose stop outlasted its time, then failed, leaves a
+    /// runtime that may still run, so the host's shutdown fails and the
+    /// server keeps every sign that it runs.
+    #[test]
+    fn a_shutdown_after_a_late_stop_failed_fails() {
+        isolated(|| {
+            let (host, SlowStops { release, stopped }, _client, cwd, sid) =
+                slow_to_stop(Ending::Fails);
+            let id: CaudraId = sid.as_str().unwrap().parse().unwrap();
+            assert_eq!(close_for_removal(&host, &cwd, id), still_stopping(id));
+            drop(release);
+            let settled = stopped
+                .recv_timeout(FRAME_TIMEOUT)
+                .map(|session| session.0.to_string());
+
+            let shutdown = smol::block_on(host.host.shutdown());
+
+            assert_eq!(settled.as_deref(), Ok(sid.as_str().unwrap()));
+            assert!(shutdown.is_err(), "{STOPPED_AFTER_LATE_FAILURE}");
+        });
+    }
+
+    /// Asking for a claim returns before its worktree's path is resolved,
+    /// which happens once the answer is awaited, so an owner that asks while
+    /// holding the host, as `caudra serve` does, never holds it through
+    /// file system work.
+    #[test]
+    fn a_claim_resolves_its_path_once_awaited() {
+        isolated(|| {
+            let mut host = Host::start();
+            let (cwd, _script) = host.connect().project(PROJECT);
+            let (entered, resolving) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let released = Mutex::new(released);
+            host.host.resolving = Some(Arc::new(move || {
+                let _ = entered.send(());
+                let _ = released.lock().unwrap().recv();
+            }));
+            let (asked, returned) = mpsc::channel();
+
+            let claimed = thread::scope(|scope| {
+                let claiming = scope.spawn(|| {
+                    let claim = host.host.claim(&cwd);
+                    let _ = asked.send(());
+                    smol::block_on(claim)
+                });
+                let returned_first = returned.recv_timeout(FRAME_TIMEOUT).is_ok();
+                let resolved_after = resolving.recv_timeout(FRAME_TIMEOUT).is_ok();
+                let _ = release.send(());
+                let claimed = claiming.join().unwrap();
+                assert!(returned_first && resolved_after, "{RESOLVED_WHEN_ASKED}");
+                claimed
+            });
+
+            assert!(claimed.is_some());
+            host.shutdown();
         });
     }
 

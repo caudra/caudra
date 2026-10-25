@@ -1,7 +1,8 @@
 import type { SessionInfo } from "@agentclientprotocol/sdk"
 
 import { firstPrompt } from "@/acp/meta"
-import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+import { signedIn } from "@/lib/api"
+import type { Fetch, TokenStorage } from "@/store/shell"
 
 /** A session as the sidebar lists it, named by its first prompt. */
 export interface ListedSession {
@@ -29,7 +30,10 @@ export interface SessionPage {
 
 export const SEARCH_PATH = "/api/sessions/search"
 export const HELD_PATH = "/api/sessions/held"
-export const PROJECTS_PATH = "/api/sessions/projects"
+
+export function sessionPath(sessionId: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}`
+}
 
 /** A session another process holds open, and that process where the
  * platform names it. */
@@ -53,28 +57,34 @@ export interface SessionMatch {
   snippet: Segment[]
 }
 
+/** Where the server has a saved session working, and whether that is a
+ * remote workspace, which no worktree removal moves. */
+export interface SessionDirectory {
+  cwd: string
+  remote: boolean
+}
+
 export interface SessionsApi {
   held: () => Promise<HeldSession[]>
-  /** Every directory a stored session runs in, newest activity first. */
-  projects: () => Promise<string[]>
+  /** Where the server has a saved session working now, once no worktree
+   * removal is moving it, unless `signal` gives up on the answer first. */
+  directory: (sessionId: string, signal?: AbortSignal) => Promise<SessionDirectory>
+  /** A page of the sessions a project's or a worktree's row groups, newest
+   * first, from where `cursor` says the last one ended. */
+  grouped: (path: string, cursor?: string) => Promise<SessionPage>
   search: (words: string, project: string | null) => Promise<SessionMatch[]>
 }
 
 /** Reads the session routes beside the chat, as the signed-in browser. */
 export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
-  async function get<T>(path: string): Promise<T> {
-    const token = storage.getItem(DEVICE_TOKEN)
-    const response = await fetch(path, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    })
-    if (!response.ok) {
-      throw new Error((await response.text()) || `${response.status} ${response.statusText}`)
-    }
-    return (await response.json()) as T
+  const send = signedIn(fetch, storage)
+  async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+    return (await (await send(path, { signal })).json()) as T
   }
   return {
     held: () => get(HELD_PATH),
-    projects: () => get(PROJECTS_PATH),
+    directory: (sessionId, signal) => get(sessionPath(sessionId), signal),
+    grouped: (path, cursor) => get(cursor === undefined ? path : `${path}?${new URLSearchParams({ cursor })}`),
     search: (words, project) => {
       const query = new URLSearchParams({ q: words })
       if (project !== null) {

@@ -62,6 +62,19 @@ export function turnNotice(params: unknown): TurnNotice | null {
   }
 }
 
+/** A session the server closed because its worktree was removed. */
+export interface ClosedNotice {
+  sessionId: string
+  worktree: string
+}
+
+export function closedNotice(params: unknown): ClosedNotice | null {
+  const notice = record(params)
+  const sessionId = text(notice?.sessionId)
+  const worktree = text(notice?.worktree)
+  return sessionId === null || worktree === null ? null : { sessionId, worktree }
+}
+
 export function resolvedRequest(params: unknown): string | number | null {
   const id = record(params)?.requestId
   return typeof id === "string" || typeof id === "number" ? id : null

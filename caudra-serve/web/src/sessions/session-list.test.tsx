@@ -4,9 +4,9 @@ import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
+import type { SessionGroup } from "@/projects/api"
 import {
   HELD_PATH,
-  PROJECTS_PATH,
   SEARCH_PATH,
   type ListedSession,
   type SessionMatch,
@@ -16,7 +16,6 @@ import {
   IN_A_TERMINAL,
   NO_SESSIONS,
   noMatches,
-  ProjectList,
   SEARCH_LABEL,
   SessionList,
   SESSIONS_LABEL,
@@ -26,8 +25,12 @@ import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const APP = "/work/app"
 const DOCS = "/work/docs"
-/** A project whose sessions are all older than the first page lists. */
-const OLD = "/work/old"
+/** Saved through a link to `APP`, which the server groups under it. */
+const LINKED_APP = "/links/app"
+const APP_GROUP: SessionGroup = { root: APP, sessions: "/api/worktrees/app/sessions" }
+const ORIGIN = "http://serve.test"
+/** One session in each of the three directories the group holds. */
+const SHOWN_GROUPED = 3
 const HOLDER_PID = 4242
 const UNMATCHED = "zebra"
 const SEARCH_FAILED = "the search index is busy"
@@ -58,7 +61,7 @@ const MATCH: SessionMatch = {
 }
 
 type Answer = (path: string) => Response
-type ListSessions = (cwd: string | null, cursor?: string) => Promise<SessionPage>
+type ListSessions = (cursor?: string) => Promise<SessionPage>
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -92,16 +95,11 @@ function sessionsStore(answer: Answer, listSessions: ListSessions) {
   return { store, fetched }
 }
 
-function answering(projects: string[], matches: SessionMatch[] = []): Answer {
-  return (path) => {
-    if (path === HELD_PATH) {
-      return Response.json([{ id: "s2", pid: HOLDER_PID }])
-    }
-    return Response.json(path === PROJECTS_PATH ? projects : matches)
-  }
+function answering(matches: SessionMatch[] = []): Answer {
+  return (path) => Response.json(path === HELD_PATH ? [{ id: "s2", pid: HOLDER_PID }] : matches)
 }
 
-const heldAnswer = answering([DOCS, APP])
+const heldAnswer = answering()
 
 function withStore(store: AppStore, node: ReactNode) {
   return (
@@ -130,33 +128,40 @@ function click(element: Element | null) {
   act(() => (element as HTMLElement).click())
 }
 
-/** `count` sessions in `cwd`, newest first, served a page at a time. */
-function pagedIn(cwd: string, count: number) {
-  const sessions = Array.from({ length: count }, (_, index) => listedIn(`p${index}`, cwd))
-  const answered: Promise<SessionPage>[] = []
-  const listSessions = mock((_cwd: string | null, cursor?: string) => {
-    const start = Number(cursor ?? 0)
+/** `count` sessions the server groups under `APP_GROUP`, at its root, in a
+ * directory below it, and saved through a link to it, newest first, served
+ * a page at a time from its sessions path. */
+function groupedUnderApp(count: number) {
+  const cwds = [APP, `${APP}/src`, LINKED_APP]
+  const sessions = Array.from({ length: count }, (_, index) => listedIn(`g${index}`, cwds[index % cwds.length]!))
+  const answer: Answer = (path) => {
+    const url = new URL(path, ORIGIN)
+    if (url.pathname !== APP_GROUP.sessions) {
+      return Response.json([])
+    }
+    const start = Number(url.searchParams.get("cursor") ?? 0)
     const end = start + PAGE
-    const page = Promise.resolve({
-      sessions: sessions.slice(start, end),
-      nextCursor: end < sessions.length ? String(end) : null,
-    })
-    answered.push(page)
-    return page
+    return Response.json({ sessions: sessions.slice(start, end), nextCursor: end < sessions.length ? String(end) : null })
+  }
+  return { sessions, answer }
+}
+
+/** Lets what the store fetched meanwhile land. */
+async function landed() {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0))
   })
-  return { sessions, listSessions, answered }
 }
 
 const rowIds = (container: HTMLElement) =>
   [...container.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id"))
 
-test("the list keeps the server's newest-first order, names the projects the server lists, and marks held sessions", async () => {
+test("the list keeps the server's newest-first order and marks held sessions", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
 
   await store.getState().refreshSessions()
 
   expect(store.getState().listed).toEqual(NEWEST_FIRST)
-  expect(store.getState().projects).toEqual([DOCS, APP])
   expect(store.getState().held).toEqual({ s2: HOLDER_PID })
   const markup = sessionList(store)
   const rows = [...markup.matchAll(/data-session-id="([^"]+)" data-held="(true|false)"/g)].map(([, id, held]) => [id, held])
@@ -177,48 +182,38 @@ test("a session whose id an object's prototype answers to is not held", async ()
   expect(sessionList(store)).toContain(`data-session-id="${PROTOTYPE_KEY}" data-held="false"`)
 })
 
-test("picking a project lists only its sessions and keeps every project to pick", async () => {
-  const listSessions = mock(async (cwd: string | null) =>
-    onePage(NEWEST_FIRST.filter((session) => cwd === null || session.cwd === cwd))
-  )
-  const { store } = sessionsStore(heldAnswer, listSessions)
+test("picking a row lists every session the server groups under it, below its root and through a link too", async () => {
+  const { sessions, answer } = groupedUnderApp(SHOWN_GROUPED)
+  const listSessions = mock(async (_cursor?: string) => onePage(NEWEST_FIRST))
+  const { store, fetched } = sessionsStore(answer, listSessions)
   await store.getState().refreshSessions()
 
-  store.getState().pickProject(APP)
-  await Promise.resolve()
-  await store.getState().refreshSessions()
+  store.getState().pickProject(APP_GROUP)
+  await landed()
 
-  expect(listSessions.mock.calls.map(([cwd]) => cwd)).toEqual([null, APP, APP])
-  expect(store.getState().listed).toEqual([NEWEST_FIRST[1]!])
-  expect(store.getState().projects).toEqual([DOCS, APP])
+  expect(listSessions.mock.calls).toEqual([[undefined]])
+  expect(fetched.filter((path) => path.startsWith(APP_GROUP.sessions))).toEqual([APP_GROUP.sessions])
+  expect(store.getState().listed).toEqual(sessions)
+  expect(new Set(sessions.map((session) => session.cwd))).toEqual(new Set([APP, `${APP}/src`, LINKED_APP]))
 })
 
-test("a project with more sessions than a page lists one page, and Show more adds the next from the same project", async () => {
-  const { sessions, listSessions, answered } = pagedIn(APP, PAST_A_PAGE)
-  const { store } = sessionsStore(heldAnswer, listSessions)
-  store.setState({ project: APP })
+test("a row with more sessions than a page lists one page, and Show more adds the next of the same row", async () => {
+  const { sessions, answer } = groupedUnderApp(PAST_A_PAGE)
+  const listSessions = mock(async () => onePage(NEWEST_FIRST))
+  const { store, fetched } = sessionsStore(answer, listSessions)
+  store.setState({ group: APP_GROUP })
   await store.getState().refreshSessions()
   const container = mount(store, <SessionList />)
   expect(rowIds(container)).toEqual(sessions.slice(0, PAGE).map((session) => session.id))
 
   click(container.querySelector(SHOW_MORE_BUTTON))
-  await act(async () => void (await answered.at(-1)))
+  await landed()
 
-  expect(listSessions.mock.calls).toEqual([[APP], [APP, String(PAGE)]])
+  expect(listSessions).not.toHaveBeenCalled()
+  const asked = fetched.filter((path) => path.startsWith(APP_GROUP.sessions))
+  expect(asked).toEqual([APP_GROUP.sessions, `${APP_GROUP.sessions}?${new URLSearchParams({ cursor: String(PAGE) })}`])
   expect(rowIds(container)).toEqual(sessions.map((session) => session.id))
   expect(container.querySelector(SHOW_MORE_BUTTON)).toBeNull()
-})
-
-test("a project whose sessions are all older than the first page is there to pick", async () => {
-  const { listSessions } = pagedIn(APP, PAST_A_PAGE)
-  const { store } = sessionsStore(answering([APP, OLD]), listSessions)
-
-  await store.getState().refreshSessions()
-  store.getInitialState = store.getState
-  const markup = renderToStaticMarkup(withStore(store, <ProjectList />))
-
-  expect(store.getState().listed!.some((session) => session.cwd === OLD)).toBe(false)
-  expect(markup).toContain(`title="${OLD}"`)
 })
 
 test("a list asked for before the latest one, answering after it, changes nothing", async () => {
@@ -238,7 +233,7 @@ test("a list asked for before the latest one, answering after it, changes nothin
 
 test("a search that matches nothing says so, within the picked project", async () => {
   const { store, fetched } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
-  store.setState({ project: APP })
+  store.setState({ group: APP_GROUP })
 
   await store.getState().searchSessions(` ${UNMATCHED} `)
 
@@ -257,7 +252,7 @@ test("a search the server cannot answer says why", async () => {
 })
 
 test("a search's matches show under their own label, and clearing it lists again", async () => {
-  const { store } = sessionsStore(answering([APP], [MATCH]), async () => onePage(NEWEST_FIRST))
+  const { store } = sessionsStore(answering([MATCH]), async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
   const container = mount(store, <SessionList />)
   expect(container.querySelector(GROUP_LABEL)?.textContent).toBe(SESSIONS_LABEL)
@@ -273,7 +268,7 @@ test("a search's matches show under their own label, and clearing it lists again
 })
 
 test("clicking a listed session or a search match opens it in the directory it runs in", async () => {
-  const { store } = sessionsStore(answering([DOCS, APP], [MATCH]), async () => onePage(NEWEST_FIRST))
+  const { store } = sessionsStore(answering([MATCH]), async () => onePage(NEWEST_FIRST))
   const open = mock((_session: Pick<ListedSession, "id" | "cwd" | "title">) => undefined)
   await store.getState().refreshSessions()
   store.setState({ open })

@@ -4,12 +4,19 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AcpSocket } from "@/acp/socket"
-import { SESSION_READ, STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
+import { SESSION_CLOSED, SESSION_READ, STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
 import { ChatPane } from "@/chat/chat-pane"
 import { locationRoute } from "@/lib/session-route"
 import { createAppStore, RETRY_FIRST_MS, StoreContext, type AppStore, type StoreDeps, type TokenStorage } from "@/store"
-import { HELD_PATH } from "@/sessions/api"
-import { openFailure, SESSION_IN_USE, TRY_AGAIN_ATTEMPTS, TRY_AGAIN_FIRST_MS, TRY_AGAIN } from "@/store/chat"
+import { HELD_PATH, sessionPath } from "@/sessions/api"
+import {
+  DIRECTORY_ASKS_AT_ONCE,
+  openFailure,
+  SESSION_IN_USE,
+  TRY_AGAIN_ATTEMPTS,
+  TRY_AGAIN_FIRST_MS,
+  TRY_AGAIN,
+} from "@/store/chat"
 
 const SESSION = "s1"
 const REFUSED = "still sending an earlier replay"
@@ -52,6 +59,14 @@ const BARE_INVALID = "Invalid params"
 const NO_DIRECTORY = "No such file or directory (os error 2)"
 const OTHER_SESSION = "s8"
 const CHAT_STATUS = '[data-testid="chat-status"]'
+const WORKTREE = "/work/app.worktrees/login"
+const MOVED_DIR = "/work/app"
+const NOT_SAVED = "there is no saved session s1"
+const NOT_FOUND = 404
+const SESSIONS_PREFIX = "/api/sessions/"
+const REMOTE_CWD = "."
+const SECOND_SESSION = "s2"
+const moved = () => Response.json({ cwd: MOVED_DIR, remote: false })
 /** More waits than a load and a read may take together, so a retry that
  * never gives up fails the test instead of hanging it. */
 const WAITS_BOUND = 4 * TRY_AGAIN_ATTEMPTS
@@ -933,7 +948,7 @@ test("a session opened again after its load failed stops showing why while it lo
 test("a load that fails once another session is open leaves the open session's status alone", async () => {
   const agent = new ScriptedAgent()
   const { store } = start(agent)
-  await store.getState().listSessions(null)
+  await store.getState().listSessions()
   agent.heldLoads = []
   store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
   store.getState().open({ id: OTHER_SESSION, cwd: DIR, title: null })
@@ -957,12 +972,12 @@ test("the list names a session by its first prompt, keeps its title, and pages w
   ]
   const { store } = start(agent)
 
-  const first = await store.getState().listSessions(DIR)
-  const next = await store.getState().listSessions(DIR, first.nextCursor!)
+  const first = await store.getState().listSessions()
+  const next = await store.getState().listSessions(first.nextCursor!)
 
   expect(first).toEqual({ sessions: [{ id: SESSION, cwd: DIR, title: LISTED_TITLE, name: FIRST_PROMPT }], nextCursor: "1" })
   expect(next).toEqual({ sessions: [{ id: HELD_SESSION, cwd: DIR, title: null, name: HELD_SESSION }], nextCursor: null })
-  expect(agent.requests("session/list")).toEqual([{ cwd: DIR }, { cursor: "1", cwd: DIR }])
+  expect(agent.requests("session/list")).toEqual([{}, { cursor: "1" }])
 })
 
 test("a new session that could not start stops saying why once a session opens", async () => {
@@ -981,4 +996,291 @@ test("a new session that could not start stops saying why once a session opens",
   await until(() => store.getState().sessions[OTHER_SESSION]!.readiness === "ready")
 
   expect(chatStatus(store)).toBeNull()
+})
+
+/** A store whose server answers where session `SESSION` works now only once
+ * the test says. */
+function placingStart(agent: ScriptedAgent) {
+  const asked: string[] = []
+  const answers: ((response: Response) => void)[] = []
+  const fetch = async (path: string | URL | Request) => {
+    asked.push(String(path))
+    if (path === sessionPath(SESSION)) {
+      return new Promise<Response>((resolve) => answers.push(resolve))
+    }
+    if (String(path).startsWith(SESSIONS_PREFIX) && path !== HELD_PATH) {
+      return new Response(NOT_SAVED, { status: NOT_FOUND })
+    }
+    return Response.json(path === HELD_PATH ? [] : { ticket: "ticket" })
+  }
+  const started = start(agent, { fetch: fetch as typeof globalThis.fetch })
+  return { ...started, answers, directoryAsks: () => asked.filter((path) => path === sessionPath(SESSION)).length }
+}
+
+/** A store showing session `SESSION`, started in `WORKTREE`, which the
+ * listing still names, as `placingStart` answers. */
+async function closedStart(agent: ScriptedAgent) {
+  agent.listed = [[{ sessionId: SESSION, cwd: WORKTREE }]]
+  const started = placingStart(agent)
+  await started.store.getState().newSession(WORKTREE)
+  agent.push({ jsonrpc: "2.0", method: SESSION_CLOSED, params: { sessionId: SESSION, worktree: WORKTREE } })
+  await until(() => started.store.getState().sessions[SESSION]!.readiness === "closed")
+  return started
+}
+
+const closedSession = (store: AppStore) => store.getState().sessions[SESSION]!
+
+test("a session the server closed says why and takes no prompt until reopened", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = await closedStart(agent)
+
+  expect(closedSession(store)).toMatchObject({ readiness: "closed", closedFor: WORKTREE })
+  expect(store.getState().send(FIRST_PROMPT)).toBe(false)
+  expect(agent.requests("session/prompt")).toEqual([])
+})
+
+test.each([
+  ["Reopen", (store: AppStore) => store.getState().reopen()],
+  ["the stale listed row", (store: AppStore) => store.getState().open({ id: SESSION, cwd: WORKTREE, title: null })],
+])("%s loads a closed session where the server moved it, never where the listing still says", async (_, reopen) => {
+  const agent = new ScriptedAgent()
+  const { store, answers, directoryAsks } = await closedStart(agent)
+
+  reopen(store)
+  reopen(store)
+  await until(() => answers.length === 1)
+  await tick()
+  expect(closedSession(store).readiness).toBe("closed")
+  expect(agent.loads()).toEqual([])
+  answers[0]!(moved())
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(directoryAsks()).toBe(1)
+  expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: MOVED_DIR })])
+  expect(closedSession(store)).toMatchObject({ cwd: MOVED_DIR, closedFor: null })
+  expect(store.getState().send(FIRST_PROMPT)).toBe(true)
+})
+
+test("a reconnect while the server is asked where a closed session moved loads it only from there", async () => {
+  const agent = new ScriptedAgent()
+  const { store, answers, fireTimers } = await closedStart(agent)
+  store.getState().reopen()
+  await until(() => answers.length === 1)
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => store.getState().chatConnection === "open")
+  await tick()
+  expect(agent.loads()).toEqual([])
+  answers[0]!(moved())
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: MOVED_DIR })])
+})
+
+test("a closed session the server cannot place says why, stays closed, and reopens on asking again", async () => {
+  const agent = new ScriptedAgent()
+  const { store, answers } = await closedStart(agent)
+
+  store.getState().reopen()
+  await until(() => answers.length === 1)
+  answers[0]!(new Response(`${NOT_SAVED}\n`, { status: NOT_FOUND }))
+  await until(() => closedSession(store).failure !== null)
+  expect(closedSession(store)).toMatchObject({ readiness: "closed", failure: NOT_SAVED })
+  expect(chatStatus(store)).toBe(NOT_SAVED)
+  store.getState().reopen()
+  await until(() => answers.length === 2)
+  answers[1]!(moved())
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(closedSession(store).failure).toBeNull()
+  expect(agent.loads()).toEqual([expect.objectContaining({ cwd: MOVED_DIR })])
+})
+
+test("a reconnect that missed the close notice loads its session where the server moved it", async () => {
+  const agent = new ScriptedAgent()
+  const { store, answers, fireTimers } = placingStart(agent)
+  await store.getState().newSession(WORKTREE)
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => answers.length === 1)
+  await tick()
+  expect(agent.loads()).toEqual([])
+  answers[0]!(moved())
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: MOVED_DIR })])
+  expect(closedSession(store).cwd).toBe(MOVED_DIR)
+})
+
+test.each([
+  ["an updated", MOVED_DIR],
+  ["a stale", WORKTREE],
+])("a session whose load failed loads again from %s row where the server says it works now", async (_, row) => {
+  const agent = new ScriptedAgent()
+  const { store, answers } = placingStart(agent)
+  await store.getState().listSessions()
+  agent.failedLoads = { code: INTERNAL_ERROR, message: NO_DIRECTORY }
+  store.getState().open({ id: SESSION, cwd: WORKTREE, title: null })
+  await until(() => closedSession(store).failure !== null)
+  agent.failedLoads = null
+
+  store.getState().open({ id: SESSION, cwd: row, title: null })
+  await until(() => answers.length === 1)
+  expect(closedSession(store).cwd).toBe(row)
+  answers[0]!(moved())
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(agent.loads()).toEqual([
+    expect.objectContaining({ sessionId: SESSION, cwd: WORKTREE }),
+    expect.objectContaining({ sessionId: SESSION, cwd: MOVED_DIR }),
+  ])
+})
+
+test.each([
+  ["in a remote workspace", () => Response.json({ cwd: REMOTE_CWD, remote: true })],
+  ["the server has not saved", () => new Response(NOT_SAVED, { status: NOT_FOUND })],
+])("a reconnect loads a session %s where the page has it", async (_, answer) => {
+  const agent = new ScriptedAgent()
+  const { store, answers, fireTimers } = placingStart(agent)
+  await store.getState().newSession(WORKTREE)
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => answers.length === 1)
+  answers[0]!(answer())
+  await until(() => closedSession(store).readiness !== "loading")
+
+  expect(closedSession(store)).toMatchObject({ readiness: "ready", cwd: WORKTREE, failure: null })
+  expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: WORKTREE })])
+})
+
+test("a reconnect restores every other session while one waits to hear where it moved", async () => {
+  const agent = new ScriptedAgent()
+  const { store, answers, fireTimers } = placingStart(agent)
+  await store.getState().newSession(WORKTREE)
+  await store.getState().newSession(DIR)
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => answers.length === 1 && store.getState().sessions[SECOND_SESSION]!.readiness === "ready")
+  expect(closedSession(store).readiness).toBe("loading")
+  answers[0]!(moved())
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(agent.loads()).toEqual([
+    expect.objectContaining({ sessionId: SECOND_SESSION, cwd: DIR }),
+    expect.objectContaining({ sessionId: SESSION, cwd: MOVED_DIR }),
+  ])
+})
+
+test("a reconnect asks where only so many sessions work at once", async () => {
+  const agent = new ScriptedAgent()
+  const answers: ((response: Response) => void)[] = []
+  const fetch = async (path: string | URL | Request) => {
+    if (String(path).startsWith(SESSIONS_PREFIX) && path !== HELD_PATH) {
+      return new Promise<Response>((resolve) => answers.push(resolve))
+    }
+    return Response.json(path === HELD_PATH ? [] : { ticket: "ticket" })
+  }
+  const { store, fireTimers } = start(agent, { fetch: fetch as typeof globalThis.fetch })
+  for (let opened = 0; opened <= DIRECTORY_ASKS_AT_ONCE; opened++) {
+    await store.getState().newSession(DIR)
+  }
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => answers.length === DIRECTORY_ASKS_AT_ONCE)
+  await tick()
+  const atOnce = answers.length
+  answers[0]!(new Response(NOT_SAVED, { status: NOT_FOUND }))
+  await until(() => answers.length === DIRECTORY_ASKS_AT_ONCE + 1)
+
+  expect(atOnce).toBe(DIRECTORY_ASKS_AT_ONCE)
+})
+
+/** A store whose server never answers where the `hanging` sessions work,
+ * though an ask the page gives up ends, and says the rest are not saved. */
+function hangingStart(agent: ScriptedAgent, hanging: (path: string) => boolean) {
+  const asked: string[] = []
+  const live = new Map<string, number>()
+  let mostAtOnce = 0
+  const fetch = async (path: string | URL | Request, init?: RequestInit) => {
+    const route = String(path)
+    if (!route.startsWith(SESSIONS_PREFIX) || route === HELD_PATH) {
+      return Response.json(route === HELD_PATH ? [] : { ticket: "ticket" })
+    }
+    asked.push(route)
+    if (!hanging(route)) {
+      return new Response(NOT_SAVED, { status: NOT_FOUND })
+    }
+    const now = (live.get(route) ?? 0) + 1
+    live.set(route, now)
+    mostAtOnce = Math.max(mostAtOnce, now)
+    return new Promise<Response>((_, reject) => {
+      init?.signal?.addEventListener("abort", () => {
+        live.set(route, live.get(route)! - 1)
+        reject(init.signal!.reason)
+      })
+    })
+  }
+  const started = start(agent, { fetch: fetch as typeof globalThis.fetch })
+  const waiting = () => [...live.values()].reduce((sum, count) => sum + count, 0)
+  return { ...started, asked, waiting, mostAtOnce: () => mostAtOnce }
+}
+
+test("reconnects while one session's ask hangs restore the others at once, asking for it once at a time", async () => {
+  const agent = new ScriptedAgent()
+  const { store, fireTimers, mostAtOnce } = hangingStart(agent, (path) => path === sessionPath(SESSION))
+  await store.getState().newSession(WORKTREE)
+  await store.getState().newSession(DIR)
+  const second = () => store.getState().sessions[SECOND_SESSION]!.readiness
+
+  for (let dropped = 0; dropped <= DIRECTORY_ASKS_AT_ONCE; dropped++) {
+    agent.dropLatest()
+    await until(() => store.getState().chatConnection === "reconnecting")
+    fireTimers()
+    await until(() => store.getState().chatConnection === "open" && second() === "ready")
+  }
+
+  expect(closedSession(store).readiness).toBe("loading")
+  expect(mostAtOnce()).toBe(1)
+})
+
+test("a dropped socket gives up its asks, and those still waiting their turn are never sent", async () => {
+  const agent = new ScriptedAgent()
+  const { store, asked, waiting, fireTimers } = hangingStart(agent, () => true)
+  for (let opened = 0; opened <= DIRECTORY_ASKS_AT_ONCE; opened++) {
+    await store.getState().newSession(DIR)
+  }
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => asked.length === DIRECTORY_ASKS_AT_ONCE)
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  await tick()
+
+  expect(waiting()).toBe(0)
+  expect(asked.length).toBe(DIRECTORY_ASKS_AT_ONCE)
+})
+
+test("Reopen loads a closed session in a remote workspace where the page has it", async () => {
+  const agent = new ScriptedAgent()
+  const { store, answers } = await closedStart(agent)
+
+  store.getState().reopen()
+  await until(() => answers.length === 1)
+  answers[0]!(Response.json({ cwd: REMOTE_CWD, remote: true }))
+  await until(() => closedSession(store).readiness === "ready")
+
+  expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: WORKTREE })])
+  expect(closedSession(store).cwd).toBe(WORKTREE)
 })

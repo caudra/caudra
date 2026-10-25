@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
-use crate::{AcpConnector, SERVE_LIMITS, ServeError, Server, VERSION};
+use crate::{AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, VERSION};
 
 pub const RECORD_FILE: &str = "serve.json";
 const RECORD_MODE: u32 = 0o600;
@@ -197,7 +197,12 @@ impl Instance {
     /// Listens on `addr` and publishes where. The server withdraws the record
     /// before it stops listening, so the record never names a port another
     /// process could take, and lets go of the claim once it has stopped.
-    pub fn serve(self, addr: SocketAddr, acp: Arc<dyn AcpConnector>) -> Result<Server, ServeError> {
+    pub fn serve(
+        self,
+        addr: SocketAddr,
+        acp: Arc<dyn AcpConnector>,
+        projects: Projects,
+    ) -> Result<Server, ServeError> {
         let state_dir = self.state_dir.clone();
         Server::start(
             addr,
@@ -206,6 +211,7 @@ impl Instance {
             SERVE_LIMITS,
             SOCKET_LIMITS,
             acp,
+            projects,
         )
     }
 
@@ -520,8 +526,11 @@ mod tests {
     #[cfg(unix)]
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
-    use crate::test_server::{answer_always, answer_once, closed, echo, raw_reply};
-    use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostSessions, LOGIN_FRAGMENT};
+    use crate::test_server::{answer_always, answer_once, closed, echo, projects_of, raw_reply};
+    use crate::{
+        AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
+        LOGIN_FRAGMENT,
+    };
 
     const ANY_PORT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     const SHORT_BUDGET: Duration = Duration::from_millis(200);
@@ -666,7 +675,9 @@ mod tests {
     #[test]
     fn second_claimant_gets_a_login_link_from_the_holder() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
 
         let running = running(&state_dir);
 
@@ -700,6 +711,7 @@ mod tests {
             limits,
             SOCKET_LIMITS,
             echo(),
+            projects_of(&state_dir),
         )
         .unwrap();
         let _held: Vec<TcpStream> = (0..=PORT_SLOTS)
@@ -713,7 +725,9 @@ mod tests {
     #[test]
     fn socket_sits_where_only_its_owner_may_enter() {
         let (_temp, state_dir) = state_dir();
-        let _server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let _server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
         let socket = recorded(&state_dir).unwrap().socket;
 
         let directory = fs::symlink_metadata(socket.parent().unwrap()).unwrap();
@@ -731,7 +745,9 @@ mod tests {
     fn state_directory_others_may_enter_is_served() {
         let (_temp, state_dir) = state_dir();
         set_mode(state_dir.persistent_path(), OTHERS_MAY_ENTER);
-        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
     }
@@ -812,7 +828,7 @@ mod tests {
         let elsewhere_before = entry(&socket_elsewhere);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo())
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -836,7 +852,7 @@ mod tests {
         set_mode(&directory, OWNER_MAY_ONLY_LIST);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo())
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -859,7 +875,7 @@ mod tests {
         let state_dir = StateDir::from_path(long);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo())
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -884,7 +900,9 @@ mod tests {
         let linked_home = temp.path().join(LINKED_HOME);
         symlink(&home, &linked_home).unwrap();
         let state_dir = StateDir::from_path(linked_home.join(STATE_DIRECTORY));
-        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
     }
@@ -901,7 +919,9 @@ mod tests {
 
         let instance = won(&state_dir);
         assert!(recorded(&state_dir).is_none());
-        let server = instance.serve(ANY_PORT, echo()).unwrap();
+        let server = instance
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
 
         let running = running(&state_dir);
         assert_eq!(running.record.pid, process::id());
@@ -923,7 +943,9 @@ mod tests {
     #[test]
     fn stopped_server_withdraws_its_record_and_lets_go() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
 
         drop(server);
 
@@ -936,7 +958,9 @@ mod tests {
     #[test]
     fn record_is_gone_before_the_port_closes() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
         let record = recorded(&state_dir).unwrap();
         let addr = record.url.addr();
 
@@ -973,7 +997,9 @@ mod tests {
         let lock = try_serve_lock(&state_dir).unwrap().unwrap();
         let (fake, asked) = answer_once(reply);
         write_record(&state_dir, &fake.record(process::id()));
-        let server = won(&served).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&served)
+            .serve(ANY_PORT, echo(), projects_of(&served))
+            .unwrap();
 
         let claim = thread::scope(|scope| {
             let claimant = scope.spawn(|| Instance::claim(&state_dir, LONG_BUDGET));
@@ -1096,7 +1122,9 @@ mod tests {
     #[test]
     fn replace_serves_once_the_running_server_stops() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT, echo()).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .unwrap();
         let running = recorded(&state_dir).unwrap();
 
         let _successor = Instance::replace(&state_dir, &running, LONG_BUDGET).unwrap();
@@ -1113,8 +1141,12 @@ mod tests {
     }
 
     impl HostSessions for Stalling {
-        fn open_sessions(&self) -> Vec<OpenSession> {
-            Vec::new()
+        fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+            Some(Vec::new())
+        }
+
+        fn claim(&self, _: &Path) -> Option<HostClaim> {
+            Some(HostClaim::new(|_| IdleClose::Closed))
         }
     }
 
@@ -1137,7 +1169,9 @@ mod tests {
             began,
             finish: Mutex::new(finishing),
         });
-        let server = won(&state_dir).serve(ANY_PORT, host).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, host, projects_of(&state_dir))
+            .unwrap();
         let stopped = thread::spawn(move || drop(server));
 
         stopping.recv_timeout(LONG_BUDGET).unwrap();
@@ -1154,8 +1188,12 @@ mod tests {
     struct Refusing;
 
     impl HostSessions for Refusing {
-        fn open_sessions(&self) -> Vec<OpenSession> {
-            Vec::new()
+        fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+            Some(Vec::new())
+        }
+
+        fn claim(&self, _: &Path) -> Option<HostClaim> {
+            Some(HostClaim::new(|_| IdleClose::Closed))
         }
     }
 
@@ -1179,7 +1217,9 @@ mod tests {
     #[test]
     fn failed_stop_keeps_the_claim_while_the_process_lives() {
         let (_temp, state_dir) = state_dir();
-        let server = won(&state_dir).serve(ANY_PORT, Arc::new(Refusing)).unwrap();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, Arc::new(Refusing), projects_of(&state_dir))
+            .unwrap();
 
         let stopped = stop_within(server);
 
@@ -1214,6 +1254,7 @@ mod tests {
             SERVE_LIMITS,
             socket_limits,
             host,
+            projects_of(&state_dir),
         )
         .unwrap();
 

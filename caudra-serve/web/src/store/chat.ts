@@ -8,6 +8,7 @@ import { emptySession, reduce } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, Holder, RequestId } from "@/chat/types"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
+import { Refused } from "@/lib/api"
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const RETRY_FIRST_MS = 500
@@ -16,6 +17,10 @@ const NO_TICKET = "The Caudra server gave no chat ticket"
 /** How many pages of the server's session list a reload looks through for
  * the session its address names. */
 const MAX_LIST_PAGES = 50
+/** How many sessions a reconnect asks the server where they work at once,
+ * leaving the browser room for the page's other requests. */
+export const DIRECTORY_ASKS_AT_ONCE = 4
+const NOT_FOUND = 404
 /** The server's answer to a request it cannot take yet, which changed
  * nothing: it still sends this connection the replay of an earlier load, or
  * it is busy starting other sessions. */
@@ -64,14 +69,17 @@ export interface ChatState {
   answer: (requestId: RequestId, answer: AskAnswer) => void
   /** Reopens the session the route names, once the server is reachable. */
   resume: () => void
+  /** Opens the shown session the server closed for a worktree removal
+   * again, where the server has it working now. */
+  reopen: () => void
   /** Opens the shown session in `cwd`, when the server does not list it. */
   openIn: (cwd: string) => void
   /** Shows a session the server lists, loading it unless it shows already;
    * one that failed or showed read-only is loaded again. */
   open: (session: Pick<ListedSession, "id" | "cwd" | "title">) => void
-  /** A page of the server's sessions, newest first, only those in `cwd`
-   * when it is given: the newest page, or the one `cursor` starts. */
-  listSessions: (cwd: string | null, cursor?: string) => Promise<SessionPage>
+  /** A page of the server's sessions, newest first: the newest page, or the
+   * one `cursor` starts. */
+  listSessions: (cursor?: string) => Promise<SessionPage>
 }
 
 /** A load's failure, naming where the session runs. */
@@ -115,6 +123,42 @@ export function cancelAnswer(ask: Ask): AskAnswer {
     : { action: "cancel" }
 }
 
+/** Runs what it is given once what it was given before has ended. */
+type InTurn = (run: () => Promise<void>) => Promise<void>
+
+function serial(): InTurn {
+  let last = Promise.resolve()
+  return (run) => {
+    const turn = last.then(run)
+    last = turn.catch(() => undefined)
+    return turn
+  }
+}
+
+/** Runs at most `limit` of the calls it is given at once, the rest in turn
+ * as each ends. */
+function bounded(limit: number) {
+  let running = 0
+  const waiting: (() => void)[] = []
+  return async <T>(call: () => Promise<T>): Promise<T> => {
+    if (running < limit) {
+      running++
+    } else {
+      await new Promise<void>((resolve) => waiting.push(resolve))
+    }
+    try {
+      return await call()
+    } finally {
+      const next = waiting.shift()
+      if (next === undefined) {
+        running--
+      } else {
+        next()
+      }
+    }
+  }
+}
+
 export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], ChatState> {
   return (set, get) => {
     let channel: AcpChannel | null = null
@@ -132,6 +176,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
      * without keeping a dropped one alive. */
     let channelNumber = 0
     const api = sessionsApi(deps.fetch, deps.storage)
+    /** The closed sessions the page is asking the server where they moved. */
+    const reopening = new Set<string>()
+    const asking = bounded(DIRECTORY_ASKS_AT_ONCE)
+    /** The open channel's asks of where sessions work, which it gives up as
+     * it drops, before the next channel asks again. */
+    const asks = new Set<AbortController>()
 
     function flush() {
       const batch = queued
@@ -201,6 +251,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         deliver(sessionId, { type: "turn-ended", promptId, stopReason, error }),
       resolved: (requestId) => settle(requestId, null),
       subagent: (report) => deliver(report.sessionId, { type: "subagent", report }),
+      sessionClosed: ({ sessionId, worktree }) => deliver(sessionId, { type: "closed", worktree }),
     }
 
     async function ticket(): Promise<string> {
@@ -222,6 +273,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return
       }
       channel = null
+      for (const ask of asks) {
+        ask.abort()
+      }
+      asks.clear()
       for (const requestId of [...pending.keys()]) {
         settle(requestId, null)
       }
@@ -252,7 +307,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       channelNumber++
       retryMs = RETRY_FIRST_MS
       const sessions = Object.fromEntries(
-        Object.entries(get().sessions).map(([id, session]) => [id, { ...session, readiness: "loading" as const }])
+        Object.entries(get().sessions).map(([id, session]) => [
+          id,
+          session.readiness === "closed" ? session : { ...session, readiness: "loading" as const },
+        ])
       )
       set({ chatConnection: "open", chatError: null, sessions })
       void opened.closed.then(() => closed(opened))
@@ -262,15 +320,36 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     /** Loads every session `through`, channel `number`, has not restored
      * yet: one the user opened meanwhile already has its turn and questions,
-     * which the server does not send a connection twice. */
+     * which the server does not send a connection twice. One the server
+     * closed stays closed until the user opens it again. Each asks where it
+     * works at once, so one a removal is still moving holds up no other,
+     * then loads once the one before it has. */
     async function loadAll(through: AcpChannel, number: number) {
-      for (const sessionId of Object.keys(get().sessions)) {
-        if (channel !== through) {
-          return
+      const inTurn = serial()
+      const restoring = Object.entries(get().sessions).filter(
+        ([sessionId, session]) => session.readiness !== "closed" && restorations.get(sessionId)?.channel !== number
+      )
+      await Promise.all(restoring.map(([sessionId]) => load(through, number, sessionId, true, inTurn)))
+    }
+
+    /** Where the server says `sessionId` works now, when that may differ
+     * from where the page has it: `null` for a session in a remote
+     * workspace, which no removal moves, and for one the server has not
+     * saved, which only the host knows of. The ask is sent only while the
+     * load is `current`, and `null` answers one that no longer is. */
+    async function movedTo(sessionId: string, current: () => boolean): Promise<string | null> {
+      const ask = new AbortController()
+      asks.add(ask)
+      try {
+        const directory = await asking(async () => (current() ? await api.directory(sessionId, ask.signal) : null))
+        return directory === null || directory.remote ? null : directory.cwd
+      } catch (error) {
+        if (error instanceof Refused && error.status === NOT_FOUND) {
+          return null
         }
-        if (restorations.get(sessionId)?.channel !== number) {
-          await load(through, number, sessionId)
-        }
+        throw error
+      } finally {
+        asks.delete(ask)
       }
     }
 
@@ -398,8 +477,18 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
      * loading a session the server still holds open replays no name. Each
      * load replaces the session's earlier restoration, which then changes
      * nothing more, and the session takes prompts only once a load shows.
-     * `through` is the open channel, and `number` the count it opened as. */
-    async function load(through: AcpChannel, number: number, sessionId: string) {
+     * `through` is the open channel, and `number` the count it opened as.
+     * `ask` says the page's cwd may predate a removal that moved the
+     * session, so the load asks the server where it works now, and keeps
+     * the page's own unless the server names one. `inTurn` runs the replay
+     * once the loads before it have run theirs. */
+    async function load(
+      through: AcpChannel,
+      number: number,
+      sessionId: string,
+      ask: boolean,
+      inTurn: InTurn = (run) => run()
+    ) {
       const session = get().sessions[sessionId]
       if (session === undefined) {
         return
@@ -412,49 +501,18 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       let cwd: string | null = null
       try {
         const listed = session.cwd === null ? await locate(through, sessionId) : null
+        const asked = ask && session.cwd !== null ? await movedTo(sessionId, current) : null
         if (!current()) {
           return
         }
-        cwd = session.cwd ?? listed?.cwd ?? null
+        cwd = asked ?? session.cwd ?? listed?.cwd ?? null
         if (cwd === null) {
           patch(sessionId, { missing: true, readiness: "failed" })
           return
         }
-        patch(sessionId, { cwd, missing: false, title: listed?.title ?? session.title })
-        let request = loaded(through, sessionId, cwd)
-        let reading = false
-        for (let attempt = 1; ; attempt++) {
-          try {
-            if (await replay(sessionId, request, current)) {
-              patch(sessionId, { catchingUp: false })
-            }
-            return
-          } catch (error) {
-            if (!reading && heldElsewhere(error)) {
-              reading = true
-              request = read(through, sessionId, cwd, await holderOf(sessionId))
-              if (!current()) {
-                return
-              }
-              attempt = 0
-              continue
-            }
-            if (!refusedForNow(error) || attempt >= TRY_AGAIN_ATTEMPTS) {
-              throw error
-            }
-          }
-          if (!current()) {
-            return
-          }
-          patch(sessionId, { catchingUp: true })
-          await backOff(through, tryAgainDelay(attempt))
-          if (!current()) {
-            if (latest()) {
-              patch(sessionId, { catchingUp: false })
-            }
-            return
-          }
-        }
+        const placed = cwd
+        patch(sessionId, { cwd: placed, missing: false, title: listed?.title ?? session.title })
+        await inTurn(() => replayed(through, sessionId, placed, current, latest))
       } catch (error) {
         if (!latest()) {
           return
@@ -463,6 +521,54 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (channel === through) {
           const failure = cwd === null ? message(error) : openFailure(cwd, message(error))
           patch(sessionId, { readiness: "failed", failure })
+        }
+      }
+    }
+
+    /** Replays a session from `cwd`, waiting and trying again as `load`
+     * says. */
+    async function replayed(
+      through: AcpChannel,
+      sessionId: string,
+      cwd: string,
+      current: () => boolean,
+      latest: () => boolean
+    ) {
+      if (!current()) {
+        return
+      }
+      let request = loaded(through, sessionId, cwd)
+      let reading = false
+      for (let attempt = 1; ; attempt++) {
+        try {
+          if (await replay(sessionId, request, current)) {
+            patch(sessionId, { catchingUp: false })
+          }
+          return
+        } catch (error) {
+          if (!reading && heldElsewhere(error)) {
+            reading = true
+            request = read(through, sessionId, cwd, await holderOf(sessionId))
+            if (!current()) {
+              return
+            }
+            attempt = 0
+            continue
+          }
+          if (!refusedForNow(error) || attempt >= TRY_AGAIN_ATTEMPTS) {
+            throw error
+          }
+        }
+        if (!current()) {
+          return
+        }
+        patch(sessionId, { catchingUp: true })
+        await backOff(through, tryAgainDelay(attempt))
+        if (!current()) {
+          if (latest()) {
+            patch(sessionId, { catchingUp: false })
+          }
+          return
         }
       }
     }
@@ -496,6 +602,41 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (channel === through) {
           enqueue(session.id, { type: "turn-ended", promptId, stopReason: null, error: message(error) })
         }
+      }
+    }
+
+    /** Loads a session the server closed for a worktree removal from where
+     * the server says it works now, which it answers once the removal has
+     * moved it, never from a listing that may predate the move. The session
+     * stays closed meanwhile, so no reconnect loads it from where it was;
+     * one the server cannot place says why and stays closed. One in a remote
+     * workspace, which no removal moves, keeps where the page has it. */
+    async function reopenSession(sessionId: string) {
+      if (reopening.has(sessionId)) {
+        return
+      }
+      reopening.add(sessionId)
+      let moved: string | null
+      try {
+        const directory = await api.directory(sessionId)
+        moved = directory.remote ? null : directory.cwd
+      } catch (error) {
+        patch(sessionId, { failure: message(error) })
+        return
+      } finally {
+        reopening.delete(sessionId)
+      }
+      const session = get().sessions[sessionId]
+      if (session?.readiness !== "closed") {
+        return
+      }
+      patch(sessionId, { cwd: moved ?? session.cwd, missing: false, readiness: "loading" })
+      void get().refreshSessions()
+      void get().refreshProjects()
+      if (channel === null) {
+        void connect().catch(() => undefined)
+      } else {
+        void load(channel, channelNumber, sessionId, false)
       }
     }
 
@@ -573,7 +714,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (channel === null) {
           void connect().catch(() => undefined)
         } else {
-          void load(channel, channelNumber, sessionId)
+          void load(channel, channelNumber, sessionId, false)
+        }
+      },
+      reopen: () => {
+        const session = active()
+        if (session?.readiness === "closed") {
+          void reopenSession(session.id)
         }
       },
       openIn: (cwd) => {
@@ -585,7 +732,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (channel === null) {
           void connect().catch(() => undefined)
         } else {
-          void load(channel, channelNumber, session.id)
+          void load(channel, channelNumber, session.id, false)
         }
       },
       open: (listed) => {
@@ -595,17 +742,21 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (shown?.readiness === "loading" || shown?.readiness === "ready") {
           return
         }
+        if (shown?.readiness === "closed") {
+          void reopenSession(listed.id)
+          return
+        }
         const session = shown ?? { ...emptySession(listed.id, listed.cwd), title: listed.title }
-        set({ sessions: { ...get().sessions, [listed.id]: { ...session, cwd: session.cwd ?? listed.cwd, missing: false } } })
+        set({ sessions: { ...get().sessions, [listed.id]: { ...session, cwd: listed.cwd, missing: false } } })
         if (channel === null) {
           void connect().catch(() => undefined)
         } else {
-          void load(channel, channelNumber, listed.id)
+          void load(channel, channelNumber, listed.id, shown !== undefined)
         }
       },
-      listSessions: async (cwd, cursor) => {
+      listSessions: async (cursor) => {
         const through = await connect()
-        const listed = await through.listSessions(cursor, cwd ?? undefined)
+        const listed = await through.listSessions(cursor)
         return { sessions: listed.sessions.map(listedSession), nextCursor: listed.nextCursor ?? null }
       },
     }

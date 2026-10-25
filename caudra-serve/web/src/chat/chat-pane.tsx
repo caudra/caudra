@@ -21,6 +21,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { Textarea } from "@/components/ui/textarea"
+import { baseName } from "@/lib/paths"
 import { HeldBanner } from "@/sessions/held-banner"
 import { useApp } from "@/store"
 
@@ -39,6 +40,7 @@ const SUBAGENT_LABELS: Record<Subagent["state"], string> = {
 const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
 const STEER_PLACEHOLDER = "Steer the running turn. Enter sends."
 export const HELD_PLACEHOLDER = "Read-only while it is open in a terminal."
+export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
 const CWD_PLACEHOLDER = "/path/to/project"
 export const UNTITLED_SESSION = "New session"
 
@@ -126,11 +128,24 @@ function Subagents({ rows }: { rows: Subagent[] }) {
 interface PromptBoxProps {
   running: boolean
   ready: boolean
-  /** Another process holds the session, so it takes no prompt at all. */
-  held: boolean
+  /** Why the session takes no prompt at all: another process holds it, or
+   * the server closed it. */
+  locked: string | null
 }
 
-function PromptBox({ running, ready, held }: PromptBoxProps) {
+/** Why `session` takes no prompt until something changes, if it does not. */
+function lockedBecause(session: ChatSession): string | null {
+  switch (session.readiness) {
+    case "held":
+      return HELD_PLACEHOLDER
+    case "closed":
+      return CLOSED_PLACEHOLDER
+    default:
+      return null
+  }
+}
+
+function PromptBox({ running, ready, locked }: PromptBoxProps) {
   const send = useApp((state) => state.send)
   const stop = useApp((state) => state.stop)
   const [text, setText] = useState("")
@@ -157,8 +172,8 @@ function PromptBox({ running, ready, held }: PromptBoxProps) {
         value={text}
         onChange={(event) => setText(event.target.value)}
         onKeyDown={onKeyDown}
-        disabled={held}
-        placeholder={held ? HELD_PLACEHOLDER : running ? STEER_PLACEHOLDER : PROMPT_PLACEHOLDER}
+        disabled={locked !== null}
+        placeholder={locked ?? (running ? STEER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className="max-h-48 min-h-10 flex-1 resize-none"
         data-testid="prompt"
       />
@@ -218,6 +233,26 @@ function MissingSession() {
   )
 }
 
+export const REOPEN = "Reopen"
+
+export function closedNotice(worktree: string): string {
+  return `This chat closed so its worktree, ${baseName(worktree)}, could be removed.`
+}
+
+/** The server closed the session so its worktree could be removed; reopening
+ * loads it from where it moved. */
+function ClosedBanner({ worktree }: { worktree: string }) {
+  const reopen = useApp((state) => state.reopen)
+  return (
+    <div className="flex items-center gap-2 rounded-lg border px-3 py-2 text-sm" role="status" data-testid="closed-session">
+      <p className="min-w-0 flex-1 text-muted-foreground">{closedNotice(worktree)}</p>
+      <Button size="sm" variant="outline" onClick={reopen} data-testid="reopen-session">
+        {REOPEN}
+      </Button>
+    </div>
+  )
+}
+
 /** The header's name for `session`: its title's start, or a stand-in while
  * it has no title or an empty one. */
 export function sessionTitle({ title }: Pick<ChatSession, "title">): string {
@@ -245,6 +280,7 @@ function Session({ session }: { session: ChatSession }) {
         {session.readiness === "held" && session.heldBy !== null && (
           <HeldBanner session={session} holder={session.heldBy} />
         )}
+        {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
         {session.missing && <MissingSession />}
         {session.catchingUp && (
           <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">
@@ -262,7 +298,7 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         )}
       </div>
-      <PromptBox running={running} ready={ready} held={session.readiness === "held"} />
+      <PromptBox running={running} ready={ready} locked={lockedBecause(session)} />
     </div>
   )
 }

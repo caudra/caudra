@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { sessionsApi, type HeldSession, type ListedSession, type SessionMatch } from "@/sessions/api"
+import type { SessionGroup } from "@/projects/api"
+import { sessionsApi, type HeldSession, type ListedSession, type SessionMatch, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -12,22 +13,21 @@ export interface Search {
 }
 
 export interface SessionsState {
-  /** The project the sidebar lists, or every project while none is picked. */
-  project: string | null
-  /** The sessions of `project` listed so far, newest first, once listed. */
+  /** The project or worktree row the sidebar lists, or every project while
+   * none is picked. */
+  group: SessionGroup | null
+  /** The sessions of `group` listed so far, newest first, once listed. */
   listed: ListedSession[] | null
   /** Where the next page of `listed` starts, while there is one. */
   nextCursor: string | null
-  /** Every directory a stored session runs in, newest activity first. */
-  projects: string[]
   /** The sessions another process holds open, each with its pid where the
    * platform names it. */
   held: Record<string, number | null>
   listError: string | null
   search: Search | null
-  pickProject: (project: string | null) => void
+  pickProject: (group: SessionGroup | null) => void
   refreshSessions: () => Promise<void>
-  /** Appends the next page of `listed`, in the same project. */
+  /** Appends the next page of `listed`, in the same row. */
   showMore: () => Promise<void>
   searchSessions: (words: string) => Promise<void>
   clearSearch: () => void
@@ -62,14 +62,18 @@ export function createSessionsSlice(
       set(fields)
     }
 
+    /** Every session while no row is picked, else those the row groups. */
+    function listPage(group: SessionGroup | null, cursor?: string): Promise<SessionPage> {
+      return group === null ? get().listSessions(cursor) : api.grouped(group.sessions, cursor)
+    }
+
     async function refreshSessions() {
       const attempt = ++listing
-      const { project } = get()
+      const { group } = get()
       try {
-        const [page, held, projects] = await Promise.all([
-          get().listSessions(project),
+        const [page, held] = await Promise.all([
+          listPage(group),
           api.held().catch((): HeldSession[] => []),
-          api.projects().catch(() => get().projects),
         ])
         if (attempt !== listing) {
           return
@@ -78,7 +82,6 @@ export function createSessionsSlice(
         showList({
           listed: page.sessions,
           nextCursor: page.nextCursor,
-          projects,
           held: heldById(held),
           listError: null,
         })
@@ -93,13 +96,13 @@ export function createSessionsSlice(
     /** Asks for nothing while a list is on its way, which starts again from
      * the newest page. */
     async function showMore() {
-      const { project, listed, nextCursor } = get()
+      const { group, listed, nextCursor } = get()
       if (listed === null || nextCursor === null || answered !== listing) {
         return
       }
       const continued = revision
       try {
-        const page = await get().listSessions(project, nextCursor)
+        const page = await listPage(group, nextCursor)
         if (revision === continued) {
           const shown = new Set(listed.map((session) => session.id))
           showList({
@@ -120,15 +123,14 @@ export function createSessionsSlice(
     }
 
     return {
-      project: null,
+      group: null,
       listed: null,
       nextCursor: null,
-      projects: [],
       held: {},
       listError: null,
       search: null,
-      pickProject: (project) => {
-        showList({ project, listed: null, nextCursor: null })
+      pickProject: (group) => {
+        showList({ group, listed: null, nextCursor: null })
         void refreshSessions()
         const { search } = get()
         if (search !== null) {
@@ -145,7 +147,7 @@ export function createSessionsSlice(
         const attempt = ++searching
         set({ search: { words: trimmed, matches: null, error: null } })
         try {
-          const matches = await api.search(trimmed, get().project)
+          const matches = await api.search(trimmed, get().group?.root ?? null)
           if (attempt === searching) {
             set({ search: { words: trimmed, matches, error: null } })
           }

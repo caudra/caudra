@@ -6,7 +6,7 @@ import type { ElicitationSchema } from "@agentclientprotocol/sdk"
 
 import { FormCard } from "@/chat/ask-card"
 import { SHOWN_LINES } from "@/chat/budget"
-import { ChatPane, HELD_PLACEHOLDER } from "@/chat/chat-pane"
+import { ChatPane, CLOSED_PLACEHOLDER, closedNotice, HELD_PLACEHOLDER, REOPEN } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { emptySession } from "@/chat/reducer"
@@ -28,6 +28,9 @@ const PROMPT = '[data-testid="prompt"]'
 const SEND = '[data-testid="send"]'
 const HELD_BANNER = '[data-testid="held-banner"]'
 const OPEN_HERE = '[data-testid="open-here"]'
+const CLOSED_BANNER = '[data-testid="closed-session"]'
+const REOPEN_BUTTON = '[data-testid="reopen-session"]'
+const WORKTREE = "/work/app.worktrees/login"
 const HOLDER_PID = 4242
 const TITLE = "Explain the build"
 const manyLines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index}`).join("\n")
@@ -313,5 +316,58 @@ describe("a session another process holds", () => {
     click(container.querySelector(OPEN_HERE))
 
     expect(open.mock.calls).toEqual([[{ id: SESSION, cwd: DIR, title: TITLE }]])
+  })
+})
+
+describe("a session the server closed for a worktree removal", () => {
+  /** Shows session `SESSION` with `readiness`, closed once for `WORKTREE`,
+   * and records each reopen. */
+  function closedPane(readiness: Readiness) {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    const reopen = mock(() => undefined)
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, WORKTREE), readiness, closedFor: WORKTREE } },
+      activeSessionId: SESSION,
+      reopen,
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+    return { container, reopen }
+  }
+
+  test("says why it closed, takes no prompt, and Reopen is the way back", () => {
+    const { container, reopen } = closedPane("closed")
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+    const banner = container.querySelector(CLOSED_BANNER)
+
+    expect(banner?.textContent).toContain(closedNotice(WORKTREE))
+    expect(container.querySelector(REOPEN_BUTTON)?.textContent).toBe(REOPEN)
+    expect(prompt.disabled).toBe(true)
+    expect(prompt.placeholder).toBe(CLOSED_PLACEHOLDER)
+    expect(container.querySelector<HTMLButtonElement>(SEND)!.disabled).toBe(true)
+    click(container.querySelector(REOPEN_BUTTON))
+
+    expect(reopen).toHaveBeenCalledTimes(1)
+  })
+
+  test("while it loads again, it shows no banner and the prompt waits for the load", () => {
+    const { container } = closedPane("loading")
+    const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
+
+    expect(container.querySelector(CLOSED_BANNER)).toBeNull()
+    expect(prompt.disabled).toBe(false)
+    expect(prompt.placeholder).not.toBe(CLOSED_PLACEHOLDER)
   })
 })
