@@ -42,6 +42,23 @@ export function omittedCount(meta: unknown): number | null {
   return omitted === 0 ? null : omitted
 }
 
+/** What a restart cut off in a session: whether its turn was running, the
+ * tasks its main chat had started, and whether Caudra restarted those. */
+export interface Interrupted {
+  main: boolean
+  tasks: string[]
+  resumed: boolean
+}
+
+/** What a load's `_meta.caudra.interrupted` says a restart cut off, which
+ * the host tells only the first client to open the session. */
+export function interrupted(meta: unknown): Interrupted | null {
+  const notice = record(record(record(meta)?.caudra)?.interrupted)
+  const tasks = Array.isArray(notice?.tasks) ? notice.tasks.filter((task): task is string => text(task) !== null) : []
+  const main = notice?.main === true
+  return main || tasks.length > 0 ? { main, tasks, resumed: notice?.resumed === true } : null
+}
+
 /** Whether a request stands in for one too long for the browser, which can
  * only be declined. */
 export function isReplaced(meta: unknown): boolean {

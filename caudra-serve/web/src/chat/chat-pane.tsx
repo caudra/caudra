@@ -10,6 +10,7 @@ import { omittedCount } from "@/acp/meta"
 import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import { AskCard } from "@/chat/ask-card"
 import { brief } from "@/chat/budget"
+import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
 import type { ChatSession, Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
@@ -342,6 +343,7 @@ function Session({ session }: { session: ChatSession }) {
           <HeldBanner session={session} holder={session.heldBy} />
         )}
         {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
+        {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
         {session.missing && <MissingSession />}
         {session.catchingUp && (
           <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">

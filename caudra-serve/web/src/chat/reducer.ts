@@ -35,6 +35,7 @@ export function emptySession(id: string, cwd: string | null): ChatSession {
     heldBy: null,
     failure: null,
     closedFor: null,
+    interrupted: null,
     title: null,
     items: [],
     positions: {},
@@ -58,6 +59,7 @@ export function clearedSession(session: ChatSession): ChatSession {
     configOmitted: session.configOmitted,
     readiness: session.readiness,
     heldBy: session.heldBy,
+    interrupted: session.interrupted,
   }
 }
 
@@ -253,10 +255,12 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       })
       if (!event.steer) {
         session.turn = { promptId: event.promptId }
+        session.interrupted = null
       }
       return
     case "turn-started":
       session.turn = { promptId: event.promptId }
+      session.interrupted = null
       return
     case "turn-ended": {
       if (session.turn !== null && event.promptId !== null && session.turn.promptId !== event.promptId) {
@@ -316,6 +320,9 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       return
     case "notice":
       push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.text })
+      return
+    case "interrupted":
+      session.interrupted = event.interrupted
       return
   }
 }

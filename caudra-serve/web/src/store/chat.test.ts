@@ -15,6 +15,7 @@ import {
 } from "@/acp/wire"
 import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
+import { INTERRUPTED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
 import { UNSHOWN_TEXT } from "@/chat/reducer"
 import { locationRoute } from "@/lib/session-route"
 import {
@@ -93,6 +94,8 @@ const BARE_INVALID = "Invalid params"
 const NO_DIRECTORY = "No such file or directory (os error 2)"
 const OTHER_SESSION = "s8"
 const CHAT_STATUS = '[data-testid="chat-status"]'
+const INTERRUPTED_NOTICE = '[data-testid="interrupted-notice"]'
+const INTERRUPTED = { main: true, tasks: ["task-1", "task-2"], resumed: true }
 const WORKTREE = "/work/app.worktrees/login"
 const MOVED_DIR = "/work/app"
 const NOT_SAVED = "there is no saved session s1"
@@ -934,6 +937,32 @@ test("a load the host cut short counts the settings it left out", async () => {
   expect(store.getState().sessions[SESSION]!.configOmitted).toBe(omitted)
 })
 
+test("the tab the host tells what a restart cut off says it through a reload until its next prompt", async () => {
+  const told = new ScriptedAgent()
+  told.loadedMeta = { caudra: { interrupted: INTERRUPTED } }
+  const first = start(told)
+  const second = start(new ScriptedAgent())
+  const tabs = [first.store, second.store]
+  const ready = (tab: AppStore) => tab.getState().sessions[SESSION]?.readiness === "ready"
+  const shown = (tab: AppStore) => paneText(tab, INTERRUPTED_NOTICE)
+  const notice = INTERRUPTED_TITLE + interruptedDetail(INTERRUPTED)
+
+  tabs.forEach((tab) => tab.getState().open({ id: SESSION, cwd: DIR, title: null }))
+  await until(() => tabs.every(ready))
+  expect(tabs.map(shown)).toEqual([notice, null])
+
+  told.loadedMeta = undefined
+  told.dropLatest()
+  await until(() => first.store.getState().chatConnection === "reconnecting")
+  first.fireTimers()
+  await until(() => told.loads().length === 2 && ready(first.store))
+  expect(shown(first.store)).toBe(notice)
+
+  expect(first.store.getState().send(FIRST_PROMPT)).toBe(true)
+  await until(() => first.store.getState().sessions[SESSION]!.turn !== null)
+  expect(shown(first.store)).toBeNull()
+})
+
 test("what a load replays shows before what the agent says after the load answers", async () => {
   const agent = new ScriptedAgent()
   const { store, fireTimers } = await reloaded(agent)
@@ -1305,12 +1334,17 @@ test.each([
   expect(heldSession(store)).toMatchObject({ readiness: "failed", failure: openFailure(DIR, said) })
 })
 
-/** What the chat pane's status line says for the open session, if anything. */
-function chatStatus(store: AppStore): string | null {
+/** What the chat pane shows at `selector` for the open session, if anything. */
+function paneText(store: AppStore, selector: string): string | null {
   store.getInitialState = store.getState
   const page = document.createElement("div")
   page.innerHTML = renderToStaticMarkup(createElement(StoreContext.Provider, { value: store }, createElement(ChatPane, { intro: null })))
-  return page.querySelector(CHAT_STATUS)?.textContent ?? null
+  return page.querySelector(selector)?.textContent ?? null
+}
+
+/** What the chat pane's status line says for the open session, if anything. */
+function chatStatus(store: AppStore): string | null {
+  return paneText(store, CHAT_STATUS)
 }
 
 test("a held session's read gets its own tries, however many its load used", async () => {

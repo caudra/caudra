@@ -26,7 +26,7 @@ use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
 use flume::{SendError, Sender};
-use serde_json::json;
+use serde_json::{Value, json};
 use smol::{Task, Timer, future};
 use tracing::error;
 
@@ -58,6 +58,10 @@ pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(30);
 pub(crate) const STOPPING_AT_SHUTDOWN: &str =
     "the session was still stopping as the server stopped";
 pub(crate) const META_INTERRUPTED: &str = "interrupted";
+/// `_meta.caudra.leaveInterrupted` on a `session/resume` that opens a session
+/// for another client to attach to, which should be the one told what was
+/// cut off.
+pub(crate) const META_LEAVE_INTERRUPTED: &str = "leaveInterrupted";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
@@ -269,6 +273,7 @@ pub(crate) enum StartRequest {
     Resume {
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
+        leaves_notice: bool,
     },
     Fork {
         source: SessionRef,
@@ -437,9 +442,18 @@ async fn start(
             let load = Restoring::Load(replay);
             starter.reopen(&session, load, cwd, mcp_servers).await
         }
-        StartRequest::Resume { cwd, mcp_servers } => {
+        StartRequest::Resume {
+            cwd,
+            mcp_servers,
+            leaves_notice,
+        } => {
             starter
-                .reopen(&session, Restoring::Resume, cwd, mcp_servers)
+                .reopen(
+                    &session,
+                    Restoring::Resume { leaves_notice },
+                    cwd,
+                    mcp_servers,
+                )
                 .await
         }
         StartRequest::Fork {
@@ -634,7 +648,7 @@ struct Restore {
 
 enum Restoring {
     Load(ReservedReplay),
-    Resume,
+    Resume { leaves_notice: bool },
     Fork,
 }
 
@@ -863,7 +877,9 @@ impl Starter<'_> {
                     replayed.hold(&SessionId::from(session.to_string()), updates);
                     (Some(replayed), emit::START_RESUME, load_response)
                 }
-                Restoring::Resume => (None, emit::START_RESUME, resume_response),
+                Restoring::Resume { leaves_notice } => {
+                    (None, emit::START_RESUME, resume_for(leaves_notice))
+                }
                 Restoring::Fork => (None, emit::START_FORK, fork_response),
             };
         let initial_cost = restored_cost(&mut restored, &ctx.default_model);
@@ -995,6 +1011,32 @@ pub(crate) fn resume_response(state: &mut SessionState, model_specs: &[String]) 
             .config_options(state.hand_over_options(model_specs))
             .meta(interrupted_meta(&mut state.handle)),
     )
+}
+
+/// The answer to a `session/resume`, which leaves what was cut off for the
+/// next client to load or resume the session when it `leaves_notice`.
+pub(crate) fn resume_for(leaves_notice: bool) -> fn(&mut SessionState, &[String]) -> AgentResponse {
+    if leaves_notice {
+        resume_leaving_notice
+    } else {
+        resume_response
+    }
+}
+
+fn resume_leaving_notice(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
+    let notice = state.handle.interrupted.take();
+    let response = resume_response(state, model_specs);
+    state.handle.interrupted = notice;
+    response
+}
+
+/// Whether a `session/resume` carrying `meta` asks to leave what was cut off
+/// for the client that attaches next.
+pub(crate) fn asks_to_leave_notice(meta: Option<&Meta>) -> bool {
+    meta.and_then(|meta| meta.get(META_NAMESPACE))
+        .and_then(|caudra| caudra.get(META_LEAVE_INTERRUPTED))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// `_meta.caudra.interrupted` for a session that opened on work Caudra
@@ -1189,7 +1231,6 @@ mod tests {
     use caudra_agent::headless::RemoteEnvironment;
     use caudra_providers::Message;
     use flume::Receiver;
-    use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 

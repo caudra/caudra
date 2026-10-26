@@ -127,6 +127,10 @@ const PAGE_NAME: &str = "caudra-web";
 const PAGE_TITLE: &str = "Caudra web";
 const PAGE_VERSION: &str = "0";
 const CHILD_WORK_META: &str = "caudra/childWork";
+const CAUDRA_META: &str = "caudra";
+/// Asks the host to leave what a restart cut off for the page that attaches
+/// next, which is the one to show it, not this opening.
+const LEAVE_INTERRUPTED_META: &str = "leaveInterrupted";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TakeOverRefusal {
@@ -522,6 +526,7 @@ async fn open_here(
         SESSION_ID_FIELD: SessionRef::from(session).to_string(),
         CWD_FIELD: cwd,
         MCP_SERVERS_FIELD: [],
+        META_FIELD: { CAUDRA_META: { LEAVE_INTERRUPTED_META: true } },
     });
     for (id, method, params) in [
         (INITIALIZE_ID, INITIALIZE_METHOD, initialize),
@@ -773,6 +778,8 @@ mod tests {
         clients: AtomicU64,
         /// How often it was asked which sessions it has open.
         listed: AtomicUsize,
+        /// What each resume it was sent asked of it.
+        resumes: Mutex<Vec<Value>>,
     }
 
     impl Opener {
@@ -798,6 +805,7 @@ mod tests {
 
         fn open(&self, request: &Value, client: u64) -> Value {
             let params = &request[PARAMS_FIELD];
+            self.0.resumes.lock().unwrap().push(params.clone());
             let session = params[SESSION_ID_FIELD]
                 .as_str()
                 .unwrap()
@@ -1341,6 +1349,28 @@ mod tests {
         let reply = take_over(&server, &token, session, "now");
 
         assert_eq!(taken_over(&reply), TakenOver::at(stored(&server, session)));
+    }
+
+    /// The take-over's own opening leaves what a restart cut off for the
+    /// page that attaches after it, which is the one to show it.
+    #[test]
+    fn a_take_over_leaves_the_interrupted_notice_for_the_page() {
+        let terminal = Arc::new(Terminal::new(Lets::Go {
+            saved: None,
+            go: true,
+        }));
+        let (server, session, opener) = serve_opening(&terminal);
+        hold(&server, &terminal, session);
+        let token = server.device_token();
+
+        taken_over(&take_over(&server, &token, session, "idle"));
+
+        let resumes = opener.0.resumes.lock().unwrap();
+        let left: Vec<&Value> = resumes
+            .iter()
+            .map(|params| &params[META_FIELD][CAUDRA_META][LEAVE_INTERRUPTED_META])
+            .collect();
+        assert_eq!(left, [&json!(true)]);
     }
 
     /// A take-over goes on when its page leaves, so another one meanwhile

@@ -31,8 +31,8 @@ use crate::errors::{
 #[cfg(test)]
 use crate::lifecycle::StartStep;
 use crate::lifecycle::{
-    CloseContext, Closing, FailedRuntime, Reopen, StartContext, StartRequest, load_response,
-    resume_response, spawn_close, spawn_start,
+    CloseContext, Closing, FailedRuntime, Reopen, StartContext, StartRequest, asks_to_leave_notice,
+    load_response, resume_for, spawn_close, spawn_start,
 };
 use crate::listing::{RELATIVE_CWD, list_sessions};
 use crate::methods;
@@ -225,22 +225,25 @@ impl Server {
                     request.cwd,
                     request.additional_directories,
                     request.mcp_servers,
+                    false,
                 )
             }),
             Reopen::Resume => parse_params::<ResumeSessionRequest>(&raw).map(|request| {
+                let leaves_notice = asks_to_leave_notice(request.meta.as_ref());
                 (
                     request.session_id,
                     request.cwd,
                     request.additional_directories,
                     request.mcp_servers,
+                    leaves_notice,
                 )
             }),
         };
-        let checked = parsed.and_then(|(sid, cwd, directories, mcp_servers)| {
+        let checked = parsed.and_then(|(sid, cwd, directories, mcp_servers, leaves_notice)| {
             check_additional_directories(&sid.0, &cwd, &directories)?;
-            Ok((sid, cwd, mcp_servers))
+            Ok((sid, cwd, mcp_servers, leaves_notice))
         });
-        let (sid, cwd, mcp_servers) = match checked {
+        let (sid, cwd, mcp_servers, leaves_notice) = match checked {
             Ok(checked) => checked,
             Err(error) => return self.respond(caller, Err(error)),
         };
@@ -261,7 +264,7 @@ impl Server {
                     Reopen::Resume => {
                         let unsent = state.outbound.join(connection);
                         cancel_unsent(state, &unsent);
-                        Ok(resume_response(state, &self.model_specs))
+                        Ok(resume_for(leaves_notice)(state, &self.model_specs))
                     }
                 };
                 let reopened = result.is_ok();
@@ -290,7 +293,11 @@ impl Server {
                     Reopen::Resume if connection.behind_on_replays() => {
                         return self.respond(caller, Err(still_replaying()));
                     }
-                    Reopen::Resume => StartRequest::Resume { cwd, mcp_servers },
+                    Reopen::Resume => StartRequest::Resume {
+                        cwd,
+                        mcp_servers,
+                        leaves_notice,
+                    },
                 };
                 return self.start(caller, session, request);
             }
@@ -890,6 +897,7 @@ mod tests {
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::permissions::PermissionManager;
+    use caudra_agent::restart::InterruptedNotice;
     use caudra_agent::tools::native;
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::{PermissionScopes, ToolRegistry, VIEW_IMAGE_TOOL_NAME};
@@ -922,7 +930,10 @@ mod tests {
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED,
         TRY_AGAIN_ERROR_CODE, UNKNOWN_SESSION,
     };
-    use crate::lifecycle::{NO_DIRECTORY, STOP_WITHIN, StartOutcome, StartStep, close_session};
+    use crate::lifecycle::{
+        META_INTERRUPTED, META_LEAVE_INTERRUPTED, NO_DIRECTORY, STOP_WITHIN, StartOutcome,
+        StartStep, close_session,
+    };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
     use crate::test_support::{
@@ -938,6 +949,7 @@ mod tests {
     use crate::{AcpRuntime, AcpRuntimeGuard, locked};
 
     const MCP_SERVER: &str = "deploys";
+    const INTERRUPTED_TASK: &str = "task-7";
     const MCP_ANSWER: &str = "main";
     const ELICITATION_METHOD: &str = "elicitation/create";
     const ANSWER_CHANNEL_CLEAR: &str =
@@ -2229,6 +2241,52 @@ mod tests {
         );
         assert!(test.frames.is_empty(), "resume replays nothing");
         assert_eq!(test.server.sessions.len(), 1);
+    }
+
+    fn interrupted_in(test: &TestServer, id: i64) -> Value {
+        test.frames
+            .drain()
+            .map(|frame| frame.message())
+            .find(|message| message["id"] == id)
+            .expect("an answer")["result"]["_meta"][META_NAMESPACE][META_INTERRUPTED]
+            .clone()
+    }
+
+    /// A resume that asks to leave what was cut off answers without it, so
+    /// the next load is the one told; one that does not ask is told itself.
+    #[test_case(true ; "leaves_it_for_the_next_load")]
+    #[test_case(false ; "is_told_itself")]
+    fn a_resume_can_leave_the_interrupted_notice_for_the_next_load(leaves: bool) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        store_history(test.session().handle.session_id.id());
+        let notice = InterruptedNotice {
+            main: true,
+            tasks: vec![INTERRUPTED_TASK.to_owned()],
+            resumed: true,
+        };
+        test.session_mut().handle.interrupted = Some(notice.clone());
+        let told = serde_json::to_value(&notice).unwrap();
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_RESUME,
+            json!({
+                "sessionId": sid,
+                "cwd": project_dir(),
+                "_meta": { META_NAMESPACE: { META_LEAVE_INTERRUPTED: leaves } },
+            }),
+        ));
+        let resumed = interrupted_in(&test, PROMPT_ID);
+        test.server.handle_message(load(SECOND_PROMPT_ID, &sid));
+        let loaded = interrupted_in(&test, SECOND_PROMPT_ID);
+
+        let (expected_resumed, expected_loaded) = match leaves {
+            true => (Value::Null, told),
+            false => (told, Value::Null),
+        };
+        assert_eq!(resumed, expected_resumed);
+        assert_eq!(loaded, expected_loaded);
     }
 
     const STORED_PROMPT_BYTES: usize = 64 * 1024;

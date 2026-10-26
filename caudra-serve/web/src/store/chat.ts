@@ -2,7 +2,7 @@ import { RequestError, type SessionInfo } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import { omittedCount } from "@/acp/meta"
+import { interrupted, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
@@ -473,8 +473,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     function loaded(through: AcpChannel, sessionId: string, cwd: string) {
       return async (): Promise<ChatEvent[]> => {
         const loaded = await through.loadSession(sessionId, cwd)
+        const cutOff = interrupted(loaded._meta)
         return [
           { type: "config", configOptions: loaded.configOptions ?? [], omitted: omittedCount(loaded._meta) },
+          ...(cutOff === null ? [] : [{ type: "interrupted", interrupted: cutOff } as const]),
           { type: "ready" },
         ]
       }

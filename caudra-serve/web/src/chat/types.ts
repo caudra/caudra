@@ -11,7 +11,7 @@ import type {
   ToolKind,
 } from "@agentclientprotocol/sdk"
 
-import type { SubagentReport, SubagentState } from "@/acp/meta"
+import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 
 export type RequestId = string | number | null
 export type Role = "user" | "agent" | "thought"
@@ -117,6 +117,9 @@ export interface ChatSession {
   failure: string | null
   /** The worktree whose removal closed the session, until it loads again. */
   closedFor: string | null
+  /** What a restart cut off, as the load that was told it said, until the
+   * next turn starts: no later load says it again. */
+  interrupted: Interrupted | null
   title: string | null
   items: ChatItem[]
   /** Item position by key, so a chunk finds its message without a scan. */
@@ -152,5 +155,7 @@ export type ChatEvent =
   /** What the session stored is in, but another process holds it. */
   | { type: "held"; holder: Holder }
   | { type: "notice"; text: string }
+  /** The load says what a restart cut off. */
+  | { type: "interrupted"; interrupted: Interrupted }
   /** The server closed the session so `worktree` could be removed. */
   | { type: "closed"; worktree: string }
