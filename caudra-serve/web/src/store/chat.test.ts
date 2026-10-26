@@ -32,7 +32,7 @@ import {
   type TokenStorage,
 } from "@/store"
 import { HELD_PATH, sessionPath } from "@/sessions/api"
-import { resumeCommand, TERMINALS_PATH } from "@/terminal/api"
+import { TERMINALS_PATH } from "@/terminal/api"
 import {
   CLOSE_UNANSWERED,
   DIRECTORY_ASKS_AT_ONCE,
@@ -348,9 +348,9 @@ function terminalServer(agent: ScriptedAgent, sessionId: string) {
       return Response.json([{ id: sessionId, pid: HOLDER_PID }])
     }
     if (path === TERMINALS_PATH && init?.method === "POST") {
-      const body = JSON.parse(String(init.body)) as { cwd: string; command: string }
+      const body = JSON.parse(String(init.body)) as { cwd: string }
       started.push({ body, closedFirst: agent.requests(SESSION_CLOSE).some((params) => params.sessionId === sessionId) })
-      return Response.json({ id: OPENED_TERMINAL, cwd: body.cwd, command: body.command, exited: false }, { status: 201 })
+      return Response.json({ id: OPENED_TERMINAL, cwd: body.cwd, command: null, exited: false }, { status: 201 })
     }
     return Response.json({ ticket: "ticket" })
   }) as typeof globalThis.fetch
@@ -512,7 +512,7 @@ test("open in terminal closes the session the chat holds, then runs Caudra on it
   await opening
 
   expect(startedBeforeTheClose).toEqual([])
-  expect(server.started).toEqual([{ body: { cwd: DIR, command: resumeCommand(SESSION) }, closedFirst: true }])
+  expect(server.started).toEqual([{ body: { cwd: DIR, resume: SESSION }, closedFirst: true }])
   expect(agent.requests(SESSION_CLOSE)).toEqual([{ sessionId: SESSION }])
   expect(store.getState().sessions[SESSION]).toBeUndefined()
   expect(store.getState().activeSessionId).toBeNull()

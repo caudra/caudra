@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import type { ChatSession } from "@/chat/types"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
-import { resumeCommand, terminalsApi, type TerminalInfo } from "@/terminal/api"
+import { terminalsApi, type TerminalInfo } from "@/terminal/api"
 import {
   openTerminalSocket,
   TerminalGone,
@@ -32,9 +32,9 @@ export interface TerminalsState {
   view: MainView
   terminalError: string | null
   refreshTerminals: () => Promise<void>
-  /** Starts a terminal in `cwd`, running `command` through the shell when
-   * there is one, and shows it. */
-  openTerminal: (cwd: string, command?: string) => Promise<void>
+  /** Starts a terminal in `cwd`, running the server's Caudra on session
+   * `resume` when there is one, and shows it. */
+  openTerminal: (cwd: string, resume?: string) => Promise<void>
   closeTerminal: (id: number) => Promise<void>
   showTerminal: (id: number) => void
   showChat: () => void
@@ -143,9 +143,9 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           set({ terminalError: message(error) })
         }
       },
-      openTerminal: async (cwd, command) => {
+      openTerminal: async (cwd, resume) => {
         try {
-          const terminal = await api.open(cwd, command ?? null)
+          const terminal = await api.open(cwd, resume)
           set({ terminals: [...get().terminals, terminal], terminalError: null })
           show({ kind: "terminal", id: terminal.id })
         } catch (error) {
@@ -178,7 +178,7 @@ export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState,
           set({ terminalError: message(error) })
           return
         }
-        await get().openTerminal(session.cwd, resumeCommand(sessionId))
+        await get().openTerminal(session.cwd, sessionId)
       },
       linkTerminal: (id, screen) =>
         new TerminalLink(id, screen, {

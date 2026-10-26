@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use etcetera::base_strategy::BaseStrategy;
 
-const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
+pub const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
 /// Every variable whose value can move a directory Caudra resolves: its
 /// namespace; etcetera's base strategy, XDG's below `HOME` on Linux and macOS
 /// and the known folders below `USERPROFILE` on Windows; the temporary

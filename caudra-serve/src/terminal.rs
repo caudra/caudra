@@ -35,6 +35,8 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_storage::id::CaudraId;
+use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 use caudra_terminal_host::host_pane_variables;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -124,6 +126,14 @@ const SHELL_VARIABLE: &str = "COMSPEC";
 const FALLBACK_SHELL: &str = "cmd.exe";
 #[cfg(windows)]
 const COMMAND_FLAG: &str = "/C";
+const SESSION_FLAG: &str = "--session";
+/// What a terminal that resumes a session shows it runs.
+const CAUDRA: &str = "caudra";
+const NO_EXECUTABLE: &str =
+    "the server cannot name the executable it runs, so no terminal opens a session";
+/// What Linux appends to the executable's path once the file it ran from is
+/// gone.
+const DELETED_SUFFIX: &str = " (deleted)";
 const OUTPUT_THREAD: &str = "caudra-terminal-output";
 const INPUT_THREAD: &str = "caudra-terminal-input";
 #[cfg(unix)]
@@ -199,6 +209,14 @@ pub(crate) enum TerminalRefusal {
     BadSize,
     #[error("cursor must be -1 or an offset into the terminal's output")]
     BadCursor,
+    #[error("resume must be a session id, not {0:?}")]
+    BadSession(String),
+    #[error("a terminal runs either a command or a resumed session, not both")]
+    CommandAndResume,
+    #[error(
+        "the server cannot find the Caudra it started from, so no terminal opens a session; restart the server"
+    )]
+    NoExecutable,
     #[error("the terminal did not start: {0}")]
     Start(Box<dyn Error + Send + Sync>),
     #[cfg(target_os = "macos")]
@@ -229,9 +247,12 @@ impl TerminalRefusal {
 impl IntoResponse for TerminalRefusal {
     fn into_response(self) -> Response {
         let status = match self {
-            Self::RelativeCwd(_) | Self::NoDirectory(_) | Self::BadSize | Self::BadCursor => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::RelativeCwd(_)
+            | Self::NoDirectory(_)
+            | Self::BadSize
+            | Self::BadCursor
+            | Self::BadSession(_)
+            | Self::CommandAndResume => StatusCode::BAD_REQUEST,
             Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
             Self::Unknown(_) => StatusCode::NOT_FOUND,
             Self::Starting(_) | Self::BeingRemoved(_) => StatusCode::CONFLICT,
@@ -248,7 +269,7 @@ impl IntoResponse for TerminalRefusal {
                 tracing::error!(error = %self, "terminal refused");
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::Start(_) | Self::Resize(_) | Self::Task(_) => {
+            Self::Start(_) | Self::Resize(_) | Self::Task(_) | Self::NoExecutable => {
                 tracing::error!(error = %self, "terminal route failed");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -419,12 +440,25 @@ impl Shared {
 pub(crate) struct OpenRequest {
     cwd: PathBuf,
     command: Option<String>,
+    resume: Option<String>,
 }
 
 #[cfg(test)]
 impl OpenRequest {
     pub(crate) fn new(cwd: PathBuf, command: Option<String>) -> Self {
-        Self { cwd, command }
+        Self {
+            cwd,
+            command,
+            resume: None,
+        }
+    }
+
+    pub(crate) fn resuming(cwd: PathBuf, session: &str) -> Self {
+        Self {
+            cwd,
+            command: None,
+            resume: Some(session.to_owned()),
+        }
     }
 }
 
@@ -489,7 +523,7 @@ impl Terminal {
             pair.master.take_writer().map_err(TerminalRefusal::start)?,
         );
         program.cwd(&cwd);
-        for_a_page(&mut program);
+        for_a_page(&mut program)?;
         let shell = pair
             .slave
             .spawn_command(program)
@@ -737,9 +771,45 @@ fn program(command: Option<&str>) -> CommandBuilder {
     program
 }
 
-/// Sets the terminal type a page draws, and drops what tells a program it
-/// runs in the terminal the server was started from, which a page is not.
-fn for_a_page(program: &mut CommandBuilder) {
+/// The executable this process runs, unless it cannot be named or is not
+/// [`usable`](usable_executable).
+fn own_executable() -> Option<PathBuf> {
+    let executable = env::current_exe()
+        .inspect_err(|error| tracing::warn!(%error, "{NO_EXECUTABLE}"))
+        .ok()?;
+    usable_executable(executable)
+}
+
+/// `executable`, unless it is relative, which would name a file in the
+/// terminal's directory, or, on Linux, was deleted or replaced since it
+/// started.
+fn usable_executable(executable: PathBuf) -> Option<PathBuf> {
+    let deleted = cfg!(target_os = "linux")
+        && executable
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(DELETED_SUFFIX.as_bytes());
+    if executable.is_relative() || deleted {
+        tracing::warn!(executable = %executable.display(), "{NO_EXECUTABLE}");
+        return None;
+    }
+    Some(executable)
+}
+
+/// `caudra` opening `session` in its TUI, started directly, so no shell
+/// reads the arguments and no `PATH` picks another Caudra.
+fn caudra_resuming(caudra: &FsPath, session: CaudraId) -> CommandBuilder {
+    let mut program = CommandBuilder::new(caudra);
+    program.arg(SESSION_FLAG);
+    program.arg(session.to_string());
+    program
+}
+
+/// Sets the terminal type a page draws and the namespace the server
+/// resolved, so a Caudra started there uses the server's directories, and
+/// drops what tells a program it runs in the terminal the server was started
+/// from, which a page is not.
+fn for_a_page(program: &mut CommandBuilder) -> Result<(), TerminalRefusal> {
     let environment: Vec<(OsString, OsString)> = env::vars_os()
         .map(|(name, _)| name)
         .chain(program.iter_full_env_as_str().map(|(name, _)| name.into()))
@@ -753,6 +823,11 @@ fn for_a_page(program: &mut CommandBuilder) {
     }
     program.env(TERM_VARIABLE, TERM_VALUE);
     program.env(COLORTERM_VARIABLE, COLORTERM_VALUE);
+    program.env(
+        NAMESPACE_ENV,
+        active_app_dir_name().map_err(TerminalRefusal::start)?,
+    );
+    Ok(())
 }
 
 /// Copies the terminal's output into its ring until every process that
@@ -1636,10 +1711,12 @@ fn close_all(terminals: &[&Terminal]) -> usize {
 /// The server's terminals, which its stop closes, the reaper of their
 /// shells, which ends after them, and the count of their threads that closes
 /// left running.
-#[cfg_attr(windows, derive(Default))]
 pub(crate) struct Terminals {
     open: Mutex<Open>,
     last_id: AtomicU64,
+    /// The executable that runs this server, as it started, which a
+    /// terminal that resumes a session runs.
+    caudra: Option<PathBuf>,
     #[cfg(unix)]
     reaper: Reaper,
     #[cfg(unix)]
@@ -1652,13 +1729,15 @@ pub(crate) struct Terminals {
     reserved: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
-#[cfg(unix)]
 impl Default for Terminals {
     fn default() -> Self {
         Self {
             open: Mutex::default(),
             last_id: AtomicU64::default(),
+            caudra: own_executable(),
+            #[cfg(unix)]
             reaper: Reaper::default(),
+            #[cfg(unix)]
             left_running: &LEFT_RUNNING,
             #[cfg(test)]
             reserving: None,
@@ -1756,10 +1835,15 @@ impl Terminals {
     /// directory is looked for once it holds its place, so a worktree removed
     /// before then is gone, and one whose removal comes after is refused.
     pub(crate) fn start(&self, request: OpenRequest) -> Result<TerminalInfo, TerminalRefusal> {
-        let OpenRequest { cwd, command } = request;
+        let OpenRequest {
+            cwd,
+            command,
+            resume,
+        } = request;
         if !cwd.is_absolute() {
             return Err(TerminalRefusal::RelativeCwd(cwd));
         }
+        let (program, command) = self.launch(command, resume)?;
         let working = Working::new(&cwd);
         #[cfg(unix)]
         let reaper = self.reaper.adopter().map_err(|refusal| {
@@ -1781,7 +1865,6 @@ impl Terminals {
         if !cwd.is_dir() {
             return reservation.settle(Err(TerminalRefusal::NoDirectory(cwd)));
         }
-        let program = program(command.as_deref());
         let started = Terminal::start(
             reservation.id,
             cwd,
@@ -1793,6 +1876,32 @@ impl Terminals {
             self.left_running,
         );
         reservation.settle(started)
+    }
+
+    /// What a terminal runs for `command` or for `resume`, and what it shows
+    /// it runs. A resume needs the executable the server started from to be
+    /// there still, which an upgrade may have removed.
+    fn launch(
+        &self,
+        command: Option<String>,
+        resume: Option<String>,
+    ) -> Result<(CommandBuilder, Option<String>), TerminalRefusal> {
+        let Some(resume) = resume else {
+            return Ok((program(command.as_deref()), command));
+        };
+        if command.is_some() {
+            return Err(TerminalRefusal::CommandAndResume);
+        }
+        let session: CaudraId = resume
+            .parse()
+            .map_err(|_| TerminalRefusal::BadSession(resume))?;
+        let caudra = self
+            .caudra
+            .as_deref()
+            .filter(|caudra| caudra.is_file())
+            .ok_or(TerminalRefusal::NoExecutable)?;
+        let shown = format!("{CAUDRA} {SESSION_FLAG} {session}");
+        Ok((caudra_resuming(caudra, session), Some(shown)))
     }
 
     /// Holds a place under the limit for a terminal that starts in
@@ -2393,17 +2502,27 @@ mod output_tests {
 
 #[cfg(test)]
 mod admission_tests {
+    use std::fs;
     use std::panic::{self, AssertUnwindSafe};
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
 
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
 
     const ENTERED_WITHIN: Duration = Duration::from_secs(30);
     const STARTING_PANICKED: &str = "a terminal's start panicked";
     const EXITS: &str = "exit";
+    const REMOVED_EXECUTABLE: &str = "caudra-upgraded-away";
+    const RELATIVE_EXECUTABLE: &str = "target/debug/caudra";
+
+    /// What became of the executable the server started from.
+    enum Executable {
+        Unknown,
+        Removed,
+    }
 
     /// A start that took what it needs before the server's stop closed every
     /// terminal, and holds its place only after, is refused as the server
@@ -2485,11 +2604,86 @@ mod admission_tests {
         assert!(started.is_ok(), "{started:?}");
         assert_eq!(panics_left.load(Ordering::Acquire), 0);
     }
+
+    #[test_case(Executable::Unknown ; "unknown")]
+    #[test_case(Executable::Removed ; "removed")]
+    fn resume_without_the_servers_executable_is_refused_and_starts_nothing(executable: Executable) {
+        let dir = TempDir::new().unwrap();
+        let caudra = match executable {
+            Executable::Unknown => None,
+            Executable::Removed => {
+                let removed = dir.path().join(REMOVED_EXECUTABLE);
+                fs::write(&removed, EXITS).unwrap();
+                fs::remove_file(&removed).unwrap();
+                Some(removed)
+            }
+        };
+        let terminals = Terminals {
+            caudra,
+            ..Terminals::default()
+        };
+        let session = CaudraId::generate().to_string();
+
+        let started = terminals.start(OpenRequest::resuming(dir.path().to_path_buf(), &session));
+        let held = terminals.open().places.len();
+        terminals.close_every();
+
+        let refused = started.unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            TerminalRefusal::NoExecutable.to_string()
+        );
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(held, 0);
+    }
+
+    #[test]
+    fn a_relative_executable_is_not_used() {
+        assert_eq!(usable_executable(PathBuf::from(RELATIVE_EXECUTABLE)), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_executable_deleted_since_the_server_started_is_not_used() {
+        let mut deleted = env::current_exe().unwrap().into_os_string();
+        deleted.push(DELETED_SUFFIX);
+
+        assert_eq!(usable_executable(deleted.into()), None);
+    }
+
+    #[test]
+    fn an_absolute_executable_is_used() {
+        let executable = env::current_exe().unwrap();
+
+        assert_eq!(usable_executable(executable.clone()), Some(executable));
+    }
+
+    #[test]
+    fn a_command_beside_a_resume_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let terminals = Terminals::default();
+        let request = OpenRequest {
+            command: Some(EXITS.to_owned()),
+            ..OpenRequest::resuming(dir.path().to_path_buf(), &CaudraId::generate().to_string())
+        };
+
+        let refused = terminals.start(request).unwrap_err();
+
+        assert_eq!(
+            refused.to_string(),
+            TerminalRefusal::CommandAndResume.to_string()
+        );
+        assert_eq!(refused.into_response().status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use std::fs;
+    use std::iter;
     #[cfg(target_os = "macos")]
     use std::os::fd::RawFd;
     use std::os::unix::fs::OpenOptionsExt;
@@ -2645,6 +2839,19 @@ mod tests {
     const RESOLVES_ITS_STATE_DIR: &str = "CAUDRA_TEST_RESOLVES_ITS_STATE_DIR";
     const STATE_DIR_RESOLVER: &str = "terminal::tests::state_dir_resolver_process";
     const STATE_DIR_MARK: &str = "state-dir=";
+    const PRINTS_ITS_NAMESPACE: &str = r#"printf 'namespace=%s\n' "$CAUDRA_NAMESPACE""#;
+    const NAMESPACE_MARK: &str = "namespace=";
+    const SERVES_IN_A_NAMESPACE: &str = "CAUDRA_TEST_SERVES_IN_A_NAMESPACE";
+    const NAMESPACED_SERVER: &str = "terminal::tests::namespaced_server_process";
+    const GIVEN_NAMESPACE: &str = "caudra-given-namespace";
+    const RESUME_FIELD: &str = "resume";
+    const PROBE: &str = "probe";
+    const ARGUMENTS_FILE: &str = "arguments";
+    const DECOY_DIR: &str = "decoys";
+    const DECOY_RAN: &str = "decoy-ran";
+    const PATH_VARIABLE: &str = "PATH";
+    const EXECUTABLE_MODE: u32 = 0o755;
+    const SCRIPT_HEADER: &str = "#!/bin/sh\n";
     /// A shell that ignores hangups and names itself with bytes that are no
     /// UTF-8, a `)` and a `(` among them.
     #[cfg(target_os = "linux")]
@@ -3575,10 +3782,10 @@ mod tests {
         let marker = dir.path().join(PLAIN_FILE);
 
         let refused = terminals
-            .start(OpenRequest {
-                cwd: dir.path().to_path_buf(),
-                command: Some(format!("{TOUCHES} {}", marker.display())),
-            })
+            .start(OpenRequest::new(
+                dir.path().to_path_buf(),
+                Some(format!("{TOUCHES} {}", marker.display())),
+            ))
             .unwrap_err();
 
         assert_eq!(refused.to_string(), TerminalRefusal::NoReaper.to_string());
@@ -3599,9 +3806,11 @@ mod tests {
             ..Terminals::default()
         };
         let marker = dir.path().join(PLAIN_FILE);
-        let request = || OpenRequest {
-            cwd: dir.path().to_path_buf(),
-            command: Some(format!("{TOUCHES} {}", marker.display())),
+        let request = || {
+            OpenRequest::new(
+                dir.path().to_path_buf(),
+                Some(format!("{TOUCHES} {}", marker.display())),
+            )
         };
 
         let refused = terminals.start(request()).unwrap_err();
@@ -3718,10 +3927,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let terminals = Terminals::default();
         let id = terminals
-            .start(OpenRequest {
-                cwd: dir.path().to_path_buf(),
-                command: Some(ESCAPES_HOLDING_THE_TERMINAL.to_owned()),
-            })
+            .start(OpenRequest::new(
+                dir.path().to_path_buf(),
+                Some(ESCAPES_HOLDING_THE_TERMINAL.to_owned()),
+            ))
             .unwrap()
             .id;
         let terminal = terminals.get(id).unwrap();
@@ -4023,6 +4232,175 @@ mod tests {
 
         assert!(servers.starts_with(dir.path()), "{}", servers.display());
         assert_eq!(pages, servers);
+    }
+
+    fn printed_namespace(printed: &[u8]) -> String {
+        let printed = String::from_utf8_lossy(printed);
+        printed
+            .lines()
+            .find_map(|line| line.split_once(NAMESPACE_MARK))
+            .unwrap_or_else(|| panic!("no namespace printed: {printed}"))
+            .1
+            .trim_end()
+            .to_owned()
+    }
+
+    /// A `caudra` typed in a terminal of a server whose namespace came from
+    /// its build must still use the server's directories.
+    #[test]
+    fn terminal_names_the_namespace_the_server_resolved_when_none_was_given() {
+        let dir = TempDir::new().unwrap();
+        let mut program = program(Some(PRINTS_ITS_NAMESPACE));
+        program.env_remove(NAMESPACE_ENV);
+        let terminal = start_in(dir.path(), program);
+
+        let printed = printed_namespace(&output_until(&terminal, |_| false));
+
+        assert_eq!(printed, active_app_dir_name().unwrap());
+    }
+
+    /// Prints the namespace a terminal gets, when a test runs it as a child
+    /// process. A no-op otherwise.
+    #[test]
+    fn namespaced_server_process() {
+        if env::var_os(SERVES_IN_A_NAMESPACE).is_none() {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let terminal = start_in(dir.path(), program(Some(PRINTS_ITS_NAMESPACE)));
+        let output = output_until(&terminal, |_| false);
+        println!("\n{}", String::from_utf8_lossy(&output));
+    }
+
+    #[test]
+    fn terminal_names_the_namespace_the_server_was_given() {
+        let server = Command::new(env::current_exe().unwrap())
+            .args(["--exact", NAMESPACED_SERVER, "--nocapture"])
+            .env(SERVES_IN_A_NAMESPACE, HOST_VALUE)
+            .env(NAMESPACE_ENV, GIVEN_NAMESPACE)
+            .output()
+            .unwrap();
+
+        assert_eq!(printed_namespace(&server.stdout), GIVEN_NAMESPACE);
+    }
+
+    #[test_case("--help" ; "a_flag")]
+    #[test_case("two words" ; "two_words")]
+    #[test_case("" ; "empty")]
+    fn resume_of_no_session_id_is_refused_and_starts_nothing(resume: &str) {
+        let rig = Rig::start();
+
+        let reply = rig.api(
+            Method::POST,
+            TERMINALS_PATH,
+            Some(json!({ "cwd": rig.dir.path(), RESUME_FIELD: resume })),
+        );
+
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+        assert_eq!(
+            reply.body,
+            TerminalRefusal::BadSession(resume.to_owned()).to_string()
+        );
+        assert_eq!(rig.listed(), []);
+    }
+
+    /// The server's Caudra, as a script that records its arguments, and a
+    /// directory holding another `caudra` that records it ran.
+    struct Probe {
+        caudra: PathBuf,
+        arguments: PathBuf,
+        decoys: PathBuf,
+        decoy_ran: PathBuf,
+    }
+
+    impl Probe {
+        fn in_dir(dir: &std::path::Path) -> Self {
+            let caudra = dir.join(PROBE);
+            let arguments = dir.join(ARGUMENTS_FILE);
+            script(
+                &caudra,
+                &format!(r#"printf '%s\n' "$@" > '{}'"#, arguments.display()),
+            );
+            let decoys = dir.join(DECOY_DIR);
+            fs::create_dir(&decoys).unwrap();
+            let decoy_ran = dir.join(DECOY_RAN);
+            script(
+                &decoys.join(CAUDRA),
+                &format!("touch '{}'", decoy_ran.display()),
+            );
+            Self {
+                caudra,
+                arguments,
+                decoys,
+                decoy_ran,
+            }
+        }
+
+        fn arguments(&self) -> String {
+            fs::read_to_string(&self.arguments).unwrap_or_default()
+        }
+
+        /// The server's `PATH` with the other `caudra` first.
+        fn decoy_first(&self) -> OsString {
+            let path = env::var_os(PATH_VARIABLE).unwrap_or_default();
+            env::join_paths(iter::once(self.decoys.clone()).chain(env::split_paths(&path))).unwrap()
+        }
+    }
+
+    fn script(path: &std::path::Path, body: &str) {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(EXECUTABLE_MODE)
+            .open(path)
+            .unwrap();
+        file.write_all(format!("{SCRIPT_HEADER}{body}\n").as_bytes())
+            .unwrap();
+    }
+
+    fn resumed_arguments(session: CaudraId) -> String {
+        format!("{SESSION_FLAG}\n{session}\n")
+    }
+
+    #[test]
+    fn resume_runs_the_servers_caudra_not_one_on_the_path() {
+        let dir = TempDir::new().unwrap();
+        let probe = Probe::in_dir(dir.path());
+        let session = CaudraId::generate();
+        let mut program = caudra_resuming(&probe.caudra, session);
+        program.env(PATH_VARIABLE, probe.decoy_first());
+        let terminal = start_in(dir.path(), program);
+
+        output_until(&terminal, |_| false);
+
+        assert_eq!(probe.arguments(), resumed_arguments(session));
+        assert!(!probe.decoy_ran.exists());
+    }
+
+    #[test]
+    fn terminal_that_resumes_a_session_runs_the_servers_caudra() {
+        let dir = TempDir::new().unwrap();
+        let probe = Probe::in_dir(dir.path());
+        let terminals = Terminals {
+            caudra: Some(probe.caudra.clone()),
+            ..Terminals::default()
+        };
+        let session = CaudraId::generate();
+
+        let info = terminals
+            .start(OpenRequest::resuming(
+                dir.path().to_path_buf(),
+                &session.to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            info.command,
+            Some(format!("{CAUDRA} {SESSION_FLAG} {session}"))
+        );
+        output_until(&terminals.get(info.id).unwrap(), |_| false);
+        terminals.close_every();
+
+        assert_eq!(probe.arguments(), resumed_arguments(session));
     }
 
     #[derive(Debug, PartialEq)]

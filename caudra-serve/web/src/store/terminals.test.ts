@@ -94,6 +94,14 @@ test("closing a terminal the server already let go of still drops its tab", asyn
   expect(store.getState().terminalError).toBeNull()
 })
 
+test("a new terminal asks the server for a shell in the directory", async () => {
+  const { store, requests } = rig([])
+
+  await store.getState().openTerminal(DIR)
+
+  expect(requests).toEqual([{ method: "POST", path: TERMINALS_PATH, body: { cwd: DIR } }])
+})
+
 test("a resize tells the server the new size", async () => {
   const { store, requests } = rig([terminal(SHOWN)])
 
