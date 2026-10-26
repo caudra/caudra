@@ -31,7 +31,7 @@ import {
   type StoreDeps,
   type TokenStorage,
 } from "@/store"
-import { HELD_PATH, sessionPath } from "@/sessions/api"
+import { HELD_PATH, sessionPath, takeOverPath } from "@/sessions/api"
 import { TERMINALS_PATH } from "@/terminal/api"
 import {
   CLOSE_UNANSWERED,
@@ -100,6 +100,9 @@ const NOT_FOUND = 404
 const SESSIONS_PREFIX = "/api/sessions/"
 const REMOTE_CWD = "."
 const SECOND_SESSION = "s2"
+const WRITE_VERSION = 3
+const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
+const GATEWAY_TIMEOUT = 504
 const moved = () => Response.json({ cwd: MOVED_DIR, remote: false })
 /** More waits than a load and a read may take together, so a retry that
  * never gives up fails the test instead of hanging it. */
@@ -1151,7 +1154,9 @@ test("a directory picked while a reconnect still looks the session up keeps the 
 function heldStart(agent: ScriptedAgent, overrides: Partial<StoreDeps> = {}) {
   agent.heldElsewhere.add(HELD_SESSION)
   const fetch = async (path: string | URL | Request) =>
-    path === HELD_PATH ? Response.json([{ id: HELD_SESSION, pid: HOLDER_PID }]) : Response.json({ ticket: "ticket" })
+    path === HELD_PATH
+      ? Response.json([{ id: HELD_SESSION, pid: HOLDER_PID, takeOver: true }])
+      : Response.json({ ticket: "ticket" })
   return start(agent, { fetch: fetch as typeof globalThis.fetch, ...overrides })
 }
 
@@ -1174,7 +1179,7 @@ test("a session another process holds shows read-only from storage and names tha
     ["user", SAID],
     ["agent", REPLIED],
   ])
-  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID })
+  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID, takeOver: true })
   expect(store.getState().chatError).toBeNull()
   expect(store.getState().send(FIRST_PROMPT)).toBe(false)
 })
@@ -1198,6 +1203,76 @@ test("opening a held session again loads it, and it takes prompts once its holde
   expect(store.getState().send(FIRST_PROMPT)).toBe(true)
 })
 
+/** A held store whose server answers a take-over of `HELD_SESSION` with
+ * `answer`, recording what each asked for. */
+function takeOverStart(agent: ScriptedAgent, answer: () => Response) {
+  const asked: unknown[] = []
+  const fetch = async (path: string | URL | Request, init?: RequestInit) => {
+    if (path === takeOverPath(HELD_SESSION)) {
+      asked.push([init?.method, JSON.parse(String(init?.body))])
+      return answer()
+    }
+    if (path === sessionPath(HELD_SESSION)) {
+      return Response.json({ cwd: LINKED_DIR, remote: false })
+    }
+    return path === HELD_PATH
+      ? Response.json([{ id: HELD_SESSION, pid: HOLDER_PID, takeOver: true }])
+      : Response.json({ ticket: "ticket" })
+  }
+  return { ...heldStart(agent, { fetch: fetch as typeof globalThis.fetch }), asked }
+}
+
+test("taking over a held session asks its terminal to let go as asked, then loads it here once", async () => {
+  const agent = new ScriptedAgent()
+  const { store, asked } = takeOverStart(agent, () => {
+    agent.heldElsewhere.delete(HELD_SESSION)
+    return Response.json({ writeVersion: WRITE_VERSION })
+  })
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  await store.getState().takeOver(HELD_SESSION, "now")
+  await until(() => heldSession(store).readiness === "ready")
+
+  expect(asked).toEqual([["POST", { when: "now" }]])
+  expect(agent.loads().length).toBe(2)
+  expect(heldSession(store).heldBy).toBeNull()
+  expect(heldTranscript(store)).toEqual([
+    ["user", SAID],
+    ["agent", REPLIED],
+  ])
+  expect(store.getState().send(FIRST_PROMPT)).toBe(true)
+})
+
+test("taking over a held session the page has no directory for loads it where the server keeps it", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = takeOverStart(agent, () => {
+    agent.heldElsewhere.delete(HELD_SESSION)
+    return Response.json({ writeVersion: WRITE_VERSION })
+  })
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+  store.setState({ sessions: { ...store.getState().sessions, [HELD_SESSION]: { ...heldSession(store), cwd: null } } })
+
+  await store.getState().takeOver(HELD_SESSION, "now")
+  await until(() => heldSession(store).readiness === "ready")
+
+  expect(agent.loads().at(-1)).toMatchObject({ sessionId: HELD_SESSION, cwd: LINKED_DIR })
+})
+
+test("a take-over the terminal refuses leaves the session read-only and says why", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = takeOverStart(agent, () => new Response(KEPT, { status: GATEWAY_TIMEOUT }))
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  await expect(store.getState().takeOver(HELD_SESSION, "idle")).rejects.toThrow(KEPT)
+
+  expect(agent.loads().length).toBe(1)
+  expect(heldSession(store).readiness).toBe("held")
+  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID, takeOver: true })
+})
+
 test("a link to a held session shows it read-only where the server lists it", async () => {
   const agent = new ScriptedAgent()
   agent.listed = [[{ sessionId: HELD_SESSION, cwd: LINKED_DIR }]]
@@ -1211,7 +1286,7 @@ test("a link to a held session shows it read-only where the server lists it", as
     cwd: LINKED_DIR,
   })
   expect(store.getState().activeSessionId).toBe(HELD_SESSION)
-  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID })
+  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID, takeOver: true })
 })
 
 test.each([

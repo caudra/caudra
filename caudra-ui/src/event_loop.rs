@@ -13,6 +13,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::iter;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -28,10 +29,10 @@ pub use config_reload::SettingsReloader;
 use fork_tab::ForkLaunch;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_agent::peers::{PeerHost, PeerPresence};
+use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
-use peers::PeerRegistration;
+use peers::{PeerRegistration, Release};
 
 use crate::sandbox::{
     LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
@@ -639,6 +640,13 @@ fn parse_session_id(id: &str) -> Result<CaudraId, String> {
     id.parse().map_err(|e: CaudraIdParseError| e.to_string())
 }
 
+/// Lets go of `lease` on a thread of its own, since letting go of the last
+/// share of a session's lease takes the lock every lease shares, which
+/// another process may hold.
+fn let_go_off_loop<Lease: Send + 'static>(lease: Lease) {
+    smol::unblock(move || drop(lease)).detach();
+}
+
 struct SessionRuntime {
     peer: Option<PeerRegistration>,
     /// What other processes of this user are told the session does.
@@ -662,6 +670,36 @@ struct SessionRuntime {
 impl SessionRuntime {
     fn id(&self) -> CaudraId {
         self.app.state.session.id
+    }
+
+    /// Restarts the agent on `history` under the session's lease.
+    fn respawn_agent(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
+        self.close_peer();
+        self.reset_run_notifications();
+        let lua_handle = self.app.lua_event_handle.clone();
+        let permissions = Arc::clone(&self.app.permissions);
+        self.handles.respawn(
+            history,
+            &ctx.model_slot,
+            ctx.config.clone(),
+            ctx.ui_config.tool_output_lines,
+            &permissions,
+            &mut self.app,
+            lua_handle,
+            Some(Arc::clone(&self.lease)),
+        );
+        self.handles
+            .start_automations(&mut self.app, &ctx.automations, Vec::new());
+        self.install_peer(ctx);
+    }
+
+    /// Runs the agent of the fresh session the app reset to, under `lease`,
+    /// letting go of the departing session's off the loop, since the
+    /// retiring agent may have let go of its share already.
+    fn start_new_session(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
+        let departing = mem::replace(&mut self.lease, lease);
+        self.respawn_agent(Vec::new(), ctx);
+        let_go_off_loop(departing);
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -1660,6 +1698,8 @@ pub(crate) struct EventLoop<'t> {
     sandbox_control: Option<SandboxControl>,
     sandbox_workflows: Vec<SessionTransition>,
     config_reload: ConfigReload,
+    release_rx: Option<flume::Receiver<ReleaseRequest>>,
+    releases: Vec<Release>,
 }
 
 struct SessionTransition {
@@ -1743,6 +1783,7 @@ enum Wake {
     Warn(String),
     Title(GeneratedTitle),
     Config(BTreeSet<ConfigSource>),
+    Release(ReleaseRequest),
 }
 
 /// What a model-written title came back as, for the session that asked. The
@@ -2106,6 +2147,7 @@ impl<'t> EventLoop<'t> {
 
         let input = InputReader::spawn();
         terminal::set_appearance_reporting(true);
+        let release_rx = ctx.status_host.as_deref().map(PeerHost::take_releases);
 
         let mut event_loop = Self {
             terminal,
@@ -2132,6 +2174,8 @@ impl<'t> EventLoop<'t> {
             sandbox_control: None,
             sandbox_workflows: Vec::new(),
             config_reload: ConfigReload::new(settings_reloader, &cwd),
+            release_rx,
+            releases: Vec::new(),
         };
         event_loop.check_config_files(&cwd);
         Ok(event_loop)
@@ -2304,6 +2348,9 @@ impl<'t> EventLoop<'t> {
         }
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
+        if let Some(releases) = &self.release_rx {
+            sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
+        }
         sel = sel.recv(self.config_reload.changes(), |res| {
             res.ok().map(Wake::Config)
         });
@@ -2359,6 +2406,7 @@ impl<'t> EventLoop<'t> {
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
             Wake::Config(sources) => self.apply_config_changes(sources),
+            Wake::Release(request) => self.hear_release(request),
         }
         Ok(())
     }
@@ -2931,6 +2979,7 @@ impl<'t> EventLoop<'t> {
         }
         drop(slot_model);
 
+        dirty |= self.advance_releases();
         // `emit_focus_change` and `emit_status_changes` only fire Lua
         // autocmds. Anything a handler does comes back as a `UiAction` on the
         // next wake, which repaints then.
@@ -3528,7 +3577,7 @@ impl<'t> EventLoop<'t> {
             return Err(DELETE_BUSY_ERR.into());
         }
         let lease = Arc::clone(&focused.lease);
-        self.reset_in_place(self.focused)?;
+        self.reset_in_place(self.focused, App::try_reset_session)?;
         Ok(lease)
     }
 
@@ -3751,9 +3800,9 @@ impl<'t> EventLoop<'t> {
             focused.app.state.system_prompt_profile = profile;
             focused.app.state.system_prompt_profile_override =
                 self.ctx.prompt_profile_override.is_some();
-            let old_lease = std::mem::replace(&mut self.sessions[self.focused].lease, lease);
+            let old_lease = mem::replace(&mut self.sessions[self.focused].lease, lease);
             self.dispatch(self.focused, vec![Action::LoadSession(Box::new(loaded))]);
-            drop(old_lease);
+            let_go_off_loop(old_lease);
             return Ok(());
         }
         let runtime = self.ctx.spawn_runtime(
@@ -3989,7 +4038,7 @@ impl<'t> EventLoop<'t> {
             );
             return true;
         }
-        match self.reset_in_place(idx) {
+        match self.reset_in_place(idx, App::try_reset_session) {
             Ok(()) => true,
             Err(error) => {
                 self.sessions[idx].app.flash(error);
@@ -3998,12 +4047,16 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Swaps a fresh session into the runtime at `idx`, the way an idle
-    /// `/new` does. The retiring session is saved and its runtime work torn
-    /// down before this returns.
-    fn reset_in_place(&mut self, idx: usize) -> Result<(), String> {
+    /// Swaps a fresh session into the runtime at `idx` as `reset` does, the
+    /// way an idle `/new` does. The retiring session is saved and its
+    /// runtime work torn down before this returns.
+    fn reset_in_place(
+        &mut self,
+        idx: usize,
+        reset: impl FnOnce(&mut App) -> Result<Vec<Action>, String>,
+    ) -> Result<(), String> {
         self.sessions[idx].close_peer();
-        match self.sessions[idx].app.try_reset_session() {
+        match reset(&mut self.sessions[idx].app) {
             Ok(actions) => {
                 self.dispatch(idx, actions);
                 Ok(())
@@ -4519,24 +4572,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn respawn_agent(&mut self, idx: usize, history: Vec<HistoryItem>) {
-        let rt = &mut self.sessions[idx];
-        rt.close_peer();
-        rt.reset_run_notifications();
-        let lua_handle = rt.app.lua_event_handle.clone();
-        let permissions = Arc::clone(&rt.app.permissions);
-        rt.handles.respawn(
-            history,
-            &self.ctx.model_slot,
-            self.ctx.config.clone(),
-            self.ctx.ui_config.tool_output_lines,
-            &permissions,
-            &mut rt.app,
-            lua_handle,
-            Some(Arc::clone(&rt.lease)),
-        );
-        rt.handles
-            .start_automations(&mut rt.app, &self.ctx.automations, Vec::new());
-        rt.install_peer(&self.ctx);
+        self.sessions[idx].respawn_agent(history, &self.ctx);
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
@@ -4624,11 +4660,7 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(error) => self.sessions[idx].app.flash(error),
             },
-            Action::NewSession(lease) => {
-                let old_lease = std::mem::replace(&mut self.sessions[idx].lease, lease);
-                self.respawn_agent(idx, Vec::new());
-                drop(old_lease);
-            }
+            Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
                 let loaded = *loaded;
                 if loaded.model_spec != self.ctx.model_slot.load().model.spec()
@@ -6922,11 +6954,24 @@ mod tests {
     }
 
     /// A fresh session whose agent loop waits for its first prompt.
-    fn idle_runtime() -> SessionRuntime {
+    pub(super) fn idle_runtime() -> SessionRuntime {
+        idle_runtime_with_writer().0
+    }
+
+    /// [`idle_runtime`] and the storage writer that saves it.
+    pub(super) fn idle_runtime_with_writer() -> (SessionRuntime, Arc<StorageWriter>) {
+        let (runtime, ctx) = idle_runtime_with_context();
+        (runtime, Arc::clone(&ctx.storage_writer))
+    }
+
+    /// [`idle_runtime`] and the context it was spawned in.
+    pub(super) fn idle_runtime_with_context() -> (SessionRuntime, SpawnCtx) {
         let mut source = plan_app();
-        plan_spawn_context(&mut source)
+        let ctx = plan_spawn_context(&mut source);
+        let runtime = ctx
             .spawn_fresh_runtime(&source.state.session, None)
-            .unwrap()
+            .unwrap();
+        (runtime, ctx)
     }
 
     #[test_case(|_| {}, PaneState::Done; "settled")]
@@ -6961,11 +7006,11 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    fn start_a_run(runtime: &mut SessionRuntime) {
+    pub(super) fn start_a_run(runtime: &mut SessionRuntime) {
         runtime.app.status = Status::Streaming;
     }
 
-    fn open_a_permission_prompt(runtime: &mut SessionRuntime) {
+    pub(super) fn open_a_permission_prompt(runtime: &mut SessionRuntime) {
         runtime.app.permission_prompt.open(
             PERMISSION_ID.into(),
             ToolKey::native(PERMISSION_TOOL),

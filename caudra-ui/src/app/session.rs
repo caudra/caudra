@@ -33,13 +33,14 @@ use caudra_providers::{
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
-    PendingConversationRevert, SessionDatabase, SessionLease, SessionLocation, SessionMeta,
-    StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget, StoredPromptAdmission,
-    StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent, StoredSubagentOutcome,
-    StoredSubagentTaskSpec,
+    PendingConversationRevert, SessionDatabase, SessionError, SessionLease, SessionLocation,
+    SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget,
+    StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
+    StoredSubagentOutcome, StoredSubagentTaskSpec,
 };
 use caudra_storage::tool_outputs::{ToolOutputId, ToolOutputRef, ToolOutputStore};
 use caudra_storage::worktrees::{self, CheckoutSessions};
+use flume::{Receiver, TryRecvError};
 
 use crate::AppSession;
 
@@ -58,11 +59,51 @@ const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
 
+/// A fresh session to take a tab's place, and its lease once taken off
+/// the event loop.
+pub(crate) struct ResetReservation {
+    pub(crate) session: Box<AppSession>,
+    pub(crate) lease: ReservedLease,
+}
+
+/// The lease of a fresh session, taken off the event loop. One never read
+/// is let go of off the loop too, whenever it comes.
+pub(crate) struct ReservedLease(Receiver<Result<SessionLease, String>>);
+
+impl ReservedLease {
+    pub(crate) fn try_take(&self) -> Result<Result<SessionLease, String>, TryRecvError> {
+        self.0.try_recv()
+    }
+
+    /// Whether the lease, or why it was not taken, has come.
+    #[cfg(all(test, unix))]
+    pub(crate) fn landed(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+impl Drop for ReservedLease {
+    /// Letting go of a lease takes the lock every lease shares, which
+    /// another process may hold, so a lease that came or is still coming
+    /// is received and dropped on a thread of its own.
+    fn drop(&mut self) {
+        if self.0.is_disconnected() && self.0.is_empty() {
+            return;
+        }
+        let unread = self.0.clone();
+        smol::unblock(move || drop(unread.recv())).detach();
+    }
+}
+
 struct PreparedSessionReset {
     session: AppSession,
     lease: Arc<SessionLease>,
     permissions: Arc<PermissionManager>,
     conversation_permissions: ConversationPermissions,
+}
+
+fn reserve_failed(error: SessionError) -> String {
+    format!("Failed to reserve new session: {error}")
 }
 
 fn plan_target(plan: &PlanState) -> Option<StoredPlanTarget> {
@@ -990,7 +1031,7 @@ impl App {
 
     pub(crate) fn try_reset_session(&mut self) -> Result<Vec<Action>, String> {
         self.prepare_session_reset()
-            .and_then(|prepared| self.commit_session_reset(prepared, self.state.mode))
+            .and_then(|prepared| self.commit_session_reset(prepared, self.state.mode, false))
     }
 
     /// The plan goes with the work, so the session left behind is saved
@@ -1018,7 +1059,7 @@ impl App {
             }
         }
         let plan = mem::take(&mut self.state.plan);
-        self.commit_session_reset(prepared, Mode::Build)
+        self.commit_session_reset(prepared, Mode::Build, false)
             .inspect_err(|_| self.state.plan = plan)
     }
 
@@ -1029,13 +1070,52 @@ impl App {
     }
 
     fn prepare_session_reset(&self) -> Result<PreparedSessionReset, String> {
+        let replacement = self.replacement_session()?;
+        let lease = SessionLease::acquire(&self.storage, replacement.id).map_err(reserve_failed)?;
+        Ok(self.prepared_reset(replacement, lease))
+    }
+
+    /// Starts reserving a fresh session to take this one's place, taking
+    /// its lease off the event loop, so a lock held elsewhere holds up
+    /// nothing here, and waiting for that lock `within` at most, so no
+    /// thread is left waiting on it.
+    pub(crate) fn reserve_reset(&self, within: Duration) -> Result<ResetReservation, String> {
+        let session = self.replacement_session()?;
+        let (sender, lease) = flume::bounded(1);
+        let (storage, id) = (self.storage.clone(), session.id);
+        smol::unblock(move || {
+            let reserved = SessionLease::acquire_within(&storage, id, within);
+            let _ = sender.send(reserved.map_err(reserve_failed));
+        })
+        .detach();
+        Ok(ResetReservation {
+            session: Box::new(session),
+            lease: ReservedLease(lease),
+        })
+    }
+
+    /// [`Self::try_reset_session`] onto `session`, reserved under `lease`,
+    /// for a session saved a moment ago, which leaves it as stored rather
+    /// than waiting on the storage writer again.
+    pub(crate) fn try_reset_to_reserved(
+        &mut self,
+        session: AppSession,
+        lease: SessionLease,
+    ) -> Result<Vec<Action>, String> {
+        let prepared = self.prepared_reset(session, lease);
+        self.commit_session_reset(prepared, self.state.mode, true)
+    }
+
+    /// The fresh session a reset puts in place, refused while a change that
+    /// a reset would cut short is under way.
+    fn replacement_session(&self) -> Result<AppSession, String> {
         if self.permission_mutation_pending() {
             return Err(PERMISSION_WORKER_BUSY.into());
         }
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
-        let replacement = self.state.session.workspace_binding().map_or_else(
+        Ok(self.state.session.workspace_binding().map_or_else(
             || AppSession::new(&self.state.session.model, &self.state.session.cwd),
             |binding| {
                 AppSession::new_with_workspace(
@@ -1044,24 +1124,31 @@ impl App {
                     binding.clone(),
                 )
             },
-        );
-        let lease = SessionLease::acquire(&self.storage, replacement.id)
-            .map_err(|error| format!("Failed to reserve new session: {error}"))?;
-        let permissions = Arc::new(self.permissions.fork_session(replacement.id));
-        Ok(PreparedSessionReset {
-            session: replacement,
+        ))
+    }
+
+    fn prepared_reset(&self, session: AppSession, lease: SessionLease) -> PreparedSessionReset {
+        PreparedSessionReset {
+            permissions: Arc::new(self.permissions.fork_session(session.id)),
+            session,
             lease: Arc::new(lease),
-            permissions,
             conversation_permissions: self.conversation_permissions.deferred(),
-        })
+        }
     }
 
     fn commit_session_reset(
         &mut self,
         prepared: PreparedSessionReset,
         mode: Mode,
+        saved: bool,
     ) -> Result<Vec<Action>, String> {
-        if let Err(error) = self.retire_current_session() {
+        let retired = if saved {
+            self.close_current_session();
+            Ok(())
+        } else {
+            self.retire_current_session()
+        };
+        if let Err(error) = retired {
             if prepared.conversation_permissions.is_published() {
                 self.discard_unstarted_session(prepared.session.id);
             }
@@ -1632,16 +1719,20 @@ impl App {
     }
 
     fn retire_current_session(&mut self) -> Result<(), caudra_storage::sessions::SessionError> {
-        self.release_revert_confirmation();
-        self.close_stream_modal();
-        self.flush_goal_log();
-        self.checkpoint_now();
+        self.close_current_session();
         if self.has_content() {
             self.storage_writer
                 .save_sync(Arc::clone(&self.state.session))
         } else {
             self.storage_writer.delete_sync(self.state.session.id)
         }
+    }
+
+    fn close_current_session(&mut self) {
+        self.release_revert_confirmation();
+        self.close_stream_modal();
+        self.flush_goal_log();
+        self.checkpoint_now();
     }
 
     #[cfg(test)]

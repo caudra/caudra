@@ -16,7 +16,7 @@ use axum::Extension;
 use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use caudra_agent::peers::bound_label;
+use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::session_holders;
@@ -105,10 +105,26 @@ pub struct ListedSession {
     pub activity: Option<Activity>,
 }
 
-/// The sessions the terminals of this user list.
+/// The sessions the terminals of this user list, and how one is asked to
+/// let go of a session the server takes over.
 pub trait TerminalSessions: Send + Sync {
     /// Blocks. Empty where terminals list nothing, as on Windows.
     fn listed(&self) -> Vec<ListedSession>;
+
+    /// Asks the terminal process `holder`, which holds `session`, to let go
+    /// of it as `when` says, waiting up to `within`. Answers the write
+    /// version of the terminal's last save of it. Blocks. Where no terminal
+    /// takes such a request, none lists the session for one.
+    fn release(
+        &self,
+        session: CaudraId,
+        holder: u32,
+        when: ReleaseWhen,
+        within: Duration,
+    ) -> Result<Option<i64>, ReleaseFailure> {
+        let _ = (session, holder, when, within);
+        Err(ReleaseFailure::NotListed)
+    }
 }
 
 /// Where the status stream learns what each session does: the server's host
@@ -155,6 +171,10 @@ impl StatusFeed {
         if self.hosted_sessions().remove(&session).is_some() {
             self.0.changed.notify_one();
         }
+    }
+
+    pub(crate) fn terminals(&self) -> Arc<dyn TerminalSessions> {
+        Arc::clone(&self.0.terminals)
     }
 
     fn hosted_sessions(&self) -> MutexGuard<'_, HashMap<CaudraId, Hosted>> {

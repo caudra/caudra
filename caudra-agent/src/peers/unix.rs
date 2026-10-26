@@ -14,17 +14,20 @@ use std::time::Duration;
 
 use async_io::{Async, Timer};
 use async_lock::Semaphore;
+use caudra_storage::id::CaudraId;
 use futures_lite::{AsyncReadExt, AsyncWriteExt, future};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use super::release::{TERMINAL_GONE, deadline_ms};
 use super::topics::validate_patterns;
 use super::work::valid_memberships;
 use super::{
     Delivery, HostInner, MAX_FRAME_BYTES, MAX_LABEL_BYTES, MAX_PATH_BYTES, MAX_SESSIONS,
-    OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, PeerSession, Request, Response, Route,
-    STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
+    NOT_LISTED, OLDER_RECIPIENT, PROTOCOL_VERSION, PeerInfo, PeerSession, RELEASE_LIMIT,
+    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, ReleaseFailure, ReleaseWhen, Request, Response,
+    Route, STATUS_HELD, STATUS_QUEUED, STATUS_RATE_LIMITED, STATUS_REFUSED, STATUS_UNAVAILABLE,
     STATUS_UNKNOWN, SendReceipt, lock, valid_handle, valid_token,
 };
 
@@ -688,13 +691,46 @@ pub(super) fn listen(host: Weak<HostInner>, listener: Async<UnixListener>) -> sm
             let host = host.clone();
             smol::spawn(async move {
                 let _permit = permit;
-                let _ = timeout(IO_TIMEOUT, async {
+                let Ok(request) = timeout(IO_TIMEOUT, async {
                     check_peer_uid(stream.get_ref())?;
-                    let request = read_frame(&mut stream).await?;
-                    let response = host.upgrade().ok_or("Peer host closed")?.handle(request);
-                    write_frame(&mut stream, &response).await
+                    read_frame(&mut stream).await
                 })
-                .await;
+                .await
+                else {
+                    return;
+                };
+                let Some(host) = host.upgrade() else {
+                    return;
+                };
+                // A take-over waits on this process's loop, up to its own
+                // deadline or until the asker hangs up, which leaves the
+                // request abandoned; everything else answers at once.
+                let response = match request {
+                    Request::Release {
+                        version,
+                        host: incarnation,
+                        session,
+                        when,
+                        deadline_ms,
+                    } if version == PROTOCOL_VERSION && incarnation == host.incarnation => {
+                        let hung_up = async {
+                            let _ = (&stream).read(&mut [0; 1]).await;
+                            None
+                        };
+                        let Some(response) = future::or(
+                            async { Some(host.release(session, when, deadline_ms).await) },
+                            hung_up,
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        response
+                    }
+                    request => host.handle(request),
+                };
+                drop(host);
+                let _ = timeout(IO_TIMEOUT, write_frame(&mut stream, &response)).await;
             })
             .detach();
         }
@@ -798,6 +834,150 @@ async fn list_peers(directory: &Directory, host: &str) -> Result<Response, Strin
     read_frame::<Response>(&mut stream).await
 }
 
+/// Every host with a manifest in `directory`, by name.
+fn hosts(directory: &Directory) -> Result<Vec<String>, String> {
+    directory.verify()?;
+    let mut hosts = Vec::new();
+    for (index, entry) in fs::read_dir(&directory.path)
+        .map_err(|error| error.to_string())?
+        .enumerate()
+    {
+        if index >= MAX_DIRECTORY_ENTRIES {
+            return Err(PARTIAL.into());
+        }
+        let entry = entry.map_err(|error| error.to_string())?;
+        let name = entry.file_name();
+        let Some(host) = name
+            .to_str()
+            .and_then(|name| name.strip_suffix(MANIFEST_SUFFIX))
+            .filter(|host| valid_token(host))
+        else {
+            continue;
+        };
+        hosts.push(host.to_owned());
+    }
+    hosts.sort();
+    Ok(hosts)
+}
+
+/// Asks the host process `holder` runs to let go of `session`, as
+/// [`super::release_session`] says. Only a host whose socket that process
+/// listens on is asked. No listing is asked for first, so a frozen terminal
+/// is asked too: its answer is waited for until the deadline, past which it
+/// refuses to act once it wakes.
+pub(super) async fn release(
+    directory: &Directory,
+    session: CaudraId,
+    holder: u32,
+    when: ReleaseWhen,
+    within: Duration,
+) -> Result<Option<i64>, ReleaseFailure> {
+    let within = within.min(RELEASE_LIMIT);
+    let deadline_ms = deadline_ms(within);
+    let asked = async {
+        let hosts = hosts(directory).map_err(ReleaseFailure::Unavailable)?;
+        let mut found = None;
+        for host in hosts {
+            let Ok(stream) = timeout(IO_TIMEOUT, directory.connect(&host)).await else {
+                continue;
+            };
+            if peer_pid(stream.get_ref()).is_ok_and(|pid| pid == holder) {
+                found = Some((host, stream));
+                break;
+            }
+        }
+        let (host, mut stream) = found.ok_or(ReleaseFailure::NotListed)?;
+        let request = Request::Release {
+            version: PROTOCOL_VERSION,
+            host,
+            session,
+            when,
+            deadline_ms,
+        };
+        write_frame(&mut stream, &request)
+            .await
+            .map_err(ReleaseFailure::Gone)?;
+        match read_response(&mut stream)
+            .await
+            .map_err(ReleaseFailure::Gone)?
+        {
+            Some(Response::Released { write_version }) => Ok(write_version),
+            Some(Response::Error { reason }) if reason == RELEASE_TIMED_OUT => {
+                Err(ReleaseFailure::TimedOut)
+            }
+            Some(Response::Error { reason }) if reason == NOT_LISTED => {
+                Err(ReleaseFailure::NotListed)
+            }
+            Some(Response::Error { reason }) if reason == RELEASE_UNSAVED_EDITS => {
+                Err(ReleaseFailure::UnsavedEdits)
+            }
+            Some(Response::Error { reason }) if reason == TERMINAL_GONE => {
+                Err(ReleaseFailure::Gone(reason))
+            }
+            Some(Response::Error { reason }) => Err(ReleaseFailure::Refused(reason)),
+            None => Err(ReleaseFailure::Gone(HUNG_UP.into())),
+            Some(_) => Err(ReleaseFailure::Unavailable(
+                "Invalid peer release response".into(),
+            )),
+        }
+    };
+    future::race(asked, async {
+        Timer::after(within).await;
+        Err(ReleaseFailure::TimedOut)
+    })
+    .await
+}
+
+/// The process listening on the other end of `stream`.
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
+    let mut credential = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: both output buffers match the supplied lengths and remain live.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credential as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    u32::try_from(credential.pid).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn peer_pid(stream: &UnixStream) -> Result<u32, String> {
+    let mut pid: libc::pid_t = 0;
+    let mut length = size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: the output buffer matches the supplied length and remains live.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut length,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    u32::try_from(pid).map_err(|error| error.to_string())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_pid(_stream: &UnixStream) -> Result<u32, String> {
+    Err("Local peer processes are unnamed on this Unix platform".into())
+}
+
 /// Whether `peer`, as `host` listed it, is one of its sessions and within
 /// what a peer may list.
 fn listable(host: &str, peer: &PeerInfo) -> bool {
@@ -822,27 +1002,7 @@ fn listable(host: &str, peer: &PeerInfo) -> bool {
 /// takes messages.
 pub(super) async fn discover(directory: &Directory) -> Result<Vec<PeerInfo>, String> {
     timeout(DISCOVERY_TIMEOUT, async {
-        directory.verify()?;
-        let mut hosts = Vec::new();
-        for (index, entry) in fs::read_dir(&directory.path)
-            .map_err(|error| error.to_string())?
-            .enumerate()
-        {
-            if index >= MAX_DIRECTORY_ENTRIES {
-                return Err(PARTIAL.into());
-            }
-            let entry = entry.map_err(|error| error.to_string())?;
-            let name = entry.file_name();
-            let Some(host) = name
-                .to_str()
-                .and_then(|name| name.strip_suffix(MANIFEST_SUFFIX))
-                .filter(|host| valid_token(host))
-            else {
-                continue;
-            };
-            hosts.push(host.to_owned());
-        }
-        hosts.sort();
+        let hosts = hosts(directory)?;
         let slots = Arc::new(Semaphore::new(MAX_QUERIES));
         let queries: Vec<_> = hosts
             .into_iter()

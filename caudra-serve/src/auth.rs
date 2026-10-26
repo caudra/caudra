@@ -620,6 +620,7 @@ mod tests {
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
     use crate::status::STATUS_PATH;
+    use crate::take_over::TAKE_OVER_PATH;
     use crate::terminal::{
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
     };
@@ -651,7 +652,7 @@ mod tests {
     /// Every route under `/api` that a credential guards, each method it takes.
     /// Kept by hand, as axum lists no router's routes: every `/api` route the
     /// router gains must be listed here, or these tests never check it.
-    const API_ROUTES: [(Method, &str); 24] = [
+    const API_ROUTES: [(Method, &str); 25] = [
         (Method::GET, INFO_PATH),
         (Method::POST, TICKET_PATH),
         (Method::GET, SEARCH_PATH),
@@ -665,6 +666,7 @@ mod tests {
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),
+        (Method::POST, TAKE_OVER_PATH),
         (Method::GET, STATUS_PATH),
         (Method::GET, TERMINALS_PATH),
         (Method::POST, TERMINALS_PATH),

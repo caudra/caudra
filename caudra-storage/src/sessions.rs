@@ -58,10 +58,12 @@ pub use database::{
     WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, describe_open_sessions, eager_load_limit,
     persistent_session_titles, set_eager_load_limit,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use lease::hold_lease_catalog;
 pub use lease::{
     HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
-    SessionLease, hold_instance, open_instances, session_holders, try_instance_lock,
-    try_serve_lock,
+    SessionLease, hold_instance, open_instances, session_holder, session_holders,
+    try_instance_lock, try_serve_lock,
 };
 pub use prompts::SessionPreview;
 pub use types::PermissionMode;
@@ -140,6 +142,10 @@ pub enum SessionError {
     AlreadyExists { id: CaudraId },
     #[error("session {id} is already open in another Caudra instance")]
     SessionInUse { id: CaudraId },
+    /// A process that stopped responding may keep the lock every session
+    /// lease takes for as long as it lives.
+    #[error("another process kept the session lease lock for {within:?}; try again shortly")]
+    LeaseLockBusy { within: Duration },
     #[error("session {id} has active or undelivered background tasks")]
     BackgroundTasksPending { id: CaudraId },
     #[error(

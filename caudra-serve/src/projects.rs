@@ -564,6 +564,35 @@ pub struct Projects {
     settle_within: Option<Duration>,
 }
 
+/// Where saved sessions work, each read once no removal is moving it, apart
+/// from the projects, as a take-over reads it.
+#[derive(Clone)]
+pub(crate) struct SessionDirectories {
+    storage: StateDir,
+    removals: Arc<Removals>,
+    within: Duration,
+}
+
+impl SessionDirectories {
+    /// Where `session` works, `None` for no session, read once no removal
+    /// is moving it, or the removal still moving it once the wait ran out.
+    pub(crate) async fn read(
+        &self,
+        session: CaudraId,
+    ) -> Result<Option<StoredCwd>, Unsettled<ProjectError>> {
+        let read = || {
+            let storage = self.storage.clone();
+            async move {
+                task::spawn_blocking(move || {
+                    Ok(SessionDatabase::open_state(&storage)?.session_cwd(session)?)
+                })
+                .await?
+            }
+        };
+        self.removals.settled(session, self.within, read).await
+    }
+}
+
 /// The sessions found for one project root, each with where it counts as
 /// working, and its repository.
 #[derive(Default)]
@@ -676,6 +705,22 @@ impl Projects {
         {
             pause(path);
         }
+    }
+
+    /// Where saved sessions work, read as [`Self::session_directory`] reads
+    /// it.
+    pub(crate) fn directories(&self) -> SessionDirectories {
+        SessionDirectories {
+            storage: self.storage.clone(),
+            removals: Arc::clone(&self.removals),
+            within: self.settle_within(),
+        }
+    }
+
+    /// The removals running, which a test claims a worktree in.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn removals(&self) -> Arc<Removals> {
+        Arc::clone(&self.removals)
     }
 
     fn settle_within(&self) -> Duration {
@@ -940,23 +985,14 @@ impl Projects {
     ) -> Result<SessionDirectory, ProjectError> {
         let unknown = || ProjectError::UnknownSession(id.to_owned());
         let session = id.parse::<SessionRef>().map_err(|_| unknown())?.id();
-        let read = || {
-            let storage = self.storage.clone();
-            async move {
-                task::spawn_blocking(move || {
-                    Ok(SessionDatabase::open_state(&storage)?.session_cwd(session)?)
-                })
-                .await?
-            }
-        };
-        let stored = self
-            .removals
-            .settled(session, self.settle_within(), read)
-            .await
-            .map_err(|unsettled| match unsettled {
-                Unsettled::Read(error) => error,
-                Unsettled::Moving => ProjectError::StillMoving(id.to_owned()),
-            })?;
+        let stored =
+            self.directories()
+                .read(session)
+                .await
+                .map_err(|unsettled| match unsettled {
+                    Unsettled::Read(error) => error,
+                    Unsettled::Moving => ProjectError::StillMoving(id.to_owned()),
+                })?;
         stored
             .map(|StoredCwd { cwd, remote }| SessionDirectory { cwd, remote })
             .ok_or_else(unknown)

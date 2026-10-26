@@ -19,7 +19,7 @@ use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::io::{AsyncBufRead, AsyncWrite, BufReader};
 use smol::{Task, Timer, Unblock, future};
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::AcpParams;
 use crate::activity::ActivitySink;
@@ -93,6 +93,13 @@ pub(crate) enum Incoming {
         sessions: Vec<SessionId>,
         reply: Sender<IdleClose>,
     },
+    /// Closes `session` while it is idle and unclaimed since `opener` opened
+    /// it, answering whether it does.
+    CloseUnclaimed {
+        session: SessionId,
+        opener: ConnectionId,
+        reply: Sender<bool>,
+    },
     /// The host's owner stopped it.
     Shutdown,
 }
@@ -103,6 +110,8 @@ impl SessionSlot {
         Self::Starting {
             cwd: PathBuf::new(),
             queued: Vec::new(),
+            opener: ConnectionId::TEST,
+            closes_unclaimed: false,
         }
     }
 }
@@ -147,11 +156,14 @@ pub(crate) struct Queued {
 }
 
 pub(crate) enum SessionSlot {
-    /// A session starting in `cwd`, and the requests that arrived meanwhile,
-    /// handled once it settles.
+    /// A session starting in `cwd` for `opener`, and the requests that
+    /// arrived meanwhile, handled once it settles. It closes once started
+    /// if `closes_unclaimed`, should nobody besides `opener` attach.
     Starting {
         cwd: PathBuf,
         queued: Vec<Queued>,
+        opener: ConnectionId,
+        closes_unclaimed: bool,
     },
     Active(Box<SessionState>),
     /// Requests that arrived while the session closed, handled once it is
@@ -402,6 +414,25 @@ impl AcpHost {
     pub fn sessions(&self) -> impl Future<Output = Vec<OpenSession>> + Send + 'static {
         let (reply, answer) = flume::bounded(1);
         let _ = self.events.send(Incoming::Sessions(reply));
+        async move { answer.recv_async().await.unwrap_or_default() }
+    }
+
+    /// Closes `session` if `opener` opened it, it is idle, and no other
+    /// connection ever attached to it; one `opener` is still starting closes
+    /// so once started. Whether it closed now; `false` once the host
+    /// stopped.
+    pub fn close_unclaimed(
+        &self,
+        session: CaudraId,
+        opener: ConnectionId,
+    ) -> impl Future<Output = bool> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        let session = SessionId::from(session.to_string());
+        let _ = self.events.send(Incoming::CloseUnclaimed {
+            session,
+            opener,
+            reply,
+        });
         async move { answer.recv_async().await.unwrap_or_default() }
     }
 
@@ -699,6 +730,13 @@ impl Server {
                 sessions,
                 reply,
             } => self.close_idle(claim, sessions, reply),
+            Incoming::CloseUnclaimed {
+                session,
+                opener,
+                reply,
+            } => {
+                let _ = reply.send(self.close_unclaimed(session, opener));
+            }
             Incoming::Shutdown => return ControlFlow::Break(Stop::Shutdown),
         }
         ControlFlow::Continue(())
@@ -841,14 +879,20 @@ impl Server {
         if let Some(failure) = failure {
             self.retain_failed(failure);
         }
-        let Some(SessionSlot::Starting { queued, .. }) = self.sessions.get_mut(&session) else {
+        let Some(SessionSlot::Starting {
+            queued,
+            opener,
+            closes_unclaimed,
+            ..
+        }) = self.sessions.get_mut(&session)
+        else {
             error!(%session, "ACP start settled for a session that is not starting");
             if let Ok(started) = result {
                 smol::spawn(close_unrun(started.state)).detach();
             }
             return;
         };
-        let queued = mem::take(queued);
+        let (queued, opener, closes_unclaimed) = (mem::take(queued), *opener, *closes_unclaimed);
         self.sessions.remove(&session);
         match result {
             Ok(started) => self.activate(&session, caller, started),
@@ -856,6 +900,9 @@ impl Server {
         }
         for Queued { from, message } in queued {
             self.handle_message(from, message);
+        }
+        if closes_unclaimed && self.close_unclaimed(session.clone(), opener) {
+            info!(%session, "closed a session no page attached to once it started");
         }
     }
 
@@ -1004,20 +1051,54 @@ impl Server {
             {
                 let notice = json!({"sessionId": session, "worktree": worktree});
                 state.outbound.notify_ext(SESSION_CLOSED_METHOD, notice);
-                let incarnation = self.incarnation.take();
-                let slot = SessionSlot::Closing {
-                    cwd: Some(state.cwd.clone()),
-                    queued: Vec::new(),
-                    incarnation,
-                };
-                self.sessions.insert(session.clone(), slot);
-                spawn_quiet_close(events.clone(), *state, self.stop_within, incarnation);
+                self.close_quietly(session.clone(), *state, events.clone());
             }
             if self.sessions.contains_key(&session) {
                 closing.insert(session);
             }
         }
         self.claims.wait(claim, closing, reply);
+    }
+
+    /// Closes `session` if `opener` opened it, it is idle, and no other
+    /// connection ever attached to it. One `opener` is still starting
+    /// closes so once started. Whether it closed now.
+    fn close_unclaimed(&mut self, session: SessionId, opener: ConnectionId) -> bool {
+        let unclaimed = match self.sessions.get_mut(&session) {
+            Some(SessionSlot::Starting {
+                opener: starting_for,
+                closes_unclaimed,
+                ..
+            }) if *starting_for == opener => {
+                *closes_unclaimed = true;
+                false
+            }
+            Some(SessionSlot::Active(state)) => {
+                !state.busy() && state.outbound.unclaimed_since(opener)
+            }
+            _ => false,
+        };
+        let Some(events) = self.events.upgrade().filter(|_| unclaimed) else {
+            return false;
+        };
+        let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) else {
+            return false;
+        };
+        self.close_quietly(session, *state, events);
+        true
+    }
+
+    /// Closes `state`, taken out of its slot, without answering anyone, the
+    /// session closing meanwhile.
+    fn close_quietly(&mut self, session: SessionId, state: SessionState, events: Sender<Incoming>) {
+        let incarnation = self.incarnation.take();
+        let slot = SessionSlot::Closing {
+            cwd: Some(state.cwd.clone()),
+            queued: Vec::new(),
+            incarnation,
+        };
+        self.sessions.insert(session, slot);
+        spawn_quiet_close(events, state, self.stop_within, incarnation);
     }
 
     fn answer_sessions(&self, reply: &Sender<Vec<OpenSession>>) {
@@ -1168,6 +1249,9 @@ mod tests {
         "a host's stop must fail while it keeps a runtime that would not stop";
     const NEVER_DROPPED: &str = "the late failure's runtime must be let go";
     const EXECUTOR_HELD: &str = "a runtime let go must not hold up the executor";
+    const CLOSED_ANOTHER_OPENING: &str =
+        "a preload's expiry must leave an opening of the session it did not make";
+    const NEVER_FREED: &str = "a preload closed once started must free its lease";
 
     /// A runtime whose guard, once dropped, says so, then waits until
     /// released.
@@ -1246,6 +1330,8 @@ mod tests {
                 SessionSlot::Starting {
                     cwd: PathBuf::from(STARTING_DIR),
                     queued: Vec::new(),
+                    opener: ConnectionId::TEST,
+                    closes_unclaimed: false,
                 },
             ),
             (
@@ -1342,6 +1428,121 @@ mod tests {
             future::block_on(future::poll_once(&mut answer)),
             Some(IdleClose::Closed)
         );
+    }
+
+    /// A session opened for a take-over closes once its opener left only
+    /// while nobody else ever attached, even one that left since, and it
+    /// is idle.
+    #[test_case(false, false => true ; "unclaimed")]
+    #[test_case(true, false => false ; "attached_and_left")]
+    #[test_case(false, true => false ; "busy")]
+    fn a_session_closes_unclaimed_only_while_nobody_attached_and_it_is_idle(
+        attached: bool,
+        busy: bool,
+    ) -> bool {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: CUT_BUDGET };
+        let sid = test.sid.clone();
+        if attached {
+            let (page, _frames) = test.connect();
+            let outbound = test.server.reach(page).unwrap().clone();
+            test.session().outbound.join(&outbound);
+            hang_up(&mut test, page);
+        }
+        if busy {
+            locked(&test.session().pending).prompt = Some(owed(PROMPT_ID));
+        }
+        hang_up(&mut test, ConnectionId::TEST);
+
+        let closed = close_unclaimed(&mut test, &sid, ConnectionId::TEST);
+
+        let closing = matches!(
+            test.server.sessions.get(&sid),
+            Some(SessionSlot::Closing { .. })
+        );
+        assert_eq!(closed, closing);
+        closed
+    }
+
+    /// Asks the loop to close `sid` should nobody besides `opener` have
+    /// attached to it, as a take-over's preload expiring does.
+    fn close_unclaimed(test: &mut TestServer, sid: &SessionId, opener: ConnectionId) -> bool {
+        let (reply, answer) = flume::bounded(1);
+        let incoming = Incoming::CloseUnclaimed {
+            session: sid.clone(),
+            opener,
+            reply,
+        };
+        assert!(test.server.handle_incoming(incoming).is_continue());
+        answer.try_recv().unwrap()
+    }
+
+    /// A session a page opened again once the server's preload of it
+    /// closed is not the preload's, so the preload's expiry leaves it open
+    /// even once that page left.
+    #[test]
+    fn a_preload_expiring_leaves_a_later_opening_of_its_session_open() {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: CUT_BUDGET };
+        let sid = test.sid.clone();
+        let (page, _frames) = test.connect();
+        let opened_by_page = test.server.reach(page).unwrap().session();
+        test.session_mut().outbound = opened_by_page;
+        hang_up(&mut test, page);
+        hang_up(&mut test, ConnectionId::TEST);
+
+        let closed = close_unclaimed(&mut test, &sid, ConnectionId::TEST);
+
+        assert!(!closed, "{CLOSED_ANOTHER_OPENING}");
+        assert!(running(&test, &sid), "{CLOSED_ANOTHER_OPENING}");
+    }
+
+    /// A preload whose time is up while it still starts closes once it has
+    /// started, its lease freed, when nobody else attached meanwhile; a
+    /// session another connection is starting is left alone.
+    #[test_case(true => true ; "its_own_start")]
+    #[test_case(false => false ; "another_connections_start")]
+    fn a_preload_expiring_while_it_starts_closes_once_started(own: bool) -> bool {
+        let mut test = TestServer::initialized();
+        let sid = test.add_session();
+        let id: CaudraId = sid.0.parse().unwrap();
+        let Some(SessionSlot::Active(state)) = test
+            .server
+            .sessions
+            .insert(sid.clone(), SessionSlot::starting())
+        else {
+            panic!("the session was active");
+        };
+        let (other, _frames) = test.connect();
+        let opener = if own { ConnectionId::TEST } else { other };
+
+        let closed_while_starting = close_unclaimed(&mut test, &sid, opener);
+        test.server.settle_start(StartOutcome {
+            caller: caller(START_REQUEST_ID),
+            session: sid.clone(),
+            result: Ok(Started {
+                state: *state,
+                response: AgentResponse::NewSessionResponse(methods::new_session_response(&sid.0)),
+                initial_cost: None,
+                info: None,
+                updates: Vec::new(),
+            }),
+            failure: None,
+        });
+
+        assert!(!closed_while_starting);
+        let closing = matches!(
+            test.server.sessions.get(&sid),
+            Some(SessionSlot::Closing { .. })
+        );
+        if closing {
+            test.settle_next();
+            assert!(
+                SessionLease::acquire(&state_dir(), id).is_ok(),
+                "{NEVER_FREED}"
+            );
+        }
+        closing
     }
 
     /// Whoever is told what a hosted session does hears it ended once its

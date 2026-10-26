@@ -472,9 +472,20 @@ impl StorageWriter {
         session: Arc<AppSession>,
         timeout: Duration,
     ) -> Result<(), SessionError> {
+        self.save_answered(session)
+            .recv_timeout(timeout)
+            .map_err(writer_wait_error)?
+    }
+
+    /// Queues a save without waiting for it: its result comes on the
+    /// receiver once written.
+    pub fn save_answered(
+        &self,
+        session: Arc<AppSession>,
+    ) -> flume::Receiver<Result<(), SessionError>> {
         let (done_tx, done_rx) = flume::bounded(1);
         self.enqueue(session.id, Entry::SaveSync(session, done_tx));
-        done_rx.recv_timeout(timeout).map_err(writer_wait_error)?
+        done_rx
     }
 
     pub fn submit_permission_mutation(

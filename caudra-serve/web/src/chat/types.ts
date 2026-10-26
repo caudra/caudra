@@ -91,10 +91,15 @@ export interface Turn {
 export type Readiness = "loading" | "ready" | "held" | "failed" | "closed"
 
 /** The process that holds a session open, which names its pid only where
- * the platform says. */
+ * the platform says, and whether the server can ask it to let go. */
 export interface Holder {
   pid: number | null
+  takeOver: boolean
 }
+
+/** When a terminal asked to let go of a session does: once its turn ends,
+ * or at once, stopping it. */
+export type TakeOverWhen = "idle" | "now"
 
 export interface ChatSession {
   id: string

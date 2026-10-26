@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::extract::{RawQuery, State};
 use axum::response::{IntoResponse, Response};
+use caudra_agent::peers::RELEASE_SUPPORTED;
 use caudra_storage::history_search::{
     HistoryHit, HistoryQuery, HistoryScope, ProjectScope, Snippet,
 };
@@ -64,6 +65,14 @@ pub trait HostSessions: Send + Sync {
     /// that never stops a session slowly has none.
     fn stopping(&self, _sessions: &[CaudraId]) -> Vec<CaudraId> {
         Vec::new()
+    }
+
+    /// Closes `session`, freeing its lease, if the client the host numbered
+    /// `opener` opened it, it is idle, and no other client ever attached to
+    /// it; one that client is still starting closes so once started.
+    /// Whether it closed now. A host that keeps every session closes none.
+    fn close_unclaimed(&self, _session: CaudraId, _opener: u64) -> bool {
+        false
     }
 }
 
@@ -121,6 +130,20 @@ pub(crate) struct HeldSession {
     pub id: CaudraId,
     /// `None` where the lease does not say, as on Windows.
     pid: Option<u32>,
+    /// Whether the server can ask the holder to let go, so the page offers
+    /// to take the session over: only where its lease names the process.
+    #[serde(rename = "takeOver")]
+    take_over: bool,
+}
+
+impl HeldSession {
+    fn new(id: CaudraId, pid: Option<u32>) -> Self {
+        Self {
+            id,
+            pid,
+            take_over: RELEASE_SUPPORTED && pid.is_some(),
+        }
+    }
 }
 
 struct SearchRequest {
@@ -278,7 +301,7 @@ pub(crate) fn split_holders(
     let elsewhere = holders
         .into_iter()
         .filter(|LeasedSession { id, pid }| !own.contains(id) && *pid != Some(this_process))
-        .map(|LeasedSession { id, pid }| HeldSession { id, pid })
+        .map(|LeasedSession { id, pid }| HeldSession::new(id, pid))
         .collect();
     (own, elsewhere)
 }
@@ -384,6 +407,7 @@ pub(crate) mod tests {
     const REMOTE_CWD: &str = ".";
     /// One more session than an ACP `session/list` page holds.
     const PAST_A_PAGE: u64 = 101;
+    const TAKE_OVER_FIELD: &str = "takeOver";
 
     /// A stored message the index reads as it reads the agent's own.
     #[derive(Clone, Serialize, Deserialize)]
@@ -397,7 +421,7 @@ pub(crate) mod tests {
     }
 
     /// Saves a session in `cwd` whose one prompt is `prompt`, and returns its id.
-    fn seed(state_dir: &StateDir, cwd: &Path, prompt: &str) -> CaudraId {
+    pub(crate) fn seed(state_dir: &StateDir, cwd: &Path, prompt: &str) -> CaudraId {
         let session = Session::<Message, Value, Value>::new(MODEL, &cwd.to_string_lossy());
         save(state_dir, session, prompt)
     }
@@ -688,7 +712,7 @@ pub(crate) mod tests {
         }
 
         /// The process its lease names, where a lease names one.
-        fn named_pid(&self) -> Option<u32> {
+        pub(crate) fn named_pid(&self) -> Option<u32> {
             cfg!(unix).then(|| self.0.id())
         }
     }
@@ -714,13 +738,21 @@ pub(crate) mod tests {
 
         let held: Vec<HeldSession> = get_ok(&server, HELD_PATH);
 
-        assert_eq!(
-            held,
-            [HeldSession {
-                id: theirs,
-                pid: their_holder.named_pid(),
-            }]
-        );
+        assert_eq!(held, [HeldSession::new(theirs, their_holder.named_pid())]);
+    }
+
+    /// A page offers to take a held session over only where the server can
+    /// ask its holder: where the lease names the process and the platform
+    /// tells who answers on a socket.
+    #[test]
+    fn a_held_session_offers_take_over_where_its_lease_names_the_holder() {
+        let server = TestServer::start();
+        let theirs = CaudraId::generate();
+        let _holder = LeaseHolder::spawn(&server.state_dir, theirs);
+
+        let held: Value = get_ok(&server, HELD_PATH);
+
+        assert_eq!(held[0][TAKE_OVER_FIELD], json!(RELEASE_SUPPORTED));
     }
 
     /// A host running `own` while `open` says so.
@@ -764,13 +796,7 @@ pub(crate) mod tests {
 
         let held = held_elsewhere(read_leases, &host);
 
-        assert_eq!(
-            held,
-            [HeldSession {
-                id: theirs,
-                pid: None
-            }]
-        );
+        assert_eq!(held, [HeldSession::new(theirs, None)]);
     }
 
     /// Where a lease names its process, one this process holds is left out
@@ -785,12 +811,6 @@ pub(crate) mod tests {
 
         let held: Vec<HeldSession> = get_ok(&server, HELD_PATH);
 
-        assert_eq!(
-            held,
-            [HeldSession {
-                id: theirs,
-                pid: their_holder.named_pid(),
-            }]
-        );
+        assert_eq!(held, [HeldSession::new(theirs, their_holder.named_pid())]);
     }
 }

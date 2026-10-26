@@ -117,9 +117,9 @@ const PRIVATE_FILE_MODE: u32 = 0o600;
 #[cfg(unix)]
 const STATE_DIRECTORY_MODE: u32 = 0o700;
 const SESSION_ARTIFACT_LOCK_FILE: &str = "caudra.db.artifacts.lock";
-/// How long a bounded artifact-lock wait sleeps between attempts. `flock`
+/// How long a bounded state-lock wait sleeps between attempts. `flock`
 /// grants no queue and no fairness, so a waiter polls rather than blocks.
-const ARTIFACT_LOCK_POLL: Duration = Duration::from_millis(20);
+const STATE_LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// Where state lives. Normally one directory. An ephemeral run splits it:
 /// session data goes to a volatile root removed at exit, while credentials,
@@ -504,16 +504,27 @@ pub fn lock_session_artifacts_within(
     budget: Duration,
 ) -> Result<Option<SessionArtifactLock>, StorageError> {
     let path = state_dir.path().join(SESSION_ARTIFACT_LOCK_FILE);
+    Ok(exclusive_state_lock_within(&path, 0o600, budget)?
+        .map(|file| SessionArtifactLock { _file: file }))
+}
+
+/// [`exclusive_state_lock`], giving up after `budget`: `None` while another
+/// process still holds the lock by then.
+pub(crate) fn exclusive_state_lock_within(
+    path: &Path,
+    mode: u32,
+    budget: Duration,
+) -> Result<Option<File>, StorageError> {
     let deadline = Instant::now() + budget;
     loop {
-        if let Some(file) = try_exclusive_state_lock(&path, 0o600)? {
-            return Ok(Some(SessionArtifactLock { _file: file }));
+        if let Some(file) = try_exclusive_state_lock(path, mode)? {
+            return Ok(Some(file));
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Ok(None);
         }
-        std::thread::sleep(ARTIFACT_LOCK_POLL.min(remaining));
+        std::thread::sleep(STATE_LOCK_POLL.min(remaining));
     }
 }
 

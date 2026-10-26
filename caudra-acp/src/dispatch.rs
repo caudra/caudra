@@ -468,6 +468,8 @@ impl Server {
             SessionSlot::Starting {
                 cwd: request.cwd().to_path_buf(),
                 queued: Vec::new(),
+                opener: caller.connection,
+                closes_unclaimed: false,
             },
         );
         spawn_start(ctx, caller, session, request);

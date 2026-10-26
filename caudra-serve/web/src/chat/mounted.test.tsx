@@ -20,7 +20,15 @@ import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { emptySession } from "@/chat/reducer"
 import type { ChatItem, Holder, Readiness } from "@/chat/types"
-import { HELD_DETAIL, HELD_UNNAMED_DETAIL, heldTitle } from "@/sessions/held-banner"
+import { Refused } from "@/lib/api"
+import {
+  HELD_DETAIL,
+  HELD_UNNAMED_DETAIL,
+  heldTitle,
+  TAKE_OVER_DETAIL,
+  TAKE_OVER_NOW_QUESTION,
+  TAKING_OVER,
+} from "@/sessions/held-banner"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
 const SHOW_MORE = '[data-testid="show-more"]'
@@ -37,6 +45,14 @@ const PROMPT = '[data-testid="prompt"]'
 const SEND = '[data-testid="send"]'
 const HELD_BANNER = '[data-testid="held-banner"]'
 const OPEN_HERE = '[data-testid="open-here"]'
+const TAKE_OVER = '[data-testid="take-over"]'
+const TAKE_OVER_NOW = '[data-testid="take-over-now"]'
+const CONFIRM_NOW = '[data-testid="confirm-take-over-now"]'
+const KEEP_WAITING = '[data-testid="cancel-take-over-now"]'
+const TAKE_OVER_PROGRESS = '[data-testid="take-over-progress"]'
+const TAKE_OVER_ERROR = '[data-testid="take-over-error"]'
+const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
+const GATEWAY_TIMEOUT = 504
 const CLOSED_BANNER = '[data-testid="closed-session"]'
 const REOPEN_BUTTON = '[data-testid="reopen-session"]'
 const WORKTREE = "/work/app.worktrees/login"
@@ -289,7 +305,7 @@ describe("a session's composer", () => {
 
 describe("a session another process holds", () => {
   /** Shows session `SESSION` read-only, held by `holder`, and records what it opens. */
-  function heldPane(holder: Holder) {
+  function heldPane(holder: Holder, takeOver: (sessionId: string, when: string) => Promise<void> = async () => undefined) {
     const store = createAppStore({
       fetch: async () => Response.json({}),
       storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -305,31 +321,80 @@ describe("a session another process holds", () => {
       sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: TITLE, readiness: "held", heldBy: holder } },
       activeSessionId: SESSION,
       open,
+      takeOver: mock(takeOver),
     })
     const { container } = mount(
       <StoreContext.Provider value={store}>
         <ChatPane intro={null} />
       </StoreContext.Provider>
     )
-    return { container, open }
+    return { container, open, takeOver: store.getState().takeOver as ReturnType<typeof mock> }
   }
 
   test.each([
     ["a process it names", HOLDER_PID, HELD_DETAIL],
     ["a process the platform does not name", null, HELD_UNNAMED_DETAIL],
   ])("held by %s, it says so, takes no prompt, and opens here again on asking", (_, pid, detail) => {
-    const { container, open } = heldPane({ pid })
+    const { container, open } = heldPane({ pid, takeOver: false })
     const banner = container.querySelector(HELD_BANNER)
     const prompt = container.querySelector<HTMLTextAreaElement>(PROMPT)!
 
-    expect(banner?.textContent).toContain(heldTitle({ pid }))
+    expect(banner?.textContent).toContain(heldTitle({ pid, takeOver: false }))
     expect(banner?.textContent).toContain(detail)
+    expect(container.querySelector(TAKE_OVER)).toBeNull()
+    expect(container.querySelector(TAKE_OVER_NOW)).toBeNull()
     expect(prompt.disabled).toBe(true)
     expect(prompt.placeholder).toBe(HELD_PLACEHOLDER)
     expect(container.querySelector<HTMLButtonElement>(SEND)!.disabled).toBe(true)
     click(container.querySelector(OPEN_HERE))
 
     expect(open.mock.calls).toEqual([[{ id: SESSION, cwd: DIR, title: TITLE }]])
+  })
+
+  const disabled = (container: HTMLElement, selector: string) => container.querySelector<HTMLButtonElement>(selector)!.disabled
+
+  test("held by a terminal it can ask, Take over asks it to let go once its turn ends and shows the wait", () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, takeOver: true }, () => new Promise(() => undefined))
+
+    expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_DETAIL)
+    expect(container.querySelector(TAKE_OVER_PROGRESS)).toBeNull()
+    click(container.querySelector(TAKE_OVER))
+
+    expect(takeOver.mock.calls).toEqual([[SESSION, "idle"]])
+    expect(container.querySelector(TAKE_OVER_PROGRESS)?.textContent).toBe(TAKING_OVER.idle)
+    expect(disabled(container, TAKE_OVER)).toBe(true)
+    expect(disabled(container, TAKE_OVER_NOW)).toBe(true)
+  })
+
+  test("Take over now asks first, and only the confirmation stops the terminal's turn", () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, takeOver: true }, () => new Promise(() => undefined))
+
+    click(container.querySelector(TAKE_OVER_NOW))
+    expect(container.querySelector(HELD_BANNER)?.textContent).toContain(TAKE_OVER_NOW_QUESTION)
+    click(container.querySelector(KEEP_WAITING))
+    expect(container.querySelector(CONFIRM_NOW)).toBeNull()
+    expect(takeOver).not.toHaveBeenCalled()
+    click(container.querySelector(TAKE_OVER_NOW))
+    click(container.querySelector(CONFIRM_NOW))
+
+    expect(takeOver.mock.calls).toEqual([[SESSION, "now"]])
+    expect(container.querySelector(TAKE_OVER_PROGRESS)?.textContent).toBe(TAKING_OVER.now)
+  })
+
+  test("a take-over the terminal refuses shows what the server said, and may be asked again", async () => {
+    const { container, takeOver } = heldPane({ pid: HOLDER_PID, takeOver: true }, async () => {
+      throw new Refused(KEPT, GATEWAY_TIMEOUT)
+    })
+
+    click(container.querySelector(TAKE_OVER))
+    await act(async () => undefined)
+
+    expect(container.querySelector(TAKE_OVER_ERROR)?.textContent).toBe(KEPT)
+    expect(container.querySelector(TAKE_OVER_PROGRESS)).toBeNull()
+    expect(disabled(container, TAKE_OVER)).toBe(false)
+    click(container.querySelector(TAKE_OVER))
+    expect(takeOver).toHaveBeenCalledTimes(2)
+    expect(container.querySelector(TAKE_OVER_ERROR)).toBeNull()
   })
 })
 

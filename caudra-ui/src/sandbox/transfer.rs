@@ -45,6 +45,13 @@ pub fn active() -> bool {
     TRANSFER_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Marks a transfer under way until dropped, as one that started does.
+#[cfg(all(test, unix))]
+pub(crate) fn hold_active() -> impl Drop {
+    TRANSFER_ACTIVE.store(true, Ordering::Release);
+    WorkspaceLease
+}
+
 struct WorkspaceLease;
 impl Drop for WorkspaceLease {
     fn drop(&mut self) {

@@ -44,6 +44,7 @@ rustix = { workspace = true, features = ["fs", "std"] }
 
 [dev-dependencies]
 caudra-agent = { workspace = true, features = ["test-support"] }
+caudra-storage = { workspace = true, features = ["test-support"] }
 caudra-terminal-host = { workspace = true, features = ["test-support"] }
 reqwest = { workspace = true }
 tempfile = { workspace = true }

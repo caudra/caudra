@@ -178,6 +178,16 @@ impl TestServer {
         Self::start_full(limits, SOCKET_LIMITS, acp, projects_of, status)
     }
 
+    /// [`Self::start_with_status`] with the projects `projects` makes.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn start_with_projects_and_status(
+        acp: Arc<dyn AcpConnector>,
+        projects: impl FnOnce(&StateDir) -> Projects,
+        status: StatusFeed,
+    ) -> Self {
+        Self::start_full(SERVE_LIMITS, SOCKET_LIMITS, acp, projects, status)
+    }
+
     /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
     pub(crate) fn start_ephemeral() -> Self {
         let state = TempDir::new().unwrap();
@@ -408,7 +418,7 @@ impl HostSessions for Echo {
 }
 
 impl AcpConnector for Echo {
-    fn connect(&self, mut input: AcpInput, mut output: AcpOutput, _max_line: usize) {
+    fn connect(&self, mut input: AcpInput, mut output: AcpOutput, _max_line: usize) -> Option<u64> {
         let detached = self.detached.clone();
         thread::spawn(move || {
             future::block_on(async {
@@ -422,6 +432,7 @@ impl AcpConnector for Echo {
             });
             let _ = detached.send(());
         });
+        None
     }
 
     fn shutdown(&self) -> Result<(), AcpStopError> {
@@ -448,7 +459,9 @@ impl HostSessions for Stops {
 }
 
 impl AcpConnector for Stops {
-    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize) {}
+    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize) -> Option<u64> {
+        None
+    }
 
     fn shutdown(&self) -> Result<(), AcpStopError> {
         let _ = self.0.send(());

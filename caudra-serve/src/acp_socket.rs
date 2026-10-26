@@ -119,8 +119,10 @@ struct Queued {
 pub trait AcpConnector: HostSessions {
     /// Serves one more client: requests in on `input`, frames out on
     /// `output`, each a line of at most `max_line` bytes. Either one ending
-    /// detaches the client.
-    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize);
+    /// detaches the client. The number the host gave the client, which
+    /// [`HostSessions::close_unclaimed`] takes; `None` from a host that
+    /// numbers none, or once it stopped.
+    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64>;
 
     /// Stops every session, blocking until they have. The server calls it
     /// once its sockets have closed and lets go of its claim only once it
@@ -937,8 +939,9 @@ mod tests {
     }
 
     impl AcpConnector for Deaf {
-        fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) {
+        fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
             self.0.lock().unwrap().push((input, output, max_line));
+            None
         }
 
         fn shutdown(&self) -> Result<(), AcpStopError> {

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_acp::{AcpHost, Activity, ActivityChange, ActivitySink, IdleClose as HostClose};
-use caudra_agent::peers;
+use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::Backend;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
@@ -80,6 +80,14 @@ impl HostSessions for SharedHost {
             return Vec::new();
         };
         still_stopping(smol::block_on(asked).unwrap_or_default())
+    }
+
+    fn close_unclaimed(&self, session: CaudraId, opener: u64) -> bool {
+        let asked = self
+            .host()
+            .as_ref()
+            .map(|host| host.close_unclaimed(session, opener.into()));
+        asked.is_some_and(smol::block_on)
     }
 
     /// Claims through the host without holding it, as the asking does.
@@ -173,10 +181,9 @@ fn holders(activity: Vec<(CaudraId, Activity)>) -> Holders {
 }
 
 impl AcpConnector for SharedHost {
-    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) {
-        if let Some(host) = self.host().as_ref() {
-            host.connect(input, output, max_line);
-        }
+    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
+        let host = self.host();
+        Some(host.as_ref()?.connect(input, output, max_line).into())
     }
 
     /// Stops every session, answering its prompts and releasing its lease.
@@ -212,6 +219,16 @@ impl TerminalSessions for PeerTerminals {
                 Vec::new()
             }
         }
+    }
+
+    fn release(
+        &self,
+        session: CaudraId,
+        holder: u32,
+        when: ReleaseWhen,
+        within: Duration,
+    ) -> Result<Option<i64>, ReleaseFailure> {
+        smol::block_on(peers::release_session(session, holder, when, within))
     }
 }
 
@@ -673,7 +690,9 @@ mod tests {
     }
 
     impl AcpConnector for Host {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) {}
+        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) -> Option<u64> {
+            None
+        }
 
         fn shutdown(&self) -> Result<(), AcpStopError> {
             if self.stops {

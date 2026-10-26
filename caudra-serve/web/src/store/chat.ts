@@ -6,7 +6,7 @@ import { omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
-import type { Ask, ChatEvent, ChatSession, Holder, RequestId } from "@/chat/types"
+import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } from "@/chat/types"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
@@ -85,6 +85,10 @@ export interface ChatState {
   /** Closes a session the page shows and stops showing it, so another
    * program may open it. */
   release: (sessionId: string) => Promise<void>
+  /** Asks the terminal holding a session the page shows read-only to let
+   * go of it as `when` says, then loads it here. Throws what the server
+   * said when the terminal keeps it. */
+  takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
   /** A page of the server's sessions, newest first: the newest page, or the
    * one `cursor` starts. */
   listSessions: (cursor?: string) => Promise<SessionPage>
@@ -488,7 +492,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** The process the server says holds `sessionId`, or one it cannot name. */
     async function holderOf(sessionId: string): Promise<Holder> {
       const held = await api.held().catch(() => [])
-      return { pid: held.find((session) => session.id === sessionId)?.pid ?? null }
+      const holder = held.find((session) => session.id === sessionId)
+      return { pid: holder?.pid ?? null, takeOver: holder?.takeOver ?? false }
     }
 
     /** Replays a session once, and says whether what it replayed shows. It
@@ -845,6 +850,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           sessions: Object.fromEntries(Object.entries(get().sessions).filter(([id]) => id !== sessionId)),
           activeSessionId: activeSessionId === sessionId ? null : activeSessionId,
         })
+      },
+      takeOver: async (sessionId, when) => {
+        await api.takeOver(sessionId, when)
+        const session = get().sessions[sessionId]
+        if (session === undefined) {
+          return
+        }
+        const cwd = session.cwd ?? (await api.directory(sessionId)).cwd
+        get().open({ id: sessionId, cwd, title: session.title })
       },
       listSessions: async (cursor) => {
         const through = await connect()

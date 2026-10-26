@@ -40,6 +40,13 @@ pub use observe::{
     MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
     SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
 };
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub use release::release_session_in;
+pub use release::{
+    NOT_LISTED, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_SAVE_LIMIT, RELEASE_SUPPORTED,
+    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, RELEASE_UNSUPPORTED, ReleaseFailure, ReleaseRequest,
+    ReleaseStep, ReleaseWhen, TOO_MANY_RELEASES, UNKNOWN_SESSION, release_session,
+};
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
 pub(crate) use work::unix_tests::held_work;
@@ -54,6 +61,7 @@ use work::{Assignments, check_memberships};
 #[cfg_attr(not(unix), allow(dead_code))]
 mod history;
 mod observe;
+mod release;
 pub mod script;
 pub mod topics;
 #[cfg(unix)]
@@ -65,6 +73,8 @@ const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 #[cfg(unix)]
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Take-overs a terminal holds until its loop hears them.
+const MAX_RELEASES: usize = 16;
 const MAX_PENDING: usize = 50;
 const MAX_HELD: usize = 50;
 const MAX_SESSION_BYTES: usize = 1024 * 1024;
@@ -500,6 +510,9 @@ struct HostInner {
     endpoint: unix::Endpoint,
     #[cfg(unix)]
     listener: Mutex<Option<smol::Task<()>>>,
+    /// Where what other processes ask this one to let go of goes, once a
+    /// loop said it hears it.
+    releases: Mutex<Option<flume::Sender<ReleaseRequest>>>,
     history: MessageHistory,
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
@@ -1129,6 +1142,15 @@ enum Request {
         version: u32,
         delivery: Box<Delivery>,
     },
+    /// Lets go of `session` as `when` says, answering by `deadline_ms`, the
+    /// wall clock in milliseconds past which the asker no longer waits.
+    Release {
+        version: u32,
+        host: String,
+        session: CaudraId,
+        when: ReleaseWhen,
+        deadline_ms: u64,
+    },
 }
 
 #[cfg(unix)]
@@ -1137,6 +1159,7 @@ enum Request {
 enum Response {
     Peers { version: u32, peers: Vec<PeerInfo> },
     Receipt { receipt: SendReceipt },
+    Released { write_version: Option<i64> },
     Error { reason: String },
 }
 
@@ -1660,6 +1683,7 @@ impl PeerHost {
             changed: Event::new(),
             endpoint,
             listener: Mutex::new(None),
+            releases: Mutex::default(),
             history,
             _writer: writer,
         });
@@ -1805,6 +1829,16 @@ impl PeerHost {
 
     pub fn notified(&self) -> impl Future<Output = ()> + Send + 'static {
         self.0.changed.listen()
+    }
+
+    /// What other processes of this user ask this one to let go of: a
+    /// session this host lists, which the asker then takes over. Until a
+    /// loop takes them, which only a terminal does, an asker is told this
+    /// process cannot be asked; a later take replaces the earlier one.
+    pub fn take_releases(&self) -> flume::Receiver<ReleaseRequest> {
+        let (requests, releases) = flume::bounded(MAX_RELEASES);
+        *lock(&self.0.releases) = Some(requests);
+        releases
     }
 
     /// Claims `handle` for `session` before it registers, so a conflict can stop
@@ -3785,6 +3819,52 @@ impl HostInner {
             .collect::<Vec<_>>();
         peers.extend(shown);
         peers
+    }
+
+    /// Whether this host lists `session`, for messaging or only for what it
+    /// does.
+    #[cfg(unix)]
+    fn lists(&self, session: CaudraId) -> bool {
+        lock(&self.presences).contains_key(&session)
+            || lock(&self.sessions)
+                .get(&session)
+                .and_then(Weak::upgrade)
+                .is_some_and(|registered| lock(&registered.state).open)
+    }
+
+    /// Hands a take-over of `session` to the loop that hears
+    /// [`PeerHost::take_releases`], and answers as it does, or that it did not
+    /// by the deadline.
+    #[cfg(unix)]
+    async fn release(&self, session: CaudraId, when: ReleaseWhen, deadline_ms: u64) -> Response {
+        let refused = |reason: &str| Response::Error {
+            reason: reason.into(),
+        };
+        let Some(requests) = lock(&self.releases).clone() else {
+            return refused(NOT_LISTED);
+        };
+        if !self.lists(session) {
+            return refused(UNKNOWN_SESSION);
+        }
+        let deadline = release::deadline_at(deadline_ms);
+        let Ok(within) = deadline.duration_since(SystemTime::now()) else {
+            return refused(RELEASE_EXPIRED);
+        };
+        let (request, answer) = ReleaseRequest::new(session, when, deadline);
+        match requests.try_send(request) {
+            Ok(()) => {}
+            Err(flume::TrySendError::Full(_)) => return refused(TOO_MANY_RELEASES),
+            Err(flume::TrySendError::Disconnected(_)) => return refused(NOT_LISTED),
+        }
+        let answer = futures_lite::future::or(async { Some(answer.recv_async().await) }, async {
+            async_io::Timer::after(within).await;
+            None
+        })
+        .await;
+        match release::answered(answer) {
+            Ok(write_version) => Response::Released { write_version },
+            Err(reason) => Response::Error { reason },
+        }
     }
 
     #[cfg(unix)]

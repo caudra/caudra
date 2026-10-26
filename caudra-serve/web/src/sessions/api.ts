@@ -1,6 +1,7 @@
 import type { SessionInfo } from "@agentclientprotocol/sdk"
 
 import { firstPrompt } from "@/acp/meta"
+import type { TakeOverWhen } from "@/chat/types"
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -35,11 +36,16 @@ export function sessionPath(sessionId: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}`
 }
 
-/** A session another process holds open, and that process where the
- * platform names it. */
+export function takeOverPath(sessionId: string): string {
+  return `${sessionPath(sessionId)}/take-over`
+}
+
+/** A session another process holds open, that process where the platform
+ * names it, and whether the server can ask it to let go. */
 export interface HeldSession {
   id: string
   pid: number | null
+  takeOver: boolean
 }
 
 export interface Segment {
@@ -73,6 +79,9 @@ export interface SessionsApi {
    * first, from where `cursor` says the last one ended. */
   grouped: (path: string, cursor?: string) => Promise<SessionPage>
   search: (words: string, project: string | null) => Promise<SessionMatch[]>
+  /** Asks the terminal holding a session to let go of it as `when` says,
+   * and waits until the server may load it. */
+  takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
 }
 
 /** Reads the session routes beside the chat, as the signed-in browser. */
@@ -91,6 +100,13 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
         query.set("project", project)
       }
       return get(`${SEARCH_PATH}?${query}`)
+    },
+    takeOver: async (sessionId, when) => {
+      await send(takeOverPath(sessionId), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ when }),
+      })
     },
   }
 }

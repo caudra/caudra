@@ -23,6 +23,15 @@ Caudra releases ownership on normal exit, process termination, or a crash. A
 running process that has stopped responding still owns its session. Forking an
 active session remains available because the child receives a new ID.
 
+On Linux and macOS, a browser signed in to [`caudra serve`](/docs/serve/#take-over-a-session)
+can take over a session that a TUI holds. The TUI saves the session and closes
+its tab with a notice, and the server opens it at once, so `caudra --session <id>`
+then reports the session in use. When no browser opens the session within a
+minute, the server closes it again, and the TUI can open it. Unsaved workbench
+edits, and a sandbox transfer or workspace change under way, keep the session in
+the TUI, also when they start while the TUI saves the session. Other programs
+that hold a session, such as `caudra acp`, cannot be asked to let go of it.
+
 A session is recorded once it holds something worth keeping, such as a prompt, a
 typed draft, or a queued message. Starting Caudra and quitting leaves no session
 behind, so the picker and `caudra --continue` skip it.

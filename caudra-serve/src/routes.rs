@@ -31,6 +31,7 @@ use crate::placeholder::pages;
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::status::{self, STATUS_PATH, StatusHub};
+use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
 use crate::terminal::{
     self, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
 };
@@ -93,6 +94,7 @@ pub(crate) struct AppState {
     pub state_dir: StateDir,
     pub projects: Projects,
     pub status: StatusHub,
+    pub take_overs: TakeOvers,
     pub hosts: Hosts,
     pub allowed_origins: Vec<String>,
     /// Where other devices reach the server: none for one on loopback.
@@ -124,6 +126,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
         .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
         .route(SESSION_PATH, get(projects::session_directory))
+        .route(TAKE_OVER_PATH, post(take_over::take_over))
         .route(STATUS_PATH, get(status::stream))
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))

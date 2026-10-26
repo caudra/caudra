@@ -19,6 +19,7 @@ mod removals;
 mod routes;
 mod sessions;
 mod status;
+mod take_over;
 mod terminal;
 #[cfg(test)]
 mod test_server;
@@ -73,6 +74,7 @@ use lifetime::Lifetime;
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
 use status::StatusHub;
+use take_over::TakeOvers;
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
 pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
@@ -408,6 +410,7 @@ impl Server {
             .thread_name(THREAD_NAME)
             .enable_all()
             .build()?;
+        let take_overs = TakeOvers::new(status.terminals());
         let (serving, signals, status) = {
             let _context = runtime.enter();
             let status =
@@ -447,6 +450,7 @@ impl Server {
             state_dir,
             projects,
             status,
+            take_overs,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
             pair_addresses,

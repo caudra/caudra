@@ -73,6 +73,19 @@ impl ConnectionId {
     }
 }
 
+/// The number a host owner keeps to name a connection back to the host.
+impl From<ConnectionId> for u64 {
+    fn from(connection: ConnectionId) -> Self {
+        connection.0
+    }
+}
+
+impl From<u64> for ConnectionId {
+    fn from(number: u64) -> Self {
+        Self(number)
+    }
+}
+
 impl fmt::Display for ConnectionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
@@ -287,6 +300,12 @@ struct Audience {
     /// The connections told, since the latest turn started or ended, that
     /// they were sent nothing of an update.
     told_unshown: BTreeSet<ConnectionId>,
+    /// Whether a connection besides those the session started with ever
+    /// attached.
+    joined: bool,
+    /// The connection that opened the session. `None` for a connection's
+    /// own outbound.
+    opened_by: Option<ConnectionId>,
 }
 
 impl Rendering {
@@ -518,8 +537,10 @@ impl Outbound {
     /// A session's outbound, reaching this outbound's connections until
     /// others attach.
     pub(crate) fn session(&self) -> Self {
+        let members = self.members();
         let audience = Audience {
-            members: self.members(),
+            opened_by: members.keys().next().copied(),
+            members,
             ..Audience::default()
         };
         Self(Arc::new(Mutex::new(audience)))
@@ -595,6 +616,15 @@ impl Outbound {
 
     pub(crate) fn attached(&self, connection: ConnectionId) -> bool {
         locked(&self.0).members.contains_key(&connection)
+    }
+
+    /// Whether `opener` opened the session and no other connection ever
+    /// attached to it.
+    pub(crate) fn unclaimed_since(&self, opener: ConnectionId) -> bool {
+        let audience = locked(&self.0);
+        audience.opened_by == Some(opener)
+            && !audience.joined
+            && audience.members.keys().all(|&member| member == opener)
     }
 
     /// Attaches `connection` without a replay, shown the session's name, the
@@ -1267,6 +1297,7 @@ impl Outbound {
 /// renders it and still reads could be, which nobody can answer.
 fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i64> {
     member.strangers = audience.unkept_children();
+    audience.joined = true;
     let Audience {
         members,
         asks,
