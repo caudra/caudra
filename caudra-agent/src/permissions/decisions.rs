@@ -666,6 +666,8 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                 },
                 cache_hit: false,
             })
@@ -932,6 +934,7 @@ mod tests {
             let mut enforcement =
                 Box::pin(controlled_enforcement(&manager, &scopes, &sender, &cancel));
             assert!(future::poll_once(&mut enforcement).await.is_none());
+            service.started.recv_async().await.unwrap();
             assert_eq!(service.calls.load(Ordering::Relaxed), 1);
             assert!(shown_events(&events).is_empty());
             manager.set_session_mode(Some(mode));
@@ -1193,7 +1196,7 @@ mod tests {
         let manager = default_mgr();
         manager.set_decisions(Some(service.decisions));
         let inherited = manager.fork();
-        manager.decisions().unwrap().mark_tainted();
+        manager.decisions().unwrap().mark_flagged();
         let session = CaudraId::generate();
         let other_root = manager.fork_session(session);
         let next_root = other_root.fork_session(CaudraId::generate());
@@ -1204,7 +1207,7 @@ mod tests {
         );
         assert!(inherited.decisions().unwrap().is_tainted());
         assert!(!other_root.decisions().unwrap().is_tainted());
-        other_root.decisions().unwrap().mark_tainted();
+        other_root.decisions().unwrap().mark_flagged();
         assert!(!next_root.decisions().unwrap().is_tainted());
         manager.set_decisions(None);
         assert!(inherited.decisions().is_none());

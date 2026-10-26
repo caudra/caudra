@@ -3,7 +3,7 @@
 // "Keeping the model list current".
 let meta = #{
     name: "model-watch",
-    description: "Once a day: merge main into this worktree's branch, survey models.dev and the provider pages, apply confirmed model changes with the model-updates skill, validate, then fast-forward local main",
+    description: "Once a day: merge main into this worktree's branch, survey models.dev and the provider pages (decision model pages included), apply confirmed model changes with the model-updates skill, validate, then fast-forward local main",
     triggers: [
         #{ kind: "schedule", every: "30m" },
         #{ kind: "armed" },
@@ -51,7 +51,7 @@ switch event.trigger {
                 let started = state.step_at ?? t.unix;
                 if state.stuck_notice != started && t.unix - started > args.step_notice_hours * 3600 {
                     state.stuck_notice = started;
-                    notify("model-watch's " + step + " step of the " + state.run + " run has had its goal open for over " + args.step_notice_hours + " hours, so it may be looping. Check the session: /goal-clear stops the step, and arming model-watch again retries it.");
+                    notify("model-watch's " + step + " step of the " + state.run + " run has had its goal open for over " + args.step_notice_hours + " hours, so it may be looping. Check the session: /goal clear stops the step, and arming model-watch again retries it.");
                     return;
                 }
                 skip("the " + step + " step is in progress");
@@ -80,7 +80,7 @@ switch event.trigger {
         if event.verdict == "stalled" {
             if state.step_at != () && state.stuck_notice == state.step_at { skip("already told that this step is stuck"); }
             state.stuck_notice = state.step_at;
-            notify("model-watch's " + step + " step of the " + state.run + " run stopped making progress, and its goal stays open. Check the session: a reply there lets it go on, /goal-clear stops the step, and arming model-watch again retries it.");
+            notify("model-watch's " + step + " step of the " + state.run + " run stopped making progress, and its goal stays open. Check the session: a reply there lets it go on, /goal clear stops the step, and arming model-watch again retries it.");
             return;
         }
         state.current = ();
@@ -203,8 +203,8 @@ fn goal_for(step, a, run, since) {
     let lead = "model-watch run " + run + ", ";
     switch step {
         "sync" => lead + "step 1 of 4, sync: this worktree is on branch " + a.branch + " with no uncommitted changes, local main is an ancestor of HEAD (`git merge-base --is-ancestor main HEAD` succeeds), and `make check` passes. Get there by running `git merge main` in this worktree and resolving every conflict on " + a.branch + ", keeping the intent of both sides. Commit leftovers from an earlier run if they are finished model updates, and revert them otherwise. Change nothing in " + a.main_worktree + ".",
-        "survey" => lead + "step 2 of 4, survey: " + report + " lists every model change since " + since + " that `make model-watch ARGS='-- --since " + since + "'` reports or that a source in the model-updates skill announces, and every row of the report's older models no table names section, whatever its release date. Each row names the provider's own page and is marked apply, due, or unconfirmed as the skill defines them, and a \"For a person\" section lists what is unconfirmed. A survey that finds nothing to change meets this step. Load the model-updates skill first, and change no code in this step.",
-        "apply" => lead + "step 3 of 4, apply: every apply row of " + report + " is settled following the model-updates skill, and the report says for each row what was done or why nothing was. A row that changes what users see (a model added or removed, a price, limit, default, or thinking level) is committed on " + a.branch + " with a release-notes bullet and `make gen-docs`. A row that changes only `ACCEPTED` or `CAPS` is committed without release notes. A row that needs no change today, such as a shutdown date still ahead, is left alone. A run with no apply rows, or with nothing to commit, meets this step as it is. `git status` is clean. This step needs no decision from a person: anything that would is listed under \"For a person\" in the report and does not hold the step open.",
+        "survey" => lead + "step 2 of 4, survey: " + report + " lists every model change since " + since + " that `make model-watch ARGS='-- --since " + since + "'` reports or that a source in the model-updates skill announces, every row of the report's older models no table names section, whatever its release date, and every difference between the report's decision models section and the source page each of its rows names, whatever the date, because models.dev does not cover decision models. Each row names the provider's own page and is marked apply, due, or unconfirmed as the skill defines them, and a \"For a person\" section lists what is unconfirmed. A survey that finds nothing to change meets this step. Load the model-updates skill first, and change no code in this step.",
+        "apply" => lead + "step 3 of 4, apply: every apply row of " + report + " is settled following the model-updates skill, and the report says for each row what was done or why nothing was. A row that changes what users see (a model added or removed, a price, limit, default, or thinking level, decision models included) is committed on " + a.branch + " with a release-notes bullet and `make gen-docs`. A row that changes only `ACCEPTED` or `CAPS` is committed without release notes. A row that needs no change today, such as a shutdown date still ahead, is left alone. A run with no apply rows, or with nothing to commit, meets this step as it is. `git status` is clean. This step needs no decision from a person: anything that would is listed under \"For a person\" in the report and does not hold the step open.",
         _ => lead + "step 4 of 4, validate: either `git rev-list --count main..HEAD` prints 0, or `make lint`, `make test`, and `make gen-docs-check` all pass on a clean HEAD of " + a.branch + ". A change that cannot be made to pass is reverted with a commit and listed under \"For a person\" in " + report + ".",
     }
 }

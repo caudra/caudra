@@ -1,10 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
-use caudra_config::{
-    AgentConfig, ExecutionMode, effective_shell_execution, effective_task_execution,
-};
+use caudra_config::AgentConfig;
 use strum::{Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::{
@@ -12,8 +11,8 @@ use crate::{
     template::Vars,
     tools::{
         BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_GREP_TOOL_NAME,
-        FILE_INDEX_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, native::plan::SESSION_PLAN_LABEL,
-        profile_policy::PLAN_TOOL_NAME,
+        FILE_INDEX_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, humanize_duration,
+        native::plan::SESSION_PLAN_LABEL, profile_policy::PLAN_TOOL_NAME,
     },
 };
 
@@ -24,7 +23,7 @@ use profile::{PromptProfileLayout, SystemPromptProfile};
 const EXECUTION_HINT_OWNER: &str = "native:execution";
 const TASK_SYNC_GUIDANCE: &str = "Task calls wait for the completed result.";
 const TASK_AUTO_GUIDANCE: &str = "Task calls default to foreground execution (background: false), waiting for the completed result. Use background: true for independent work: the call returns an admission receipt and reports and final results arrive automatically.";
-const TASK_ASYNC_GUIDANCE: &str = "Task calls launch background work and return an admission receipt. Omit background or set it to true. Reports and final results arrive automatically, including after you end your turn.";
+const SHELL_DURATION_GUIDANCE: &str = "A result's status line says how long the command took once it ran for a second or more. When you run it again, set timeoutSec with headroom over that rather than matching it.";
 const ASYNC_RESULT_GUIDANCE: &str = "An admission receipt is not completion or success. Continue independent work without duplicating pending work or concurrently editing the same files. Do not poll, sleep, or repeat a launch. If only pending work remains, state what is pending and return control without claiming completion. Later results arrive at a safe boundary; evaluate them against current user instructions and verify claims before continuing.";
 const LOCAL_PLAN_WRITE_TOOLS: &[&str] = &["file_write", "file_edit", "file_apply_patch"];
 const PLAN_TOOL_GUIDANCE: &str = "Use `plan` with action `read` or `write` for the active plan; it needs no path or reference. It may already hold this session's earlier plan, so read it before revising.";
@@ -71,24 +70,24 @@ pub fn plan_mode_prompt(mode: &AgentMode, available: impl Fn(&str) -> bool) -> O
     )
 }
 
-pub fn task_execution_guidance(mode: &ExecutionMode) -> String {
-    let delivery = match mode {
-        ExecutionMode::Sync => TASK_SYNC_GUIDANCE,
-        ExecutionMode::Auto => TASK_AUTO_GUIDANCE,
-        ExecutionMode::Async => TASK_ASYNC_GUIDANCE,
-    };
-    if *mode == ExecutionMode::Sync {
-        delivery.into()
-    } else {
-        format!("{delivery}\n\n{ASYNC_RESULT_GUIDANCE}")
+pub fn task_execution_guidance(background_supported: bool) -> String {
+    match background_supported {
+        true => format!("{TASK_AUTO_GUIDANCE}\n\n{ASYNC_RESULT_GUIDANCE}"),
+        false => TASK_SYNC_GUIDANCE.into(),
     }
 }
 
-pub fn shell_execution_guidance(mode: &ExecutionMode, threshold_secs: u64) -> String {
-    match mode {
-        ExecutionMode::Sync => "Shell calls wait for termination and return the terminal result. timeoutSec is the enforced execution deadline.".into(),
-        ExecutionMode::Auto => format!("Shell delivery is selected at admission, never promoted by elapsed runtime. By default, an effective timeout at or below {threshold_secs} seconds returns the terminal result synchronously; above {threshold_secs} seconds it returns an async admission receipt and the terminal result arrives automatically. When configured duration estimates are enforced, the lesser of the estimate and execution deadline selects delivery against that threshold. The tool's default applies when timeoutSec is omitted unless an enabled duration estimate supplies a longer bounded default. Explicit timeoutSec is never changed and remains the enforced execution deadline; never extend it just to influence scheduling.\n\n{ASYNC_RESULT_GUIDANCE}"),
-        ExecutionMode::Async => format!("Shell calls return an async admission receipt and the terminal result arrives automatically. timeoutSec remains the enforced execution deadline.\n\n{ASYNC_RESULT_GUIDANCE}"),
+pub fn shell_execution_guidance(background_supported: bool, foreground_limit_secs: u64) -> String {
+    match background_supported {
+        false => format!(
+            "Shell calls wait for termination and return the terminal result. timeoutSec is the enforced execution deadline. {SHELL_DURATION_GUIDANCE}"
+        ),
+        true => {
+            let limit = humanize_duration(Duration::from_secs(foreground_limit_secs));
+            format!(
+                "A call waits for the command for up to {limit}. A command still running then moves to the background instead of stopping: the call returns a receipt with the output so far, the command keeps running until it exits or reaches timeoutSec, and its terminal result arrives automatically. timeoutSec is only the execution deadline, so set it to what the command needs. {SHELL_DURATION_GUIDANCE} Pass `background: true` to start a server, a watcher, or anything you expect to outlast {limit} in the background at once.\n\n{ASYNC_RESULT_GUIDANCE}"
+            )
+        }
     }
 }
 
@@ -100,16 +99,13 @@ pub fn execution_guidance(
     shell_exposed: bool,
 ) -> String {
     let mut fragments = Vec::new();
-    if task_exposed && let Some(mode) = effective_task_execution(config, task_background_supported)
-    {
-        fragments.push(task_execution_guidance(&mode));
+    if task_exposed {
+        fragments.push(task_execution_guidance(task_background_supported));
     }
-    if shell_exposed
-        && let Some(mode) = effective_shell_execution(config, shell_background_supported)
-    {
+    if shell_exposed {
         fragments.push(shell_execution_guidance(
-            &mode,
-            config.shell_async_threshold_secs,
+            shell_background_supported,
+            config.shell_foreground_limit_secs,
         ));
     }
     fragments.join("\n\n")
@@ -173,6 +169,15 @@ pub const WORK_NUDGE_BUILD_PROMPT: &str = include_str!("prompts/work_nudge_build
 pub const WORK_NUDGE_PLAN_PROMPT: &str = include_str!("prompts/work_nudge_plan.md");
 pub const WORK_NUDGE_REPORT_PROMPT: &str = include_str!("prompts/work_nudge_report.md");
 pub const COMPACTIONS_SLOT: &str = "{compactions}";
+/// Asks the agent waiting on a background shell, once per interval it runs,
+/// whether the wait is still worth it or the command hangs.
+pub const SHELL_WAIT_NUDGE_PROMPT: &str = include_str!("prompts/shell_wait_nudge.md");
+pub const TASK_ID_SLOT: &str = "{task_id}";
+pub const ELAPSED_SLOT: &str = "{elapsed}";
+pub const FACTS_SLOT: &str = "{facts}";
+pub const COMMAND_SLOT: &str = "{command}";
+pub const OUTPUT_SLOT: &str = "{output}";
+pub const INTERVAL_SLOT: &str = "{interval}";
 /// Two fragments rather than one with a substituted clause, because the claim
 /// that differs is the useful one: locally the scratch directory is where
 /// `TMPDIR` already points and a command falls into it by itself, and on a
@@ -197,6 +202,8 @@ pub const MEMORY_UPDATED_PROMPT: &str = include_str!("prompts/memory_updated.md"
 /// Withdraws the update once the view in the system prompt holds those entries.
 /// Shares the heading, and so the kind, with the update it supersedes.
 pub const MEMORY_REFRESHED_PROMPT: &str = include_str!("prompts/memory_refreshed.md");
+pub const MEMORY_UNAVAILABLE_PROMPT: &str = "<system-reminder>\n# Memory updated\n\nThe current system prompt has no project memory view. Earlier memory-update reminders no longer apply.\n</system-reminder>";
+pub const INSTRUCTIONS_CUSTOM_PROMPT: &str = "<system-reminder>\n# Instructions changed\n\nThis session uses a custom system prompt. Earlier instruction-file update reminders no longer apply.\n</system-reminder>";
 pub const MEMORY_UPDATED_MARKER: &str = "# Memory updated";
 /// The tool array and system prompt are fixed so the prompt stays cached, and
 /// configuration that changes afterwards arrives here as a difference from them.
@@ -929,7 +936,8 @@ mod tests {
     const PLUGIN_EFFICIENT_TOOL: &str = "plugin_tool";
     const INSTRUCTIONS: &str = "<instructions>project rules</instructions>";
     const MEMORY_VIEW: &str = "# Memory\n\n<memory>\n0+1|note a.md\n</memory>\n";
-    const EXECUTION_TEST_THRESHOLD: u64 = 937;
+    const EXECUTION_TEST_LIMIT_SECS: u64 = 937;
+    const EXECUTION_TEST_LIMIT: &str = "15m37s";
     const CUSTOM_EXECUTION_INSTRUCTION: &str =
         "User-authored background and foreground instructions remain intact.";
     const ACTIVE_PLAN: &str = "active-plan";
@@ -1031,22 +1039,15 @@ mod tests {
         assert!(plan_mode_prompt(&mode, |_| true).is_none());
     }
 
-    #[test_case(ExecutionMode::Sync)]
-    #[test_case(ExecutionMode::Auto)]
-    #[test_case(ExecutionMode::Async)]
-    fn composed_execution_guidance_respects_independent_modes(task_mode: ExecutionMode) {
-        for shell_mode in [
-            ExecutionMode::Sync,
-            ExecutionMode::Auto,
-            ExecutionMode::Async,
-        ] {
-            let config = AgentConfig {
-                task_execution: task_mode.clone(),
-                shell_execution: shell_mode.clone(),
-                shell_async_threshold_secs: EXECUTION_TEST_THRESHOLD,
-                ..AgentConfig::default()
-            };
-            let guidance = execution_guidance(&config, true, true, true, true);
+    #[test_case(false; "task_waits")]
+    #[test_case(true; "task_may_background")]
+    fn composed_execution_guidance_respects_independent_support(task_supported: bool) {
+        let config = AgentConfig {
+            shell_foreground_limit_secs: EXECUTION_TEST_LIMIT_SECS,
+            ..AgentConfig::default()
+        };
+        for shell_supported in [false, true] {
+            let guidance = execution_guidance(&config, task_supported, shell_supported, true, true);
             let slots = ResolvedSlots::default().with_execution_guidance(&guidance);
             for prompt in [PromptId::System, PromptId::Research, PromptId::General] {
                 let rendered = if prompt == PromptId::System {
@@ -1054,22 +1055,14 @@ mod tests {
                 } else {
                     assemble_task(prompt, &slots, "", None)
                 };
-                assert!(rendered.contains(&task_execution_guidance(&task_mode)));
+                assert!(rendered.contains(&task_execution_guidance(task_supported)));
                 assert!(rendered.contains(&shell_execution_guidance(
-                    &shell_mode,
-                    EXECUTION_TEST_THRESHOLD
+                    shell_supported,
+                    EXECUTION_TEST_LIMIT_SECS
                 )));
-                assert_eq!(
-                    rendered.contains(&EXECUTION_TEST_THRESHOLD.to_string()),
-                    shell_mode == ExecutionMode::Auto
-                );
-                if task_mode == ExecutionMode::Sync && shell_mode == ExecutionMode::Sync {
+                assert_eq!(rendered.contains(EXECUTION_TEST_LIMIT), shell_supported);
+                if !task_supported && !shell_supported {
                     for forbidden in ["background", "async", "receipt", "promote"] {
-                        assert!(!rendered.contains(forbidden), "{forbidden}: {rendered}");
-                    }
-                }
-                if task_mode == ExecutionMode::Async && shell_mode == ExecutionMode::Async {
-                    for forbidden in ["foreground", "synchronous", "background: false", "promote"] {
                         assert!(!rendered.contains(forbidden), "{forbidden}: {rendered}");
                     }
                 }
@@ -1082,16 +1075,18 @@ mod tests {
     #[test_case(false, true; "shell_only_child")]
     #[test_case(true, true; "both_tools")]
     fn execution_guidance_only_exposes_supported_tools(task_exposed: bool, shell_exposed: bool) {
-        let mut config = AgentConfig::default();
-        let guidance = execution_guidance(&config, false, false, task_exposed, shell_exposed);
+        let guidance = execution_guidance(
+            &AgentConfig::default(),
+            false,
+            false,
+            task_exposed,
+            shell_exposed,
+        );
         assert_eq!(guidance.contains("Task calls"), task_exposed);
         assert_eq!(guidance.contains("Shell calls"), shell_exposed);
         for forbidden in ["background", "async", "receipt", "promote"] {
             assert!(!guidance.contains(forbidden));
         }
-        config.task_execution = ExecutionMode::Async;
-        config.shell_execution = ExecutionMode::Async;
-        assert!(execution_guidance(&config, false, false, task_exposed, shell_exposed).is_empty());
     }
 
     #[test_case(PromptId::System)]
@@ -1099,13 +1094,11 @@ mod tests {
     #[test_case(PromptId::General)]
     fn execution_guidance_refresh_preserves_custom_instructions(prompt: PromptId) {
         let base = slots(prompt, &[(Slot::ToolUsage, CUSTOM_EXECUTION_INSTRUCTION)]);
-        let configured =
-            base.with_execution_guidance(&task_execution_guidance(&ExecutionMode::Async));
-        let refreshed =
-            configured.with_execution_guidance(&task_execution_guidance(&ExecutionMode::Sync));
+        let configured = base.with_execution_guidance(&task_execution_guidance(true));
+        let refreshed = configured.with_execution_guidance(&task_execution_guidance(false));
         let rendered = assemble(prompt, &refreshed, "");
         assert!(rendered.contains(CUSTOM_EXECUTION_INSTRUCTION));
-        assert!(!rendered.contains(TASK_ASYNC_GUIDANCE));
+        assert!(!rendered.contains(TASK_AUTO_GUIDANCE));
         assert_eq!(rendered.matches(TASK_SYNC_GUIDANCE).count(), 1);
         assert_eq!(
             assemble(prompt, &refreshed.with_execution_guidance(""), ""),

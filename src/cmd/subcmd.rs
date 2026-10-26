@@ -12,7 +12,9 @@ use caudra_agent::decisions::{remove_decision_endpoint, save_decision_endpoint};
 use caudra_agent::mcp::{McpSession, config as mcp_config, oauth as mcp_oauth};
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::template::{self, Vars};
-use caudra_agent::tools::native::skill::{self, SkillDirCandidate, SkillInventoryEntry};
+use caudra_agent::tools::native::skill::{
+    self, SkillDirCandidate, SkillInventoryEntry, SkillServe,
+};
 use caudra_agent::tools::profile_policy::{CEILING_DISABLED, LEGACY_LOADING, registered_decision};
 use caudra_agent::tools::registry::ToolDefinitions;
 use caudra_agent::tools::{
@@ -1820,7 +1822,11 @@ pub fn skills(cli: &Cli, name: Option<&str>, names: bool, json: bool, dirs: bool
         .context("load builtin plugins")?;
 
     if let Some(name) = name {
-        match skill::load(reg, name) {
+        let serve = SkillServe {
+            model_policy: Arc::new(config.provider.model_policy.clone()),
+            task_model_choice: config.agent.task_model_choice,
+        };
+        match skill::load(reg, name, &serve) {
             Ok(body) => println!("{body}"),
             Err(message) => {
                 bail!(message);
@@ -2109,7 +2115,7 @@ mod auth_tests {
     };
     use caudra_agent::tools::report::{REASON_CODE_MODULE, REASON_CONFIG};
     use caudra_agent::tools::{AUTOMATION_TOOL_NAME, cli_tool_ctx};
-    use caudra_config::{Effect, ExecutionMode, Feature, FeatureFlags, PermissionRule, RawConfig};
+    use caudra_config::{Effect, Feature, FeatureFlags, PermissionRule, RawConfig};
     use caudra_workcell::WorkcellHost;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -2118,8 +2124,8 @@ mod auth_tests {
     const TYPESAFE: &str = "typesafe";
     const TUNNEL: &str = "tunnel";
     const TUNNEL_BASE_URL: &str = "http://100.64.0.2:8080/v1";
-    const TUNNEL_MODEL: &str = "systemone-decision-v7";
-    const TUNNEL_LABEL: &str = "openai · systemone-decision-v7";
+    const TUNNEL_MODEL: &str = "decision-1";
+    const TUNNEL_LABEL: &str = "openai · decision-1";
     const MASKED_KEY: &str = "sk-1...cdef";
     const KEY_VARIABLE: &str = "TYPESAFE_API_KEY";
     const MENU: LoginMenu = LoginMenu {
@@ -2636,10 +2642,7 @@ Title     default       provider/title\n"
     fn inspection_shapes_execution_for_profile_tools() {
         let registry = ToolRegistry::new();
         caudra_agent::tools::native::register(&registry, FeatureFlags::default()).unwrap();
-        let config = AgentConfig {
-            task_execution: ExecutionMode::Sync,
-            ..AgentConfig::default()
-        };
+        let config = AgentConfig::default();
         let policy: ProfileToolPolicy = serde_json::from_value(serde_json::json!({
             "default": "disabled", "overrides": {INSPECTION_TASK: "eager"}
         }))
@@ -2665,10 +2668,9 @@ Title     default       provider/title\n"
             .iter()
             .find(|tool| tool["name"] == INSPECTION_TASK)
             .unwrap();
-        assert!(
-            task["input_schema"]["properties"]
-                .get("background")
-                .is_none()
+        assert_eq!(
+            task["input_schema"]["properties"]["background"]["default"],
+            false
         );
     }
 

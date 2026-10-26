@@ -5,6 +5,7 @@ mod decisions;
 mod logs;
 mod message;
 mod permissions;
+mod restart;
 mod sandbox;
 mod sandbox_transfer;
 mod serve;
@@ -43,6 +44,8 @@ use crate::cli::{
 use crate::docs;
 use crate::startup::Startup;
 use crate::update;
+
+pub use restart::{Finish, restart};
 
 /// The three names Workcell's shell forwards from this process into every
 /// command it runs. Windows reads the last two, Unix the first.
@@ -411,7 +414,7 @@ fn configure_native_tools(config: &Config) {
     if agent.builtin_skills.docs {
         install_builtin_skill(docs::skill());
     }
-    caudra_agent::pstack::install(agent.builtin_skills.pstack);
+    caudra_agent::skill_pack::install_all(&agent.builtin_skills.packs());
     if let Some(skill) = caudra_terminal_host::detect().and_then(|host| host.skill()) {
         install_builtin_skill(host_skill(skill));
     }
@@ -470,9 +473,6 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
     if !cli.automations.is_empty() {
         features.require(Feature::Automations)?;
     }
-    if cli.autopilot {
-        features.require(Feature::Autopilot)?;
-    }
     match &cli.command {
         Some(
             Command::Sandbox { .. }
@@ -518,7 +518,7 @@ pub fn dispatch(
     mut cli: Cli,
     startup: Result<Startup, ConfigFileError>,
     held: &mut HeldToExit,
-) -> Result<ExitCode> {
+) -> Result<Finish> {
     caudra_storage::paths::check_namespace_override()?;
     cli.startup = match startup {
         Ok(startup) => startup,
@@ -566,7 +566,7 @@ pub fn dispatch(
         Some(Command::Decisions { action }) => {
             decisions::run(action, &cli)?;
         }
-        Some(Command::Message { action }) => return message::run(action, &cli),
+        Some(Command::Message { action }) => return message::run(action, &cli).map(Finish::Exit),
         Some(Command::Auth { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {
@@ -667,13 +667,13 @@ pub fn dispatch(
         Some(Command::Serve {
             action: Some(ServeAction::Pair),
             ..
-        }) => return serve::pair(),
+        }) => return serve::pair().map(Finish::Exit),
         Some(Command::Serve {
             action: None,
             port,
             bind,
             replace,
-        }) => return serve::run(port, bind, replace, &cli, held),
+        }) => return serve::run(port, bind, replace, &cli, held).map(Finish::Exit),
         Some(Command::Tools {
             enabled_only,
             json,
@@ -690,7 +690,7 @@ pub fn dispatch(
         }) => {
             subcmd::skills(&cli, name.as_deref(), names, json, dirs)?;
         }
-        Some(Command::Config { action }) => return config::run(action),
+        Some(Command::Config { action }) => return config::run(action).map(Finish::Exit),
         Some(Command::Logs {
             follow,
             level,
@@ -728,7 +728,7 @@ pub fn dispatch(
         }
         None => return tui::run(cli, tightened),
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(ExitCode::SUCCESS.into())
 }
 
 #[cfg(test)]
@@ -755,7 +755,6 @@ mod tests {
     const MESSAGING_TOPIC: &str = "ci.**";
     const MESSAGING_GROUP: &str = "reviewers";
     const AUTOMATION_ARMING: &str = r#"goal-chain={"goals":["The login tests pass"]}"#;
-    const AUTOPILOT_FLAG: &str = "--autopilot";
     const GLOBAL_TOML: &str = "config/caudra.toml";
     const GLOBAL_LUA: &str = "config/init.lua";
     const PROJECT_TOML: &str = "project/.caudra/caudra.toml";
@@ -926,25 +925,6 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::Automations)
-        );
-    }
-
-    #[test_case(&[], FeatureFlags::NONE, false; "experiment_off")]
-    #[test_case(&["--print"], FeatureFlags::NONE, false; "print_experiment_off")]
-    #[test_case(&[], FeatureFlags::NONE.with(Feature::Autopilot), true; "experiment_on")]
-    #[test_case(&["--print"], FeatureFlags::NONE.with(Feature::Autopilot), true; "print_experiment_on")]
-    fn autopilot_flag_requires_the_experiment(
-        flags: &[&str],
-        features: FeatureFlags,
-        allowed: bool,
-    ) {
-        let mut cli = Cli::parse_from(["caudra", AUTOPILOT_FLAG].iter().chain(flags));
-        cli.startup.features = features;
-        assert_eq!(
-            require_requested_features(&cli)
-                .err()
-                .map(|FeatureDisabled(feature)| feature),
-            (!allowed).then_some(Feature::Autopilot)
         );
     }
 

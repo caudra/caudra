@@ -122,14 +122,69 @@ The skill uses addresses the way `caudra-docs` does:
 
 | Load | You get |
 |---|---|
-| `pstack` | the index: every skill with its summary, and the model roles in force |
+| `pstack` | the index: every skill with its summary, and the Model roles table |
 | `pstack/poteto-mode` | one skill |
 | `pstack/poteto-mode/playbooks/bug-fix.md` | a file inside a skill |
 | `pstack?flaky test` | the 8 best pages that contain every word, ranked like a `caudra-docs` search, each with its address and a snippet |
 
 Upstream wrote the skills for Cursor. Caudra ships them translated: the pages name Caudra's tools, paths, models and commands, so the agent follows them as written. Pages that need an automation say how to arm it and with which args, such as `pstack-watch-pr`, which watches a pull request and messages the session when its checks or reviews change. There is nothing to write or trust: you arm the bundled script in `/automations`. A user or project script of the same name replaces it.
 
-`setup-pstack` picks a model for each role pstack's skills name and writes them to `~/.config/caudra/pstack/models.md`. The index reads that file each time it loads, so a change applies at once.
+#### Model roles
+
+The pages never name a model. They name six kinds of work, and every page that starts tasks ends with a **Model roles** table that gives each kind's `model` and `thinking` for the `task` call:
+
+| Kind | Used for | Unless you set it |
+|---|---|---|
+| Code | code-writing delegates, explorers, investigators | `inherit`: the profile's `subagent_model`, else the Subagent [model job](/docs/providers/#model-jobs) |
+| Hardest | the hardest changes | your newest Best-lane favorite, else a provider flagship |
+| Judgment | prose, judgment, explainers, synthesizers | your newest Best-lane favorite, else a provider flagship |
+| Verify | verification lanes | `inherit` |
+| Panel | a diverse panel, one task per seat, such as arena runners and interrogate reviewers | two Best-lane favorites on different providers |
+| Cross-judge pool | the model that judges an arena, on a provider other than the session's when it can | the Panel's models |
+
+The lane is the one `caudra models` and the `# Model favorites` reminder show. A provider flagship is the Best-lane model Caudra starts on for a provider you are signed in to, such as `claude-opus-5-5` for Anthropic and `gpt-6-astra` for OpenAI, never a pricier model beside it such as Fable. Caudra checks Anthropic, OpenAI, xAI, Copilot, Copilot Enterprise, Z.AI, Synthetic and DeepSeek, in that order, and Hardest and Judgment take the first flagship. Short of Best-lane favorites on two providers, the Panel fills its second seat from your other favorites, then from the flagships on another provider. With every candidate on one provider, the table repeats one model and says the panel is not diverse. With no favorites and none of those providers signed in, every kind is `inherit`. Each value gets the default effort, `xhigh` unless you change it, lowered to the highest level the model supports.
+
+Open `/settings` and its **pstack** tab, the last one, shown while pstack is on, to choose a kind's model. `Enter` opens the model list with `inherit` and your favorites first, `t` changes a row's thinking level, and `R` returns the kind to automatic. On the Effort row, `Enter` steps the default effort and `R` restores `xhigh`. A Panel or Cross-judge pool has a line per seat, `+ add seat` adds one, and `d` removes one. The choices are saved globally with your model jobs and apply the next time a page loads, in every session, including `--print` and ACP. A saved model you can no longer use, because it is unstarred and Caudra cannot resolve it or `allowed_models` rules it out, is replaced by the automatic choice, and the table says so. With `agent.task_model_choice = false`, `task` has no `model` or `thinking`, so every kind runs as `inherit`.
+
+### mattpocock
+
+It is off by default. [mattpocock](https://github.com/mattpocock/skills) is Matt Pocock's set of small engineering disciplines, bundled under its MIT license. Caudra ships 16 of them, the ones that work in any repository. `mattpocock = true` adds two things:
+
+- The `mattpocock` skill, one line in the `skill` tool's list. Its description names the work that makes the agent reach for it, such as test-first building or a hard bug.
+- A `/mattpocock:<name>` command for every skill. `/mattpocock:grill-me the cache rewrite` tells the agent to load `mattpocock/grill-me` and follow it for that request.
+
+| Who starts it | Skills |
+|---|---|
+| The agent, when the work calls for it, or you | `grilling`, `domain-modeling`, `codebase-design`, `tdd`, `diagnosing-bugs`, `code-review`, `pr`, `writing-for-agents` |
+| Only you, with its command | `grill-me`, `grill-with-docs`, `improve-codebase-architecture`, `to-spec`, `to-tickets`, `to-questionnaire`, `handoff`, `retro` |
+
+The index splits the skills the same way, and the agent runs a skill from the second row only when you send its command or ask for it by name. Addresses work as they do for pstack: `mattpocock`, `mattpocock/tdd`, `mattpocock/tdd/mocking.md` and `mattpocock?seam`.
+
+Upstream wrote the skills for Claude Code. Caudra translates them and adapts a few to how it works:
+
+- Grilling asks each round through the `question` tool, with the recommended answer first and room to type your own. If the tool or its answer channel is unavailable, the agent asks in numbered plain text instead. Deferred or skipped questions stay unresolved while independent investigation can continue.
+- `tdd` adds a refactor step after each test turns green.
+- `improve-codebase-architecture` writes its report as Markdown with Mermaid diagrams, and as HTML only when you ask.
+- In Plan mode, document drafts preserve the existing session plan. A handoff stays in the reply by default. Writing files or publishing issues needs authorized Build-mode work, and no skill commits or pushes on its own.
+- `code-review` distinguishes committed changes from staged, unstaged and untracked work, and can use the session plan as its spec. Its Standards and Spec reviews stay separate.
+- Handoffs, retrospectives, specs and tickets recover missing decisions from session history when needed. A handoff distinguishes running work from verified results, and a retrospective recommends where reusable knowledge belongs without writing it automatically.
+- Upstream's setup skill is replaced by one page that follows your chosen tracker and available MCP or CLI connection. A git remote is only a hint to confirm. Local Markdown under `.scratch/` is an alternative, not a silent substitute for publishing to a tracker.
+
+#### mattpocock and pstack
+
+Both packs can be on at once, and each keeps its own commands, so `/pstack:tdd` and `/mattpocock:tdd` sit side by side. pstack is one opinionated way of working, with orchestration, playbooks and model roles. mattpocock is a set of disciplines you pick one at a time.
+
+| Work | pstack | mattpocock |
+|---|---|---|
+| Tests | `tdd` writes tests first only when you ask, and may skip tests that are impractical | `tdd` agrees the seams up front and builds in vertical slices |
+| Bugs | the bug-fix playbook, alongside Caudra's `/root-cause` | `diagnosing-bugs`: a feedback loop first, then minimise, hypothesise and instrument |
+| Review | `interrogate` reviews adversarially across several models | `code-review` checks the change against standards and against the spec in parallel |
+| Architecture | `architect` designs and builds alternatives, and `how` explains existing code | `improve-codebase-architecture` surveys where modules could be deeper |
+| Interviews and specs | `in-your-own-words` restates what you asked for | grilling, domain modeling with a glossary and ADRs, specs, tickets and questionnaires |
+| Handing over | `ketchup` summarises live state, beside Caudra's `/btw`, `/catchup` and `/fork` | `handoff` writes a document another session or person can pick up |
+| Retrospective | `reflect` turns lessons into skill edits, beside Caudra's `/learn` | `retro` improves the agent's environment |
+
+The `pr` skill's Summary section comes from [Dex Horthy](https://github.com/dexhorthy)'s `show-me` skill, credited in `mattpocock/pr/CREDITS.md`.
 
 Each builtin has a switch under `plugins.skill`:
 
@@ -138,9 +193,10 @@ Each builtin has a switch under `plugins.skill`:
 [plugins.skill]
 automation_dev = true
 docs = false
+mattpocock = true
 plugin_dev = true
 pstack = true
 workflow_dev = false
 ```
 
-`automation_dev`, `plugin_dev` and `workflow_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls. While the terminal UI runs, switching `pstack` applies as soon as you save the file.
+`automation_dev`, `plugin_dev` and `workflow_dev` have no effect while their experimental feature is off. `docs = false` removes the skill only, and `/docs` keeps working. `pstack = false` removes the skill, its commands, its profiles and its `code` calls, and `mattpocock = false` removes its skill and commands. While the terminal UI runs, switching `pstack` or `mattpocock` applies as soon as you save the file.

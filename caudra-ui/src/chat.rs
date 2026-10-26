@@ -10,7 +10,7 @@ use std::time::Duration;
 use crossterm::event::MouseEvent;
 
 use crate::app::tasks::{TaskOutcome, TaskStatus};
-use crate::components::card_decisions::{CardDecision, DecisionState};
+use crate::components::card_decisions::{self, CardDecision, DecisionState, DecisionSubject};
 use crate::components::commit_popup::CommitIndex;
 use crate::components::messages::{MessageActionTarget, MessageDetails, MessagesPanel};
 use crate::components::prompt_progress::PromptProgress;
@@ -24,8 +24,8 @@ use crate::inline_image::ImageRef;
 use crate::markdown::truncate_output;
 
 use crate::selection::Selection;
-use caudra_agent::background::BackgroundTasks;
-use caudra_agent::decisions::{DecisionFeature, DecisionNote, NoteAnchor, PendingDecision};
+use caudra_agent::background::TaskSnapshot;
+use caudra_agent::decisions::{DecisionFeature, DecisionNote, PendingDecision, ScreeningVerdict};
 use caudra_agent::permissions::PermissionRequest;
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::question::asked_questions;
@@ -60,6 +60,7 @@ use crate::repaint::{Cadence, Dirty};
 pub(crate) const DONE_TEXT: &str = "Done!";
 pub(crate) const ERROR_TEXT: &str = "Error";
 pub(crate) const CANCELLED_TEXT: &str = "Cancelled";
+pub(crate) const INTERRUPTED_TEXT: &str = "Interrupted";
 /// The seam a summary replaced turns at. Progress belongs to the status bar's
 /// spinner, so the transcript card marks the border instead of announcing work.
 const COMPACTION_BORDER_TEXT: &str =
@@ -109,6 +110,10 @@ pub struct Chat {
     pending_turn_usage: Option<String>,
     messages_panel: MessagesPanel,
     todos: Vec<TodoItem>,
+    /// The list a still-streaming `todo_write` has written so far, under its
+    /// call id. It stands in for [`Self::todos`] until that call finishes,
+    /// and is dropped unread when it fails or its run ends without it.
+    live_todos: Option<(String, Vec<TodoItem>)>,
     /// The ending and the index of the bubble announcing it, so a later, better
     /// informed outcome can fix that bubble instead of appending a second one.
     finish: Option<(TaskOutcome, usize)>,
@@ -159,6 +164,7 @@ impl Chat {
             stall_pending: false,
             messages_panel: MessagesPanel::new(ui_config, lua_event_handle),
             todos: Vec::new(),
+            live_todos: None,
             finish: None,
             task_id: None,
             parent_tool_use_id: None,
@@ -273,9 +279,16 @@ impl Chat {
                 size,
                 body,
                 roster,
+                todos,
+                patch,
                 complete,
                 ..
             } => {
+                if let Some(items) = &todos {
+                    self.live_todos = Some((id.clone(), items.clone()));
+                }
+                self.messages_panel.tool_input_todos(&id, todos);
+                self.messages_panel.tool_input_patch(&id, patch);
                 self.messages_panel.tool_input_roster(&id, roster);
                 self.messages_panel.tool_input_preview(&id, preview, size);
                 self.messages_panel.tool_input_body(&id, body);
@@ -298,6 +311,9 @@ impl Chat {
                 self.messages_panel.code_progress(&e.id, e.index, e.call);
             }
             AgentEvent::ToolDone(mut e) => {
+                if self.live_todos.as_ref().is_some_and(|(id, _)| *id == e.id) {
+                    self.live_todos = None;
+                }
                 if let ToolOutput::TodoList(items) = &e.output {
                     self.todos.clone_from(items);
                 }
@@ -381,28 +397,25 @@ impl Chat {
                 return ChatEventResult::QueueBatchConsumed { items };
             }
             AgentEvent::QueueDrained
+            | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::MemoryChanged
             | AgentEvent::QuestionClosed
             | AgentEvent::MessageStarted { .. }
             | AgentEvent::SubagentFinished { .. }
             | AgentEvent::Autopilot(_) => {}
-            AgentEvent::Decision(note) => {
-                if self.show_decisions {
-                    self.place_decision(*note);
-                }
-            }
+            AgentEvent::Decision(note) => match self.show_decisions {
+                true => self.place_decision(*note),
+                false => self
+                    .messages_panel
+                    .settle_decision(&(&note.anchor).into(), &note.feature),
+            },
             AgentEvent::DecisionPending(pending) => {
                 if self.show_decisions {
                     self.wait_on_decision(*pending);
                 }
             }
-            AgentEvent::DecisionSettled(pending) => {
-                if let NoteAnchor::Tool(call_id) = &pending.anchor {
-                    self.messages_panel
-                        .settle_decision(call_id, &pending.feature);
-                }
-            }
+            AgentEvent::DecisionSettled(pending) => self.end_decision_wait(*pending),
             AgentEvent::StreamReset
             | AgentEvent::AccountRouted { .. }
             | AgentEvent::AccountExhausted(_)
@@ -414,10 +427,12 @@ impl Chat {
                 unreachable!("handled before handle_event")
             }
             AgentEvent::Done { .. } => {
+                self.live_todos = None;
                 self.messages_panel.flush();
                 return ChatEventResult::Done;
             }
             AgentEvent::Error { message } => {
+                self.live_todos = None;
                 self.messages_panel.flush();
                 return ChatEventResult::Error(message);
             }
@@ -559,39 +574,75 @@ impl Chat {
         self.messages_panel.push(plan_message(plan));
     }
 
-    /// A call's decision goes on the call's card, settling the wait it
-    /// answers. Anything else, including a call whose card this chat does not
-    /// hold, is a row that follows the transcript.
+    /// A decision goes on the row it belongs to, settling the wait it
+    /// answers: a call's on the call's card, a turn's on the row the
+    /// transcript ended on when it was asked. With no such row, as for a call
+    /// whose card this chat does not hold, it is a row of its own that
+    /// follows the transcript.
     fn place_decision(&mut self, note: DecisionNote) {
-        if let NoteAnchor::Tool(id) = &note.anchor
-            && self.messages_panel.attach_decision(CardDecision::settled(
-                id.clone(),
+        let subject = DecisionSubject::from(&note.anchor);
+        if subject == DecisionSubject::Turn {
+            self.messages_panel.flush();
+        }
+        if self.messages_panel.attach_decision(
+            CardDecision::settled(
+                subject,
                 note.feature.clone(),
                 note.outcome,
                 &note.summary,
                 &note.details,
-            ))
-        {
+            )
+            .screened(note.screening),
+        ) {
             return;
         }
         self.messages_panel.flush();
         self.messages_panel.push(DisplayMessage::decision(
             note.feature.label(),
             note.outcome,
+            None,
             &note.summary,
             &note.details,
         ));
     }
 
-    /// A wait shows on the card of the call it is about, and nowhere else.
+    /// A wait shows as a chip on the row its answer will go on, and nowhere
+    /// when there is no such row.
     fn wait_on_decision(&mut self, pending: PendingDecision) {
-        if let NoteAnchor::Tool(call_id) = pending.anchor {
-            self.messages_panel.attach_decision(CardDecision {
-                call_id,
-                feature: pending.feature,
-                state: DecisionState::Pending,
-            });
+        let subject = DecisionSubject::from(&pending.anchor);
+        if subject == DecisionSubject::Turn {
+            self.messages_panel.flush();
         }
+        self.messages_panel.attach_decision(
+            CardDecision::pending(subject, pending.feature).in_phase(pending.phase),
+        );
+    }
+
+    /// The engine answered with nothing to do. A call's own wait goes off its
+    /// card; any other stays on its row as a quiet chip that keeps what came
+    /// closest, or, when the feature had nothing to ask, why.
+    fn end_decision_wait(&mut self, pending: PendingDecision) {
+        let subject = DecisionSubject::from(&pending.anchor);
+        if !card_decisions::keeps_quiet(&subject, &pending.feature) {
+            self.messages_panel
+                .settle_decision(&subject, &pending.feature);
+            return;
+        }
+        if subject == DecisionSubject::Turn {
+            self.messages_panel.flush();
+        }
+        self.messages_panel.quiet_decision(
+            &subject,
+            &pending.feature,
+            pending.cause,
+            &pending.details,
+        );
+    }
+
+    /// Opens or closes the details of the decisions whose chips are under the
+    /// pointer, on a text row or a card's header.
+    pub fn toggle_decisions_at(&mut self, column: u16, row: u16, area: Rect) -> bool {
+        self.messages_panel.toggle_decisions_at(column, row, area)
     }
 
     /// Offers the wheel to an armed scroll card under the pointer first,
@@ -900,6 +951,7 @@ impl Chat {
 
     pub fn stream_reset(&mut self) {
         self.retry = None;
+        self.live_todos = None;
         self.messages_panel.stream_reset();
     }
 
@@ -908,14 +960,23 @@ impl Chat {
     }
 
     pub fn cancel_in_progress(&mut self) {
+        self.live_todos = None;
         self.messages_panel.cancel_in_progress();
     }
 
     pub fn fail_in_progress_with_message(&mut self, message: String) {
+        self.live_todos = None;
         self.messages_panel.fail_in_progress_with_message(message);
     }
 
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
+        if self
+            .live_todos
+            .as_ref()
+            .is_some_and(|(id, _)| !excluded.contains(id))
+        {
+            self.live_todos = None;
+        }
         self.messages_panel
             .fail_in_progress_except(message, excluded);
     }
@@ -1019,7 +1080,11 @@ impl Chat {
         self.messages_panel.task_card_update(card)
     }
 
-    pub(crate) fn reconcile_task_cards(&mut self, runtime: &BackgroundTasks) -> bool {
+    pub(crate) fn has_task_card(&self, card: &TaskCard) -> bool {
+        self.messages_panel.has_task_card(card)
+    }
+
+    pub(crate) fn reconcile_task_cards(&mut self, runtime: &TaskSnapshot) -> bool {
         self.messages_panel.reconcile_task_cards(runtime)
     }
 
@@ -1051,6 +1116,7 @@ impl Chat {
     }
 
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
+        self.live_todos = None;
         self.todos = msgs
             .iter()
             .rev()
@@ -1062,8 +1128,23 @@ impl Chat {
         self.messages_panel.load_messages(msgs);
     }
 
+    /// The list the todo panel shows: the one being written while a call
+    /// streams it, the last one a call stored otherwise.
     pub(crate) fn todos(&self) -> &[TodoItem] {
-        &self.todos
+        self.live_todos
+            .as_ref()
+            .map_or(&self.todos, |(_, items)| items)
+    }
+
+    /// Whether `event` can change what [`Self::todos`] returns.
+    pub(crate) fn touches_todos(event: &AgentEvent) -> bool {
+        matches!(
+            event,
+            AgentEvent::ToolInputDelta { todos: Some(_), .. }
+                | AgentEvent::ToolDone(_)
+                | AgentEvent::Done { .. }
+                | AgentEvent::Error { .. }
+        )
     }
 
     pub fn bind_sources(&mut self, messages: &[DisplayMessage]) {
@@ -1247,22 +1328,24 @@ pub fn history_to_display(
         tool_output_lines,
         show_reminders,
         Vec::new(),
+        Vec::new(),
     )
 }
 
-/// Stored decisions split the way a live chat draws them: rows for
-/// [`interleaved_history_to_display`] to place, and the decisions that go on
-/// a call's card.
+/// Stored decisions split the way a live chat draws them: rows and turns'
+/// decisions for [`interleaved_history_to_display`] to place, and the
+/// decisions that go on a call's card.
 pub(crate) struct RestoredDecisions {
     pub(crate) rows: Vec<(usize, DisplayMessage)>,
+    pub(crate) turns: Vec<(usize, CardDecision)>,
     pub(crate) cards: Vec<CardDecision>,
 }
 
-/// A turn's row goes before the item it was made at. A call's decision goes
-/// on the call's card; one whose feature this build does not know cannot say
-/// what its chip is, so it keeps a row right after the item that made the
-/// call, titled by its stored name. A decision whose call `items` no longer
-/// holds is dropped.
+/// A turn's decision goes on the row drawn last before the item it was made
+/// at. A call's goes on the call's card. One whose feature this build does
+/// not know cannot say what its chip is, so it keeps a row, a turn's before
+/// that item and a call's right after the item that made the call, titled by
+/// its stored name. A decision whose call `items` no longer holds is dropped.
 pub(crate) fn decision_inserts<'a>(
     items: &[HistoryItem],
     stored: impl IntoIterator<Item = &'a StoredEngineDecision>,
@@ -1275,23 +1358,35 @@ pub(crate) fn decision_inserts<'a>(
     }
     let mut restored = RestoredDecisions {
         rows: Vec::new(),
+        turns: Vec::new(),
         cards: Vec::new(),
     };
     for row in stored {
         let feature = DecisionFeature::from_name(&row.feature);
+        let settled = |subject, feature| {
+            CardDecision::settled(
+                subject,
+                feature,
+                row.outcome.into(),
+                &row.summary,
+                &row.details,
+            )
+            .screened(row.screening.as_deref().and_then(ScreeningVerdict::parse))
+        };
         match (&row.anchor, feature) {
-            (StoredDecisionAnchor::History(len), _) => {
+            (StoredDecisionAnchor::History(len), Some(feature)) => {
+                restored
+                    .turns
+                    .push((*len, settled(DecisionSubject::Turn, feature)));
+            }
+            (StoredDecisionAnchor::History(len), None) => {
                 restored.rows.push((*len, stored_decision_row(row)));
             }
             (StoredDecisionAnchor::Tool(id), Some(feature)) => {
                 if after_call(&after_calls, id).is_some() {
-                    restored.cards.push(CardDecision::settled(
-                        id.clone(),
-                        feature,
-                        row.outcome.into(),
-                        &row.summary,
-                        &row.details,
-                    ));
+                    restored
+                        .cards
+                        .push(settled(DecisionSubject::Call(id.clone()), feature));
                 }
             }
             (StoredDecisionAnchor::Tool(id), None) => {
@@ -1308,7 +1403,10 @@ pub(crate) fn decision_inserts<'a>(
 /// child's on its batch's card.
 pub(crate) fn attach_card_decisions(display: &mut [DisplayMessage], cards: Vec<CardDecision>) {
     for decision in cards {
-        let mut call_id = decision.call_id.as_str();
+        let DecisionSubject::Call(call_id) = &decision.subject else {
+            continue;
+        };
+        let mut call_id = call_id.as_str();
         let card = loop {
             if let Some(card) = display
                 .iter()
@@ -1341,22 +1439,32 @@ fn after_call(after_calls: &HashMap<&str, usize>, mut call_id: &str) -> Option<u
 fn stored_decision_row(row: &StoredEngineDecision) -> DisplayMessage {
     let feature = DecisionFeature::from_name(&row.feature)
         .map_or(row.feature.as_str(), |feature| feature.label());
-    DisplayMessage::decision(feature, row.outcome.into(), &row.summary, &row.details)
+    DisplayMessage::decision(
+        feature,
+        row.outcome.into(),
+        None,
+        &row.summary,
+        &row.details,
+    )
 }
 
 /// [`history_to_display`] with rows kept outside the history, each placed
 /// after the first `n` items where `n` is the position it comes with. Rows
 /// sharing a position keep their order, and a position past the end lands
-/// after everything.
+/// after everything. Each of a turn's `decisions` goes on the last row that
+/// can carry it once its position is reached, after the rows placed there.
 pub fn interleaved_history_to_display(
     items: &[HistoryItem],
     tool_outputs: &HashMap<String, Arc<ToolOutput>>,
     tool_output_lines: &ToolOutputLines,
     show_reminders: bool,
     mut inserts: Vec<(usize, DisplayMessage)>,
+    mut decisions: Vec<(usize, CardDecision)>,
 ) -> (Vec<DisplayMessage>, Vec<caudra_lua::RestoreItem>) {
     inserts.sort_by_key(|(position, _)| *position);
     let mut inserts = inserts.into_iter().peekable();
+    decisions.sort_by_key(|(position, _)| *position);
+    let mut decisions = decisions.into_iter().peekable();
     let results = build_tool_results_map(items);
     let mut group_images: HashMap<CaudraId, Vec<ImageSource>> = HashMap::new();
     for item in items {
@@ -1376,6 +1484,9 @@ pub fn interleaved_history_to_display(
     for (index, item) in items.iter().enumerate() {
         while let Some((_, row)) = inserts.next_if(|(position, _)| *position <= index) {
             display.push(row);
+        }
+        while let Some((_, decision)) = decisions.next_if(|(position, _)| *position <= index) {
+            host_turn_decision(&mut display, decision);
         }
         let first_row = display.len();
         match &item.kind {
@@ -1616,7 +1727,31 @@ pub fn interleaved_history_to_display(
         }
     }
     display.extend(inserts.map(|(_, row)| row));
+    for (_, decision) in decisions {
+        host_turn_decision(&mut display, decision);
+    }
     (display, restore_items)
+}
+
+/// Puts a restored turn's `decision` on the last row that can carry it, or,
+/// in a transcript with none, on a row of its own.
+fn host_turn_decision(display: &mut Vec<DisplayMessage>, decision: CardDecision) {
+    if let Some(host) = display.iter().rposition(|row| row.role.hosts_decisions()) {
+        display[host].decisions.push(decision);
+        return;
+    }
+    if let DecisionState::Settled {
+        outcome,
+        text,
+        took,
+        ..
+    } = decision.state
+    {
+        display.push(DisplayMessage::new(
+            DisplayRole::Decision(outcome, took),
+            text,
+        ));
+    }
 }
 
 /// A compaction copy is new, but it stands for something said when its
@@ -1836,7 +1971,7 @@ fn build_tool_results_map(items: &[HistoryItem]) -> HashMap<&str, ToolResultRef<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use caudra_agent::decisions::NoteOutcome;
+    use caudra_agent::decisions::{NoteAnchor, NoteOutcome};
     use caudra_agent::peers::{
         AssignedWork, PeerSummary, PublishReceipt, QueuedWork, RecipientReceipt, SendReceipt,
     };
@@ -1860,6 +1995,8 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
     use test_case::test_case;
 
+    use crate::animation::test_clock::FrozenClock;
+    use crate::components::card_decisions::DecisionState;
     use crate::components::{DECISION_SEPARATOR, SHADOW_MARKER};
 
     fn tool_start(id: &str, tool: &str) -> AgentEvent {
@@ -1965,6 +2102,8 @@ mod tests {
     const PRIVATE_EVENT: &str = "private-event";
     const DELIVERY_TASK: &str = "neat-wanted-cowbird";
     const DELIVERY_SUCCESS: &str = "All checks passed.";
+    const WAIT_NUDGE_TEXT: &str =
+        "<system-reminder>\n# Long-running shell\n\nStill running.\n</system-reminder>";
     const DELIVERY_BLOCKER: &str = "Permission is needed before continuing.";
     const DELIVERY_PREVIEW: &str =
         "First useful line.\nResult truncated; tool_output calm-blue-wren";
@@ -3560,6 +3699,29 @@ mod tests {
         assert_eq!(display[2].role, DisplayRole::Assistant);
     }
 
+    fn delivery_origin() -> TaskEventOrigin {
+        TaskEventOrigin {
+            task_id: DELIVERY_TASK.into(),
+            invocation_id: PRIVATE_INVOCATION.into(),
+            event_id: PRIVATE_EVENT.into(),
+        }
+    }
+
+    #[test_case(WAIT_NUDGE_TEXT, DisplayRole::Injected ; "a_wait_nudge_folds_like_a_reminder")]
+    #[test_case(DELIVERY_SUCCESS, DisplayRole::TaskDelivery(Box::new(delivery_origin())) ; "a_result_keeps_its_task_card")]
+    fn a_shell_observation_is_drawn_by_who_wrote_it(text: &str, role: DisplayRole) {
+        let msgs = vec![Message::task_observation(text.into(), delivery_origin())];
+        let display = history_to_display(
+            &crate::history_items(&msgs),
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+        )
+        .0;
+        assert_eq!(display.len(), 1);
+        assert_eq!(display[0].role, role);
+    }
+
     #[test]
     fn history_to_display_drops_injected_messages_when_reminders_are_off() {
         let msgs = vec![
@@ -4070,6 +4232,7 @@ mod tests {
             &ToolOutputLines::default(),
             false,
             rows,
+            Vec::new(),
         );
 
         let shown: Vec<(&DisplayRole, &str)> = display
@@ -4118,6 +4281,7 @@ mod tests {
     const SECOND_CALL_CHILD: &str = "t2:0";
     const UNKNOWN_CALL: &str = "t9";
     const RETIRED_FEATURE: &str = "retired_feature";
+    const UNKNOWN_SCREENING: &str = "retired_screening";
     const TURN_ROW: &str = "ranked before the turn";
     const FIRST_CALL_ROW: &str = "ranked in the first call";
     const SECOND_CALL_ROW: &str = "ranked in the second call";
@@ -4125,10 +4289,22 @@ mod tests {
     const UNKNOWN_CALL_ROW: &str = "ranked in a call that is gone";
     const COMPACTION_SUMMARY: &str = "## Objective";
     const PENDING_STATE: &str = "pending";
+    const QUIET_STATE: &str = "quiet";
+    const TURN_SUBJECT: &str = "turn";
+    const NEAR_MISS: &str = "0.41  release-notes";
+    const TURN_WAIT: Duration = Duration::from_millis(1_234);
 
     fn decision(outcome: NoteOutcome, anchor: NoteAnchor) -> AgentEvent {
+        turn_decision(DecisionFeature::MemorySearch, outcome, anchor)
+    }
+
+    fn turn_decision(
+        feature: DecisionFeature,
+        outcome: NoteOutcome,
+        anchor: NoteAnchor,
+    ) -> AgentEvent {
         DecisionNote::new(
-            DecisionFeature::MemorySearch,
+            feature,
             FeatureMode::Advise,
             outcome,
             DECISION_SUMMARY,
@@ -4139,44 +4315,80 @@ mod tests {
     }
 
     fn pending(anchor: NoteAnchor) -> AgentEvent {
+        pending_on(DecisionFeature::MemorySearch, anchor)
+    }
+
+    fn pending_on(feature: DecisionFeature, anchor: NoteAnchor) -> AgentEvent {
         AgentEvent::DecisionPending(Box::new(PendingDecision {
-            feature: DecisionFeature::MemorySearch,
+            feature,
             anchor,
+            cause: None,
+            details: Vec::new(),
+            phase: None,
         }))
     }
 
     fn settled(anchor: NoteAnchor) -> AgentEvent {
+        settled_on(DecisionFeature::MemorySearch, anchor, Vec::new())
+    }
+
+    fn settled_on(
+        feature: DecisionFeature,
+        anchor: NoteAnchor,
+        details: Vec<String>,
+    ) -> AgentEvent {
         AgentEvent::DecisionSettled(Box::new(PendingDecision {
-            feature: DecisionFeature::MemorySearch,
+            feature,
             anchor,
+            cause: None,
+            details,
+            phase: None,
         }))
     }
 
-    /// `t1` followed by `t1=acted` for each decision on the card.
-    fn card_label(id: &str, decisions: &[CardDecision]) -> String {
-        let mut label = id.to_owned();
+    /// `base` followed by `t1=acted` for each decision on the row, a turn's
+    /// as `turn=acted`.
+    fn decided_label(base: &str, decisions: &[CardDecision]) -> String {
+        let mut label = base.to_owned();
         for decision in decisions {
             let state = match &decision.state {
-                DecisionState::Pending => PENDING_STATE,
+                DecisionState::Pending { .. } => PENDING_STATE,
                 DecisionState::Settled { outcome, .. } => outcome.as_str(),
+                DecisionState::Quiet { .. } => QUIET_STATE,
             };
-            label.push_str(&format!(" {}={state}", decision.call_id));
+            let subject = match &decision.subject {
+                DecisionSubject::Call(call_id) => call_id.as_str(),
+                DecisionSubject::Turn => TURN_SUBJECT,
+            };
+            label.push_str(&format!(" {subject}={state}"));
         }
         label
     }
 
-    /// Each message as a reader tells it apart: a card by its call and the
-    /// decisions on it, a decision row by its outcome, anything else by its
-    /// text.
+    /// Each message as a reader tells it apart: a card by its call, a
+    /// decision row by its outcome, anything else by its text, each followed
+    /// by the decisions on it.
     fn live_placement(chat: &Chat) -> Vec<String> {
         (0..chat.message_count())
             .filter_map(|index| chat.message_at(index))
-            .map(|message| match &message.role {
-                DisplayRole::Tool(tool) => card_label(&tool.id, &message.decisions),
-                DisplayRole::Decision(outcome) => outcome.as_str().to_owned(),
-                _ => message.text.clone(),
+            .map(|message| {
+                let base = match &message.role {
+                    DisplayRole::Tool(tool) => tool.id.as_str(),
+                    DisplayRole::Decision(outcome, _) => outcome.as_str(),
+                    _ => message.text.as_str(),
+                };
+                decided_label(base, &message.decisions)
             })
             .collect()
+    }
+
+    fn turn_label(base: &str, state: &str) -> String {
+        format!("{base} {TURN_SUBJECT}={state}")
+    }
+
+    fn prompt(chat: &mut Chat) {
+        chat.messages_panel
+            .push(DisplayMessage::new(DisplayRole::User, USER_TEXT.into()));
     }
 
     /// Two calls run side by side, so a later card is already drawn when the
@@ -4228,18 +4440,86 @@ mod tests {
         );
     }
 
-    #[test_case(NoteAnchor::History(0) ; "a_turns_row")]
-    #[test_case(NoteAnchor::Tool(UNKNOWN_CALL.into()) ; "a_row_for_a_card_this_chat_lacks")]
-    fn a_decision_without_a_card_is_a_row_that_follows_the_transcript(anchor: NoteAnchor) {
+    /// A recall started by a todo update waits on that card. Answered with
+    /// nothing to do, it stays as a quiet chip there, as a call's own wait
+    /// would not.
+    #[test_case(DecisionFeature::MemoryRecall, Some(QUIET_STATE) ; "a_recall_stays_quiet")]
+    #[test_case(DecisionFeature::SourceCodeContext, None ; "a_calls_own_wait_goes")]
+    fn a_quiet_answer_on_a_card_stays_only_when_it_was_not_the_calls_own(
+        feature: DecisionFeature,
+        state: Option<&str>,
+    ) {
+        let mut chat = chat();
+        chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
+        let anchor = NoteAnchor::Tool(FIRST_CALL.into());
+        chat.handle_event(pending_on(feature.clone(), anchor.clone()), None);
+
+        chat.handle_event(settled_on(feature, anchor, vec![NEAR_MISS.into()]), None);
+
+        let expected = match state {
+            Some(state) => format!("{FIRST_CALL} {FIRST_CALL}={state}"),
+            None => FIRST_CALL.to_owned(),
+        };
+        assert_eq!(live_placement(&chat), [expected]);
+    }
+
+    #[test]
+    fn a_decision_for_a_card_this_chat_lacks_is_a_row_that_follows_the_transcript() {
         let mut chat = chat();
         chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
         chat.handle_event(tool_start(SECOND_CALL, SHELL_TOOL_NAME), None);
 
-        chat.handle_event(decision(NoteOutcome::Acted, anchor), None);
+        chat.handle_event(
+            decision(NoteOutcome::Acted, NoteAnchor::Tool(UNKNOWN_CALL.into())),
+            None,
+        );
 
         assert_eq!(
             live_placement(&chat),
             [FIRST_CALL, SECOND_CALL, NoteOutcome::Acted.as_str()]
+        );
+    }
+
+    /// A turn's decision goes on the row the transcript ends on, a card's
+    /// header as readily as a prompt, past reasoning and decision rows that
+    /// cannot carry one.
+    #[test]
+    fn a_turns_decision_lands_on_the_last_row_that_can_carry_it() {
+        let mut chat = chat();
+        prompt(&mut chat);
+        chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
+        chat.handle_event(
+            decision(NoteOutcome::Shadow, NoteAnchor::Tool(UNKNOWN_CALL.into())),
+            None,
+        );
+        chat.messages_panel.push(DisplayMessage::new(
+            DisplayRole::Thinking,
+            REPLY_TEXT.into(),
+        ));
+
+        chat.handle_event(decision(NoteOutcome::Acted, NoteAnchor::History(0)), None);
+
+        assert_eq!(
+            live_placement(&chat),
+            [
+                USER_TEXT.to_owned(),
+                turn_label(FIRST_CALL, NoteOutcome::Acted.as_str()),
+                NoteOutcome::Shadow.as_str().to_owned(),
+                REPLY_TEXT.to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turns_decision_with_no_row_to_carry_it_is_an_untimed_row() {
+        let mut chat = chat();
+
+        chat.handle_event(decision(NoteOutcome::Acted, NoteAnchor::History(0)), None);
+
+        let row = chat.message_at(0).unwrap();
+        assert_eq!(
+            (&row.role, row.decisions.is_empty()),
+            (&DisplayRole::Decision(NoteOutcome::Acted, None), true)
         );
     }
 
@@ -4263,18 +4543,198 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_without_a_card_draws_nothing() {
+    fn a_calls_wait_without_its_card_draws_nothing() {
         let mut chat = chat();
         chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
 
-        for anchor in [
-            NoteAnchor::History(0),
-            NoteAnchor::Tool(UNKNOWN_CALL.into()),
-        ] {
-            chat.handle_event(pending(anchor), None);
-        }
+        chat.handle_event(pending(NoteAnchor::Tool(UNKNOWN_CALL.into())), None);
 
         assert_eq!(live_placement(&chat), [FIRST_CALL]);
+    }
+
+    /// A turn's wait is a chip on the row it was asked about until the
+    /// engine answers, however many rows follow: a note takes its place and a
+    /// quiet answer leaves a quiet chip.
+    #[test_case(None, PENDING_STATE ; "until_then_it_waits")]
+    #[test_case(Some(decision(NoteOutcome::Acted, NoteAnchor::History(0))), NoteOutcome::Acted.as_str() ; "a_note_takes_its_place")]
+    #[test_case(Some(settled(NoteAnchor::History(0))), QUIET_STATE ; "a_quiet_answer_keeps_a_quiet_chip")]
+    fn a_turns_wait_is_a_chip_on_its_host_until_the_engine_answers(
+        answer: Option<AgentEvent>,
+        state: &str,
+    ) {
+        let mut chat = chat();
+        prompt(&mut chat);
+        chat.handle_event(pending(NoteAnchor::History(0)), None);
+        chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
+
+        if let Some(answer) = answer {
+            chat.handle_event(answer, None);
+        }
+
+        assert_eq!(
+            live_placement(&chat),
+            [turn_label(USER_TEXT, state), FIRST_CALL.to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_turns_note_is_timed_by_the_wait_it_replaces() {
+        let _clock = FrozenClock::at(TURN_WAIT);
+        let mut chat = chat();
+        prompt(&mut chat);
+        chat.handle_event(pending(NoteAnchor::History(0)), None);
+
+        chat.handle_event(decision(NoteOutcome::Acted, NoteAnchor::History(0)), None);
+
+        let host = chat.message_at(0).unwrap();
+        assert!(matches!(
+            host.decisions.as_slice(),
+            [CardDecision {
+                state: DecisionState::Settled {
+                    took: Some(TURN_WAIT),
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn a_quiet_answer_keeps_how_long_it_took_and_what_came_closest() {
+        let _clock = FrozenClock::at(TURN_WAIT);
+        let mut chat = chat();
+        prompt(&mut chat);
+        chat.handle_event(pending(NoteAnchor::History(0)), None);
+
+        chat.handle_event(
+            settled_on(
+                DecisionFeature::MemorySearch,
+                NoteAnchor::History(0),
+                vec![NEAR_MISS.into()],
+            ),
+            None,
+        );
+
+        let host = chat.message_at(0).unwrap();
+        let [
+            CardDecision {
+                state: DecisionState::Quiet { text, took },
+                ..
+            },
+        ] = host.decisions.as_slice()
+        else {
+            panic!("{:?}", host.decisions);
+        };
+        assert_eq!(
+            (text.lines().skip(1).collect::<Vec<_>>(), *took),
+            (vec![NEAR_MISS], Some(TURN_WAIT))
+        );
+    }
+
+    /// The reminders a first turn carries come after its prompt, and the chip
+    /// still goes on the prompt.
+    #[test]
+    fn a_turn_with_nothing_to_ask_leaves_an_untimed_quiet_chip_saying_why() {
+        let mut chat = chat();
+        prompt(&mut chat);
+        chat.messages_panel
+            .push(DisplayMessage::injected(INJECTED_TEXT.into(), None));
+
+        chat.handle_event(
+            settled_on(
+                DecisionFeature::MemoryRecall,
+                NoteAnchor::History(0),
+                vec![NEAR_MISS.into()],
+            ),
+            None,
+        );
+
+        let host = chat.message_at(0).unwrap();
+        let [
+            CardDecision {
+                state: DecisionState::Quiet { text, took: None },
+                ..
+            },
+        ] = host.decisions.as_slice()
+        else {
+            panic!("{:?}", host.decisions);
+        };
+        assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), [NEAR_MISS]);
+    }
+
+    /// Recall and skill matching ask the engine side by side, so each answer
+    /// settles the wait of its own feature, whichever comes first, on the row
+    /// both were asked about.
+    #[test]
+    fn concurrent_turn_waits_are_matched_by_feature() {
+        let mut chat = chat();
+        prompt(&mut chat);
+        for feature in [
+            DecisionFeature::MemoryRecall,
+            DecisionFeature::SkillSuggestions,
+        ] {
+            chat.handle_event(pending_on(feature, NoteAnchor::History(0)), None);
+        }
+        chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
+
+        chat.handle_event(
+            turn_decision(
+                DecisionFeature::SkillSuggestions,
+                NoteOutcome::Shadow,
+                NoteAnchor::History(0),
+            ),
+            None,
+        );
+        let pending_and_shadow = format!(
+            "{} {TURN_SUBJECT}={}",
+            turn_label(USER_TEXT, PENDING_STATE),
+            NoteOutcome::Shadow.as_str()
+        );
+        assert_eq!(
+            live_placement(&chat),
+            [pending_and_shadow, FIRST_CALL.to_owned()]
+        );
+
+        chat.handle_event(
+            settled_on(
+                DecisionFeature::MemoryRecall,
+                NoteAnchor::History(0),
+                Vec::new(),
+            ),
+            None,
+        );
+        let quiet_and_shadow = format!(
+            "{} {TURN_SUBJECT}={}",
+            turn_label(USER_TEXT, QUIET_STATE),
+            NoteOutcome::Shadow.as_str()
+        );
+        assert_eq!(
+            live_placement(&chat),
+            [quiet_and_shadow, FIRST_CALL.to_owned()]
+        );
+    }
+
+    /// A turn's wait that lands on a card stays there when the card's call
+    /// ends, since it is the turn's to answer, not the call's.
+    #[test]
+    fn a_turns_wait_on_a_card_outlives_the_call() {
+        let mut chat = chat();
+        chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
+        chat.handle_event(pending(NoteAnchor::History(0)), None);
+
+        chat.handle_event(
+            tool_done(
+                FIRST_CALL,
+                SHELL_TOOL_NAME,
+                ToolOutput::Plain(String::new().into()),
+            ),
+            None,
+        );
+
+        assert_eq!(
+            live_placement(&chat),
+            [turn_label(FIRST_CALL, PENDING_STATE)]
+        );
     }
 
     #[test]
@@ -4304,8 +4764,9 @@ mod tests {
         );
         chat.handle_event(tool_start(FIRST_CALL, SHELL_TOOL_NAME), None);
 
-        chat.handle_event(pending(NoteAnchor::Tool(FIRST_CALL.into())), None);
         for anchor in [NoteAnchor::History(0), NoteAnchor::Tool(FIRST_CALL.into())] {
+            chat.handle_event(pending(anchor.clone()), None);
+            assert_eq!(live_placement(&chat), [FIRST_CALL]);
             chat.handle_event(decision(NoteOutcome::Acted, anchor), None);
         }
 
@@ -4323,6 +4784,7 @@ mod tests {
             details: Vec::new(),
             agent: None,
             anchor,
+            screening: None,
         }
     }
 
@@ -4352,7 +4814,8 @@ mod tests {
 
     /// A compaction keeps the first call's pair after its summary, so the
     /// transcript holds that call twice and its decision stays on the first
-    /// card. A turn's row counts items across the seam, a batch child's
+    /// card. A turn's decision counts items across the seam and goes on the
+    /// last row drawn before its position, untimed, a batch child's
     /// decision goes on its batch's card, a decision whose call is gone is
     /// dropped, and one this build cannot name keeps a row under its card.
     #[test]
@@ -4410,6 +4873,7 @@ mod tests {
             &ToolOutputLines::default(),
             false,
             restored.rows,
+            restored.turns,
         );
         attach_card_decisions(&mut display, restored.cards);
 
@@ -4422,12 +4886,14 @@ mod tests {
                     .iter()
                     .map(|decision| match &decision.state {
                         DecisionState::Settled { text, .. } => summary(text),
-                        DecisionState::Pending => String::new(),
+                        DecisionState::Pending { .. } | DecisionState::Quiet { .. } => {
+                            String::new()
+                        }
                     })
                     .collect();
                 let shown = match &message.role {
                     DisplayRole::Tool(tool) => tool.id.clone(),
-                    DisplayRole::Decision(_) => summary(&message.text),
+                    DisplayRole::Decision(..) => summary(&message.text),
                     _ => message.text.clone(),
                 };
                 (shown, decisions)
@@ -4438,8 +4904,10 @@ mod tests {
             shown,
             [
                 row(USER_TEXT),
-                (FIRST_CALL.into(), vec![FIRST_CALL_ROW.into()]),
-                row(TURN_ROW),
+                (
+                    FIRST_CALL.into(),
+                    vec![TURN_ROW.into(), FIRST_CALL_ROW.into()]
+                ),
                 row(COMPACTION_BORDER_TEXT),
                 row(COMPACTION_SUMMARY),
                 row(FIRST_CALL),
@@ -4448,6 +4916,110 @@ mod tests {
                     vec![SECOND_CALL_ROW.into(), CHILD_ROW.into()]
                 ),
                 row(DECISION_SUMMARY),
+            ]
+        );
+    }
+
+    /// Each restored turn decision as the rows it is drawn among: a host
+    /// lists its chips' summaries, a row of its own is its summary in
+    /// brackets.
+    fn restored_turn(position: usize, feature: &str) -> Vec<String> {
+        let msgs = [
+            Message::user(USER_TEXT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: REPLY_TEXT.into(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let items = crate::history_items(&msgs);
+        let rows = [stored(
+            feature,
+            TURN_ROW,
+            StoredDecisionAnchor::History(position),
+        )];
+        let restored = decision_inserts(&items, &rows);
+        let (display, _) = interleaved_history_to_display(
+            &items,
+            &empty_outputs(),
+            &ToolOutputLines::default(),
+            false,
+            restored.rows,
+            restored.turns,
+        );
+        display
+            .iter()
+            .map(|message| {
+                let mut shown = match &message.role {
+                    DisplayRole::Decision(..) => format!("[{TURN_ROW}]"),
+                    _ => message.text.clone(),
+                };
+                for decision in &message.decisions {
+                    let DecisionState::Settled { text, took, .. } = &decision.state else {
+                        panic!("{decision:?}");
+                    };
+                    assert_eq!(*took, None);
+                    shown.push_str(&format!(
+                        " {}",
+                        text.rsplit(DECISION_SEPARATOR).next().unwrap()
+                    ));
+                }
+                shown
+            })
+            .collect()
+    }
+
+    #[test_case(1, &[format!("{USER_TEXT} {TURN_ROW}"), REPLY_TEXT.to_owned()] ; "before_the_reply_on_the_prompt")]
+    #[test_case(2, &[USER_TEXT.to_owned(), format!("{REPLY_TEXT} {TURN_ROW}")] ; "after_the_reply_on_the_reply")]
+    #[test_case(0, &[format!("[{TURN_ROW}]"), USER_TEXT.to_owned(), REPLY_TEXT.to_owned()] ; "before_everything_a_row_of_its_own")]
+    fn a_restored_turns_decision_goes_on_the_last_row_before_its_position(
+        position: usize,
+        shown: &[String],
+    ) {
+        assert_eq!(
+            restored_turn(position, DecisionFeature::MemoryRecall.name()),
+            shown
+        );
+    }
+
+    #[test_case(Some(ScreeningVerdict::TimedOut.as_str()), Some(ScreeningVerdict::TimedOut) ; "a_failure_keeps_its_cause")]
+    #[test_case(Some(ScreeningVerdict::Flagged.as_str()), Some(ScreeningVerdict::Flagged) ; "a_flag_stays_a_flag")]
+    #[test_case(None, None ; "a_row_stored_before_screening_said_stays_neutral")]
+    #[test_case(Some(UNKNOWN_SCREENING), None ; "a_cause_this_build_cannot_name_stays_neutral")]
+    fn a_restored_screening_keeps_what_it_concluded(
+        stored_screening: Option<&str>,
+        expected: Option<ScreeningVerdict>,
+    ) {
+        let row = StoredEngineDecision {
+            screening: stored_screening.map(str::to_owned),
+            ..stored(
+                DecisionFeature::ContentScreening.name(),
+                DECISION_SUMMARY,
+                StoredDecisionAnchor::History(0),
+            )
+        };
+
+        let restored = decision_inserts(&[], [&row]);
+
+        let [(_, decision)] = restored.turns.as_slice() else {
+            panic!("one restored turn decision");
+        };
+        assert!(
+            matches!(decision.state, DecisionState::Settled { screening, .. } if screening == expected),
+            "{decision:?}"
+        );
+    }
+
+    #[test]
+    fn a_restored_turns_decision_this_build_cannot_name_keeps_a_row() {
+        assert_eq!(
+            restored_turn(1, RETIRED_FEATURE),
+            [
+                USER_TEXT.to_owned(),
+                format!("[{TURN_ROW}]"),
+                REPLY_TEXT.to_owned()
             ]
         );
     }

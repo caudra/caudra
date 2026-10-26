@@ -4,6 +4,7 @@ use caudra_config::example;
 use caudra_config::files;
 use caudra_config::providers::{BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS};
 use caudra_providers::copilot_auth::ENTERPRISE_HOST_ENV;
+use caudra_providers::decision_pricing;
 use caudra_providers::manifest::{ManifestRegistry, ProviderManifest};
 use caudra_providers::model::{ModelEntry, ModelPricing};
 use caudra_providers::provider::ProviderKind;
@@ -17,11 +18,11 @@ const MODEL_JOBS_NOTE: &str = r#"## Model jobs
 
 Caudra routes work through eleven jobs: **Chat**, **Plan**, **Subagent**, **Compact**, **Title**, **Goal**, **Extract**, **Memory**, **Autopilot**, **Fast**, and **Best**. A global binding can pin a job to an exact `provider/model-id` or make it follow Chat, Plan, Fast, or Best. Explicit bindings report an error when their model is unavailable or disallowed.
 
-`/model` opens a Jobs overview and the model list. Selecting a model on this page changes Chat. Selecting the Chat row jumps to its current model. Select another job to open its assignment page, press `Esc` to return to the overview, and use uppercase `R` to clear the open job's binding. `/goal-model` opens Goal directly. Jobs are opened from the overview rather than cycled with `Tab`.
+`/model` opens a Jobs overview and the model list. Selecting a model on this page changes Chat. Selecting the Chat row jumps to its current model. Select another job to open its assignment page, press `Esc` to return to the overview, and use uppercase `R` to clear the open job's binding. `/goal model` opens Goal directly. Jobs are opened from the overview rather than cycled with `Tab`.
 
-Press `Ctrl+F` on a model to mark it as a favorite, and again to unmark it. The list shows your favorites first, newest first, then the last 10 models you switched to under Recent. With favorites, `/model` opens on the current model's favorite row, or on the first favorite, instead of on the Chat job. Each model also stays in its provider's section, where a `★` marks a favorite and a `↺` a recent model. `/favorite-next` or `Ctrl+X c` switches Chat to the favorite after the current model, and to the first favorite when the current model is not one. Favorites are saved globally, like bindings, and a favorite that `allowed_models` or `excluded_models` rules out is not shown. A task model name such as `sonnet` runs on the favorite it matches, and the main agent is told your favorites. See [Models and reasoning](/docs/commands/#models-and-reasoning).
+Press `Ctrl+F` on a model to mark it as a favorite, and again to unmark it. The list shows your favorites first, newest first, then the last 10 models you switched to under Recent. With favorites, `/model` opens on the current model's favorite row, or on the first favorite, instead of on the Chat job. Each model also stays in its provider's section, where a `★` marks a favorite and a `↺` a recent model. `/model next` or `Ctrl+X c` switches Chat to the favorite after the current model, and to the first favorite when the current model is not one. Favorites are saved globally, like bindings, and a favorite that `allowed_models` or `excluded_models` rules out is not shown. A task model name such as `sonnet` runs on the favorite it matches, and the main agent is told your favorites. See [Models and reasoning](/docs/commands/#models-and-reasoning).
 
-The last row of the Jobs section, **Decisions**, names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decision-model` opens that page directly, and `/decision-next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
+The last row of the Jobs section, **Decisions**, names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decisions model` opens that page directly, and `/decisions next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
 
 Bindings are saved globally in the `model.purposes` row of Caudra's SQLite state database and apply across sessions. Unbound jobs use these rules:
 
@@ -232,6 +233,7 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let switching_fields = keys_table(&document, &[example::providers::SWITCHING]);
     let account_fields = keys_table(&document, &[example::providers::ACCOUNTS]);
     let decision_fields = keys_table(&document, &[example::providers::DECISION_ENDPOINT]);
+    let decision_prices = decision_prices_table();
     let provider_order_fields = keys_table(&document, &[example::providers::PROVIDER_ORDER]);
     let builtin_ignored = join_and(&BUILTIN_IGNORED_FIELDS.map(|name| format!("`{name}`")));
     let builtin_model = join_and(&BUILTIN_MODEL_FIELDS.map(|name| format!("`{name}`")));
@@ -412,18 +414,18 @@ api_key_env = "OPENAI_API_KEY"
 {decision_fields}
 `protocol = "typesafe"` appends `/v1/systemone` to a root base URL. A path prefix stays in place, so a server mounted under `/typesafe` uses `base_url = "http://127.0.0.1:8080/typesafe"` and receives requests at `/typesafe/v1/systemone`. `protocol = "openai"` appends `/decisions` to a versioned base URL, such as `https://api.openai.com/v1` for the hosted OpenAI Decisions API. Leave the appended path out of `base_url`, because a full endpoint is rejected.
 
-Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server actually serves. `systemone-decision-v7` is not a Luna alias:
+Configuring an endpoint is the consent to send decision context to it, so HTTPS needs no other opt-in. Plain HTTP to numeric loopback, such as `127.0.0.1` or `[::1]`, needs nothing either. Plain HTTP to any other host needs `allow_http = true`, which sends decision context and the key without TLS. Use it only with transport protection you control, such as a trusted encrypted tunnel. `localhost` is a DNS name for this rule, and private and CGNAT addresses get no exemption. For a local ninfer server, or one behind a tunnel, use the OpenAI protocol with the model name the server actually serves. `decision-1` is not a Luna alias:
 
 ```toml
 [decisions.local]
 protocol = "openai"
 base_url = "http://127.0.0.1:8080/v1"
-model = "systemone-decision-v7"
+model = "decision-1"
 
 [decisions.tunnel]
 protocol = "openai"
 base_url = "http://100.64.0.2:8080/v1"
-model = "systemone-decision-v7"
+model = "decision-1"
 allow_http = true
 ```
 
@@ -431,8 +433,13 @@ Requests to an endpoint that is not a numeric loopback address go through the [n
 
 A key saved by login, in `auth/decisions/<name>.json` under the state directory, wins. Otherwise Caudra reads the global environment variable that `api_key_env` names, never a value from a project `.env` file. A custom endpoint has no `api_key_env` until you add one, and an endpoint with no key sends none, which suits a local server. To take the base URL from the environment, write `base_url = "{{env:TYPESAFE_BASE_URL}}"`. The `TYPESAFE_BASE_URL` and `OPENAI_BASE_URL` variables do not change a decision endpoint on their own.
 
-Switch the active endpoint with the **Decisions** row of `/model`, `/decision-model`, `/decision-next` (`Ctrl+X d`), or `caudra decisions use <name|off>`. `caudra decisions list` shows every endpoint, its key source, and which one is active. The choice is saved globally. A switch in the TUI applies to every open session of that process at once, and other Caudra processes and headless runs read it when they start. An edit to the active endpoint's table applies when you select the endpoint again or restart. When the active endpoint's table is gone, decisions are off and Caudra logs a warning that names it. `caudra auth logout --decision <name>` deletes the saved key and the table, and turns decisions off when that endpoint was active.
+Switch the active endpoint with the **Decisions** row of `/model`, `/decisions model`, `/decisions next` (`Ctrl+X d`), or `caudra decisions use <name|off>`. `caudra decisions list` shows every endpoint, its key source, and which one is active. The choice is saved globally. A switch in the TUI applies to every open session of that process at once, and other Caudra processes and headless runs read it when they start. An edit to the active endpoint's table applies when you select the endpoint again or restart. When the active endpoint's table is gone, decisions are off and Caudra logs a warning that names it. `caudra auth logout --decision <name>` deletes the saved key and the table, and turns decisions off when that endpoint was active.
 
+#### Decision prices
+
+Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `decision` purpose, priced from the table below by the model id the endpoint answered with, then by the configured `model`. Prices are per 1M tokens, and a prompt past a threshold bills in full at that row's long rates. Answers Caudra reuses from its own cache cost nothing. A model outside the table, such as a local `decision-1`, adds its tokens without a cost, and Caudra counts it as an unpriced turn.
+
+{decision_prices}
 ### Plans
 
 {plans_body}"#
@@ -509,6 +516,60 @@ Dynamic provider models are namespaced as `{{slug}}/{{model_id}}` (e.g. `myproxy
         valid_values.join(", "),
         efforts.join(", "),
     )
+}
+
+fn decision_prices_table() -> String {
+    let mut out = String::from(
+        "| Protocol | Models | Input | Cache read | Cache write | Output | Prompts past a threshold |\n\
+         |----------|--------|-------|------------|-------------|--------|--------------------------|\n",
+    );
+    for entry in decision_pricing::entries() {
+        let pricing = &entry.pricing;
+        let models = entry
+            .prefixes
+            .iter()
+            .map(|prefix| format!("`{prefix}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tiers = pricing
+            .tiers
+            .iter()
+            .map(|tier| {
+                format!(
+                    "past {}K tokens: {} input, {} cache read, {} cache write",
+                    tier.above / 1_000,
+                    format_rate(tier.input),
+                    format_rate(tier.cache_read),
+                    format_rate(tier.cache_write)
+                )
+            })
+            .collect::<Vec<_>>();
+        let _ = writeln!(
+            out,
+            "| `{}` | {models} | {} | {} | {} | {} | {} |",
+            entry.protocol.as_str(),
+            format_rate(pricing.input),
+            format_rate(pricing.cache_read),
+            format_rate(pricing.cache_write),
+            format_rate(pricing.output),
+            if tiers.is_empty() {
+                "same rates".into()
+            } else {
+                tiers.join(", and ")
+            },
+        );
+    }
+    out
+}
+
+/// A per-million rate with two decimals, or three when the third is not zero.
+fn format_rate(rate: f64) -> String {
+    if rate == 0.0 {
+        return "free".into();
+    }
+    let precise = format!("{rate:.3}");
+    let trimmed = precise.strip_suffix('0').unwrap_or(&precise);
+    format!("${trimmed}")
 }
 
 /// Today's rates, then any announced change with its date. Reads no clock, so

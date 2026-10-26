@@ -162,9 +162,9 @@ While warming is off, Caudra still works out what it would have done and shows t
 
 ## Spend on a subscription
 
-A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, labelled `subscription (not billed)`. That is what the same work would have cost through the API.
+A Claude, ChatGPT, or Copilot login pays a flat monthly fee, so its turns never reach an invoice. Caudra still prices them at the provider's published API rates and files the figure separately, marked `≈`. That is what the same work would have cost through the API.
 
-The status bar has room for one number. It shows real spend when there is any, and puts a tilde in front when a subscription covered the session: `~$0.123`. Clicking the figure opens `/usage`, where the headline total stays money owed and the subscription figure sits on its own line beneath it.
+The status bar shows billed spend first and the subscription figure beside it: `$0.01 ≈$9.05`. A session on a subscription often has both, because [decision engine](/docs/permissions/#decision-engine-advice) calls bill to an API key. When the bar runs short of room, it keeps the larger figure, then drops spend. Hovering the figure shows both payers for the chat and the whole session. Clicking it opens `/usage`, whose headline shows the same two figures side by side and never adds them together.
 
 Turns recorded before Caudra tracked the two apart are filed as billed spend, so an older ledger can overstate what you paid.
 
@@ -201,6 +201,7 @@ Every row records why the model was called, so you can separate the conversation
 | `extract` | `/extract` lists and the requirements section of a compaction summary |
 | `memory` | Summarizing [project memory](/docs/memory/#summaries-and-spend) in the background |
 | `autopilot` | [Autopilot](/docs/autopilot/) decisions about prompts, questions, plans, and stalls |
+| `decision` | [Decision engine](/docs/providers/#decision-endpoints) calls: Auto mode, advice, screening, reranking, and `decide()` / `rerank()` |
 | `tool_json_repair` | Isolated syntax repair for malformed tool arguments |
 | `cache_warm` | [Cache warming](#cache-warming) refreshes, booked on the model whose cache they kept |
 
@@ -210,6 +211,7 @@ Two things worth knowing about the numbers:
 
 - Runs started with `--ephemeral` leave no session behind, and their spend is still recorded and labelled, so the totals stay complete.
 - A model with no published price contributes tokens but no cost. Caudra reports how many turns those were rather than counting them as free, so the total is a floor.
+- Decision calls also count toward the session's cost, a goal's spend, and Autopilot's `max_cost`. A provider bills a decision call whether or not Caudra waits for it, so a call that timed out or was cancelled keeps reading its reply for up to 30 seconds and books what it cost.
 
 The ledger holds one row per hour, model, project, and purpose, so it stays small on its own. [Retention](/docs/sessions/#retention) never touches it, and `--prune-older-than` is how you trim it.
 

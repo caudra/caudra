@@ -3,7 +3,7 @@
 // CONTRIBUTING.md, "Keeping pstack current".
 let meta = #{
     name: "pstack-sync",
-    description: "Once a day: merge main into this worktree's branch, pull cursor/plugins, sync the bundled pstack, retranslate what changed with the pstack-translate skill, validate, then fast-forward local main",
+    description: "Once a day: merge main into this worktree's branch, pull cursor/plugins, sync the bundled pstack, retranslate what changed with the skillpack-translate skill, validate, then fast-forward local main",
     triggers: [
         #{ kind: "schedule", every: "30m" },
         #{ kind: "armed" },
@@ -51,7 +51,7 @@ switch event.trigger {
                 let started = state.step_at ?? t.unix;
                 if state.stuck_notice != started && t.unix - started > args.step_notice_hours * 3600 {
                     state.stuck_notice = started;
-                    notify("pstack-sync's " + step + " step of the " + state.run + " run has had its goal open for over " + args.step_notice_hours + " hours, so it may be looping. Check the session: /goal-clear stops the step, and arming pstack-sync again retries it.");
+                    notify("pstack-sync's " + step + " step of the " + state.run + " run has had its goal open for over " + args.step_notice_hours + " hours, so it may be looping. Check the session: /goal clear stops the step, and arming pstack-sync again retries it.");
                     return;
                 }
                 skip("the " + step + " step is in progress");
@@ -79,7 +79,7 @@ switch event.trigger {
         if event.verdict == "stalled" {
             if state.step_at != () && state.stuck_notice == state.step_at { skip("already told that this step is stuck"); }
             state.stuck_notice = state.step_at;
-            notify("pstack-sync's " + step + " step of the " + state.run + " run stopped making progress, and its goal stays open. Check the session: a reply there lets it go on, /goal-clear stops the step, and arming pstack-sync again retries it.");
+            notify("pstack-sync's " + step + " step of the " + state.run + " run stopped making progress, and its goal stays open. Check the session: a reply there lets it go on, /goal clear stops the step, and arming pstack-sync again retries it.");
             return;
         }
         state.current = ();
@@ -201,7 +201,7 @@ fn goal_for(step, a, run) {
     switch step {
         "sync" => lead + "step 1 of 4, sync: this worktree is on branch " + a.branch + " with no uncommitted changes, local main is an ancestor of HEAD (`git merge-base --is-ancestor main HEAD` succeeds), and `make check` passes. Get there by running `git merge main` in this worktree and resolving every conflict on " + a.branch + ", keeping the intent of both sides. Commit leftovers from an earlier run if they are a finished pstack update, and revert them otherwise. Change nothing in " + a.main_worktree + ".",
         "pull" => lead + "step 2 of 4, pull: `git -C " + a.plugins_checkout + " pull --ff-only` has succeeded, `make sync-pstack ARGS='--source " + a.plugins_checkout + "'` has run in this worktree, and " + report + " records the cursor/plugins commit and every TRANSLATE, NEW, ORPHAN, and PORT line it printed. A sync that changes nothing under caudra-pstack/upstream/ meets this step with a report that says so. Change no translation or code in this step, and change nothing in " + a.plugins_checkout + " beyond the pull.",
-        "translate" => lead + "step 3 of 4, translate: every line of " + report + " is settled following the pstack-translate skill, which you load first, and the report says for each what was done. `cargo test -p caudra-pstack` passes, so no served page names a Cursor term and every translation is marked with `python3 scripts/sync-pstack.py --mark`. The update is committed on " + a.branch + " as `chore(pstack): sync cursor/plugins <short commit>`, with a release-notes bullet and `make gen-docs` when users would see the change (a skill, command, or profile added or removed, a ported script's behaviour). `git status` is clean. A run whose sync changed nothing meets this step as it is. This step needs no decision from a person: a translation the skill does not cover gets the closest reading, and it is listed under \"For a person\" in the report without holding the step open.",
+        "translate" => lead + "step 3 of 4, translate: every line of " + report + " is settled following the skillpack-translate skill, which you load first, and the report says for each what was done. `cargo test -p caudra-pstack` passes, so no served page names a Cursor term and every translation is marked with `make sync-pstack ARGS='--mark <path>'`. The update is committed on " + a.branch + " as `chore(pstack): sync cursor/plugins <short commit>`, with a release-notes bullet and `make gen-docs` when users would see the change (a skill, command, or profile added or removed, a ported script's behaviour). `git status` is clean. A run whose sync changed nothing meets this step as it is. This step needs no decision from a person: a translation the skill does not cover gets the closest reading, and it is listed under \"For a person\" in the report without holding the step open.",
         _ => lead + "step 4 of 4, validate: either `git rev-list --count main..HEAD` prints 0, or `make lint`, `make test`, and `make gen-docs-check` all pass on a clean HEAD of " + a.branch + ". A change that cannot be made to pass is reverted with a commit and listed under \"For a person\" in " + report + ".",
     }
 }

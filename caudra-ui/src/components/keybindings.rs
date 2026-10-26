@@ -530,7 +530,6 @@ impl KeybindContext {
             Self::PeerManager => Some(Feature::CrossSessionMessaging),
             Self::WorkflowInspector | Self::WorkflowCatalogPicker => Some(Feature::Workflows),
             Self::AutomationInspector => Some(Feature::Automations),
-            Self::AutopilotPanel => Some(Feature::Autopilot),
             Self::SandboxManager | Self::WorkbenchTransfer => Some(Feature::Sandboxes),
             _ => None,
         }
@@ -1049,7 +1048,12 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Alt(wb::UNDO.label, wb::REDO.label),
-        description: "Undo / redo",
+        description: "Undo / redo, paste chips included",
+        context: KeybindContext::TextFields,
+    },
+    Keybind {
+        label: KeyLabel::Single(wb::REDO_SHIFTED.label),
+        description: "Redo",
         context: KeybindContext::TextFields,
     },
     Keybind {
@@ -1233,7 +1237,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single(key::QUESTION_ASK_BTW.label),
-        description: "Ask /btw about a pending main-agent question without answering it",
+        description: "Ask /btw about a pending question without answering it",
         context: KeybindContext::FormInput,
     },
     Keybind {
@@ -1546,7 +1550,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single("Tab"),
-        description: "Complete command",
+        description: "Complete the command word and keep the rest of the draft",
         context: KeybindContext::CommandPalette,
     },
     Keybind {
@@ -1684,12 +1688,22 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single("Enter"),
-        description: "Edit the selected backend or setting; a list opens its own form",
+        description: "Edit the selected backend or setting, or pick a pstack seat's model; a list opens its own form",
         context: KeybindContext::Settings,
     },
     Keybind {
         label: KeyLabel::Single(settings_modal::RESET_LABEL),
-        description: "Leave the backends to the environment, or reset the selected setting",
+        description: "Leave the backends to the environment, reset the selected setting, or remove the selected pstack seat",
+        context: KeybindContext::Settings,
+    },
+    Keybind {
+        label: KeyLabel::Single(settings_modal::THINKING_LABEL),
+        description: "Step the selected pstack seat's thinking through its model's levels, then effort",
+        context: KeybindContext::Settings,
+    },
+    Keybind {
+        label: KeyLabel::Single(settings_modal::AUTO_LABEL),
+        description: "Return the selected pstack kind to auto, or Effort to its default",
         context: KeybindContext::Settings,
     },
     Keybind {
@@ -2614,6 +2628,7 @@ mod tests {
     #[test_case(wb::SELECT_ALL ; "select_all")]
     #[test_case(wb::UNDO ; "undo")]
     #[test_case(wb::REDO ; "redo")]
+    #[test_case(wb::REDO_SHIFTED ; "redo_shifted")]
     #[test_case(wb::COPY ; "copy")]
     #[test_case(wb::CUT ; "cut")]
     #[test_case(wb::WORD_LEFT ; "word_left")]

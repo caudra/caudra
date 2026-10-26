@@ -9,6 +9,7 @@ pub(crate) mod automation;
 pub(crate) mod autopilot;
 pub(crate) mod background_delivery;
 mod btw;
+mod command_sources;
 pub(crate) mod decisions;
 mod delegation;
 mod env;
@@ -17,6 +18,8 @@ pub(crate) mod file_revert;
 mod goal;
 #[cfg(debug_assertions)]
 mod grab;
+#[cfg(test)]
+mod grammar_agreement;
 mod image_paste;
 mod learning;
 mod memory;
@@ -25,6 +28,7 @@ mod mouse;
 pub(crate) mod permission_editor;
 pub(crate) mod questions;
 mod queue;
+pub(crate) mod restart;
 mod sandbox;
 mod search;
 mod session;
@@ -45,6 +49,7 @@ pub(crate) mod workflow;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,8 +77,12 @@ use crate::components::autopilot_panel::AutopilotPanel;
 use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
 };
+use crate::components::command::words::{
+    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, LIST_ARG, LOG_ARG,
+    MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, POP_ARG, PROJECT_ARG, SUGGESTED_ARG,
+};
 use crate::components::command::{
-    CommandAction, CommandPalette, ParsedCommand, SEARCH_HISTORY_COMMAND, disabled_feature,
+    CommandAction, CommandPalette, ParsedCommand, SEARCH_COMMAND, disabled_feature,
 };
 use crate::components::command_modal::{CommandModal, CommandModalAction};
 use crate::components::commit_popup::{CommitAction, CommitIndex, CommitPopup};
@@ -124,7 +133,7 @@ use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal, SearchTab};
 use crate::components::session_picker::{SessionPicker, SessionRow};
 use crate::components::session_relocation::SessionRelocationPicker;
-use crate::components::settings_modal::SettingsModal;
+use crate::components::settings_modal::{RoleEdit, SettingsModal};
 use crate::components::shell_modal::ShellModal;
 use crate::components::skills_modal::SkillsModal;
 use crate::components::stash_picker::StashPicker;
@@ -140,6 +149,7 @@ use crate::components::thinking_picker::{ThinkingPicker, ThinkingPickerAction};
 use crate::components::todo_panel::TodoPanel;
 use crate::components::tools_modal::{ToolsModal, ToolsScope};
 use crate::components::tooltip::{TipArea, Tooltip};
+use crate::components::update_prompt::{UpdateChoice, UpdatePrompt, UpdatePromptAction};
 use crate::components::usage_modal::{UsageFetchState, UsageModal, UsageScope};
 use crate::components::which_key::WhichKey;
 use crate::components::workbench::{paint_image, paint_markdown, styles as workbench_styles};
@@ -178,13 +188,13 @@ use caudra_agent::types::{
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, CommitRef, Envelope, GoalVerdict, ImageSource,
     McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId, SharedHistory,
-    SteeringQueue, SubagentInfo, ToolOutput, project_for_inspection,
+    SteeringQueue, SubagentHistoryStore, SubagentInfo, ToolOutput, project_for_inspection,
 };
 use caudra_automation::event::{StartedBy, TurnOutcome};
 use caudra_config::providers::ProvidersConfig;
 use caudra_config::{
-    Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SnapshotsConfig,
-    UiConfig,
+    Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
+    SnapshotsConfig, UiConfig,
 };
 use caudra_docs::{DocsLibrary, ReleaseNotesSource};
 use caudra_lua::{
@@ -216,7 +226,7 @@ use serde_json::Value;
 use smol::Task;
 
 use crate::storage_writer::{StorageWriter, WarmingWrite};
-use crate::update::{self, Available, UpdateNotice};
+use crate::update::{self, Available, UpdateFlow, UpdateNotice};
 use ratatui::layout::{Position, Rect};
 
 pub(crate) use crate::agent::QueuedMessage;
@@ -252,7 +262,12 @@ const CHANGELOG_USAGE: &str = "Usage: /changelog [all]";
 const STORAGE_USAGE: &str = "Usage: /storage [all]";
 const TOOLS_USAGE: &str = "Usage: /tools";
 const SKILLS_USAGE: &str = "Usage: /skills";
-const DECISIONS_USAGE: &str = "Usage: /decisions";
+const DECISIONS_USAGE: &str = "Usage: /decisions [model|next]";
+const STASH_USAGE: &str = "Usage: /stash [pop|list]";
+const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
+const MODEL_USAGE: &str = "Usage: /model [next]";
+const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
+const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
 const AUTH_EXPIRED_MSG: &str = "Authentication failed. Run `caudra auth login` in another terminal; Caudra will resume automatically, or press Enter to retry now.";
 const WORKFLOW_AUTH_REQUIRED: &str =
     "A workflow agent needs authentication. Run `caudra auth login` in another terminal.";
@@ -271,21 +286,18 @@ const YOLO_OFF_MSG: &str = "YOLO mode disabled";
 const AUTO_ON_MSG: &str = "Auto permission mode enabled";
 const AUTO_OFF_MSG: &str = "Auto permission mode disabled";
 const NO_UPDATE_MSG: &str = "No update notice to dismiss";
+const NO_UPDATE_AVAILABLE_MSG: &str = "No update is available";
 const AUTO_VIEW_MSG: &str = "View: auto (the newest card stays open)";
 const COMPACT_VIEW_MSG: &str = "View: compact";
 const EXPANDED_VIEW_MSG: &str = "View: expanded";
 const STEER_NOT_CONSUMED_MSG: &str = "Task finished before it consumed the message";
+pub(super) const TASK_NOT_RUNNING: &str = "Only a running task can have its turn replaced";
 const REVIEW_READY_MSG: &str = "Review notes added to the prompt";
 const REVIEW_UNAVAILABLE_MSG: &str = "Nothing to review here yet";
 const SHELL_PASTE_EXPANDED_MSG: &str = "Expanded pasted text; press Enter again to run it";
 const IMPLEMENT_VERB: &str = "Implement";
 const IMPLEMENT_MSG_PREFIX: &str = "Implement the plan";
 const IMPLEMENT_CAPTURE_FAILED: &str = "Cannot implement plan";
-/// The `/goal` arguments that clear the goal rather than name one.
-const GOAL_CLEAR_ARGS: [&str; 6] = ["clear", "stop", "off", "reset", "none", "cancel"];
-/// The argument `/goal` and `/autopilot` take to bind their model.
-const MODEL_ARG: &str = "model";
-const LOG_ARG: &str = "log";
 const IMPLEMENT_PARALLEL_HINT: &str = "Use batch+task to parallelize, assign each subagent a separate module and restrict its tests to that module to avoid interference.";
 const PERMISSION_BLOCKER: &str = "Permission requested";
 const AUTH_BLOCKER: &str = "Authentication required";
@@ -521,6 +533,7 @@ pub struct App {
     pub(super) message_actions: MessageActions,
     pub(super) queue_actions: QueueActions,
     pub(super) mode_submission: ModeSubmission,
+    pub(super) update_prompt: UpdatePrompt,
     pending_plan_submission: Option<queue::PendingPlanSubmission>,
     pub(super) review: ReviewModal,
     pub(super) help_modal: HelpModal,
@@ -586,9 +599,10 @@ pub struct App {
     /// Set by the event loop after construction: whether a summarizer writes
     /// the memory's lines, which the inspector says when it does not.
     pub(crate) summarize_memory: bool,
-    /// Set by the event loop: `builtin_skills.pstack`, for the commands a remote `cd` rediscovers.
-    pub(crate) pstack: bool,
+    /// Set by the event loop: `builtin_skills.packs()`, for the commands a remote `cd` rediscovers.
+    pub(crate) skill_packs: SkillPacks,
     pub(super) task_picker: TaskPicker,
+    task_picker_inputs: Option<tasks::PickerInputs>,
     pub(super) shell_modal: ShellModal,
     pub(crate) peer_manager: PeerManager,
     pub(super) workflow_inspector: WorkflowInspector,
@@ -619,6 +633,8 @@ pub struct App {
     pub(crate) config_problems: Arc<ConfigProblems>,
     /// The banner's close control as last drawn, `None` while it is not.
     pub(super) update_close: Option<Rect>,
+    /// The banner's text as last drawn, which opens the update prompt.
+    pub(super) update_text: Option<Rect>,
     /// The picker's other half comes from a disk query, which no publisher
     /// covers; see [`StorageWriter::generation`].
     stored_session_generation: u64,
@@ -669,6 +685,13 @@ pub struct App {
     pub(crate) background: Option<BackgroundTasks>,
     pub(crate) task_host: Option<Arc<WorkflowHostContext>>,
     task_continuation: Option<tasks::TaskContinuation>,
+    /// Work Caudra stopping cut off, until it is resumed or a new turn
+    /// supersedes it.
+    interrupted: Option<caudra_agent::restart::Interruption>,
+    /// Resume [`Self::interrupted`] once the session settles.
+    resume_due: bool,
+    /// The reminder a reopened main chat reads with its next run.
+    resume_preamble: Option<caudra_providers::Message>,
     /// The foreground shell tracker's last snapshot, polled every tick for the
     /// footer chip and the `/shells` modal.
     shell_snapshot: Watch<ShellSnapshot>,
@@ -691,9 +714,14 @@ pub struct App {
     pub(crate) run_id: u64,
     pub(crate) cancelling_run: Option<u64>,
     replacement_item: Option<QueueItemId>,
+    /// A goal set with "stop work" waits for the stopped run to end before
+    /// its first run may start.
+    goal_replaces_run: bool,
     goal_deferred: bool,
     /// A resumed engaged session owes its goal one check-in once it settles.
     autopilot_checkin_due: bool,
+    /// An engagement started or resumed is owed a check of what it runs without.
+    autopilot_check_due: bool,
     /// The implement handoff autopilot chose, with the run that chose it. It
     /// starts once that run is done, and any other run's end drops it.
     autopilot_implement: Option<(u64, u32)>,
@@ -742,6 +770,9 @@ pub struct App {
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
+    /// Every finished task's transcript, which a `/btw` over a task reads once
+    /// the task is no longer open.
+    pub(crate) subagent_history: Option<SubagentHistoryStore>,
     /// The `/btw` thread behind the stream modal, alive exactly as long as it
     /// is; `/extract` shares the modal and never has one.
     pub(super) btw_thread: Option<btw::BtwThread>,
@@ -773,6 +804,9 @@ pub struct App {
     subagent_answers: HashMap<String, flume::Sender<String>>,
     subagent_steers: HashMap<String, SteeringQueue>,
     pending_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
+    /// Each running task's waiting replacement, the task chat's
+    /// counterpart of `replacement_item`.
+    subagent_replacements: HashMap<String, QueueItemId>,
     unsent_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
     parent_task_ids: HashMap<String, String>,
     /// Chats opened from a delegation whose call has not run yet, by the
@@ -788,6 +822,9 @@ struct PendingSteer {
     id: QueueItemId,
     text: String,
     draft: InputDraft,
+    /// Sent by the agent, whose task hands it back if never read, so the
+    /// user is never asked to resend it.
+    from_agent: bool,
 }
 
 struct PendingPatternSuggestions {
@@ -861,7 +898,8 @@ impl App {
                 mcp_reader.clone(),
                 lua_command_reader,
                 features,
-            ),
+            )
+            .with_lua_handle(lua_event_handle.clone()),
             no_commands: false,
             command_modal: CommandModal::new(),
             theme_picker: ThemePicker::new(),
@@ -885,6 +923,7 @@ impl App {
             message_actions: MessageActions::new(),
             queue_actions: QueueActions::new(),
             mode_submission: ModeSubmission::new(),
+            update_prompt: UpdatePrompt::new(),
             pending_plan_submission: None,
             review: ReviewModal::new(),
             help_modal: HelpModal::new(),
@@ -938,8 +977,9 @@ impl App {
             learn_reads: learning::LearnReads::default(),
             learner: None,
             summarize_memory: true,
-            pstack: false,
+            skill_packs: SkillPacks::default(),
             task_picker: TaskPicker::new(),
+            task_picker_inputs: None,
             shell_modal: ShellModal::new(),
             peer_manager: PeerManager::new(),
             workflow_inspector: WorkflowInspector::new(),
@@ -959,6 +999,7 @@ impl App {
             update_banner: Watch::default(),
             config_problems: Arc::default(),
             update_close: None,
+            update_text: None,
             stored_session_generation: 0,
             question_subagent: None,
             stash_picker: StashPicker::new(),
@@ -997,6 +1038,9 @@ impl App {
             background: None,
             task_host: None,
             task_continuation: None,
+            interrupted: None,
+            resume_due: false,
+            resume_preamble: None,
             shell_snapshot: Watch::default(),
             task_interactions: tasks::TaskInteractions::default(),
             task_controls: tasks::TaskControls::default(),
@@ -1016,8 +1060,10 @@ impl App {
             run_id: 0,
             cancelling_run: None,
             replacement_item: None,
+            goal_replaces_run: false,
             goal_deferred: false,
             autopilot_checkin_due: false,
+            autopilot_check_due: false,
             autopilot_implement: None,
             autopilot_deciding: Vec::new(),
             goal_verdict_seq: None,
@@ -1047,6 +1093,7 @@ impl App {
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
             btw_prompt: None,
+            subagent_history: None,
             btw_thread: None,
             context_store: None,
             effective_model_slot: None,
@@ -1074,6 +1121,7 @@ impl App {
             subagent_answers: HashMap::new(),
             subagent_steers: HashMap::new(),
             pending_subagent_steers: HashMap::new(),
+            subagent_replacements: HashMap::new(),
             unsent_subagent_steers: HashMap::new(),
             parent_task_ids: HashMap::new(),
             pending_delegations: HashSet::new(),
@@ -1388,12 +1436,11 @@ impl App {
         }
     }
 
-    /// The palette follows whichever composer is on screen, and learns from
-    /// the same call whether a task owns it, so the dropdown can never style
-    /// itself for a chat it is no longer attached to.
-    fn sync_command_palette(&mut self, text: &str) {
-        let task_focused = !self.is_main_chat();
-        self.command_palette.sync(text, task_focused);
+    /// The caret moved inside the composer, which changes the command word
+    /// the slash palette is completing.
+    fn resync_command_palette(&mut self) {
+        let text = self.active_input_box().palette_text();
+        self.sync_command_palette(&text);
     }
 
     /// Hands the log window to everything that has to agree about which `#`
@@ -1846,7 +1893,7 @@ impl App {
                     self.docs_modal.handle_paste(&text);
                     return vec![];
                 }
-                if self.mode_submission.is_open()
+                if (self.mode_submission.is_open() || self.update_prompt.is_open())
                     && !self.permission_prompt_holds_input()
                     && !self.question_form.is_open()
                 {
@@ -2320,7 +2367,7 @@ impl App {
                 && self.active_subagent_has_composer()
                 && !self.subagent_input_box.is_empty()
             {
-                self.subagent_input_box.discard();
+                self.subagent_input_box.clear_undoably();
                 return Some(vec![]);
             }
             return Some(if !self.is_main_chat() || self.input_box.is_empty() {
@@ -2330,7 +2377,7 @@ impl App {
                 }
                 self.quit()
             } else {
-                self.input_box.discard();
+                self.input_box.clear_undoably();
                 vec![]
             });
         }
@@ -2494,6 +2541,16 @@ impl App {
             }
             let action = self.mode_submission.handle_key(key);
             return Some(self.handle_mode_submission(action));
+        }
+        if self.update_prompt.is_open()
+            && !self.permission_prompt_holds_input()
+            && !self.question_form.is_open()
+        {
+            if command_key.is_none() {
+                return Some(vec![]);
+            }
+            let action = self.update_prompt.handle_key(key);
+            return Some(self.handle_update_prompt(action));
         }
         if self.sandbox_manager.is_open() {
             keyboard_text!(sandbox_manager, self.sandbox_manager.text_input_active());
@@ -2799,9 +2856,17 @@ impl App {
         }
 
         if self.command_modal.is_open() {
-            keyboard_text!(command_modal, true);
+            if let Some(text) = generated {
+                if !text.is_empty() {
+                    self.command_modal.handle_text(text, false);
+                    self.resync_command_palette();
+                }
+                return Some(vec![]);
+            }
             guard_repeat!(true);
-            let action = self.command_modal.handle_key(key);
+            let action = self
+                .command_modal
+                .handle_key(key, &mut self.command_palette);
             return Some(self.handle_command_modal_action(action));
         }
 
@@ -3066,8 +3131,22 @@ impl App {
     }
 
     fn handle_model_picker_action(&mut self, action: ModelPickerAction) -> Vec<Action> {
+        let actions = self.model_picker_actions(action);
+        self.unpark_settings();
+        actions
+    }
+
+    fn model_picker_actions(&mut self, action: ModelPickerAction) -> Vec<Action> {
         match action {
             ModelPickerAction::Consumed | ModelPickerAction::Close => vec![],
+            ModelPickerAction::AssignPstack { kind, seat, value } => {
+                self.save_pstack_pick(RoleEdit::Seat { kind, seat, value });
+                vec![]
+            }
+            ModelPickerAction::ClearPstack(kind) => {
+                self.save_pstack_pick(RoleEdit::Reset(kind));
+                vec![]
+            }
             ModelPickerAction::Select(spec) => vec![Action::ChangeModel(spec)],
             ModelPickerAction::Bind(purpose, binding) => vec![Action::Bind(purpose, binding)],
             ModelPickerAction::Unbind(purpose) => vec![Action::Unbind(purpose)],
@@ -3091,22 +3170,28 @@ impl App {
     fn handle_command_action(&mut self, action: CommandAction) -> Option<Vec<Action>> {
         match action {
             CommandAction::Consumed => Some(Vec::new()),
-            CommandAction::Execute(cmd) => {
-                self.active_input_box_mut().discard();
-                Some(self.execute_command(cmd, 0))
-            }
-            CommandAction::Complete(text) => {
-                self.sync_command_palette(&text);
+            CommandAction::Run(completion) => {
                 let input = self.active_input_box_mut();
-                input.set_input(text);
-                input.buffer.move_to_end();
+                input.complete(&completion);
+                let line = input.buffer.value();
+                input.discard();
+                let command = self.command_palette.parse(&line);
+                Some(self.execute_command(command, 0))
+            }
+            CommandAction::Complete(completion) => {
+                self.active_input_box_mut().complete(&completion);
+                self.resync_dropdowns();
                 Some(Vec::new())
             }
+            CommandAction::Usage(usage) => Some(self.flash_usage(&usage)),
             CommandAction::Passthrough => None,
         }
     }
 
+    /// The palette follows the argument prompt while it is open, and the
+    /// composer again once it is gone.
     fn handle_command_modal_action(&mut self, action: CommandModalAction) -> Vec<Action> {
+        self.resync_command_palette();
         match action {
             CommandModalAction::Consumed | CommandModalAction::Closed => Vec::new(),
             CommandModalAction::Execute(cmd) => self.execute_command(cmd, 0),
@@ -3114,6 +3199,7 @@ impl App {
                 self.copy_to_clipboard(&text);
                 Vec::new()
             }
+            CommandModalAction::Usage(usage) => self.flash_usage(&usage),
         }
     }
 
@@ -3213,13 +3299,10 @@ impl App {
             return Vec::new();
         };
         match kind {
-            MessageActionKind::Fork => match self.fork_at(source) {
-                Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
-                Err(error) => {
-                    self.flash(error);
-                    Vec::new()
-                }
-            },
+            MessageActionKind::Fork => {
+                let forked = self.fork_at(source);
+                self.fork_actions(forked)
+            }
             MessageActionKind::RevertBoth => vec![Action::RevertSession {
                 source,
                 mode: RestoreMode::Both,
@@ -3248,6 +3331,7 @@ impl App {
             return Vec::new();
         };
         match kind {
+            QueueActionKind::Send => return self.send_held_queue_item(id),
             QueueActionKind::Edit => {
                 self.select_active_queue_item(id);
                 self.begin_queue_edit(id);
@@ -4053,13 +4137,18 @@ impl App {
             self.active_chat().enable_auto_scroll();
             return vec![];
         }
-        if self.prompt_defers() {
+        let steerable_task = self.active_task_is_steerable();
+        if steerable_task || self.prompt_defers() {
             for (bind, admission) in [
                 (leader::STEER_PROMPT, PromptAdmission::Steer),
                 (leader::INTERRUPT_PROMPT, PromptAdmission::Interrupt),
             ] {
                 if bind.matches(key) {
-                    return self.handle_deferred_admission(admission);
+                    return if steerable_task {
+                        self.handle_task_admission(admission)
+                    } else {
+                        self.handle_deferred_admission(admission)
+                    };
                 }
             }
         }
@@ -4091,16 +4180,14 @@ impl App {
             ];
         }
         let mut contexts = vec![KeybindContext::General, KeybindContext::Editing];
-        if self.prompt_defers() {
+        if self.prompt_defers() || self.active_task_is_steerable() {
             contexts.push(KeybindContext::Streaming);
         }
         contexts
     }
 
     fn handle_subagent_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
-        let command_action = self
-            .command_palette
-            .handle_key(key, &self.subagent_input_box.buffer.value());
+        let command_action = self.command_palette.handle_key(key);
         if let Some(actions) = self.handle_command_action(command_action) {
             return actions;
         }
@@ -4113,6 +4200,10 @@ impl App {
             }
             InputAction::PaletteSync(val) => {
                 self.sync_dropdowns(&val);
+                vec![]
+            }
+            InputAction::CaretMoved => {
+                self.resync_command_palette();
                 vec![]
             }
             InputAction::Passthrough(key) => match key.code {
@@ -4153,8 +4244,12 @@ impl App {
         }
         if key.code == KeyCode::Char('v') && self.image_paste_rx.is_empty() {
             self.start_image_paste();
-        } else if let InputAction::PaletteSync(val) = self.active_input_box_mut().handle_key(key) {
-            self.sync_dropdowns(&val);
+        } else {
+            match self.active_input_box_mut().handle_key(key) {
+                InputAction::PaletteSync(val) => self.sync_dropdowns(&val),
+                InputAction::CaretMoved => self.resync_command_palette(),
+                _ => {}
+            }
         }
         vec![]
     }
@@ -4166,6 +4261,30 @@ impl App {
     }
 
     fn handle_subagent_submit(&mut self, sub: Submission) -> Vec<Action> {
+        self.submit_to_task(sub, PromptAdmission::Steer)
+    }
+
+    /// Whether the task on screen is running and so takes guidance or a
+    /// replacement rather than a continuation.
+    pub(super) fn active_task_is_steerable(&self) -> bool {
+        !self.is_main_chat()
+            && self
+                .active_subagent_id()
+                .is_some_and(|id| self.subagent_steers.contains_key(id))
+    }
+
+    /// `Ctrl+X g` and `Ctrl+X x`, and their controls, in a task's chat.
+    pub(super) fn handle_task_admission(&mut self, admission: PromptAdmission) -> Vec<Action> {
+        if self.queue_editor_active() {
+            return vec![];
+        }
+        let Some(sub) = self.subagent_input_box.take_submission() else {
+            return vec![];
+        };
+        self.submit_to_task(sub, admission)
+    }
+
+    fn submit_to_task(&mut self, sub: Submission, admission: PromptAdmission) -> Vec<Action> {
         if self.intercept_inspection_submission(&sub.text) {
             return vec![];
         }
@@ -4179,6 +4298,37 @@ impl App {
         let Some(task_id) = self.active_subagent_id().map(str::to_owned) else {
             return vec![];
         };
+        self.send_to_task(&task_id, sub, admission)
+    }
+
+    /// The one place a prompt reaches a running task, shared by the composer
+    /// and by commands that expand into a prompt, so neither can drift from
+    /// the queue bookkeeping the panel renders from. Guidance to a task that
+    /// stopped continues it; a replacement needs it still running and
+    /// otherwise returns the draft to the composer.
+    fn send_to_task(
+        &mut self,
+        task_id: &str,
+        sub: Submission,
+        admission: PromptAdmission,
+    ) -> Vec<Action> {
+        let continuing = self
+            .task_continuation
+            .as_ref()
+            .is_some_and(|pending| pending.task_id() == task_id);
+        let tx = match self.subagent_steers.get(task_id) {
+            Some(tx) if !continuing => tx.clone(),
+            _ if admission == PromptAdmission::Interrupt => {
+                self.subagent_input_box
+                    .set_state(InputState::new(sub.draft, sub.images));
+                self.flash(TASK_NOT_RUNNING.into());
+                return vec![];
+            }
+            _ => {
+                self.start_task_continuation(task_id, sub);
+                return vec![];
+            }
+        };
         let Submission {
             text,
             images,
@@ -4186,44 +4336,6 @@ impl App {
             commits,
             draft,
         } = sub;
-        self.steer_task(&task_id, text, images, mentions, commits, draft)
-    }
-
-    /// The one place a steer reaches a running task, shared by the composer
-    /// and by commands that expand into a prompt, so neither can drift from
-    /// the queue bookkeeping the panel renders from. Returns the draft to the
-    /// composer when the task stopped being steerable.
-    fn steer_task(
-        &mut self,
-        task_id: &str,
-        text: String,
-        images: Vec<ImageSource>,
-        mentions: Vec<Mention>,
-        commits: Vec<CommitRef>,
-        draft: InputDraft,
-    ) -> Vec<Action> {
-        if self
-            .task_continuation
-            .as_ref()
-            .is_some_and(|pending| pending.task_id() == task_id)
-            || !self.subagent_steers.contains_key(task_id)
-        {
-            self.start_task_continuation(
-                task_id,
-                Submission {
-                    text,
-                    images,
-                    mentions,
-                    commits,
-                    draft,
-                },
-            );
-            return vec![];
-        }
-        let Some(tx) = self.subagent_steers.get(task_id) else {
-            self.subagent_input_box.set_draft(draft);
-            return vec![];
-        };
         let input = AgentInput {
             message: text.clone(),
             mode: AgentMode::Build,
@@ -4238,12 +4350,96 @@ impl App {
             resume: false,
             message_id: None,
         };
-        let id = tx.push(input);
+        let pending = self
+            .pending_subagent_steers
+            .entry(task_id.to_owned())
+            .or_default();
+        if admission != PromptAdmission::Interrupt {
+            let id = tx.push(input);
+            pending.push_back(PendingSteer {
+                id,
+                text,
+                draft,
+                from_agent: false,
+            });
+            return vec![];
+        }
+        let replacement = tx.replace(input);
+        pending.push_back(PendingSteer {
+            id: replacement.id,
+            text,
+            draft,
+            from_agent: false,
+        });
+        self.adopt_task_replacement(task_id, replacement.id, replacement.superseded);
+        vec![]
+    }
+
+    /// Lists guidance the agent queued on a running task beside the user's
+    /// own, unless the task already read it.
+    fn task_guidance_queued(
+        &mut self,
+        task_id: &str,
+        id: QueueItemId,
+        text: String,
+        interrupt: bool,
+        superseded: Option<QueueItemId>,
+    ) {
+        if self
+            .subagent_steers
+            .get(task_id)
+            .is_some_and(|queue| queue.entries().iter().all(|entry| entry.id != id))
+        {
+            return;
+        }
+        let draft = InputDraft {
+            text: text.clone(),
+            paste_ranges: Vec::new(),
+        };
         self.pending_subagent_steers
             .entry(task_id.to_owned())
             .or_default()
-            .push_back(PendingSteer { id, text, draft });
-        vec![]
+            .push_back(PendingSteer {
+                id,
+                text,
+                draft,
+                from_agent: true,
+            });
+        if interrupt {
+            self.adopt_task_replacement(task_id, id, superseded);
+        }
+        self.clamp_active_queue_focus();
+    }
+
+    /// Records `id` as the task's replacement, which leads its queue the way
+    /// Replacing leads the panel, so moving guidance never crosses it.
+    pub(super) fn adopt_task_replacement(
+        &mut self,
+        task_id: &str,
+        id: QueueItemId,
+        superseded: Option<QueueItemId>,
+    ) {
+        if let Some(pending) = self.pending_subagent_steers.get_mut(task_id) {
+            pending.retain(|item| Some(item.id) != superseded);
+            if let Some(item) = pending
+                .iter()
+                .position(|item| item.id == id)
+                .and_then(|index| pending.remove(index))
+            {
+                pending.push_front(item);
+            }
+        }
+        self.subagent_replacements.insert(task_id.to_owned(), id);
+        self.release_task_interactions(task_id);
+    }
+
+    /// A replaced turn takes its open question and auth wait with it, as a
+    /// cancelled task does, though the task itself keeps running.
+    pub(super) fn release_task_interactions(&mut self, task_id: &str) {
+        self.clear_auth_waiter(Some(task_id));
+        if self.question_subagent.as_deref() == Some(task_id) {
+            self.close_blocking_question();
+        }
     }
 
     fn intercept_inspection_submission(&mut self, text: &str) -> bool {
@@ -4251,8 +4447,8 @@ impl App {
         if self.refuse_disabled_command(token) {
             return true;
         }
-        if token.eq_ignore_ascii_case("/decisions") {
-            self.execute_decisions(args);
+        if token.eq_ignore_ascii_case("/decisions") && args.trim().is_empty() {
+            self.execute_decisions();
             return true;
         }
         if token.eq_ignore_ascii_case("/context") {
@@ -4515,20 +4711,22 @@ impl App {
         }
     }
 
+    /// Withdraws the user's unread steers into the unsent list. The agent's
+    /// stay queued: the task's settlement hands them back to the agent.
     fn preserve_unconsumed_steers(&mut self, task_id: &str) {
-        let remaining = self
-            .subagent_steers
-            .remove(task_id)
-            .map(|queue| queue.drain())
-            .unwrap_or_default();
+        self.subagent_replacements.remove(task_id);
+        let queue = self.subagent_steers.remove(task_id);
         let Some(pending) = self.pending_subagent_steers.remove(task_id) else {
             return;
         };
-        let remaining_ids: std::collections::HashSet<_> =
-            remaining.into_iter().map(|(id, _)| id).collect();
         let unsent: VecDeque<_> = pending
             .into_iter()
-            .filter(|item| remaining_ids.contains(&item.id))
+            .filter(|item| {
+                !item.from_agent
+                    && queue
+                        .as_ref()
+                        .is_some_and(|queue| queue.remove(item.id).is_some())
+            })
             .collect();
         if !unsent.is_empty() {
             self.unsent_subagent_steers
@@ -4579,9 +4777,7 @@ impl App {
             return actions;
         }
 
-        let command_action = self
-            .command_palette
-            .handle_key(key, &self.input_box.buffer.value());
+        let command_action = self.command_palette.handle_key(key);
         if let Some(actions) = self.handle_command_action(command_action) {
             return actions;
         }
@@ -4607,6 +4803,10 @@ impl App {
             }
             InputAction::PaletteSync(val) => {
                 self.sync_dropdowns(&val);
+                vec![]
+            }
+            InputAction::CaretMoved => {
+                self.resync_command_palette();
                 vec![]
             }
             InputAction::Passthrough(key) => {
@@ -4652,6 +4852,11 @@ impl App {
             }
             InputAction::ContinueLine | InputAction::None => vec![],
         }
+    }
+
+    fn flash_usage(&mut self, usage: &str) -> Vec<Action> {
+        self.flash(usage.into());
+        vec![]
     }
 
     fn quit(&mut self) -> Vec<Action> {
@@ -4762,7 +4967,7 @@ impl App {
 
     pub(crate) fn handle_cancel(&mut self) -> Vec<Action> {
         if let Err(error) = self.poll_background_delivery() {
-            self.flash(error);
+            self.flash(error.to_string());
         }
         if self.background_delivery.fence.admission_error().is_some() {
             self.stop_background_work();
@@ -4793,16 +4998,19 @@ impl App {
         self.preserve_all_unconsumed_steers();
         self.subagent_steers.clear();
         self.pending_subagent_steers.clear();
+        self.subagent_replacements.clear();
         self.shell.cancel_all();
         for chat in &mut self.chats {
             chat.flush();
             chat.cancel_in_progress();
             chat.clear_retry();
         }
+        self.sync_todo_panel();
         self.main_chat()
             .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
         if !preserve_queue {
             self.queue.clear();
+            self.state.goal.take_kickoff();
             self.replacement_item = None;
             if !await_terminal {
                 self.status = Status::Idle;
@@ -4836,6 +5044,7 @@ impl App {
         self.chats[index].cancel_in_progress();
         self.chats[index].mark_finished(TaskOutcome::Killed, CANCELLED_TEXT);
         self.sync_subagents();
+        self.sync_todo_panel();
         self.subagent_answers.remove(&task_id);
         self.clear_auth_waiter(Some(&task_id));
         self.preserve_unconsumed_steers(&task_id);
@@ -5254,7 +5463,7 @@ impl App {
                 let cancelled_error = matches!(&envelope.event, AgentEvent::Error { .. });
                 self.cancelling_run = None;
                 self.status =
-                    if self.replacement_item.is_some() || !self.queue.panel_entries().is_empty() {
+                    if self.replacement_item.is_some() || !self.queue.live_entries().is_empty() {
                         Status::Streaming
                     } else {
                         Status::Idle
@@ -5262,6 +5471,9 @@ impl App {
                 self.refresh_record_index();
                 if cancelled_error {
                     self.queue.resume();
+                }
+                if mem::take(&mut self.goal_replaces_run) {
+                    self.rearm_background();
                 }
                 self.automation_run_ended(TurnOutcome::Cancelled, None);
             }
@@ -5304,18 +5516,28 @@ impl App {
             }
         }
 
-        if envelope.subagent.is_none()
-            && matches!(
-                &envelope.event,
+        if envelope.subagent.is_none() {
+            let site = match &envelope.event {
                 AgentEvent::Done {
-                    reason: caudra_agent::DoneReason::MaxTurns
-                        | caudra_agent::DoneReason::MaxTokens
-                        | caudra_agent::DoneReason::Cancelled,
+                    reason: caudra_agent::DoneReason::MaxTurns,
                     ..
-                } | AgentEvent::Error { .. }
-            )
-        {
-            self.suppress_background_wakes();
+                } => Some(tasks::WAKES_SUPPRESSED_RUN_MAX_TURNS),
+                AgentEvent::Done {
+                    reason: caudra_agent::DoneReason::MaxTokens,
+                    ..
+                } => Some(tasks::WAKES_SUPPRESSED_RUN_MAX_TOKENS),
+                AgentEvent::Done {
+                    reason: caudra_agent::DoneReason::Cancelled,
+                    ..
+                } => Some(tasks::WAKES_SUPPRESSED_RUN_CANCELLED),
+                AgentEvent::Error { .. } => Some(tasks::WAKES_SUPPRESSED_RUN_ERROR),
+                _ => None,
+            };
+            if let Some(site) = site
+                && !self.shutting_down()
+            {
+                self.suppress_background_wakes(site);
+            }
         }
 
         match &envelope.event {
@@ -5421,6 +5643,7 @@ impl App {
         if matches!(envelope.event, AgentEvent::StreamReset) {
             self.chats[chat_idx].stream_reset();
             self.discard_stream_delegations(chat_idx);
+            self.sync_todo_panel();
             return vec![];
         }
 
@@ -5708,6 +5931,16 @@ impl App {
             AgentEvent::ModelRerouted(reroute) => {
                 return self.model_rerouted(chat_idx, main_agent, *reroute);
             }
+            AgentEvent::TaskGuidanceQueued {
+                task_id,
+                id,
+                text,
+                interrupt,
+                superseded,
+            } => {
+                self.task_guidance_queued(&task_id, id, text, interrupt, superseded);
+                return vec![];
+            }
             event => event,
         };
 
@@ -5719,7 +5952,7 @@ impl App {
         } else {
             None
         };
-        let todo_changed = matches!(&event, AgentEvent::ToolDone(e) if matches!(&e.output, ToolOutput::TodoList(_)));
+        let todo_changed = Chat::touches_todos(&event);
         if matches!(event, AgentEvent::ToolDone(_))
             && let Some(scale) = self
                 .route_model(self.state.applied_mode)
@@ -5766,6 +5999,14 @@ impl App {
             if chat_idx == 0 {
                 self.on_queue_item_consumed(id, display, images);
             } else if let Some(task_id) = subagent_id {
+                if self.subagent_replacements.get(&task_id) == Some(&id) {
+                    self.subagent_replacements.remove(&task_id);
+                    let chat = &mut self.chats[chat_idx];
+                    chat.flush();
+                    chat.cancel_in_progress();
+                    chat.push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+                    self.sync_todo_panel();
+                }
                 self.chats[chat_idx].show_user_prompt(display, images);
                 if let Some(pending) = self.pending_subagent_steers.get_mut(&task_id) {
                     pending.retain(|queued| queued.id != id);
@@ -5852,6 +6093,7 @@ impl App {
             match result {
                 ChatEventResult::Done => {
                     self.status_bar.clear_flash();
+                    self.settle_open_run();
                     self.bind_main_chat_sources();
                     if !self.goal_deferred {
                         self.state.turns += 1;
@@ -5866,6 +6108,7 @@ impl App {
                     }
                 }
                 ChatEventResult::Error(message) => {
+                    self.settle_open_run();
                     self.bind_main_chat_sources();
                     self.cancel_queue_edit();
                     // The transcript keeps what the turn managed to write, so say so here: the
@@ -5932,6 +6175,7 @@ impl App {
     ) {
         self.chats[chat_idx].stream_reset();
         self.discard_stream_delegations(chat_idx);
+        self.sync_todo_panel();
         let Some(deadline) = Instant::now().checked_add(Duration::from_millis(delay_ms)) else {
             self.chats[chat_idx].clear_retry();
             tracing::warn!(
@@ -6080,7 +6324,7 @@ impl App {
             .command_palette
             .resolve(&requested)
             .ok_or_else(|| format!("unknown command '{name}'"))?;
-        if self.command_is_out_of_scope(&resolved) {
+        if self.command_is_out_of_scope(&resolved, args) {
             return Err(MAIN_ONLY_CMD_MSG.to_string());
         }
         Ok(self.execute_command(
@@ -6095,8 +6339,8 @@ impl App {
     /// A command whose effect lands on the main session's turn or history has
     /// no meaning while a task owns the screen, so it says so instead of
     /// acting somewhere the user is not looking.
-    fn command_is_out_of_scope(&self, name: &str) -> bool {
-        !self.is_main_chat() && self.command_palette.is_main_only(name)
+    fn command_is_out_of_scope(&self, name: &str, args: &str) -> bool {
+        !self.is_main_chat() && self.command_palette.is_main_only(name, args)
     }
 
     /// A built-in whose experiment is off is hidden, but typing its exact
@@ -6119,7 +6363,7 @@ impl App {
     /// {depth} is the `caudra.api.run_command` hop count, forwarded to a Lua
     /// handler so an alias cycle keeps counting. 0 when the user typed it.
     fn execute_command(&mut self, cmd: ParsedCommand, depth: u8) -> Vec<Action> {
-        if self.command_is_out_of_scope(&cmd.name) {
+        if self.command_is_out_of_scope(&cmd.name, &cmd.args) {
             self.flash(MAIN_ONLY_CMD_MSG.into());
             return vec![];
         }
@@ -6153,8 +6397,9 @@ impl App {
                 self.docs_modal.open(&cmd.args);
                 vec![]
             }
-            SEARCH_HISTORY_COMMAND => {
-                self.open_search(SearchTab::Project, cmd.args.trim());
+            SEARCH_COMMAND => {
+                let (tab, words) = search_tab(&cmd.args);
+                self.open_search(tab, words);
                 vec![]
             }
             "/changelog" => {
@@ -6165,10 +6410,17 @@ impl App {
                 self.execute_tools();
                 vec![]
             }
-            "/decisions" => {
-                self.execute_decisions(&cmd.args);
-                vec![]
-            }
+            "/decisions" => match subcommand(&cmd.args) {
+                (word, _) if word.is_empty() => {
+                    self.execute_decisions();
+                    vec![]
+                }
+                (word, "") if word == MODEL_ARG => self.open_decision_model_picker(),
+                (word, "") if word == NEXT_ARG => {
+                    self.cycle_decision_endpoint(ProvidersConfig::load)
+                }
+                _ => self.flash_usage(DECISIONS_USAGE),
+            },
             "/skills" => {
                 self.execute_skills();
                 vec![]
@@ -6182,10 +6434,9 @@ impl App {
                     vec![Action::Btw(question)]
                 }
             }
+            "/catchup" => vec![Action::Catchup(cmd.args.trim().into())],
             "/extract" => vec![Action::Extract],
             "/goal" => self.execute_goal(&cmd.args),
-            "/goal-clear" => self.clear_goal(),
-            "/goal-model" => self.open_goal_model_picker(),
             "/autopilot" => self.execute_autopilot(&cmd.args),
             "/continue" => self.continue_run(),
             "/new" => vec![Action::RequestNewSession],
@@ -6193,13 +6444,20 @@ impl App {
                 self.focus_active_queue();
                 vec![]
             }
-            "/stash" => self.run_builtin(BuiltinAction::StashPush),
-            "/stash-pop" => self.run_builtin(BuiltinAction::StashPop),
-            "/stash-list" => self.run_builtin(BuiltinAction::StashList),
-            "/dismiss-update" => {
-                self.dismiss_update();
-                vec![]
-            }
+            "/stash" => match subcommand(&cmd.args) {
+                (word, _) if word.is_empty() => self.run_builtin(BuiltinAction::StashPush),
+                (word, "") if word == POP_ARG => self.run_builtin(BuiltinAction::StashPop),
+                (word, "") if word == LIST_ARG => self.run_builtin(BuiltinAction::StashList),
+                _ => self.flash_usage(STASH_USAGE),
+            },
+            "/update" => match subcommand(&cmd.args) {
+                (word, _) if word.is_empty() => self.request_update(),
+                (word, "") if word == DISMISS_ARG => {
+                    self.dismiss_update();
+                    vec![]
+                }
+                _ => self.flash_usage(UPDATE_USAGE),
+            },
             "/memory" => self.open_memory_inspector(),
             "/learn" => self.open_learn_inspector(),
             "/tasks" => self.execute_task_control(&cmd.args),
@@ -6220,14 +6478,16 @@ impl App {
                 self.execute_builtin_workflow(workflow::ROOT_CAUSE_WORKFLOW, &cmd.args)
             }
             "/automations" => self.execute_automations(&cmd.args),
-            "/sessions" => self.sessions_browse(),
-            "/move-session" | "/migrate-sessions" => {
-                let destination = cmd.args.trim();
-                vec![Action::OpenSessionRelocation {
-                    bulk: cmd.name == "/migrate-sessions",
-                    destination: (!destination.is_empty()).then(|| destination.to_owned()),
-                }]
-            }
+            "/sessions" => match subcommand(&cmd.args) {
+                (word, _) if word.is_empty() => self.sessions_browse(),
+                (word, destination) if word == MOVE_ARG || word == MIGRATE_ARG => {
+                    vec![Action::OpenSessionRelocation {
+                        bulk: word == MIGRATE_ARG,
+                        destination: (!destination.is_empty()).then(|| destination.to_owned()),
+                    }]
+                }
+                _ => self.flash_usage(SESSIONS_USAGE),
+            },
             "/worktree" => match WorktreeView::parse(&cmd.args) {
                 Ok(view) => vec![Action::OpenWorktrees(view)],
                 Err(usage) => {
@@ -6236,21 +6496,23 @@ impl App {
                 }
             },
             "/rename" => self.rename_session(&cmd.args),
-            "/model" => {
-                self.model_picker.open(
-                    &self.state.model,
-                    &self.model_policy,
-                    self.active_decision_endpoint(),
-                );
-                vec![Action::RefreshModels]
-            }
-            "/favorite-next" => self.cycle_favorite_model(),
+            "/fork" => self.fork_latest(),
+            "/model" => match subcommand(&cmd.args) {
+                (word, _) if word.is_empty() => {
+                    self.model_picker.open(
+                        &self.state.model,
+                        &self.model_policy,
+                        self.active_decision_endpoint(),
+                    );
+                    vec![Action::RefreshModels]
+                }
+                (word, "") if word == NEXT_ARG => self.cycle_favorite_model(),
+                _ => self.flash_usage(MODEL_USAGE),
+            },
             "/accounts" => {
                 self.open_accounts();
                 vec![]
             }
-            "/decision-model" => self.open_decision_model_picker(),
-            "/decision-next" => self.cycle_decision_endpoint(ProvidersConfig::load),
             "/system-prompt" => {
                 self.execute_system_prompt();
                 vec![]
@@ -6272,13 +6534,17 @@ impl App {
             "/env" => self.open_env(),
             "/settings" => self.open_settings(),
             "/permissions" => {
+                let discover = match subcommand(&cmd.args) {
+                    (word, _) if word.is_empty() => false,
+                    (word, "") if word == DISCOVER_ARG || word == SUGGESTED_ARG => true,
+                    _ => return self.flash_usage(PERMISSIONS_USAGE),
+                };
                 match self.open_permissions_picker() {
-                    Ok(()) => {
-                        if matches!(cmd.args.trim(), "discover" | "suggested") {
-                            self.permission_ui.show_discovery = true;
-                            self.permissions_picker.show_discovery();
-                        }
+                    Ok(()) if discover => {
+                        self.permission_ui.show_discovery = true;
+                        self.permissions_picker.show_discovery();
                     }
+                    Ok(()) => {}
                     Err(error) => self.flash(error.to_string()),
                 }
                 vec![]
@@ -6461,7 +6727,14 @@ impl App {
                 text: text.clone(),
                 paste_ranges: Vec::new(),
             };
-            return self.steer_task(&task_id, text, Vec::new(), mentions, commits, draft);
+            let sub = Submission {
+                text,
+                images: Vec::new(),
+                mentions,
+                commits,
+                draft,
+            };
+            return self.send_to_task(&task_id, sub, PromptAdmission::Steer);
         }
         self.submit_or_queue(QueuedMessage {
             text,
@@ -6563,15 +6836,18 @@ impl App {
         }
     }
 
-    /// `builtin_skills.pstack` as saved now. A remote tab reads its commands from its own
+    /// `builtin_skills.packs()` as saved now. A remote tab reads its commands from its own
     /// project, so it rediscovers them here; a local one takes them from [`Self::reload_commands`].
-    pub(crate) fn set_pstack(&mut self, on: bool) {
-        self.pstack = on;
+    pub(crate) fn set_skill_packs(&mut self, packs: SkillPacks) {
+        self.skill_packs = packs;
+        if self.settings_modal.is_open() {
+            self.settings_modal.set_pstack(self.pstack_roles());
+        }
         if !self.no_commands
             && let Some(context) = &self.remote_project_context
         {
             self.command_palette.set_custom_commands(Arc::from(
-                caudra_agent::command::discover_remote_commands(context, on),
+                caudra_agent::command::discover_remote_commands(context, &self.skill_packs),
             ));
         }
     }
@@ -6622,7 +6898,7 @@ impl App {
             } else {
                 Arc::from(caudra_agent::command::discover_remote_commands(
                     &change.context,
-                    self.pstack,
+                    &self.skill_packs,
                 ))
             });
         self.workspace_session = Some(change.workspace);
@@ -6684,7 +6960,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 53] {
+    fn overlays(&self) -> [&dyn Overlay; 54] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -6713,6 +6989,7 @@ impl App {
             &self.message_actions,
             &self.queue_actions,
             &self.mode_submission,
+            &self.update_prompt,
             &self.review,
             &self.command_modal,
             &self.theme_picker,
@@ -6742,7 +7019,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 53] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 54] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -6771,6 +7048,7 @@ impl App {
             &mut self.message_actions,
             &mut self.queue_actions,
             &mut self.mode_submission,
+            &mut self.update_prompt,
             &mut self.review,
             &mut self.command_modal,
             &mut self.theme_picker,
@@ -6975,6 +7253,7 @@ impl App {
         }
         self.queue.clear();
         self.shell.cancel_all();
+        self.mark_open_run_shut_down();
     }
 
     pub(crate) fn disconnect_agent_queue(&mut self) {
@@ -6982,7 +7261,10 @@ impl App {
     }
 
     pub(crate) fn goal_checkin_due(&self) -> bool {
-        (self.goal_deferred || self.autopilot_checkin_due || self.state.goal.wait_over())
+        (self.goal_deferred
+            || self.autopilot_checkin_due
+            || self.state.goal.wait_over()
+            || self.state.goal.kickoff_pending())
             && self.state.goal.snapshot().is_some()
     }
 
@@ -7033,6 +7315,7 @@ impl App {
         self.suspend_permission_editor();
         self.close_stream_modal();
         self.overlays_mut().iter_mut().for_each(|o| o.close());
+        self.settings.parked = None;
     }
 
     /// Hides the update banner in every session until Caudra restarts. Nothing
@@ -7045,6 +7328,52 @@ impl App {
         self.update_notice.dismiss();
         self.update_banner = Watch::default();
         self.update_close = None;
+        self.update_text = None;
+    }
+
+    /// The prompt needs every session's state, which only the event loop
+    /// holds, so it opens from there.
+    pub(super) fn request_update(&mut self) -> Vec<Action> {
+        if self.update_banner.get().is_none() {
+            self.flash(NO_UPDATE_AVAILABLE_MSG.into());
+            return Vec::new();
+        }
+        vec![Action::OpenUpdatePrompt]
+    }
+
+    /// `working` counts the sessions the update would stop mid-work.
+    pub(crate) fn open_update_prompt(&mut self, flow: &UpdateFlow, working: usize) {
+        let Some(available) = self.update_banner.get() else {
+            self.flash(NO_UPDATE_AVAILABLE_MSG.into());
+            return;
+        };
+        match flow {
+            UpdateFlow::Unavailable(reason) => self.flash(reason.clone()),
+            flow => {
+                self.update_prompt
+                    .open(available, *flow == UpdateFlow::Restart, working);
+            }
+        }
+    }
+
+    pub(super) fn handle_update_prompt(&mut self, action: UpdatePromptAction) -> Vec<Action> {
+        let choice = match action {
+            UpdatePromptAction::Consumed => return Vec::new(),
+            UpdatePromptAction::Copy(text) => {
+                self.copy_to_clipboard(&text);
+                return Vec::new();
+            }
+            UpdatePromptAction::Close => UpdateChoice::NotNow,
+            UpdatePromptAction::Select(choice) => choice,
+        };
+        self.update_prompt.close();
+        match (choice, self.update_banner.get()) {
+            (UpdateChoice::Restart | UpdateChoice::Exit, Some(available)) => {
+                let channel = available.channel;
+                self.quit_with(ExitRequest::Update(channel))
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Every poller that feeds the screen, in one place and never in `view`;
@@ -7463,6 +7792,9 @@ impl App {
         self.state
             .session_mut()
             .add_model_usage(&key, purpose, usage.billed(cost, billing));
+        if purpose.ledgered_at_source() {
+            return;
+        }
         self.storage_writer.record_usage(TurnUsage {
             provider: provider.to_owned(),
             account: account.unwrap_or_default().to_owned(),
@@ -7616,6 +7948,7 @@ impl App {
             }
             chat.fail_in_progress_with_message(message.into());
         }
+        self.sync_todo_panel();
     }
 
     /// Marks unfinished subagent chats as ended and drops them from
@@ -7656,7 +7989,7 @@ impl App {
             self.docs_modal.handle_paste(text);
             return;
         }
-        if self.mode_submission.is_open()
+        if (self.mode_submission.is_open() || self.update_prompt.is_open())
             && !self.permission_prompt_holds_input()
             && !self.question_form.is_open()
         {
@@ -7702,7 +8035,10 @@ impl App {
         try_picker!(self.message_actions);
         try_picker!(self.queue_actions);
         try_picker!(self.review);
-        try_picker!(self.command_modal);
+        if self.command_modal.handle_paste(text) {
+            self.resync_command_palette();
+            return;
+        }
         try_picker!(self.theme_picker);
         try_picker!(self.prompt_profile_picker);
         try_picker!(self.model_picker);
@@ -7796,7 +8132,7 @@ impl App {
             return;
         }
         let input = self.active_input_box_mut();
-        input.set_input(text);
+        input.buffer.replace_all(&text);
         input.move_to_end();
         self.resync_dropdowns();
     }
@@ -7938,9 +8274,29 @@ pub(crate) fn no_favorites_msg() -> String {
 }
 
 fn is_goal_clear(args: &str) -> bool {
-    GOAL_CLEAR_ARGS
-        .iter()
-        .any(|clear| args.eq_ignore_ascii_case(clear))
+    args.eq_ignore_ascii_case(CLEAR_ARG)
+        || GOAL_CLEAR_ALIASES
+            .iter()
+            .any(|clear| args.eq_ignore_ascii_case(clear))
+}
+
+/// The tab `/search` opens on, named by its first word, and the words to
+/// search for.
+fn search_tab(args: &str) -> (SearchTab, &str) {
+    let (word, rest) = subcommand(args);
+    match word.as_str() {
+        CHAT_ARG => (SearchTab::ThisChat, rest),
+        PROJECT_ARG => (SearchTab::Project, rest),
+        ALL_ARG => (SearchTab::AllProjects, rest),
+        _ => (SearchTab::Project, args.trim()),
+    }
+}
+
+/// A command's first argument word, lowercased for matching, and the rest.
+fn subcommand(args: &str) -> (String, &str) {
+    let args = args.trim();
+    let (word, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    (word.to_ascii_lowercase(), rest.trim())
 }
 
 /// Names a workflow agent the way the inspector does, by phase and label,

@@ -35,7 +35,7 @@ use strum::Display;
 
 use crate::agent::{GoalResult, GoalVerdict};
 use crate::autopilot::{
-    AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
+    AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
 };
 use crate::code::output::{CodeCall, CodeOutput, CodeProgressEvent};
 use crate::decisions::{DecisionNote, PendingDecision};
@@ -2408,18 +2408,23 @@ impl ToolOutput {
     /// when the batch as a whole was cancelled, and the last one to set a list
     /// wins.
     pub fn todo_update(&self, is_error: bool) -> Option<&[TodoItem]> {
+        self.todo_update_at(is_error).map(|(_, items)| items)
+    }
+
+    /// [`Self::todo_update`], with the batch entry that set the list, `None`
+    /// when the result itself did.
+    pub fn todo_update_at(&self, is_error: bool) -> Option<(Option<usize>, &[TodoItem])> {
         match self {
-            Self::TodoList(items) if !is_error => Some(items),
+            Self::TodoList(items) if !is_error => Some((None, items)),
             Self::Batch { entries, .. } => {
-                entries
-                    .iter()
-                    .rev()
-                    .find_map(|entry| match (entry.status, &entry.output) {
+                entries.iter().enumerate().rev().find_map(|(index, entry)| {
+                    match (entry.status, &entry.output) {
                         (BatchToolStatus::Success, Some(Self::TodoList(items))) => {
-                            Some(items.as_slice())
+                            Some((Some(index), items.as_slice()))
                         }
                         _ => None,
-                    })
+                    }
+                })
             }
             _ => None,
         }
@@ -3040,6 +3045,12 @@ pub enum AutopilotEvent {
     ImplementPlan {
         seq: u32,
     },
+    /// What engagement `engagement` runs without. It changes nothing about
+    /// the engagement and is never stored.
+    Caveat {
+        engagement: u32,
+        caveat: AutopilotCaveat,
+    },
     Ended {
         reason: AutopilotEnd,
         engagement: u32,
@@ -3093,6 +3104,19 @@ pub enum AgentEvent {
         /// the roster the batch actually dispatched.
         #[serde(skip_serializing_if = "Option::is_none")]
         roster: Option<Vec<BatchToolEntry>>,
+        /// The whole list a `todo_write` has written so far. An item joins
+        /// once its content begins and reads as pending until its status
+        /// arrives. `Some` only when an item was added or one changed;
+        /// `ToolDone` replaces it with the list the call stored.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        todos: Option<Vec<TodoItem>>,
+        /// Every file a `file_apply_patch` has described so far, the last
+        /// possibly still being written, read from its own text and drawn
+        /// without line numbers, since nothing has read a file yet. `Some`
+        /// only when what it draws changed; `ToolDone` replaces it with the
+        /// diff the call applied.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        patch: Option<Vec<PatchedFile>>,
         /// The briefs the delegating calls in this fragment are writing: the
         /// call itself, or the `batch` children that moved. Empty for every
         /// fragment that delegates nothing, which is nearly all of them.
@@ -3245,6 +3269,16 @@ pub enum AgentEvent {
     },
     QueueBatchConsumed {
         items: Vec<QueueConsumedItem>,
+    },
+    /// The agent queued guidance on a running task's steering queue, which a
+    /// task chat shows as waiting until the task consumes it. With
+    /// `interrupt` it is the task's replacement and drops `superseded`.
+    TaskGuidanceQueued {
+        task_id: String,
+        id: crate::QueueItemId,
+        text: String,
+        interrupt: bool,
+        superseded: Option<crate::QueueItemId>,
     },
     QueueDrained,
     Done {
@@ -4361,6 +4395,17 @@ mod tests {
         is_error: bool,
     ) -> Option<Vec<TodoItem>> {
         output.todo_update(is_error).map(<[TodoItem]>::to_vec)
+    }
+
+    #[test_case(ToolOutput::TodoList(pending(EARLIER_TODO)) => Some(None) ; "a_direct_update_names_no_entry")]
+    #[test_case(
+        batch(vec![(BatchToolStatus::Success, todo_list(EARLIER_TODO)), (BatchToolStatus::Success, todo_list(LATER_TODO)), (BatchToolStatus::Error, todo_list(EARLIER_TODO))])
+        => Some(Some(1)) ; "a_batch_names_the_last_successful_entry"
+    )]
+    fn todo_update_at_names_the_entry_that_set_the_list(
+        output: ToolOutput,
+    ) -> Option<Option<usize>> {
+        output.todo_update_at(false).map(|(index, _)| index)
     }
 
     const ENVIRONMENT_HEADLINE: &str = "ubuntu 24.04 · linux/x86_64";
@@ -6522,6 +6567,8 @@ mod tests {
             size: None,
             body: None,
             roster: None,
+            todos: None,
+            patch: None,
             delegations: Vec::new(),
             complete,
         }

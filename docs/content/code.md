@@ -33,7 +33,7 @@ A module is a namespace of calls that reach beyond the interpreter. Each call is
 | `host` | `environment`: what the machine commands run on offers |
 | `workflow` | `list`, `validate`, `start`, `status`, `inspect`, `history`, `pause`, `resume`, `stop` |
 | `automation` | `list`, `validate`, `history` |
-| `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
+| `pstack` | `log`, `check_plan`, `worktree_audit`, `watch_pr`, `orch`, `statechart`: [pstack's scripts](#pstack-scripts), only while the pstack skill is on |
 
 `help` is the one other name a snippet starts with. The `code` description carries one line per module, and `help` loads the rest when the model needs it:
 
@@ -58,7 +58,7 @@ Variables that a run defines are still there in the next run of the same agent. 
 
 ## The Python subset
 
-Snippets run in a Python subset on the bundled Monty worker. There is no filesystem, network, subprocess, class inheritance, or third-party package, and unseeded randomness is refused. The standard modules are `asyncio`, `base64`, `binascii`, `bisect`, `collections`, `copy`, `csv`, `dataclasses`, `datetime`, `functools`, `hashlib`, `itertools`, `json`, `math`, `os`, `pathlib`, `posixpath`, `random`, `re`, `sys`, `time`, `tomllib`, `typing`, and `unicodedata`.
+Snippets run in a Python subset on the bundled Monty worker. There is no filesystem, network, subprocess, class inheritance, or third-party package, and unseeded randomness is refused. The standard modules are `asyncio`, `base64`, `binascii`, `bisect`, `collections`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `functools`, `hashlib`, `itertools`, `json`, `math`, `os`, `pathlib`, `posixpath`, `random`, `re`, `sys`, `time`, `tomllib`, `typing`, and `unicodedata`.
 
 Clocks read the host clock: `time.time()`, `time.monotonic()`, `time.perf_counter()`, and `datetime.now()` answer, and the time zone is UTC. `time.sleep()` and `await asyncio.sleep()` wait for real, up to the run's `timeoutSec`. `asyncio.sleep()` runs beside calls gathered with it, so a snippet can poll:
 
@@ -213,7 +213,7 @@ ranked = await decisions.rerank("crashes when saving a file", titles, threshold=
 
 `rerank()` judges up to 256 candidates, each a string or a small dict. `index` is a candidate's position in `candidates`, and `score` is the probability that it is relevant. `threshold` drops candidates below it, and `top_k` keeps at most that many. Candidates go out 64 to a request, with up to 4 requests at once. Each request waits up to one [`rerank_timeout_ms`](/docs/configuration/#decisions) for every 16 candidates it holds, like Caudra's own reranking, unless the call passes a shorter `timeout_ms`. A `decide()` call waits up to `timeout_ms` from the configuration. An empty list returns `[]` without a request.
 
-The model learns how to use both from the `# MCP servers` reminder, which describes them while an endpoint is active, with or without servers. Without an endpoint, a call raises `RuntimeError` that names `/decision-model`.
+The model learns how to use both from the `# MCP servers` reminder, which describes them while an endpoint is active, with or without servers. Without an endpoint, a call raises `RuntimeError` that names `/decisions model`.
 
 The reminder also tells the model how to get reliable answers, following the habits of Caudra's own question sets:
 
@@ -263,8 +263,9 @@ r["code"] == 0
 | `pstack.worktree_audit("-b", "origin/main", repo)` | `worktree-audit.sh` | Fetches the base branch, best effort, then lists every worktree with its branch state. `LAST_CHAT` names the newest Caudra session that worked there |
 | `pstack.watch_pr("--pr", "123", "--status-only")` | `watch-pr` | Reports a pull request's checks and reviews through the GitHub CLI, `gh`. Without `--status-only` it polls until a verdict, so give the run a `timeoutSec` that covers the wait |
 | `pstack.orch("--store", dir, ...)` | `orch.ts` | Reads and writes the orchestrate store in the same file format. Every call names its store |
+| `pstack.statechart("from-spec", "Pay.tla")` | `statechart.mjs` | Checks a TLA+ spec with tla-checker in process and draws what the user sees as Mermaid charts, one per bug it finds, into a `Pay-statechart` folder beside the spec. `from-chart` turns an agreed chart into a TLA+ skeleton and checks it, and `compare` diffs two charts. The spec's mapping is a Rhai `Pay.map.rhai`; charts are `.mmd` only, with no `--png` |
 
-`pstack.watch_pr("--help")` and `pstack.orch("--help")` list every option. A long-running call shows its latest line on the card. A run that reaches its `timeoutSec` stops its calls too, so a `watch_pr` still polling ends with it. To watch a pull request without holding the turn, arm the `pstack-watch-pr` [automation](/docs/automations/) that `pstack/poteto-mode/playbooks/babysit.md` describes.
+`pstack.watch_pr("--help")`, `pstack.orch("--help")`, and `pstack.statechart("--help")` list every option. A long-running call shows its latest line on the card. A run that reaches its `timeoutSec` stops its calls too, so a `watch_pr` still polling ends with it. To watch a pull request without holding the turn, arm the `pstack-watch-pr` [automation](/docs/automations/) that `pstack/poteto-mode/playbooks/babysit.md` describes.
 
 The scripts run on this machine. In a [remote workspace](/docs/remote-workspaces/) the calls raise `RuntimeError`, and the agent follows the skill's steps with `shell` instead.
 
@@ -282,8 +283,8 @@ Starting a run never asks: the `code` tool is allowed by default, because a snip
 | `history` in another project, or `scope="all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
 | `image`, `host`, `workflow`, `automation` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
-| `pstack.log()`, an `orch` command that changes the store | Asks, scoped to `pstack:<script>`, naming the log file or store directory, so file rules and protected paths apply. Plan mode refuses them, because they write files |
-| `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
+| `pstack.log()`, an `orch` command that changes the store, `statechart`'s `from-spec` and `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input's folder and the output folder, so file rules and protected paths apply. Plan mode refuses them, because they write files |
+| `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |
 | `help()`, `mcp.search()`, `mcp.servers()` | Allowed |
 
 A deny rule for `code` itself blocks every run. `code` cannot be disabled with `disabled_tools` or a profile, because the modules live in it. Turn off a module's [tool group](/docs/system-prompts/#tool-groups) instead.

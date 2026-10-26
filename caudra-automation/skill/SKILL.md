@@ -259,7 +259,7 @@ In `session`:
 - `mode` is the session's mode, such as `"build"`.
 - `status` is `"working"`, `"needs_input"`, or `"idle"`, as other sessions see it: a message held for review counts as `"needs_input"`, and a ready plan does not. `status_since` is when it began, in unix seconds.
 - `goal` is `#{ condition, evaluations }` while a goal is active, and `()` otherwise.
-- `autopilot` is `#{ owns_goal, waiting }` while autopilot is engaged, and `()` otherwise, including while it is off. Autopilot is experimental (`experimental.autopilot`), and a script cannot engage it. `owns_goal` is `true` when the active goal is the one autopilot set, and `waiting` is `true` while a prompt it left to the user waits.
+- `autopilot` is `#{ owns_goal, waiting }` while autopilot is engaged, and `()` otherwise. A script cannot engage autopilot. `owns_goal` is `true` when the active goal is the one autopilot set, and `waiting` is `true` while a prompt it left to the user waits.
 - `cost` is the session's spend in USD, or `()` when it is unknown.
 - `groups` lists the consumer groups the session takes work from.
 - `work` is `#{ held, paused }`. `held` is the work item the session works on, as `#{ group, work, attempt, max_attempts }`, or `()`. `paused` lists the items it paused that still wait for an outcome, as `#{ group, work, pause_reason }`.
@@ -287,7 +287,7 @@ The fields of each trigger follow. Untrusted ones are marked U.
 - `error_kind`: `"rate_limit"`, `"overloaded"`, `"auth"`, `"timeout"`, `"network"`, `"other"`, or `()`
 - `error` U: the error message, or `()`
 - `last_response` U: the final response, at most 32 KiB
-- `started_by`: `#{ kind }` for the first run of the period. `kind` is `"user"`, `"automation"` (with `automation` and `fire_id`), `"peer"` (a message, with `message_id`, `sender`, `sender_kind`, `audience`, and `topic`), `"work"` (a work item, with `group`, `work`, `attempt`, `max_attempts`, `message_id`, and `topic`), `"background"`, `"workflow"`, `"goal"`, `"mailbox"`, or `"autopilot"`. For `"peer"` and `"work"`, `message_id` is the id the model saw the message by, and a script's message has `sender: ()`.
+- `started_by`: `#{ kind }` for the first run of the period. `kind` is `"user"`, `"automation"` (with `automation` and `fire_id`), `"peer"` (a message, with `message_id`, `sender`, `sender_kind`, `audience`, and `topic`), `"work"` (a work item, with `group`, `work`, `attempt`, `max_attempts`, `message_id`, and `topic`), `"background"`, `"workflow"`, `"goal"`, `"mailbox"`, `"autopilot"`, or `"resume"` (a turn Caudra stopping cut off, picked back up when the session reopened). For `"peer"` and `"work"`, `message_id` is the id the model saw the message by, and a script's message has `sender: ()`.
 - `automations`: the names of the automations whose messages were delivered during the period
 - `runs`: how many runs it held
 - `busy_s`: its length in seconds

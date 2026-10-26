@@ -74,7 +74,7 @@ Holding `Alt` while turning the wheel scrolls four times as far. A middle-click 
 
 These keys work the same in every text field: the composer, a picker's filter, forms and prompts, `/btw`, and the workbench editor with its fields. Where a surface binds one of them itself, the surface wins. `/btw` keeps `Ctrl+Y` to copy the answer, and the permissions picker keeps `Ctrl+E` to edit, `Ctrl+K` to revoke, and `Ctrl+Y` to copy a rule. In a list, `Home` and `End` move the cursor in its filter, and `Ctrl+Home` and `Ctrl+End` pick the first and last item.
 
-`Ctrl+Z` is undo everywhere, so it never suspends Caudra. A masked field, such as an API key, refuses to select all, copy, or cut. A terminal paste goes to the field that has focus. `Super` chords need a terminal that reports them, such as one with the kitty keyboard protocol.
+`Ctrl+Z` is undo everywhere, so it never suspends Caudra. `Ctrl+Shift+Z` and `Super+Shift+Z` also redo, and `Super+Z` also undoes. In the composer, a command completion and `Ctrl+C` clearing the draft each undo in one step, and undo brings a deleted paste chip back with its content. Attached images are not part of undo. A masked field, such as an API key, refuses to select all, copy, or cut. A terminal paste goes to the field that has focus. `Super` chords need a terminal that reports them, such as one with the kitty keyboard protocol.
 
 | Key | Action |
 |-----|--------|
@@ -83,7 +83,8 @@ These keys work the same in every text field: the composer, a picker's filter, f
 | `Ctrl+K` | Delete to the end of the line, or join the next line at its end |
 | `Super+Backspace` | Delete to the start of the line |
 | `Ctrl+A` | Select all |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / redo, paste chips included |
+| `Ctrl+Shift+Z` | Redo |
 | `Ctrl+C` | Copy the selection, or run the surface's own action when nothing is selected |
 | `Shift+Delete` | Cut the selection |
 | `Ctrl+←` / `Ctrl+→` | Move by word |
@@ -144,7 +145,7 @@ These keys work the same in every text field: the composer, a picker's filter, f
 | Key | Action |
 |-----|--------|
 | `↑` / `↓` | Navigate options |
-| `F2` | Ask /btw about a pending main-agent question without answering it |
+| `F2` | Ask /btw about a pending question without answering it |
 | `F3` | Decline an MCP server's request |
 | `F4` | Answer the question later, or show the next waiting question |
 | `F5` | Write a note for the agent that goes with your answers |
@@ -260,7 +261,7 @@ Some pickers add extra bindings on top of the defaults:
 | Queue | `b` | Toggle send together |
 | Queue | `.` | Open item actions |
 | Queue | `r` | Replace current run |
-| Commands | `Tab` | Complete command |
+| Commands | `Tab` | Complete the command word and keep the rest of the draft |
 | Model Picker | `Ctrl+F` | Toggle favorite model |
 | Model Picker | `R` | Clear job binding |
 | Session Picker | `Ctrl+N` | New session |
@@ -287,8 +288,10 @@ Some pickers add extra bindings on top of the defaults:
 | Settings | `Space` | Use or drop the selected backend, flip a switch, or step to the next choice |
 | Settings | `[` / `]` | Move the selected backend up or down the list |
 | Settings | `m` | Switch web search to its next mode |
-| Settings | `Enter` | Edit the selected backend or setting; a list opens its own form |
-| Settings | `d` | Leave the backends to the environment, or reset the selected setting |
+| Settings | `Enter` | Edit the selected backend or setting, or pick a pstack seat's model; a list opens its own form |
+| Settings | `d` | Leave the backends to the environment, reset the selected setting, or remove the selected pstack seat |
+| Settings | `t` | Step the selected pstack seat's thinking through its model's levels, then effort |
+| Settings | `R` | Return the selected pstack kind to auto, or Effort to its default |
 | Settings | `Ctrl+R` | Show or mask credentials in a backend's form |
 | Settings | `/` | Filter every tab by key or table name; Esc clears it |
 | Settings | `?` | Open the selected setting's docs, as its [?] does |
@@ -414,7 +417,6 @@ Some of these contexts belong to an [experimental feature](/docs/configuration/#
 - Workflow Inspector: `workflows`
 - Workflow Catalog: `workflows`
 - Automation Inspector: `automations`
-- Autopilot Panel: `autopilot`
 - Workbench Transfer: `sandboxes`
 
 ## Context Inheritance

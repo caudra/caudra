@@ -6,6 +6,7 @@
 //! through here. The task path resolves its prompt and tools from a profile;
 //! both paths use the Subagent model purpose unless explicitly overridden.
 
+use std::env;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,10 +14,10 @@ use std::time::{Duration, Instant};
 
 use async_lock::Mutex as AsyncMutex;
 use caudra_config::decisions::FeatureMode;
-use caudra_config::{CODE_TOOL_NAME, ProfileToolPolicy};
+use caudra_config::{CODE_TOOL_NAME, ModelPolicy, ProfileToolPolicy};
 use caudra_decision::{Answer, DecisionResponse, ScoreAnswer};
 use serde_json::{Value as JsonValue, json};
-use tracing::info;
+use tracing::{info, warn};
 
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::model_lookup::{ModelLookupError, find_model};
@@ -39,31 +40,34 @@ use super::favorites;
 use super::steering::{SharedSteering, Steering};
 use super::{ModelRoute, resolve_model_for_purpose, resolve_purpose_model_for_inspection};
 use crate::background::JobScope;
-use crate::cancel::{CancelMap, CancelSlot};
+use crate::cancel::{CancelMap, CancelSlot, CancelToken};
 use crate::code::CodeSession;
 use crate::code::output::snippet_summary;
+use crate::context::LiveHistory;
 use crate::decisions::questions as decision_questions;
 use crate::decisions::{
     DecisionFeature, DecisionReceipt, DecisionState, Decisions, NoteDraft, NoteOutcome,
     redacted_excerpt,
 };
+use crate::memory::store::MemoryStore;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::PromptId;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::tools::native::batch::{self, MAX_BATCH_SIZE};
+use crate::tools::native::memory;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
-    Deadline, DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolContext,
-    ToolFilter, ToolLive,
+    Deadline, DescriptionContext, FileReadTracker, LocalTools, MEMORY_TOOL_NAME, ToolAudience,
+    ToolContext, ToolFilter, ToolLive,
 };
 use crate::types::counted;
 use crate::{
-    ActivityChild, Agent, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
-    BatchToolStatus, CallStage, DoneReason, Envelope, EventSender, History, InterruptSource,
-    McpSession, SteeringQueue, SteeringQueueReceiver, SubagentActivity, SubagentEnd,
-    SubagentHistoryError, SubagentHistoryLease, SubagentHistoryStore, SubagentInfo,
-    SubagentProgress, SubagentTaskMode, SubagentTaskSpec, SubagentTaskSpecCandidate, ToolInput,
-    ToolOutput, reasoning_summary, steering_queue,
+    ActivityChild, Agent, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams,
+    AgentRunParams, BatchToolStatus, CallStage, DoneReason, Envelope, EventSender, History,
+    InterruptSource, McpSession, SharedHistory, SteeringQueue, SteeringQueueReceiver,
+    SubagentActivity, SubagentEnd, SubagentHistoryError, SubagentHistoryLease,
+    SubagentHistoryStore, SubagentInfo, SubagentProgress, SubagentTaskMode, SubagentTaskSpec,
+    SubagentTaskSpecCandidate, ToolInput, ToolOutput, reasoning_summary, steering_queue,
 };
 
 pub const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
@@ -476,6 +480,10 @@ pub struct Subagent {
     /// Its own, so its `code` variables never mix with its parent's.
     code: CodeSession,
     history: History,
+    /// Holds every message `history` commits, as it commits it.
+    mirror: SharedHistory,
+    /// Lists `mirror` for a side question over this task while it is open.
+    live_history: Option<LiveHistory>,
     history_lease: Option<SubagentHistoryLease>,
     sub_event_tx: EventSender,
     child_cancel: crate::cancel::CancelToken,
@@ -500,6 +508,8 @@ pub struct Subagent {
     steering: SharedSteering,
     report_ready: Option<Arc<AtomicBool>>,
     terminal_report: Option<Arc<AtomicBool>>,
+    /// Recalled from on every prompt, with no memory view in its prompt.
+    memory_store: Option<Arc<MemoryStore>>,
 }
 
 impl Subagent {
@@ -507,6 +517,7 @@ impl Subagent {
         self.closed = true;
         self.parent_cancels.retire(&self.task_id, self.cancel_slot);
         self.history_lease.take();
+        self.live_history.take();
     }
 
     pub(crate) fn checkpoint(&self) -> Result<(JsonValue, JsonValue), String> {
@@ -515,6 +526,12 @@ impl Subagent {
         let spec = serde_json::to_value(self.history_lease.as_ref().and_then(|lease| lease.spec()))
             .map_err(|error| error.to_string())?;
         Ok((history, spec))
+    }
+
+    /// The transcript as each message commits, for a saver that keeps it
+    /// while the task runs.
+    pub(crate) fn mirror(&self) -> SharedHistory {
+        Arc::clone(&self.mirror)
     }
 
     pub(crate) fn report_ready(&self) -> bool {
@@ -544,6 +561,7 @@ impl Subagent {
         if let Some(lease) = self.history_lease.take() {
             lease.complete_version(Arc::new(messages.clone()), self.parent_tool_use_id.clone());
         }
+        self.live_history.take();
         let _ = self.parent_event_tx.send(AgentEvent::SubagentHistory {
             task_id: self.task_id.clone(),
             parent_tool_use_id: self.parent_tool_use_id.clone(),
@@ -560,6 +578,35 @@ impl Subagent {
             output_tokens = self.usage.output,
             "subagent session closed",
         );
+    }
+}
+
+/// What every turn of a task runs under, whoever wrote its message: steering
+/// carries the task's own mode, plan, and reasoning, never its sender's.
+#[derive(Clone)]
+pub(crate) struct TurnSettings {
+    mode: AgentMode,
+    plan: Option<PlanTarget>,
+    thinking: ThinkingConfig,
+    fast: bool,
+}
+
+impl TurnSettings {
+    pub(crate) fn input(&self, message: String) -> AgentInput {
+        AgentInput {
+            resume: false,
+            message,
+            mode: self.mode.clone(),
+            plan: self.plan.clone(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: self.thinking.clone(),
+            fast: self.fast,
+            prompt: None,
+            message_id: None,
+        }
     }
 }
 
@@ -620,6 +667,21 @@ impl Subagent {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// The queue the task is steered through, until the first prompt hands it
+    /// to the UI.
+    pub(crate) fn steer_queue(&self) -> Option<SteeringQueue> {
+        self.steer_tx.clone()
+    }
+
+    pub(crate) fn turn_settings(&self) -> TurnSettings {
+        TurnSettings {
+            mode: self.mode.clone(),
+            plan: self.plan.clone(),
+            thinking: self.thinking.clone(),
+            fast: self.fast,
+        }
     }
 
     pub fn model_spec(&self) -> String {
@@ -741,8 +803,61 @@ impl Subagent {
                 steer_tx: self.steer_tx.take(),
             });
         }
-        let mut ending = Ending::cancelled(self.sub_event_tx.clone());
+        let ending = Ending::cancelled(self.sub_event_tx.clone());
 
+        let mut input = AgentInput {
+            resume,
+            preamble,
+            ..self.turn_settings().input(message.unwrap_or_default())
+        };
+        // A replacement stops only the turn it lands in; the task carries on
+        // with the replacement as its next turn, and its caller keeps waiting.
+        let (result, text) = loop {
+            let (trigger, turn) = self.child_cancel.child();
+            self.interrupt_source.arm(trigger);
+            let outcome = self.run_turn(input, turn).await;
+            self.interrupt_source.disarm();
+            if self.child_cancel.is_cancelled() {
+                break outcome;
+            }
+            let Some((id, replacement)) = self.interrupt_source.take_replacement() else {
+                break outcome;
+            };
+            self.stop_jobs().await;
+            let _ = self.sub_event_tx.send(AgentEvent::QueueItemConsumed {
+                id,
+                text: replacement.message.clone(),
+                images: replacement.images.clone(),
+            });
+            input = AgentInput {
+                images: replacement.images,
+                mentions: replacement.mentions,
+                commits: replacement.commits,
+                ..self.turn_settings().input(replacement.message)
+            };
+        };
+        self.finish_prompt(result, text, ending)
+    }
+
+    /// Stops the background work this task started, leaving it free to start
+    /// more: a replacement ends a turn, not the task.
+    async fn stop_jobs(&self) {
+        let Some(jobs) = &self.params.jobs else {
+            return;
+        };
+        for card in jobs.list().into_iter().filter(|card| card.active()) {
+            if let Err(error) = jobs.cancel(&card.task_id).await {
+                warn!(name = %self.name, task_id = %card.task_id, %error, "replacement could not stop a job");
+            }
+        }
+        jobs.reopen();
+    }
+
+    async fn run_turn(
+        &mut self,
+        input: AgentInput,
+        cancel: CancelToken,
+    ) -> (Result<DoneReason, AgentError>, String) {
         let interrupt_source: Arc<dyn InterruptSource> = self.interrupt_source.clone();
         let mut agent = Agent::new(
             self.params.clone(),
@@ -757,12 +872,12 @@ impl Subagent {
                 event_tx: self.sub_event_tx.clone(),
                 tools: self.tools.clone(),
                 tools_fixed: false,
-                memory_store: None,
+                memory_store: self.memory_store.clone(),
             },
         )
         .with_user_response_rx(Arc::clone(&self.answer_rx))
         .with_interrupt_source(interrupt_source)
-        .with_cancel(self.child_cancel.clone())
+        .with_cancel(cancel)
         .with_mcp(self.mcp.clone())
         .with_code(self.code.clone())
         .with_local_tools(Arc::clone(&self.local_tools))
@@ -787,22 +902,7 @@ impl Subagent {
             agent = agent.with_terminal_report(Arc::clone(ready));
         }
 
-        let result = agent
-            .run(AgentInput {
-                resume,
-                message: message.unwrap_or_default(),
-                mode: self.mode.clone(),
-                plan: self.plan.clone(),
-                images: Vec::new(),
-                mentions: Vec::new(),
-                commits: Vec::new(),
-                preamble,
-                thinking: self.thinking.clone(),
-                fast: self.fast,
-                prompt: None,
-                message_id: None,
-            })
-            .await;
+        let result = agent.run(input).await;
         // Compaction can replace the transcript, invalidating its old length as
         // an output boundary. The agent's run-local response survives that rewrite.
         let text = agent.response_text().unwrap_or_default().to_owned();
@@ -822,6 +922,15 @@ impl Subagent {
                 ),
             }
         }
+        (result, text)
+    }
+
+    fn finish_prompt(
+        &self,
+        result: Result<DoneReason, AgentError>,
+        text: String,
+        mut ending: Ending,
+    ) -> Result<PromptResult, PromptFailure> {
         // A normal runtime exit can still leave the task unfinished. Only a
         // completed response may enter task-report validation or correction.
         let cut_short = match &result {
@@ -1692,22 +1801,13 @@ async fn resolve_task_model(ctx: &ToolContext, name: &str) -> Result<String, Str
         }))
         .filter(|spec| policy.allows(spec))
         .collect();
-    let preferred: Vec<&str> = in_use
-        .iter()
-        .filter_map(|spec| Some(spec.split_once(MODEL_SPEC_SEPARATOR)?.0))
-        .collect();
+    let preferred = preferred_providers(&in_use);
     let name = name.trim().to_owned();
-    if let Ok(favorite) = find_model(&name, &favorites::allowed(&policy), &preferred) {
-        return Ok(favorite);
-    }
-    let mut candidates = {
-        let policy = Arc::clone(&policy);
-        smol::unblock(move || provider::delegable_model_specs(&policy)).await
+    let (result, mut candidates) = {
+        let (policy, in_use, name) = (Arc::clone(&policy), in_use.clone(), name.clone());
+        smol::unblock(move || offline_task_model(&policy, &in_use, &name)).await
     };
-    candidates.extend(in_use.iter().cloned());
-    candidates.sort_unstable();
-    candidates.dedup();
-    match find_model(&name, &candidates, &preferred) {
+    match result {
         Err(ModelLookupError::NotFound { .. }) => {}
         result => return result.map_err(|error| error.to_string()),
     }
@@ -1724,6 +1824,43 @@ async fn resolve_task_model(ctx: &ToolContext, name: &str) -> Result<String, Str
         }
     }
     result.map_err(|error| error.to_string())
+}
+
+/// What a task's model name resolves to among the models known without asking a provider:
+/// the allowed favorites first, then every delegable and in-use spec. Blocking.
+pub(crate) fn resolve_task_model_offline(
+    policy: &ModelPolicy,
+    in_use: &[String],
+    name: &str,
+) -> Result<String, String> {
+    offline_task_model(policy, in_use, name.trim())
+        .0
+        .map_err(|error| error.to_string())
+}
+
+/// The offline lookup and, after a miss among the favorites, the candidates it searched, which
+/// a live listing extends.
+fn offline_task_model(
+    policy: &ModelPolicy,
+    in_use: &[String],
+    name: &str,
+) -> (Result<String, ModelLookupError>, Vec<String>) {
+    let preferred = preferred_providers(in_use);
+    if let Ok(favorite) = find_model(name, &favorites::allowed(policy), &preferred) {
+        return (Ok(favorite), Vec::new());
+    }
+    let mut candidates = provider::delegable_model_specs(policy);
+    candidates.extend(in_use.iter().cloned());
+    candidates.sort_unstable();
+    candidates.dedup();
+    (find_model(name, &candidates, &preferred), candidates)
+}
+
+fn preferred_providers(in_use: &[String]) -> Vec<&str> {
+    in_use
+        .iter()
+        .filter_map(|spec| Some(spec.split_once(MODEL_SPEC_SEPARATOR)?.0))
+        .collect()
 }
 
 async fn resolve_provider(
@@ -1808,7 +1945,10 @@ fn build(
         .history_lease
         .history()
         .map_or_else(Vec::new, |messages| expand_history(messages));
-    let history = History::restored(history_items).map_err(|error| error.to_string())?;
+    let mirror = SharedHistory::default();
+    let history = History::restored(history_items)
+        .map_err(|error| error.to_string())?
+        .with_mirror(Arc::clone(&mirror));
 
     // Register a cancel trigger so the child token does not fire on drop and
     // kill the subagent at birth.
@@ -1820,10 +1960,14 @@ fn build(
         .insert(resolved.task_id.clone(), child_trigger);
 
     info!(name = %name, model = %resolved.model.id, "subagent session opened");
+    let memory_store = recall_store(ctx, &tool_filter);
     let context_publisher = ctx
         .context_publisher
         .as_ref()
         .map(|publisher| publisher.for_task(resolved.task_id.clone()));
+    let live_history = context_publisher
+        .as_ref()
+        .map(|publisher| publisher.track_history(Arc::clone(&mirror)));
 
     Ok(Subagent {
         steering: Arc::new(Mutex::new(Steering::new(
@@ -1900,6 +2044,8 @@ fn build(
             }),
         code: CodeSession::new(history.as_slice()),
         history,
+        mirror,
+        live_history,
         history_lease: Some(resolved.history_lease),
         sub_event_tx,
         child_cancel,
@@ -1920,7 +2066,26 @@ fn build(
         usage_rx,
         start: Instant::now(),
         closed: false,
+        memory_store,
     })
+}
+
+/// The notes a child recalls from: the ones its memory tool would read,
+/// opened only while recall is on and the child may use that tool. Never a
+/// learner's.
+fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<MemoryStore>> {
+    let recalls = !ctx.config.no_memory_recall
+        && tool_filter.matches(MEMORY_TOOL_NAME)
+        && ctx
+            .permissions
+            .decisions()
+            .is_some_and(|decisions| decisions.enabled(&DecisionFeature::MemoryRecall));
+    if !recalls {
+        return None;
+    }
+    memory::open_store(ctx, env::current_dir().ok().as_deref())
+        .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
+        .ok()
 }
 
 fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
@@ -2501,6 +2666,7 @@ mod tests {
     const HOSTED_TOOL: &str = "execution_environment";
     const MAIN_ONLY_TOOL: &str = "main_only_mock";
     const PUBLISHER_MISSING: &str = "subagent must inherit a task-scoped context publisher";
+    const LIVE_HISTORY_MISSING: &str = "an open subagent must list its live history";
     const IGNORED_ERROR: &str = "handled by the session caller";
     const DONE_USAGE: TokenUsage = tokens(150, 30);
     /// Spelt out rather than read back off the activity, so a rename in
@@ -3072,6 +3238,30 @@ mod tests {
             assert!(store.latest(&ContextKey::task(PARENT_ID)).is_none());
             assert!(store.latest(&ContextKey::Main).is_none());
             subagent.close();
+        });
+    }
+
+    #[test]
+    fn an_open_subagent_lists_its_history_until_the_store_holds_it() {
+        smol::block_on(async {
+            let store = ContextStore::new();
+            let mut ctx =
+                crate::tools::test_support::stub_ctx_with(&AgentMode::Build, None, Some(PARENT_ID));
+            ctx.context_publisher = Some(store.publisher(ContextKey::Main));
+            let mut subagent = open_generic(&ctx, generic_options()).await.unwrap();
+            let key = ContextKey::task(subagent.id());
+
+            let listed = store.live_history(&key).expect(LIVE_HISTORY_MISSING);
+            assert!(Arc::ptr_eq(&listed, &subagent.mirror()));
+            subagent.close();
+
+            assert!(store.live_history(&key).is_none());
+            assert!(
+                ctx.subagent_history
+                    .snapshot()
+                    .records()
+                    .contains_key(subagent.id())
+            );
         });
     }
 
@@ -4078,6 +4268,8 @@ mod tests {
             size: None,
             body: None,
             roster: None,
+            todos: None,
+            patch: None,
             delegations: Vec::new(),
             complete: false,
         }

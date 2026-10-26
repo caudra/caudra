@@ -146,23 +146,23 @@ The website is maintained separately and consumes these canonical sources. Its d
 
 ## Keeping the model list current
 
-The built-in model tables in `caudra-providers/src/providers/` hold each provider's ids, prices, limits, and defaults. `make model-watch` compares them with the [models.dev](https://models.dev) catalog and prints a Markdown report: models that no table names (those released in the last 90 days as new, older ones in a section of their own until each is added or accepted), deprecations, changed prices and limits, table models the catalog does not list, and stale acceptances. Pass `ARGS='-- --since 2026-07-01'` to choose the start date, or `--catalog FILE` to read a saved copy of `api.json`.
+The built-in model tables in `caudra-providers/src/providers/` hold each provider's ids, prices, limits, and defaults. `make model-watch` compares them with the [models.dev](https://models.dev) catalog and prints a Markdown report: models that no table names (those released in the last 90 days as new, older ones in a section of their own until each is added or accepted), deprecations, changed prices and limits, table models the catalog does not list, and stale acceptances. Pass `ARGS='-- --since 2026-07-01'` to choose the start date, or `--catalog FILE` to read a saved copy of `api.json`. The prices of decision models, such as TypeSafe Jev and OpenAI's Decisions API, live in `caudra-providers/src/decision_pricing.rs`. models.dev does not list them, so every report restates that table with each entry's source page, to be checked by hand.
 
 models.dev is a lead, not a source. Confirm every change on the provider's own model, pricing, or deprecation page. A divergence that is deliberate goes into `ACCEPTED` in `caudra-providers/src/model_watch.rs`, and a limit a table caps on purpose goes into `CAPS`, each with its reason. The `model-updates` skill in `.caudra/skills/` lists the sources, the rules for applying a change, and what each table needs.
 
 The `model-watch` automation in `.caudra/automations/` runs that routine once a day. It merges `main` into its own branch, surveys, applies confirmed changes with the skill, validates, and then fast-forwards your local `main`. It waits while the main checkout is busy, and it never pushes. To set it up:
 
-1. In your global `caudra.toml`, set `[experimental] autopilot = true` and `[autopilot] max_continuations = 0`.
+1. In your global `caudra.toml`, set `[autopilot] max_continuations = 0`.
 2. Create its worktree: `git worktree add ../caudra-model-watch -b model-watch main`.
 3. In that worktree, start `caudra --autopilot` in Build mode, trust the project's automations in `/automations`, and arm it with the path of your main checkout: `/automations arm model-watch {"main_worktree": "/path/to/caudra"}`.
 
 Each run writes its report to `target/model-watch/<date>.md` in the worktree and notifies you when it lands, or when something needs a person.
 
-## Keeping pstack current
+## Keeping the skill packs current
 
-`caudra-pstack/upstream/` is a verbatim copy of the pstack files Caudra bundles from [cursor/plugins](https://github.com/cursor/plugins). Never edit it by hand: `make sync-pstack ARGS='--source <cursor/plugins checkout>'` rewrites it. pstack is written for Cursor, so every file that names a Cursor tool, path, model, command, or feature has a Caudra translation in `caudra-pstack/translated/`, which replaces the upstream page. The agent reads the translated pages as written and never maps names itself.
+Caudra bundles two skill packs: pstack in `caudra-pstack/`, from [cursor/plugins](https://github.com/cursor/plugins), and mattpocock in `caudra-mattpocock/`, from [mattpocock/skills](https://github.com/mattpocock/skills). Each crate's `upstream/` is a verbatim copy of the files Caudra bundles, chosen by its `pack.json`. Never edit it by hand: `make sync-pstack ARGS='--source <cursor/plugins checkout>'` and `make sync-mattpocock ARGS='--source <mattpocock/skills checkout>'` rewrite it, both through `scripts/sync-skillpack.py`. The packs are written for Cursor and Claude Code, so every file that names another agent's tool, path, model, command, or feature has a Caudra translation in the crate's `translated/`, which replaces the upstream page. The agent reads the translated pages as written and never maps names itself.
 
-`translated/translations.json` records the upstream hash each translation was made from. After a sync, the script prints a line for each file that needs work: `TRANSLATE` when upstream changed a translated file, `NEW` when it added or changed one with no translation, `ORPHAN` when a translated file went away, and `PORT` when a script with a Rust port in `caudra-pstack/src/scripts/` changed. `cargo test -p caudra-pstack` fails while any page still names a Cursor term or any translation is stale. The `pstack-translate` skill in `.caudra/skills/` holds the rules for translating, and `python3 scripts/sync-pstack.py --mark <path>...` records a finished translation.
+`translated/translations.json` records the upstream hash each translation was made from. After a sync, the script prints a line for each file that needs work: `TRANSLATE` when upstream changed a translated file, `NEW` when it added or changed one with no translation, `ORPHAN` when a translated file went away, and, for pstack, `PORT` when a script with a Rust port in `caudra-pstack/src/scripts/` changed. `cargo test -p caudra-pstack` and `cargo test -p caudra-mattpocock` fail while any page still names a foreign term or any translation is stale. The `skillpack-translate` skill in `.caudra/skills/` holds the rules for translating, with a reference page per pack, and `make sync-<pack> ARGS='--mark <path>...'` records a finished translation.
 
 The `pstack-sync` automation in `.caudra/automations/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. Set it up as `model-watch` above, in its own worktree on a `pstack-sync` branch, and arm it with both paths: `/automations arm pstack-sync {"main_worktree": "/path/to/caudra", "plugins_checkout": "/path/to/cursor-plugins"}`. Each run writes its report to `target/pstack-sync/<date>.md` in the worktree.
 
@@ -224,6 +224,9 @@ When you draft:
 - Write for someone updating: what they will notice and what they must do, not how it was built.
 - Fold a follow-up into the bullet it refines, and remove the bullet of a reverted change.
 - Keep the highlights in step as the release grows, so they still sum up the whole release.
+- Size each bullet to its change. A headline change gets a full bullet. A small fix or a cosmetic change gets one sentence, or a clause in the bullet it belongs to. Before you add a bullet, look for one about the same work and extend it.
+- Leave out how it was built and what a user does not notice: internal names, algorithms, every edge case, and the reasoning behind a fix. The docs link carries the details.
+- Write in the voice of [`docs/AGENTS.md`](docs/AGENTS.md): no em dashes, semicolons, or contractions outside code.
 
 Every file follows the same format. Run `make gen-docs` after editing one, because CI fails while the docs page is out of date:
 
@@ -232,6 +235,8 @@ Every file follows the same format. Run `make gen-docs` after editing one, becau
 3. Group changes under `###` headings, never `#` or `##`.
 4. Start each bullet with a bold lead-in that names the change.
 5. Leave out install and update steps. The pipeline adds a "New to Caudra?" section with the [Quick Start](https://caudra.ai/docs/quick-start/), and an "Updating from" section that names the previous release and the update command for its channel.
+
+The Rust tests also hold every file to these limits: at most 8 highlights of up to 35 words each, bullets of up to 180 words, and 3,000 words for the whole release. The test names each bullet over a limit.
 
 The pipeline reads the file from the tagged commit and adds a status line. GitHub shows the title, tag and commit beside the notes, so the notes do not repeat them. Missing notes, unresolved placeholders, and notes that break these rules stop validation, and the Rust tests check every file in `release-notes/` the same way. The same content is used for draft creation and publication, so manual draft edits are not the authoring workflow.
 

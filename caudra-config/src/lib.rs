@@ -155,12 +155,16 @@ pub const MAX_SERVER_NAME_LEN: usize = 64;
 pub const DEFAULT_COMPACTION_BUFFER: CompactionBuffer = CompactionBuffer::Percent(20);
 pub const DEFAULT_BACKGROUND_REMINDER_TURNS: u32 = 0;
 pub const DEFAULT_WORK_NUDGE_COMPACTIONS: u32 = 2;
-pub const DEFAULT_SHELL_ASYNC_THRESHOLD_SECS: u64 = 120;
-pub const MIN_SHELL_ASYNC_THRESHOLD_SECS: u64 = 1;
-const TASK_ASYNC_UNSUPPORTED: &str = "task_execution = async requires a frontend with task delivery support; use a supported session or change agent.task_execution";
-const SHELL_ASYNC_UNSUPPORTED: &str = "shell_execution = async requires a frontend with shell delivery support; use a supported session or change agent.shell_execution";
-const TASK_SYNC_REQUIRED: &str = "agent.task_execution requires task calls to wait for completion";
-const TASK_ASYNC_REQUIRED: &str = "agent.task_execution requires background: true or omission";
+pub const DEFAULT_SHELL_WAIT_NUDGE_MINUTES: u32 = 30;
+const SECS_PER_MINUTE: u64 = 60;
+pub const DEFAULT_SHELL_FOREGROUND_LIMIT_SECS: u64 = 600;
+pub const DEFAULT_RESUME_MAX_AGE_HOURS: u64 = 24;
+const MIN_RESUME_MAX_AGE_HOURS: u64 = 1;
+pub const MIN_SHELL_FOREGROUND_LIMIT_SECS: u64 = 1;
+const TASK_SYNC_REQUIRED: &str =
+    "this session cannot run background tasks; omit background or set it to false";
+pub const SHELL_SYNC_REQUIRED: &str =
+    "this session cannot run background shell commands; omit background or set it to false";
 pub const CODE_REQUIRED: &str = "`code` cannot be disabled: it hosts the `image`, `host`, `workflow`, `automation`, `history`, `mcp` and `decisions` modules; turn off a module's tool group instead (`images`, `execution`, `delegation`)";
 /// Windows that already exclude output need less held back, since the reserve
 /// only has to absorb estimation drift rather than a whole response.
@@ -230,17 +234,22 @@ pub const DEFAULT_SKILL_DOCS: bool = true;
 /// Off for now: pstack is an opinionated third-party workflow, and turning it
 /// on also adds its `/pstack:` commands, task profiles and `code` calls.
 pub const DEFAULT_SKILL_PSTACK: bool = false;
+/// Off, like pstack: Matt Pocock's skills are another opinionated third-party
+/// workflow, and turning them on also adds their `/mattpocock:` commands.
+pub const DEFAULT_SKILL_MATTPOCOCK: bool = false;
 const SKILL_PLUGIN_DEV_FIELD: &str = "plugin_dev";
 const SKILL_WORKFLOW_DEV_FIELD: &str = "workflow_dev";
 const SKILL_AUTOMATION_DEV_FIELD: &str = "automation_dev";
 const SKILL_DOCS_FIELD: &str = "docs";
 const SKILL_PSTACK_FIELD: &str = "pstack";
-const SKILL_FIELDS: [&str; 5] = [
+const SKILL_MATTPOCOCK_FIELD: &str = "mattpocock";
+const SKILL_FIELDS: [&str; 6] = [
     SKILL_PLUGIN_DEV_FIELD,
     SKILL_WORKFLOW_DEV_FIELD,
     SKILL_AUTOMATION_DEV_FIELD,
     SKILL_DOCS_FIELD,
     SKILL_PSTACK_FIELD,
+    SKILL_MATTPOCOCK_FIELD,
 ];
 const TASK_MAX_CONCURRENT_FIELD: &str = "max_concurrent";
 pub const DEFAULT_TASK_MAX_CONCURRENT: usize = 8;
@@ -367,6 +376,16 @@ pub const SKILL_OPTIONS: &[ConfigField] = &[
         env: None,
         choices: &[],
         description: "Offer the bundled pstack: its skills as the `pstack` skill, the `/pstack:` commands, the `pstack-poteto-agent` and `pstack-comment-sicko` task profiles, and its scripts as `pstack` calls in `code`.",
+    },
+    ConfigField {
+        name: SKILL_MATTPOCOCK_FIELD,
+        ty: "boolean",
+        default: ConfigValue::Bool(DEFAULT_SKILL_MATTPOCOCK),
+        min: None,
+        max: None,
+        env: None,
+        choices: &[],
+        description: "Offer Matt Pocock's bundled skills (grilling, TDD, diagnosing bugs, code review, specs, tickets): the `mattpocock` skill and the `/mattpocock:` commands.",
     },
 ];
 
@@ -1187,6 +1206,7 @@ impl RawConfig {
                 .skill_flag(SKILL_AUTOMATION_DEV_FIELD, DEFAULT_SKILL_AUTOMATION_DEV)?,
             docs: self.skill_flag(SKILL_DOCS_FIELD, DEFAULT_SKILL_DOCS)?,
             pstack: self.skill_flag(SKILL_PSTACK_FIELD, DEFAULT_SKILL_PSTACK)?,
+            mattpocock: self.skill_flag(SKILL_MATTPOCOCK_FIELD, DEFAULT_SKILL_MATTPOCOCK)?,
         })
     }
 
@@ -1421,6 +1441,19 @@ impl CacheWarmingMode {
     }
 }
 
+/// What reopening a session does with the work Caudra stopping cut off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResumeInterrupted {
+    /// Resume it at once, unless a guard asks first.
+    #[default]
+    Auto,
+    /// Offer to resume it.
+    Ask,
+    /// Leave it, saying only what was cut off.
+    Off,
+}
+
 /// Where continual learning may write what it learned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -1448,62 +1481,28 @@ impl LearningTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ExecutionMode {
-    Sync,
-    #[default]
-    Auto,
-    Async,
-}
-
-impl ExecutionMode {
-    pub fn effective(&self, background_supported: bool) -> Option<Self> {
-        match (self, background_supported) {
-            (Self::Async, false) => None,
-            (Self::Auto, false) => Some(Self::Sync),
-            _ => Some(self.clone()),
-        }
-    }
-}
-
-pub fn effective_task_execution(
-    config: &AgentConfig,
-    background_supported: bool,
-) -> Option<ExecutionMode> {
-    config.task_execution.effective(background_supported)
-}
-
-pub fn effective_shell_execution(
-    config: &AgentConfig,
-    background_supported: bool,
-) -> Option<ExecutionMode> {
-    config.shell_execution.effective(background_supported)
-}
-
 pub fn resolve_task_background(
-    config: &AgentConfig,
     background_supported: bool,
     requested: Option<bool>,
 ) -> Result<bool, &'static str> {
-    match effective_task_execution(config, background_supported).ok_or(TASK_ASYNC_UNSUPPORTED)? {
-        ExecutionMode::Sync if requested == Some(true) => Err(TASK_SYNC_REQUIRED),
-        ExecutionMode::Sync => Ok(false),
-        ExecutionMode::Auto => Ok(requested.unwrap_or(false)),
-        ExecutionMode::Async if requested == Some(false) => Err(TASK_ASYNC_REQUIRED),
-        ExecutionMode::Async => Ok(true),
-    }
+    resolve_background(background_supported, requested, TASK_SYNC_REQUIRED)
 }
 
 pub fn resolve_shell_background(
-    config: &AgentConfig,
     background_supported: bool,
-    effective_timeout_secs: u64,
+    requested: Option<bool>,
 ) -> Result<bool, &'static str> {
-    match effective_shell_execution(config, background_supported).ok_or(SHELL_ASYNC_UNSUPPORTED)? {
-        ExecutionMode::Sync => Ok(false),
-        ExecutionMode::Auto => Ok(effective_timeout_secs > config.shell_async_threshold_secs),
-        ExecutionMode::Async => Ok(true),
+    resolve_background(background_supported, requested, SHELL_SYNC_REQUIRED)
+}
+
+fn resolve_background(
+    background_supported: bool,
+    requested: Option<bool>,
+    unsupported: &'static str,
+) -> Result<bool, &'static str> {
+    match (background_supported, requested) {
+        (false, Some(true)) => Err(unsupported),
+        (supported, requested) => Ok(supported && requested.unwrap_or(false)),
     }
 }
 
@@ -1636,11 +1635,10 @@ pub struct AgentFileConfig {
     pub background_reminder_turns: Option<u32>,
     pub todo_reminder: Option<bool>,
     pub work_nudge_compactions: Option<u32>,
-    pub task_execution: Option<ExecutionMode>,
+    pub shell_wait_nudge_minutes: Option<u32>,
     pub task_model_choice: Option<bool>,
     pub deferred_questions: Option<bool>,
-    pub shell_execution: Option<ExecutionMode>,
-    pub shell_async_threshold_secs: Option<u64>,
+    pub shell_foreground_limit_secs: Option<u64>,
     pub shell_eta: Option<bool>,
     pub generate_titles: Option<bool>,
     pub summarize_memory: Option<bool>,
@@ -1653,6 +1651,8 @@ pub struct AgentFileConfig {
     pub shell_native_redirect: Option<ShellNativeRedirect>,
     pub image_model: Option<ImageModel>,
     pub cache_warming: Option<CacheWarmingMode>,
+    pub resume_interrupted: Option<ResumeInterrupted>,
+    pub resume_max_age_hours: Option<u64>,
     pub continual_learning: Option<bool>,
     pub learning_targets: Option<Vec<LearningTarget>>,
     pub disabled_tools: Option<Vec<String>>,
@@ -1683,11 +1683,10 @@ impl AgentFileConfig {
             background_reminder_turns,
             todo_reminder,
             work_nudge_compactions,
-            task_execution,
+            shell_wait_nudge_minutes,
             task_model_choice,
             deferred_questions,
-            shell_execution,
-            shell_async_threshold_secs,
+            shell_foreground_limit_secs,
             shell_eta,
             generate_titles,
             summarize_memory,
@@ -1699,7 +1698,9 @@ impl AgentFileConfig {
             shell_workdir_redirect,
             shell_native_redirect,
             image_model,
-            cache_warming
+            cache_warming,
+            resume_interrupted,
+            resume_max_age_hours
         );
         // Restrictions only: an overlay can stop learning or narrow where it
         // writes, never start it or widen it, because it spends and it edits
@@ -2546,7 +2547,7 @@ pub struct UiConfig {
 
     #[config(
         default = true,
-        desc = "Show what the decision engine changed or is deciding. A decision about a tool call is a chip on the call's card, such as `◆ reranking…` while the engine works and `◆ reranked` once it answers, and opening the card shows the candidates and scores behind it. A decision about a turn, such as a skill suggestion or a skipped goal check, is a row that expands on click. Failures say the default applied, and `shadow` marks what a feature in shadow mode would have done. The model never sees them"
+        desc = "Show what the decision engine changed or is deciding. A decision about a tool call is a chip on the call's card, such as `◆ reranking…` while the engine works and `◆ reranked` once it answers, and clicking the chip shows the candidates and scores behind it under the card's header. A decision about a turn, such as a skill suggestion or a skipped goal check, is a row that expands on click. Failures say the default applied, and `shadow` marks what a feature in shadow mode would have done. The model never sees them"
     )]
     pub show_decisions: bool,
 
@@ -2946,8 +2947,11 @@ pub struct AgentConfig {
     )]
     pub work_nudge_compactions: u32,
 
-    #[config(default = ExecutionMode::Auto, ty = "string", default_doc = "auto", desc = "Task delivery: sync waits for the completed result, auto lets the model choose, async returns an admission receipt", choices = ["sync", "auto", "async"])]
-    pub task_execution: ExecutionMode,
+    #[config(
+        default = DEFAULT_SHELL_WAIT_NUDGE_MINUTES,
+        desc = "Minutes a background shell may run before Caudra asks the agent waiting on it whether to keep waiting or to check whether the command hangs. Repeated at every further interval while it runs. Foreground shells are never nudged. 0 disables"
+    )]
+    pub shell_wait_nudge_minutes: u32,
 
     #[config(
         default = true,
@@ -2961,15 +2965,12 @@ pub struct AgentConfig {
     )]
     pub deferred_questions: bool,
 
-    #[config(default = ExecutionMode::Auto, ty = "string", default_doc = "auto", desc = "Shell delivery: sync waits for termination, auto routes by requested timeout, async returns an admission receipt", choices = ["sync", "auto", "async"])]
-    pub shell_execution: ExecutionMode,
-
-    #[config(default = DEFAULT_SHELL_ASYNC_THRESHOLD_SECS, min = MIN_SHELL_ASYNC_THRESHOLD_SECS, desc = "Requested shell timeout above which auto delivery returns an admission receipt; independent of the enforced execution deadline")]
-    pub shell_async_threshold_secs: u64,
+    #[config(default = DEFAULT_SHELL_FOREGROUND_LIMIT_SECS, min = MIN_SHELL_FOREGROUND_LIMIT_SECS, desc = "How long a shell call waits for its command before a command still running moves to the background and the call returns a receipt; the command keeps running until it exits or reaches its own timeout")]
+    pub shell_foreground_limit_secs: u64,
 
     #[config(
         default = true,
-        desc = "Show an ETA on a shell card, from a small model trained on this machine's past shell runs. It only labels the card: timeouts and delivery never change. When off, nothing is predicted or recorded"
+        desc = "Show an ETA on a shell card and in `/shells`, from a small model trained on this machine's past shell runs. It only labels the command: timeouts and delivery never change. When off, nothing is predicted or recorded"
     )]
     pub shell_eta: bool,
 
@@ -3043,6 +3044,22 @@ pub struct AgentConfig {
     pub cache_warming: CacheWarmingMode,
 
     #[config(
+        default = ResumeInterrupted::Auto,
+        ty = "string",
+        default_doc = "auto",
+        desc = "What reopening a session does with work Caudra stopping cut off (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed",
+        choices = ["auto", "ask", "off"],
+    )]
+    pub resume_interrupted: ResumeInterrupted,
+
+    #[config(
+        default = DEFAULT_RESUME_MAX_AGE_HOURS,
+        min = MIN_RESUME_MAX_AGE_HOURS,
+        desc = "Hours after which `resume_interrupted = \"auto\"` asks before resuming interrupted work instead of resuming it"
+    )]
+    pub resume_max_age_hours: u64,
+
+    #[config(
         default = true,
         desc = "Learn from your conversations in the background: after enough new prompts, the Learn model reads them and keeps durable conventions, setup facts and preferences in the instruction files and memory notes. A project config can turn it off, never on"
     )]
@@ -3061,6 +3078,11 @@ pub struct AgentConfig {
     /// session's project whatever scope they ask for.
     #[config(skip, default = false)]
     pub history_project_only: bool,
+
+    /// Set on the learner's own runs, which judge notes themselves and must
+    /// not be steered by a recall of them.
+    #[config(skip, default = false)]
+    pub no_memory_recall: bool,
 
     #[config(skip, default = false)]
     pub no_rtk: bool,
@@ -3096,6 +3118,14 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
+    /// How often a background shell's owner is asked whether to keep waiting
+    /// on it, or `None` when it never is.
+    pub fn shell_wait_nudge(&self) -> Option<Duration> {
+        (self.shell_wait_nudge_minutes > 0).then(|| {
+            Duration::from_secs(u64::from(self.shell_wait_nudge_minutes) * SECS_PER_MINUTE)
+        })
+    }
+
     fn from_file(
         file: AgentFileConfig,
         no_rtk: bool,
@@ -3119,13 +3149,11 @@ impl AgentConfig {
             compaction_instructions: file.compaction_instructions,
             post_compaction_instructions: file.post_compaction_instructions,
             compaction_requirements: file.compaction_requirements.unwrap_or(true),
-            task_execution: file.task_execution.unwrap_or_default(),
             task_model_choice: file.task_model_choice.unwrap_or(true),
             deferred_questions: file.deferred_questions.unwrap_or(true),
-            shell_execution: file.shell_execution.unwrap_or_default(),
-            shell_async_threshold_secs: file
-                .shell_async_threshold_secs
-                .unwrap_or(DEFAULT_SHELL_ASYNC_THRESHOLD_SECS),
+            shell_foreground_limit_secs: file
+                .shell_foreground_limit_secs
+                .unwrap_or(DEFAULT_SHELL_FOREGROUND_LIMIT_SECS),
             shell_eta: file.shell_eta.unwrap_or(true),
             background_reminder_turns: file
                 .background_reminder_turns
@@ -3134,6 +3162,9 @@ impl AgentConfig {
             work_nudge_compactions: file
                 .work_nudge_compactions
                 .unwrap_or(DEFAULT_WORK_NUDGE_COMPACTIONS),
+            shell_wait_nudge_minutes: file
+                .shell_wait_nudge_minutes
+                .unwrap_or(DEFAULT_SHELL_WAIT_NUDGE_MINUTES),
             generate_titles: file.generate_titles.unwrap_or(true),
             summarize_memory: file.summarize_memory.unwrap_or(true),
             stale_read_check: file.stale_read_check.unwrap_or(true),
@@ -3147,11 +3178,16 @@ impl AgentConfig {
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
             image_model: file.image_model.unwrap_or_default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
+            resume_interrupted: file.resume_interrupted.unwrap_or_default(),
+            resume_max_age_hours: file
+                .resume_max_age_hours
+                .unwrap_or(DEFAULT_RESUME_MAX_AGE_HOURS),
             continual_learning: file.continual_learning.unwrap_or(true),
             learning_targets: file
                 .learning_targets
                 .unwrap_or_else(|| LearningTarget::ALL.to_vec()),
             history_project_only: false,
+            no_memory_recall: false,
             max_turns: None,
             allowed_tools: Vec::new(),
             disabled_tools,
@@ -3171,6 +3207,7 @@ pub struct BuiltinSkills {
     pub automation_dev: bool,
     pub docs: bool,
     pub pstack: bool,
+    pub mattpocock: bool,
 }
 
 impl Default for BuiltinSkills {
@@ -3181,8 +3218,26 @@ impl Default for BuiltinSkills {
             automation_dev: DEFAULT_SKILL_AUTOMATION_DEV,
             docs: DEFAULT_SKILL_DOCS,
             pstack: DEFAULT_SKILL_PSTACK,
+            mattpocock: DEFAULT_SKILL_MATTPOCOCK,
         }
     }
+}
+
+impl BuiltinSkills {
+    pub fn packs(&self) -> SkillPacks {
+        SkillPacks {
+            pstack: self.pstack,
+            mattpocock: self.mattpocock,
+        }
+    }
+}
+
+/// The vendored skill packs `[plugins.skill]` turns on, each with its
+/// `/<pack>:` commands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SkillPacks {
+    pub pstack: bool,
+    pub mattpocock: bool,
 }
 
 #[derive(Debug, Clone, ConfigSection)]
@@ -4829,8 +4884,10 @@ mod tests {
     const TASK_MODEL_CHOICE_FIELD: &str = "task_model_choice";
     const DEFERRED_QUESTIONS_FIELD: &str = "deferred_questions";
     const WORK_NUDGE_FIELD: &str = "work_nudge_compactions";
+    const SHELL_WAIT_NUDGE_FIELD: &str = "shell_wait_nudge_minutes";
     const BOOLEAN_EXPECTED_ERROR: &str = "expected a boolean";
-    const SHELL_THRESHOLD_FIELD: &str = "shell_async_threshold_secs";
+    const SHELL_LIMIT_FIELD: &str = "shell_foreground_limit_secs";
+    const CUSTOM_SHELL_LIMIT: u64 = 31;
     const SHELL_WORKDIR_REDIRECT_FIELD: &str = "shell_workdir_redirect";
     const EMPTY_SOURCE_DIGEST: &str =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -5443,95 +5500,72 @@ mod tests {
         ));
     }
 
-    #[test_case("sync", ExecutionMode::Sync)]
-    #[test_case("auto", ExecutionMode::Auto)]
-    #[test_case("async", ExecutionMode::Async)]
-    fn execution_config_merge_and_serialization(value: &str, expected: ExecutionMode) {
-        let mut raw: RawConfig =
-            toml::from_str("[agent]\nshell_execution = 'sync'\nshell_async_threshold_secs = 31")
-                .unwrap();
-        raw.merge(toml::from_str(&format!("[agent]\ntask_execution = '{value}'")).unwrap());
+    #[test]
+    fn shell_foreground_limit_merges_and_serializes() {
+        let mut raw: RawConfig = toml::from_str(&format!(
+            "[agent]\n{SHELL_LIMIT_FIELD} = {CUSTOM_SHELL_LIMIT}"
+        ))
+        .unwrap();
         raw.merge(RawConfig::default());
         let config = raw.into_config(false).unwrap();
         config.validate().unwrap();
-        assert_eq!(config.agent.task_execution, expected);
-        assert_eq!(config.agent.shell_execution, ExecutionMode::Sync);
-        assert_eq!(config.agent.shell_async_threshold_secs, 31);
+        assert_eq!(config.agent.shell_foreground_limit_secs, CUSTOM_SHELL_LIMIT);
         assert_eq!(
-            serde_json::to_value(&config.agent).unwrap()["task_execution"],
-            value
+            serde_json::to_value(&config.agent).unwrap()[SHELL_LIMIT_FIELD],
+            CUSTOM_SHELL_LIMIT
         );
         assert_eq!(config.agent.background_reminder_turns, 0);
     }
 
-    #[test_case("task_execution = 'invalid'")]
-    #[test_case("shell_execution = 'invalid'")]
-    #[test_case("shell_async_threshold_secs = -1")]
-    #[test_case("shell_async_threshold_secs = 1.5")]
-    #[test_case("shell_async_threshold_secs = '120'")]
+    #[test_case("task_execution = 'auto'")]
+    #[test_case("shell_execution = 'auto'")]
+    #[test_case("shell_async_threshold_secs = 120")]
+    #[test_case("shell_foreground_limit_secs = -1")]
+    #[test_case("shell_foreground_limit_secs = 1.5")]
+    #[test_case("shell_foreground_limit_secs = '600'")]
     fn invalid_execution_config_is_rejected(source: &str) {
         assert!(toml::from_str::<RawConfig>(&format!("[agent]\n{source}")).is_err());
     }
 
     #[test_case(0, false)]
     #[test_case(1, true)]
-    fn shell_threshold_requires_positive_value(value: u64, valid: bool) {
+    fn shell_foreground_limit_requires_positive_value(value: u64, valid: bool) {
         let raw: RawConfig =
-            toml::from_str(&format!("[agent]\n{SHELL_THRESHOLD_FIELD} = {value}")).unwrap();
+            toml::from_str(&format!("[agent]\n{SHELL_LIMIT_FIELD} = {value}")).unwrap();
         let config = raw.into_config(false).unwrap();
         assert_eq!(config.validate().is_ok(), valid);
     }
 
-    #[test_case(ExecutionMode::Sync)]
-    #[test_case(ExecutionMode::Auto)]
-    #[test_case(ExecutionMode::Async)]
-    fn execution_policy_capability_and_input_matrix(mode: ExecutionMode) {
-        let config = AgentConfig {
-            task_execution: mode.clone(),
-            shell_execution: mode.clone(),
-            ..AgentConfig::default()
-        };
-        for supported in [false, true] {
-            for requested in [None, Some(false), Some(true)] {
-                let expected = match (&mode, supported, requested) {
-                    (ExecutionMode::Async, false, _) => Err(TASK_ASYNC_UNSUPPORTED),
-                    (ExecutionMode::Async, true, Some(false)) => Err(TASK_ASYNC_REQUIRED),
-                    (ExecutionMode::Async, true, _) => Ok(true),
-                    (ExecutionMode::Sync, _, Some(true))
-                    | (ExecutionMode::Auto, false, Some(true)) => Err(TASK_SYNC_REQUIRED),
-                    (ExecutionMode::Auto, true, requested) => Ok(requested.unwrap_or(false)),
-                    _ => Ok(false),
-                };
-                assert_eq!(
-                    resolve_task_background(&config, supported, requested),
-                    expected
-                );
-            }
-            for timeout in [119, 120, 121] {
-                let expected = match (&mode, supported) {
-                    (ExecutionMode::Async, false) => Err(SHELL_ASYNC_UNSUPPORTED),
-                    (ExecutionMode::Async, true) => Ok(true),
-                    (ExecutionMode::Auto, true) => Ok(timeout > DEFAULT_SHELL_ASYNC_THRESHOLD_SECS),
-                    _ => Ok(false),
-                };
-                assert_eq!(
-                    resolve_shell_background(&config, supported, timeout),
-                    expected
-                );
-            }
-        }
+    #[test_case(false, None => Ok(false); "unsupported_omitted")]
+    #[test_case(false, Some(false) => Ok(false); "unsupported_foreground")]
+    #[test_case(false, Some(true) => Err(TASK_SYNC_REQUIRED); "unsupported_background")]
+    #[test_case(true, None => Ok(false); "supported_omitted")]
+    #[test_case(true, Some(false) => Ok(false); "supported_foreground")]
+    #[test_case(true, Some(true) => Ok(true); "supported_background")]
+    fn task_background_follows_the_request_where_supported(
+        supported: bool,
+        requested: Option<bool>,
+    ) -> Result<bool, &'static str> {
+        resolve_task_background(supported, requested)
     }
 
-    #[test_case("task_execution", "auto", None)]
-    #[test_case("shell_execution", "auto", None)]
-    #[test_case(SHELL_THRESHOLD_FIELD, "120", Some(1))]
+    #[test_case(false, None => Ok(false); "unsupported_omitted")]
+    #[test_case(false, Some(true) => Err(SHELL_SYNC_REQUIRED); "unsupported_background")]
+    #[test_case(true, None => Ok(false); "supported_omitted")]
+    #[test_case(true, Some(true) => Ok(true); "supported_background")]
+    fn shell_background_follows_the_request_where_supported(
+        supported: bool,
+        requested: Option<bool>,
+    ) -> Result<bool, &'static str> {
+        resolve_shell_background(supported, requested)
+    }
+
+    #[test_case(SHELL_LIMIT_FIELD, "600", Some(1))]
     fn execution_defaults_and_metadata(name: &str, default: &str, min: Option<u64>) {
         let config = RawConfig::default().into_config(false).unwrap();
-        assert_eq!(config.agent.task_execution, ExecutionMode::Auto);
-        assert_eq!(config.agent.shell_execution, ExecutionMode::Auto);
         assert_eq!(
-            config.agent.shell_async_threshold_secs,
-            DEFAULT_SHELL_ASYNC_THRESHOLD_SECS
+            config.agent.shell_foreground_limit_secs,
+            DEFAULT_SHELL_FOREGROUND_LIMIT_SECS
         );
         let field = AgentConfig::FIELDS
             .iter()
@@ -6482,6 +6516,61 @@ mod tests {
         assert!(
             error.to_string().contains(UNSIGNED_REMINDER_ERROR),
             "{error}"
+        );
+    }
+
+    #[test_case("", DEFAULT_SHELL_WAIT_NUDGE_MINUTES ; "enabled_by_default")]
+    #[test_case("shell_wait_nudge_minutes = 0", 0 ; "disabled")]
+    #[test_case("shell_wait_nudge_minutes = 5", 5 ; "custom")]
+    fn shell_wait_nudge_config(source: &str, expected: u32) {
+        let raw: RawConfig = toml::from_str(&format!("[agent]\n{source}")).unwrap();
+        let config = raw.into_config(false).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.agent.shell_wait_nudge_minutes, expected);
+    }
+
+    #[test_case(0 => None ; "disabled")]
+    #[test_case(2 => Some(Duration::from_secs(120)) ; "minutes")]
+    fn shell_wait_nudge_interval(minutes: u32) -> Option<Duration> {
+        AgentConfig {
+            shell_wait_nudge_minutes: minutes,
+            ..Default::default()
+        }
+        .shell_wait_nudge()
+    }
+
+    #[test_case(None, Some(0), 0 ; "overlay_disables")]
+    #[test_case(Some(0), Some(45), 45 ; "overlay_reenables")]
+    #[test_case(Some(10), None, 10 ; "base_kept")]
+    fn shell_wait_nudge_config_merge(base: Option<u32>, overlay: Option<u32>, expected: u32) {
+        let layer = |shell_wait_nudge_minutes| RawConfig {
+            agent: AgentFileConfig {
+                shell_wait_nudge_minutes,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut raw = layer(base);
+        raw.merge(layer(overlay));
+        assert_eq!(
+            raw.into_config(false)
+                .unwrap()
+                .agent
+                .shell_wait_nudge_minutes,
+            expected
+        );
+    }
+
+    #[test]
+    fn shell_wait_nudge_metadata_matches_runtime_default() {
+        let field = AgentConfig::FIELDS
+            .iter()
+            .find(|field| field.name == SHELL_WAIT_NUDGE_FIELD)
+            .unwrap();
+        assert_eq!(field.ty, "u32");
+        assert_eq!(
+            field.default.format_default(),
+            AgentConfig::default().shell_wait_nudge_minutes.to_string()
         );
     }
 
@@ -8070,13 +8159,14 @@ allow = [\"list_issues\"]
         assert!(error.to_string().contains(expected), "{error}");
     }
 
-    #[test_case("", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK ; "defaults")]
-    #[test_case("plugin_dev = true", true, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK ; "plugin_dev_alone")]
-    #[test_case("workflow_dev = false", DEFAULT_SKILL_PLUGIN_DEV, false, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK ; "workflow_dev_alone")]
-    #[test_case("automation_dev = false", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, false, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK ; "automation_dev_alone")]
-    #[test_case("docs = false", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, false, DEFAULT_SKILL_PSTACK ; "docs_alone")]
-    #[test_case("pstack = true", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, true ; "pstack_alone")]
-    #[test_case("plugin_dev = true\nworkflow_dev = false\nautomation_dev = false\ndocs = false\npstack = true", true, false, false, false, true ; "all")]
+    #[test_case("", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK, DEFAULT_SKILL_MATTPOCOCK ; "defaults")]
+    #[test_case("plugin_dev = true", true, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK, DEFAULT_SKILL_MATTPOCOCK ; "plugin_dev_alone")]
+    #[test_case("workflow_dev = false", DEFAULT_SKILL_PLUGIN_DEV, false, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK, DEFAULT_SKILL_MATTPOCOCK ; "workflow_dev_alone")]
+    #[test_case("automation_dev = false", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, false, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK, DEFAULT_SKILL_MATTPOCOCK ; "automation_dev_alone")]
+    #[test_case("docs = false", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, false, DEFAULT_SKILL_PSTACK, DEFAULT_SKILL_MATTPOCOCK ; "docs_alone")]
+    #[test_case("pstack = true", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, true, DEFAULT_SKILL_MATTPOCOCK ; "pstack_alone")]
+    #[test_case("mattpocock = true", DEFAULT_SKILL_PLUGIN_DEV, DEFAULT_SKILL_WORKFLOW_DEV, DEFAULT_SKILL_AUTOMATION_DEV, DEFAULT_SKILL_DOCS, DEFAULT_SKILL_PSTACK, true ; "mattpocock_alone")]
+    #[test_case("plugin_dev = true\nworkflow_dev = false\nautomation_dev = false\ndocs = false\npstack = true\nmattpocock = true", true, false, false, false, true, true ; "all")]
     fn skill_flags_are_read_independently(
         options: &str,
         plugin_dev: bool,
@@ -8084,6 +8174,7 @@ allow = [\"list_issues\"]
         automation_dev: bool,
         docs: bool,
         pstack: bool,
+        mattpocock: bool,
     ) {
         let raw: RawConfig = toml::from_str(&format!("[plugins.skill]\n{options}\n")).unwrap();
         let config = raw.into_config(false).unwrap();
@@ -8095,14 +8186,15 @@ allow = [\"list_issues\"]
                 automation_dev,
                 docs,
                 pstack,
+                mattpocock,
             }
         );
     }
 
     #[test]
-    fn pstack_is_off_by_default() {
+    fn skill_packs_are_off_by_default() {
         let config = RawConfig::default().into_config(false).unwrap();
-        assert!(!config.agent.builtin_skills.pstack);
+        assert_eq!(config.agent.builtin_skills.packs(), SkillPacks::default());
     }
 
     #[test]

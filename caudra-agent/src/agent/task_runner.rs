@@ -34,7 +34,9 @@ use tracing::info;
 use crate::agent::LoadedInstructions;
 use crate::agent::change_recording::ChangeRecorder;
 use crate::agent::run::AgentParams;
-use crate::agent::subagent::{self, STRUCTURED_OUTPUT_TOOL, Subagent, TaskIdentity, TaskModel};
+use crate::agent::subagent::{
+    self, STRUCTURED_OUTPUT_TOOL, Subagent, TaskIdentity, TaskModel, TurnSettings,
+};
 use crate::background::JobScope;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
@@ -55,7 +57,7 @@ use crate::tools::{
 };
 use crate::types::WorkflowProvenance;
 use crate::workflow::WorkspaceRebind;
-use crate::{AgentConfig, AgentMode, EventSender};
+use crate::{AgentConfig, AgentMode, EventSender, SharedHistory, SteeringQueue};
 
 const STRUCTURED_OUTPUT_DESCRIPTION: &str =
     "Report your final result. Call it exactly once when your task is complete.";
@@ -135,6 +137,9 @@ pub struct TaskOutcome {
     /// Input plus output tokens the subagent consumed during this call.
     pub tokens_used: u64,
     pub duration_ms: u64,
+    /// Guidance its parent sent that the task settled without reading.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undelivered_guidance: Vec<String>,
 }
 
 pub type TaskFuture<'a> = Pin<Box<dyn Future<Output = TaskOutcome> + Send + 'a>>;
@@ -313,6 +318,17 @@ impl PreparedTask {
         self.session.0.checkpoint()
     }
 
+    pub(crate) fn mirror(&self) -> SharedHistory {
+        self.session.0.mirror()
+    }
+
+    pub(crate) fn steering(&self) -> Option<(SteeringQueue, TurnSettings)> {
+        Some((
+            self.session.0.steer_queue()?,
+            self.session.0.turn_settings(),
+        ))
+    }
+
     pub(crate) fn discard(mut self) {
         self.session.0.discard_unstarted();
     }
@@ -410,6 +426,7 @@ fn finish(
         error,
         tokens_used,
         duration_ms,
+        undelivered_guidance: Vec::new(),
     }
 }
 
@@ -958,6 +975,7 @@ mod tests {
 
     use super::*;
     use crate::agent::history::is_run_failure_marker;
+    use crate::background::{BackgroundTasks, CLOSED, ShellJobMetadata};
     use crate::cancel::CancelTrigger;
     use crate::permissions::PermissionMode;
     use crate::tools::DescriptionContext;
@@ -967,7 +985,9 @@ mod tests {
     };
     use crate::tools::test_support::{MOCK_TOOL_OUTPUT, NamedMock, stub_ctx_with};
     use crate::workflow::{RuntimeDeps, WorkflowRuntime, WorkspaceRebind};
-    use crate::{AgentEvent, SubagentEnd};
+    use crate::{
+        AgentEvent, AgentInput, StoredSession, SubagentEnd, ThinkingConfig, ToolDoneEvent,
+    };
     use caudra_storage::{StateDir, id::CaudraId};
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
@@ -2623,6 +2643,195 @@ mod tests {
             assert_eq!(reply.input_tokens, expected_usage.total_input());
             assert_eq!(reply.output_tokens, expected_usage.output);
             assert_eq!(observed.lock().unwrap().len(), 4);
+        });
+    }
+
+    type ParkHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    /// Runs `hook` on its first request and then never answers it; every
+    /// later request is answered from `responses`.
+    struct ParkingProvider {
+        hook: ParkHook,
+        responses: Mutex<Vec<StreamResponse>>,
+        requests: Arc<Mutex<Vec<Vec<Message>>>>,
+    }
+
+    impl Provider for ParkingProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _: &'a Model,
+            messages: &'a [Message],
+            _: &'a str,
+            _: &'a Value,
+            _: &'a flume::Sender<ProviderEvent>,
+            _: RequestOptions,
+            _: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                self.requests.lock().unwrap().push(messages.to_vec());
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                    return futures_lite::future::pending().await;
+                }
+                let mut responses = self.responses.lock().unwrap();
+                if responses.is_empty() {
+                    return Err(AgentError::Config {
+                        message: SCRIPT_EXHAUSTED.into(),
+                    });
+                }
+                Ok(responses.remove(0))
+            })
+        }
+
+        fn list_models(
+            &self,
+        ) -> BoxFuture<'_, Result<Vec<caudra_providers::ModelInfo>, AgentError>> {
+            Box::pin(async { unimplemented!() })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum AfterReplacing {
+        Keep,
+        Delete,
+        CancelTask,
+    }
+
+    const REPLACEMENT: &str = "stop that and list the routes instead";
+    const REPLACEMENT_SHELL: &str = "replacement-shell";
+    const REPLACEMENT_SHELL_TIMEOUT_MS: u64 = 1_000;
+
+    fn replacement_input() -> AgentInput {
+        AgentInput {
+            message: REPLACEMENT.into(),
+            mode: AgentMode::Build,
+            plan: None,
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: ThinkingConfig::default(),
+            fast: false,
+            prompt: None,
+            resume: false,
+            message_id: None,
+        }
+    }
+
+    #[test_case(AfterReplacing::Keep; "replacement_runs_as_the_next_turn")]
+    #[test_case(AfterReplacing::Delete; "deleted_replacement_leaves_the_turn_cancelled")]
+    #[test_case(AfterReplacing::CancelTask; "cancelling_the_task_beats_the_replacement")]
+    fn a_replacement_stops_the_turn_and_carries_on_with_its_message(after: AfterReplacing) {
+        smol::block_on(async {
+            let hook = ParkHook::default();
+            let provider = ParkingProvider {
+                hook: Arc::clone(&hook),
+                responses: Mutex::new(vec![text_response(SUMMARY, FIRST_TURN)]),
+                requests: Arc::default(),
+            };
+            let requests = Arc::clone(&provider.requests);
+            let mut ctx = ctx_with(AgentMode::Build, provider);
+            let (events_tx, events_rx) = flume::unbounded();
+            ctx.event_tx = EventSender::new(events_tx, 0);
+            let state = tempfile::tempdir().unwrap();
+            let dir = StateDir::from_path(state.path().to_owned());
+            let mut stored = StoredSession::new(LABEL, state.path().to_str().unwrap());
+            stored.save(&dir).unwrap();
+            let tasks = BackgroundTasks::spawn(dir, stored.id).await.unwrap();
+            ctx.audience = ToolAudience::MAIN;
+            ctx.jobs = Some(tasks.child_scope(CALL_ID));
+            let mut session = OpenSession(
+                subagent::open_task(
+                    &ctx,
+                    subagent::TaskOptions {
+                        name: LABEL.into(),
+                        task_id: TaskIdentity::Derive,
+                        profile: None,
+                        mode: None,
+                        model: Default::default(),
+                        routing_prompt: None,
+                        local_definitions: Vec::new(),
+                        local_tools: LocalTools::default(),
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            let steering = session.0.steer_queue().unwrap();
+            let cancels = Arc::clone(&ctx.subagent_cancels);
+            let task_id = session.0.id().to_owned();
+            let (replaced_tx, replaced_rx) = flume::bounded(1);
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                let id = steering.replace(replacement_input()).id;
+                match after {
+                    AfterReplacing::Keep => {}
+                    AfterReplacing::Delete => {
+                        steering.remove(id);
+                    }
+                    AfterReplacing::CancelTask => cancels.cancel_or_precancel(task_id),
+                }
+                replaced_tx.send(id).unwrap();
+            }));
+
+            let result = session.0.prompt(Some(PROMPT.into())).await;
+
+            let replacement = replaced_rx.recv_async().await.unwrap();
+            let mut consumed = Vec::new();
+            let end = loop {
+                match events_rx.recv_async().await.unwrap().event {
+                    AgentEvent::QueueItemConsumed { id, .. } => consumed.push(id),
+                    AgentEvent::SubagentFinished { end } => break end,
+                    _ => {}
+                }
+            };
+            let requests = requests.lock().unwrap().clone();
+            match after {
+                AfterReplacing::Keep => {
+                    assert_eq!(result.map_err(failure_message).unwrap().text, SUMMARY);
+                    assert_eq!(consumed, [replacement]);
+                    assert_eq!(
+                        end,
+                        SubagentEnd::Completed {
+                            output: SUMMARY.into()
+                        }
+                    );
+                    assert_eq!(requests.len(), 2);
+                    let last = requests[1].last().unwrap();
+                    assert!(matches!(last.role, Role::User));
+                    assert!(last.content.iter().any(
+                        |block| matches!(block, ContentBlock::Text { text } if text.contains(REPLACEMENT))
+                    ));
+                }
+                AfterReplacing::Delete | AfterReplacing::CancelTask => {
+                    assert_eq!(result.err().unwrap().error, subagent::CANCELLED);
+                    assert!(consumed.is_empty());
+                    assert_eq!(end, SubagentEnd::Cancelled { partial: None });
+                    assert_eq!(requests.len(), 1);
+                }
+            }
+            let admitted = tasks
+                .child_scope(CALL_ID)
+                .admit_shell(
+                    ShellJobMetadata {
+                        call_id: REPLACEMENT_SHELL.into(),
+                        root_call_id: REPLACEMENT_SHELL.into(),
+                        command: REPLACEMENT_SHELL.into(),
+                        workdir: ".".into(),
+                        timeout_ms: REPLACEMENT_SHELL_TIMEOUT_MS,
+                        mode: "build".into(),
+                        eta: None,
+                    },
+                    &ctx.subagent_history,
+                    |_, _| async { ToolDoneEvent::error(REPLACEMENT_SHELL.into(), REPLACEMENT) },
+                )
+                .await;
+            let refusal = match after {
+                AfterReplacing::Keep => None,
+                AfterReplacing::Delete | AfterReplacing::CancelTask => Some(CLOSED),
+            };
+            assert_eq!(admitted.as_ref().err().map(String::as_str), refusal);
+            tasks.shutdown().await.unwrap();
         });
     }
 

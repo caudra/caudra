@@ -93,6 +93,7 @@ pub(crate) mod todo_panel;
 pub(crate) mod tool_display;
 pub(crate) mod tools_modal;
 pub(crate) mod tooltip;
+pub(crate) mod update_prompt;
 pub(crate) mod usage_modal;
 pub(crate) mod which_key;
 pub(crate) mod workbench;
@@ -127,6 +128,7 @@ use caudra_providers::{
 };
 use caudra_storage::accounts::AccountName;
 use caudra_storage::sessions::SessionRelocation;
+use caudra_storage::version::UpdateChannel;
 use caudra_workbench::keys::{ListEnd, list_end};
 use caudra_workbench::text_field::FieldStyles;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
@@ -160,6 +162,8 @@ pub(crate) const DECISION_SEPARATOR: &str = " · ";
 /// have done.
 pub(crate) const SHADOW_MARKER: &str = "shadow · ";
 const DIGIT_GROUP: usize = 3;
+/// Opens what Caudra itself tells the model, as against what a task reports.
+const REMINDER_OPEN: &str = "<system-reminder>";
 /// Columns a modal pans per key press. Roughly one column of a token table, so
 /// a reader walks the table a field at a time rather than a glyph at a time.
 const PAN_STEP: i32 = 8;
@@ -1205,7 +1209,12 @@ pub enum Action {
     /// A local file for the system's own viewer.
     OpenFile(std::path::PathBuf),
     Btw(String),
+    /// A `/btw` that asks for a catch-up, with the optional focus typed after it.
+    Catchup(String),
     Extract,
+    /// Asks whether to install the release the banner names, which needs
+    /// every session's state.
+    OpenUpdatePrompt,
 }
 
 pub struct ForkedSession {
@@ -1246,12 +1255,15 @@ pub enum ExitRequest {
     Success,
     Error,
     Reload,
+    /// Stops every session so the release the banner names can be installed
+    /// from this channel.
+    Update(UpdateChannel),
 }
 
 impl ExitRequest {
     pub fn code(&self) -> ExitCode {
         match self {
-            Self::None | Self::Success | Self::Reload => ExitCode::SUCCESS,
+            Self::None | Self::Success | Self::Reload | Self::Update(_) => ExitCode::SUCCESS,
             Self::Error => ExitCode::FAILURE,
         }
     }
@@ -1454,9 +1466,14 @@ impl DisplayMessage {
     }
 
     pub(crate) fn injected(text: String, task_event: Option<TaskEventOrigin>) -> Self {
-        let role = task_event.map_or(DisplayRole::Injected, |origin| {
-            DisplayRole::TaskDelivery(Box::new(origin))
-        });
+        // A wait nudge comes from a shell's record but is Caudra asking, not the
+        // shell reporting, so it folds to its heading like any reminder.
+        let role = match task_event {
+            Some(origin) if !text.starts_with(REMINDER_OPEN) => {
+                DisplayRole::TaskDelivery(Box::new(origin))
+            }
+            _ => DisplayRole::Injected,
+        };
         Self::new(role, text)
     }
 
@@ -1483,11 +1500,12 @@ impl DisplayMessage {
     pub(crate) fn decision(
         feature: &str,
         outcome: NoteOutcome,
+        took: Option<Duration>,
         summary: &str,
         details: &[String],
     ) -> Self {
         Self::new(
-            DisplayRole::Decision(outcome),
+            DisplayRole::Decision(outcome, took),
             card_decisions::decision_text(feature, outcome, summary, details),
         )
     }
@@ -1638,9 +1656,11 @@ pub enum DisplayRole {
     /// log can find it again. It draws as the plain row its tone names.
     GoalEvaluation(u64, GoalTone),
     /// What a decision-engine feature changed, would have changed in shadow,
-    /// or left to the default when the engine failed. Display only: the model
-    /// never sees it. It folds to its title like an injected message.
-    Decision(NoteOutcome),
+    /// or left to the default when the engine failed, and how long the engine
+    /// took when this chat watched it wait. Display only: the model never sees
+    /// it. It folds to its title like an injected message. A turn's decision
+    /// is drawn this way only when no row could carry it as a chip.
+    Decision(NoteOutcome, Option<Duration>),
 }
 
 /// The plain row a [`DisplayRole::GoalEvaluation`] draws as.
@@ -1670,6 +1690,29 @@ impl DisplayRole {
         match self {
             DisplayRole::Tool(t) => Some(&t.id),
             _ => None,
+        }
+    }
+
+    /// Whether a turn's decisions can sit on this row as chips. Reasoning
+    /// folds on a click to its header, a decision row is one already, and a
+    /// reminder is context the turn carries rather than what triggered it.
+    pub fn hosts_decisions(&self) -> bool {
+        match self {
+            DisplayRole::User
+            | DisplayRole::Assistant
+            | DisplayRole::Tool(_)
+            | DisplayRole::Error
+            | DisplayRole::Done
+            | DisplayRole::Notice
+            | DisplayRole::TaskDelivery(_)
+            | DisplayRole::AutomationDelivery(_)
+            | DisplayRole::PeerMessage(_)
+            | DisplayRole::Autopilot
+            | DisplayRole::GoalEvaluation(..) => true,
+            DisplayRole::Thinking
+            | DisplayRole::Injected
+            | DisplayRole::AutopilotDecision(_)
+            | DisplayRole::Decision(..) => false,
         }
     }
 }

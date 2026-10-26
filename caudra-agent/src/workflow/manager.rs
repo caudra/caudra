@@ -1472,7 +1472,9 @@ complete(result);
     #[test_case(RunStatus::Paused; "pause")]
     #[test_case(RunStatus::Cancelled; "stop")]
     #[test_case(RunStatus::Interrupted; "shutdown")]
-    fn workflow_decision_cancellation_drops_pending_engine(status: RunStatus) {
+    fn workflow_decision_cancellation_fails_the_call_and_lets_the_engine_read_on(
+        status: RunStatus,
+    ) {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.user_workflow(DECIDING, DECISION_FAILURE_BODY);
@@ -1505,13 +1507,13 @@ complete(result);
                     }
                     _ => runtime.shutdown().await,
                 }
-                ended.recv_async().await.unwrap();
             };
             futures_lite::future::race(interrupt, async {
                 smol::Timer::after(CONTROL_TEST_TIMEOUT).await;
                 panic!("{CONTROL_TIMEOUT_ERROR}");
             })
             .await;
+            assert!(ended.is_empty());
             let runtime = fixture.spawn().await;
             let store = &runtime.store;
             let row = store
@@ -1709,6 +1711,7 @@ complete(result);
                             error: Some(CANCELLED.to_owned()),
                             tokens_used: 0,
                             duration_ms: 0,
+                            undelivered_guidance: Vec::new(),
                         };
                     }
                     if label.starts_with(FAIL_PREFIX)
@@ -1725,6 +1728,7 @@ complete(result);
                             error: Some(FAILURE.to_owned()),
                             tokens_used: 0,
                             duration_ms: 0,
+                            undelivered_guidance: Vec::new(),
                         };
                     }
                     TaskOutcome {
@@ -1738,6 +1742,7 @@ complete(result);
                         error: None,
                         tokens_used: TOKENS_PER_AGENT,
                         duration_ms: 1,
+                        undelivered_guidance: Vec::new(),
                     }
                 }
                 .await;
@@ -3280,7 +3285,7 @@ complete(result);
                     .await
                     .is_none()
             );
-            background.suppress_wakes();
+            background.close_for_test();
             background.rearm();
             drop(guard);
             assert!(pending.await.is_err());

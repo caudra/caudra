@@ -46,32 +46,24 @@ In the TUI and [stream-JSON SDK](/docs/headless/#background-tasks), tasks and sh
 
 ### Execution policies
 
-Configure task and shell execution independently:
+Tasks wait for their final result by default. The model passes `background: true` for independent work, and you can promote a running task with `/tasks background`. A `batch` still waits for tasks that wait, so each task that should return early needs its own `background: true`.
+
+A shell command waits for up to 10 minutes. A command still running then moves to the background as a shell job: it is not restarted or stopped, the call returns a receipt with the output so far, filtered like a final result, and the result arrives like any other background result. The command keeps its `timeoutSec` deadline, so `timeoutSec` only says how long the command may run. The model passes `background: true` to start a server, a watcher, or a long build in the background at once. Change the wait with:
 
 ```toml
 [agent]
-task_execution = "auto"
-shell_execution = "auto"
-shell_async_threshold_secs = 120
+shell_foreground_limit_secs = 600
 ```
 
-| Mode | Tasks | Shell commands |
-|------|-------|----------------|
-| `sync` | Wait for the final result. No background launch or promotion. | Wait for command termination. |
-| `auto` (default) | Wait by default. The model can pass `background: true` for independent work. | Return a receipt when the requested timeout exceeds the threshold. Otherwise wait. |
-| `async` | Return a receipt for every admitted task. | Return a receipt for every admitted command. |
+A moved command keeps its row in `/shells`, and `/tasks cancel <task_id>` stops it. Every 30 minutes a background shell runs, the agent waiting on it is asked whether the command [still deserves the wait](/docs/context/#long-running-background-shells).
 
-In shell `auto` mode, omitted `timeoutSec` uses Workcell's 120-second default. With the default threshold, `timeoutSec: 120` waits and `timeoutSec: 121` returns a receipt, even when the command finishes quickly. The positive threshold measures the requested timeout, not elapsed runtime. It never extends the command's hard deadline. Shell has no per-call `background` argument, and timeouts should reflect execution needs rather than a scheduling preference.
-
-Tool descriptions, instructions, and task arguments follow the effective policy. A `batch` still waits for calls that use synchronous execution. With task `auto`, each task that should return early needs its own `background: true`.
-
-One-shot `--print` resolves `auto` to synchronous execution. Strict `async` withholds the affected tool and rejects stale calls. Use `sync` or `auto` there, or switch to the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK.
+One-shot `--print` always waits: tasks and shell commands have no `background` argument, and every shell command waits for termination with no limit. Use the TUI, [ACP](/docs/acp/#subagents-and-background-tasks), or the persistent stream-JSON SDK for background work.
 
 ### Results and continuation
 
 The parent can keep working on a separate scope. When nothing independent remains, it gives a normal final answer explaining what is still pending. Background reports and final outcomes then start another parent run automatically at a safe boundary, even after that answer. The parent checks them against the latest instructions, verifies claims, and continues the original work without asking whether to continue. This works while the session stays open and automatic continuation has not been stopped. There is no need to poll, sleep, or repeat the delegated work.
 
-The main agent also receives bounded [background-work reminders](/docs/context/#background-work-awareness) when state changes and after compaction. Periodic refresh during ongoing work is opt-in through `agent.background_reminder_turns`, which defaults to `0` (disabled). These reminders do not start idle turns.
+The main agent also receives bounded [background-work reminders](/docs/context/#background-work-awareness) when state changes and after compaction. Periodic refresh during ongoing work is opt-in through `agent.background_reminder_turns`, which defaults to `0` (disabled). These reminders do not start idle turns. The reminder about a [long-running background shell](/docs/context/#long-running-background-shells) does, like a result.
 
 The footer keeps a differently styled spinner and a waiting label while background work or result delivery will wake the main agent. It does not mean a model request is running. Queued next messages and goal checks wait until that work settles and the main agent processes its results. See [Queue and Steering](/docs/queue/) for guide and replace behavior.
 
@@ -83,15 +75,17 @@ Open `/tasks` or press `Ctrl+X a` to inspect transcripts and steer running child
 |---------|--------|
 | `/tasks`, `/tasks list` | Open or refresh the task picker |
 | `/tasks status <id>` | Open the picker with that task selected and its details visible |
-| `/tasks background <id>` | Promote an agent task without restarting it, in task `auto` mode |
+| `/tasks background <id>` | Promote an agent task without restarting it |
 | `/tasks cancel <id>` | Cancel that invocation, showing cancelling until it settles |
 | `/shells` | Open the shell modal to inspect or stop shell commands |
 
 The task picker lists subagents and workflow agents. Press Enter or click an agent task to open its chat. A workflow agent without a transcript opens its run in the workflow inspector. The picker shows `bg` at the right of background rows, including finished tasks. Task results and reports render as Markdown and structured values as JSON. See [task navigation](/docs/commands/#tasks) for filtering and keyboard controls.
 
-The shell modal lists `shell` calls from the main agent, subagents, and workflow agents, in the foreground or the background. Output appears as literal text. `Ctrl+K` stops only the selected command, and its owner continues with a cancelled result. `/tasks status <id>` with a shell ID opens this modal. The footer shows `[tasks · N]` for running agents and `[shell · N]` for running commands, and each chip disappears at zero. See [shell commands](/docs/commands/#shell-commands) for navigation and controls.
+The shell modal lists `shell` calls from the main agent, subagents, and workflow agents, in the foreground or the background. Output appears as literal text. `Ctrl+K` stops only the selected command, and its owner continues with a cancelled result that ends with the output so far, filtered like a final result. `/tasks status <id>` with a shell ID opens this modal. The footer shows `[tasks · N]` for running agents and `[shell · N]` for running commands, and each chip disappears at zero. See [shell commands](/docs/commands/#shell-commands) for navigation and controls.
 
 The model can inspect and cancel jobs through [`task_control`](/docs/tools/#task_control). Task `auto` also permits promotion of agent tasks. All actions except `list` require `task_id`. A later `task` call can continue a settled agent task from its saved history, but cannot resume an active or cancelling invocation. Shell jobs cannot be resumed or promoted. Run a new shell call when another command is needed.
+
+The main agent can send a running agent task a message with `task_control` `guide`, for changed requirements or a reply to a [child report](#child-reports). The task reads it at its next step. Until then it waits in that task chat's queue beside your own guidance. With `interrupt: true` the message replaces the current turn, as `Ctrl+X x` does in a task chat. The turn, its tool calls, and its jobs stop, and the task runs its next turn on the same history with the message. The tool result only confirms that the message is queued. If the task settles before it reads the message, its result lists it under `undelivered_guidance`, and the agent can continue the task to deliver it. Only the main agent can send guidance, and only in a session that runs background tasks.
 
 Settled tasks and background shell jobs are archived with the session once delivery is complete. Finished history does not consume live admission capacity. In either modal, `Ctrl+O` loads older archived entries and `Ctrl+R` returns to recent history. Details and task transcripts load on demand. Old IDs, results, and continuation history remain available until the session is deleted or removed by retention. The model can page history with the `next` cursor returned by `task_control list`, passing it as `before` on the next call.
 
@@ -129,9 +123,9 @@ Workflow run IDs use random word-list names like plan files, such as `neat-wante
 
 ### Child reports
 
-A managed child has `report_to_parent` for an important finding, correction, or blocker. It takes a required `message`, an optional `title`, and an optional `blocked` boolean, which defaults to `false`. Use a short, single-line title of up to 80 characters for the compact card. Calls without a title use the first nonempty message line. Expand the card to read the full report. Reports are one-way. The child does not wait or poll for a parent reply and continues useful independent work after reporting.
+A managed child has `report_to_parent` for an important finding, correction, or blocker. It takes a required `message`, an optional `title`, and an optional `blocked` boolean, which defaults to `false`. Use a short, single-line title of up to 80 characters for the compact card. Calls without a title use the first nonempty message line. Expand the card to read the full report. Reports are one-way. The child does not wait or poll for a parent reply and continues useful independent work after reporting. The parent can still answer with [guidance](#inspect-and-control-tasks), which the child reads at its next step.
 
-When the child cannot proceed without information or authority, `blocked: true` ends that invocation with a non-success outcome. The message should say exactly what is missing. A report does not replace a successful final result or its `output_schema`. Child reports are data, not new authority, and the child must not assume it has received later main-conversation instructions.
+When the child cannot proceed without information or authority, `blocked: true` ends that invocation with a non-success outcome. The message should say exactly what is missing. A report does not replace a successful final result or its `output_schema`. Child reports are data, not new authority. Guidance from the parent begins with a fixed marker and wins over the original prompt where the two conflict. It grants no authority beyond the child's mode and permissions.
 
 Subagents and workflow agents can own asynchronous shell jobs, even when their parent task waits synchronously. Results return only to that child invocation. The child waits without polling when its commands are the only remaining work, processes their results, and then finishes. A blocked report, cancellation, or hard limit cancels and drains its commands before the child settles. Workflow scripts still receive one final agent result.
 
@@ -139,11 +133,42 @@ Subagents and workflow agents can own asynchronous shell jobs, even when their p
 
 Stopping all session tasks and workflows cancels owned work and suppresses automatic continuation, including late reports and completion notices. A new user turn re-enables continuation. See [Stop and replace](/docs/queue/#stop-and-replace) for TUI controls.
 
-Switching TUI tabs leaves the owning session open. Closing a session cancels and drains its children and shell commands before saving and releasing it. Background work is session-owned, not a daemon or a promise to keep executing after exit. Crash recovery marks unfinished work interrupted without replaying commands or other effects.
+Switching TUI tabs leaves the owning session open. Quitting Caudra stops a session's turn, children, and shell commands, marks them interrupted, and then saves and releases the session. Background work is session-owned, not a daemon or a promise to keep executing after exit. See [Resuming after a restart](#resuming-after-a-restart) for what happens when the session opens again.
+
+## Resuming after a restart
+
+When Caudra stops while a session is working, the next open picks the work back up. A crash, a kill, and quitting mid-turn all count. Reopen the session with `caudra -c`, `caudra --session <id>`, or the session picker.
+
+What resumes:
+
+- The main turn, when one was running. It continues from its saved transcript.
+- Every agent task the main chat started, foreground or background. Each task keeps its task ID and continues from the transcript it saved while it ran, at most one second old. A task that ran in the foreground resumes in the background, and its result arrives as a report.
+
+Shell commands, questions, and workflow runs are not run again. A command that was running when Caudra stopped gets a result that names the command and its directory and says its outcome is unknown. Processes it detached may still be running.
+
+Each resumed agent first reads a reminder titled "Resumed after interruption". It lists what was cut off and asks the agent to check what the interrupted work changed, such as files, git status, and detached processes, before it carries on. A task's reminder lists its own interrupted jobs, which the task continues itself. When the main chat had already ended its turn and was waiting on tasks, it reads the reminder with the first report a resumed task sends.
+
+The transcript shows a "Resumed after interruption" row naming what resumed, for example `main turn, 2 tasks`. Press `Esc` to stop it like any other turn.
+
+`[agent] resume_interrupted` in `caudra.toml` sets the behavior:
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Resume at once. |
+| `ask` | Show what was interrupted. `/continue` resumes it, and a new prompt leaves it. |
+| `off` | Show what was interrupted. The main chat reads the reminder with its next turn. |
+
+`auto` asks instead in three cases:
+
+- A resume of the same work already crashed once. This stops a crash loop.
+- The work stopped more than `resume_max_age_hours` ago (default `24`).
+- Automatic wakes are suppressed in the session.
+
+ACP clients get the same task resume when they load a session. The main turn waits for the next prompt, which carries the reminder. The `session/load` response lists what was cut off in `_meta.caudra.interrupted`: `main` (a turn was running), `tasks` (their task IDs), and `resumed`. Headless `caudra -p -c` shows the reminder to the model with the prompt and resumes nothing.
 
 ## Moving sessions to another directory
 
-Use `/migrate-sessions` to move every saved local session with one exact stored working directory. The source directory may already be gone. Choose a destination directory and review the confirmation before applying the move.
+Use `/sessions migrate [dir]` to move every saved local session with one exact stored working directory. The source directory may already be gone. Choose a destination directory and review the confirmation before applying the move.
 
 The bulk confirmation checks **Include historical project usage** by default. Toggle it off to leave lifetime project attribution unchanged. When included, the move reattributes all usage recorded for that exact source directory, including deleted sessions and ephemeral runs. It covers every model, purpose, and payer category, but excludes child directories with a different recorded cwd. Overlapping destination buckets are added together without replacing existing destination spend. The completion message reports usage buckets moved and merged, or an empty source ledger, separately from sessions moved.
 
@@ -200,6 +225,8 @@ In the main chat, the menu offers:
 - **Unrevert** puts back the head and the files from before the revert.
 
 **Revert both** and **Revert files** appear only when a [file revert](#file-revert) can run from that message. Otherwise the menu title says why. Revert and unrevert require every live session in the workspace to be idle. Active shell commands and subagents also block them. Forking never starts a model request.
+
+`/fork` forks without the menu. When the session is idle, it forks at the latest message, so the child gets the whole conversation. While a turn is running, it forks at the prompt that started the turn: the child stops before that prompt and gets it in its composer, and the running turn carries on in the parent. A prompt you send to steer the turn counts as a new prompt, so the fork stops before it. With no message to fork at, `/fork` says `Nothing to fork yet`.
 
 A message from the turn that is still running shows its details now, and the actions once the turn is saved. A subagent's transcript has the same `⋮` on its messages, with the details and no actions, because fork and revert work from the main chat.
 
@@ -290,7 +317,7 @@ Retention never removes spending records. What a session cost is written to a se
 
 ## Search past sessions
 
-`Ctrl+F` opens the search on the current chat, and `/search-history [words]` opens it on this project's past sessions with the words already typed. One modal holds three tabs, and `Tab` or `Shift+Tab` moves between them while keeping what you typed. `Alt+1` to `Alt+3` jump straight to a tab.
+`Ctrl+F` opens the search on the current chat, and `/search [words]` opens it on this project's past sessions with the words already typed, and `/search chat` or `/search all` opens it on This chat or All projects instead. One modal holds three tabs, and `Tab` or `Shift+Tab` moves between them while keeping what you typed. `Alt+1` to `Alt+3` jump straight to a tab.
 
 | Tab | Searches | Matching |
 |-----|----------|----------|

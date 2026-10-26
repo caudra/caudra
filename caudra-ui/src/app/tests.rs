@@ -1,3 +1,4 @@
+use super::btw::{CATCHUP_FOCUS_PREFIX, CATCHUP_HEADER, CATCHUP_PROMPT, NOTHING_TO_CATCH_UP};
 use super::*;
 use crate::agent::shared_queue::{self, QueueReceiver};
 use crate::agent::tools_preview_source;
@@ -53,7 +54,7 @@ use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::context::{
     ContextBuiltinState, ContextInventory, ContextModel, ContextReadiness, ContextReserve,
-    ContextUsage, ContextWindow,
+    ContextUsage, ContextWindow, RequestPrefix,
 };
 use caudra_agent::decisions::Decisions;
 use caudra_agent::mcp::config::{McpConfigSource, McpReviewSummary};
@@ -85,7 +86,7 @@ use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConf
 use caudra_config::sandbox::SandboxName;
 use caudra_config::{
     Effect, FeatureFlags, InboundPolicy, PermissionReviewCandidate, PermissionReviewKind,
-    PermissionRule, PermissionSource, PermissionsConfig, ToolKey, UiConfig,
+    PermissionRule, PermissionSource, PermissionsConfig, SkillPacks, ToolKey, UiConfig,
 };
 use caudra_lua::test_support::{HintWriterHandle, hint_writer_pair};
 use caudra_lua::{
@@ -389,6 +390,13 @@ const MEASURED_CONTEXT: u32 = 100_000;
 /// doubles as the window the gauge is allowed to land in.
 const SMALL_HISTORY: u32 = 1_000;
 const GOAL_CONDITION: &str = "all focused tests pass";
+const HELD_PROMPT: &str = "queued before the reopen";
+const QUEUED_PROMPT: &str = "queued after the reopen";
+const EDITED_PROMPT: &str = "edited while held";
+const RESTORE_HOLDS: &str = "a restore from the stored session must hold its queued prompts";
+const SEND_NOW_DELIVERS: &str = "Send now must deliver a held prompt as though it were typed";
+const GOAL_NOT_QUEUED: &str = "a goal set while busy must owe its kickoff, not queue it";
+const GOAL_KICKS_OFF_ONCE: &str = "an owed goal must kick off once, as its condition";
 const GOAL_CHIP_PREFIX: &str = "[goal \u{b7}";
 const CONTEXT_COMMAND: &str = "/context";
 const LOGS_COMMAND: &str = "/logs";
@@ -1223,9 +1231,10 @@ fn terminal_limits_suppress_background_continuation(reason: DoneReason) {
 }
 
 mod background_runtime {
+    use std::io;
     use std::path::Path;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use arc_swap::ArcSwap;
     use caudra_agent::background::ShellJobMetadata;
@@ -1246,8 +1255,9 @@ mod background_runtime {
         RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, Timeouts,
         project_messages,
     };
+    use caudra_storage::StorageError;
     use caudra_storage::id::{CaudraId, SessionRef};
-    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::sessions::{PermissionMode, SessionError};
     use caudra_workflow::{
         LaunchRequest, RunStatus, WorkflowEvent, WorkflowRequest, WorkflowResponse,
     };
@@ -1256,7 +1266,10 @@ mod background_runtime {
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{App, ImageMediaType, ImageSource, Msg, Status, subagent_info, test_app};
+    use super::{
+        App, ImageMediaType, ImageSource, Msg, SHELL_TOOL_NAME, Status, subagent_info, test_app,
+        tool_start,
+    };
     use crate::AppSession;
     use crate::agent::shared_queue::QueueItem;
     use crate::agent::{AgentHandles, ModelSlot, QueuedMessage, reserve_background_transition};
@@ -1266,11 +1279,16 @@ mod background_runtime {
     use crate::components::mode_submission::{ModeSubmissionAction, ModeSubmissionChoice};
     use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, DisplayRole, key};
-    use crate::repaint::{Dirty, expect::OWED};
+    use crate::repaint::{
+        Dirty,
+        expect::{OWED, QUIET},
+    };
 
     const PARENT: &str = "Implement the change and launch the independent audit.";
     const CHILD: &str = "Audit the implementation independently.";
     const TASK: &str = "background-audit";
+    const LOCKED_SAVE: &str = "database is locked";
+    const RETRY_SITE: &str = "test";
     const SUCCEEDED: &str = "succeeded";
     const REPORT_CALL: &str = "audit-report";
     const REPORT: &str = "The audit found a missing input validation check.";
@@ -2140,6 +2158,107 @@ mod background_runtime {
         }));
     }
 
+    #[test_case(false; "succeeded")]
+    #[test_case(true; "cancelled")]
+    fn a_finished_task_settles_a_call_whose_end_never_arrived(cancelled: bool) {
+        const LOST_CALL: &str = "lost-shell";
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let task = background.list()[0].clone();
+            fixture.app.focus_task(&task.task_id).unwrap();
+            fixture.app.update(Msg::Agent(Box::new(Envelope {
+                task: None,
+                event: tool_start(LOST_CALL, SHELL_TOOL_NAME),
+                subagent: Some(SubagentInfo {
+                    parent_tool_use_id: task.call_id.clone(),
+                    task_id: task.task_id.clone(),
+                    name: task.label.clone(),
+                    prompt: None,
+                    model: None,
+                    thinking: None,
+                    fast: false,
+                    answer_tx: None,
+                    steer_tx: None,
+                }),
+                run_id: fixture.app.run_id,
+                workflow: None,
+            })));
+            let task_chat = |app: &App| {
+                app.chats
+                    .iter()
+                    .position(|chat| chat.task_id().is_some_and(|id| id.as_ref() == task.task_id))
+                    .unwrap()
+            };
+            let index = task_chat(&fixture.app);
+            assert_eq!(fixture.app.chats[index].in_progress_count(), 1);
+            if cancelled {
+                background.cancel(&task.task_id).await.unwrap();
+            } else {
+                fixture.child.reply.send(final_response()).unwrap();
+            }
+            loop {
+                let changed = background.listen();
+                if !background.resident_status(&task.task_id).unwrap().active() {
+                    break;
+                }
+                changed.await;
+            }
+            let _ = fixture.app.reconcile_tasks();
+            assert_eq!(
+                fixture.app.chats[task_chat(&fixture.app)].in_progress_count(),
+                0
+            );
+            fixture.close().await;
+        }));
+    }
+
+    /// Reconciling is skipped while neither the runtime nor a transcript
+    /// moved, so a task output that lands while the runtime stands still
+    /// must still be brought up to the resident run it names.
+    #[test]
+    fn a_task_output_landing_while_the_runtime_stands_still_is_reconciled() {
+        const RELAYED_CALL: &str = "relayed-task";
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            let background = fixture.handles.background.as_ref().unwrap().clone();
+            let _ = fixture.app.reconcile_tasks();
+            assert_eq!(fixture.app.reconcile_tasks(), Dirty::NO, "{QUIET}");
+            let snapshot = background.snapshot();
+            let task = snapshot.cards()[0].clone();
+            let resident = snapshot
+                .resident(&task.task_id, &task.invocation_id)
+                .unwrap()
+                .clone();
+            let index = fixture
+                .app
+                .chats
+                .iter()
+                .position(|chat| chat.task_id().is_some_and(|id| id.as_ref() == task.task_id))
+                .unwrap();
+            assert!(!fixture.app.chats[index].has_task_card(&resident));
+            let stale = TaskCard {
+                state: "queued".into(),
+                ..task.clone()
+            };
+            fixture.app.chats[index].handle_event(tool_start(RELAYED_CALL, "task"), None);
+            fixture.app.chats[index].handle_event(
+                AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+                    is_error: false,
+                    output: ToolOutput::Tasks(vec![stale]),
+                    ..ToolDoneEvent::error(RELAYED_CALL.into(), String::new())
+                })),
+                None,
+            );
+
+            assert_eq!(fixture.app.reconcile_tasks(), Dirty::YES, "{OWED}");
+            assert_eq!(background.snapshot().revision(), snapshot.revision());
+            assert!(fixture.app.chats[index].has_task_card(&resident));
+            assert_eq!(fixture.app.reconcile_tasks(), Dirty::NO, "{QUIET}");
+            fixture.close().await;
+        }));
+    }
+
     #[test_case(false, false; "hidden_task")]
     #[test_case(true, false; "visible_task")]
     #[test_case(false, true; "hidden_task_and_workflow")]
@@ -2655,6 +2774,62 @@ mod background_runtime {
         }));
     }
 
+    #[test_case(false; "checkpoint")]
+    #[test_case(true; "queue_drained")]
+    fn failed_background_save_retries_without_closing_admission(final_save: bool) {
+        smol::block_on(bounded(async {
+            let mut fixture = Fixture::after_final().await;
+            let background = fixture.handles.background.as_ref().unwrap().clone();
+            fixture.child.reply.send(final_response()).unwrap();
+            background.notified().await;
+            let generation = background.generation();
+            let started = fixture.app.background_delivery.jobs_started();
+            fixture.app.background_delivery.invalidate();
+            fixture.app.background_saved_revision = None;
+            fixture
+                .app
+                .storage_writer
+                .fail_next_save_sync(SessionError::Storage(StorageError::Io(io::Error::other(
+                    LOCKED_SAVE,
+                ))));
+            let now = Instant::now();
+            assert!(
+                !fixture
+                    .app
+                    .persist_or_retry_background_delivery(final_save, RETRY_SITE, now)
+            );
+            assert!(!fixture.app.automatic_wakes_suppressed);
+            assert_eq!(background.generation(), generation);
+            assert!(background.workflow_admission().await.is_ok());
+            assert!(fixture.app.background_delivery.retry_pending(now));
+            assert!(
+                !fixture
+                    .app
+                    .persist_or_retry_background_delivery(final_save, RETRY_SITE, now)
+            );
+            assert_eq!(fixture.app.background_delivery.jobs_started(), started);
+            let retry_at = fixture.app.background_delivery.retry_at().unwrap();
+            assert!(
+                fixture
+                    .app
+                    .persist_or_retry_background_delivery(final_save, RETRY_SITE, retry_at)
+            );
+            while fixture.app.background_delivery.pending() {
+                let reply = fixture
+                    .app
+                    .background_delivery
+                    .replies
+                    .recv_async()
+                    .await
+                    .unwrap();
+                fixture.app.apply_delivery_reply(reply).unwrap();
+            }
+            assert_eq!(fixture.app.background_delivery.retry_at(), None);
+            assert_eq!(background.generation(), generation);
+            fixture.close().await;
+        }));
+    }
+
     #[test]
     fn stale_final_worker_cannot_release_a_newer_turns_claim() {
         smol::block_on(bounded(async {
@@ -2768,7 +2943,7 @@ mod background_runtime {
             fixture.app.update(Msg::Key(key(KeyCode::Char('x'))));
             assert!(!fixture.app.input_box.is_empty());
             if generation_changed {
-                background.suppress_wakes();
+                background.close_for_test();
                 background.rearm();
             }
             drop(admission);
@@ -2848,6 +3023,7 @@ mod background_runtime {
                         workdir: ".".into(),
                         timeout_ms: SHELL_TIMEOUT_MS,
                         mode: "build".into(),
+                        eta: None,
                     },
                     &fixture.history,
                     |cancel, _| async move {
@@ -2958,6 +3134,7 @@ mod background_runtime {
                         workdir: ".".into(),
                         timeout_ms: SHELL_TIMEOUT_MS,
                         mode: "build".into(),
+                        eta: None,
                     },
                     &fixture.history,
                     |cancel, _| async move {
@@ -3510,7 +3687,7 @@ fn a_favorite_the_policy_excludes_is_saved_but_never_offered() {
     );
     assert_eq!(app.model_picker.favorites(), [SECOND_FAVORITE]);
     assert_eq!(
-        asked_for(&app.execute_command(cmd("/favorite-next"), 0)),
+        asked_for(&app.execute_command(cmd("/model next"), 0)),
         Some(SECOND_FAVORITE)
     );
 }
@@ -3519,7 +3696,7 @@ fn a_favorite_the_policy_excludes_is_saved_but_never_offered() {
 fn cycling_without_favorites_says_how_to_add_one() {
     let mut app = test_app();
 
-    let actions = app.execute_command(cmd("/favorite-next"), 0);
+    let actions = app.execute_command(cmd("/model next"), 0);
 
     assert!(actions.is_empty());
     assert_eq!(
@@ -3543,7 +3720,7 @@ fn cycling_starts_at_the_first_favorite_and_wraps() {
 
     app.state.model = Model::from_spec(FIRST_FAVORITE).unwrap();
     assert_eq!(
-        asked_for(&app.execute_command(cmd("/favorite-next"), 0)),
+        asked_for(&app.execute_command(cmd("/model next"), 0)),
         Some(SECOND_FAVORITE)
     );
 
@@ -4460,11 +4637,8 @@ pub(crate) fn error_app(app: &mut App) {
     }));
 }
 
-pub(crate) fn cmd(name: &str) -> ParsedCommand {
-    ParsedCommand {
-        name: name.to_string(),
-        args: String::new(),
-    }
+pub(crate) fn cmd(line: &str) -> ParsedCommand {
+    ParsedCommand::from_line(line)
 }
 
 fn type_slash(app: &mut App) {
@@ -4480,6 +4654,62 @@ fn typing_filters_palette() {
 
     app.update(Msg::Key(key(KeyCode::Char('z'))));
     assert!(!app.command_palette.is_active());
+}
+
+const WRITTEN_PROMPT: &str = "Fix the login bug ";
+const DRAFT_LOST: &str = "Tab completion must keep the prompt written after the command";
+const COMPLETION_NOT_UNDONE: &str = "one Ctrl+Z must take a completion back";
+const CLEAR_NOT_UNDONE: &str = "Ctrl+Z must bring back a draft Ctrl+C cleared";
+
+fn ctrl(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::CONTROL)
+}
+
+#[test]
+fn tab_completion_keeps_the_prompt_after_the_command() {
+    let mut app = test_app();
+    app.input_box.set_input(WRITTEN_PROMPT.into());
+    app.input_box.move_to_end();
+    app.input_box.handle_paste("a\nb\nc");
+    app.input_box.buffer.set_cursor(0, 0);
+    for character in "/goal".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(character))));
+    }
+    assert!(app.command_palette.is_active());
+
+    app.update(Msg::Key(key(KeyCode::Tab)));
+    assert_eq!(
+        app.input_box.buffer.value(),
+        format!("/goal {WRITTEN_PROMPT}a\nb\nc "),
+        "{DRAFT_LOST}"
+    );
+    assert!(app.input_box.has_pastes(), "{DRAFT_LOST}");
+    assert_eq!(app.input_box.buffer.cursor_offset(), "/goal ".len());
+
+    app.update(Msg::Key(ctrl(KeyCode::Char('z'))));
+    assert_eq!(
+        app.input_box.buffer.value(),
+        format!("/goal{WRITTEN_PROMPT}a\nb\nc "),
+        "{COMPLETION_NOT_UNDONE}"
+    );
+    assert!(app.input_box.has_pastes(), "{COMPLETION_NOT_UNDONE}");
+}
+
+#[test]
+fn ctrl_c_clears_a_draft_undoably() {
+    let mut app = test_app();
+    app.input_box.set_input(WRITTEN_PROMPT.into());
+    app.input_box.move_to_end();
+
+    app.update(Msg::Key(ctrl(KeyCode::Char('c'))));
+    assert!(app.input_box.is_empty());
+    app.update(Msg::Key(ctrl(KeyCode::Char('z'))));
+
+    assert_eq!(
+        app.input_box.buffer.value(),
+        WRITTEN_PROMPT,
+        "{CLEAR_NOT_UNDONE}"
+    );
 }
 
 #[test]
@@ -4741,6 +4971,8 @@ fn delegation_msg(delegations: Vec<caudra_agent::Delegation>) -> Msg {
         size: None,
         body: None,
         roster: None,
+        todos: None,
+        patch: None,
         delegations,
         complete: false,
     })
@@ -5452,11 +5684,17 @@ const COST_WAS_NOT_BILLED: &str = "the turn must bill something for the reset to
 fn reset_session_clears_the_bill_and_the_model_breakdown() {
     let mut app = streaming_app();
     app.update(main_turn());
+    app.update(billed_turn(SUBSCRIPTION_TURN_COST, Billing::Subscription));
     assert_eq!(app.state.cost, MAIN_COST, "{COST_WAS_NOT_BILLED}");
+    assert_eq!(
+        app.state.subscription_cost,
+        Some(SUBSCRIPTION_TURN_COST),
+        "{COST_WAS_NOT_BILLED}"
+    );
 
     app.reset_session();
 
-    assert_eq!(app.state.cost, None);
+    assert_eq!(spend_shown(&app), [None; 4]);
     assert!(app.state.session.usage_by_model().is_empty());
 }
 
@@ -5498,6 +5736,175 @@ fn resumed_session_keeps_adding_to_the_restored_bill() {
     app.update(main_turn());
 
     assert_eq!(app.state.cost, Some(RESTORED_COST + MAIN_COST.unwrap()));
+}
+
+const SUBSCRIPTION_TURN_COST: f64 = 0.125;
+const API_TURN_COST: f64 = 0.5;
+const FREE_API_COST: f64 = 0.0;
+/// A few cents of decision calls, billed through the API beside a subscription.
+const DECISION_CENTS: f64 = 0.01;
+const SUBSCRIBED_CHAT: Spent = (
+    SUBSCRIPTION_TURN_COST,
+    Billing::Subscription,
+    LedgerPurpose::Chat,
+);
+const API_CHAT: Spent = (API_TURN_COST, Billing::Api, LedgerPurpose::Chat);
+const FREE_API_CHAT: Spent = (FREE_API_COST, Billing::Api, LedgerPurpose::Chat);
+const DECISION_CALLS: Spent = (DECISION_CENTS, Billing::Api, LedgerPurpose::Decision);
+const SUBSCRIPTION_ON_BAR: &str = "\u{2248}$0.125";
+const API_ON_BAR: &str = "$0.5";
+const FREE_API_AND_SUBSCRIPTION_ON_BAR: &str = "$0 \u{2248}$0.125";
+const DECISIONS_AND_SUBSCRIPTION_ON_BAR: &str = "$0.01 \u{2248}$0.125";
+const SUBSCRIPTION_IN_USAGE: &str = "\u{2248}$0.125";
+const API_IN_USAGE: &str = "$0.500";
+const DECISIONS_AND_SUBSCRIPTION_IN_USAGE: &str = "$0.010  \u{2248}$0.125";
+const SPEND_LOST_ON_RESTART: &str = "reopening a session must keep what it recorded spending";
+const SPEND_NOT_ON_SCREEN: &str = "the restored spend must be drawn where it was before";
+const SPEND_NOT_ADDED_ONCE: &str = "a turn after reopening must add to the restored spend once";
+/// Wide enough that `/usage` fits its session total without panning.
+const USAGE_SCREEN_WIDTH: u16 = 200;
+
+fn billed_turn(cost: f64, billing: Billing) -> Msg {
+    agent_msg(AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
+        message: Default::default(),
+        usage: MAIN_TOKENS,
+        model: MAIN_MODEL.into(),
+        provider: TEST_PROVIDER.into(),
+        purpose: LedgerPurpose::Chat,
+        cost: Some(cost),
+        billing,
+        account: None,
+        context_size: None,
+        context_window: 0,
+    })))
+}
+
+/// What one call cost, who paid, and what it was for.
+type Spent = (f64, Billing, LedgerPurpose);
+
+/// Reports spend the way its purpose does: a chat turn completes, while a
+/// decision call arrives as usage beside it.
+fn spent(&(cost, billing, purpose): &Spent) -> Msg {
+    match purpose {
+        LedgerPurpose::Chat => billed_turn(cost, billing),
+        purpose => agent_msg(AgentEvent::ModelUsage {
+            usage: MAIN_TOKENS,
+            cost: Some(cost),
+            billing,
+            provider: TEST_PROVIDER.into(),
+            model: MAIN_MODEL.into(),
+            purpose,
+            account: None,
+        }),
+    }
+}
+
+/// Billed and subscription totals, for the session and for the main chat the
+/// status bar draws.
+fn spend_shown(app: &App) -> [Option<f64>; 4] {
+    [
+        app.state.cost,
+        app.state.subscription_cost,
+        app.chats[0].cost,
+        app.chats[0].subscription_cost,
+    ]
+}
+
+fn usage_screen(app: &mut App) -> String {
+    app.execute_command(cmd("/usage"), 0);
+    let screen = rendered_wide(app, USAGE_SCREEN_WIDTH);
+    app.execute_command(cmd("/usage"), 0);
+    screen
+}
+
+/// Saves the session through the writer, then opens it in a new app the way a
+/// restart (`startup`) or `/sessions` does.
+fn reopen(
+    mut app: App,
+    writer: Arc<StorageWriter>,
+    dir: &StateDir,
+    startup: bool,
+) -> (Arc<StorageWriter>, App) {
+    app.checkpoint_now();
+    let id = app.state.session.id;
+    drain_writer(app, writer);
+    let loaded = AppSession::load(id, dir).unwrap();
+    let writer = Arc::new(test_writer(dir.clone()));
+    let mut reopened = build_app(dir.clone(), Arc::clone(&writer));
+    if startup {
+        reopened.state = SessionState::from_session(
+            loaded,
+            &test_model(),
+            &reopened.storage,
+            &reopened.model_policy,
+            Mode::Plan,
+        );
+        reopened.restore_resumed_session();
+    } else {
+        reopened
+            .apply_loaded_session(loaded, &test_model())
+            .unwrap();
+    }
+    reopened.status = Status::Streaming;
+    reopened.run_id = 1;
+    (writer, reopened)
+}
+
+#[test_case(&[SUBSCRIBED_CHAT], SUBSCRIPTION_ON_BAR, SUBSCRIPTION_IN_USAGE, true ; "subscription_at_startup")]
+#[test_case(&[SUBSCRIBED_CHAT], SUBSCRIPTION_ON_BAR, SUBSCRIPTION_IN_USAGE, false ; "subscription_loaded")]
+#[test_case(&[API_CHAT], API_ON_BAR, API_IN_USAGE, true ; "api_at_startup")]
+#[test_case(&[FREE_API_CHAT, SUBSCRIBED_CHAT], FREE_API_AND_SUBSCRIPTION_ON_BAR, SUBSCRIPTION_IN_USAGE, true ; "free_api_and_subscription_on_one_model")]
+#[test_case(&[SUBSCRIBED_CHAT, FREE_API_CHAT], FREE_API_AND_SUBSCRIPTION_ON_BAR, SUBSCRIPTION_IN_USAGE, false ; "subscription_then_free_api_on_one_model")]
+#[test_case(&[SUBSCRIBED_CHAT, DECISION_CALLS], DECISIONS_AND_SUBSCRIPTION_ON_BAR, DECISIONS_AND_SUBSCRIPTION_IN_USAGE, true ; "decision_cents_beside_a_subscription_at_startup")]
+#[test_case(&[DECISION_CALLS, SUBSCRIBED_CHAT], DECISIONS_AND_SUBSCRIPTION_ON_BAR, DECISIONS_AND_SUBSCRIPTION_IN_USAGE, false ; "decision_cents_beside_a_subscription_loaded")]
+fn restart_keeps_the_recorded_spend(turns: &[Spent], on_bar: &str, in_usage: &str, startup: bool) {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    crate::push_history_message(app.state.session_mut(), Message::user("spend".into()));
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    for turn in turns {
+        app.update(spent(turn));
+    }
+    let before = spend_shown(&app);
+    let by_purpose = app.state.session.usage_by_purpose().clone();
+
+    let (writer, mut app) = reopen(app, writer, &dir, startup);
+
+    assert_eq!(spend_shown(&app), before, "{SPEND_LOST_ON_RESTART}");
+    assert_eq!(
+        app.state.session.usage_by_purpose(),
+        &by_purpose,
+        "{SPEND_LOST_ON_RESTART}"
+    );
+    let screen = rendered_wide(&mut app, SIGMA_BAR_WIDTH);
+    assert!(
+        screen.contains(on_bar),
+        "{SPEND_NOT_ON_SCREEN}: {on_bar}\n{screen}"
+    );
+    let screen = usage_screen(&mut app);
+    assert!(
+        screen.contains(in_usage),
+        "{SPEND_NOT_ON_SCREEN}: {in_usage}\n{screen}"
+    );
+
+    app.update(billed_turn(SUBSCRIPTION_TURN_COST, Billing::Subscription));
+    let grown = before[1].unwrap_or_default() + SUBSCRIPTION_TURN_COST;
+    assert_eq!(
+        app.state.subscription_cost,
+        Some(grown),
+        "{SPEND_NOT_ADDED_ONCE}"
+    );
+    assert_eq!(
+        app.chats[0].subscription_cost,
+        Some(grown),
+        "{SPEND_NOT_ADDED_ONCE}"
+    );
+    let after = spend_shown(&app);
+
+    let (writer, app) = reopen(app, writer, &dir, startup);
+
+    assert_eq!(spend_shown(&app), after, "{SPEND_LOST_ON_RESTART}");
+    drain_writer(app, writer);
 }
 
 /// The sigma the status bar draws once subagents split the bill is the session
@@ -6202,7 +6609,6 @@ fn task_composer_executes_an_allowed_command() {
 #[test_case("/continue" ; "resume")]
 #[test_case("/model" ; "model")]
 #[test_case("/goal" ; "goal")]
-#[test_case("/btw" ; "btw")]
 fn task_composer_blocks_a_main_only_command(command: &str) {
     let (mut app, steer_tx) = focused_task_composer();
 
@@ -6231,7 +6637,6 @@ fn main_only_commands_still_run_from_the_main_composer() {
 #[test_case("/deep-research", Feature::Workflows; "workflow_shortcut")]
 #[test_case("/automations", Feature::Automations; "automations")]
 #[test_case("/sandbox", Feature::Sandboxes; "sandbox")]
-#[test_case("/autopilot", Feature::Autopilot; "autopilot")]
 fn a_command_whose_experiment_is_off_names_the_switch(command: &str, feature: Feature) {
     let mut app = test_app();
     app.features = FeatureFlags::all().without(feature);
@@ -6602,6 +7007,7 @@ fn with_custom_command(app: &mut App, name: &str, content: &str) {
             content: content.to_string(),
             scope: caudra_agent::command::CommandScope::Project,
             accepts_args: false,
+            argument_hint: None,
             source: caudra_agent::command::CommandSource::Local(PathBuf::from(
                 "/project/.caudra/commands/custom.md",
             )),
@@ -9108,12 +9514,17 @@ fn rendered_wide(app: &mut App, width: u16) -> String {
 const UPDATE_VERSION: &str = "99.9.9";
 const UPDATE_HEADLINE: &str = "Update available: v99.9.9";
 const UPDATE_COMMAND: &str = "caudra update --channel preview";
-const DISMISS_UPDATE_COMMAND: &str = "/dismiss-update";
+const DISMISS_UPDATE_COMMAND: &str = "/update dismiss";
 const NARROW_SCREEN: u16 = 40;
 const BANNER_MISSING: &str = "an available release must be on screen";
 const BANNER_UNPOLLED: &str = "a release no poller has seen must not be on screen";
 const BANNER_RETURNED: &str = "a dismissed release must stay hidden for the rest of the process";
-const BANNER_TEXT_INERT: &str = "the banner's text is no control";
+const BANNER_TEXT_INERT: &str = "a press on the banner's text must not dismiss it";
+const UPDATE_PROMPT_COMMAND: &str = "/update";
+const UPDATE_NOT_ASKED: &str = "the banner's text must ask whether to update";
+const UPDATE_NOT_STOPPED: &str = "choosing to update must stop every session for the install";
+const UPDATE_UNWANTED: &str = "declining must leave the sessions and the banner alone";
+const UNAVAILABLE_REASON: &str = "installed by Nix";
 const BANNER_OVER_INPUT: &str = "the banner must sit above the composer, never on it";
 const BANNER_UNDER_MODAL: &str = "a press meant for a modal must not reach the banner";
 
@@ -9227,6 +9638,79 @@ fn only_the_close_control_dismisses_the_banner() {
         !rendered(&mut app).contains(UPDATE_HEADLINE),
         "{BANNER_RETURNED}"
     );
+}
+
+#[test]
+fn a_press_on_the_banner_text_asks_whether_to_update() {
+    let (mut app, _notice) = announced(app_without_splash);
+    let _ = rendered(&mut app);
+    let text = app.update_text.expect(BANNER_MISSING);
+    let actions = app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        text.x,
+        text.y,
+    ));
+    assert!(
+        matches!(actions.as_slice(), [Action::OpenUpdatePrompt]),
+        "{UPDATE_NOT_ASKED}"
+    );
+}
+
+#[test_case(true; "with_a_banner")]
+#[test_case(false; "without_one")]
+fn the_update_command_asks_only_with_a_release(announce: bool) {
+    let mut app = if announce {
+        announced(app_without_splash).0
+    } else {
+        app_without_splash()
+    };
+    let asked = app
+        .execute_command(cmd(UPDATE_PROMPT_COMMAND), 0)
+        .iter()
+        .any(|action| matches!(action, Action::OpenUpdatePrompt));
+    assert_eq!(asked, announce, "{UPDATE_NOT_ASKED}");
+    if !announce {
+        assert_eq!(app.status_bar.flash_text(), Some(NO_UPDATE_AVAILABLE_MSG));
+    }
+}
+
+#[test_case(UpdateFlow::Restart; "restart")]
+#[test_case(UpdateFlow::Exit; "exit")]
+fn choosing_to_update_stops_for_the_banners_channel(flow: UpdateFlow) {
+    let (mut app, _notice) = announced(app_without_splash);
+    app.open_update_prompt(&flow, 0);
+    assert!(app.update_prompt.is_open(), "{UPDATE_NOT_ASKED}");
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(
+        app.exit_request,
+        ExitRequest::Update(UpdateChannel::Preview),
+        "{UPDATE_NOT_STOPPED}"
+    );
+    assert!(
+        matches!(actions.as_slice(), [Action::ManualExit]),
+        "{UPDATE_NOT_STOPPED}"
+    );
+}
+
+#[test_case(&[KeyCode::Down, KeyCode::Enter]; "not_now")]
+#[test_case(&[KeyCode::Esc]; "escape")]
+fn declining_the_update_keeps_everything(keys: &[KeyCode]) {
+    let (mut app, notice) = announced(app_without_splash);
+    app.open_update_prompt(&UpdateFlow::Restart, 1);
+    for &code in keys {
+        app.update(Msg::Key(key(code)));
+    }
+    assert!(!app.update_prompt.is_open(), "{UPDATE_UNWANTED}");
+    assert_eq!(app.exit_request, ExitRequest::None, "{UPDATE_UNWANTED}");
+    assert!(notice.latest().is_some(), "{UPDATE_UNWANTED}");
+}
+
+#[test]
+fn an_installation_that_cannot_update_itself_says_why() {
+    let (mut app, _notice) = announced(app_without_splash);
+    app.open_update_prompt(&UpdateFlow::Unavailable(UNAVAILABLE_REASON.into()), 0);
+    assert!(!app.update_prompt.is_open());
+    assert_eq!(app.status_bar.flash_text(), Some(UNAVAILABLE_REASON));
 }
 
 #[test]
@@ -9457,28 +9941,48 @@ fn publish_sticky_todos(app: &mut App, task: Option<(&str, &str)>, items: Vec<To
     );
     for event in [
         tool_start(&id, TODOWRITE_TOOL_NAME),
-        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id,
-            tool: TODOWRITE_TOOL_NAME.into(),
-            output: ToolOutput::TodoList(items),
-            is_error: false,
-            annotation: None,
-            written_path: None,
-            written_paths: Vec::new(),
-            remote_written_paths: false,
-            output_ref: None,
-            output_limits: None,
-            model_suffix: None,
-            model_output: None,
-            model_output_from_ref: false,
-            documents: Vec::new(),
-            accounting: ToolAccounting::default(),
-        })),
+        todo_done(&id, ToolOutput::TodoList(items), false),
     ] {
         app.update(match task {
             Some((id, name)) => subagent_msg(event, id, Some(name)),
             None => agent_msg(event),
         });
+    }
+}
+
+fn todo_done(id: &str, output: ToolOutput, is_error: bool) -> AgentEvent {
+    AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        id: id.into(),
+        tool: TODOWRITE_TOOL_NAME.into(),
+        output,
+        is_error,
+        annotation: None,
+        written_path: None,
+        written_paths: Vec::new(),
+        remote_written_paths: false,
+        output_ref: None,
+        output_limits: None,
+        model_suffix: None,
+        model_output: None,
+        model_output_from_ref: false,
+        documents: Vec::new(),
+        accounting: ToolAccounting::default(),
+    }))
+}
+
+fn drafted_todos(id: &str, items: Vec<TodoItem>) -> AgentEvent {
+    AgentEvent::ToolInputDelta {
+        id: id.into(),
+        name: TODOWRITE_TOOL_NAME.into(),
+        delta: String::new(),
+        preview: None,
+        size: None,
+        body: None,
+        roster: None,
+        todos: Some(items),
+        patch: None,
+        delegations: Vec::new(),
+        complete: false,
     }
 }
 
@@ -9593,6 +10097,70 @@ fn sticky_todos_live_updates_are_local_to_main_and_each_task() {
     app.focus_task(TODO_SECOND_ID).unwrap();
     assert_sticky_todo_source(&mut app, Some((TODO_SECOND_ID, TODO_SECOND_NAME)), &second);
     app.focus_task(MAIN_TASK_ID).unwrap();
+    assert_sticky_todo_source(&mut app, None, &main);
+}
+
+const DRAFTED_TODO_CALL: &str = "sticky-todo-drafted";
+const DRAFTED_TODO_TEXT: &str = "Stream the list as it is written";
+
+/// The panel shows the list a call is still writing, and the list it stored
+/// once it finishes.
+#[test]
+fn sticky_todos_follow_a_streaming_call_until_it_stores_its_list() {
+    let mut app = sticky_todo_app();
+    press_chord(&mut app, chord::PLAN_TOGGLE);
+    let draft = sticky_todo(DRAFTED_TODO_TEXT, TodoStatus::Pending);
+    app.update(agent_msg(AgentEvent::ToolPending {
+        id: DRAFTED_TODO_CALL.into(),
+        name: TODOWRITE_TOOL_NAME.into(),
+    }));
+    app.update(agent_msg(drafted_todos(DRAFTED_TODO_CALL, draft.clone())));
+    assert_sticky_todo_source(&mut app, None, &draft);
+
+    let stored = sticky_todo(DRAFTED_TODO_TEXT, TodoStatus::InProgress);
+    app.update(agent_msg(tool_start(
+        DRAFTED_TODO_CALL,
+        TODOWRITE_TOOL_NAME,
+    )));
+    app.update(agent_msg(todo_done(
+        DRAFTED_TODO_CALL,
+        ToolOutput::TodoList(stored.clone()),
+        false,
+    )));
+    assert_sticky_todo_source(&mut app, None, &stored);
+}
+
+/// A list that never got stored was never the plan, so the panel goes back
+/// to the last one that was.
+#[test_case(todo_done(DRAFTED_TODO_CALL, ToolOutput::Plain("invalid todos".into()), true) ; "the_call_failed")]
+#[test_case(AgentEvent::StreamReset ; "the_stream_reset")]
+#[test_case(done() ; "the_run_ended_without_it")]
+fn sticky_todos_drop_a_draft_that_was_never_stored(end: AgentEvent) {
+    let mut app = sticky_todo_app();
+    press_chord(&mut app, chord::PLAN_TOGGLE);
+    let main = sticky_todo(TODO_MAIN_TEXT, TodoStatus::Completed);
+    app.update(agent_msg(AgentEvent::ToolPending {
+        id: DRAFTED_TODO_CALL.into(),
+        name: TODOWRITE_TOOL_NAME.into(),
+    }));
+    app.update(agent_msg(drafted_todos(
+        DRAFTED_TODO_CALL,
+        sticky_todo(DRAFTED_TODO_TEXT, TodoStatus::Pending),
+    )));
+    app.update(agent_msg(end));
+    assert_sticky_todo_source(&mut app, None, &main);
+}
+
+#[test]
+fn cancelling_drops_a_streaming_todo_draft() {
+    let mut app = sticky_todo_app();
+    press_chord(&mut app, chord::PLAN_TOGGLE);
+    let main = sticky_todo(TODO_MAIN_TEXT, TodoStatus::Completed);
+    app.update(agent_msg(drafted_todos(
+        DRAFTED_TODO_CALL,
+        sticky_todo(DRAFTED_TODO_TEXT, TodoStatus::Pending),
+    )));
+    app.handle_cancel();
     assert_sticky_todo_source(&mut app, None, &main);
 }
 
@@ -9764,16 +10332,29 @@ fn sticky_todos_focused_resumption_refreshes_the_task_name(cached: bool) {
     assert!(!app.todo_panel.progress_tip().contains(TODO_FIRST_NAME));
 }
 
-#[test_case(false; "read_only_task")]
-#[test_case(true; "task_composer")]
-fn sticky_todos_collapsed_task_hint_renders_hovers_and_opens(composer: bool) {
+#[test]
+fn a_running_task_composer_gives_its_todo_hint_slot_to_guide_and_replace() {
     let mut app = sticky_todo_app();
     let (steer_tx, _steer_rx) = caudra_agent::steering_queue();
-    if composer {
-        app.subagent_steers.insert(TODO_FIRST_ID.into(), steer_tx);
-    }
+    app.subagent_steers.insert(TODO_FIRST_ID.into(), steer_tx);
     app.focus_task(TODO_FIRST_ID).unwrap();
-    assert_eq!(app.active_subagent_has_composer(), composer);
+    let _ = rendered(&mut app);
+    assert!(app.chord_hint_hit.is_none());
+    let admissions: Vec<_> = app.admission_hits.iter().map(|hit| hit.admission).collect();
+    assert_eq!(
+        admissions,
+        [
+            caudra_agent::PromptAdmission::Steer,
+            caudra_agent::PromptAdmission::Interrupt
+        ]
+    );
+}
+
+#[test]
+fn sticky_todos_collapsed_task_hint_renders_hovers_and_opens() {
+    let mut app = sticky_todo_app();
+    app.focus_task(TODO_FIRST_ID).unwrap();
+    assert!(!app.active_subagent_has_composer());
     let screen = rendered(&mut app);
     assert!(
         screen.contains(&format!("Task: {TODO_FIRST_NAME} · 0/1")),
@@ -12084,6 +12665,257 @@ fn subagent_queue_edit_updates_the_real_interrupt_queue() {
     assert!(!app.pending_subagent_steers.contains_key(TASK_ID));
 }
 
+const TASK_GUIDANCE: &str = "also check the cookies";
+const TASK_REPLACEMENT: &str = "stop and list the routes";
+const LATER_REPLACEMENT: &str = "stop and list the handlers";
+
+fn running_task_chat() -> (
+    App,
+    caudra_agent::SteeringQueue,
+    caudra_agent::SteeringQueueReceiver,
+) {
+    let mut app = test_app();
+    app.run_id = 1;
+    let (steer_queue, receiver) = caudra_agent::steering_queue();
+    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
+    info.steer_tx = Some(steer_queue.clone());
+    app.update(subagent_msg_with_info(
+        AgentEvent::TextDelta {
+            text: "working".into(),
+        },
+        info,
+    ));
+    app.active_chat = 1;
+    app.sync_subagent_input_target();
+    (app, steer_queue, receiver)
+}
+
+fn armed_turn(receiver: &caudra_agent::SteeringQueueReceiver) -> caudra_agent::CancelToken {
+    let (trigger, turn) = caudra_agent::CancelToken::new();
+    receiver.arm(trigger);
+    turn
+}
+
+fn task_queue_rows(app: &App) -> Vec<(String, Option<caudra_agent::PromptAdmission>)> {
+    app.active_queue_entries()
+        .into_iter()
+        .map(|entry| (entry.text.into_owned(), entry.admission))
+        .collect()
+}
+
+#[test]
+fn replace_in_a_task_chat_stops_its_turn_and_supersedes_the_waiting_replacement() {
+    let (mut app, steer_queue, receiver) = running_task_chat();
+    let turn = armed_turn(&receiver);
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(!turn.is_cancelled());
+
+    app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
+    let actions = press_chord(&mut app, chord::INTERRUPT_PROMPT);
+
+    assert!(actions.is_empty());
+    assert!(turn.is_cancelled());
+    assert!(app.subagent_input_box.buffer.value().is_empty());
+    app.subagent_input_box.set_input(LATER_REPLACEMENT.into());
+    press_chord(&mut app, chord::INTERRUPT_PROMPT);
+    let interrupt = Some(caudra_agent::PromptAdmission::Interrupt);
+    let steer = Some(caudra_agent::PromptAdmission::Steer);
+    assert_eq!(
+        task_queue_rows(&app),
+        [
+            (LATER_REPLACEMENT.to_owned(), interrupt),
+            (TASK_GUIDANCE.to_owned(), steer),
+        ]
+    );
+    assert_eq!(
+        steer_queue
+            .entries()
+            .into_iter()
+            .map(|entry| (entry.text, Some(entry.admission)))
+            .collect::<Vec<_>>(),
+        [
+            (TASK_GUIDANCE.to_owned(), steer),
+            (LATER_REPLACEMENT.to_owned(), interrupt),
+        ]
+    );
+}
+
+#[test]
+fn a_consumed_task_replacement_marks_the_cancelled_turn_before_its_prompt() {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
+    press_chord(&mut app, chord::INTERRUPT_PROMPT);
+    let id = steer_queue.entries()[0].id;
+    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
+    info.steer_tx = Some(steer_queue.clone());
+
+    app.update(subagent_msg_with_info(
+        AgentEvent::QueueItemConsumed {
+            id,
+            text: TASK_REPLACEMENT.into(),
+            images: Vec::new(),
+        },
+        info,
+    ));
+
+    assert!(app.subagent_replacements.is_empty());
+    assert!(app.active_queue_entries().is_empty());
+    let chat = &app.chats[1];
+    let count = chat.message_count();
+    assert_eq!(chat.message_at(count - 2).unwrap().text, CANCEL_MSG);
+    assert_eq!(chat.last_message_text(), TASK_REPLACEMENT);
+}
+
+const AGENT_GUIDANCE: &str = "[Guidance from the agent] cover the session cookies too";
+
+/// Queues guidance the way `task_control guide` does, then reports it.
+fn agent_guides(
+    app: &mut App,
+    steer_queue: &caudra_agent::SteeringQueue,
+    interrupt: bool,
+) -> caudra_agent::QueueItemId {
+    let mut input = app.continuation_input();
+    input.message = AGENT_GUIDANCE.into();
+    let queued = match interrupt {
+        true => steer_queue.replace(input),
+        false => caudra_agent::Replacement {
+            id: steer_queue.push(input),
+            superseded: None,
+        },
+    };
+    app.update(agent_msg(AgentEvent::TaskGuidanceQueued {
+        task_id: TASK_ID.into(),
+        id: queued.id,
+        text: AGENT_GUIDANCE.into(),
+        interrupt,
+        superseded: queued.superseded,
+    }));
+    queued.id
+}
+
+#[test]
+fn agent_guidance_waits_in_the_task_queue_until_consumed() {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    let id = agent_guides(&mut app, &steer_queue, false);
+    assert_eq!(
+        task_queue_rows(&app),
+        [(
+            AGENT_GUIDANCE.to_owned(),
+            Some(caudra_agent::PromptAdmission::Steer)
+        )]
+    );
+    let mut info = subagent_info(TASK_ID, RESEARCH_NAME);
+    info.steer_tx = Some(steer_queue);
+    app.update(subagent_msg_with_info(
+        AgentEvent::QueueItemConsumed {
+            id,
+            text: AGENT_GUIDANCE.into(),
+            images: Vec::new(),
+        },
+        info,
+    ));
+    assert!(app.active_queue_entries().is_empty());
+    assert_eq!(app.chats[1].last_message_text(), AGENT_GUIDANCE);
+}
+
+#[test]
+fn agent_replacement_stops_the_turn_and_supersedes_the_users() {
+    let (mut app, steer_queue, receiver) = running_task_chat();
+    let turn = armed_turn(&receiver);
+    app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
+    press_chord(&mut app, chord::INTERRUPT_PROMPT);
+    let id = agent_guides(&mut app, &steer_queue, true);
+    assert!(turn.is_cancelled());
+    assert_eq!(app.subagent_replacements[TASK_ID], id);
+    assert_eq!(
+        task_queue_rows(&app),
+        [(
+            AGENT_GUIDANCE.to_owned(),
+            Some(caudra_agent::PromptAdmission::Interrupt)
+        )]
+    );
+}
+
+#[test]
+fn guidance_the_task_already_read_is_not_listed() {
+    let (mut app, _steer_queue, _receiver) = running_task_chat();
+    app.update(agent_msg(AgentEvent::TaskGuidanceQueued {
+        task_id: TASK_ID.into(),
+        id: caudra_agent::QueueItemId::new(),
+        text: AGENT_GUIDANCE.into(),
+        interrupt: false,
+        superseded: None,
+    }));
+    assert!(app.active_queue_entries().is_empty());
+}
+
+#[test]
+fn a_settling_task_leaves_agent_guidance_queued_for_the_agent() {
+    let (mut app, steer_queue, _receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    agent_guides(&mut app, &steer_queue, false);
+
+    app.preserve_unconsumed_steers(TASK_ID);
+
+    assert_eq!(
+        steer_queue
+            .entries()
+            .into_iter()
+            .map(|entry| entry.text)
+            .collect::<Vec<_>>(),
+        [AGENT_GUIDANCE]
+    );
+    assert_eq!(
+        app.unsent_subagent_steers[TASK_ID]
+            .iter()
+            .map(|steer| steer.text.as_str())
+            .collect::<Vec<_>>(),
+        [TASK_GUIDANCE]
+    );
+}
+
+#[test]
+fn replace_key_on_task_guidance_promotes_it_in_place() {
+    let (mut app, steer_queue, receiver) = running_task_chat();
+    app.subagent_input_box.set_input(TASK_GUIDANCE.into());
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    let id = steer_queue.entries()[0].id;
+    let turn = armed_turn(&receiver);
+    app.focus_active_queue();
+
+    app.update(Msg::Key(key(KeyCode::Char('r'))));
+
+    assert!(turn.is_cancelled());
+    assert_eq!(app.subagent_replacements[TASK_ID], id);
+    assert_eq!(
+        task_queue_rows(&app),
+        [(
+            TASK_GUIDANCE.to_owned(),
+            Some(caudra_agent::PromptAdmission::Interrupt)
+        )]
+    );
+    assert_eq!(
+        receiver.take_replacement().map(|(claimed, _)| claimed),
+        Some(id)
+    );
+}
+
+#[test]
+fn replacing_a_task_that_stopped_returns_the_draft() {
+    let (mut app, _steer_queue, _receiver) = running_task_chat();
+    app.subagent_steers.remove(TASK_ID);
+    app.subagent_input_box.set_input(TASK_REPLACEMENT.into());
+
+    let actions = app.handle_task_admission(caudra_agent::PromptAdmission::Interrupt);
+
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text(), Some(TASK_NOT_RUNNING));
+    assert_eq!(app.subagent_input_box.buffer.value(), TASK_REPLACEMENT);
+    assert!(app.subagent_replacements.is_empty());
+}
+
 #[test]
 fn live_subagent_reorder_updates_real_queue_and_ui_mirror() {
     let mut app = test_app();
@@ -12690,6 +13522,7 @@ fn checkpoint_and_restore_preserve_separate_unsent_task_messages() {
                     text: text.into(),
                     paste_ranges: Vec::new(),
                 },
+                from_agent: false,
             })
             .collect(),
     );
@@ -12899,7 +13732,7 @@ fn blank_session_is_saved_only_when_peers_can_reach_it(controls: StoredPeerContr
 #[test_case(true; "fork")]
 fn peer_controls_are_not_inherited_by_new_session_ids(fork: bool) {
     let mut app = test_app();
-    app.suppress_background_wakes();
+    app.suppress_background_wakes(tasks::WAKES_SUPPRESSED_RUN_CANCELLED);
     app.state.session_mut().meta.peer_controls = Some(stored_peer_controls());
     crate::push_history_message(
         app.state.session_mut(),
@@ -13098,7 +13931,7 @@ fn checkpoint_persists_queued_submission_images_and_paste_ranges() {
 }
 
 #[test]
-fn restore_resumed_session_flushes_complete_queued_prompts_and_round_trips() {
+fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
     let mut app = test_app();
     let stored_prompts = vec![
         StoredQueuedPrompt {
@@ -13117,8 +13950,9 @@ fn restore_resumed_session_flushes_complete_queued_prompts_and_round_trips() {
         vec![StoredPromptAdmission::Steer, StoredPromptAdmission::Queue];
 
     app.restore_resumed_session();
+    assert!(app.queue.pending_prompts().is_empty());
     assert_eq!(
-        app.queue.pending_prompts(),
+        app.queue.held_prompts().cloned().collect::<Vec<_>>(),
         [
             shared_queue::PendingPrompt {
                 mode: Some(StoredMode::Plan),
@@ -13136,14 +13970,241 @@ fn restore_resumed_session_flushes_complete_queued_prompts_and_round_trips() {
             },
         ]
     );
-    assert_eq!(app.status, Status::Streaming);
+    assert_eq!(app.status, Status::Idle);
 
     app.checkpoint();
-    assert_eq!(app.state.session.meta.queued_messages, stored_prompts);
+    assert!(app.state.session.meta.queued_messages.is_empty());
+    assert_eq!(app.state.session.meta.held_queued_messages, stored_prompts);
+
+    app.restore_resumed_session();
+    assert!(app.queue.pending_prompts().is_empty());
     assert_eq!(
-        app.state.session.meta.queued_message_admissions,
-        [StoredPromptAdmission::Steer, StoredPromptAdmission::Queue]
+        app.queue
+            .held_prompts()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        ["q1", "q2"]
     );
+}
+
+#[derive(Clone, Copy)]
+enum StoredRestore {
+    Load,
+    Startup,
+    Rewind,
+}
+
+#[test_case(StoredRestore::Load ; "load")]
+#[test_case(StoredRestore::Startup ; "startup")]
+#[test_case(StoredRestore::Rewind ; "rewind")]
+fn every_restore_from_the_stored_session_holds_queued_prompts(restore: StoredRestore) {
+    let mut app = build_rewind_app();
+    let queued = vec![stored_queued_prompt(HELD_PROMPT)];
+    match restore {
+        StoredRestore::Load => {
+            let mut session = AppSession::new("test-model", &app.state.session.cwd);
+            session.meta.queued_messages = queued;
+            crate::push_history_message(&mut session, Message::user("hello".into()));
+            let model = app.state.model.clone();
+            app.apply_loaded_session(session, &model).unwrap();
+            app.flush_restored_queue();
+        }
+        StoredRestore::Startup => {
+            app.state.session_mut().meta.queued_messages = queued;
+            app.restore_resumed_session();
+        }
+        StoredRestore::Rewind => {
+            assert!(!app.rewind_to(rewind_to_second_turn()).is_empty());
+            app.state.session_mut().meta.queued_messages = queued;
+            app.flush_restored_queue();
+        }
+    }
+
+    assert!(app.queue.is_empty(), "{RESTORE_HOLDS}");
+    assert!(app.queue.live_entries().is_empty(), "{RESTORE_HOLDS}");
+    assert_eq!(
+        app.queue
+            .held_prompts()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        [HELD_PROMPT],
+        "{RESTORE_HOLDS}"
+    );
+    assert_eq!(app.status, Status::Idle, "{RESTORE_HOLDS}");
+    assert!(
+        app.queue.panel_entries().iter().all(|entry| entry.held),
+        "{RESTORE_HOLDS}"
+    );
+}
+
+#[test]
+fn a_live_respawn_keeps_held_prompts_held_and_sends_the_live_queue() {
+    let mut app = held_app();
+    app.state.session_mut().meta.queued_messages = vec![stored_queued_prompt(QUEUED_PROMPT)];
+
+    app.flush_restored_queue();
+
+    assert_eq!(
+        app.queue
+            .pending_prompts()
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        [QUEUED_PROMPT]
+    );
+    assert_eq!(app.queue.held_prompts().count(), 1);
+}
+
+fn held_app() -> App {
+    let mut app = test_app();
+    app.state.session_mut().meta.queued_messages = vec![stored_queued_prompt(HELD_PROMPT)];
+    app.restore_resumed_session();
+    assert_eq!(app.queue.held_prompts().count(), 1);
+    app
+}
+
+#[test_case(false ; "idle_starts_a_run")]
+#[test_case(true ; "busy_queues_it")]
+fn send_now_delivers_a_held_prompt_as_though_typed(busy: bool) {
+    let mut app = held_app();
+    if busy {
+        app.status = Status::Streaming;
+        app.run_id = 1;
+    }
+
+    let actions = queue_menu_action(&mut app, QueueActionKind::Send);
+
+    assert_eq!(app.queue.held_prompts().count(), 0, "{SEND_NOW_DELIVERS}");
+    let sent: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::SendMessage(input) => Some(input.message.as_str()),
+            _ => None,
+        })
+        .collect();
+    let queued: Vec<_> = app
+        .queue
+        .pending_prompts()
+        .into_iter()
+        .map(|prompt| prompt.text)
+        .collect();
+    if busy {
+        assert!(sent.is_empty(), "{SEND_NOW_DELIVERS}");
+        assert_eq!(queued, [HELD_PROMPT], "{SEND_NOW_DELIVERS}");
+    } else {
+        assert_eq!(sent, [HELD_PROMPT], "{SEND_NOW_DELIVERS}");
+        assert!(queued.is_empty(), "{SEND_NOW_DELIVERS}");
+        assert!(app.state.session.meta.open_run.is_some());
+    }
+}
+
+#[test]
+fn deleting_a_held_prompt_drops_it_from_the_session() {
+    let mut app = held_app();
+
+    queue_menu_action(&mut app, QueueActionKind::Delete);
+    app.checkpoint();
+
+    assert_eq!(app.queue.held_prompts().count(), 0);
+    assert!(app.queue.panel_entries().is_empty());
+    assert!(app.state.session.meta.held_queued_messages.is_empty());
+    assert!(app.state.session.meta.queued_messages.is_empty());
+}
+
+#[test]
+fn editing_a_held_prompt_keeps_it_held() {
+    let mut app = held_app();
+
+    queue_menu_action(&mut app, QueueActionKind::Edit);
+    assert!(app.queue_editor_active());
+    assert_eq!(app.input_box.buffer.value(), HELD_PROMPT);
+    app.input_box.set_input(EDITED_PROMPT.into());
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(actions.is_empty());
+    assert!(app.queue.is_empty());
+    assert_eq!(
+        app.queue
+            .held_prompts()
+            .map(|prompt| prompt.text.as_str())
+            .collect::<Vec<_>>(),
+        [EDITED_PROMPT]
+    );
+}
+
+#[test_case("/goal" ; "goal")]
+#[test_case("/autopilot" ; "autopilot")]
+fn a_goal_set_while_busy_kicks_off_after_the_turn_without_queueing(command: &str) {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+
+    let actions = app
+        .run_cmdline(&format!("{command} {GOAL_CONDITION}"), 0)
+        .unwrap();
+
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::SendMessage(_))),
+        "{GOAL_NOT_QUEUED}"
+    );
+    assert!(!app.mode_submission.is_open());
+    assert!(app.queue.is_empty(), "{GOAL_NOT_QUEUED}");
+    assert!(app.queue.panel_entries().is_empty(), "{GOAL_NOT_QUEUED}");
+    assert!(app.state.goal.kickoff_pending(), "{GOAL_NOT_QUEUED}");
+    assert_eq!(
+        app.state.goal.active_condition().as_deref(),
+        Some(GOAL_CONDITION)
+    );
+    assert!(
+        (0..app.main_chat().message_count()).any(|index| app
+            .main_chat()
+            .message_at(index)
+            .is_some_and(|message| message.text == crate::app::queue::GOAL_KICKOFF_NOTICE)),
+        "{GOAL_NOT_QUEUED}"
+    );
+
+    end_turn(&mut app);
+    assert!(app.goal_checkin_due());
+    let actions = app.start_goal_checkin();
+
+    let inputs: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::SendMessage(input) => Some(input),
+            _ => None,
+        })
+        .collect();
+    let [input] = inputs.as_slice() else {
+        panic!("{GOAL_KICKS_OFF_ONCE}: {} runs", inputs.len());
+    };
+    let kickoff = caudra_agent::goal_kickoff_message(GOAL_CONDITION);
+    assert_eq!(input.message, GOAL_CONDITION, "{GOAL_KICKS_OFF_ONCE}");
+    assert!(
+        input
+            .preamble
+            .iter()
+            .any(|message| message.first_text_content() == Some(kickoff.as_str())),
+        "{GOAL_KICKS_OFF_ONCE}"
+    );
+    assert!(!app.state.goal.kickoff_pending(), "{GOAL_KICKS_OFF_ONCE}");
+    assert!(!app.goal_checkin_due(), "{GOAL_KICKS_OFF_ONCE}");
+}
+
+#[test]
+fn an_idle_goal_starts_at_once() {
+    let mut app = test_app();
+
+    let actions = app
+        .run_cmdline(&format!("/goal {GOAL_CONDITION}"), 0)
+        .unwrap();
+
+    assert!(actions.iter().any(
+        |action| matches!(action, Action::SendMessage(input) if input.message == GOAL_CONDITION)
+    ));
+    assert!(!app.state.goal.kickoff_pending());
+    assert!(app.queue.is_empty());
 }
 
 #[test]
@@ -13198,7 +14259,7 @@ fn decisions_command_reads_configuration_without_probing(mode: PermissionMode) {
         ..Default::default()
     };
     let decisions = Decisions::new(config, &app.storage).unwrap();
-    decisions.mark_tainted();
+    decisions.mark_unscreened();
     app.permissions.set_decisions(Some(decisions.clone()));
     app.permissions.set_session_mode(Some(mode.clone()));
     assert!(app.execute_command(cmd(DECISIONS_COMMAND), 0).is_empty());
@@ -13699,11 +14760,11 @@ fn goal_clear_aliases_leave_no_active_goal(alias: &str) {
 }
 
 #[test]
-fn goal_clear_registered_command_stops_active_goal() {
+fn goal_clear_subcommand_stops_active_goal() {
     let mut app = test_app();
     app.state.goal.set("ship it").unwrap();
 
-    let actions = app.run_cmdline("/goal-clear", 0).unwrap();
+    let actions = app.run_cmdline("/goal clear", 0).unwrap();
 
     assert!(actions.is_empty());
     assert!(app.state.goal.snapshot().is_none());
@@ -13741,8 +14802,8 @@ fn goal_loop_cap_notice_separates_run_continuations_from_total_evaluations() {
     );
 }
 
-#[test_case("/goal-model"; "registered_command")]
-#[test_case("/goal MODEL"; "legacy_subcommand")]
+#[test_case("/goal model"; "subcommand")]
+#[test_case("/goal MODEL"; "ignoring_case")]
 fn goal_model_opens_dedicated_picker_without_starting_goal(command: &str) {
     let mut app = test_app();
 
@@ -13902,6 +14963,37 @@ fn repair_accounting_persists_once_without_changing_context(subagent: bool, stal
     assert_eq!(rows[0].model, LEDGER_MODEL);
     assert_eq!(rows[0].input, u64::from(GOAL_INPUT));
     assert_eq!(rows[0].cost, GOAL_COST);
+}
+
+#[test]
+fn decision_spend_counts_for_the_session_without_a_second_ledger_row() {
+    let (_tmp, dir, writer, mut app) = tempdir_app();
+    let usage = TokenUsage {
+        input: GOAL_INPUT,
+        ..Default::default()
+    };
+    app.update(agent_msg(AgentEvent::ModelUsage {
+        usage,
+        cost: Some(GOAL_COST),
+        billing: Billing::Api,
+        provider: OTHER_PROVIDER.into(),
+        model: LEDGER_MODEL.into(),
+        purpose: LedgerPurpose::Decision,
+        account: None,
+    }));
+    assert_eq!(app.state.cost, Some(GOAL_COST));
+    assert_eq!(
+        app.state.session.usage_by_model()[&format!("{OTHER_PROVIDER}/{LEDGER_MODEL}")].cost,
+        Some(GOAL_COST)
+    );
+    drain_writer(app, writer);
+    assert!(
+        UsageLedger::open(&dir)
+            .unwrap()
+            .buckets(None)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 const GAP_CALL: &str = "unrecorded-call";
@@ -14069,6 +15161,7 @@ fn a_resumed_waiting_goal_checks_in_once_its_wait_is_over(until_ms: u64, due: bo
             attempt: 1,
             until_ms,
         }),
+        kickoff_pending: false,
     }));
     let model = app.state.model.clone();
     let mut resumed = test_app();
@@ -14159,6 +15252,7 @@ fn a_resumed_active_goal_keeps_its_spend_evaluations_and_clock() {
         last_verdict: Some(StoredGoalVerdict::NotMet),
         last_reason: Some(GOAL_REASON.into()),
         wait: None,
+        kickoff_pending: false,
     }));
 
     let model = app.state.model.clone();
@@ -14560,11 +15654,13 @@ fn remote_cd_persistence_failure_preserves_live_state() {
     );
 }
 
-/// The live `builtin_skills.pstack` flip reaches a remote tab, whose commands come from its
-/// own project rather than the ones the event loop rediscovers locally.
-#[test_case(false ; "off")]
-#[test_case(true ; "on")]
-fn a_remote_tab_follows_the_pstack_switch(on: bool) {
+/// A live skill-pack flip reaches a remote tab, whose commands come from its own project
+/// rather than the ones the event loop rediscovers locally.
+#[test_case(false, false ; "both_off")]
+#[test_case(true, false ; "pstack_on")]
+#[test_case(false, true ; "mattpocock_on")]
+#[test_case(true, true ; "both_on")]
+fn a_remote_tab_follows_the_skill_pack_switches(pstack: bool, mattpocock: bool) {
     let mut app = test_app();
     let original = remote_workspace_session();
     let workspace = WorkspaceSession::new(
@@ -14592,14 +15688,19 @@ fn a_remote_tab_follows_the_pstack_switch(on: bool) {
     );
     app.workspace_session = Some(workspace);
     let poteto = caudra_agent::pstack::commands(true)[0].display_name();
+    let grill = caudra_agent::skill_pack::commands_of(&caudra_agent::skill_pack::MATTPOCOCK, true)
+        [0]
+    .display_name();
+    let packs = SkillPacks { pstack, mattpocock };
 
-    app.set_pstack(!on);
-    app.set_pstack(on);
+    app.set_skill_packs(SkillPacks {
+        pstack: !pstack,
+        mattpocock: !mattpocock,
+    });
+    app.set_skill_packs(packs);
 
-    assert_eq!(
-        app.command_palette.find_custom_command(&poteto).is_some(),
-        on
-    );
+    let listed = |name: &str| app.command_palette.find_custom_command(name).is_some();
+    assert_eq!((listed(&poteto), listed(&grill)), (pstack, mattpocock));
 }
 
 #[test]
@@ -15010,6 +16111,7 @@ fn typed_lua_command_with_args_executes() {
             description: "Deploy the project".into(),
             plugin: "deploy_plugin".into(),
             max_args: usize::MAX,
+            ..LuaCommandInfo::default()
         }]),
     );
     let (handle, probe) = caudra_lua::test_support::probed_event_handle();
@@ -15100,6 +16202,7 @@ fn run_cmdline_forwards_depth_to_lua_command() {
             description: "Deploy the project".into(),
             plugin: "deploy_plugin".into(),
             max_args: 0,
+            ..LuaCommandInfo::default()
         }]),
     );
     let (handle, probe) = caudra_lua::test_support::probed_event_handle();
@@ -15589,6 +16692,139 @@ fn fork_at_unfinished_tool_is_inclusive_and_does_not_continue_automatically() {
         unreachable!()
     };
     assert_eq!(forked.session.messages(), items);
+}
+
+const FORK_COMMAND: &str = "/fork";
+const FORK_FIRST_PROMPT: &str = "first prompt";
+const FORK_FIRST_REPLY: &str = "first reply";
+const FORK_RUNNING_PROMPT: &str = "running prompt";
+const FORK_CALL_ID: &str = "call-1";
+
+fn fork_reply(text: &str) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        ..Default::default()
+    }
+}
+
+fn fork_call() -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::tool_use(
+            FORK_CALL_ID,
+            "read",
+            serde_json::json!({}),
+        )],
+        ..Default::default()
+    }
+}
+
+fn ending_on_reply() -> Vec<Message> {
+    vec![
+        Message::user(FORK_FIRST_PROMPT.into()),
+        fork_reply(FORK_FIRST_REPLY),
+    ]
+}
+
+fn ending_on_tool_result() -> Vec<Message> {
+    vec![
+        Message::user(FORK_FIRST_PROMPT.into()),
+        fork_call(),
+        tool_result_msg(FORK_CALL_ID, FORK_FIRST_REPLY),
+    ]
+}
+
+fn forked_by_command(app: &mut App) -> ForkedSession {
+    let mut actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    assert_eq!(actions.len(), 1, "{:?}", app.status_bar.flash_text());
+    let Action::ForkSession(forked) = actions.remove(0) else {
+        panic!("/fork must fork");
+    };
+    *forked
+}
+
+#[test_case(ending_on_reply ; "assistant_text")]
+#[test_case(ending_on_tool_result ; "tool_result")]
+fn fork_command_copies_the_whole_conversation_when_idle(history: fn() -> Vec<Message>) {
+    let (_temp, _, _, mut app) = tempdir_app();
+    let items = crate::history_items(&history());
+    app.state.session_mut().replace_messages(items.clone());
+
+    let forked = forked_by_command(&mut app);
+
+    assert_eq!(forked.session.messages(), items);
+    assert!(forked.draft.is_none());
+}
+
+#[test]
+fn fork_command_leaves_the_running_turn_behind() {
+    let (_temp, _, _, mut app) = tempdir_app();
+    let items = crate::history_items(&[
+        Message::user(FORK_FIRST_PROMPT.into()),
+        fork_reply(FORK_FIRST_REPLY),
+        Message::user(FORK_RUNNING_PROMPT.into()),
+        fork_call(),
+    ]);
+    app.state.session_mut().replace_messages(items.clone());
+    let head = crate::session_history_head(&app.state.session);
+    app.status = Status::Streaming;
+    app.run_id = 1;
+
+    let forked = forked_by_command(&mut app);
+
+    assert_eq!(forked.session.messages(), &items[..2]);
+    assert_eq!(forked.draft.unwrap().text, FORK_RUNNING_PROMPT);
+    assert_eq!(app.state.session.messages(), items);
+    assert_eq!(crate::session_history_head(&app.state.session), head);
+}
+
+#[test_case(Status::Idle ; "idle")]
+#[test_case(Status::Streaming ; "streaming")]
+fn fork_command_with_nothing_to_fork_says_so(status: Status) {
+    let (_temp, _, _, mut app) = tempdir_app();
+    app.status = status;
+
+    let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+
+    assert!(actions.is_empty());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::session::NOTHING_TO_FORK)
+    );
+}
+
+#[test]
+fn fork_command_follows_a_pending_revert() {
+    let (_temp, _, _, mut app) = tempdir_app();
+    let items = crate::history_items(&[
+        Message::user(FORK_FIRST_PROMPT.into()),
+        fork_reply(FORK_FIRST_REPLY),
+        Message::user(FORK_RUNNING_PROMPT.into()),
+        fork_reply(FORK_FIRST_REPLY),
+    ]);
+    app.state.session_mut().replace_messages(items.clone());
+    app.revert_to(items[2].id, RestoreMode::Conversation);
+    assert!(app.state.session.meta.pending_revert.is_some());
+
+    let forked = forked_by_command(&mut app);
+
+    assert_eq!(forked.session.messages(), &items[..2]);
+    assert!(forked.draft.is_none());
+}
+
+#[test]
+fn fork_command_waits_for_a_cancellation() {
+    let (_temp, _, _, mut app) = tempdir_app();
+    app.state
+        .session_mut()
+        .replace_messages(crate::history_items(&ending_on_reply()));
+    app.cancelling_run = Some(1);
+
+    let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+
+    assert!(actions.is_empty());
+    assert_eq!(app.status_bar.flash_text(), Some(REVERT_BUSY_MSG));
 }
 
 #[test]
@@ -16445,11 +17681,11 @@ fn fork_fails_when_referenced_managed_output_is_missing() {
     assert!(error.contains(&source_session_id.to_string()));
 }
 
-#[test_case("/move-session", false, None; "move_picker")]
-#[test_case("/migrate-sessions", true, None; "migrate_picker")]
-#[test_case("/move-session destination with spaces", false, Some(RELOCATION_DESTINATION); "move_destination")]
-#[test_case("/migrate-sessions destination with spaces", true, Some(RELOCATION_DESTINATION); "migrate_destination")]
-#[test_case("  /MOVE-SESSION destination with spaces  ", false, Some(RELOCATION_DESTINATION); "normalized_command")]
+#[test_case("/sessions move", false, None; "move_picker")]
+#[test_case("/sessions migrate", true, None; "migrate_picker")]
+#[test_case("/sessions move destination with spaces", false, Some(RELOCATION_DESTINATION); "move_destination")]
+#[test_case("/sessions migrate destination with spaces", true, Some(RELOCATION_DESTINATION); "migrate_destination")]
+#[test_case("  /SESSIONS Move destination with spaces  ", false, Some(RELOCATION_DESTINATION); "normalized_command")]
 fn relocation_commands_request_runtime_preflight(
     command: &str,
     bulk: bool,
@@ -16757,6 +17993,7 @@ fn fork_copies_execution_settings_but_resets_conversation_state() {
         last_verdict: None,
         last_reason: None,
         wait: None,
+        kickoff_pending: false,
     }));
     let items = crate::history_items(&[Message::user("prompt".into())]);
     let source = DisplaySource::User(items[0].id);
@@ -18799,6 +20036,200 @@ fn btw_marks_the_cutoff_and_clears_it_when_the_modal_closes() {
     );
 }
 
+const CATCHUP_FOCUS: &str = "the migration";
+
+#[test_case("/catchup", "" ; "no_focus")]
+#[test_case("/catchup  the migration ", CATCHUP_FOCUS ; "with_focus")]
+fn catchup_returns_its_focus(cmdline: &str, expected: &str) {
+    let mut app = test_app();
+
+    let actions = app.run_cmdline(cmdline, 0).unwrap();
+
+    assert!(matches!(&actions[..], [Action::Catchup(focus)] if focus == expected));
+}
+
+#[test_case("", CATCHUP_HEADER.to_owned(), CATCHUP_PROMPT.to_owned() ; "no_focus")]
+#[test_case(
+    CATCHUP_FOCUS,
+    format!("{CATCHUP_HEADER}: {CATCHUP_FOCUS}"),
+    format!("{CATCHUP_PROMPT}{CATCHUP_FOCUS_PREFIX}{CATCHUP_FOCUS}")
+    ; "with_focus"
+)]
+fn catchup_asks_the_canned_question_under_a_short_header(
+    focus: &str,
+    header: String,
+    question: String,
+) {
+    let mut app = btw_ready_app();
+
+    app.start_catchup(focus);
+
+    assert!(app.stream_modal.is_open());
+    assert_eq!(app.stream_modal.headers(), [header.as_str()]);
+    assert_eq!(
+        app.btw_thread.as_ref().unwrap().pending(),
+        Some(question.as_str())
+    );
+    assert_eq!(notice_texts(&mut app), [super::btw::BTW_CUTOFF_MARKER]);
+}
+
+#[test]
+fn catchup_on_an_empty_conversation_flashes_instead_of_asking() {
+    let mut app = btw_ready_app();
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
+        crate::history_items(&[]),
+    ))));
+
+    app.start_catchup("");
+
+    assert!(!app.stream_modal.is_open());
+    assert!(app.btw_thread.is_none());
+    assert_eq!(app.status_bar.flash_text().unwrap(), NOTHING_TO_CATCH_UP);
+}
+
+const TASK_BTW_REQUEST: &str = "audit the migration";
+const TASK_BTW_MODEL: &str = "openai/gpt-5.4";
+const TASK_BTW_SYSTEM: &str = "task system";
+
+/// Where a task's conversation is when `/btw` asks about it.
+#[derive(Clone, Copy, Debug)]
+enum TaskSource {
+    /// The task is open, and its transcript is listed as it commits.
+    Live,
+    /// The task finished, and the store kept its transcript.
+    Finished,
+    Missing,
+}
+
+fn task_transcript() -> Vec<Message> {
+    vec![Message::user(TASK_BTW_REQUEST.into())]
+}
+
+/// Readies `app` for a `/btw` over [`TASK_ID`]: its conversation where
+/// `source` puts it, and its own prefix when `prefixed`. The returned guard
+/// keeps a live transcript listed.
+fn task_btw_source(
+    app: &mut App,
+    source: TaskSource,
+    prefixed: bool,
+) -> Option<caudra_agent::context::LiveHistory> {
+    let store = ContextStore::new();
+    let publisher = store.publisher(ContextKey::task(TASK_ID));
+    app.context_store = Some(store);
+    if prefixed {
+        publisher.publish_prefix(RequestPrefix {
+            provider: Arc::new(PendingProvider),
+            model: caudra_providers::Model::from_spec(TASK_BTW_MODEL).unwrap(),
+            system: TASK_BTW_SYSTEM.into(),
+            tools: serde_json::json!([]),
+            opts: RequestOptions::default(),
+            cache_key: Some(CacheKey::task(None, TASK_ID)),
+        });
+    }
+    match source {
+        TaskSource::Live => Some(publisher.track_history(Arc::new(ArcSwap::from_pointee(
+            HistorySnapshot::new(crate::history_items(&task_transcript())),
+        )))),
+        TaskSource::Finished => {
+            app.subagent_history = Some(SubagentHistoryStore::seeded(HashMap::from([(
+                TASK_ID.to_owned(),
+                Arc::new(task_transcript()),
+            )])));
+            None
+        }
+        TaskSource::Missing => None,
+    }
+}
+
+/// A task chat focused over a main session `/btw` could already ask about.
+fn focused_task_btw_app() -> App {
+    let (mut app, _steer_tx) = focused_task_composer();
+    let ready = btw_ready_app();
+    app.shared_history = ready.shared_history;
+    app.btw_prompt = ready.btw_prompt;
+    app
+}
+
+/// Types `line` into the focused composer and starts the side question it
+/// asks, as the event loop does.
+fn ask_aside(app: &mut App, line: &str) {
+    match &type_and_submit(app, line)[..] {
+        [Action::Btw(question)] => app.start_btw(question.clone()),
+        [Action::Catchup(focus)] => app.start_catchup(focus),
+        actions => panic!("{line} asked no side question: {} actions", actions.len()),
+    }
+}
+
+fn chat_notices(app: &App, index: usize) -> Vec<String> {
+    let chat = &app.chats[index];
+    (0..chat.message_count())
+        .filter_map(|i| chat.message_at(i))
+        .filter(|m| m.role == DisplayRole::Notice)
+        .map(|m| m.text.clone())
+        .collect()
+}
+
+#[test_case(TaskSource::Live, true ; "open_task_continues_its_own_prefix")]
+#[test_case(TaskSource::Live, false ; "open_task_without_a_prefix_borrows_mains")]
+#[test_case(TaskSource::Finished, true ; "finished_task_reads_the_kept_transcript")]
+#[test_case(TaskSource::Finished, false ; "restored_task_borrows_mains_prefix")]
+fn btw_in_a_task_chat_reads_that_tasks_conversation(source: TaskSource, prefixed: bool) {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, source, prefixed);
+    let main_key = CacheKey::session(&SessionRef::from(app.state.session.id));
+    let task_key = CacheKey::task(None, TASK_ID);
+    let (model, cache) = if prefixed {
+        (TASK_BTW_MODEL.to_owned(), &task_key)
+    } else {
+        (test_model().spec(), &main_key)
+    };
+
+    ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
+
+    assert!(app.stream_modal.is_open());
+    let thread = app.btw_thread.as_ref().unwrap();
+    assert_eq!(thread.base_texts(), [TASK_BTW_REQUEST]);
+    assert_eq!(thread.route(), (model, Some(cache)));
+    assert_eq!(chat_notices(&app, 1), [super::btw::BTW_CUTOFF_MARKER]);
+    assert!(chat_notices(&app, 0).is_empty(), "main keeps no marker");
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    assert!(app.btw_thread.is_none());
+    assert!(
+        chat_notices(&app, 1).is_empty(),
+        "the task's marker is gone"
+    );
+}
+
+#[test]
+fn btw_over_a_task_with_no_transcript_flashes_instead_of_asking() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Missing, true);
+
+    ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
+
+    assert!(!app.stream_modal.is_open());
+    assert!(app.btw_thread.is_none());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::btw::TASK_HISTORY_UNAVAILABLE)
+    );
+}
+
+#[test]
+fn catchup_in_a_task_chat_summarizes_that_task() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, false);
+
+    ask_aside(&mut app, "/catchup");
+
+    let thread = app.btw_thread.as_ref().unwrap();
+    assert_eq!(thread.base_texts(), [TASK_BTW_REQUEST]);
+    assert_eq!(thread.pending(), Some(CATCHUP_PROMPT));
+}
+
 const BTW_QUESTION: &str = "why sqlite?";
 const BTW_HEADER: &str = "Q: why sqlite?";
 const BTW_FOLLOW_UP: &str = "and postgres?";
@@ -19129,8 +20560,9 @@ fn question_btw_is_discarded_when_an_agent_replaces_the_form(hidden: bool) {
 
 #[test_case(false; "subagent_question")]
 #[test_case(true; "task_provenance_without_subagent")]
-fn question_btw_rejects_non_main_questions_without_changing_the_form(task: bool) {
+fn question_btw_reads_the_asking_tasks_conversation(task: bool) {
     let (mut app, answers) = question_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
     if task {
         app.task_interactions.question = Some(Arc::new(TaskProvenance {
             session_id: app.state.session.id,
@@ -19141,17 +20573,21 @@ fn question_btw_rejects_non_main_questions_without_changing_the_form(task: bool)
         app.question_subagent = Some(TASK_ID.into());
     }
     let before = rendered_question(&mut app);
-    assert!(
-        app.update(Msg::Key(kb::QUESTION_ASK_BTW.to_key_event()))
-            .is_empty()
-    );
 
+    question_btw_streaming(&mut app);
+
+    let thread = app.btw_thread.as_ref().unwrap();
+    assert_eq!(thread.base_texts(), [TASK_BTW_REQUEST]);
     assert_eq!(
-        app.status_bar.flash_text(),
-        Some(super::btw::CLARIFICATION_MAIN_ONLY)
+        thread.route(),
+        (
+            TASK_BTW_MODEL.to_owned(),
+            Some(&CacheKey::task(None, TASK_ID))
+        )
     );
-    assert!(!app.stream_modal.is_open());
-    assert!(app.btw_thread.is_none());
+    assert!(thread.pending().unwrap().ends_with(BTW_QUESTION));
+    assert!(chat_notices(&app, 0).is_empty(), "main keeps no marker");
+    app.update(Msg::Key(key(KeyCode::Esc)));
     assert_eq!(rendered_question(&mut app), before);
     assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(app.status, Status::Streaming);
@@ -25912,7 +27348,7 @@ fn stash_pop_restores_paste_tokens_and_images() {
     app.update(Msg::Paste("a\nb\nc".into()));
     with_image(&mut app);
     app.execute_command(cmd("/stash"), 0);
-    app.execute_command(cmd("/stash-pop"), 0);
+    app.execute_command(cmd("/stash pop"), 0);
 
     assert_eq!(app.input_box.buffer.display_text(), "[Pasted 3 lines] ");
     assert_eq!(app.input_box.buffer.expanded_text(), "a\nb\nc ");
@@ -25927,7 +27363,7 @@ fn stash_pop_takes_the_newest_entry() {
         app.update(Msg::Paste(text.into()));
         app.execute_command(cmd("/stash"), 0);
     }
-    app.execute_command(cmd("/stash-pop"), 0);
+    app.execute_command(cmd("/stash pop"), 0);
 
     assert_eq!(app.input_box.buffer.value(), "newer");
     assert_eq!(stash_entries(&app)[0].text, "older");
@@ -25939,7 +27375,7 @@ fn stash_pop_refuses_to_overwrite_a_draft() {
     app.update(Msg::Paste("stashed".into()));
     app.execute_command(cmd("/stash"), 0);
     app.update(Msg::Paste("in progress".into()));
-    app.execute_command(cmd("/stash-pop"), 0);
+    app.execute_command(cmd("/stash pop"), 0);
 
     assert_eq!(app.input_box.buffer.value(), "in progress");
     assert_eq!(stash_entries(&app).len(), 1);
@@ -25948,7 +27384,7 @@ fn stash_pop_refuses_to_overwrite_a_draft() {
 #[test]
 fn stash_pop_on_an_empty_stash_leaves_the_composer_alone() {
     let (_tmp, mut app) = stash_app();
-    app.execute_command(cmd("/stash-pop"), 0);
+    app.execute_command(cmd("/stash pop"), 0);
     assert!(app.input_box.is_empty());
     assert!(!app.stash_picker.is_open());
 }
@@ -25960,7 +27396,7 @@ fn stash_list_restores_the_chosen_entry_and_drops_it() {
         app.update(Msg::Paste(text.into()));
         app.execute_command(cmd("/stash"), 0);
     }
-    app.execute_command(cmd("/stash-list"), 0);
+    app.execute_command(cmd("/stash list"), 0);
     assert!(app.stash_picker.is_open());
 
     app.update(Msg::Key(key(KeyCode::Down)));
@@ -25978,7 +27414,7 @@ fn stash_list_deletes_an_entry_after_two_presses() {
         app.update(Msg::Paste(text.into()));
         app.execute_command(cmd("/stash"), 0);
     }
-    app.execute_command(cmd("/stash-list"), 0);
+    app.execute_command(cmd("/stash list"), 0);
 
     let delete = KeyEvent::new(kb::DELETE.code, kb::DELETE.modifiers);
     app.update(Msg::Key(delete));
@@ -26003,7 +27439,7 @@ fn deleting_the_last_stash_entry_closes_the_picker() {
     let (_tmp, mut app) = stash_app();
     app.update(Msg::Paste("only".into()));
     app.execute_command(cmd("/stash"), 0);
-    app.execute_command(cmd("/stash-list"), 0);
+    app.execute_command(cmd("/stash list"), 0);
 
     let delete = KeyEvent::new(kb::DELETE.code, kb::DELETE.modifiers);
     app.update(Msg::Key(delete));
@@ -26016,7 +27452,7 @@ fn deleting_the_last_stash_entry_closes_the_picker() {
 #[test]
 fn stash_list_on_an_empty_stash_opens_nothing() {
     let (_tmp, mut app) = stash_app();
-    app.execute_command(cmd("/stash-list"), 0);
+    app.execute_command(cmd("/stash list"), 0);
     assert!(!app.stash_picker.is_open());
 }
 
@@ -26057,7 +27493,7 @@ fn restoring_is_refused_while_a_queued_prompt_is_being_edited() {
     app.queue.set_focus_at(0);
     app.update(Msg::Key(key(KeyCode::Enter)));
 
-    app.execute_command(cmd("/stash-pop"), 0);
+    app.execute_command(cmd("/stash pop"), 0);
 
     assert_eq!(app.input_box.buffer.value(), "queued");
     assert_eq!(stash_entries(&app).len(), 1);
@@ -26291,12 +27727,13 @@ pub(crate) mod automation_runtime {
         open_question, press_chord, rendered, rendered_wide, screen_hit, test_app, type_and_submit,
     };
     use crate::app::automation::{
-        ARM_WORD, ARMED_PREFIX, ARMS_ONCE_SAVED, AutomationLink, DISARM_WORD, DISARMED_PREFIX,
-        FAILED_AT_LINE, INSPECTOR_HINT, InputWait,
+        ARMED_PREFIX, ARMS_ONCE_SAVED, AutomationLink, DISARMED_PREFIX, FAILED_AT_LINE,
+        INSPECTOR_HINT, InputWait,
     };
     use crate::app::{Mode, PlanState, REVERT_BUSY_MSG};
     use crate::components::Action;
     use crate::components::automation_inspector::AutomationAction;
+    use crate::components::command::words::{ARM_ARG, DISARM_ARG};
     use crate::components::status_bar::{AutomationChip, StatusBarHitTarget};
 
     pub(crate) const COURIER_MESSAGE: &str = "check CI";
@@ -26728,10 +28165,10 @@ pub(crate) mod automation_runtime {
         }
     }
 
-    #[test_case(&format!("{DISARM_WORD} {COURIER}"), &format!("{DISARMED_PREFIX}{COURIER}") ; "disarm")]
-    #[test_case(&format!("{ARM_WORD} {COURIER}"), &format!("{ARMED_PREFIX}{COURIER}") ; "arm_again")]
+    #[test_case(&format!("{DISARM_ARG} {COURIER}"), &format!("{DISARMED_PREFIX}{COURIER}") ; "disarm")]
+    #[test_case(&format!("{ARM_ARG} {COURIER}"), &format!("{ARMED_PREFIX}{COURIER}") ; "arm_again")]
     #[test_case(
-        &format!("{ARM_WORD} {MISSING}"),
+        &format!("{ARM_ARG} {MISSING}"),
         &AutomationError::UnknownAutomation { name: MISSING.into() }.to_string();
         "refused"
     )]
@@ -26754,7 +28191,7 @@ pub(crate) mod automation_runtime {
         let mut app = test_app();
         let linked = LinkedAutomations::unsaved(&mut app);
 
-        automations_command(&mut app, &format!("{ARM_WORD} {COURIER}"));
+        automations_command(&mut app, &format!("{ARM_ARG} {COURIER}"));
         app.await_automation_reply();
 
         assert_eq!(
@@ -26768,7 +28205,7 @@ pub(crate) mod automation_runtime {
     fn an_answer_for_a_session_the_tab_has_left_is_dropped() {
         let mut app = test_app();
         let linked = LinkedAutomations::courier(&mut app);
-        automations_command(&mut app, &format!("{DISARM_WORD} {COURIER}"));
+        automations_command(&mut app, &format!("{DISARM_ARG} {COURIER}"));
         app.state.session_mut().id = CaudraId::generate();
 
         app.await_automation_reply();
@@ -26923,21 +28360,22 @@ pub(crate) mod automation_runtime {
     }
 }
 
-/// The App's side of autopilot, with the experiment on.
+/// The App's side of autopilot.
 mod autopilot {
     use std::path::{Path, PathBuf};
     use std::slice;
     use std::sync::Arc;
 
     use caudra_agent::autopilot::{
-        ActionName, AutopilotDecision, DecisionKind, DecisionOutcome, EngagementSpend, StoodDown,
+        ActionName, AutopilotCaveat, AutopilotDecision, DecisionKind, DecisionOutcome,
+        EngagementSpend, StoodDown,
     };
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
     use caudra_agent::types::{Answerer, AutopilotEvent};
     use caudra_agent::{AgentEvent, AgentMode, DoneReason, GoalVerdict};
     use caudra_automation::event::{AutopilotView, InputKind, SessionStatus};
     use caudra_automation::snapshot::PauseSource;
-    use caudra_config::{AutopilotConfig, Feature, FeatureFlags, ToolKey};
+    use caudra_config::{AutopilotConfig, ToolKey};
     use caudra_providers::{AutopilotMessageKind, AutopilotOrigin, Billing, Message, TokenUsage};
     use caudra_storage::autopilot::{
         AutopilotBudget, AutopilotEnd, AutopilotStopper, StoredAutopilotDecision,
@@ -27053,17 +28491,14 @@ mod autopilot {
     const EMPTY_SESSION_KEPT: &str =
         "an empty session is kept only while autopilot is engaged in it";
     const ENGAGEMENT_LOGGED: &str = "a kept session's engagement must reach the log";
-
-    fn autopilot_features(enabled: bool) -> FeatureFlags {
-        if enabled {
-            FeatureFlags::NONE.with(Feature::Autopilot)
-        } else {
-            FeatureFlags::NONE
-        }
-    }
+    const CAVEAT_MODEL: &str = "openai/gpt-6-astra";
+    const CAVEAT_REASON: &str = "not signed in";
+    const NO_CHECK_UNENGAGED: &str = "a session never engaged owes no readiness check";
+    const CHECK_ON_ENGAGE: &str = "an engagement must be checked for what it runs without";
+    const CHECKED_ONCE: &str = "an engagement is checked once";
+    const CAVEAT_CHANGES_NOTHING: &str = "a caveat must leave autopilot engaged";
 
     fn enable(app: &mut App) {
-        app.features = autopilot_features(true);
         app.restore_autopilot(AutopilotConfig::default());
     }
 
@@ -27143,15 +28578,13 @@ mod autopilot {
         })
     }
 
-    #[test_case(false ; "experiment_off")]
-    #[test_case(true ; "experiment_on")]
-    fn the_handle_is_attached_only_with_the_experiment(enabled: bool) {
+    #[test]
+    fn the_handle_is_attached_to_the_permissions() {
         let mut app = test_app();
-        app.features = autopilot_features(enabled);
 
         app.restore_autopilot(AutopilotConfig::default());
 
-        assert_eq!(app.permissions.autopilot().is_some(), enabled);
+        assert!(app.permissions.autopilot().is_some());
     }
 
     fn has_autopilot_row(app: &App, text: &str) -> bool {
@@ -27215,6 +28648,51 @@ mod autopilot {
 
         command(&mut app, AUTOPILOT_OFF);
         assert_eq!(app.status_bar.flash_text(), Some(NOT_ENGAGED_MSG));
+    }
+
+    #[test]
+    fn only_a_new_engagement_is_owed_a_readiness_check() {
+        let mut app = autopilot_app();
+        assert!(!app.take_autopilot_check(), "{NO_CHECK_UNENGAGED}");
+
+        command(&mut app, AUTOPILOT_GOAL);
+        assert!(app.take_autopilot_check(), "{CHECK_ON_ENGAGE}");
+        assert!(!app.take_autopilot_check(), "{CHECKED_ONCE}");
+
+        command(&mut app, AUTOPILOT_GOAL);
+        assert!(!app.take_autopilot_check(), "{CHECKED_ONCE}");
+    }
+
+    #[test_case(AutopilotCaveat::NoDecisionEndpoint ; "no_decision_endpoint")]
+    #[test_case(AutopilotCaveat::ContentScreeningOff ; "content_screening_off")]
+    #[test_case(AutopilotCaveat::DelegateUnavailable {
+        model: CAVEAT_MODEL.into(),
+        reason: CAVEAT_REASON.into(),
+    } ; "delegate_unavailable")]
+    fn a_caveat_follows_the_engaged_row(caveat: AutopilotCaveat) {
+        let mut app = engaged_app();
+
+        app.note_autopilot_event(AutopilotEvent::Caveat {
+            engagement: AUTOPILOT_ENGAGEMENT,
+            caveat: caveat.clone(),
+        });
+
+        assert_eq!(last_autopilot_row(&app), Some(caveat.to_string()));
+        assert!(app.state.autopilot.is_engaged(), "{CAVEAT_CHANGES_NOTHING}");
+    }
+
+    #[test]
+    fn a_caveat_for_an_engagement_that_ended_shows_nothing() {
+        let mut app = engaged_app();
+        command(&mut app, AUTOPILOT_OFF);
+        let rows = app.chats[0].message_count();
+
+        app.note_autopilot_event(AutopilotEvent::Caveat {
+            engagement: AUTOPILOT_ENGAGEMENT,
+            caveat: AutopilotCaveat::NoDecisionEndpoint,
+        });
+
+        assert_eq!(app.chats[0].message_count(), rows);
     }
 
     #[test_case(AUTOPILOT_GOAL, None, true ; "autopilot_sets_it")]
@@ -27294,10 +28772,9 @@ mod autopilot {
     }
 
     /// The decision's row lands after the session's, and a reload restores
-    /// both. With the experiment off the stored engagement is kept as it was.
-    #[test_case(false ; "experiment_off")]
-    #[test_case(true ; "experiment_on")]
-    fn an_engagement_and_its_decisions_survive_a_reload(enabled: bool) {
+    /// both.
+    #[test]
+    fn an_engagement_and_its_decisions_survive_a_reload() {
         let (_tmp, dir, writer, mut app) = tempdir_app();
         enable(&mut app);
         app.state.goal.set(GOAL).unwrap();
@@ -27321,21 +28798,15 @@ mod autopilot {
         );
 
         let mut restored = build_app(dir.clone(), Arc::new(test_writer(dir)));
-        restored.features = autopilot_features(enabled);
         restored
             .apply_loaded_session(loaded, &test_model())
             .unwrap();
 
-        assert_eq!(restored.state.autopilot.is_engaged(), enabled);
-        assert_eq!(restored.goal_checkin_due(), enabled);
-        assert_eq!(has_autopilot_row(&restored, ENGAGED_ROW), enabled);
-        let restored_rows = if enabled { vec![row] } else { Vec::new() };
-        assert_eq!(decision_rows(&restored, SEQ), restored_rows);
-        if !enabled {
-            restored.checkpoint_now();
-            assert_eq!(restored.state.session.meta.autopilot, stored);
-            return;
-        }
+        assert!(restored.state.autopilot.is_engaged());
+        assert!(restored.take_autopilot_check(), "{CHECK_ON_ENGAGE}");
+        assert!(restored.goal_checkin_due());
+        assert!(has_autopilot_row(&restored, ENGAGED_ROW));
+        assert_eq!(decision_rows(&restored, SEQ), [row]);
         assert!(restored.state.autopilot.owns_goal());
         assert_eq!(restored.state.autopilot.recent_decisions(), vec![decision]);
         assert!(!restored.start_goal_checkin().is_empty());
@@ -27777,15 +29248,11 @@ mod autopilot {
         );
     }
 
-    #[test_case(false ; "experiment_off")]
-    #[test_case(true ; "disengaged")]
-    fn there_is_no_chip_without_an_engagement(enabled: bool) {
+    #[test]
+    fn there_is_no_chip_without_an_engagement() {
         let mut app = test_app();
-        app.features = autopilot_features(enabled);
         app.engage_autopilot(false);
-        if enabled {
-            command(&mut app, AUTOPILOT_OFF);
-        }
+        command(&mut app, AUTOPILOT_OFF);
 
         assert_eq!(app.autopilot_chip(), None);
     }
@@ -28119,9 +29586,8 @@ mod autopilot {
     /// Engagement 1 runs over the first prompt and ends where engagement 2
     /// starts, which then runs over the second prompt, so rows share a
     /// history length with others from both engagements.
-    #[test_case(true ; "experiment_on")]
-    #[test_case(false ; "experiment_off")]
-    fn the_log_is_restored_in_history_order(enabled: bool) {
+    #[test]
+    fn the_log_is_restored_in_history_order() {
         let (_tmp, dir, writer, mut app) = tempdir_app();
         app.state
             .session_mut()
@@ -28156,7 +29622,6 @@ mod autopilot {
         drop(database);
 
         let mut restored = build_app(dir.clone(), Arc::new(test_writer(dir.clone())));
-        restored.features = autopilot_features(enabled);
         restored
             .apply_loaded_session(AppSession::load(id, &dir).unwrap(), &test_model())
             .unwrap();
@@ -28168,20 +29633,16 @@ mod autopilot {
                 .unwrap_or_default()
                 .to_owned()
         };
-        let expected = if enabled {
-            vec![
-                ENGAGED_ROW.to_owned(),
-                FIRST_PROMPT.to_owned(),
-                title(&made_in_first),
-                ended_row(&stopped, &first),
-                ENGAGED_ROW.to_owned(),
-                title(&made_in_second),
-                SECOND_PROMPT.to_owned(),
-                title(&stood_down),
-            ]
-        } else {
-            vec![FIRST_PROMPT.to_owned(), SECOND_PROMPT.to_owned()]
-        };
+        let expected = vec![
+            ENGAGED_ROW.to_owned(),
+            FIRST_PROMPT.to_owned(),
+            title(&made_in_first),
+            ended_row(&stopped, &first),
+            ENGAGED_ROW.to_owned(),
+            title(&made_in_second),
+            SECOND_PROMPT.to_owned(),
+            title(&stood_down),
+        ];
         assert_eq!(transcript(&restored), expected, "{LOG_PLACEMENT}");
     }
 
@@ -28213,7 +29674,6 @@ mod autopilot {
         drop(database);
 
         let mut restored = build_app(dir.clone(), Arc::new(test_writer(dir.clone())));
-        restored.features = autopilot_features(true);
         restored
             .apply_loaded_session(AppSession::load(id, &dir).unwrap(), &test_model())
             .unwrap();
@@ -28286,7 +29746,6 @@ mod autopilot {
         Some(AutopilotView { owns_goal, waiting })
     }
 
-    #[test_case(|app| { app.features = autopilot_features(false); app.engage_autopilot(false); }, None ; "experiment_off")]
     #[test_case(enable, None ; "disengaged")]
     #[test_case(|app| { enable(app); app.engage_autopilot(false); }, view(false, false) ; "engaged")]
     #[test_case(engaged_owning_its_goal, view(true, false) ; "engaged_on_its_own_goal")]
@@ -28774,6 +30233,7 @@ mod engine_decisions {
     use caudra_config::decisions::FeatureMode;
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::sessions::{SessionDatabase, StoredSubagent, StoredSubagentOutcome};
+    use std::iter;
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -28813,24 +30273,28 @@ mod engine_decisions {
         title.rsplit(DECISION_SEPARATOR).next().unwrap_or_default()
     }
 
-    /// A card by its call followed by the decisions it carries, a decision
-    /// row by its summary, anything else by its text.
+    /// A card by its call and any other row by its text, each followed by the
+    /// decisions it carries, and a decision row by its summary.
     fn placement(chat: &Chat) -> Vec<&str> {
         (0..chat.message_count())
             .filter_map(|index| chat.message_at(index))
-            .flat_map(|message| match &message.role {
-                DisplayRole::Tool(tool) => {
-                    std::iter::once(tool.id.as_str())
-                        .chain(message.decisions.iter().filter_map(
-                            |decision| match &decision.state {
+            .flat_map(|message| {
+                let shown = match &message.role {
+                    DisplayRole::Tool(tool) => tool.id.as_str(),
+                    DisplayRole::Decision(..) => decision_summary(&message.text),
+                    _ => message.text.as_str(),
+                };
+                iter::once(shown)
+                    .chain(
+                        message
+                            .decisions
+                            .iter()
+                            .filter_map(|decision| match &decision.state {
                                 DecisionState::Settled { text, .. } => Some(decision_summary(text)),
-                                DecisionState::Pending => None,
-                            },
-                        ))
-                        .collect::<Vec<_>>()
-                }
-                DisplayRole::Decision(_) => vec![decision_summary(&message.text)],
-                _ => vec![message.text.as_str()],
+                                DecisionState::Pending { .. } | DecisionState::Quiet { .. } => None,
+                            }),
+                    )
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -28877,8 +30341,8 @@ mod engine_decisions {
     }
 
     /// The App keeps each row through the storage writer, and a reopened
-    /// session draws the main agent's under its call and the task's in the
-    /// task's own transcript, unless decisions are hidden.
+    /// session draws the main agent's on its call's card and the task's on
+    /// the task's prompt, unless decisions are hidden.
     #[test_case(true ; "shown")]
     #[test_case(false ; "hidden")]
     fn decision_rows_survive_a_reload(shown: bool) {
@@ -29257,6 +30721,11 @@ mod theme_colours {
             name: "mode_submission",
             open: |app, _| app.mode_submission.open(),
             shown: |app| app.mode_submission.is_open(),
+        },
+        Surface {
+            name: "update_prompt",
+            open: |app, _| app.update_prompt.open(&super::preview_release(), true, 1),
+            shown: |app| app.update_prompt.is_open(),
         },
         Surface {
             name: "review",

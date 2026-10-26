@@ -57,17 +57,17 @@ fn main() -> ExitCode {
     // command has released its resources.
     caudra_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
     caudra_storage::log::flush_blocking(LOG_FLUSH_TIMEOUT);
-    let code = match result {
-        Ok(code) => code,
-        Err(e) => {
-            print_error(&e);
-            ExitCode::FAILURE
-        }
-    };
+    let finish = result.unwrap_or_else(|e| {
+        print_error(&e);
+        cmd::Finish::Exit(ExitCode::FAILURE)
+    });
     // Last, so what a command left running keeps its state until the
     // process has nothing else to do.
     drop(held);
-    code
+    match finish {
+        cmd::Finish::Exit(code) => code,
+        cmd::Finish::Restart(command) => cmd::restart(command),
+    }
 }
 
 fn report_parse_error(err: &clap::Error) -> ExitCode {

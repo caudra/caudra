@@ -95,6 +95,9 @@ const GREP_SUMMARY_INDENT: &str = "  ";
 /// is rebuilt on every resize and theme change, so that cost is paid again
 /// each time.
 const MAX_REDIFF_LINES: usize = 4096;
+/// Opens a hunk, numbered or not: a patch streamed before it ran marks its
+/// chunks without saying where in the file they land.
+const HUNK_MARKER: &str = "@@";
 /// The columns a diff body needs before a second gutter of line numbers is
 /// worth what it takes away from the code.
 const MIN_CODE_COLUMNS: usize = 60;
@@ -549,6 +552,12 @@ struct DiffGutter {
 }
 
 impl DiffGutter {
+    /// The marks alone, for a patch none of whose hunks says where it sits.
+    const UNNUMBERED: Self = Self {
+        before_width: 0,
+        after_width: None,
+    };
+
     fn new(before_max: usize, after_max: usize, width: u16) -> Self {
         let (before, after) = (nr_width(before_max), nr_width(after_max));
         let two_columns = before + after + 4;
@@ -583,6 +592,7 @@ impl DiffGutter {
                 number(before, self.before_width),
                 number(after, after_width)
             ),
+            None if self.before_width == 0 => format!("{mark} "),
             None => format!("{} {mark} ", number(before.or(after), self.before_width)),
         };
         Span::styled(text, base.patch(theme::current().diff_line_nr))
@@ -634,7 +644,7 @@ fn render_diff(
             lines.push(render_hunk_line(
                 dl,
                 walkers.as_mut(),
-                &mut cursor,
+                Some(&mut cursor),
                 gutter,
                 width,
             ));
@@ -645,20 +655,23 @@ fn render_diff(
 }
 
 /// Unchanged and re-indented lines step both walkers but take spans from
-/// `after`. Removed and added lines only step their own side.
+/// `after`. Removed and added lines only step their own side. A hunk with no
+/// `cursor` does not know where it sits in its file, and numbers nothing.
 fn render_hunk_line(
     dl: &DiffLine,
     walkers: Option<&mut (FileWalker<'_>, FileWalker<'_>)>,
-    cursor: &mut (usize, usize),
+    cursor: Option<&mut (usize, usize)>,
     gutter: DiffGutter,
     width: u16,
 ) -> Line<'static> {
     let theme = theme::current();
-    let (before_nr, after_nr) = *cursor;
     let (on_before, on_after) = dl.sides();
-    cursor.0 += usize::from(on_before);
-    cursor.1 += usize::from(on_after);
-    let numbers = (on_before.then_some(before_nr), on_after.then_some(after_nr));
+    let numbers = cursor.map_or((None, None), |cursor| {
+        let (before_nr, after_nr) = *cursor;
+        cursor.0 += usize::from(on_before);
+        cursor.1 += usize::from(on_after);
+        (on_before.then_some(before_nr), on_after.then_some(after_nr))
+    });
 
     let (mark, base, spans) = match dl {
         DiffLine::Unchanged(text) => {
@@ -778,18 +791,18 @@ fn side(raw: &str) -> Side<'_> {
     }
 }
 
-/// One hunk of a unified patch: where its numbering restarts, and the body
-/// lines it describes.
+/// One hunk of a unified patch: where its numbering restarts on each side,
+/// `None` for a hunk that does not say, and the body lines it describes.
 struct PatchHunk<'a> {
-    before_start: usize,
-    after_start: usize,
+    start: Option<(usize, usize)>,
     body: Vec<&'a str>,
 }
 
 impl PatchHunk<'_> {
     /// The last line number the hunk prints on each side, which is what the
-    /// gutter is sized against.
-    fn ends(&self) -> (usize, usize) {
+    /// gutter is sized against. `None` for a hunk that numbers nothing.
+    fn ends(&self) -> Option<(usize, usize)> {
+        let (before_start, after_start) = self.start?;
         let (before, after) = self
             .body
             .iter()
@@ -799,10 +812,10 @@ impl PatchHunk<'_> {
                 Side::Both(_) => (before + 1, after + 1),
                 Side::Neither => (before, after),
             });
-        (
-            self.before_start + before.saturating_sub(1),
-            self.after_start + after.saturating_sub(1),
-        )
+        Some((
+            before_start + before.saturating_sub(1),
+            after_start + after.saturating_sub(1),
+        ))
     }
 
     /// The two file states the hunk describes, for the diff the card computes
@@ -849,28 +862,27 @@ impl PatchHunk<'_> {
 }
 
 /// The `---`/`+++` preamble precedes the first header, so a line that starts
-/// the same way inside a hunk is content.
+/// the same way inside a hunk is content. A body line always leads with its
+/// side's mark, so a line that leads with the hunk marker opens one.
 fn patch_hunks(patch: &str) -> Vec<PatchHunk<'_>> {
     let mut hunks: Vec<PatchHunk> = Vec::new();
     for raw in patch.lines() {
-        match hunk_start(raw) {
-            Some((before_start, after_start)) => hunks.push(PatchHunk {
-                before_start,
-                after_start,
+        if raw.starts_with(HUNK_MARKER) {
+            hunks.push(PatchHunk {
+                start: hunk_start(raw),
                 body: Vec::new(),
-            }),
-            None => {
-                if let Some(hunk) = hunks.last_mut() {
-                    hunk.body.push(raw);
-                }
-            }
+            });
+        } else if let Some(hunk) = hunks.last_mut() {
+            hunk.body.push(raw);
         }
     }
     hunks
 }
 
 /// A unified diff drawn the way an edit's diff is drawn: real line numbers
-/// down the left, removed and added lines in the diff colours.
+/// down the left, removed and added lines in the diff colours. A patch none
+/// of whose hunks says where it lands, which is one streamed before it ran,
+/// is drawn with the marks alone.
 ///
 /// The wire's grouping is not trusted. A patch reports what was applied, and an
 /// applied chunk arrives as the whole region it matched followed by the whole
@@ -887,13 +899,15 @@ fn render_unified_patch(
     width: u16,
 ) -> Vec<Line<'static>> {
     let hunks = patch_hunks(patch);
-    let (before_max, after_max) = hunks.iter().map(PatchHunk::ends).fold(
-        (1, 1),
-        |(before, after), (hunk_before, hunk_after)| {
+    let gutter = hunks
+        .iter()
+        .filter_map(PatchHunk::ends)
+        .reduce(|(before, after), (hunk_before, hunk_after)| {
             (before.max(hunk_before), after.max(hunk_after))
-        },
-    );
-    let gutter = DiffGutter::new(before_max, after_max, width);
+        })
+        .map_or(DiffGutter::UNNUMBERED, |(before_max, after_max)| {
+            DiffGutter::new(before_max.max(1), after_max.max(1), width)
+        });
     let mut lines = Vec::new();
     for hunk in &hunks {
         // The wire order and the re-diffed order walk the same body, drop the
@@ -920,15 +934,17 @@ fn render_unified_patch(
                 before.skip_to(group.before_start);
                 after.skip_to(group.after_start);
             }
-            let mut cursor = (
-                hunk.before_start + group.before_start - 1,
-                hunk.after_start + group.after_start - 1,
-            );
+            let mut cursor = hunk.start.map(|(before, after)| {
+                (
+                    before + group.before_start - 1,
+                    after + group.after_start - 1,
+                )
+            });
             for dl in &group.lines {
                 lines.push(render_hunk_line(
                     dl,
                     walkers.as_mut(),
-                    &mut cursor,
+                    cursor.as_mut(),
                     gutter,
                     width,
                 ));
@@ -1079,6 +1095,7 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
     let mut rows = Vec::new();
     let mut links = LinkMap::default();
     let mut spans_out = Vec::new();
+    let mut chips = Vec::new();
     let mut trace = SourceTrace::default();
     let mut previous_has_body = false;
     for (index, entry) in entries.iter().enumerate() {
@@ -1107,7 +1124,17 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
                 limits.views.tree_folds(index),
             )
         });
-        let has_body = body.as_ref().is_some_and(|body| !body.lines.is_empty());
+        let decided: Vec<Line<'static>> = match limits.decisions.get(&index) {
+            Some(decisions) if limits.views.decisions_open(index) => {
+                card_decisions::section(decisions)
+                    .into_iter()
+                    .flat_map(|(lines, _)| lines)
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let has_output = body.as_ref().is_some_and(|body| !body.lines.is_empty());
+        let has_body = has_output || !decided.is_empty();
         // Every row of a child answers for it, whether or not a click would
         // change what is drawn: this is also how a dispatched child's rows are
         // traced back to the subagent they belong to.
@@ -1143,7 +1170,7 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
         // Once the body carries the script, the row keeps only what the body
         // does not say. The same trade a card's header makes, and for the same
         // reason: the body's copy is the numbered, highlighted one.
-        let summary = match has_body
+        let summary = match has_output
             && (body_repeats_summary(entry) || matches!(entry.output, Some(ToolOutput::Tasks(_))))
         {
             true => "",
@@ -1196,9 +1223,16 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
             .as_deref(),
             workdir,
         ));
-        if let Some(decisions) = limits.decisions.get(&index) {
-            spans.extend(card_decisions::chip_spans(decisions));
-        }
+        let chip_spans = limits.decisions.get(&index).map(|decisions| {
+            let drawn = card_decisions::chip_spans(decisions).spans;
+            let gap = drawn
+                .iter()
+                .take_while(|span| span.content.trim().is_empty())
+                .count();
+            let start = spans.len() + gap;
+            spans.extend(drawn);
+            start..spans.len()
+        });
         if let Some(elapsed) = child_elapsed(entry, limits.started.get(&index)) {
             let clock = match entry.status {
                 BatchToolStatus::Running => format_live_duration(elapsed),
@@ -1218,10 +1252,21 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
         // A title too long for the card hangs under its own label, so the
         // connector and the sigil are said once and the tree stays legible.
         let broken = wrap_styled(spans, 2, &body_indent, limits.width);
+        if let Some((row, columns)) = chip_spans.and_then(|spans| origin_columns(&broken, &spans)) {
+            chips.push(ChildChips {
+                line: lines.len() + row,
+                columns,
+                child: index,
+            });
+        }
         let heading = child_heading(index, entry);
         trace.record(lines.len(), heading_rows(&broken, heading));
         rows.resize(rows.len() + broken.len(), target);
         lines.extend(wrapped_lines(broken));
+        // What the engine decided about the child sits under its row once its
+        // chips are opened, as it sits under a card's header.
+        rows.resize(rows.len() + decided.len(), target);
+        lines.extend(indent_all(decided, &body_indent));
         // A child's own output is content and clears the trunk; what the child
         // dispatched hangs off it as nodes. Content first, so reading down a
         // child never steps back out to a shallower level than the row above.
@@ -1298,7 +1343,28 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
         lines,
         rows,
         spans: spans_out,
+        chips,
     }
+}
+
+/// The last broken row the spans at `origins` reach, where a narrow row
+/// leaves their words, and the columns they take on it.
+fn origin_columns(
+    broken: &[Vec<SpanPiece>],
+    origins: &Range<usize>,
+) -> Option<(usize, Range<u16>)> {
+    let held = |piece: &SpanPiece| piece.origin.is_some_and(|origin| origins.contains(&origin));
+    let (row, pieces) = broken
+        .iter()
+        .enumerate()
+        .rfind(|(_, pieces)| pieces.iter().any(held))?;
+    let width = |count: usize| -> u16 {
+        let columns: usize = pieces[..count].iter().map(|piece| piece.span.width()).sum();
+        u16::try_from(columns).unwrap_or(u16::MAX)
+    };
+    let first = pieces.iter().position(held)?;
+    let end = pieces.iter().rposition(held)? + 1;
+    Some((row, width(first)..width(end)))
 }
 
 /// A `code` run under its snippet: its calls as batch rows, each opening to the call's own card,
@@ -1466,6 +1532,17 @@ struct BatchCard {
     rows: Vec<Option<RowTarget>>,
     spans: Vec<ScrollSpan>,
     source: Option<BodySource>,
+    chips: Vec<ChildChips>,
+}
+
+/// Where a batch child's decision chips landed: the line holding them, the
+/// columns they take on it, and the child whose decisions a click on them
+/// opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildChips {
+    pub line: usize,
+    pub columns: Range<u16>,
+    pub child: usize,
 }
 
 /// Whether opening this child would show anything, which is what the folded
@@ -3142,6 +3219,8 @@ pub struct BatchViews {
     raw: Arc<[usize]>,
     /// The tree nodes a click moved from where they rest, as (child, tree, node).
     nodes: Arc<[(usize, usize, usize)]>,
+    /// The children whose decisions a click on their chips opened.
+    decided: Arc<[usize]>,
 }
 
 /// The nodes a click moved from where they rest in each of one child's trees, as (tree, node).
@@ -3216,6 +3295,17 @@ impl BatchViews {
     pub fn raw_toggled(&self, index: usize) -> Self {
         Self {
             raw: toggled_index(&self.raw, index),
+            ..self.clone()
+        }
+    }
+
+    fn decisions_open(&self, index: usize) -> bool {
+        self.decided.contains(&index)
+    }
+
+    pub fn decisions_toggled(&self, index: usize) -> Self {
+        Self {
+            decided: toggled_index(&self.decided, index),
             ..self.clone()
         }
     }
@@ -3866,6 +3956,7 @@ pub struct ToolContent {
     /// by the same pass that built `lines`, because the highlighted render
     /// changes the span count of every code row.
     pub source: Option<BodySource>,
+    pub chips: Vec<ChildChips>,
 }
 
 /// Where one window sits in a body, and how far into that body it sits, so a
@@ -3959,6 +4050,7 @@ pub fn render_tool_content(
     let mut trace = SourceTrace::default();
     let mut output_source: Option<BodySource> = None;
     let mut output_links = LinkMap::default();
+    let mut output_chips = Vec::new();
     let drawn_script = input.map(|i| match i {
         ToolInput::Script { language, code } | ToolInput::Code { language, code } => {
             (language, code)
@@ -4117,6 +4209,7 @@ pub fn render_tool_content(
             output_spans = card.spans;
             output_source = card.source;
             output_links = card.links;
+            output_chips = card.chips;
             (card.lines, false)
         }
         Some(ToolOutput::Code(output)) => {
@@ -4126,6 +4219,7 @@ pub fn render_tool_content(
             output_spans = card.spans;
             output_source = card.source;
             output_links = card.links;
+            output_chips = card.chips;
             (card.lines, truncated)
         }
         Some(ToolOutput::Mcp(output)) => {
@@ -4196,6 +4290,13 @@ pub fn render_tool_content(
         .into_iter()
         .map(|span| span.shifted(body_start, span.child))
         .collect();
+    let chips = output_chips
+        .into_iter()
+        .map(|chips| ChildChips {
+            line: chips.line + body_start,
+            ..chips
+        })
+        .collect();
     wrapped_content(
         ToolContent {
             highlights,
@@ -4205,6 +4306,7 @@ pub fn render_tool_content(
             truncation,
             scroll_spans,
             source,
+            chips,
         },
         limits.width,
     )
@@ -4264,6 +4366,7 @@ pub(crate) fn render_mcp_content(
             truncation: card.truncated,
             scroll_spans: Vec::new(),
             source,
+            chips: Vec::new(),
         },
         limits.width,
     );
@@ -4322,6 +4425,14 @@ fn wrapped_content(content: ToolContent, width: u16) -> ToolContent {
             .map(|span| wrapped.scroll_span(span))
             .collect(),
         source: content.source.map(|source| wrapped.body(source)),
+        chips: content
+            .chips
+            .into_iter()
+            .map(|chips| ChildChips {
+                line: wrapped.row_of(chips.line),
+                ..chips
+            })
+            .collect(),
     }
 }
 
@@ -4763,6 +4874,7 @@ mod tests {
                 history_start,
             }]),
             source: None,
+            chips: Vec::new(),
         };
 
         let wrapped = wrapped_content(content, CODE_CARD_WIDTH);
@@ -5179,6 +5291,19 @@ mod tests {
     #[test]
     fn a_block_shaped_hunk_is_diffed_again() {
         assert_eq!(patch_rows(BLOCK_PATCH), INTERLEAVED, "{INTERLEAVED_MSG}");
+    }
+
+    /// A patch streamed before it ran has chunks that never say where they
+    /// land, and a made-up number would be worse than none.
+    #[test]
+    fn an_unnumbered_hunk_is_drawn_with_its_marks_alone() {
+        const UNNUMBERED_PATCH: &str = "@@ fn main\n keep\n-gone\n+added\n";
+        const UNNUMBERED_MSG: &str = "a hunk with no position is drawn without line numbers";
+        assert_eq!(
+            patch_rows(UNNUMBERED_PATCH),
+            ["  keep", "- gone", "+ added"],
+            "{UNNUMBERED_MSG}"
+        );
     }
 
     #[test]

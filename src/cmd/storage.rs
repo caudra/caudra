@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use caudra_agent::tools::ToolRegistry;
 use caudra_config::{StorageConfig, load_env_files};
-use caudra_providers::{format_hit_rate, format_tokens_u64};
+use caudra_providers::{NOT_BILLED_MARK, format_hit_rate, format_tokens_u64};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::retention::{
@@ -58,6 +58,8 @@ const DAY_FORMAT: &str = "%Y-%m-%d";
 const MONTH_FORMAT: &str = "%Y-%m";
 const USAGE_TOTAL: &str = "all recorded spend";
 const UNREPRESENTABLE_DURATION: &str = "duration does not land in the representable range";
+const UNKNOWN_FRAMES: &str = "unknown (another process was checkpointing)";
+const CHECKPOINT_SKIPPED: &str = "WAL checkpoint skipped: another process was checkpointing";
 
 /// One aggregated line of `storage usage`.
 #[derive(Serialize, Default)]
@@ -181,8 +183,13 @@ pub fn run(action: StorageAction, cli: &Cli) -> Result<()> {
                 .checkpoint(truncate)
                 .context("checkpoint session database")?;
             println!("busy: {}", result.busy);
-            println!("log_frames: {}", result.log_frames);
-            println!("checkpointed_frames: {}", result.checkpointed_frames);
+            match result.frames {
+                Some(frames) => {
+                    println!("log_frames: {}", frames.logged);
+                    println!("checkpointed_frames: {}", frames.checkpointed);
+                }
+                None => println!("log_frames: {UNKNOWN_FRAMES}"),
+            }
         }
         StorageAction::Vacuum { pages } => {
             let database = SessionDatabase::open(&state_dir).context("open session database")?;
@@ -746,17 +753,24 @@ fn render_prune(report: &PruneReport) -> String {
         );
     }
     if let Some(checkpoint) = report.checkpoint {
-        let _ = writeln!(
-            out,
-            "  checkpointed {} of {} WAL frames{}",
-            checkpoint.checkpointed_frames,
-            checkpoint.log_frames,
-            if checkpoint.busy > 0 {
-                " (readers kept the WAL busy)"
-            } else {
-                ""
+        match checkpoint.frames {
+            Some(frames) => {
+                let _ = writeln!(
+                    out,
+                    "  checkpointed {} of {} WAL frames{}",
+                    frames.checkpointed,
+                    frames.logged,
+                    if checkpoint.busy {
+                        " (readers kept the WAL busy)"
+                    } else {
+                        ""
+                    }
+                );
             }
-        );
+            None => {
+                let _ = writeln!(out, "  {CHECKPOINT_SKIPPED}");
+            }
+        }
     }
     let _ = writeln!(
         out,
@@ -866,10 +880,11 @@ fn render_usage(rows: &[UsageRow], group_by: UsageGrouping) -> String {
             format_tokens_u64(row.output),
             format_tokens_u64(row.cache_read + row.cache_creation),
             format_hit_rate(row.cache_hit_rate),
-            // One column, so a row a plan covered says so with a tilde rather
+            // One column, so a row a plan covered says so with the mark rather
             // than reporting zero next to real tokens.
             match (row.cost, row.subscription_cost) {
-                (0.0, subscription) if subscription > 0.0 => format!("~${subscription:.4}"),
+                (0.0, subscription) if subscription > 0.0 =>
+                    format!("{NOT_BILLED_MARK}${subscription:.4}"),
                 _ => format!("${:.4}", row.cost + row.subscription_cost),
             },
             row.priced_turns + row.unpriced_turns,

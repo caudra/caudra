@@ -1,10 +1,12 @@
+use std::mem;
+
 use caudra_config::decisions::FeatureMode;
 use caudra_storage::engine_decisions::{
     StoredDecisionAnchor, StoredDecisionOutcome, StoredEngineDecision,
 };
 use serde::{Serialize, Serializer};
 
-use super::{DecisionFeature, Decisions, candidate_text};
+use super::{DecisionFeature, Decisions, ScreeningVerdict, candidate_text};
 use crate::{AgentEvent, EventSender};
 
 const MAX_SUMMARY_BYTES: usize = 200;
@@ -26,6 +28,8 @@ const FALLBACK_SEPARATOR: &str = "; ";
 const COLUMN_SEPARATOR: &str = "  ";
 const ORDINAL_SUFFIXES: [&str; 4] = ["th", "st", "nd", "rd"];
 const KEPT_VERB: &str = "kept";
+/// Between what started a decision and what it did: `step started · named 2 notes`.
+const CAUSE_SEPARATOR: &str = " · ";
 const MOVED_VERB: &str = "moved";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -82,6 +86,9 @@ pub struct DecisionNote {
     /// One candidate or value per line.
     pub details: Vec<String>,
     pub anchor: NoteAnchor,
+    /// Content screening's verdict, or why it reached none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screening: Option<ScreeningVerdict>,
 }
 
 impl DecisionNote {
@@ -106,6 +113,7 @@ impl DecisionNote {
             summary,
             details,
             anchor,
+            screening: None,
         }
     }
 
@@ -125,6 +133,7 @@ impl DecisionNote {
                 NoteAnchor::History(len) => StoredDecisionAnchor::History(*len),
                 NoteAnchor::Tool(id) => StoredDecisionAnchor::Tool(id.clone()),
             },
+            screening: self.screening.map(|verdict| verdict.as_str().to_owned()),
         }
     }
 }
@@ -158,6 +167,7 @@ pub struct NoteDraft {
     pub outcome: NoteOutcome,
     pub summary: String,
     pub details: Vec<String>,
+    pub screening: Option<ScreeningVerdict>,
 }
 
 impl NoteDraft {
@@ -176,6 +186,16 @@ impl NoteDraft {
             outcome,
             summary: format!("{}{acted}", outcome.lead()),
             details,
+            screening: None,
+        }
+    }
+
+    /// Says what content screening concluded, so a reader tells a flag from
+    /// a result that could not be screened without parsing the summary.
+    pub fn screened(self, verdict: ScreeningVerdict) -> Self {
+        Self {
+            screening: Some(verdict),
+            ..self
         }
     }
 
@@ -197,14 +217,17 @@ impl NoteDraft {
     }
 
     pub fn anchored(self, anchor: NoteAnchor) -> DecisionNote {
-        DecisionNote::new(
-            self.feature,
-            self.mode,
-            self.outcome,
-            &self.summary,
-            self.details,
-            anchor,
-        )
+        DecisionNote {
+            screening: self.screening,
+            ..DecisionNote::new(
+                self.feature,
+                self.mode,
+                self.outcome,
+                &self.summary,
+                self.details,
+                anchor,
+            )
+        }
     }
 }
 
@@ -213,14 +236,29 @@ impl NoteDraft {
 pub struct NoteSink {
     event_tx: EventSender,
     anchor: NoteAnchor,
+    cause: Option<&'static str>,
 }
 
 impl NoteSink {
     pub fn new(event_tx: EventSender, anchor: NoteAnchor) -> Self {
-        Self { event_tx, anchor }
+        Self {
+            event_tx,
+            anchor,
+            cause: None,
+        }
     }
 
-    pub fn emit(&self, draft: NoteDraft) {
+    /// Names what started the decisions placed here, which leads each row's
+    /// summary and rides on each wait, for a surface that runs for more than
+    /// one reason.
+    pub fn caused(self, cause: Option<&'static str>) -> Self {
+        Self { cause, ..self }
+    }
+
+    pub fn emit(&self, mut draft: NoteDraft) {
+        if let Some(cause) = self.cause {
+            draft.summary = format!("{cause}{CAUSE_SEPARATOR}{}", draft.summary);
+        }
         self.event_tx.try_send(draft.anchored(self.anchor.clone()));
     }
 
@@ -230,22 +268,46 @@ impl NoteSink {
         let pending = decisions.enabled(&feature);
         if pending {
             self.event_tx.try_send(AgentEvent::DecisionPending(Box::new(
-                self.pending(&feature),
+                self.pending(&feature, Vec::new()),
             )));
         }
         PendingNote {
             sink: Some(self.clone()),
             feature,
             pending,
+            near_misses: Vec::new(),
         }
     }
 
-    fn pending(&self, feature: &DecisionFeature) -> PendingDecision {
+    /// Says `feature` looked at this anchor and had nothing to ask the engine,
+    /// `reason` saying why: a settle with no wait before it, so no time.
+    pub fn skipped(&self, decisions: &Decisions, feature: DecisionFeature, reason: &str) {
+        if decisions.enabled(&feature) {
+            self.event_tx.try_send(AgentEvent::DecisionSettled(Box::new(
+                self.pending(&feature, vec![reason.to_owned()]),
+            )));
+        }
+    }
+
+    fn pending(&self, feature: &DecisionFeature, details: Vec<String>) -> PendingDecision {
         PendingDecision {
             feature: feature.clone(),
             anchor: self.anchor.clone(),
+            cause: self.cause,
+            details,
+            phase: None,
         }
     }
+}
+
+/// What a wait is held up by, when it is more than the engine thinking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingPhase {
+    /// Waiting for a slot to call the engine through.
+    Queued,
+    /// A call failed in a way worth one more try.
+    Retrying,
 }
 
 /// A decision a call waits on, so its card can say so until the answer.
@@ -254,6 +316,18 @@ pub struct PendingDecision {
     #[serde(serialize_with = "feature_name")]
     pub feature: DecisionFeature,
     pub anchor: NoteAnchor,
+    /// What started it, when its feature runs for more than one reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<&'static str>,
+    /// Empty while it waits. Settled without a note, what the engine weighed
+    /// and found short of the bar, one candidate per line, or, settled without
+    /// a wait, why the engine was not asked. Never stored.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub details: Vec<String>,
+    /// What the wait is held up by. A wait heard again with another phase
+    /// replaces the one before, keeping its start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PendingPhase>,
 }
 
 /// Holds a [`PendingDecision`] open. Emitting the note settles it; dropped
@@ -263,6 +337,7 @@ pub struct PendingNote {
     sink: Option<NoteSink>,
     feature: DecisionFeature,
     pending: bool,
+    near_misses: Vec<String>,
 }
 
 impl PendingNote {
@@ -272,6 +347,24 @@ impl PendingNote {
             sink: None,
             feature,
             pending: false,
+            near_misses: Vec::new(),
+        }
+    }
+
+    /// Ends the wait without a note, saying what came closest.
+    pub fn quiet(mut self, near_misses: Vec<String>) {
+        self.near_misses = bounded_details(near_misses, MAX_NOTE_BYTES);
+    }
+
+    /// Says what the open wait is held up by now, `None` once it is only the
+    /// engine thinking again.
+    pub fn phase(&self, phase: Option<PendingPhase>) {
+        if let Some(sink) = self.sink.as_ref().filter(|_| self.pending) {
+            sink.event_tx
+                .try_send(AgentEvent::DecisionPending(Box::new(PendingDecision {
+                    phase,
+                    ..sink.pending(&self.feature, Vec::new())
+                })));
         }
     }
 
@@ -293,7 +386,7 @@ impl Drop for PendingNote {
     fn drop(&mut self) {
         if let Some(sink) = self.sink.as_ref().filter(|_| self.pending) {
             sink.event_tx.try_send(AgentEvent::DecisionSettled(Box::new(
-                sink.pending(&self.feature),
+                sink.pending(&self.feature, mem::take(&mut self.near_misses)),
             )));
         }
     }
@@ -401,8 +494,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::{
-        DecisionNote, ELLIPSIS, MAX_DETAIL_BYTES, MAX_DETAIL_LINES, MAX_NOTE_BYTES,
-        MAX_SUMMARY_BYTES, NoteAnchor, NoteDraft, NoteOutcome, NoteSink, UNASSIGNED_SEQ, placement,
+        CAUSE_SEPARATOR, DecisionNote, ELLIPSIS, MAX_DETAIL_BYTES, MAX_DETAIL_LINES,
+        MAX_NOTE_BYTES, MAX_SUMMARY_BYTES, NoteAnchor, NoteDraft, NoteOutcome, NoteSink,
+        UNASSIGNED_SEQ, placement,
     };
     use crate::decisions::{DecisionFeature, Decisions};
     use crate::{AgentEvent, Envelope, EventSender};
@@ -421,6 +515,7 @@ mod tests {
     const BASE_URL: &str = "http://127.0.0.1:1";
     const PENDING: &str = "pending";
     const SETTLED: &str = "settled";
+    const CAUSE: &str = "step started";
 
     fn note(summary: &str, details: Vec<String>) -> DecisionNote {
         DecisionNote::new(
@@ -521,6 +616,7 @@ mod tests {
                 details: vec![DETAIL.into()],
                 agent: agent.map(str::to_owned),
                 anchor: expected_anchor,
+                screening: None,
             }
         );
         assert_eq!(NoteOutcome::from(stored.outcome), note.outcome);
@@ -569,6 +665,7 @@ mod tests {
             outcome: NoteOutcome::Acted,
             summary: SUMMARY.into(),
             details: Vec::new(),
+            screening: None,
         }
     }
 
@@ -583,9 +680,39 @@ mod tests {
     }
 
     #[test]
+    fn a_quiet_answer_says_what_came_closest_as_it_settles() {
+        let (sink, decisions, events, _root) = sink_for(FeatureMode::Enforce);
+        sink.begin(&decisions, DecisionFeature::SourceCodeContext)
+            .quiet(details(1, DETAIL));
+        let settled: Vec<Vec<String>> = events
+            .try_iter()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::DecisionSettled(settled) => Some(settled.details),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settled, [details(1, DETAIL)]);
+    }
+
+    #[test]
+    fn a_skip_settles_without_a_wait_and_says_why() {
+        let (sink, decisions, events, _root) = sink_for(FeatureMode::Enforce);
+        sink.skipped(&decisions, DecisionFeature::SourceCodeContext, DETAIL);
+        let heard: Vec<(bool, Vec<String>)> = events
+            .try_iter()
+            .map(|envelope| match envelope.event {
+                AgentEvent::DecisionSettled(settled) => (true, settled.details),
+                _ => (false, Vec::new()),
+            })
+            .collect();
+        assert_eq!(heard, [(true, details(1, DETAIL))]);
+    }
+
+    #[test]
     fn a_feature_that_is_off_never_waits() {
         let (sink, decisions, events, _root) = sink_for(FeatureMode::Off);
         drop(sink.begin(&decisions, DecisionFeature::SourceCodeContext));
+        sink.skipped(&decisions, DecisionFeature::SourceCodeContext, DETAIL);
         assert!(heard(&events).is_empty());
     }
 
@@ -616,5 +743,31 @@ mod tests {
                 "anchor": expected_anchor,
             })
         );
+    }
+
+    #[test_case(None, None, SUMMARY.to_owned() ; "a_sink_without_a_cause_keeps_the_summary")]
+    #[test_case(Some(CAUSE), Some(json!(CAUSE)), format!("{CAUSE}{CAUSE_SEPARATOR}{SUMMARY}") ; "a_caused_sink_leads_with_its_cause")]
+    fn a_cause_rides_on_the_wait_and_leads_the_summary(
+        cause: Option<&'static str>,
+        serialized: Option<serde_json::Value>,
+        summary: String,
+    ) {
+        let (sink, decisions, events, _root) = sink_for(FeatureMode::Enforce);
+        sink.caused(cause)
+            .begin(&decisions, DecisionFeature::SourceCodeContext)
+            .emit(draft(DecisionFeature::SourceCodeContext));
+        let heard: Vec<(Option<serde_json::Value>, Option<String>)> = events
+            .try_iter()
+            .map(|envelope| match envelope.event {
+                AgentEvent::DecisionPending(pending) => {
+                    assert_eq!(pending.cause, cause);
+                    let event = serde_json::to_value(&*pending).unwrap();
+                    (event.get("cause").cloned(), None)
+                }
+                AgentEvent::Decision(note) => (None, Some(note.summary)),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(heard, [(serialized, None), (None, Some(summary))]);
     }
 }

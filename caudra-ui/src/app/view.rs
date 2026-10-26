@@ -83,6 +83,7 @@ impl App {
         self.admission_hits.clear();
         self.chord_hint_hit = None;
         self.update_close = None;
+        self.update_text = None;
         if self.workbench.is_open() {
             self.render_workbench(frame);
             return;
@@ -402,6 +403,7 @@ impl App {
             close,
         );
         self.update_close = Some(close);
+        self.update_text = Some(text);
     }
 
     fn render_bottom_panel(&mut self, frame: &mut Frame, layout: &ViewLayout) {
@@ -438,8 +440,19 @@ impl App {
             for &(idx, rect) in &layout.panel_windows {
                 self.float_mgr.view_panel(frame, idx, rect);
             }
-            let panel_hint = self.chord_hint(layout.input_area);
+            let panel_hint = if self.active_task_is_steerable() && !self.queue_editor_active() {
+                let (hint, hits) = input::admission_hint(
+                    layout.input_area,
+                    self.admission_hover,
+                    &input::TASK_ADMISSIONS,
+                );
+                self.admission_hits = hits;
+                Some(hint)
+            } else {
+                self.chord_hint(layout.input_area)
+            };
             if self.active_subagent_has_composer() || self.queue_editor_active() {
+                let ghost = self.composer_palette_ghost();
                 self.subagent_input_box.view(
                     frame,
                     layout.input_area,
@@ -456,8 +469,9 @@ impl App {
                     self.separator_style(),
                     self.composer_holds_keys(),
                     panel_hint,
+                    ghost.as_deref(),
                 );
-                self.command_palette.view(frame, layout.input_area);
+                self.view_composer_palette(frame, layout.input_area);
                 self.mention_popup.view(frame, layout.input_area);
                 self.commit_popup.view(frame, layout.input_area);
             } else {
@@ -509,13 +523,18 @@ impl App {
                 Placeholder::Blank
             };
             let panel_hint = if defers && !self.queue_editor_active() {
-                let (hint, hits) = input::admission_hint(layout.input_area, self.admission_hover);
+                let (hint, hits) = input::admission_hint(
+                    layout.input_area,
+                    self.admission_hover,
+                    &input::MAIN_ADMISSIONS,
+                );
                 self.admission_hits = hits;
                 Some(hint)
             } else {
                 self.chord_hint(layout.input_area)
                     .or_else(|| self.lua_hint_line())
             };
+            let ghost = self.composer_palette_ghost();
             self.input_box.view(
                 frame,
                 layout.input_area,
@@ -523,10 +542,26 @@ impl App {
                 self.separator_style(),
                 self.composer_holds_keys(),
                 panel_hint,
+                ghost.as_deref(),
             );
-            self.command_palette.view(frame, layout.input_area);
+            self.view_composer_palette(frame, layout.input_area);
             self.mention_popup.view(frame, layout.input_area);
             self.commit_popup.view(frame, layout.input_area);
+        }
+    }
+
+    /// The command modal draws the palette itself while it is open, since
+    /// its argument prompt is what the palette follows then.
+    fn composer_palette_ghost(&self) -> Option<String> {
+        match self.command_modal.is_open() {
+            true => None,
+            false => self.command_palette.ghost(),
+        }
+    }
+
+    fn view_composer_palette(&mut self, frame: &mut Frame, input_area: Rect) {
+        if !self.command_modal.is_open() {
+            self.command_palette.view(frame, input_area);
         }
     }
 
@@ -571,7 +606,12 @@ impl App {
             };
         }
 
-        render_if_open!(self.command_modal);
+        if self.command_modal.is_open() {
+            overlay_rect = self
+                .command_modal
+                .view(frame, full, &mut self.command_palette);
+            topic = self.command_modal.docs_topic();
+        }
         render_if_open!(self.rewind_picker);
         render_if_open!(self.message_actions);
         render_if_open!(self.queue_actions);
@@ -609,6 +649,7 @@ impl App {
         render_if_open!(self.sandbox_manager);
         if !self.question_form.is_open() {
             render_if_open!(self.mode_submission);
+            render_if_open!(self.update_prompt);
         }
 
         Topmost {

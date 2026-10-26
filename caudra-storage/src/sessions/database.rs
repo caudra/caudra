@@ -17,6 +17,7 @@
 //! transaction as the structured delete because SQLite cannot atomically remove
 //! those files.
 
+use std::array;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, c_int};
@@ -49,7 +50,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tempfile::NamedTempFile;
-use tracing::warn;
+use tracing::{field, warn};
 
 #[path = "source_code_rename.rs"]
 mod source_code_rename;
@@ -58,7 +59,7 @@ pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
 use super::change_stores::{ChangeStores, registered_change_stores, release_everywhere};
 use super::lease::{SessionLease, held_server, held_sessions};
-use super::progress::{MIGRATION, MigrationEvent, PRUNE, PruneEvent};
+use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
     ProjectUsageRelocation, SESSION_VERSION, Session, SessionError, SessionListing,
     SessionLocation, SessionMeta, SessionRelocation, SessionRelocationResult, SessionSummary,
@@ -86,14 +87,14 @@ use crate::workflow_scratch::{remove_session as remove_scratch_session, session_
 use crate::workspace_binding::StoredWorkspaceBinding;
 use crate::{
     StateClass, StateDir, StorageError, existing_state_lock, lock_session_artifacts,
-    lock_session_artifacts_within, shared_existing_state_lock, shared_state_lock,
+    lock_session_artifacts_within, paths, shared_existing_state_lock, shared_state_lock,
     sync_parent_dir_durable, try_exclusive_existing_state_lock,
 };
 
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 37;
+const SCHEMA_VERSION: i64 = 40;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -102,6 +103,12 @@ const BACKUP_PAGES_PER_STEP: c_int = 1024;
 const INCREMENTAL_AUTO_VACUUM: i64 = 2;
 const PAGE_SIZE: i64 = 4096;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// A write that waited for, or held, the lock this long is logged with its
+/// pid, so a shared log names who kept other processes' saves waiting.
+const SLOW_WRITE_THRESHOLD: Duration = Duration::from_secs(1);
+const SAVE_FULL_OPERATION: &str = "session full save";
+const SAVE_DELTA_OPERATION: &str = "session delta save";
+const RECREATE_OPERATION: &str = "session recreate";
 const RUNTIME_CONTENTION_BUDGET: Duration = Duration::from_secs(30);
 const RUNTIME_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 const RUNTIME_MAX_BACKOFF: Duration = Duration::from_millis(100);
@@ -143,7 +150,11 @@ const PAYLOAD_DECOMPRESSION_FAILED: &str = "payload could not be decompressed";
 const PAYLOAD_PROGRESS_INTERVAL: u64 = 512;
 /// Pages between progress reports while a freelist is being reclaimed.
 const RECLAIM_PROGRESS_INTERVAL: u64 = 1024;
+const COMMIT_PHASE: &str = "committing";
 const WAL_JOURNAL_MODE: &str = "wal";
+/// What `wal_checkpoint` reports for both frame counts when it could not read
+/// the WAL, as when another connection holds the checkpoint lock.
+const UNKNOWN_WAL_FRAMES: i64 = -1;
 /// Rows one decode worker must have before a second one is worth starting.
 const PARALLEL_DECODE_MIN_ROWS: usize = 256;
 const DECODE_WORKER_PANICKED: &str = "a payload decode worker panicked";
@@ -186,8 +197,11 @@ const NAMED_HOLDERS: &str = "close these open sessions and start again:";
 const STOP_SERVER: &str = "stop the Caudra server";
 const START_AGAIN: &str = "and start again";
 const UNKNOWN_SESSION_TITLE: &str = "<untitled>";
+const UNKNOWN_PROJECT: &str = "-";
+const HOME_TILDE: &str = "~";
 const PID_HEADER: &str = "PID";
 const SESSION_HEADER: &str = "SESSION";
+const PROJECT_HEADER: &str = "PROJECT";
 const TITLE_HEADER: &str = "TITLE";
 const UNKNOWN_PID: &str = "-";
 const COLUMN_GAP: &str = "  ";
@@ -906,12 +920,27 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 35,
         to: 36,
-        sql: crate::shell_runs::TABLE,
+        sql: crate::shell_runs::TABLE_V1,
     },
     Migration {
         from: 36,
         to: 37,
         sql: crate::automation::BUNDLED_SCOPE_MIGRATION,
+    },
+    Migration {
+        from: 37,
+        to: 38,
+        sql: crate::shell_runs::DROP_V1,
+    },
+    Migration {
+        from: 38,
+        to: 39,
+        sql: crate::background::TRANSCRIPTS,
+    },
+    Migration {
+        from: 39,
+        to: 40,
+        sql: crate::engine_decisions::SCREENING_COLUMN,
     },
 ];
 
@@ -1191,7 +1220,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1210,7 +1239,9 @@ fn full_schema() -> String {
         crate::token_calibration::TABLE,
         crate::learning::TABLES,
         crate::learning::TRANSCRIPTS,
-        crate::shell_runs::TABLE
+        crate::shell_runs::TABLE,
+        crate::background::TRANSCRIPTS,
+        crate::engine_decisions::SCREENING_COLUMN
     )
 }
 
@@ -1434,9 +1465,16 @@ pub struct TrimReport {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CheckpointResult {
-    pub busy: u64,
-    pub log_frames: u64,
-    pub checkpointed_frames: u64,
+    pub busy: bool,
+    /// `None` when another connection held the checkpoint lock, or no WAL was
+    /// open, so SQLite could not read the log.
+    pub frames: Option<WalFrames>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WalFrames {
+    pub logged: u64,
+    pub checkpointed: u64,
 }
 
 /// Why a cleanup job may run. `Stale` means the session was written after
@@ -1502,6 +1540,51 @@ struct RootRow {
     workspace_project: String,
     workspace_cursor: String,
     workspace_cursor_label: Option<String>,
+}
+
+/// How long a write waited for `BEGIN IMMEDIATE` and then held the lock,
+/// logged on drop when either reaches [`SLOW_WRITE_THRESHOLD`].
+pub(crate) struct WriteTiming {
+    operation: &'static str,
+    session_id: Option<CaudraId>,
+    started: Instant,
+    acquired: Option<Instant>,
+}
+
+impl WriteTiming {
+    pub(crate) fn start(operation: &'static str, session_id: Option<CaudraId>) -> Self {
+        Self {
+            operation,
+            session_id,
+            started: Instant::now(),
+            acquired: None,
+        }
+    }
+
+    pub(crate) fn acquired(&mut self) {
+        self.acquired = Some(Instant::now());
+    }
+}
+
+impl Drop for WriteTiming {
+    fn drop(&mut self) {
+        let finished = Instant::now();
+        let acquired = self.acquired.unwrap_or(finished);
+        let wait = acquired.duration_since(self.started);
+        let hold = finished.duration_since(acquired);
+        if wait.max(hold) < SLOW_WRITE_THRESHOLD {
+            return;
+        }
+        warn!(
+            operation = self.operation,
+            session_id = self.session_id.as_ref().map(field::display),
+            wait_ms = wait.as_millis(),
+            hold_ms = hold.as_millis(),
+            acquired = self.acquired.is_some(),
+            pid = std::process::id(),
+            "slow session database write"
+        );
+    }
 }
 
 pub struct RuntimeRetry<'a> {
@@ -1658,9 +1741,11 @@ impl SessionDatabase {
         mut write: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
     ) -> Result<T, SessionError> {
         self.connection.busy_timeout(Duration::ZERO)?;
+        let mut timing = WriteTiming::start(operation, None);
         retry.run(operation, || {
             let transaction =
                 Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+            timing.acquired();
             let result = (|| {
                 let value = write(&transaction)?;
                 retry.check(operation)?;
@@ -2183,7 +2268,7 @@ impl SessionDatabase {
         let workflow = workflow_totals(&self.connection)?;
         let automation = automation_totals(&self.connection)?;
         let (background_invocation_count, background_bytes) = self.connection.query_row(
-            "SELECT count(*), coalesce(sum(bytes), 0) + (SELECT coalesce(sum(length(event_id)), 0) FROM background_receipts) + (SELECT coalesce(sum(byte_count + length(CAST(invocation_id AS BLOB)) + length(CAST(task_id AS BLOB))), 0) FROM job_owner_checkpoints) FROM background_tasks",
+            "SELECT count(*), coalesce(sum(bytes), 0) + (SELECT coalesce(sum(length(event_id)), 0) FROM background_receipts) + (SELECT coalesce(sum(byte_count + length(CAST(invocation_id AS BLOB)) + length(CAST(task_id AS BLOB))), 0) FROM job_owner_checkpoints) + (SELECT coalesce(sum(byte_count), 0) FROM background_transcripts) FROM background_tasks",
             [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
@@ -2966,9 +3051,11 @@ impl SessionDatabase {
         // closes the gap between its tombstone check and deletion so a new
         // canonical generation cannot commit until old cleanup has finished.
         let _artifact_lock = lock_session_artifacts(&self.state_dir)?;
+        let mut timing = WriteTiming::start(RECREATE_OPERATION, Some(session.id));
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        timing.acquired();
         match root_on(&transaction, session.id) {
             Ok(_) => return Err(SessionError::AlreadyExists { id: session.id }),
             Err(SessionError::Storage(StorageError::NotFound(_))) => {}
@@ -3596,6 +3683,7 @@ impl SessionDatabase {
             "SELECT payload FROM tool_outputs WHERE session_id = ?1",
             "SELECT payload FROM subagent_history_items WHERE session_id = ?1",
             "SELECT payload FROM job_owner_checkpoints WHERE session_id = ?1",
+            "SELECT payload FROM background_transcripts WHERE session_id = ?1",
         ] {
             let mut statement = transaction.prepare(sql)?;
             let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
@@ -3774,9 +3862,11 @@ impl SessionDatabase {
             .map(|expected| self.prepare_archive(session.id, session.messages.len(), expected))
             .transpose()?
             .flatten();
+        let mut timing = WriteTiming::start(SAVE_FULL_OPERATION, Some(session.id));
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        timing.acquired();
         let previous_root_bytes = serialized.root.bytes();
         serialized
             .root
@@ -3824,6 +3914,7 @@ impl SessionDatabase {
             )?;
         }
         transaction.commit()?;
+        drop(timing);
         if let Some(mut archive) = archive {
             archive.cleanup_on_drop = false;
             if let Err(error) =
@@ -3893,9 +3984,11 @@ impl SessionDatabase {
                 .flat_map(|(_, _, values)| values)
                 .map(String::len)
                 .sum::<usize>();
+        let mut timing = WriteTiming::start(SAVE_DELTA_OPERATION, Some(session.id));
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        timing.acquired();
         root.fence_permissions(&transaction, session.id)?;
         let logical_bytes = cursor
             .logical_bytes
@@ -3938,6 +4031,7 @@ impl SessionDatabase {
         }
         replace_auxiliary(&transaction, session)?;
         transaction.commit()?;
+        drop(timing);
         let write_version = cursor.write_version + 1;
         session
             .base_write_version
@@ -5267,47 +5361,62 @@ fn describe_migration_holders(state_dir: &StateDir, path: &Path) -> String {
     if held.is_empty() {
         return NO_NAMED_HOLDERS.to_owned();
     }
-    let titles = session_titles(path);
-    let rows: Vec<[String; 3]> = held
+    let mut names = session_names(path);
+    let home = paths::home();
+    let rows: Vec<[String; 4]> = held
         .into_iter()
         .map(|session| {
-            [
-                session
-                    .pid
-                    .map_or_else(|| UNKNOWN_PID.to_owned(), |pid| pid.to_string()),
-                session.id.to_string(),
-                titles
-                    .get(&session.id)
-                    .map_or(UNKNOWN_SESSION_TITLE, String::as_str)
-                    .to_owned(),
-            ]
+            let pid = session
+                .pid
+                .map_or_else(|| UNKNOWN_PID.to_owned(), |pid| pid.to_string());
+            let (project, title) = match names.remove(&session.id) {
+                Some(SessionNames { title, cwd }) => (home_relative(cwd, home.as_deref()), title),
+                None => (UNKNOWN_PROJECT.to_owned(), UNKNOWN_SESSION_TITLE.to_owned()),
+            };
+            [pid, session.id.to_string(), project, title]
         })
         .collect();
     holder_table(&rows)
 }
 
-/// [`NAMED_HOLDERS`] over a table of PID, session and title, one row per
-/// held session. The title comes last and unpadded, so no line ends in
+/// [`NAMED_HOLDERS`] over a table of PID, session, project and title, one row
+/// per held session. The title comes last and unpadded, so no line ends in
 /// spaces.
-fn holder_table(rows: &[[String; 3]]) -> String {
-    let width = |column: usize, header: &str| {
+fn holder_table(rows: &[[String; 4]]) -> String {
+    let headers = [PID_HEADER, SESSION_HEADER, PROJECT_HEADER, TITLE_HEADER];
+    let widths: [usize; 3] = array::from_fn(|column| {
         rows.iter()
             .map(|row| row[column].len())
-            .fold(header.len(), usize::max)
-    };
-    let (pid_width, session_width) = (width(0, PID_HEADER), width(1, SESSION_HEADER));
-    let line = |pid: &str, session: &str, title: &str| {
-        let line = format!(
-            "\n{TABLE_INDENT}{pid:<pid_width$}{COLUMN_GAP}{session:<session_width$}{COLUMN_GAP}{title}"
-        );
+            .fold(headers[column].len(), usize::max)
+    });
+    let line = |cells: [&str; 4]| {
+        let mut line = String::from("\n");
+        line.push_str(TABLE_INDENT);
+        for (cell, width) in cells.iter().zip(widths) {
+            line.push_str(&format!("{cell:<width$}{COLUMN_GAP}"));
+        }
+        line.push_str(cells[3]);
         line.trim_end().to_owned()
     };
     let mut table = String::from(NAMED_HOLDERS);
-    table.push_str(&line(PID_HEADER, SESSION_HEADER, TITLE_HEADER));
-    for [pid, session, title] in rows {
-        table.push_str(&line(pid, session, title));
+    table.push_str(&line(headers));
+    for row in rows {
+        table.push_str(&line(row.each_ref().map(String::as_str)));
     }
     table
+}
+
+/// `cwd` with the home directory spelled `~`, the way a user names a project
+/// they have open in a terminal.
+fn home_relative(cwd: String, home: Option<&Path>) -> String {
+    let Some(rest) = home.and_then(|home| Path::new(&cwd).strip_prefix(home).ok()) else {
+        return cwd;
+    };
+    if rest.as_os_str().is_empty() {
+        HOME_TILDE.to_owned()
+    } else {
+        format!("{HOME_TILDE}{MAIN_SEPARATOR}{}", rest.display())
+    }
 }
 
 /// [`describe_migration_holders`] for whatever holds the instance lock on the
@@ -5336,13 +5445,21 @@ pub fn describe_open_sessions(state_dir: &StateDir) -> String {
 /// The title of every session in the persistent database of `state_dir`,
 /// read-only and best effort, for naming the sessions that hold a lock.
 pub fn persistent_session_titles(state_dir: &StateDir) -> HashMap<CaudraId, String> {
-    session_titles(&state_dir.persistent_path().join(SESSIONS_DB_FILE))
+    session_names(&state_dir.persistent_path().join(SESSIONS_DB_FILE))
+        .into_iter()
+        .map(|(id, names)| (id, names.title))
+        .collect()
 }
 
-/// Reads titles straight from the old schema. Every version of `sessions` has
-/// carried `id` and `title`, so this works without the migration that is being
-/// blocked, and a failure to read simply leaves the ids unadorned.
-fn session_titles(path: &Path) -> HashMap<CaudraId, String> {
+struct SessionNames {
+    title: String,
+    cwd: String,
+}
+
+/// Reads names straight from the old schema. Every version of `sessions` has
+/// carried `id`, `title` and `cwd`, so this works without the migration that is
+/// being blocked, and a failure to read simply leaves the ids unadorned.
+fn session_names(path: &Path) -> HashMap<CaudraId, SessionNames> {
     let Ok(connection) = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -5351,18 +5468,23 @@ fn session_titles(path: &Path) -> HashMap<CaudraId, String> {
     ) else {
         return HashMap::new();
     };
-    let Ok(mut statement) = connection.prepare("SELECT id, title FROM sessions") else {
+    let Ok(mut statement) = connection.prepare("SELECT id, title, cwd FROM sessions") else {
         return HashMap::new();
     };
     let Ok(rows) = statement.query_map([], |row| {
-        Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
+        Ok((
+            row.get::<_, Vec<u8>>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
     }) else {
         return HashMap::new();
     };
     rows.flatten()
-        .filter_map(|(id, title)| {
+        .filter_map(|(id, title, cwd)| {
             let id = id_from_bytes(&id, "session id").ok()?;
-            Some((id, truncate_title(title)))
+            let title = truncate_title(title);
+            Some((id, SessionNames { title, cwd }))
         })
         .collect()
 }
@@ -5420,17 +5542,24 @@ fn checkpoint_on(
     // because long readers, not the size setting, determine active WAL size.
     let mode = if truncate { "TRUNCATE" } else { "PASSIVE" };
     let sql = format!("PRAGMA wal_checkpoint({mode})");
-    let (busy, log_frames, checkpointed_frames) = connection.query_row(&sql, [], |row| {
+    let (busy, logged, checkpointed) = connection.query_row(&sql, [], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, i64>(1)?,
             row.get::<_, i64>(2)?,
         ))
     })?;
+    let frames = if (logged, checkpointed) == (UNKNOWN_WAL_FRAMES, UNKNOWN_WAL_FRAMES) {
+        None
+    } else {
+        Some(WalFrames {
+            logged: from_i64(logged, "checkpoint log frames")?,
+            checkpointed: from_i64(checkpointed, "checkpoint completed frames")?,
+        })
+    };
     Ok(CheckpointResult {
-        busy: from_i64(busy, "checkpoint busy")?,
-        log_frames: from_i64(log_frames, "checkpoint log frames")?,
-        checkpointed_frames: from_i64(checkpointed_frames, "checkpoint completed frames")?,
+        busy: from_i64(busy, "checkpoint busy")? != 0,
+        frames,
     })
 }
 
@@ -5468,6 +5597,9 @@ fn reclaim_migration_freelist(connection: &Connection) -> Result<u64, SessionErr
     // not in WAL mode wal_checkpoint reports -1 frames rather than failing.
     let journal: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if journal.eq_ignore_ascii_case(WAL_JOURNAL_MODE) {
+        MIGRATION.report(MigrationEvent::Phase {
+            label: CHECKPOINT_PHASE,
+        });
         checkpoint_on(connection, true)?;
     }
     let freelist = pragma_u64(connection, "freelist_count")?;
@@ -5523,9 +5655,18 @@ fn migrate_to_current(
             transaction.execute_batch(crate::account_switches::TABLE)?;
         }
         if step.to == 36 {
+            crate::shell_runs::retire(&transaction)?;
+        }
+        if step.to == 38 {
             crate::shell_runs::migrate(&transaction)?;
         }
+        if step.to == 39 {
+            crate::background::move_transcripts(&transaction)?;
+        }
         transaction.pragma_update(None, "user_version", step.to)?;
+        MIGRATION.report(MigrationEvent::Phase {
+            label: COMMIT_PHASE,
+        });
         transaction.commit()?;
         current = step.to;
     }
@@ -6917,6 +7058,10 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::fs::{self, TryLockError};
     use std::iter;
+    #[cfg(target_os = "linux")]
+    use std::mem;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
     #[cfg(target_os = "linux")]
@@ -6968,6 +7113,9 @@ mod tests {
     const LOCK_PATH_ALIAS: &str = "lock-path-alias";
     #[cfg(target_os = "linux")]
     const POSIX_LOCK: &str = "POSIX";
+    /// SQLite's `WALINDEX_LOCK_OFFSET` (120) plus `WAL_CKPT_LOCK` (1).
+    #[cfg(target_os = "linux")]
+    const WAL_CHECKPOINT_LOCK_BYTE: libc::off_t = 121;
     const REMOTE_CWD: &str = ".";
     const MISSING_LEGACY_CWD: &str = "/definitely/missing/legacy/project";
     const MODEL: &str = "test/model";
@@ -7082,11 +7230,30 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    /// Drops what schema 40 added. Every downgrade below 40 runs it first.
+    macro_rules! screening_downgrade {
+        () => {
+            "ALTER TABLE engine_decisions DROP COLUMN screening;"
+        };
+    }
+    const SCREENING_DOWNGRADE: &str = screening_downgrade!();
+    const SCREENING_PREVIOUS_SCHEMA: i64 = 39;
+    /// Drops what schema 39 added. Every downgrade below 39 runs it first.
+    macro_rules! background_transcripts_downgrade {
+        () => {
+            concat!(screening_downgrade!(), "DROP TABLE background_transcripts;")
+        };
+    }
+    const BACKGROUND_TRANSCRIPTS_DOWNGRADE: &str = background_transcripts_downgrade!();
+    const BACKGROUND_TRANSCRIPTS_PREVIOUS_SCHEMA: i64 = 38;
     /// Puts the bindings back as schema 36 had them, before bundled scripts.
     /// Every downgrade below 37 runs it first.
     macro_rules! bundled_scope_downgrade {
         () => {
-            crate::automation::rebuild_bindings!(v36, "automation_bindings_v37")
+            concat!(
+                background_transcripts_downgrade!(),
+                crate::automation::rebuild_bindings!(v36, "automation_bindings_v37")
+            )
         };
     }
     const BUNDLED_SCOPE_DOWNGRADE: &str = bundled_scope_downgrade!();
@@ -7176,6 +7343,10 @@ mod tests {
         shell_durations_tables!()
     );
     const SHELL_RUNS_PREVIOUS_SCHEMA: i64 = 35;
+    const SHELL_READINGS_PREVIOUS_SCHEMA: i64 = 37;
+    const FEATURE_HASHES: &[u8] = &[0; 8];
+    const MIGRATION_DROPS_FEATURE_ROWS: &str =
+        "feature hashes cannot become readings, so schema 38 must drop every old row";
     const RETIRED_FEATURE: &str = "shell_duration";
     const KEPT_FEATURE: &str = "permission";
     /// The ledger as schema 30 left it, keyed without the account.
@@ -7928,6 +8099,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 workdir: CWD.into(),
                 timeout_ms: SHELL_TIMEOUT_MS,
                 mode: "build".into(),
+                eta: None,
             }),
             owner,
             created_at: 1,
@@ -7944,7 +8116,6 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             request: json!({}),
             outcome: Some(json!({"success": true})),
             output_ref: None,
-            history: Value::Null,
             spec: Value::Null,
             events: vec![TaskEvent {
                 sequence: 2,
@@ -7954,6 +8125,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 terminal: true,
                 accepted: false,
                 suppressed: false,
+                wait_nudge: false,
             }],
         }
     }
@@ -11694,6 +11866,51 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(posix_locks(&files).is_empty());
     }
 
+    /// Takes the WAL checkpoint lock the way another process's checkpoint
+    /// holds it. An OFD lock conflicts with SQLite's own POSIX locks even in
+    /// this process. Dropping the file releases it.
+    #[cfg(target_os = "linux")]
+    fn hold_checkpoint_lock(database: &Path) -> File {
+        let shm = File::options()
+            .read(true)
+            .write(true)
+            .open(database_sidecar(database, SHM_SUFFIX))
+            .unwrap();
+        // SAFETY: `flock` is plain old data, so all zeroes is a valid value.
+        let mut lock: libc::flock = unsafe { mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        lock.l_whence = libc::SEEK_SET as libc::c_short;
+        lock.l_start = WAL_CHECKPOINT_LOCK_BYTE;
+        lock.l_len = 1;
+        // SAFETY: the descriptor is open for the call and `lock` outlives it.
+        let status = unsafe { libc::fcntl(shm.as_raw_fd(), libc::F_OFD_SETLK, &lock) };
+        assert_eq!(status, 0, "{}", io::Error::last_os_error());
+        shm
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(false; "passive")]
+    #[test_case(true; "truncate")]
+    fn checkpoint_reports_busy_while_another_connection_checkpoints(truncate: bool) {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open_state(&state_dir).unwrap();
+        database.save(&TestSession::new(MODEL, CWD), None).unwrap();
+
+        let held = hold_checkpoint_lock(&database.path());
+        assert_eq!(
+            database.checkpoint(truncate).unwrap(),
+            CheckpointResult {
+                busy: true,
+                frames: None,
+            }
+        );
+
+        drop(held);
+        let released = database.checkpoint(truncate).unwrap();
+        assert!(!released.busy);
+        assert!(released.frames.is_some());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn opening_another_connection_keeps_the_locks_of_live_ones() {
@@ -12338,6 +12555,38 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn engine_decisions_from_schema_thirty_nine_load_without_a_screening() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCREENING_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO engine_decisions (session_id, seq, at, feature, mode, outcome, \
+                 summary, details, tool_use_id) \
+                 VALUES (?1, 1, 0, 'content_screening', 'enforce', 'acted', '', '[]', 'call')",
+                [session.id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCREENING_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        let rows = migrated.load_engine_decisions(session.id).unwrap();
+        assert_eq!(rows.len(), 1, "{MIGRATION_KEEPS_DECISIONS}");
+        assert_eq!(rows[0].screening, None);
+    }
+
+    #[test]
     fn purpose_usage_migrates_from_schema_twenty_five_keeping_sessions() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
@@ -12633,7 +12882,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
         connection
             .execute(
-                "INSERT INTO engine_decisions VALUES (?1, 1, 0, 'code_context', 'enforce', 'acted', '', '{}', NULL, 'call', NULL)",
+                "INSERT INTO engine_decisions (session_id, seq, at, feature, mode, outcome, summary, details, agent, tool_use_id, history_len) \
+                 VALUES (?1, 1, 0, 'code_context', 'enforce', 'acted', '', '{}', NULL, 'call', NULL)",
                 params![id],
             )
             .unwrap();
@@ -12884,6 +13134,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(LEARNING_DOWNGRADE, LEARNING_PREVIOUS_SCHEMA; "learning_from_thirty_three")]
     #[test_case(LEARNING_TRANSCRIPTS_DOWNGRADE, LEARNING_TRANSCRIPTS_PREVIOUS_SCHEMA; "learning_transcripts_from_thirty_four")]
     #[test_case(SHELL_RUNS_DOWNGRADE, SHELL_RUNS_PREVIOUS_SCHEMA; "shell_runs_from_thirty_five")]
+    #[test_case(BACKGROUND_TRANSCRIPTS_DOWNGRADE, BACKGROUND_TRANSCRIPTS_PREVIOUS_SCHEMA; "background_transcripts_from_thirty_eight")]
+    #[test_case(SCREENING_DOWNGRADE, SCREENING_PREVIOUS_SCHEMA; "screening_from_thirty_nine")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -12942,6 +13194,53 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(features, [KEPT_FEATURE]);
+    }
+
+    #[test]
+    fn shell_readings_step_replaces_feature_rows() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .execute_batch(BACKGROUND_TRANSCRIPTS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute_batch(crate::shell_runs::DROP_V1)
+            .unwrap();
+        database
+            .connection
+            .execute_batch(crate::shell_runs::TABLE_V1)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO shell_runs (recorded_at, features, elapsed_ms, outcome) \
+                 VALUES (0, ?1, 0, 0)",
+                [FEATURE_HASHES],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SHELL_READINGS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: i64 = migrated
+            .connection
+            .query_row("SELECT count(*) FROM shell_runs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 0, "{MIGRATION_DROPS_FEATURE_ROWS}");
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
     }
 
     #[test]
@@ -13141,6 +13440,48 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(!archived);
         assert_eq!(sequence, 9);
         assert_eq!(database.background_watermarks(session.id).unwrap(), (3, 9));
+    }
+
+    #[test_case(json!([{"role": "user", "content": "x"}]), true; "transcript")]
+    #[test_case(Value::Null, false; "null_history")]
+    fn schema_thirty_eight_moves_inline_history_beside_its_record(history: Value, moved: bool) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(BACKGROUND_TRANSCRIPTS_DOWNGRADE)
+            .unwrap();
+        let record = checkpoint_shell_record(JobOwner::Main);
+        let mut legacy = serde_json::to_value(&record).unwrap();
+        legacy["history"] = history.clone();
+        let legacy = legacy.to_string();
+        database.connection.execute("INSERT INTO background_tasks(session_id, invocation_id, payload, bytes) VALUES (?1, ?2, ?3, ?4)", params![session.id.as_bytes().as_slice(), record.invocation_id, legacy, legacy.len() as i64]).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", BACKGROUND_TRANSCRIPTS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let database = SessionDatabase::open(&state).unwrap();
+
+        let (stored, bytes): (String, i64) = database
+            .connection
+            .query_row(
+                "SELECT payload, bytes FROM background_tasks WHERE invocation_id = ?1",
+                [&record.invocation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, serde_json::to_string(&record).unwrap());
+        assert_eq!(bytes, stored.len() as i64);
+        assert_eq!(
+            database
+                .background_transcript(session.id, &record.invocation_id)
+                .unwrap(),
+            moved.then(|| history.to_string())
+        );
     }
 
     #[test]
@@ -13743,6 +14084,8 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::engine_decisions::SCREENING_COLUMN, "")
+                    .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -13858,6 +14201,8 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(crate::engine_decisions::SCREENING_COLUMN, "")
+                    .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -14283,7 +14628,7 @@ CREATE TABLE subagents (
         let header: Vec<&str> = lines.next().unwrap().split_whitespace().collect();
         assert_eq!(
             header,
-            [PID_HEADER, SESSION_HEADER, TITLE_HEADER],
+            [PID_HEADER, SESSION_HEADER, PROJECT_HEADER, TITLE_HEADER],
             "{holders}"
         );
         #[cfg(unix)]
@@ -14292,36 +14637,36 @@ CREATE TABLE subagents (
                 .next()
                 .unwrap()
                 .split_whitespace()
-                .take(2)
+                .take(3)
                 .collect::<Vec<_>>(),
-            [process::id().to_string(), id.to_string()],
+            [process::id().to_string(), id.to_string(), CWD.to_owned()],
             "{BLOCKED_NAMES_SESSIONS}: {holders}"
         );
     }
 
     const HOLDER_TABLE_MIXED: &str = "close these open sessions and start again:\n  \
-        PID    SESSION                 TITLE\n  \
-        48213  CgBUSiTqJofeMJp54oyev   Tango reply request\n  \
-        -      3vQp9uWmXkT7cZbN1aLdFe  <untitled>";
+        PID    SESSION                 PROJECT             TITLE\n  \
+        48213  CgBUSiTqJofeMJp54oyev   ~/workspace/caudra  Tango reply request\n  \
+        -      3vQp9uWmXkT7cZbN1aLdFe  -                   <untitled>";
     const HOLDER_TABLE_EMPTY_TITLE: &str = "close these open sessions and start again:\n  \
-        PID  SESSION                TITLE\n  \
-        7    CgBUSiTqJofeMJp54oyev";
+        PID  SESSION                PROJECT                  TITLE\n  \
+        7    CgBUSiTqJofeMJp54oyev  /srv/a-much-longer-path";
 
     #[test_case(
         &[
-            ["48213", "CgBUSiTqJofeMJp54oyev", "Tango reply request"],
-            [UNKNOWN_PID, "3vQp9uWmXkT7cZbN1aLdFe", UNKNOWN_SESSION_TITLE],
+            ["48213", "CgBUSiTqJofeMJp54oyev", "~/workspace/caudra", "Tango reply request"],
+            [UNKNOWN_PID, "3vQp9uWmXkT7cZbN1aLdFe", UNKNOWN_PROJECT, UNKNOWN_SESSION_TITLE],
         ],
         HOLDER_TABLE_MIXED ;
         "known_and_unknown_pids"
     )]
     #[test_case(
-        &[["7", "CgBUSiTqJofeMJp54oyev", ""]],
+        &[["7", "CgBUSiTqJofeMJp54oyev", "/srv/a-much-longer-path", ""]],
         HOLDER_TABLE_EMPTY_TITLE ;
         "empty_title_leaves_no_trailing_space"
     )]
-    fn holder_table_aligns_pid_and_session_columns(rows: &[[&str; 3]], expected: &str) {
-        let rows: Vec<[String; 3]> = rows.iter().map(|row| row.map(str::to_owned)).collect();
+    fn holder_table_aligns_every_column_but_the_title(rows: &[[&str; 4]], expected: &str) {
+        let rows: Vec<[String; 4]> = rows.iter().map(|row| row.map(str::to_owned)).collect();
 
         let table = holder_table(&rows);
 
@@ -14339,6 +14684,23 @@ CREATE TABLE subagents (
             describe_open_sessions(&state_dir),
             format!("{STOP_SERVER} (PID {}) {START_AGAIN}", process::id())
         );
+    }
+
+    #[cfg(unix)]
+    const HOME: &str = "/home/someone";
+
+    #[test_case("/home/someone/workspace/caudra", Some(HOME), "~/workspace/caudra" ; "inside_home")]
+    #[test_case("/home/someone", Some(HOME), "~" ; "home_itself")]
+    #[test_case("/home/someone-else/caudra", Some(HOME), "/home/someone-else/caudra" ; "sibling_sharing_a_prefix")]
+    #[test_case("/srv/caudra", Some(HOME), "/srv/caudra" ; "outside_home")]
+    #[test_case("/home/someone/caudra", None, "/home/someone/caudra" ; "no_home")]
+    #[cfg(unix)]
+    fn home_relative_spells_the_home_directory_as_a_tilde(
+        cwd: &str,
+        home: Option<&str>,
+        expected: &str,
+    ) {
+        assert_eq!(home_relative(cwd.to_owned(), home.map(Path::new)), expected);
     }
 
     fn schema_objects(database: &SessionDatabase) -> Vec<(String, String, Option<String>)> {

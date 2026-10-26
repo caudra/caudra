@@ -28,7 +28,6 @@ use caudra_providers::{
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
 use super::commit_preamble;
 use super::compaction;
-use super::favorites;
 use super::goal::{
     EvaluationDraft, Evaluator, GOAL_EVALUATOR_ROLE, GoalApply, GoalHandle, GoalSnapshot,
     GoalStatus, GoalVerdict, ResolvedEvaluator, continuation_message, is_unrecoverable,
@@ -36,13 +35,14 @@ use super::goal::{
 };
 use super::goal_progress::{GoalPace, GoalTurn, Judgement, MAX_GOAL_WAITS, turn_fingerprint};
 use super::history::{
-    CANCEL_MARKER, History, sanitize_cancelled_history, sanitize_failed_history,
-    settle_failed_attempt, user_request,
+    CANCEL_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history, sanitize_failed_history,
+    sanitize_shutdown_history, settle_failed_attempt, user_request,
 };
 use super::instructions::LoadedInstructions;
 use super::measured::{MeasuredContext, SentRequest};
 use super::mention_preamble;
 use super::provider_projection;
+use super::refresh::{ActiveContext, ContextRefresh, StandingState, favorite_models};
 use super::relative_paths::PathBase;
 use super::speculative::SpeculativeRuns;
 use super::steering::{
@@ -62,18 +62,17 @@ use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextPublisher, ContextReadiness,
-    ContextSnapshot, estimate_context_usage, estimate_unscaled_request,
+    ContextSnapshot, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
 };
 use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
 use crate::decisions::{
     DecisionContext, DecisionFeature, DecisionOutcome, DecisionReceipt, Decisions, NoteAnchor,
-    NoteDraft, NoteOutcome, push_fitting, question_tool_nudge, redact_decision_text,
-    redacted_excerpt,
+    NoteDraft, NoteOutcome, NoteSink, PendingNote, USAGE_PROVIDER as DECISION_PROVIDER,
+    push_fitting, question_tool_nudge, redact_decision_text, redacted_excerpt,
 };
 use crate::mcp::McpSession;
-use crate::mcp::code::catalog;
-use crate::memory::relevance::{Judge, Recall};
+use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::MemoryStore;
 use crate::nudge::Nudge;
@@ -83,13 +82,13 @@ use crate::template::Vars;
 use crate::tools::ToolFilter;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
+use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
 use crate::tools::native::skill::{self, SkillInventoryEntry};
 use crate::tools::{
-    BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
-    TASK_TOOL_NAME,
+    BATCH_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
-use crate::types::{AutopilotEvent, TodoItem};
+use crate::types::{AutopilotEvent, TodoItem, TodoStatus};
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, BackgroundReminderContext,
@@ -97,7 +96,7 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_automation::request::AutomationError;
-use caudra_config::decisions::FeatureMode;
+use caudra_config::decisions::{DecisionThresholds, FeatureMode};
 use caudra_config::{Feature, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
 use caudra_storage::autopilot::AutopilotEnd;
@@ -127,12 +126,24 @@ const SKILL_DESCRIPTION_EXCERPT_BYTES: usize = 320;
 const MAX_SKILL_CANDIDATES: usize = 8;
 const SKILL_SUGGESTED: &str = "suggested skill";
 const SKILL_FALLBACK: &str = "suggested no skill";
+/// Most of the likeliest skills a quiet suggestion reports.
+const MAX_SKILL_NEAR_MISSES: usize = 2;
+const SKILL_BELOW_THE_BAR: &str = "below";
+/// The shortlist is empty when no unloaded skill shares a word with the
+/// request, and when the request names a skill itself.
+const NO_SKILL_MATCHED: &str = "not asked: no skill left to offer for this request";
 const QUESTION_NUDGED: &str = "asked the agent to use the question tool";
 const QUESTION_NUDGE_FALLBACK: &str = "left the reply without a question-tool reminder";
 const GOAL_SKIPPED: &str = "skipped the goal check";
 const GOAL_PRESCREEN_FALLBACK: &str = "ran the goal check";
 const THRESHOLD_LABEL: &str = "threshold";
 const MAX_GOAL_PRESCREEN_SKIPS: u32 = 2;
+/// Provider requests a recall the agent starts on its own waits after the
+/// last one, so a burst of todo updates asks the engine once.
+const RECALL_SPACING_REQUESTS: usize = 5;
+const STEP_STARTED_CAUSE: &str = "step started";
+const GOAL_UNMET_CAUSE: &str = "goal unmet";
+const COMPACTED_CAUSE: &str = "after compaction";
 pub(crate) const GOAL_MET_QUESTION: &str = "goal_met";
 const GOAL_PRESCREEN_CONTINUATION: &str =
     "Continue working toward the goal. Verify the remaining requirements before finishing.";
@@ -323,6 +334,39 @@ enum TurnOutcome {
     Done(DoneReason),
 }
 
+/// Why the agent recalls notes: a new request, or a point in its own work
+/// where what it needs may have changed.
+#[derive(Clone, Copy)]
+enum RecallTrigger<'a> {
+    Request(&'a str),
+    /// A different todo is now in progress.
+    StepStarted,
+    /// The goal evaluator found the goal unmet, for `reason`.
+    GoalContinued {
+        condition: &'a str,
+        reason: &'a str,
+    },
+    /// Compaction summarized earlier reminders away.
+    Compacted,
+}
+
+impl RecallTrigger<'_> {
+    fn spaced(self) -> bool {
+        matches!(self, Self::StepStarted | Self::GoalContinued { .. })
+    }
+
+    /// What a recall the agent starts on its own says started it. A request's
+    /// recall sits on the request, which says so already.
+    fn cause(self) -> Option<&'static str> {
+        match self {
+            Self::Request(_) => None,
+            Self::StepStarted => Some(STEP_STARTED_CAUSE),
+            Self::GoalContinued { .. } => Some(GOAL_UNMET_CAUSE),
+            Self::Compacted => Some(COMPACTED_CAUSE),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentParams {
     pub background: Option<crate::background::BackgroundTasks>,
@@ -404,8 +448,8 @@ pub struct AgentRunParams<'h> {
     /// configured when it was fixed. They are then sent as given, and a call
     /// to a tool that is no longer available fails at dispatch.
     pub tools_fixed: bool,
-    /// The project's notes, which a main session's turn may recall from.
-    /// `None` for a subagent.
+    /// The project's notes, which the agent's turns may recall from. `None`
+    /// where nothing should be recalled, as for the learner.
     pub memory_store: Option<Arc<MemoryStore>>,
 }
 
@@ -421,6 +465,7 @@ pub struct Agent<'h> {
     memory: Option<String>,
     configuration: Option<String>,
     mode_notice: Option<String>,
+    compaction_refresh: Option<&'h mut dyn ContextRefresh>,
     event_tx: EventSender,
     tools: Value,
     tools_fixed: bool,
@@ -525,6 +570,9 @@ pub struct Agent<'h> {
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
     memory_store: Option<Arc<MemoryStore>>,
+    /// Provider requests since the last recall, which spaces the recalls the
+    /// agent starts on its own.
+    requests_since_recall: usize,
 }
 
 impl<'h> Agent<'h> {
@@ -568,9 +616,6 @@ impl<'h> Agent<'h> {
             params.background.is_some(),
             jobs.is_some(),
         );
-        if let Some(background) = &params.background {
-            background.set_task_execution(params.config.task_execution.clone());
-        }
         let shared_route = Arc::ptr_eq(&params.provider, &params.chat_provider)
             && params.model.provider == params.chat_model.provider
             && params.model.id == params.chat_model.id;
@@ -608,6 +653,7 @@ impl<'h> Agent<'h> {
             memory: run.memory,
             configuration: run.configuration,
             mode_notice: run.mode_notice,
+            compaction_refresh: None,
             event_tx: run.event_tx,
             tools: run.tools,
             tools_fixed: run.tools_fixed,
@@ -689,11 +735,17 @@ impl<'h> Agent<'h> {
             autopilot_observed: None,
             work_reminded: None,
             memory_store: run.memory_store,
+            requests_since_recall: 0,
         }
     }
 
     pub fn with_mcp(mut self, mcp: Option<McpSession>) -> Self {
         self.mcp = mcp.map(|mcp| mcp.with_actor_policy(Arc::clone(&self.profile_tool_policy)));
+        self
+    }
+
+    pub fn with_compaction_refresh(mut self, refresh: &'h mut dyn ContextRefresh) -> Self {
+        self.compaction_refresh = Some(refresh);
         self
     }
 
@@ -941,30 +993,25 @@ impl<'h> Agent<'h> {
             }
         }
         if inputs.last().is_some_and(|input| input.resume) {
-            self.prepare_resume();
+            let prompted = inputs.iter().any(|input| !input.preamble.is_empty());
+            self.prepare_resume(prompted);
         }
         self.rollback_len = self.history.len();
         let message = self.push_user_inputs(inputs, queued).await;
         if !self.tools_fixed {
             self.configure_profile_tools();
         }
-        let recall = self.memory_recall(&message, peer_wake);
+        let recall = (!peer_wake)
+            .then(|| self.memory_recall(RecallTrigger::Request(&message)))
+            .flatten();
         let (skill_suggestion, recalled) = future::zip(self.suggest_skill(&message), async {
             match recall {
-                Some(recall) => recall.run(&message).await,
+                Some(recall) => recall.run().await,
                 None => None,
             }
         })
         .await;
-        if let Some(recalled) = recalled {
-            recalled.record();
-            if let Some(note) = recalled.note {
-                self.emit_decision(note);
-            }
-            if let Some(reminder) = recalled.reminder {
-                self.push_injected(Message::synthetic(reminder));
-            }
-        }
+        self.push_recalled(recalled);
 
         info!(
             model = %self.model.id,
@@ -1015,9 +1062,20 @@ impl<'h> Agent<'h> {
         let reason = match result {
             Ok(reason) => reason,
             Err(AgentError::Cancelled) => {
-                if sanitize_cancelled_history(self.history, self.rollback_len) {
+                let shutdown = self
+                    .background
+                    .as_ref()
+                    .is_some_and(BackgroundTasks::interrupting);
+                let (closed, marker) = if shutdown {
+                    let closed = sanitize_shutdown_history(self.history, self.rollback_len);
+                    (closed, SHUTDOWN_MARKER)
+                } else {
+                    let closed = sanitize_cancelled_history(self.history, self.rollback_len);
+                    (closed, CANCEL_MARKER)
+                };
+                if closed {
                     let _ = self.event_tx.send(AgentEvent::Injected {
-                        text: CANCEL_MARKER.into(),
+                        text: marker.into(),
                         task_event: None,
                         peer_event: None,
                         automation_event: None,
@@ -1137,14 +1195,16 @@ impl<'h> Agent<'h> {
     /// somewhere the model can answer from. Dropping the cancel marker puts it
     /// back on the tool result the loop stopped at; when the reply itself was
     /// cut there is no such seam, and an assistant tail would go out as a
-    /// prefill, which providers reject once reasoning is on.
-    fn prepare_resume(&mut self) {
+    /// prefill, which providers reject once reasoning is on. A `prompted`
+    /// resume brings its own message to answer, so it needs no seam.
+    fn prepare_resume(&mut self, prompted: bool) {
         self.history.drop_run_marker();
-        if self
-            .history
-            .as_slice()
-            .last()
-            .is_none_or(|message| matches!(message.role, Role::Assistant))
+        if !prompted
+            && self
+                .history
+                .as_slice()
+                .last()
+                .is_none_or(|message| matches!(message.role, Role::Assistant))
         {
             self.push_injected(Message::synthetic(RESUME_PROMPT.into()));
         }
@@ -1168,57 +1228,9 @@ impl<'h> Agent<'h> {
         let Some(latest) = inputs.last() else {
             return String::new();
         };
-        let mut standing = Vec::from_iter(standing_notice(
-            self.history.as_slice(),
-            crate::prompt::ENVIRONMENT_MARKER,
-            self.environment.as_deref(),
-        ));
-        standing.extend(relocation_notice(
-            self.history.as_slice(),
-            self.environment.as_deref(),
-        ));
-        standing.extend(standing_notice(
-            self.history.as_slice(),
-            crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
-            self.instructions.as_deref(),
-        ));
-        standing.extend(standing_notice(
-            self.history.as_slice(),
-            crate::prompt::MEMORY_UPDATED_MARKER,
-            self.memory.as_deref(),
-        ));
-        standing.extend(standing_notice(
-            self.history.as_slice(),
-            crate::prompt::CONFIGURATION_CHANGED_MARKER,
-            self.configuration.as_deref(),
-        ));
-        standing.extend(self.autopilot_notice());
-        standing.extend(standing_notice(
-            self.history.as_slice(),
-            crate::prompt::TASK_MODE_MARKER,
-            self.mode_notice.as_deref(),
-        ));
         self.mode = latest.mode.clone();
         self.plan = latest.plan.clone();
-        let tool_context = self.tool_context();
-        let favorites = if self.chooses_task_models(&tool_context) {
-            let policy = Arc::clone(&self.model_policy);
-            smol::unblock(move || favorites::list(&policy)).await
-        } else {
-            None
-        };
-        standing.extend(favorites::notice(self.history.as_slice(), favorites));
-        let code_available = tool_context.tool_available(CODE_TOOL_NAME);
-        standing.extend(catalog::notice(
-            self.history.as_slice(),
-            self.catalog_mcp().filter(|_| code_available).as_ref(),
-            code_available && self.permissions.decisions().is_some(),
-        ));
-        standing.extend(mode_switch_notice_with_tools(
-            self.history.as_slice(),
-            &latest.mode,
-            |name| tool_context.tool_available(name),
-        ));
+        let mut standing = self.standing_reminders(self.history.as_slice()).await;
         if let Some(peers) = &self.peers {
             let human_input = inputs.iter().any(|input| {
                 !input.message.trim().is_empty() || !input.images.is_empty() || input.resume
@@ -1516,7 +1528,7 @@ impl<'h> Agent<'h> {
         if !autopilot.is_engaged() {
             return Err(error);
         }
-        self.prepare_resume();
+        self.prepare_resume(false);
         let wake = autopilot.sleep(delay);
         let nudged = self.retry_now.listen();
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
@@ -1644,6 +1656,43 @@ impl<'h> Agent<'h> {
         self.is_main_session()
             && self.config.task_model_choice
             && tool_context.tool_available(TASK_TOOL_NAME)
+    }
+
+    async fn standing_reminders(&self, history: &[Message]) -> Vec<Message> {
+        let listed = self.current_favorites().await;
+        self.standing_reminders_with_favorites(history, listed)
+    }
+
+    async fn current_favorites(&self) -> Option<String> {
+        if self.is_main_session() && self.config.task_model_choice {
+            favorite_models(&self.model_policy).await
+        } else {
+            None
+        }
+    }
+
+    fn standing_reminders_with_favorites(
+        &self,
+        history: &[Message],
+        listed: Option<String>,
+    ) -> Vec<Message> {
+        let tool_context = self.tool_context();
+        let mcp = self.catalog_mcp();
+        StandingState {
+            environment: self.environment.as_deref(),
+            instructions: self.instructions.as_deref(),
+            memory: self.memory.as_deref(),
+            configuration: self.configuration.as_deref(),
+            mode_notice: self.mode_notice.as_deref(),
+            mode: &self.mode,
+            autopilot: self.main_autopilot().map(AutopilotHandle::is_engaged),
+            favorites: self.chooses_task_models(&tool_context),
+            model_policy: &self.model_policy,
+            mcp: mcp.as_ref(),
+            decisions: self.permissions.decisions().is_some(),
+            tools: &self.tool_filter,
+        }
+        .collect_resolved(history, |name| tool_context.tool_available(name), listed)
     }
 
     fn main_autopilot(&self) -> Option<&AutopilotHandle> {
@@ -1791,6 +1840,7 @@ impl<'h> Agent<'h> {
         let Some(questions) = decision_questions::QUESTION_TOOL_NUDGE.as_ref() else {
             return Ok(None);
         };
+        let pending = self.decision_rows().begin(&decisions, feature.clone());
         let outcome = self
             .cancel
             .race(self.permissions.run_passive_decision(decisions.evaluate(
@@ -1823,7 +1873,7 @@ impl<'h> Agent<'h> {
         ) {
             (FeatureMode::Advise, Some(probability)) => probability,
             (FeatureMode::Shadow, Some(probability)) => {
-                self.emit_decision(question_nudge_note(
+                pending.emit(question_nudge_note(
                     &decisions,
                     NoteOutcome::Shadow,
                     probability,
@@ -1833,7 +1883,7 @@ impl<'h> Agent<'h> {
             }
             (FeatureMode::Advise, None) => {
                 if let Some(failure) = outcome.fresh_failure() {
-                    self.emit_decision(NoteDraft::fell_back(
+                    pending.emit(NoteDraft::fell_back(
                         &decisions,
                         DecisionFeature::QuestionToolNudge,
                         &failure,
@@ -1858,7 +1908,7 @@ impl<'h> Agent<'h> {
         }
         self.response_text = None;
         self.count_continuation();
-        self.emit_decision(question_nudge_note(
+        pending.emit(question_nudge_note(
             &decisions,
             NoteOutcome::Acted,
             probability,
@@ -2304,6 +2354,26 @@ impl<'h> Agent<'h> {
         }));
     }
 
+    /// A task's prefix, as the request about to go out binds it, for a side
+    /// question over that task. The main session's is published by its host.
+    fn publish_request_prefix(&self) {
+        let Some(publisher) = self
+            .context_publisher
+            .as_ref()
+            .filter(|_| !self.is_main_session())
+        else {
+            return;
+        };
+        publisher.publish_prefix(RequestPrefix {
+            provider: Arc::clone(&self.provider),
+            model: Model::clone(&self.model),
+            system: self.system.clone(),
+            tools: self.tools.clone(),
+            opts: self.opts.clone(),
+            cache_key: self.cache_key.clone(),
+        });
+    }
+
     fn publish_prepared_context(&self) {
         if self.context_publisher.is_none() {
             return;
@@ -2325,6 +2395,7 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.hold_cache_warmer();
+        self.drain_decision_spend();
         // Whatever the previous turn started and nobody took is reported
         // before this request, not after the one that abandoned it: the model
         // must learn what already ran before it decides what to run next.
@@ -2369,6 +2440,7 @@ impl<'h> Agent<'h> {
         };
         let request_epoch = self.history.epoch();
         let request_started = Instant::now();
+        self.requests_since_recall += 1;
         let message_id = CaudraId::generate();
         self.event_tx
             .send(AgentEvent::MessageStarted { id: message_id })?;
@@ -2380,6 +2452,7 @@ impl<'h> Agent<'h> {
                 ContextReadiness::CapturedCurrentRequest,
                 provider_history.as_ref(),
             );
+            self.publish_request_prefix();
             let sent = SentRequest {
                 estimated: estimate_unscaled_request(
                     &self.model,
@@ -2595,6 +2668,7 @@ impl<'h> Agent<'h> {
             && !self.session_work().running
             && steering::visible_text(&response.message)
                 .is_some_and(|text| steering::abandons_turn(&text));
+        let step_before = self.step_in_progress();
         let (observed, all_repairable) = if has_tools {
             self.response_text = None;
             self.process_tool_calls(response, repair_state, message_id)
@@ -2814,6 +2888,12 @@ impl<'h> Agent<'h> {
         // one by reopening a normal final answer.
         if matches!(outcome, TurnOutcome::Continue) && !compacted {
             self.inject_advisory();
+            if self
+                .step_in_progress()
+                .is_some_and(|step| step_before.as_ref() != Some(&step))
+            {
+                self.recall_while_working(RecallTrigger::StepStarted).await;
+            }
         }
         self.publish_prepared_context();
         Ok(outcome)
@@ -2931,7 +3011,7 @@ impl<'h> Agent<'h> {
         &mut self,
         done_reason: DoneReason,
     ) -> Result<TurnOutcome, AgentError> {
-        let Some(goal) = self.goal.snapshot() else {
+        let Some(goal) = self.goal.snapshot().filter(|goal| !goal.kickoff_pending) else {
             return Ok(TurnOutcome::Done(done_reason));
         };
         if !self.goal_completion_ready() {
@@ -2954,11 +3034,13 @@ impl<'h> Agent<'h> {
         }
 
         let evaluation = goal.evaluations.saturating_add(1);
-        let prescreen = self.prescreen_goal(&goal.condition).await;
+        let (prescreen, pending) = self.prescreen_goal(&goal.condition).await.unzip();
         if !self.goal_completion_ready() {
             return self.defer_goal(done_reason);
         }
-        if let Some((decisions, outcome)) = &prescreen {
+        if let Some((decisions, outcome)) = &prescreen
+            && let Some(pending) = pending
+        {
             let threshold = decisions.config().thresholds.goal_skip_below;
             let skip = should_skip_goal(
                 &FeatureMode::Enforce,
@@ -2975,7 +3057,7 @@ impl<'h> Agent<'h> {
                     if !self.goal.is_generation_active(goal.generation) {
                         return Ok(TurnOutcome::Done(done_reason));
                     }
-                    self.emit_decision(goal_skip_note(
+                    pending.emit(goal_skip_note(
                         decisions,
                         NoteOutcome::Acted,
                         probability,
@@ -3019,7 +3101,7 @@ impl<'h> Agent<'h> {
                     return Ok(TurnOutcome::Continue);
                 }
                 (FeatureMode::Shadow, Some(probability)) => {
-                    self.emit_decision(goal_skip_note(
+                    pending.emit(goal_skip_note(
                         decisions,
                         NoteOutcome::Shadow,
                         probability,
@@ -3028,7 +3110,7 @@ impl<'h> Agent<'h> {
                 }
                 (FeatureMode::Enforce, None) => {
                     if let Some(failure) = outcome.fresh_failure() {
-                        self.emit_decision(NoteDraft::fell_back(
+                        pending.emit(NoteDraft::fell_back(
                             decisions,
                             DecisionFeature::GoalPrescreen,
                             &failure,
@@ -3309,20 +3391,32 @@ impl<'h> Agent<'h> {
                 if let Some(guidance) = guidance {
                     self.push_injected(guidance);
                 }
+                self.recall_while_working(RecallTrigger::GoalContinued {
+                    condition: &goal.condition,
+                    reason: &reason,
+                })
+                .await;
                 self.mark_goal_turn();
                 Ok(TurnOutcome::Continue)
             }
         }
     }
 
-    /// The recall a main session's turn runs next to the skill suggestion,
-    /// built from what it owns so the two can ask the engine at once.
-    fn memory_recall(&self, request: &str, peer_wake: bool) -> Option<Recall> {
-        if peer_wake
-            || request.trim().is_empty()
-            || !self.is_main_session()
-            || !self.tool_filter.matches(MEMORY_TOOL_NAME)
-        {
+    /// The recall `trigger` asks for, built from what the agent owns so a
+    /// turn's first recall can ask the engine next to the skill suggestion.
+    /// A step's recall goes on the todo update that started the step.
+    /// The ones the agent starts on its own while it works wait
+    /// [`RECALL_SPACING_REQUESTS`] provider requests after the last.
+    fn memory_recall(&mut self, trigger: RecallTrigger<'_>) -> Option<Recall> {
+        if trigger.spaced() && self.requests_since_recall < RECALL_SPACING_REQUESTS {
+            return None;
+        }
+        let request = match trigger {
+            RecallTrigger::Request(request) => Some(request),
+            _ => self.history.latest_user_request(),
+        }
+        .filter(|request| !request.trim().is_empty())?;
+        if !self.tool_filter.matches(MEMORY_TOOL_NAME) {
             return None;
         }
         let store = Arc::clone(self.memory_store.as_ref()?);
@@ -3330,13 +3424,63 @@ impl<'h> Agent<'h> {
             .permissions
             .decisions()
             .filter(|decisions| decisions.enabled(&DecisionFeature::MemoryRecall))?;
+        let query = RecallQuery::new(
+            request,
+            RecallFocus {
+                todos: self.history.todos().unwrap_or_default(),
+                previous_request: self.history.user_requests().nth(1),
+                goal: match trigger {
+                    RecallTrigger::GoalContinued { condition, reason } => Some((condition, reason)),
+                    _ => None,
+                },
+            },
+        );
         let judge = Judge {
             decisions,
             context: self.decision_context(),
             permissions: Some(Arc::clone(&self.permissions)),
             cancel: self.cancel.clone(),
         };
-        Some(Recall::new(judge, store, self.history.as_slice()))
+        let rows = match (trigger, self.history.todos_call()) {
+            (RecallTrigger::StepStarted, Some(call)) => {
+                NoteSink::new(self.event_tx.clone(), NoteAnchor::Tool(call.to_owned()))
+            }
+            _ => self.decision_rows(),
+        };
+        self.requests_since_recall = 0;
+        Some(Recall::new(
+            judge,
+            store,
+            self.history.as_slice(),
+            query,
+            rows.caused(trigger.cause()),
+        ))
+    }
+
+    /// The todo the agent is working on.
+    fn step_in_progress(&self) -> Option<String> {
+        self.history
+            .todos()?
+            .iter()
+            .find(|todo| todo.status == TodoStatus::InProgress)
+            .map(|todo| todo.content.clone())
+    }
+
+    /// Pushes what a recall named, once it named something.
+    fn push_recalled(&mut self, recalled: Option<Recalled>) {
+        if let Some(recalled) = recalled {
+            recalled.record();
+            self.push_injected(Message::synthetic(recalled.reminder));
+        }
+    }
+
+    /// Runs the recall `trigger` asks for while the agent works on its own,
+    /// so its reminder reaches the next request.
+    async fn recall_while_working(&mut self, trigger: RecallTrigger<'_>) {
+        if let Some(recall) = self.memory_recall(trigger) {
+            let recalled = recall.run().await;
+            self.push_recalled(recalled);
+        }
     }
 
     async fn suggest_skill(&mut self, task: &str) -> Option<SkillSuggestion> {
@@ -3350,7 +3494,12 @@ impl<'h> Agent<'h> {
         }
         let loaded = loaded_skills(&self.history.transcript_items());
         let candidates = skill_shortlist(task, skill::inventory(&self.registry), &loaded);
-        let questions = skill_questions(&candidates)?;
+        let Some(questions) = skill_questions(&candidates) else {
+            self.decision_rows()
+                .skipped(&decisions, feature, NO_SKILL_MATCHED);
+            return None;
+        };
+        let pending = self.decision_rows().begin(&decisions, feature.clone());
         let outcome = self
             .cancel
             .race(self.permissions.run_passive_decision(decisions.evaluate(
@@ -3363,18 +3512,15 @@ impl<'h> Agent<'h> {
             .ok()
             .flatten()
             .flatten()?;
-        let suggestion = suggested_skill(
-            &outcome,
-            &candidates,
-            decisions.config().thresholds.routing_confidence,
-        )
-        .zip(skill_answer(&outcome));
+        let threshold = decisions.config().thresholds.routing_confidence;
+        let suggestion =
+            suggested_skill(&outcome, &candidates, threshold).zip(skill_answer(&outcome));
         match (
             decisions.mode(&DecisionFeature::SkillSuggestions),
             suggestion,
         ) {
             (FeatureMode::Advise, Some(suggestion @ (name, _))) => {
-                self.emit_decision(skill_note(
+                pending.emit(skill_note(
                     &decisions,
                     NoteOutcome::Acted,
                     suggestion,
@@ -3386,23 +3532,28 @@ impl<'h> Agent<'h> {
                 }
             }
             (FeatureMode::Shadow, Some(suggestion)) => {
-                self.emit_decision(skill_note(
+                pending.emit(skill_note(
                     &decisions,
                     NoteOutcome::Shadow,
                     suggestion,
                     &candidates,
                 ));
             }
-            (FeatureMode::Advise, None) => {
-                if let Some(failure) = outcome.fresh_failure() {
-                    self.emit_decision(NoteDraft::fell_back(
-                        &decisions,
-                        DecisionFeature::SkillSuggestions,
-                        &failure,
-                        SKILL_FALLBACK,
-                    ));
-                }
+            (FeatureMode::Advise, None) if let Some(failure) = outcome.fresh_failure() => {
+                pending.emit(NoteDraft::fell_back(
+                    &decisions,
+                    DecisionFeature::SkillSuggestions,
+                    &failure,
+                    SKILL_FALLBACK,
+                ));
             }
+            (_, None) => pending.quiet(
+                skill_answer(&outcome)
+                    .map(|answer| {
+                        skill_near_misses(answer, &candidates, &decisions.config().thresholds)
+                    })
+                    .unwrap_or_default(),
+            ),
             _ => {}
         }
         Some(SkillSuggestion {
@@ -3419,20 +3570,30 @@ impl<'h> Agent<'h> {
             .decision_context(json!({"turn": self.turn_id}))
     }
 
-    /// Reports what a decision feature did this turn, for a row placed before
-    /// the next transcript item: emit it before pushing what the decision
-    /// added, so the row sits above it.
-    pub(crate) fn emit_decision(&self, draft: NoteDraft) {
-        let anchor = NoteAnchor::History(self.history.transcript().count());
-        self.event_tx.try_send(draft.anchored(anchor));
+    /// Where this turn's decision rows go: before the next transcript item, so
+    /// emit a row before pushing what the decision added. Its `begin` says a
+    /// feature is waiting on the engine there until the row, or nothing, comes.
+    fn decision_rows(&self) -> NoteSink {
+        NoteSink::new(
+            self.event_tx.clone(),
+            NoteAnchor::History(self.history.transcript().count()),
+        )
     }
 
-    async fn prescreen_goal(&self, condition: &str) -> Option<(Decisions, DecisionOutcome)> {
+    /// The prescreen's answer, with the wait it announced, which its row
+    /// settles.
+    async fn prescreen_goal(
+        &self,
+        condition: &str,
+    ) -> Option<((Decisions, DecisionOutcome), PendingNote)> {
         let decisions = self.permissions.decisions()?;
         if !decisions.enabled(&DecisionFeature::GoalPrescreen) {
             return None;
         }
         let questions = decision_questions::GOAL.as_ref()?;
+        let pending = self
+            .decision_rows()
+            .begin(&decisions, DecisionFeature::GoalPrescreen);
         let state = goal_prescreen_state(
             condition,
             self.response_text.as_deref(),
@@ -3451,7 +3612,7 @@ impl<'h> Agent<'h> {
             .ok()
             .flatten()
             .flatten()?;
-        Some((decisions, outcome))
+        Some(((decisions, outcome), pending))
     }
 
     /// A check of `evaluation` with nothing but its outcome, placed after the
@@ -3673,6 +3834,7 @@ impl<'h> Agent<'h> {
         if let Some(warmer) = &self.cache_warmer {
             warmer.run_settled();
         }
+        self.drain_decision_spend();
         info!(
             self.num_turns,
             total_input = self.total_usage.input,
@@ -3821,6 +3983,28 @@ impl<'h> Agent<'h> {
         warmer.hold();
         for spend in warmer.take_spend() {
             self.record_spend(spend.usage, spend.cost, spend.billing);
+        }
+    }
+
+    /// Books what decision calls spent since the last drain against the run's budgets,
+    /// and reports it so the runtime counts it in the session's spend. A subagent drains
+    /// the queue it shares with its parent, and the runtime books its report as the
+    /// subagent's.
+    fn drain_decision_spend(&self) {
+        let Some(decisions) = self.permissions.decisions() else {
+            return;
+        };
+        for (model, spent) in decisions.take_spend() {
+            self.record_spend(spent.usage, spent.cost, Billing::Api);
+            self.event_tx.try_send(AgentEvent::ModelUsage {
+                usage: spent.usage,
+                cost: spent.cost,
+                billing: Billing::Api,
+                provider: DECISION_PROVIDER.into(),
+                model,
+                purpose: LedgerPurpose::Decision,
+                account: None,
+            });
         }
     }
 
@@ -3996,8 +4180,7 @@ impl<'h> Agent<'h> {
                         message,
                     })?;
             }
-            self.event_tx.send(AgentEvent::Compacting)?;
-            self.do_compact().await?;
+            self.auto_compact().await?;
             input = self.request_context_size();
         }
         let input_ceiling = self
@@ -4030,9 +4213,17 @@ impl<'h> Agent<'h> {
             return Ok(false);
         }
         info!(context_size, "auto-compacting");
+        self.auto_compact().await?;
+        Ok(true)
+    }
+
+    /// Compacts in the middle of the agent's work, then recalls what the
+    /// summary may have taken out of view.
+    async fn auto_compact(&mut self) -> Result<(), AgentError> {
         self.event_tx.send(AgentEvent::Compacting)?;
         self.do_compact().await?;
-        Ok(true)
+        self.recall_while_working(RecallTrigger::Compacted).await;
+        Ok(())
     }
 
     async fn do_compact(&mut self) -> Result<(), AgentError> {
@@ -4062,36 +4253,75 @@ impl<'h> Agent<'h> {
             None
         };
         let retention = compaction::Retention::new(&self.permissions, &self.goal, self.history);
-        let compacted = compaction::compact_history(
+        let mut compacted = compaction::prepare_compaction(
             &*compact_provider,
             &compact_model,
             self.history,
             &self.event_tx,
-            compaction::CompactionContext {
-                cancel: &self.cancel,
-                retry_now: &self.retry_now,
-                config: &self.config,
-                extractor: extractor.as_ref(),
-                retention,
-                session: (main_session || self.child_jobs().is_some()).then_some(
-                    BackgroundReminderContext {
-                        background: self.background.as_ref().filter(|_| main_session),
-                        jobs: self.jobs.as_ref(),
-                        workflow: self.workflow.as_ref().filter(|_| main_session),
-                    },
-                ),
-            },
+            &self.config,
+            extractor.as_ref(),
+            retention,
+            &self.cancel,
+            &self.retry_now,
         )
         .await?;
-        let usage = compacted.usage;
+        let usage = compacted.spend.usage;
         let cost = compact_model.billed_cost(&usage, false);
         self.total_usage += usage;
         self.record_spend(usage, cost, compact_model.billing);
-        if let Some(spend) = compacted.extraction {
+        if let Some(spend) = compacted.spend.extraction {
             self.total_usage += spend.usage;
             self.record_spend(spend.usage, spend.cost, spend.billing);
         }
-        compacted.result?;
+        compacted.validate()?;
+        let listed = self
+            .cancel
+            .race(self.current_favorites())
+            .await
+            .map_err(|_| AgentError::Cancelled)?;
+        if let Some(refresh) = &mut self.compaction_refresh {
+            let refreshed = self
+                .cancel
+                .race(refresh.refresh(
+                    &compacted.history,
+                    ActiveContext {
+                        provider: &self.provider,
+                        model: &self.model,
+                        system: &self.system,
+                        tools: &self.tools,
+                        tool_filter: &self.tool_filter,
+                        mode: &self.mode,
+                        plan: self.plan.as_ref(),
+                        options: &self.opts,
+                    },
+                ))
+                .await
+                .map_err(|_| AgentError::Cancelled)??;
+            self.system = refreshed.system;
+            self.environment = refreshed.environment;
+            self.instructions = refreshed.instructions;
+            self.memory = refreshed.memory;
+            self.configuration = refreshed.configuration;
+            self.tools = refreshed.tools;
+            self.tool_filter = refreshed.tool_filter;
+            self.loaded_instructions = refreshed.loaded_instructions;
+            self.remote_project_context = refreshed.remote_project_context;
+            self.task_environment = refreshed.task_environment;
+            self.memory_store = refreshed.memory_store;
+        }
+        let reminders =
+            self.standing_reminders_with_favorites(compacted.history.as_slice(), listed);
+        compacted.refresh_reminders(reminders);
+        compacted.finish(
+            self.history,
+            &self.event_tx,
+            &self.config,
+            BackgroundReminderContext {
+                background: self.background.as_ref().filter(|_| main_session),
+                jobs: self.jobs.as_ref(),
+                workflow: self.workflow.as_ref().filter(|_| main_session),
+            },
+        )?;
         self.measured = None;
         self.rollback_len = self.history.len();
         steering::lock(&self.steering).reset_patterns();
@@ -4388,14 +4618,7 @@ fn skill_note(
     (name, answer): (&str, &ChoiceAnswer),
     candidates: &[SkillInventoryEntry],
 ) -> NoteDraft {
-    let mut options: Vec<(&str, f64)> = candidates
-        .iter()
-        .map(|skill| skill.name.as_str())
-        .chain([SKILL_NONE])
-        .filter_map(|option| Some((option, *answer.probabilities.get(option)?)))
-        .collect();
-    options.sort_by(|(_, left), (_, right)| right.total_cmp(left));
-    let details = options
+    let details = skill_options(answer, candidates)
         .into_iter()
         .map(|(option, probability)| format!("{probability:.2}  {option}"))
         .collect();
@@ -4406,6 +4629,41 @@ fn skill_note(
         &format!("{SKILL_SUGGESTED} {name} ({:.2})", answer.confidence),
         details,
     )
+}
+
+/// Each offered option with its probability, most likely first.
+fn skill_options<'a>(
+    answer: &ChoiceAnswer,
+    candidates: &'a [SkillInventoryEntry],
+) -> Vec<(&'a str, f64)> {
+    let mut options: Vec<(&str, f64)> = candidates
+        .iter()
+        .map(|skill| skill.name.as_str())
+        .chain([SKILL_NONE])
+        .filter_map(|option| Some((option, *answer.probabilities.get(option)?)))
+        .collect();
+    options.sort_by(|(_, left), (_, right)| right.total_cmp(left));
+    options
+}
+
+/// The likeliest skills when none was likely enough to suggest, none below
+/// `thresholds.relevance_floor`, each against the bar it missed.
+fn skill_near_misses(
+    answer: &ChoiceAnswer,
+    candidates: &[SkillInventoryEntry],
+    thresholds: &DecisionThresholds,
+) -> Vec<String> {
+    let threshold = thresholds.routing_confidence;
+    skill_options(answer, candidates)
+        .into_iter()
+        .filter(|(option, probability)| {
+            *option != SKILL_NONE && *probability >= thresholds.relevance_floor
+        })
+        .take(MAX_SKILL_NEAR_MISSES)
+        .map(|(option, probability)| {
+            format!("{probability:.2}  {option}  {SKILL_BELOW_THE_BAR} {threshold:.2}")
+        })
+        .collect()
 }
 
 fn skill_reminder(name: &str) -> String {
@@ -4520,9 +4778,15 @@ fn goal_skip_note(
 }
 
 fn queued_message(display: &str) -> String {
-    format!(
-        "<user-interrupt>\nThe user sent a new message while you were working. Address it and continue.\n\n{display}\n</user-interrupt>"
-    )
+    if display.starts_with(GUIDANCE_PREFIX) {
+        format!(
+            "<agent-guidance>\nThe agent that started this task sent guidance while you were working. Address it and continue.\n\n{display}\n</agent-guidance>"
+        )
+    } else {
+        format!(
+            "<user-interrupt>\nThe user sent a new message while you were working. Address it and continue.\n\n{display}\n</user-interrupt>"
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4582,7 +4846,7 @@ pub(super) fn push_injected(history: &mut History, event_tx: &EventSender, messa
 }
 
 /// The text of the most recent standing reminder of the kind `markers` name.
-pub(crate) fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'a str> {
+pub fn last_announced<'a>(history: &'a [Message], markers: &[&str]) -> Option<&'a str> {
     history
         .iter()
         .rev()
@@ -4636,7 +4900,7 @@ pub(super) fn stranded_reminders(history: &[Message], head_end: usize) -> Vec<Me
 /// working directory than the environment last announced. Paths from before
 /// still look valid, and in a sibling worktree they are, into the wrong
 /// checkout. Said on the one turn the environment changes, so never twice.
-fn relocation_notice(history: &[Message], environment: Option<&str>) -> Option<Message> {
+pub(super) fn relocation_notice(history: &[Message], environment: Option<&str>) -> Option<Message> {
     let to = working_directory(environment?)?;
     let from = working_directory(last_announced(
         history,
@@ -4716,7 +4980,7 @@ fn mode_switch_notice(history: &[Message], next: &AgentMode) -> Option<Message> 
     })
 }
 
-fn mode_switch_notice_with_tools(
+pub(super) fn mode_switch_notice_with_tools(
     history: &[Message],
     next: &AgentMode,
     available: impl Fn(&str) -> bool,
@@ -4894,6 +5158,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::RefreshedContext;
     use crate::agent::goal_progress::MAX_STALLED_TURNS;
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
@@ -4911,14 +5176,26 @@ mod tests {
     use crate::tools::native::todo_write::TodoWrite;
     use crate::tools::registry::ToolSource;
     use crate::tools::test_support::NamedMock;
-    use crate::tools::{TODOWRITE_TOOL_NAME, ToolEffect, audited_local_tool, local_tool};
+    use crate::tools::{
+        CODE_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect, audited_local_tool, local_tool,
+    };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId};
 
     const AUTH_ERROR_STATUS: u16 = 401;
+    const REFRESHED_SYSTEM: &str = "fresh system prefix";
+    const REFRESH_FAILED: &str = "context refresh failed";
+    const REFRESHED_ENVIRONMENT: &str = "<system-reminder>\n# Environment\n\n- Working directory: /current\n- Date: 2026-10-26\n</system-reminder>";
     const DECISION_BASE_URL: &str = "http://127.0.0.1:1";
     const DECISION_GOAL: &str = "tests pass";
+    const FEATURE_INPUT_TOKENS: u64 = 1_000;
+    /// `jev-latest`, the default TypeSafe model, per million input tokens.
+    const JEV_INPUT_RATE: f64 = 0.042;
+    const TOKENS_PER_MILLION: f64 = 1_000_000.0;
+    const COST_TOLERANCE: f64 = 1e-12;
     const LOGS_EVERY_CHECK: &str = "each goal check must log one evaluation and report its fields";
+    const KICKOFF_UNJUDGED: &str =
+        "the run that was busy when a goal arrived must end without judging it";
     const DECISION_VERDICT: &str = "not yet verified";
     const DECISION_SKILL: &str = "test-helper";
     const DECISION_SKILL_TASK: &str = "effect-suggestion-regression";
@@ -4952,6 +5229,9 @@ mod tests {
     const RECALL_NOTE: &str = "release.md";
     const RECALL_CONTENT: &str = "# Release tags\nSign them before publishing.";
     const RECALL_ROOT: &str = "call-recall";
+    const UNRELATED_REQUEST: &str = "Tidy the workspace";
+    const PENDING_STATUS: &str = "pending";
+    const IN_PROGRESS_STATUS: &str = "in_progress";
 
     #[test]
     fn peer_wake_without_a_claim_does_not_request_the_model() {
@@ -5024,8 +5304,10 @@ mod tests {
                 model: request.model.clone(),
                 answers,
                 usage: Usage {
-                    input_tokens: 0,
+                    input_tokens: FEATURE_INPUT_TOKENS,
                     output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                 },
                 cache_hit: false,
             })
@@ -5070,6 +5352,65 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn decision_spend_is_counted_against_the_goal_and_reported_before_done() {
+        smol::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let mut history = History::new(Vec::new());
+            let (agent, events) = make_agent(MockProvider::new(vec![]), &mut history);
+            agent.goal.set(DECISION_GOAL).unwrap();
+            let decisions = feature_decisions(
+                &directory,
+                FeatureMode::Shadow,
+                0.0,
+                1.0,
+                false,
+                Arc::default(),
+            );
+            agent.permissions.set_decisions(Some(decisions.clone()));
+            decisions
+                .evaluate(
+                    DecisionFeature::Workflow,
+                    &json!({"reply": DECISION_VERDICT}),
+                    decision_questions::QUESTION_TOOL_NUDGE.as_ref().unwrap(),
+                    &DecisionContext::default(),
+                )
+                .await
+                .unwrap()
+                .result
+                .unwrap();
+            agent.emit_done(DoneReason::EndTurn).unwrap();
+            let expected = FEATURE_INPUT_TOKENS as f64 * JEV_INPUT_RATE / TOKENS_PER_MILLION;
+            let reported: Vec<_> = events.try_iter().map(|envelope| envelope.event).collect();
+            let [
+                AgentEvent::ModelUsage {
+                    provider,
+                    purpose: LedgerPurpose::Decision,
+                    cost: Some(cost),
+                    billing: Billing::Api,
+                    ..
+                },
+                AgentEvent::Done { .. },
+            ] = reported.as_slice()
+            else {
+                panic!("expected the decision spend, then done: {reported:?}");
+            };
+            assert_eq!(provider, DECISION_PROVIDER);
+            assert!((cost - expected).abs() < COST_TOLERANCE);
+            let goal_cost = agent.goal.snapshot().unwrap().cost.unwrap();
+            assert!((goal_cost - expected).abs() < COST_TOLERANCE);
+            agent.emit_done(DoneReason::EndTurn).unwrap();
+            assert!(matches!(
+                events
+                    .try_iter()
+                    .map(|envelope| envelope.event)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [AgentEvent::Done { .. }]
+            ));
+        });
     }
 
     fn decision_skill(name: &str) -> SkillInventoryEntry {
@@ -5606,12 +5947,12 @@ mod tests {
     }
 
     #[test_case(|_| {}, true ; "main_session")]
-    #[test_case(|agent| agent.root_tool_use_id = Some(RECALL_ROOT.into()), false ; "subagent_run")]
-    #[test_case(|agent| agent.audience = ToolAudience::GENERAL_SUB, false ; "not_the_main_audience")]
+    #[test_case(|agent| agent.root_tool_use_id = Some(RECALL_ROOT.into()), true ; "subagent_run")]
+    #[test_case(|agent| agent.audience = ToolAudience::GENERAL_SUB, true ; "not_the_main_audience")]
     #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[MEMORY_TOOL_NAME]), false ; "memory_tool_filtered_out")]
     #[test_case(|agent| agent.memory_store = None, false ; "no_memory")]
     #[test_case(|agent| agent.permissions.set_decisions(None), false ; "no_engine")]
-    fn memory_recall_reaches_only_a_main_session_that_can_read_memory(
+    fn memory_recall_reaches_any_agent_that_can_read_memory(
         adjust: fn(&mut Agent<'_>),
         recalled: bool,
     ) {
@@ -5659,19 +6000,93 @@ mod tests {
 
             assert_eq!(recall_reminders(&captured.lock().unwrap()[0]), reminders);
             assert_eq!(calls.load(Ordering::Relaxed), asked);
-            let rows: Vec<NoteOutcome> = events
+            let heard: Vec<Option<NoteOutcome>> = events
                 .try_iter()
                 .filter_map(|envelope| match envelope.event {
+                    AgentEvent::DecisionPending(pending)
+                        if pending.feature == DecisionFeature::MemoryRecall =>
+                    {
+                        Some(None)
+                    }
+                    AgentEvent::DecisionSettled(settled)
+                        if settled.feature == DecisionFeature::MemoryRecall =>
+                    {
+                        panic!("the row settles the wait")
+                    }
                     AgentEvent::Decision(note)
                         if note.feature == DecisionFeature::MemoryRecall
                             && matches!(note.anchor, NoteAnchor::History(_)) =>
                     {
-                        Some(note.outcome)
+                        Some(Some(note.outcome))
                     }
                     _ => None,
                 })
                 .collect();
-            assert_eq!(rows, Vec::from_iter(outcome));
+            let expected: Vec<Option<NoteOutcome>> = outcome
+                .map(|outcome| vec![None, Some(outcome)])
+                .unwrap_or_default();
+            assert_eq!(heard, expected);
+        });
+    }
+
+    /// The model plans one step, waits `waiting` requests, then starts it;
+    /// the step's words are the only ones the note shares.
+    #[test_case(RECALL_SPACING_REQUESTS - 1, 1 ; "once_requests_have_passed")]
+    #[test_case(0, 0 ; "never_right_after_the_last")]
+    fn memory_recall_follows_a_started_step(waiting: usize, reminders: usize) {
+        smol::block_on(async {
+            let state = tempdir();
+            let step = |status: &str| {
+                tool_use_response(
+                    TODOWRITE_TOOL_NAME,
+                    json!({"todos": [{"content": RECALL_REQUEST, "status": status}]}),
+                )
+            };
+            let mut responses: Vec<StreamResponse> =
+                (0..waiting).map(|_| step(PENDING_STATUS)).collect();
+            responses.push(step(IN_PROGRESS_STATUS));
+            responses.extend([answer(FIRST_ANSWER), answer(SECOND_ANSWER)]);
+            let provider = MockProvider::new(responses);
+            let captured = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(Vec::new());
+            let (mut agent, events) = recalling_agent(
+                &mut history,
+                state.path(),
+                FeatureMode::Advise,
+                NoteEngine::scoring(&[(RECALL_NOTE, RELEVANT)]),
+                provider,
+            );
+            install_todo_tool(&agent);
+
+            agent
+                .run(AgentInput {
+                    message: UNRELATED_REQUEST.into(),
+                    ..default_input()
+                })
+                .await
+                .unwrap();
+            drop(agent);
+
+            let started_by = NoteAnchor::Tool(history.todos_call().unwrap().to_owned());
+            let recalls: Vec<(NoteAnchor, bool)> = events
+                .try_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::Decision(note) if note.feature == DecisionFeature::MemoryRecall => {
+                        Some((note.anchor, note.summary.starts_with(STEP_STARTED_CAUSE)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(recalls, vec![(started_by, true); reminders]);
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests[..=waiting]
+                    .iter()
+                    .map(|request| recall_reminders(request))
+                    .sum::<usize>(),
+                0
+            );
+            assert_eq!(recall_reminders(&requests[waiting + 1]), reminders);
         });
     }
 
@@ -5896,12 +6311,13 @@ mod tests {
         let items = history.transcript().count();
         assert_ne!(items, history.len());
         let (agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
-        agent.emit_decision(NoteDraft {
+        agent.decision_rows().emit(NoteDraft {
             feature: DecisionFeature::MemoryRecall,
             mode: FeatureMode::Advise,
             outcome: NoteOutcome::Acted,
             summary: DECISION_NOTE_SUMMARY.into(),
             details: Vec::new(),
+            screening: None,
         });
         let anchors: Vec<NoteAnchor> = events
             .try_iter()
@@ -5971,6 +6387,7 @@ mod tests {
     const PUBLISHED_CONTEXT_WINDOW: u32 = 123_456;
     const CAPTURED_CONTEXT_MISSING: &str = "current request must publish before provider dispatch";
     const PREPARED_CONTEXT_MISSING: &str = "completed turn must publish its next request";
+    const PREFIX_TASK: &str = "prefix-task";
     const BLOCKING_TOOL_NAME: &str = "blocking_context_tool";
     const BLOCKING_TOOL_RESULT: &str = "The blocking tool completed and returned this deliberately long result so the actual tool-result snapshot is distinguishable from the temporary unavailable-result projection used while execution is pending.";
     const BLOCKING_TOOL_CONTEXT_MISSING: &str =
@@ -6463,6 +6880,157 @@ mod tests {
         });
     }
 
+    struct TestContextRefresh {
+        fail: bool,
+        calls: usize,
+    }
+
+    impl ContextRefresh for TestContextRefresh {
+        fn refresh<'a>(
+            &'a mut self,
+            history: &'a History,
+            active: ActiveContext<'a>,
+        ) -> BoxFuture<'a, Result<RefreshedContext, AgentError>> {
+            Box::pin(async move {
+                self.calls += 1;
+                assert!(
+                    history
+                        .as_slice()
+                        .iter()
+                        .any(|message| message.is_compaction_summary)
+                );
+                if self.fail {
+                    return Err(AgentError::Config {
+                        message: REFRESH_FAILED.into(),
+                    });
+                }
+                Ok(RefreshedContext {
+                    system: REFRESHED_SYSTEM.into(),
+                    environment: Some(REFRESHED_ENVIRONMENT.into()),
+                    instructions: None,
+                    memory: None,
+                    configuration: None,
+                    tools: active.tools.clone(),
+                    tool_filter: active.tool_filter.clone(),
+                    loaded_instructions: LoadedInstructions::new(),
+                    remote_project_context: None,
+                    task_environment: crate::template::env_vars(),
+                    memory_store: None,
+                })
+            })
+        }
+    }
+
+    #[test_case(false; "fresh_context")]
+    #[test_case(true; "refresh_failure")]
+    fn automatic_compaction_refreshes_before_completion(fail: bool) {
+        smol::block_on(async {
+            let mut history = History::new(vec![Message::user("first".into())]);
+            let old_epoch = history.epoch();
+            let mut refresh = TestContextRefresh { fail, calls: 0 };
+            let (agent, events) = make_agent(
+                MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+                &mut history,
+            );
+            let old_system = agent.system.clone();
+            let mut agent = agent.with_compaction_refresh(&mut refresh);
+            let result = agent.do_compact().await;
+            let events: Vec<_> = events.drain().map(|envelope| envelope.event).collect();
+            if fail {
+                assert!(
+                    matches!(result, Err(AgentError::Config { message }) if message == REFRESH_FAILED)
+                );
+                assert_eq!(agent.history.epoch(), old_epoch);
+                assert_eq!(agent.system, old_system);
+                assert!(!events.iter().any(|event| matches!(
+                    event,
+                    AgentEvent::CompactionDone
+                        | AgentEvent::TurnComplete(_)
+                        | AgentEvent::Injected { .. }
+                )));
+            } else {
+                result.unwrap();
+                assert_eq!(agent.system, REFRESHED_SYSTEM);
+                assert_eq!(
+                    last_announced(
+                        agent.history.as_slice(),
+                        &[crate::prompt::ENVIRONMENT_MARKER]
+                    ),
+                    Some(REFRESHED_ENVIRONMENT)
+                );
+                let injected = events.iter().position(|event| matches!(event, AgentEvent::Injected { text, .. } if text == REFRESHED_ENVIRONMENT)).unwrap();
+                let done = events
+                    .iter()
+                    .position(|event| matches!(event, AgentEvent::CompactionDone))
+                    .unwrap();
+                assert!(injected < done);
+                assert!(
+                    agent
+                        .standing_reminders(agent.history.as_slice())
+                        .await
+                        .is_empty()
+                );
+            }
+            drop(agent);
+            assert_eq!(refresh.calls, 1);
+        });
+    }
+
+    struct WaitingContextRefresh(flume::Sender<()>);
+
+    impl ContextRefresh for WaitingContextRefresh {
+        fn refresh<'a>(
+            &'a mut self,
+            _: &'a History,
+            _: ActiveContext<'a>,
+        ) -> BoxFuture<'a, Result<RefreshedContext, AgentError>> {
+            Box::pin(async move {
+                self.0.send(()).unwrap();
+                future::pending().await
+            })
+        }
+    }
+
+    #[test]
+    fn cancellation_during_context_refresh_keeps_history_and_summary_spend() {
+        smol::block_on(async {
+            let mut history = History::new(vec![Message::user("first".into())]);
+            let epoch = history.epoch();
+            let response = text_response(StopReason::EndTurn);
+            let usage = response.usage;
+            let (started, ready) = flume::bounded(1);
+            let mut refresh = WaitingContextRefresh(started);
+            let (agent, events) = make_agent(MockProvider::new(vec![response]), &mut history);
+            let (trigger, token) = CancelToken::new();
+            let mut agent = agent
+                .with_cancel(token)
+                .with_compaction_refresh(&mut refresh);
+            let (result, ()) = future::zip(agent.do_compact(), async {
+                ready.recv_async().await.unwrap();
+                trigger.cancel();
+            })
+            .await;
+            assert!(matches!(result, Err(AgentError::Cancelled)));
+            assert_eq!(agent.history.epoch(), epoch);
+            assert_eq!(agent.total_usage.input, usage.input);
+            assert_eq!(agent.total_usage.output, usage.output);
+            let events: Vec<_> = events.drain().map(|envelope| envelope.event).collect();
+            assert!(events.iter().any(|event| matches!(
+                event,
+                AgentEvent::ModelUsage {
+                    purpose: LedgerPurpose::Compaction,
+                    ..
+                }
+            )));
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                AgentEvent::CompactionDone
+                    | AgentEvent::TurnComplete(_)
+                    | AgentEvent::Injected { .. }
+            )));
+        });
+    }
+
     struct MockInterruptSource {
         commands: Mutex<VecDeque<ExtractedCommand>>,
     }
@@ -6505,6 +7073,35 @@ mod tests {
                 agent.goal_completion(DoneReason::EndTurn).await.unwrap();
                 assert_eq!(requests.lock().unwrap().len(), 1);
             }
+        });
+    }
+
+    #[test_case(true; "with_queued_input")]
+    #[test_case(false; "idle")]
+    fn a_goal_owing_its_kickoff_ends_the_turn_unjudged(pending: bool) {
+        smol::block_on(async {
+            let mut history = History::new(Vec::new());
+            let provider = MockProvider::new(vec![goal_response(true, false, DECISION_VERDICT)]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let (mut agent, events) = make_agent(provider, &mut history);
+            agent.goal.set_pending_kickoff(DECISION_GOAL).unwrap();
+            agent.interrupt_source = Some(Arc::new(PendingInput(AtomicBool::new(pending))));
+
+            assert!(matches!(
+                agent.goal_completion(DoneReason::EndTurn).await.unwrap(),
+                TurnOutcome::Done(DoneReason::EndTurn)
+            ));
+
+            assert!(requests.lock().unwrap().is_empty(), "{KICKOFF_UNJUDGED}");
+            assert_eq!(agent.goal.snapshot().unwrap().evaluations, 0);
+            assert!(agent.goal.kickoff_pending(), "{KICKOFF_UNJUDGED}");
+            assert!(
+                !events.try_iter().any(|event| matches!(
+                    event.event,
+                    AgentEvent::GoalDeferred { .. } | AgentEvent::GoalEvaluating { .. }
+                )),
+                "{KICKOFF_UNJUDGED}"
+            );
         });
     }
 
@@ -7440,6 +8037,35 @@ mod tests {
             assert_eq!(captured.window.tokens, PUBLISHED_CONTEXT_WINDOW);
             assert_eq!(prepared.window.tokens, PUBLISHED_CONTEXT_WINDOW);
             assert!(prepared.usage.messages > captured.usage.messages);
+        });
+    }
+
+    #[test_case(|_| {}, None ; "main_run")]
+    #[test_case(|a| a.root_tool_use_id = Some(PREFIX_TASK.into()), Some(PREFIX_TASK) ; "subagent_run")]
+    fn only_a_task_run_publishes_its_request_prefix(
+        adjust: fn(&mut Agent<'_>),
+        published: Option<&str>,
+    ) {
+        smol::block_on(async {
+            let store = ContextStore::new();
+            let key = ContextKey::task(PREFIX_TASK);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent(
+                MockProvider::new(vec![text_response(StopReason::EndTurn)]),
+                &mut history,
+            );
+            agent.context_publisher = Some(store.publisher(key.clone()));
+            agent.cache_key = Some(CacheKey::task(None, PREFIX_TASK));
+            adjust(&mut agent);
+
+            agent.run(default_input()).await.unwrap();
+
+            let prefix = store.request_prefix(&key);
+            assert_eq!(
+                prefix.as_ref().and_then(|prefix| prefix.cache_key.clone()),
+                published.map(|task| CacheKey::task(None, task))
+            );
+            assert!(prefix.is_none_or(|prefix| prefix.system == agent.system));
         });
     }
 
@@ -8689,6 +9315,7 @@ mod tests {
                 &mut history,
             );
             agent.config.generate_titles = false;
+            agent.mode = plan_mode();
             agent.auto_compact = true;
             agent.measured = Some(MeasuredContext {
                 reported: u32::MAX,
@@ -9459,6 +10086,15 @@ mod tests {
                 |b| matches!(b, ContentBlock::Text { text } if text.contains("<user-interrupt>")),
             )
         })
+    }
+
+    #[test_case("use blue", "<user-interrupt>" ; "a user steer reads as the user")]
+    #[test_case(&format!("{GUIDANCE_PREFIX}\n\nuse blue"), "<agent-guidance>" ; "agent guidance reads as the agent")]
+    fn queued_messages_name_who_sent_them(display: &str, opening: &str) {
+        let wrapped = queued_message(display);
+
+        assert!(wrapped.starts_with(opening));
+        assert!(wrapped.contains(display));
     }
 
     fn tool_call_response(tool_name: &str, tool_id: &str) -> StreamResponse {

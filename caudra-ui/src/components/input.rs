@@ -3,6 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::app::shell::parse_shell_prefix;
+use crate::components::command::Completion;
 use crate::components::keybindings::leader;
 use crate::highlight;
 use crate::input_document::{
@@ -39,6 +40,8 @@ const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
 const PREFIX_WIDTH: u16 = 2;
 const SPACE: char = ' ';
+/// The blank cell the caret occupies past the end of a line.
+const CARET_CELL: &str = " ";
 const IMAGE_CHIP_GAP: &str = " ";
 const COMPOSER_RAIL_WIDTH: u16 = 1;
 const COMPOSER_VERTICAL_PADDING: u16 = 1;
@@ -68,14 +71,29 @@ const RESUME_TASK_PLACEHOLDER: &str = "Continue this failed task...";
 const ASK_PREFIX: &str = "Ask caudra to ";
 const ASK_SUFFIX: &str = "...";
 const BLANK_PLACEHOLDER: &str = " ";
-const ADMISSION_OPTIONS: [(&str, &str, PromptAdmission); 3] = [
+/// A send control: its key, its word, and the admission it sends with.
+pub(crate) type AdmissionOption = (&'static str, &'static str, PromptAdmission);
+const GUIDE_WORD: &str = "guide";
+const REPLACE_WORD: &str = "replace";
+const REPLACE_OPTION: AdmissionOption = (
+    leader::INTERRUPT_PROMPT.label,
+    REPLACE_WORD,
+    PromptAdmission::Interrupt,
+);
+/// The main chat while a run is busy.
+pub(crate) const MAIN_ADMISSIONS: [AdmissionOption; 3] = [
     ("Enter", "next", PromptAdmission::Queue),
-    (leader::STEER_PROMPT.label, "guide", PromptAdmission::Steer),
     (
-        leader::INTERRUPT_PROMPT.label,
-        "replace",
-        PromptAdmission::Interrupt,
+        leader::STEER_PROMPT.label,
+        GUIDE_WORD,
+        PromptAdmission::Steer,
     ),
+    REPLACE_OPTION,
+];
+/// A running task's chat, which has no next run to wait for.
+pub(crate) const TASK_ADMISSIONS: [AdmissionOption; 2] = [
+    ("Enter", GUIDE_WORD, PromptAdmission::Steer),
+    REPLACE_OPTION,
 ];
 const TIP_NEXT: &str = "Waits until this run and its background work finish";
 const TIP_GUIDE: &str = "Joins this run before its next model request, without stopping it";
@@ -91,14 +109,12 @@ pub(crate) fn control_tip(meaning: &str, key: &str) -> String {
 pub(crate) struct AdmissionHit {
     pub area: Rect,
     pub admission: PromptAdmission,
+    key: &'static str,
 }
 
 impl AdmissionHit {
     /// What sending this way does, and the key that does it without the mouse.
     pub(crate) fn tip(self) -> Option<Tip> {
-        let (key, _, _) = ADMISSION_OPTIONS
-            .iter()
-            .find(|(_, _, admission)| *admission == self.admission)?;
         let meaning = match self.admission {
             PromptAdmission::Queue => TIP_NEXT,
             PromptAdmission::Steer => TIP_GUIDE,
@@ -107,7 +123,7 @@ impl AdmissionHit {
         Some(Tip::at(
             TipKey::Admission(self.admission),
             self.area,
-            control_tip(meaning, key),
+            control_tip(meaning, self.key),
         ))
     }
 }
@@ -165,6 +181,8 @@ pub enum InputAction {
     EditPaste(PasteId),
     ContinueLine,
     PaletteSync(String),
+    /// The caret moved without an edit, which only the slash palette reads.
+    CaretMoved,
     Passthrough(KeyEvent),
     None,
 }
@@ -225,7 +243,9 @@ pub struct InputBox {
     pub(crate) buffer: InputDocument,
     history: InputHistory,
     history_index: Option<usize>,
-    draft: InputDraft,
+    /// The draft set aside while history is browsed, kept whole so its undo
+    /// history is still there when the reader comes back to it.
+    parked: Option<InputDocument>,
     scroll_y: u16,
     follow_cursor: bool,
     placeholder_hint: &'static str,
@@ -294,9 +314,13 @@ impl InputBox {
             _ => {}
         }
 
-        match self.buffer.handle_key(key).changed() {
-            true => InputAction::PaletteSync(self.buffer.palette_text()),
-            false => InputAction::None,
+        let caret = self.buffer.cursor_offset();
+        if self.buffer.handle_key(key).changed() {
+            InputAction::PaletteSync(self.buffer.palette_text())
+        } else if self.buffer.cursor_offset() != caret {
+            InputAction::CaretMoved
+        } else {
+            InputAction::None
         }
     }
 
@@ -360,7 +384,7 @@ impl InputBox {
             buffer: InputDocument::new(),
             history,
             history_index: None,
-            draft: InputDraft::default(),
+            parked: None,
             scroll_y: 0,
             follow_cursor: true,
             placeholder_hint: random_placeholder_hint(),
@@ -499,10 +523,21 @@ impl InputBox {
     }
 
     pub fn discard(&mut self) {
+        self.buffer.clear();
+        self.forget_draft_state();
+    }
+
+    /// [`Self::discard`] as an edit the reader can undo. Attached images are
+    /// not text and stay gone.
+    pub fn clear_undoably(&mut self) {
+        self.buffer.replace_all("");
+        self.forget_draft_state();
+    }
+
+    fn forget_draft_state(&mut self) {
         self.pending_images.clear();
         self.history_index = None;
-        self.draft = InputDraft::default();
-        self.buffer.clear();
+        self.parked = None;
         self.scroll_y = 0;
     }
 
@@ -569,6 +604,12 @@ impl InputBox {
         self.buffer.move_to_end();
     }
 
+    pub(crate) fn complete(&mut self, completion: &Completion) {
+        self.follow_cursor = true;
+        self.buffer
+            .complete(completion.range.clone(), &completion.text, completion.caret);
+    }
+
     pub(crate) fn expand_pastes(&mut self) {
         self.buffer.expand_pastes();
     }
@@ -579,7 +620,7 @@ impl InputBox {
         }
         let new_index = match self.history_index {
             None => {
-                self.draft = self.buffer.draft();
+                self.parked = Some(mem::replace(&mut self.buffer, InputDocument::new()));
                 self.history.len() - 1
             }
             Some(0) => return,
@@ -601,8 +642,7 @@ impl InputBox {
             self.set_input(entry);
         } else {
             self.history_index = None;
-            let draft = mem::take(&mut self.draft);
-            self.set_draft(draft);
+            self.buffer = self.parked.take().unwrap_or_else(InputDocument::new);
         }
     }
 
@@ -623,6 +663,10 @@ impl InputBox {
         (rows_above + wrap_row) as u16
     }
 
+    /// `ghost` is dim text after the caret, such as the rest of a command the
+    /// palette suggests, drawn only while the caret ends a one-line draft
+    /// with nothing selected.
+    #[allow(clippy::too_many_arguments)]
     pub fn view(
         &mut self,
         frame: &mut Frame,
@@ -631,6 +675,7 @@ impl InputBox {
         border_style: Style,
         focused: bool,
         top_right_hint: Option<Line<'_>>,
+        ghost: Option<&str>,
     ) {
         grab_scope!("input", area);
         let content_area = content_area(area);
@@ -739,6 +784,17 @@ impl InputBox {
                 .collect()
         };
 
+        if let Some(ghost) = ghost.filter(|_| cursor_visible && self.caret_ends_one_line())
+            && let Some(line) = styled_lines.last_mut()
+            && line
+                .spans
+                .pop_if(|span| span.content == CARET_CELL)
+                .is_some()
+        {
+            let base = theme::current().input_placeholder;
+            line.spans.extend(cursor_on_first_char(ghost, base, true));
+        }
+
         if !self.pending_images.is_empty() {
             styled_lines.push(self.image_chips_line());
         }
@@ -783,6 +839,13 @@ impl InputBox {
             ));
         }
         Line::from(spans)
+    }
+
+    fn caret_ends_one_line(&self) -> bool {
+        let [line] = self.buffer.lines() else {
+            return false;
+        };
+        self.buffer.x() == line.chars().count() && self.buffer.selection_on_line(0).is_none()
     }
 
     /// The attached picture whose chip sits under the pointer.
@@ -999,13 +1062,16 @@ impl InputBox {
     }
 }
 
-fn cursor_on_first_char(text: &'static str, base: Style, focused: bool) -> [Span<'static>; 2] {
+fn cursor_on_first_char(text: &str, base: Style, focused: bool) -> [Span<'static>; 2] {
     let (first, rest) = text.split_at(text.chars().next().map_or(0, char::len_utf8));
     let cursor = match focused {
         true => base.patch(theme::current().cursor),
         false => base,
     };
-    [Span::styled(first, cursor), Span::styled(rest, base)]
+    [
+        Span::styled(first.to_owned(), cursor),
+        Span::styled(rest.to_owned(), base),
+    ]
 }
 
 fn random_placeholder_hint() -> &'static str {
@@ -1037,10 +1103,11 @@ pub(crate) fn content_area(area: Rect) -> Rect {
 pub(crate) fn admission_hint(
     area: Rect,
     hovered: Option<PromptAdmission>,
+    options: &[AdmissionOption],
 ) -> (Line<'static>, Vec<AdmissionHit>) {
     let theme = theme::current();
     let hint_area = top_right_hint_area(area);
-    let full_width = ADMISSION_OPTIONS
+    let full_width = options
         .iter()
         .map(|(key, description, _)| {
             ADMISSION_SEPARATOR.width()
@@ -1054,10 +1121,10 @@ pub(crate) fn admission_hint(
     } else {
         hint_area.x
     };
-    let mut spans = Vec::with_capacity(ADMISSION_OPTIONS.len() * 3);
-    let mut hits = Vec::with_capacity(ADMISSION_OPTIONS.len());
+    let mut spans = Vec::with_capacity(options.len() * 3);
+    let mut hits = Vec::with_capacity(options.len());
 
-    for (key, description, admission) in ADMISSION_OPTIONS {
+    for &(key, description, admission) in options {
         spans.push(Span::raw(ADMISSION_SEPARATOR));
         x = x.saturating_add(ADMISSION_SEPARATOR.width() as u16);
         let key_width = key.width() as u16;
@@ -1081,6 +1148,7 @@ pub(crate) fn admission_hint(
             hits.push(AdmissionHit {
                 area: Rect::new(x, hint_area.y, control_width, 1),
                 admission,
+                key,
             });
         }
         x = x.saturating_add(control_width);
@@ -1360,7 +1428,7 @@ fn overlay_cursor(spans: Vec<Span<'static>>, cursor_char_pos: usize) -> Vec<Span
         pos += span_len;
     }
     if !cursor_placed {
-        result.push(Span::styled(" ", caret));
+        result.push(Span::styled(CARET_CELL, caret));
     }
     result
 }
@@ -1704,7 +1772,7 @@ mod tests {
         input.history_up();
         input.history_down();
         assert_eq!(input.buffer.value(), "line1\nline2");
-        assert!(input.is_at_first_line());
+        assert!(input.is_at_last_line());
 
         input.submit();
         input.history_up();
@@ -1756,16 +1824,52 @@ mod tests {
         height: u16,
         placeholder: Placeholder,
     ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        render_input_ghosted(input, width, height, placeholder, None)
+    }
+
+    fn render_input_ghosted(
+        input: &mut InputBox,
+        width: u16,
+        height: u16,
+        placeholder: Placeholder,
+        ghost: Option<&str>,
+    ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
         let border_style = Style::new().fg(theme::current().mode_build);
         let backend = ratatui::backend::TestBackend::new(width, height);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
             .draw(|frame| {
                 let area = Rect::new(0, 0, width, height);
-                input.view(frame, area, placeholder, border_style, true, None);
+                input.view(frame, area, placeholder, border_style, true, None, ghost);
             })
             .unwrap();
         terminal
+    }
+
+    const GHOST: &str = "nking";
+
+    #[test_case("/thi", true ; "after_the_caret_at_the_end")]
+    #[test_case("/thi\nmore", false ; "never_in_a_multi_line_draft")]
+    fn ghost_text_follows_the_caret(text: &str, shown: bool) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste(text);
+        let terminal = render_input_ghosted(&mut input, 40, 4, Placeholder::Blank, Some(GHOST));
+        let first_line = text.lines().next().unwrap_or_default();
+        let row = rendered_row(&terminal, 1);
+        assert_eq!(
+            row == format!("{CHEVRON}{first_line}{GHOST}"),
+            shown,
+            "{row:?}"
+        );
+    }
+
+    #[test]
+    fn ghost_text_waits_for_the_caret_to_reach_the_end() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste("/thi");
+        input.handle_key(KeyEvent::from(KeyCode::Left));
+        let terminal = render_input_ghosted(&mut input, 40, 4, Placeholder::Blank, Some(GHOST));
+        assert_eq!(rendered_row(&terminal, 1), format!("{CHEVRON}/thi"));
     }
 
     fn render_input(
@@ -1776,11 +1880,14 @@ mod tests {
         render_input_with(input, width, height, Placeholder::Suggestion)
     }
 
-    #[test]
-    fn admission_hint_hits_exclude_separators_and_hover_only_the_control() {
+    #[test_case(&MAIN_ADMISSIONS ; "main_chat")]
+    #[test_case(&TASK_ADMISSIONS ; "task_chat")]
+    fn admission_hint_hits_exclude_separators_and_hover_only_the_control(
+        options: &[AdmissionOption],
+    ) {
         let area = Rect::new(0, 0, 80, 3);
-        let (hint, hits) = admission_hint(area, Some(PromptAdmission::Steer));
-        assert_eq!(hits.len(), ADMISSION_OPTIONS.len());
+        let (hint, hits) = admission_hint(area, Some(PromptAdmission::Steer), options);
+        assert_eq!(hits.len(), options.len());
         assert!(hits.iter().all(|hit| {
             hit.area.width > 0 && hit.area.right() <= area.right() && hit.area.y == area.y
         }));
@@ -1797,6 +1904,7 @@ mod tests {
                     Style::new(),
                     true,
                     Some(hint.clone()),
+                    None,
                 );
             })
             .unwrap();
@@ -1821,6 +1929,21 @@ mod tests {
                 .style()
                 .add_modifier
                 .contains(Modifier::REVERSED)
+        );
+    }
+
+    #[test]
+    fn a_task_composer_offers_guide_and_replace_but_never_next() {
+        let area = Rect::new(0, 0, 80, 3);
+        let (hint, hits) = admission_hint(area, None, &TASK_ADMISSIONS);
+        let shown = hint.to_string();
+
+        assert!(shown.contains(&format!("Enter{ADMISSION_DESCRIPTION_GAP}{GUIDE_WORD}")));
+        assert!(shown.contains(REPLACE_WORD));
+        assert!(!shown.contains(MAIN_ADMISSIONS[0].1));
+        assert_eq!(
+            hits.iter().map(|hit| hit.admission).collect::<Vec<_>>(),
+            [PromptAdmission::Steer, PromptAdmission::Interrupt]
         );
     }
 
@@ -1902,6 +2025,45 @@ mod tests {
             "{EDIT_NOT_UNDONE}"
         );
         assert_eq!(input.buffer.display_text(), DRAFT, "{EDIT_NOT_UNDONE}");
+    }
+
+    #[test]
+    fn browsing_history_keeps_the_drafts_undo() {
+        const DRAFT: &str = "read src";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "earlier");
+        type_text(&mut input, DRAFT);
+        input.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+
+        input.history_up();
+        input.history_down();
+        input.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+
+        assert_eq!(input.buffer.display_text(), DRAFT, "{EDIT_NOT_UNDONE}");
+    }
+
+    #[test]
+    fn a_cleared_draft_comes_back_with_undo() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste("a\nb\nc");
+        type_text(&mut input, "explain");
+
+        input.clear_undoably();
+        assert!(input.is_empty());
+        input.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL));
+
+        assert_eq!(input.buffer.value(), "a\nb\nc explain", "{EDIT_NOT_UNDONE}");
+        assert!(input.has_pastes(), "{EDIT_NOT_UNDONE}");
+    }
+
+    #[test]
+    fn a_caret_move_reports_itself() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, "/go");
+        assert!(matches!(
+            input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)),
+            InputAction::CaretMoved
+        ));
     }
 
     fn reversed(buffer: &ratatui::buffer::Buffer, x: u16, y: u16) -> bool {

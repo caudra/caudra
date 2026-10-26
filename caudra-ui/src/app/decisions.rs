@@ -23,7 +23,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use tracing::warn;
 
-use super::{App, DECISIONS_USAGE};
+use super::App;
 use crate::components::Action;
 use crate::components::decisions_modal::{
     DecisionsAction, DecisionsFetchState, DecisionsModalContext, DecisionsScope, DecisionsSnapshot,
@@ -194,7 +194,7 @@ impl App {
         vec![Action::RefreshModels]
     }
 
-    /// `/decision-next`: the endpoint after the active one, in name order.
+    /// `/decisions next`: the endpoint after the active one, in name order.
     pub(super) fn cycle_decision_endpoint(
         &mut self,
         providers: impl FnOnce() -> ProvidersConfig,
@@ -211,16 +211,13 @@ impl App {
         }
     }
 
-    /// Screens with `decisions` from now on. Content this session already flagged stays
-    /// flagged, so a rebuilt engine never loosens what the session may do.
+    /// Screens with `decisions` from now on. What this session already
+    /// flagged or could not screen still tightens it, so a rebuilt engine
+    /// never loosens what the session may do.
     pub(crate) fn adopt_decisions(&self, decisions: &Decisions) {
         let adopted = decisions.for_session(self.state.session.id);
-        if self
-            .permissions
-            .decisions()
-            .is_some_and(|current| current.is_tainted())
-        {
-            adopted.mark_tainted();
+        if let Some(current) = self.permissions.decisions() {
+            adopted.inherit_taint(&current.taint());
         }
         self.permissions.set_decisions(Some(adopted));
     }
@@ -233,11 +230,7 @@ impl App {
         }
     }
 
-    pub(super) fn execute_decisions(&mut self, args: &str) {
-        if !args.trim().is_empty() {
-            self.flash(DECISIONS_USAGE.into());
-            return;
-        }
+    pub(super) fn execute_decisions(&mut self) {
         self.decisions_modal.open();
         self.refresh_decisions();
     }
@@ -323,7 +316,7 @@ impl App {
         let ctx = DecisionsModalContext {
             config,
             status: &status,
-            tainted: decisions.as_ref().is_some_and(Decisions::is_tainted),
+            taint: decisions.as_ref().map(Decisions::taint).unwrap_or_default(),
             mode: &mode,
             key_source: decisions.as_ref().and_then(Decisions::key_source),
             log_path: &log_path,
@@ -429,7 +422,7 @@ mod tests {
 
     use arc_swap::ArcSwapOption;
     use async_trait::async_trait;
-    use caudra_agent::decisions::{DecisionContext, PermissionPurpose};
+    use caudra_agent::decisions::{DecisionContext, PermissionPurpose, Taint};
     use caudra_config::decisions::{
         DecisionEndpoint, DecisionEndpointDef, DecisionFeatures, DecisionProtocol,
     };
@@ -455,7 +448,7 @@ mod tests {
     use crate::components::now_secs;
     use crate::components::status_bar::StatusBarHitTarget;
 
-    const DECISION_MODEL_COMMAND: &str = "/decision-model";
+    const DECISION_MODEL_COMMAND: &str = "/decisions model";
     const OTHER_SESSION: &str = "other-session";
     const OTHER_PROJECT: &str = "/elsewhere";
     const QUESTION_SET: &str = "test-questions";
@@ -572,7 +565,7 @@ mod tests {
             ],
         );
 
-        app.execute_decisions("");
+        app.execute_decisions();
 
         assert!(app.decisions_modal.is_open());
         let state = settled(&app);
@@ -613,7 +606,7 @@ mod tests {
         let (_tmp, mut app) = isolated_app();
         let project = project(&app);
         log_rows(&app, &[(OTHER_SESSION, OTHER_PROJECT)]);
-        app.execute_decisions("");
+        app.execute_decisions();
         assert_eq!(scope_rows(&settled(&app)), [0, 0, 1]);
         log_rows(&app, &[(OTHER_SESSION, &project)]);
 
@@ -645,7 +638,7 @@ mod tests {
             &app,
             &[(&previous, &project), (&current.to_string(), &project)],
         );
-        app.execute_decisions("");
+        app.execute_decisions();
         let state = settled(&app);
         assert_eq!(scope_rows(&state), [1, 2, 2]);
         let session = &ready(&state).scopes[DecisionsScope::Session.index()].recent[0]
@@ -913,22 +906,22 @@ mod tests {
         }
     }
 
-    #[test_case(true; "flagged")]
-    #[test_case(false; "clean")]
-    fn an_adopted_engine_keeps_what_the_session_flagged(tainted: bool) {
+    #[test_case(Taint { flagged: true, unscreened: false }; "flagged")]
+    #[test_case(Taint { flagged: false, unscreened: true }; "unscreened")]
+    #[test_case(Taint { flagged: true, unscreened: true }; "both")]
+    #[test_case(Taint::default(); "clean")]
+    fn an_adopted_engine_keeps_what_tightened_the_session(taint: Taint) {
         let (_tmp, app) = isolated_app();
         let running = Decisions::new(DecisionsConfig::default(), &app.storage).unwrap();
         app.adopt_decisions(&running);
-        if tainted {
-            app.permissions.decisions().unwrap().mark_tainted();
-        }
+        app.permissions.decisions().unwrap().inherit_taint(&taint);
 
         app.adopt_decisions(
             &Decisions::new(memory_search(FeatureMode::Enforce), &app.storage).unwrap(),
         );
 
         let adopted = app.permissions.decisions().unwrap();
-        assert_eq!(adopted.is_tainted(), tainted);
+        assert_eq!(adopted.taint(), taint);
         assert_eq!(adopted.session(), Some(app.state.session.id));
         assert_eq!(
             adopted.config().features.memory_search,

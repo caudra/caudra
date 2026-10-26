@@ -2,6 +2,7 @@ use super::segment;
 use super::*;
 use crate::animation::test_clock::{FrozenClock, FrozenSpinner};
 use crate::chat::{DONE_TEXT, ERROR_TEXT};
+use crate::components::DECISION_SEPARATOR;
 use crate::components::code_view::{BatchViews, RenderLimits, ScrollSpan, render_tool_content};
 use crate::components::command_text::tests::{
     COLOUR_THEME, NOT_TOLD_APART, SHELL_SYNTAX, colour_of, coloured, syntax_colour,
@@ -26,6 +27,7 @@ use caudra_agent::tools::{
     QUESTION_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME,
     TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
 };
+use caudra_agent::types::{TodoPriority, TodoStatus};
 use caudra_agent::{
     ActivityChild, DecisionHelper, GrepFileEntry, GrepMatchGroup, McpBlock, McpHelper, McpOutput,
     McpServerKind, MemoryNote, MemoryOrigin, MemoryOutput, NO_FILES_FOUND, SearchCap,
@@ -43,6 +45,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Modifier;
 use std::collections::HashSet;
+use std::iter;
 use std::ops::Range;
 use std::path::Path;
 use std::thread;
@@ -732,7 +735,7 @@ fn task_control_list_rows_keep_distinct_chat_targets(restored: bool, depth: usiz
         ..done(TOOL_ID)
     });
     if restored {
-        panel.load_messages(panel.messages.clone());
+        panel.load_messages(panel.messages.to_vec());
     }
     if depth > 1 {
         panel.toggle_batch_child(TOOL_ID, 0);
@@ -2909,21 +2912,133 @@ fn a_streamed_write_grows_in_the_card() {
     assert!(grown.contains("fn two() {}"), "{grown}");
 }
 
+#[test_case(false; "following")]
+#[test_case(true; "paused")]
+fn a_streamed_plan_keeps_its_body_when_execution_starts(paused: bool) {
+    const HEADER: &str = "write active plan";
+    const BODY: &str = "# Plan title\n\nFirst step\n\nSecond step";
+    const TITLE: &str = "Plan title";
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        "Earlier context\n\n".repeat(30),
+    ));
+    panel.tool_pending(TOOL_ID.into(), plan::NAME);
+    panel.tool_input_preview(TOOL_ID, Some(HEADER.into()), None);
+    panel.tool_input_body(TOOL_ID, Some(BODY.into()));
+    render(&mut panel, 80, 24);
+    if paused {
+        panel.set_scroll_top(panel.scroll_top().saturating_sub(2));
+    }
+    let before = buffer_text(&render(&mut panel, 80, 24));
+    assert!(before.contains(TITLE), "{before}");
+    assert!(panel.scroll_top() > 0);
+    assert_eq!(panel.auto_scroll(), !paused);
+    let heights = panel.segment_heights();
+    let scroll = panel.scroll_top();
+
+    panel.tool_start(ToolStartEvent {
+        summary: HEADER.into(),
+        effect: ToolEffect::Mutating,
+        ..start(TOOL_ID, plan::NAME)
+    });
+    let running = buffer_text(&render(&mut panel, 80, 24));
+    assert!(running.contains(TITLE), "{running}");
+    assert_eq!(panel.segment_heights(), heights);
+    assert_eq!(panel.scroll_top(), scroll);
+    assert_eq!(panel.auto_scroll(), !paused);
+
+    panel.tool_done(ToolDoneEvent {
+        tool: plan::NAME.into(),
+        output: ToolOutput::Markdown(BODY.into()),
+        ..done(TOOL_ID)
+    });
+    let finished = buffer_text(&render(&mut panel, 80, 24));
+    assert_eq!(finished.matches(TITLE).count(), 1, "{finished}");
+    assert!(panel.messages.last().unwrap().live_body.is_none());
+}
+
+#[test_case("cancel"; "cancelled")]
+#[test_case("reset"; "reset")]
+#[test_case("error"; "failed")]
+fn a_retained_preview_is_cleared_when_execution_ends(ending: &str) {
+    const BODY: &str = "Unfinished plan preview";
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_pending(TOOL_ID.into(), plan::NAME);
+    panel.tool_input_body(TOOL_ID, Some(BODY.into()));
+    panel.tool_start(start(TOOL_ID, plan::NAME));
+    let running = buffer_text(&render(&mut panel, 80, 24));
+    assert!(running.contains(BODY), "{running}");
+
+    match ending {
+        "cancel" => panel.cancel_in_progress(),
+        "reset" => panel.stream_reset(),
+        "error" => panel.fail_in_progress_with_message(ERROR_TEXT.into()),
+        _ => unreachable!(),
+    }
+    let finished = buffer_text(&render(&mut panel, 80, 24));
+    assert!(!finished.contains(BODY), "{finished}");
+    assert!(panel.messages[0].live_body.is_none());
+}
+
+/// A todo list draws while it is written, keeps its place when the call
+/// starts, and gives way to the list the call stored.
+#[test]
+fn a_streaming_todo_list_draws_until_the_stored_list_replaces_it() {
+    const DRAFTED: &str = "Draft the reader";
+    const STORED: &str = "Ship the reader";
+    let items = |content: &str| {
+        vec![TodoItem {
+            content: content.into(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::default(),
+        }]
+    };
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_pending(TOOL_ID.into(), TODOWRITE_TOOL_NAME);
+    panel.tool_input_todos(TOOL_ID, Some(items(DRAFTED)));
+    let streaming = buffer_text(&render(&mut panel, 80, 24));
+    assert!(streaming.contains(DRAFTED), "{streaming}");
+    let heights = panel.segment_heights();
+
+    panel.tool_start(start(TOOL_ID, TODOWRITE_TOOL_NAME));
+    let started = buffer_text(&render(&mut panel, 80, 24));
+    assert!(started.contains(DRAFTED), "{started}");
+    assert_eq!(panel.segment_heights(), heights);
+
+    panel.tool_done(ToolDoneEvent {
+        tool: TODOWRITE_TOOL_NAME.into(),
+        output: ToolOutput::TodoList(items(STORED)),
+        ..done(TOOL_ID)
+    });
+    let finished = buffer_text(&render(&mut panel, 80, 24));
+    assert!(finished.contains(STORED), "{finished}");
+    assert!(!finished.contains(DRAFTED), "{finished}");
+}
+
 /// The streamed body is a stand-in for output the call has not produced yet,
 /// so the real one has to displace it rather than render underneath it.
-#[test]
-fn a_streamed_body_gives_way_to_the_real_output() {
+#[test_case(false; "output")]
+#[test_case(true; "input")]
+fn a_streamed_body_gives_way_to_the_real_output(input: bool) {
     const WRITTEN: &str = "fn done() {}";
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     streaming_write(&mut panel, &["fn streaming() {}\n"]);
     rebuild(&mut panel);
 
     let mut event = start(TOOL_ID, FILE_WRITE_TOOL_NAME);
-    event.output = Some(ToolOutput::WriteCode {
-        path: "a.rs".into(),
-        byte_count: WRITTEN.len(),
-        lines: vec![WRITTEN.into()],
-    });
+    if input {
+        event.input = Some(ToolInput::Code {
+            language: "rust".into(),
+            code: WRITTEN.into(),
+        });
+    } else {
+        event.output = Some(ToolOutput::WriteCode {
+            path: "a.rs".into(),
+            byte_count: WRITTEN.len(),
+            lines: vec![WRITTEN.into()],
+        });
+    }
     panel.tool_start(event);
 
     assert_eq!(panel.messages[0].live_body, None);
@@ -2943,6 +3058,134 @@ fn a_change_that_is_only_a_diff_streams_its_size_and_no_body(tool: &'static str)
 
     assert_eq!(panel.messages[0].live_body, None);
     assert!(buffer_text(&render(&mut panel, 80, 24)).contains(STREAMED_SIZE));
+}
+
+const STREAMED_PATCH_LINE: &str = "streamed_change";
+const APPLIED_PATCH_LINE: &str = "applied_change";
+const STREAMED_PATCH_MSG: &str =
+    "a finished file of a streaming patch is drawn before the call runs";
+const APPLIED_PATCH_MSG: &str = "the applied diff replaces the one read from the patch text";
+
+fn patched_file(patch: &str) -> PatchedFile {
+    PatchedFile {
+        path: "a.rs".into(),
+        patch: patch.into(),
+        additions: 1,
+        deletions: 1,
+        truncated: false,
+    }
+}
+
+fn streaming_patch(panel: &mut MessagesPanel) {
+    panel.tool_pending(TOOL_ID.into(), FILE_APPLY_PATCH_TOOL_NAME);
+    panel.tool_input_patch(
+        TOOL_ID,
+        Some(vec![patched_file(&format!(
+            "@@\n-old\n+{STREAMED_PATCH_LINE}\n"
+        ))]),
+    );
+}
+
+/// A section of a patch is a whole diff once the next one begins, so the card
+/// draws it while the rest is written, keeps it through the wait for approval,
+/// and swaps it for what was applied.
+#[test]
+fn a_streamed_patch_draws_its_finished_files_until_the_applied_diff_replaces_them() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    streaming_patch(&mut panel);
+    let streaming = buffer_text(&render(&mut panel, 80, 24));
+    assert!(
+        streaming.contains(STREAMED_PATCH_LINE),
+        "{STREAMED_PATCH_MSG}: {streaming}"
+    );
+
+    panel.tool_start(start(TOOL_ID, FILE_APPLY_PATCH_TOOL_NAME));
+    let started = buffer_text(&render(&mut panel, 80, 24));
+    assert!(
+        started.contains(STREAMED_PATCH_LINE),
+        "{STREAMED_PATCH_MSG}: {started}"
+    );
+
+    panel.tool_done(ToolDoneEvent {
+        tool: FILE_APPLY_PATCH_TOOL_NAME.into(),
+        output: ToolOutput::Patch {
+            files: vec![patched_file(&format!(
+                "@@ -1,1 +1,1 @@\n-old\n+{APPLIED_PATCH_LINE}\n"
+            ))],
+        },
+        ..done(TOOL_ID)
+    });
+    let finished = buffer_text(&render(&mut panel, 80, 24));
+    assert!(
+        finished.contains(APPLIED_PATCH_LINE),
+        "{APPLIED_PATCH_MSG}: {finished}"
+    );
+    assert!(
+        !finished.contains(STREAMED_PATCH_LINE),
+        "{APPLIED_PATCH_MSG}: {finished}"
+    );
+}
+
+const LONG_PATCH_LINES: usize = 120;
+const NEWEST_PATCH_LINE: &str = "newest_streamed_line";
+const TALL_SCREEN: u16 = 400;
+const NEWEST_SHOWN_MSG: &str = "a streaming patch is drawn whole, like a write's body, so the line being written stays on the card";
+const SETTLED_CAPPED_MSG: &str = "a settled patch rests at its budget";
+
+fn long_patch(header: &str, last: &str) -> PatchedFile {
+    let mut patch = format!("{header}\n");
+    for line in 0..LONG_PATCH_LINES {
+        patch.push_str(&format!("+line_{line}\n"));
+    }
+    patch.push_str(&format!("+{last}\n"));
+    PatchedFile {
+        additions: LONG_PATCH_LINES + 1,
+        deletions: 0,
+        ..patched_file(&patch)
+    }
+}
+
+/// The file a patch is writing is its newest part, so a card that held the
+/// preview to the settled budget would hide exactly the line arriving.
+#[test]
+fn a_streaming_patch_is_drawn_whole_and_settles_to_its_budget() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_pending(TOOL_ID.into(), FILE_APPLY_PATCH_TOOL_NAME);
+    panel.tool_input_patch(TOOL_ID, Some(vec![long_patch("@@", "first_half")]));
+    let first = buffer_text(&render(&mut panel, 80, TALL_SCREEN));
+    assert!(first.contains("first_half"), "{NEWEST_SHOWN_MSG}: {first}");
+
+    panel.tool_input_patch(TOOL_ID, Some(vec![long_patch("@@", NEWEST_PATCH_LINE)]));
+    let grown = buffer_text(&render(&mut panel, 80, TALL_SCREEN));
+    assert!(
+        grown.contains(NEWEST_PATCH_LINE),
+        "{NEWEST_SHOWN_MSG}: {grown}"
+    );
+
+    panel.tool_done(ToolDoneEvent {
+        tool: FILE_APPLY_PATCH_TOOL_NAME.into(),
+        output: ToolOutput::Patch {
+            files: vec![long_patch("@@ -0,0 +1,121 @@", NEWEST_PATCH_LINE)],
+        },
+        ..done(TOOL_ID)
+    });
+    let settled = buffer_text(&render(&mut panel, 80, TALL_SCREEN));
+    assert!(
+        !settled.contains(NEWEST_PATCH_LINE),
+        "{SETTLED_CAPPED_MSG}: {settled}"
+    );
+}
+
+/// Nothing a cancelled patch streamed was applied, so none of it may stay on
+/// the card looking like a change that landed.
+#[test]
+fn a_cancelled_patch_drops_the_diff_it_streamed() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    streaming_patch(&mut panel);
+    panel.cancel_in_progress();
+    assert!(panel.messages[0].tool_output.is_none());
+    let shown = buffer_text(&render(&mut panel, 80, 24));
+    assert!(!shown.contains(STREAMED_PATCH_LINE), "{shown}");
 }
 
 #[test]
@@ -5620,7 +5863,7 @@ fn an_injected_heading_responds_to_hover() {
 }
 
 fn decision_row(outcome: NoteOutcome, details: &[String]) -> DisplayMessage {
-    DisplayMessage::decision(DECISION_FEATURE, outcome, DECISION_SUMMARY, details)
+    DisplayMessage::decision(DECISION_FEATURE, outcome, None, DECISION_SUMMARY, details)
 }
 
 /// The details are the feature's working, so the row reads as one line until
@@ -5661,6 +5904,407 @@ fn a_decision_row_without_details_has_nothing_to_open() {
     render(&mut panel, area.width, area.height);
 
     assert!(!panel.handle_click(0, area));
+}
+
+const DECISION_WAITED: Duration = Duration::from_millis(1_234);
+const DECISION_WAITED_TEXT: &str = "1.2s";
+const DECISION_WAIT_CALL: &str = "t1";
+const SCREENING_WAIT: &str = "screening result…";
+
+fn segment_search_text(panel: &MessagesPanel, msg_index: usize) -> String {
+    panel
+        .cache
+        .segments()
+        .iter()
+        .find(|segment| segment.msg_index == Some(msg_index) && segment.tool_id.is_none())
+        .unwrap()
+        .search_text
+        .clone()
+}
+
+const TURN_PROMPT: &str = "fix the build";
+const RECALL_WAIT: &str = "recalling notes…";
+const RECALLED: &str = "recalled";
+const SKILL_DECIDED: &str = "decided";
+const ALL_QUIET: &str = "checked";
+const NO_NOTES: &str = "no notes";
+const NEAR_MISS: &str = "0.41  release-notes";
+const DECISIONS_AREA: Rect = Rect::new(0, 0, 80, 12);
+const CHIPS_SEARCHED: &str = "a row's chips must not be searched";
+const HEIGHT_KEPT: &str = "chips on a row's first line must leave its height alone";
+
+fn chip(words: &str) -> String {
+    format!("{DECISION_PREFIX}{words}")
+}
+
+/// A panel whose only row is a prompt carrying `decisions` as a turn's.
+fn turn_host(config: UiConfig, decisions: impl IntoIterator<Item = CardDecision>) -> MessagesPanel {
+    let mut panel = MessagesPanel::new(config, EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::new(DisplayRole::User, TURN_PROMPT.into()));
+    panel.flush();
+    for decision in decisions {
+        assert!(panel.attach_decision(decision));
+    }
+    panel
+}
+
+fn turn_wait(feature: DecisionFeature) -> CardDecision {
+    CardDecision::pending(DecisionSubject::Turn, feature)
+}
+
+fn turn_note(feature: DecisionFeature, outcome: NoteOutcome) -> CardDecision {
+    CardDecision::settled(
+        DecisionSubject::Turn,
+        feature,
+        outcome,
+        DECISION_SUMMARY,
+        &[DECISION_DETAIL.into()],
+    )
+}
+
+fn prompt_row(seen: &str) -> &str {
+    seen.lines().find(|row| row.contains(TURN_PROMPT)).unwrap()
+}
+
+/// The screen cell `marker` starts at, on a screen of single-width glyphs.
+fn cell_of(seen: &str, marker: &str) -> (u16, u16) {
+    let row = screen_row_of(seen, marker).unwrap();
+    let line = seen.lines().nth(row).unwrap();
+    let column = line[..line.find(marker).unwrap()].chars().count();
+    (u16::try_from(column).unwrap(), u16::try_from(row).unwrap())
+}
+
+fn host_height(panel: &mut MessagesPanel) -> u16 {
+    render(panel, DECISIONS_AREA.width, DECISIONS_AREA.height);
+    panel.segment_heights()[0]
+}
+
+/// A turn's wait spins and counts at the end of the prompt's first line until
+/// the engine answers, then the answer takes its place there, timed by the
+/// wait. Neither moves the row's text nor changes its height.
+#[test]
+fn a_turns_chip_settles_in_place_on_its_hosts_first_line() {
+    let _clock = FrozenClock::at(DECISION_WAITED);
+    let _spinner = FrozenSpinner::at(0);
+    let mut bare = turn_host(UiConfig::default(), []);
+    let height = host_height(&mut bare);
+    let mut panel = turn_host(
+        UiConfig::default(),
+        [turn_wait(DecisionFeature::MemoryRecall)],
+    );
+
+    let waiting = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    let row = prompt_row(&waiting).trim_end();
+    assert!(
+        row.ends_with(&format!("{RECALL_WAIT} {DECISION_WAITED_TEXT}")),
+        "{row}"
+    );
+    assert!(
+        SPINNER_GLYPHS.chars().any(|glyph| row.contains(glyph)),
+        "{row}"
+    );
+    assert_eq!(panel.segment_heights()[0], height, "{HEIGHT_KEPT}");
+    assert_eq!(panel.cadence(), Cadence::SPINNER);
+    assert_eq!(
+        segment_search_text(&panel, 0),
+        TURN_PROMPT,
+        "{CHIPS_SEARCHED}"
+    );
+
+    assert!(panel.attach_decision(turn_note(DecisionFeature::MemoryRecall, NoteOutcome::Acted)));
+
+    let settled = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    let row = prompt_row(&settled).trim_end();
+    assert!(
+        row.ends_with(&format!("{} {DECISION_WAITED_TEXT}", chip(RECALLED))),
+        "{row}"
+    );
+    assert_eq!(panel.message_at(0).unwrap().decisions.len(), 1);
+    assert_eq!(panel.segment_heights()[0], height, "{HEIGHT_KEPT}");
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+/// A wait the engine answered with nothing to do leaves a dim chip saying
+/// so, alone or beside one that spoke, and a click still says what came
+/// closest.
+#[test_case(&[], ALL_QUIET ; "all_quiet_collapse_to_checked")]
+#[test_case(&[NoteOutcome::Acted], SKILL_DECIDED ; "a_noted_chip_hides_the_quiet_one")]
+fn a_quiet_answer_keeps_a_chip_on_its_host(noted: &[NoteOutcome], words: &str) {
+    let _clock = FrozenClock::at(DECISION_WAITED);
+    let mut panel = turn_host(
+        UiConfig::default(),
+        iter::once(turn_wait(DecisionFeature::MemoryRecall)).chain(
+            noted
+                .iter()
+                .map(|outcome| turn_note(DecisionFeature::SkillSuggestions, *outcome)),
+        ),
+    );
+
+    panel.quiet_decision(
+        &DecisionSubject::Turn,
+        &DecisionFeature::MemoryRecall,
+        None,
+        &[NEAR_MISS.into()],
+    );
+
+    let seen = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    let row = prompt_row(&seen).trim_end();
+    let shown = chip(words);
+    assert!(row.contains(&shown), "{row}");
+    assert!(!row.contains(NO_NOTES), "{row}");
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+
+    let (column, screen_row) = cell_of(&seen, &shown);
+    assert!(panel.toggle_decisions_at(column, screen_row, DECISIONS_AREA));
+    let opened = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    assert!(opened.contains(NO_NOTES), "{opened}");
+    assert!(opened.contains(NEAR_MISS), "{opened}");
+}
+
+/// A click on the chips opens what each decision said under the row, where
+/// search finds it, and the same click puts it away. A click beside them is
+/// not theirs.
+#[test]
+fn a_click_on_a_rows_chips_toggles_its_details() {
+    let mut panel = turn_host(
+        UiConfig::default(),
+        [turn_note(DecisionFeature::MemoryRecall, NoteOutcome::Acted)],
+    );
+    let height = host_height(&mut panel);
+    let seen = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    assert!(!seen.contains(DECISION_DETAIL), "{DECISION_FOLDED}: {seen}");
+    let recalled = chip(RECALLED);
+    let (column, row) = cell_of(&seen, &recalled);
+
+    assert!(!panel.toggle_decisions_at(DECISIONS_AREA.x, row, DECISIONS_AREA));
+    assert!(panel.toggle_decisions_at(column, row, DECISIONS_AREA));
+    let opened = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    assert!(
+        opened.contains(DECISION_SUMMARY),
+        "{DECISION_OPENED}: {opened}"
+    );
+    assert!(
+        opened.contains(DECISION_DETAIL),
+        "{DECISION_OPENED}: {opened}"
+    );
+    let search = segment_search_text(&panel, 0);
+    assert!(search.contains(DECISION_DETAIL), "{search}");
+    assert!(!search.contains(&recalled), "{CHIPS_SEARCHED}: {search}");
+
+    assert!(panel.toggle_decisions_at(column, row, DECISIONS_AREA));
+    assert_eq!(host_height(&mut panel), height);
+    assert_eq!(segment_search_text(&panel, 0), TURN_PROMPT);
+}
+
+#[test]
+fn hidden_decisions_draw_no_chip_and_open_nothing() {
+    let _clock = FrozenClock::at(DECISION_WAITED);
+    let hidden = UiConfig {
+        show_decisions: false,
+        ..UiConfig::default()
+    };
+    let mut panel = turn_host(
+        hidden,
+        [
+            turn_wait(DecisionFeature::MemoryRecall),
+            turn_note(DecisionFeature::SkillSuggestions, NoteOutcome::Acted),
+        ],
+    );
+
+    let seen = buffer_text(&render(
+        &mut panel,
+        DECISIONS_AREA.width,
+        DECISIONS_AREA.height,
+    ));
+    assert!(!seen.contains(&chip(SKILL_DECIDED)), "{seen}");
+    assert!(!seen.contains(RECALL_WAIT), "{seen}");
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+    let row = u16::try_from(screen_row_of(&seen, TURN_PROMPT).unwrap()).unwrap();
+    assert!(!panel.toggle_decisions_at(DECISIONS_AREA.width - 1, row, DECISIONS_AREA));
+}
+
+/// A decision on a card shows as a chip in its header, and a running card
+/// that rests open still keeps what it said to the chip. A click on the chip
+/// opens it under the header and the same click puts it away; a click
+/// beside the chip is the card's own.
+#[test]
+fn a_click_on_a_cards_chips_toggles_its_details() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start(DECISION_WAIT_CALL, SHELL_TOOL_NAME));
+    assert!(panel.attach_decision(turn_note(DecisionFeature::MemoryRecall, NoteOutcome::Acted)));
+    let render_text = |panel: &mut MessagesPanel| {
+        buffer_text(&render(panel, DECISIONS_AREA.width, DECISIONS_AREA.height))
+    };
+
+    let seen = render_text(&mut panel);
+    let recalled = chip(RECALLED);
+    assert!(seen.contains(&recalled), "{seen}");
+    assert!(!seen.contains(DECISION_DETAIL), "{DECISION_FOLDED}: {seen}");
+    let (column, row) = cell_of(&seen, &recalled);
+
+    assert!(!panel.toggle_decisions_at(DECISIONS_AREA.x, row, DECISIONS_AREA));
+    assert!(panel.toggle_decisions_at(column, row, DECISIONS_AREA));
+    let opened = render_text(&mut panel);
+    let header = screen_row_of(&opened, &recalled).unwrap();
+    assert_eq!(
+        screen_row_of(&opened, DECISION_SUMMARY),
+        Some(header + 1),
+        "{DECISION_OPENED}: {opened}"
+    );
+    assert!(
+        opened.contains(DECISION_DETAIL),
+        "{DECISION_OPENED}: {opened}"
+    );
+
+    let (column, row) = cell_of(&opened, &recalled);
+    assert!(panel.toggle_decisions_at(column, row, DECISIONS_AREA));
+    let folded = render_text(&mut panel);
+    assert!(
+        !folded.contains(DECISION_DETAIL),
+        "{DECISION_FOLDED}: {folded}"
+    );
+}
+
+/// A call inside a batch keeps its decision to the chip on its own row,
+/// whether or not the call is open, and a click on that chip opens it under
+/// the row and puts it away again.
+#[test]
+fn a_click_on_a_batched_calls_chips_toggles_its_details() {
+    let mut panel = panel_with_batch();
+    assert!(panel.attach_decision(CardDecision::settled(
+        DecisionSubject::Call(format!("{DECISION_WAIT_CALL}:1")),
+        DecisionFeature::MemorySearch,
+        NoteOutcome::Acted,
+        DECISION_SUMMARY,
+        &[DECISION_DETAIL.into()],
+    )));
+    panel.toggle_batch_child(DECISION_WAIT_CALL, 1);
+    let render_text = |panel: &mut MessagesPanel| {
+        buffer_text(&render(panel, DECISIONS_AREA.width, DECISIONS_AREA.height))
+    };
+
+    let seen = render_text(&mut panel);
+    assert!(!seen.contains(DECISION_DETAIL), "{DECISION_FOLDED}: {seen}");
+    let (column, row) = cell_of(&seen, DECISION_PREFIX);
+
+    assert!(panel.toggle_decisions_at(column, row, DECISIONS_AREA));
+    let opened = render_text(&mut panel);
+    assert_eq!(
+        screen_row_of(&opened, DECISION_SUMMARY),
+        Some(usize::from(row) + 1),
+        "{DECISION_OPENED}: {opened}"
+    );
+    assert!(
+        opened.contains(DECISION_DETAIL),
+        "{DECISION_OPENED}: {opened}"
+    );
+
+    let (column, row) = cell_of(&opened, DECISION_PREFIX);
+    assert!(panel.toggle_decisions_at(column, row, DECISIONS_AREA));
+    let folded = render_text(&mut panel);
+    assert!(
+        !folded.contains(DECISION_DETAIL),
+        "{DECISION_FOLDED}: {folded}"
+    );
+}
+
+#[test]
+fn a_timed_decision_row_draws_how_long_it_took_but_does_not_search_it() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.push(DisplayMessage::decision(
+        DECISION_FEATURE,
+        NoteOutcome::Acted,
+        Some(DECISION_WAITED),
+        DECISION_SUMMARY,
+        &[],
+    ));
+
+    let text = buffer_text(&render(&mut panel, 80, 5));
+
+    let clock = format!("{DECISION_SEPARATOR}{DECISION_WAITED_TEXT}");
+    assert!(
+        text.contains(&format!("{DECISION_SUMMARY}{clock}")),
+        "{text}"
+    );
+    assert!(!segment_search_text(&panel, 0).contains(DECISION_WAITED_TEXT));
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+/// Content screening and output pointers ask after the call has ended, so
+/// the card's chip has to keep the panel painting on its own.
+#[test]
+fn a_pending_chip_outlives_its_call_and_keeps_its_clock_out_of_search() {
+    let _clock = FrozenClock::at(DECISION_WAITED);
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start(DECISION_WAIT_CALL, SHELL_TOOL_NAME));
+    panel.tool_done(done(DECISION_WAIT_CALL));
+    assert!(panel.attach_decision(CardDecision::pending(
+        DecisionSubject::Call(DECISION_WAIT_CALL.into()),
+        DecisionFeature::ContentScreening,
+    )));
+
+    let text = buffer_text(&render(&mut panel, 80, 5));
+
+    assert!(
+        text.contains(&format!("{SCREENING_WAIT} {DECISION_WAITED_TEXT}")),
+        "{text}"
+    );
+    let search = seg_search(&panel, DECISION_WAIT_CALL);
+    assert!(search.contains(SCREENING_WAIT), "{search}");
+    assert!(!search.contains(DECISION_WAITED_TEXT), "{search}");
+    assert_eq!(panel.cadence(), Cadence::SPINNER);
+
+    panel.settle_decision(
+        &DecisionSubject::Call(DECISION_WAIT_CALL.into()),
+        &DecisionFeature::ContentScreening,
+    );
+    assert_eq!(panel.cadence(), Cadence::IDLE);
+}
+
+/// A cancelled turn's settles never arrive, so its waits go with it, on a
+/// card still running and on one whose call already ended.
+#[test_case(false ; "a_running_call")]
+#[test_case(true ; "an_ended_call")]
+fn cancelling_drops_the_waits_the_turn_never_settles(ended: bool) {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.tool_start(start(DECISION_WAIT_CALL, SHELL_TOOL_NAME));
+    if ended {
+        panel.tool_done(done(DECISION_WAIT_CALL));
+    }
+    assert!(panel.attach_decision(CardDecision::pending(
+        DecisionSubject::Call(DECISION_WAIT_CALL.into()),
+        DecisionFeature::ContentScreening,
+    )));
+
+    panel.cancel_in_progress();
+
+    let text = buffer_text(&render(&mut panel, 80, 5));
+    assert!(!text.contains(SCREENING_WAIT), "{text}");
+    assert_eq!(panel.cadence(), Cadence::IDLE);
 }
 
 /// A row that only says what it would have done, and one whose engine failed,
@@ -11282,6 +11926,7 @@ fn shell_job(call: &str) -> TaskCard {
         workdir: ".".into(),
         timeout_ms: JOB_TIMEOUT_MS,
         mode: TASK_MODE.into(),
+        eta: None,
     }));
     card
 }
@@ -11428,7 +12073,7 @@ fn shell_rows(count: usize, resumed: bool) -> MessagesPanel {
         panel.tool_done(done(&id));
     }
     if resumed {
-        let messages = mem::take(&mut panel.messages);
+        let messages = mem::take(&mut *panel.messages);
         panel.load_messages(messages);
     }
     panel
@@ -12160,10 +12805,9 @@ fn tool_done_draws_its_own_card_and_evicts_the_owed_redraw() {
     );
 }
 
-/// The last thing the call was spelling out is not what it ran, so a start
-/// both redraws the card and drops what the previews were owed.
-#[test]
-fn tool_start_draws_its_own_card_and_evicts_the_owed_redraw() {
+#[test_case(false; "retained_preview")]
+#[test_case(true; "replacement_output")]
+fn tool_start_draws_its_own_card_and_evicts_the_owed_redraw(replacement: bool) {
     let mut panel = backgrounded_write();
     panel.tool_input_preview(TOOL_ID, Some(PREVIEW_PATH.into()), None);
     panel.tool_input_body(TOOL_ID, Some(PREVIEW_BODY.into()));
@@ -12171,14 +12815,24 @@ fn tool_start_draws_its_own_card_and_evicts_the_owed_redraw() {
 
     let mut event = start(TOOL_ID, FILE_WRITE_TOOL_NAME);
     event.summary = WRITTEN_FILE_PATH.into();
+    if replacement {
+        event.output = Some(ToolOutput::WriteCode {
+            path: WRITTEN_FILE_PATH.into(),
+            byte_count: DONE_TEXT.len(),
+            lines: vec![DONE_TEXT.into()],
+        });
+    }
     panel.tool_start(event);
 
     assert!(panel.dirty_cards.is_empty(), "{TERMINAL_EAGER_MSG}");
     let started = seg_text(&panel, TOOL_ID);
     assert!(started.contains(WRITTEN_FILE_PATH), "{TERMINAL_EAGER_MSG}");
-    for stale in [PREVIEW_PATH, PREVIEW_BODY] {
-        assert!(!started.contains(stale), "{PREVIEW_GONE_MSG}: {started:?}");
-    }
+    assert!(
+        !started.contains(PREVIEW_PATH),
+        "{PREVIEW_GONE_MSG}: {started:?}"
+    );
+    assert_eq!(started.contains(PREVIEW_BODY), !replacement, "{started:?}");
+    assert_eq!(started.contains(DONE_TEXT), replacement, "{started:?}");
 }
 
 const PREVIEW_PATH: &str = "src/spelled_out.rs";

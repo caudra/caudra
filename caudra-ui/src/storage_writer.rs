@@ -60,6 +60,8 @@ const WAL_WARNING_BYTES: u64 = 2 * WAL_RETENTION_LIMIT_BYTES;
 const SESSION_LOAD_WARNING_PERCENT: usize = 80;
 const CHECKPOINT_COMMIT_INTERVAL: u32 = 128;
 const CHECKPOINT_STALL_WARNING_COUNT: u32 = 2;
+const CHECKPOINT_STALLED: &str = "Session WAL checkpoint made no progress";
+const CHECKPOINT_LOCK_HELD: &str = "another process holds the checkpoint";
 const WRITER_UNAVAILABLE: &str = "storage writer unavailable";
 const WRITER_TIMEOUT: &str = "storage writer operation timed out";
 const DECISION_ROW: &str = "decision";
@@ -198,6 +200,8 @@ pub struct StorageWriter {
     thread: JoinHandle<()>,
     generation: Arc<AtomicU64>,
     permission_mutations: flume::Sender<PermissionWrite>,
+    #[cfg(test)]
+    failing_save_sync: Mutex<Option<SessionError>>,
 }
 
 impl StorageWriter {
@@ -298,7 +302,19 @@ impl StorageWriter {
             thread,
             generation,
             permission_mutations,
+            #[cfg(test)]
+            failing_save_sync: Mutex::default(),
         }
+    }
+
+    /// Makes the next `save_sync` fail with `error` without touching storage,
+    /// as a locked database would.
+    #[cfg(test)]
+    pub(crate) fn fail_next_save_sync(&self, error: SessionError) {
+        *self
+            .failing_save_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(error);
     }
 
     /// Counts stored-session changes this process has made. A view built from
@@ -461,6 +477,15 @@ impl StorageWriter {
     }
 
     pub fn save_sync(&self, session: Arc<AppSession>) -> Result<(), SessionError> {
+        #[cfg(test)]
+        if let Some(error) = self
+            .failing_save_sync
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            return Err(error);
+        }
         let id = session.id;
         let (done_tx, done_rx) = flume::bounded(1);
         self.enqueue(id, Entry::SaveSync(session, done_tx));
@@ -1254,19 +1279,23 @@ impl Writer {
             Ok(result) => {
                 tracing::debug!(
                     busy = result.busy,
-                    log_frames = result.log_frames,
-                    checkpointed_frames = result.checkpointed_frames,
+                    log_frames = result.frames.map(|frames| frames.logged),
+                    checkpointed_frames = result.frames.map(|frames| frames.checkpointed),
                     "session database passive checkpoint"
                 );
-                let stalled =
-                    result.busy > 0 || (result.log_frames > 0 && result.checkpointed_frames == 0);
+                let stalled = result.busy
+                    || result
+                        .frames
+                        .is_some_and(|frames| frames.logged > 0 && frames.checkpointed == 0);
                 if stalled {
                     self.checkpoint_stalls = self.checkpoint_stalls.saturating_add(1);
                     if self.checkpoint_stalls == CHECKPOINT_STALL_WARNING_COUNT {
-                        let _ = self.warn_tx.send(format!(
-                            "Session WAL checkpoint made no progress ({} frames remain)",
-                            result.log_frames
-                        ));
+                        let _ = self.warn_tx.send(match result.frames {
+                            Some(frames) => {
+                                format!("{CHECKPOINT_STALLED} ({} frames remain)", frames.logged)
+                            }
+                            None => format!("{CHECKPOINT_STALLED} ({CHECKPOINT_LOCK_HELD})"),
+                        });
                     }
                 } else {
                     self.checkpoint_stalls = 0;
@@ -2294,6 +2323,7 @@ mod tests {
             details: Vec::new(),
             agent: None,
             anchor,
+            screening: None,
         }
     }
 

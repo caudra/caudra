@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use caudra_config::SkillPacks;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -70,6 +71,8 @@ pub struct CustomCommand {
     pub content: String,
     pub scope: CommandScope,
     pub accepts_args: bool,
+    /// What the frontmatter says the arguments are, such as `<file>`.
+    pub argument_hint: Option<String>,
     /// The file this came from, so a shadowed or missing command can be traced
     /// to a directory rather than guessed at.
     pub source: CommandSource,
@@ -116,28 +119,28 @@ impl CustomCommand {
 }
 
 /// Builtin commands follow the discovered ones: their own prefix keeps them
-/// apart, so a user command of the same name never shadows one. `pstack` is
-/// `builtin_skills.pstack` from the caller's config.
-pub fn discover_commands(cwd: &Path, pstack: bool) -> Vec<CustomCommand> {
+/// apart, so a user command of the same name never shadows one. `packs` is
+/// `builtin_skills.packs()` from the caller's config.
+pub fn discover_commands(cwd: &Path, packs: &SkillPacks) -> Vec<CustomCommand> {
     let mut commands = discover_commands_inner(
         cwd,
         caudra_storage::paths::home().as_deref(),
         caudra_storage::paths::config_dir().ok().as_deref(),
     );
-    commands.extend(crate::pstack::commands(pstack));
+    commands.extend(crate::skill_pack::all_commands(packs));
     commands
 }
 
 pub fn discover_remote_commands(
     context: &crate::remote_project_context::RemoteProjectContext,
-    pstack: bool,
+    packs: &SkillPacks,
 ) -> Vec<CustomCommand> {
     let mut commands = discover_remote_commands_in(
         context.commands(),
         caudra_storage::paths::home().as_deref(),
         caudra_storage::paths::config_dir().ok().as_deref(),
     );
-    commands.extend(crate::pstack::commands(pstack));
+    commands.extend(crate::skill_pack::all_commands(packs));
     commands
 }
 
@@ -252,6 +255,7 @@ fn parse_command(content: &str, path: &Path, scope: CommandScope) -> Option<Cust
         content: body.to_string(),
         scope,
         accepts_args,
+        argument_hint: fm.argument_hint,
         source: CommandSource::Local(path.to_path_buf()),
     })
 }
@@ -271,6 +275,7 @@ pub(crate) fn parse_remote_command(
         content: body.to_owned(),
         scope: CommandScope::Project,
         accepts_args: frontmatter.argument_hint.is_some() || body.contains(ARGUMENTS_PLACEHOLDER),
+        argument_hint: frontmatter.argument_hint,
         source: CommandSource::Remote(Box::new(source)),
     })
 }
@@ -345,6 +350,7 @@ mod tests {
             content: "body".into(),
             scope,
             accepts_args: false,
+            argument_hint: None,
             source: CommandSource::Local(PathBuf::from("/fake/review.md")),
         };
         assert_eq!(cmd.display_name(), expected);

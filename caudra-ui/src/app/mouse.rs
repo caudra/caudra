@@ -102,6 +102,16 @@ impl App {
             let action = self.mode_submission.handle_mouse(event);
             return self.handle_mode_submission(action);
         }
+        if self.update_prompt.is_open()
+            && !self.permission_prompt_holds_input()
+            && !self.question_form.is_open()
+        {
+            self.clear_control_hovers();
+            self.autoscroll = None;
+            self.selection_state = None;
+            let action = self.update_prompt.handle_mouse(event);
+            return self.handle_update_prompt(action);
+        }
         if self.sandbox_manager.is_open() {
             self.clear_control_hovers();
             self.autoscroll = None;
@@ -483,7 +493,10 @@ impl App {
         } else if self.command_modal.is_open() {
             if let Some(actions) = self.route_overlay_mouse(
                 event,
-                |app, event| app.command_modal.handle_mouse(event),
+                |app, event| {
+                    app.command_modal
+                        .handle_mouse(event, &mut app.command_palette)
+                },
                 |app, action| app.handle_command_modal_action(action),
             ) {
                 return actions;
@@ -574,8 +587,7 @@ impl App {
                 return self.handle_plan_form_action(action);
             }
         } else if self.command_palette.is_active() {
-            let input = self.active_input_box().buffer.value();
-            let action = self.command_palette.handle_mouse(event, &input);
+            let action = self.command_palette.handle_mouse(event);
             if let Some(actions) = self.handle_command_action(action) {
                 self.clear_control_hovers();
                 return actions;
@@ -624,6 +636,13 @@ impl App {
             self.clear_control_hovers();
             self.dismiss_update();
             return Vec::new();
+        }
+        if !self.has_modal_overlay()
+            && event.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.update_text.is_some_and(|text| text.contains(at))
+        {
+            self.clear_control_hovers();
+            return self.request_update();
         }
         // Ahead of the selection below, which would otherwise read a press on
         // a bar as the start of a sweep down the surface behind it. Both
@@ -805,7 +824,11 @@ impl App {
                     self.link_mouse_down = None;
                     self.mention_mouse_down = None;
                     self.chord_hint_down = None;
-                    return self.handle_deferred_admission(pressed.admission);
+                    return if self.active_task_is_steerable() {
+                        self.handle_task_admission(pressed.admission)
+                    } else {
+                        self.handle_deferred_admission(pressed.admission)
+                    };
                 }
                 if !self.has_modal_overlay()
                     && let Some(pressed) = self.chord_hint_down.take()
@@ -912,6 +935,16 @@ impl App {
                         }
                         if zone == SelectionZone::Messages {
                             let area = self.msg_area();
+                            // Chips answer before the card they ride on, so a
+                            // click on a task or workflow card's chips opens
+                            // its decisions rather than the task.
+                            if self.chats[self.active_chat].toggle_decisions_at(
+                                event.column,
+                                event.row,
+                                area,
+                            ) {
+                                return Vec::new();
+                            }
                             if self.active_chat == 0
                                 && let Some(hit) = self.chats[0].workflow_hit_at(event.row, area)
                             {
@@ -1400,7 +1433,7 @@ impl App {
             }
             StatusBarHitTarget::Decisions => {
                 self.clear_control_hovers();
-                self.execute_decisions("");
+                self.execute_decisions();
                 Vec::new()
             }
             StatusBarHitTarget::Account => {

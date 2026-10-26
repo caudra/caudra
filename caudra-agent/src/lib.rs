@@ -58,14 +58,18 @@ pub mod permissions;
 pub mod prompt;
 pub mod pstack;
 pub mod remote_project_context;
+pub mod restart;
 pub mod scratch;
 pub mod session_fork;
 pub mod shell_environment;
 pub mod shell_eta;
+pub mod skill_pack;
 mod stored_session;
 mod subagent_history;
 pub mod template;
 mod tool_output;
+pub mod tracked;
+pub use tracked::Tracked;
 pub mod tools;
 pub use tools::ToolFilter;
 pub mod automation;
@@ -98,7 +102,7 @@ pub use caudra_providers::{
 };
 pub use caudra_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
 pub use editable_queue::{
-    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId,
+    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId, Replacement,
     SteeringQueue, SteeringQueueEntry, SteeringQueueReceiver, editable_queue, steering_queue,
 };
 pub use types::{

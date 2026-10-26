@@ -16,7 +16,7 @@ use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::tools::native::skill;
+use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
     AUTOPILOT_EVENT_RUN_ID, AgentEvent, BACKGROUND_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID,
     MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
@@ -25,6 +25,7 @@ use caudra_agent::{
     AgentInput, AgentMode, Envelope, ImageMediaType, ImageSource, McpPromptRef, Message,
     QueueItemId, SteeringQueue, mentions,
 };
+use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{ThinkingConfig, add_cost};
 use caudra_storage::id::CaudraId;
@@ -48,6 +49,7 @@ use crate::errors::{
 };
 use crate::methods::SessionSettings;
 use crate::outbound::{Caller, ConnectionId, Outbound, PendingState};
+use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
 use crate::turn::{DRAIN_TIMEOUT, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit};
@@ -99,6 +101,8 @@ pub(crate) struct SessionState {
     pub(crate) cwd: PathBuf,
     pub(crate) remote: bool,
     pub(crate) runtime: AcpRuntime,
+    /// What the builtin skills this session loads tailor their text to.
+    pub(crate) model_policy: Arc<ModelPolicy>,
 }
 
 impl SessionState {
@@ -272,7 +276,11 @@ impl SessionState {
             None => (Vec::new(), None),
             Some(Invocation::Compact) => return Ok(Submission::Compact),
             Some(Invocation::Skill(name)) => {
-                let body = skill::load(&self.runtime.registry, name)
+                let serve = SkillServe {
+                    model_policy: Arc::clone(&self.model_policy),
+                    task_model_choice: self.runtime.config.task_model_choice,
+                };
+                let body = skill::load(&self.runtime.registry, name, &serve)
                     .map_err(|error| invalid_params(&error))?;
                 (vec![Message::observation(body)], None)
             }
@@ -561,6 +569,8 @@ impl EventPump {
         // Tool calls whose `tool_call` creation has been sent. An id leaves the
         // set when the call finishes, so this tracks only calls in flight.
         let mut announced = OpenCalls::new();
+        // The plan a streaming `todo_write` is writing, and the last one stored.
+        let mut plans = PlanDrafts::default();
         // The assistant message being streamed, which names its chunks.
         let mut reply: Option<MessageCursor> = None;
         // The run serving the owed prompt, once its start or one of its
@@ -628,7 +638,7 @@ impl EventPump {
                     );
                     let run = turn_run.take();
                     answerless.extend(run);
-                    turn.settle_open_calls(&mut announced, true, run);
+                    turn.settle_open_calls(&mut announced, &mut plans, true, run);
                     let spend = mem::take(&mut turn_spend);
                     turn.answer(TurnEnd::Stopped {
                         stop: StopReason::Cancelled,
@@ -637,7 +647,7 @@ impl EventPump {
                     continue;
                 }
                 Err(Wake::Ended) => {
-                    turn.settle_open_calls(&mut announced, true, None);
+                    turn.settle_open_calls(&mut announced, &mut plans, true, None);
                     let mut owed = locked(&pending);
                     owed.agent_gone = true;
                     if let Some(prompt) = owed.prompt.take() {
@@ -694,16 +704,32 @@ impl EventPump {
                 AgentEvent::ToolInputDelta {
                     id,
                     name,
-                    preview: Some(preview),
+                    preview,
+                    todos,
+                    complete,
                     ..
                 } => {
+                    let plan = plans.advance(&id, todos, complete);
+                    if plan.is_none() && preview.is_none() {
+                        continue;
+                    }
                     interrupt(&mut reply);
+                    if let Some(plan) = plan {
+                        turn.update(plan, answers, run);
+                    }
+                    let Some(preview) = preview else {
+                        continue;
+                    };
                     let first = announced
                         .insert(id.clone(), Arc::from(name.as_str()))
                         .is_none();
                     translate::tool_preview(&registry, &id, &name, preview, first)
                 }
-                AgentEvent::ToolInputDelta { .. } => continue,
+                // A retried stream writes its calls again from the start.
+                AgentEvent::StreamReset => match plans.abandon() {
+                    Some(plan) => plan,
+                    None => continue,
+                },
                 AgentEvent::ToolStart(event) => {
                     interrupt(&mut reply);
                     let first = announced
@@ -719,7 +745,7 @@ impl EventPump {
                     announced.remove(&event.id);
                     // A finished todo_write is the agent's plan changing, which
                     // ACP reports separately from the call that caused it.
-                    if let Some(plan) = translate::plan_update(&event.output) {
+                    if let Some(plan) = plans.finished(&event.id, &event.output) {
                         turn.update(plan, answers, run);
                     }
                     translate::tool_done(&event, &cwd, home.as_deref())
@@ -779,7 +805,7 @@ impl EventPump {
                         );
                     }
                     let spend = mem::take(&mut turn_spend);
-                    turn.settle_open_calls(&mut announced, answers, run);
+                    turn.settle_open_calls(&mut announced, &mut plans, answers, run);
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
@@ -805,7 +831,7 @@ impl EventPump {
                         );
                         turn.update(failed, answers, run);
                     }
-                    turn.settle_open_calls(&mut announced, answers, run);
+                    turn.settle_open_calls(&mut announced, &mut plans, answers, run);
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
@@ -819,7 +845,7 @@ impl EventPump {
                 // answers nothing.
                 AgentEvent::AuthRequired => {
                     if turn.owed() {
-                        turn.settle_open_calls(&mut announced, true, run);
+                        turn.settle_open_calls(&mut announced, &mut plans, true, run);
                         drain_deadline = None;
                         answerless.extend(turn_run.take());
                         turn.answer(TurnEnd::Failed(auth_required(AUTH_REQUIRED_DETAILS)));
@@ -891,10 +917,20 @@ impl TurnOutput<'_> {
     }
 
     /// Calls still open when their turn ends never finish, so the client is
-    /// told they failed before it reads the turn's answer.
-    fn settle_open_calls(&self, open: &mut OpenCalls, owned: bool, run: Option<u64>) {
+    /// told they failed before it reads the turn's answer. A plan one of them
+    /// was still writing is withdrawn with it.
+    fn settle_open_calls(
+        &self,
+        open: &mut OpenCalls,
+        plans: &mut PlanDrafts,
+        owned: bool,
+        run: Option<u64>,
+    ) {
         for update in translate::cancel_open_calls(open) {
             self.update(update, owned, run);
+        }
+        if let Some(plan) = plans.abandon() {
+            self.update(plan, owned, run);
         }
     }
 

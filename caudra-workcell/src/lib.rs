@@ -67,10 +67,10 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
-    LockKey, PYTHON_EXECUTION_TOOL_NAME, ParseError, PermissionIntent, PermissionScopes,
-    PlanModeAccess, RegistryError, SHELL_TOOL_NAME, Tool, ToolAudience, ToolContext, ToolEffect,
-    ToolError, ToolExecResult, ToolFailure, ToolInvocation, ToolLive, ToolRegistry, ToolSource,
-    expand_tilde, stale_read_message,
+    LockKey, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
+    PermissionScopes, PlanModeAccess, RegistryError, SHELL_TOOL_NAME, Tool, ToolAudience,
+    ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation, ToolLive,
+    ToolRegistry, ToolSource, expand_tilde, humanize_duration, output_so_far, stale_read_message,
 };
 use caudra_agent::{
     AgentEvent, DocumentSource, EnvironmentCommand, EnvironmentFact, GrepFileEntry, GrepMatchGroup,
@@ -166,6 +166,10 @@ const NO_CODE_WORKER_PATH: &str = "no code worker path was supplied";
 const CODE_WORKER_INIT_FAILED: &str = "code worker initialization failed";
 const CODE_WORKER_NO_CACHE: &str = "no cache directory for the code worker";
 const SHELL_CANCELLED: &str = "Shell execution cancelled";
+const MILLIS_PER_SEC: u64 = 1000;
+/// Shorter runs say nothing a model could plan around, so they leave the
+/// status line as it was.
+const SHELL_DURATION_SHOWN_FROM_SECS: u64 = 1;
 const PROGRESS_MAX_BYTES: usize = 64 * 1024;
 const PROGRESS_TRUNCATED: &str = "[earlier output truncated]\n";
 const BYTES_PER_MIB: usize = 1024 * 1024;
@@ -2936,6 +2940,22 @@ impl ToolInvocation for WorkcellInvocation {
         self.input.shell_timeout()
     }
 
+    fn partial_output_filter(&self) -> Option<PartialOutputFilter> {
+        match self
+            .prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .map(|prepared| &prepared.execution)
+        {
+            Some(PreparedExecution::Shell(_, shell)) => {
+                let filter = shell.partial_output_filter();
+                Some(Arc::new(move |text: &str| filter.apply(text)))
+            }
+            _ => None,
+        }
+    }
+
     fn start_header(&self) -> HeaderFuture {
         HeaderFuture::Ready(HeaderResult::plain(input_header(&self.input)))
     }
@@ -3265,6 +3285,8 @@ impl WorkcellInvocation {
             (Input::Shell(_), PreparedExecution::Shell(group, prepared)) => {
                 let progress = Arc::new(NativeProgressSink::new(ctx));
                 progress.publish_live_buf(ctx);
+                let printed = Arc::clone(&progress.body);
+                let reduce = prepared.partial_output_filter();
                 match self
                     .host
                     .run(ctx, move |token| async move {
@@ -3275,7 +3297,13 @@ impl WorkcellInvocation {
                     .await
                 {
                     Ok(Ok(Some(execution))) => shell_result(execution),
-                    Ok(Ok(None)) => ToolExecResult::failed(ToolFailure::Cancelled, SHELL_CANCELLED),
+                    Ok(Ok(None)) => ToolExecResult::failed(
+                        ToolFailure::Cancelled,
+                        match output_so_far(&printed.read(), |text| reduce.apply(&text)) {
+                            Some(printed) => format!("{SHELL_CANCELLED}\n\n{printed}"),
+                            None => SHELL_CANCELLED.to_owned(),
+                        },
+                    ),
                     Ok(Err(error)) => ToolExecResult::failed(ToolFailure::Other, error),
                     Err(error) => failed(error),
                 }
@@ -4391,9 +4419,11 @@ fn shell_exec_result(output: AgentShellOutput, model_output: String) -> ToolExec
 }
 
 fn shell_status(output: &WorkcellShellOutput) -> String {
+    let secs = output.duration_ms / MILLIS_PER_SEC;
+    let took = humanize_duration(Duration::from_secs(secs));
     let mut statuses = Vec::new();
     if output.timed_out {
-        statuses.push("timed out".into());
+        statuses.push(format!("timed out after {took}"));
     }
     if output.output_limit_exceeded {
         statuses.push("output limit exceeded".into());
@@ -4404,6 +4434,9 @@ fn shell_status(output: &WorkcellShellOutput) -> String {
         statuses.push(format!("signal {signal}"));
     } else if statuses.is_empty() {
         statuses.push("exit unknown".into());
+    }
+    if !output.timed_out && secs >= SHELL_DURATION_SHOWN_FROM_SECS {
+        statuses.push(format!("took {took}"));
     }
     format!("[shell status: {}]", statuses.join("; "))
 }
@@ -4986,6 +5019,8 @@ mod tests {
         review::{COMMAND_TEMPLATE_EXECUTION_NOTICE, review_for_rule},
     };
     use caudra_agent::template::Vars;
+    #[cfg(target_os = "linux")]
+    use caudra_agent::tools::OUTPUT_SO_FAR_HEADING;
     use caudra_agent::tools::execution::configure_declared;
     use caudra_agent::tools::{
         Deadline, FileReadTracker, PLAN_WRITE_RESTRICTED, READ_ONLY_TOOL_RESTRICTED,
@@ -5000,8 +5035,7 @@ mod tests {
     };
     use caudra_config::shell_env::ShellEnvConfig;
     use caudra_config::{
-        AgentConfig, DefaultEffect, Effect, ExecutionMode, PermissionRule, PermissionsConfig,
-        ToolKey,
+        AgentConfig, DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey,
     };
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
@@ -5177,10 +5211,11 @@ mod tests {
         }
     }
 
-    #[test_case(ExecutionMode::Auto, false; "timeout_routed_completion")]
-    #[test_case(ExecutionMode::Async, false; "forced_async_completion")]
-    #[test_case(ExecutionMode::Async, true; "cancel_cleans_parent_and_descendant")]
-    fn embedded_shell_async_dispatch_smoke(mode: ExecutionMode, cancel: bool) {
+    #[test_case(false, false; "requested_background_completion")]
+    #[test_case(false, true; "cancel_cleans_parent_and_descendant")]
+    #[test_case(true, false; "promoted_at_the_limit_completion")]
+    #[test_case(true, true; "promoted_cancel_cleans_parent_and_descendant")]
+    fn embedded_shell_async_dispatch_smoke(promoted: bool, cancel: bool) {
         smol::block_on(bounded_shell_test(async {
             let root = TempDir::new().unwrap();
             let (_host, registry) = host_and_registry(root.path());
@@ -5200,17 +5235,17 @@ mod tests {
             ctx.jobs = Some(scope.clone());
             ctx.session_id = Some(SessionRef::from_id(session.id));
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(dir.clone())));
-            ctx.config.shell_execution = mode.clone();
-            if mode == ExecutionMode::Auto {
-                ctx.config.shell_async_threshold_secs = 1;
-            }
+            ctx.config.shell_foreground_limit_secs = 0;
             ctx.config.shell_output_filter = false;
             let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let command = format!(
                 "exec 3<>/dev/tcp/127.0.0.1/{port}; bash -c 'printf \"ready\\n\" >&3; IFS= read -r release <&3; printf \"{EMBEDDED_SHELL_OUTPUT}\\n\"' & wait"
             );
-            let input = json!({"command":command, "timeoutSec":EMBEDDED_SHELL_TIMEOUT_SECS});
+            let mut input = json!({"command":command, "timeoutSec":EMBEDDED_SHELL_TIMEOUT_SECS});
+            if !promoted {
+                input["background"] = json!(true);
+            }
             let dispatch = tool_dispatch::run(
                 &registry,
                 None,
@@ -5243,6 +5278,16 @@ mod tests {
             let card = &cards[0];
             assert_eq!(card.kind, JobKind::Shell);
             assert_eq!(card.shell.as_ref().unwrap().command, command);
+            assert_eq!(
+                done.model_suffix
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains(&card.task_id)),
+                promoted
+            );
+            assert_eq!(
+                tasks.shells().snapshot().executions.len(),
+                usize::from(promoted)
+            );
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut ready = vec![0; EMBEDDED_SHELL_READY.len()];
             socket.read_exact(&mut ready).await.unwrap();
@@ -5332,18 +5377,13 @@ mod tests {
         }));
     }
 
-    #[test_case(ExecutionMode::Sync; "sync")]
-    #[test_case(ExecutionMode::Auto; "auto")]
-    #[test_case(ExecutionMode::Async; "async_mode")]
-    fn embedded_shell_catalog_execution_contract(mode: ExecutionMode) {
+    #[test]
+    fn embedded_shell_catalog_execution_contract() {
         let root = TempDir::new().unwrap();
         let (_host, registry) = host_and_registry(root.path());
         let original_schema = registry.get(SHELL_TOOL_NAME).unwrap().tool.schema();
+        let config = AgentConfig::default();
         for supported in [false, true] {
-            let config = AgentConfig {
-                shell_execution: mode.clone(),
-                ..AgentConfig::default()
-            };
             let mut definitions = registry.definitions_split(
                 &Vars::new(),
                 &DescriptionContext {
@@ -5355,36 +5395,23 @@ mod tests {
             );
             configure_declared(&mut definitions.declared, &config, false, supported);
             let declared = definitions.declared.as_array().unwrap();
-            let Some(effective) = mode.effective(supported) else {
-                assert!(declared.is_empty());
-                continue;
-            };
             assert_eq!(declared.len(), 1);
             let definition = &declared[0];
-            assert_eq!(definition["input_schema"], original_schema);
-            assert!(
-                definition["input_schema"]["properties"]
-                    .get("background")
-                    .is_none()
-            );
+            let mut published = definition["input_schema"].clone();
+            let background = published["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("background");
+            assert_eq!(published, original_schema);
+            assert_eq!(background.is_some(), supported);
             let description = definition["description"].as_str().unwrap().to_lowercase();
             assert!(description.contains("timeout"));
-            match effective {
-                ExecutionMode::Sync => {
-                    for forbidden in ["background", "async", "receipt"] {
-                        assert!(!description.contains(forbidden), "{description}");
-                    }
-                }
-                ExecutionMode::Auto => {
-                    assert!(description.contains("120 seconds"));
-                    assert!(description.contains("receipt"));
-                }
-                ExecutionMode::Async => {
-                    for forbidden in ["foreground", "synchronous", "holds the call", "120 seconds"]
-                    {
-                        assert!(!description.contains(forbidden), "{description}");
-                    }
-                    assert!(description.contains("receipt"));
+            if supported {
+                assert!(description.contains("10m"));
+                assert!(description.contains("receipt"));
+            } else {
+                for forbidden in ["background", "async", "receipt"] {
+                    assert!(!description.contains(forbidden), "{description}");
                 }
             }
         }
@@ -7974,6 +8001,23 @@ mod tests {
         ));
     }
 
+    #[test_case(10, false, Some(0) => "[shell status: exit code 0]" ; "a_quick_run_states_no_duration")]
+    #[test_case(192_400, false, Some(0) => "[shell status: exit code 0; took 3m12s]" ; "a_long_run_states_its_duration")]
+    #[test_case(120_000, true, None => "[shell status: timed out after 2m]" ; "a_timeout_states_when_it_was_cut_off")]
+    fn the_status_line_states_how_long_a_command_ran(
+        duration_ms: u64,
+        timed_out: bool,
+        exit_code: Option<i32>,
+    ) -> String {
+        let output = WorkcellShellOutput {
+            duration_ms,
+            timed_out,
+            exit_code,
+            ..shell_output(0)
+        };
+        shell_status(&output)
+    }
+
     /// Workcell's flags place a command's failure, never its output. A host
     /// returns a finished command as a success whatever its exit, so the remote
     /// result keeps the command's own status over the envelope's.
@@ -8196,6 +8240,8 @@ mod tests {
                 usage: Usage {
                     input_tokens: 1,
                     output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
                 },
                 cache_hit: false,
             })
@@ -11120,6 +11166,46 @@ mod tests {
         assert!(result.is_error);
         assert_eq!(result.failure, Some(ToolFailure::Cancelled));
         assert_eq!(result.output.expect_err(SHELL_CANCELLED), SHELL_CANCELLED);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_shell_reports_its_output_so_far() {
+        const PRINTED: &str = "halfway there";
+        let root = TempDir::new().expect("tempdir");
+        let (_host, registry) = host_and_registry(root.path());
+        let (trigger, token) = CancelToken::new();
+        let mut ctx = context(root.path(), Arc::clone(&registry), token);
+        let live = ShellLive::default();
+        ctx.shell_live = Some(live.clone());
+        let invocation = registry
+            .get("shell")
+            .expect("registered shell")
+            .tool
+            .parse(
+                &json!({ "command": format!("echo '{PRINTED}' && exec sleep {SLEEPER_SECONDS}") }),
+            )
+            .expect("valid shell input");
+        smol::block_on(invocation.preflight(&ctx)).expect("shell preflight");
+        let printed = || {
+            live.lines().is_some_and(|lines| {
+                lines
+                    .iter()
+                    .any(|line| line.spans.iter().any(|span| span.text.contains(PRINTED)))
+            })
+        };
+
+        let result = smol::block_on(future::or(invocation.execute(&ctx), async {
+            assert!(eventually(printed).await, "the command printed nothing");
+            trigger.cancel();
+            future::pending().await
+        }));
+
+        assert_eq!(result.failure, Some(ToolFailure::Cancelled));
+        let message = result.output.expect_err(SHELL_CANCELLED);
+        assert!(message.starts_with(SHELL_CANCELLED), "{message}");
+        assert!(message.contains(OUTPUT_SO_FAR_HEADING), "{message}");
+        assert!(message.contains(PRINTED), "{message}");
     }
 
     #[cfg(target_os = "linux")]

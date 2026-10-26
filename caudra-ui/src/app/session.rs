@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::agent::shared_queue::PendingPrompt;
 use crate::app::tasks::TaskOutcome;
 use crate::chat::{
     CANCELLED_TEXT, Chat, DONE_TEXT, ERROR_TEXT, attach_card_decisions, decision_inserts,
@@ -28,7 +29,8 @@ use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
     HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model, TokenUsage,
-    active_history_items, merge_history_items, project_messages, validate_history_items,
+    UserOrigin, active_history_items, merge_history_items, project_messages,
+    validate_history_items,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::CaudraId;
@@ -58,6 +60,7 @@ const SOFT_SAVE_DELAY: Duration = Duration::from_millis(1000);
 const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
+pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
 
 /// A fresh session to take a tab's place, and its lease once taken off
 /// the event loop.
@@ -119,6 +122,29 @@ fn plan_target(plan: &PlanState) -> Option<StoredPlanTarget> {
             })
         },
     )
+}
+
+fn stored_queued_prompt(prompt: &PendingPrompt) -> StoredQueuedPrompt {
+    StoredQueuedPrompt {
+        mode: prompt.mode,
+        text: prompt.text.clone(),
+        images: prompt
+            .images
+            .iter()
+            .map(|image| StoredImage {
+                media_type: image.media_type.mime().into(),
+                data: image.data.to_string(),
+            })
+            .collect(),
+        paste_ranges: prompt
+            .paste_ranges
+            .iter()
+            .map(|range| StoredPasteRange {
+                start: range.start,
+                end: range.end,
+            })
+            .collect(),
+    }
 }
 
 fn stored_subagent_outcome(outcome: Option<TaskOutcome>) -> StoredSubagentOutcome {
@@ -213,6 +239,7 @@ pub(crate) fn session_has_content(session: &AppSession, default_mode: StoredMode
         || session.meta.input_draft.is_some()
         || !session.meta.input_draft_images.is_empty()
         || !session.meta.queued_messages.is_empty()
+        || !session.meta.held_queued_messages.is_empty()
         || !session.meta.unsent_subagent_messages.is_empty()
         || session.meta.active_goal.is_some()
         || session.meta.goal_result.is_some()
@@ -523,29 +550,7 @@ impl App {
                     end: range.end,
                 })
                 .collect(),
-            queued_messages: queued_prompts
-                .iter()
-                .map(|prompt| StoredQueuedPrompt {
-                    mode: prompt.mode,
-                    text: prompt.text.clone(),
-                    images: prompt
-                        .images
-                        .iter()
-                        .map(|image| StoredImage {
-                            media_type: image.media_type.mime().into(),
-                            data: image.data.to_string(),
-                        })
-                        .collect(),
-                    paste_ranges: prompt
-                        .paste_ranges
-                        .iter()
-                        .map(|range| StoredPasteRange {
-                            start: range.start,
-                            end: range.end,
-                        })
-                        .collect(),
-                })
-                .collect(),
+            queued_messages: queued_prompts.iter().map(stored_queued_prompt).collect(),
             queued_message_admissions: queued_prompts
                 .iter()
                 .map(|prompt| match prompt.admission {
@@ -559,6 +564,11 @@ impl App {
             } else {
                 self.recoverable_queue_together
             },
+            held_queued_messages: self
+                .queue
+                .held_prompts()
+                .map(stored_queued_prompt)
+                .collect(),
             unsent_subagent_messages: self
                 .unsent_subagent_steers
                 .iter()
@@ -601,6 +611,7 @@ impl App {
                 .or_else(|| state.session.meta.automations.clone()),
             unrecorded: state.session.meta.unrecorded.clone(),
             record_coverage: state.session.meta.record_coverage.clone(),
+            open_run: state.session.meta.open_run.clone(),
         };
         if let Some(snapshot) = self.conversation_permissions.published() {
             let snapshot = snapshot.load();
@@ -612,6 +623,38 @@ impl App {
                 self.permissions.structured_conversation_rules_snapshot();
         }
         meta
+    }
+
+    pub(super) fn push_restored_subagent(
+        &mut self,
+        sa: StoredSubagent,
+        display: Vec<DisplayMessage>,
+        items: Vec<caudra_lua::RestoreItem>,
+        (outcome, text): (TaskOutcome, &'static str),
+    ) {
+        self.chat_index
+            .insert(sa.tool_use_id.clone(), self.chats.len());
+        let mut chat = Chat::subagent(
+            &sa.tool_use_id,
+            sa.name,
+            Path::new(&self.state.session.cwd),
+            self.ui_config.clone(),
+            self.lua_event_handle.clone(),
+        );
+        if let Some(parent_tool_use_id) = sa.parent_tool_use_id {
+            if let Some(model) = &sa.model {
+                self.main_chat().set_tool_model(&parent_tool_use_id, model);
+            }
+            chat.set_parent_tool_use_id(parent_tool_use_id);
+        }
+        chat.set_restore_channel(self.restore_event_tx.clone());
+        chat.model_id = sa.model;
+        chat.thinking = sa.thinking;
+        chat.fast = sa.fast;
+        chat.load_messages(display);
+        chat.mark_finished(outcome, text);
+        self.fire_restore_items(items);
+        self.chats.push(chat);
     }
 
     pub(super) fn sync_subagents(&mut self) {
@@ -684,6 +727,7 @@ impl App {
         self.subagent_answers.clear();
         self.subagent_steers.clear();
         self.pending_subagent_steers.clear();
+        self.subagent_replacements.clear();
         self.unsent_subagent_steers.clear();
         self.parent_task_ids.clear();
         self.subagent_input_box.discard();
@@ -692,6 +736,7 @@ impl App {
         self.status = super::Status::Idle;
         self.clear_exit_request();
         self.queue.clear();
+        self.queue.discard_held();
         self.task_queue_selection = None;
         self.task_queue_viewport = 0;
         self.queue_hits.clear();
@@ -713,6 +758,7 @@ impl App {
         self.pending_input = PendingInput::None;
         self.cancelling_run = None;
         self.replacement_item = None;
+        self.goal_replaces_run = false;
         self.status_bar.clear_flash();
         self.last_esc = None;
         self.last_exit = None;
@@ -722,6 +768,7 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
+        self.queue.hold_next_restore();
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
 
@@ -757,6 +804,7 @@ impl App {
             &self.ui_config.tool_output_lines,
             self.ui_config.show_reminders,
             inserts,
+            restored.turns,
         );
         attach_card_decisions(&mut display_msgs, restored.cards);
         let mut reachable_subagents = reachable_subagent_ids(
@@ -836,9 +884,11 @@ impl App {
         self.main_chat().load_messages(display_msgs);
         self.sync_todo_panel();
         let cost = self.state.cost;
+        let subscription_cost = self.state.subscription_cost;
         let context_size = self.state.context_size;
         let main = self.main_chat();
         main.cost = cost;
+        main.subscription_cost = subscription_cost;
         main.context_size = context_size;
         let draft = InputDraft {
             text: self
@@ -890,6 +940,7 @@ impl App {
                                     .map(|range| range.start..range.end)
                                     .collect(),
                             },
+                            from_agent: false,
                         })
                         .collect(),
                 )
@@ -928,30 +979,8 @@ impl App {
             self.ui_config.show_reminders,
         );
         for ((sa, _), (display, items)) in restorable.into_iter().zip(rendered) {
-            self.chat_index
-                .insert(sa.tool_use_id.clone(), self.chats.len());
-            let mut chat = Chat::subagent(
-                &sa.tool_use_id,
-                sa.name,
-                Path::new(&self.state.session.cwd),
-                self.ui_config.clone(),
-                self.lua_event_handle.clone(),
-            );
-            if let Some(parent_tool_use_id) = sa.parent_tool_use_id {
-                if let Some(model) = &sa.model {
-                    self.main_chat().set_tool_model(&parent_tool_use_id, model);
-                }
-                chat.set_parent_tool_use_id(parent_tool_use_id);
-            }
-            chat.set_restore_channel(self.restore_event_tx.clone());
-            chat.model_id = sa.model;
-            chat.thinking = sa.thinking;
-            chat.fast = sa.fast;
-            chat.load_messages(display);
-            let (outcome, text) = restored_subagent_outcome(sa.outcome);
-            chat.mark_finished(outcome, text);
-            self.fire_restore_items(items);
-            self.chats.push(chat);
+            let finished = restored_subagent_outcome(sa.outcome);
+            self.push_restored_subagent(sa, display, items, finished);
         }
 
         self.sync_subagents();
@@ -1160,6 +1189,7 @@ impl App {
         self.reset_ui_chrome();
         self.state.token_usage = TokenUsage::default();
         self.state.cost = None;
+        self.state.subscription_cost = None;
         self.state.context_size = 0;
         self.state.goal = GoalHandle::default();
         self.goal_deferred = false;
@@ -1361,15 +1391,51 @@ impl App {
     }
 
     pub fn fork_at(&self, source: DisplaySource) -> Result<ForkedSession, String> {
+        self.fork_at_item(source_target_id(source))
+    }
+
+    /// `/fork`: the whole visible conversation when idle, else everything
+    /// before the prompt that started the running turn, with that prompt
+    /// drafted into the child's composer.
+    pub(super) fn fork_latest(&mut self) -> Vec<Action> {
+        let busy = self.status == Status::Streaming || self.awaiting_input();
+        let item = if busy {
+            crate::active_session_history(&self.state.session)
+                .ok()
+                .and_then(|history| {
+                    history
+                        .iter()
+                        .rev()
+                        .find(|item| starts_run(&item.kind))
+                        .map(|item| item.id)
+                })
+        } else {
+            crate::session_history_head(&self.state.session)
+        };
+        let Some(item) = item else {
+            self.flash(NOTHING_TO_FORK.into());
+            return Vec::new();
+        };
+        let forked = self.fork_at_item(item);
+        self.fork_actions(forked)
+    }
+
+    pub(super) fn fork_actions(&mut self, forked: Result<ForkedSession, String>) -> Vec<Action> {
+        match forked {
+            Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
+            Err(error) => {
+                self.flash(error);
+                Vec::new()
+            }
+        }
+    }
+
+    fn fork_at_item(&self, item_id: CaudraId) -> Result<ForkedSession, String> {
         if self.cancelling_run.is_some() {
             return Err(REVERT_BUSY_MSG.into());
         }
         let current_head = crate::session_history_head(&self.state.session);
-        let target = resolve_revert_target(
-            self.state.session.messages(),
-            current_head,
-            source_target_id(source),
-        )?;
+        let target = resolve_revert_target(self.state.session.messages(), current_head, item_id)?;
         let ancestor = active_history_items(self.state.session.messages(), target.head)
             .map_err(|error| format!("Failed to read session history: {error}"))?;
         let mut child = self.state.session.workspace_binding().map_or_else(
@@ -1755,6 +1821,16 @@ impl App {
     }
 }
 
+fn starts_run(kind: &HistoryItemKind) -> bool {
+    matches!(
+        kind,
+        HistoryItemKind::User {
+            origin: UserOrigin::Turn | UserOrigin::Observation,
+            ..
+        }
+    )
+}
+
 pub(super) fn source_target_id(source: DisplaySource) -> CaudraId {
     match source {
         DisplaySource::User(id)
@@ -1769,7 +1845,7 @@ pub(super) fn source_target_id(source: DisplaySource) -> CaudraId {
 /// per-chat, independent, and reads nothing but shared state, and a long-lived
 /// session carries enough subagents that doing it serially is the largest
 /// remaining cost of a resume. Each gets the decision rows made for it.
-fn render_subagent_displays(
+pub(super) fn render_subagent_displays(
     restorable: &[(StoredSubagent, Arc<Vec<HistoryItem>>)],
     decisions: &[StoredEngineDecision],
     tool_outputs: &HashMap<String, Arc<caudra_agent::ToolOutput>>,
@@ -1787,6 +1863,7 @@ fn render_subagent_displays(
             tool_output_lines,
             show_reminders,
             restored.rows,
+            restored.turns,
         );
         attach_card_decisions(&mut display, restored.cards);
         (display, restore)

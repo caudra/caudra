@@ -3,14 +3,15 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use caudra_providers::Message;
 use caudra_storage::{
     StateDir,
     background::{
         BackgroundCursor, JobKind, JobOwner, JobPayload, MAX_INVOCATIONS, QuestionJobMetadata,
-        ShellJobMetadata, TaskEvent, TaskRecord,
+        ShellJobMetadata, TaskEvent, TaskRecord, TranscriptWrite,
     },
     id::CaudraId,
     now_epoch,
@@ -18,17 +19,23 @@ use caudra_storage::{
     tool_ledger::ToolOutcome,
     tool_outputs::ToolOutputStore,
 };
-use futures_lite::FutureExt;
+use futures_lite::{FutureExt, future};
 use serde_json::{Value, json};
+use tracing::warn;
 
 use super::{
     Admission, BackgroundTasks, CLOSED, DriverGuard, MAX_ACTIVE, MAX_ID_BYTES, MAX_REQUEST_BYTES,
-    MAX_RESULT_BYTES, STALE_INVOCATION, State, TASK_DURATION_FIELD, TRANSITION, TaskHistoryPage,
-    bounded, deliverable, shells::ShellExecutions,
+    MAX_RESULT_BYTES, RUNNING_STATE, STALE_INVOCATION, State, TASK_DURATION_FIELD, TRANSITION,
+    TaskHistoryPage, bounded, deliverable,
+    shells::{ShellExecutions, ShellLive},
+    wait_nudge::{self, WaitNudge},
 };
 use crate::{
-    CancelToken, History, SubagentHistoryStore, TaskCard, TaskProvenance, ToolDoneEvent,
-    background_reminder::RuntimeSnapshot, tool_output::shell_output_label, tools::Deadline,
+    CancelToken, CancelTrigger, History, SubagentHistoryStore, TaskCard, TaskProvenance,
+    ToolDoneEvent,
+    background_reminder::RuntimeSnapshot,
+    tool_output::shell_output_label,
+    tools::{Deadline, ToolFailure},
 };
 
 const MAX_OWNER_ACTIVE: usize = 16;
@@ -46,6 +53,73 @@ const RETRY_MISMATCH: &str = "job retry differs from the admitted request";
 const FOREIGN_JOB: &str = "job does not belong to this invocation";
 const JOB_PANIC: &str =
     "owned job execution panicked; execution effects may require reconciliation";
+const ADOPTION_WITHDRAWN: &str =
+    "the command stayed with its caller because its job was stopped before it ran";
+const ADOPTION_RETRIED: &str = "this call already has a job, so the command stayed with its caller";
+const SHELL_TASK_GONE: &str = "the shell command's task was already released";
+
+/// A foreground shell command still running on a task of its own, which a
+/// job can take over without restarting it. Dropping it stops the command
+/// and lets it clean up on its own.
+pub(crate) struct RunningShell {
+    task: Option<smol::Task<ToolDoneEvent>>,
+    trigger: Option<CancelTrigger>,
+}
+
+impl RunningShell {
+    /// `trigger` is the only way to stop `task`: it must be rooted, not a
+    /// child of the turn, or the command would stop when the turn does.
+    pub(crate) fn new(task: smol::Task<ToolDoneEvent>, trigger: CancelTrigger) -> Self {
+        Self {
+            task: Some(task),
+            trigger: Some(trigger),
+        }
+    }
+
+    /// The command's result, stopping it first once `cancel` fires.
+    pub(crate) async fn finish(&mut self, cancel: &CancelToken) -> ToolDoneEvent {
+        let Some(task) = self.task.as_mut() else {
+            return ToolDoneEvent::error(String::new(), SHELL_TASK_GONE);
+        };
+        if let Ok(done) = cancel.race(&mut *task).await {
+            return done;
+        }
+        self.trigger.take();
+        task.await
+    }
+
+    /// `None` when `limit` passes first, with the command still running.
+    pub(crate) async fn wait(
+        &mut self,
+        cancel: &CancelToken,
+        limit: Duration,
+    ) -> Option<ToolDoneEvent> {
+        let task = self.task.as_mut()?;
+        let settled = future::race(async { Some(cancel.race(task).await) }, async {
+            smol::Timer::after(limit).await;
+            None
+        })
+        .await;
+        match settled {
+            Some(Ok(done)) => Some(done),
+            Some(Err(_)) => Some(self.finish(cancel).await),
+            None => None,
+        }
+    }
+}
+
+impl Drop for RunningShell {
+    fn drop(&mut self) {
+        self.trigger.take();
+        if let Some(task) = self.task.take() {
+            task.detach();
+        }
+    }
+}
+
+fn lock_running(slot: &Mutex<Option<RunningShell>>) -> MutexGuard<'_, Option<RunningShell>> {
+    slot.lock().unwrap_or_else(|error| error.into_inner())
+}
 
 /// What one admission writes on its record, whatever kind of job it is.
 struct JobSpec {
@@ -57,6 +131,8 @@ struct JobSpec {
     /// What lists and reminders show for the job.
     label: String,
     mode: String,
+    /// How often to ask the owner whether a running shell still deserves the wait.
+    wait_nudge: Option<WaitNudge>,
 }
 
 #[derive(Clone)]
@@ -344,6 +420,7 @@ impl JobScope {
             history,
             &CancelToken::none(),
             Deadline::None,
+            None,
             execute,
         )
         .await
@@ -355,6 +432,7 @@ impl JobScope {
         history: &SubagentHistoryStore,
         cancel: &CancelToken,
         deadline: Deadline,
+        wait_nudge: Option<WaitNudge>,
         execute: F,
     ) -> Result<TaskCard, String>
     where
@@ -379,9 +457,66 @@ impl JobScope {
             },
             mode: metadata.mode.clone(),
             payload: JobPayload::Shell(metadata),
+            wait_nudge,
         };
         self.admit_job(spec, history, cancel, deadline, execute)
             .await
+    }
+
+    /// Hands a foreground command that is still running to a new shell job,
+    /// without restarting it. `settle` turns its result into the job's. A
+    /// refused admission hands the command back, still running.
+    ///
+    /// Every refusal fires the job's own cancel before its execution starts,
+    /// so a job that starts cancelled leaves the command where it is, to be
+    /// handed back or, once admitted, dropped and so stopped.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn adopt_shell<S, Fut>(
+        &self,
+        metadata: ShellJobMetadata,
+        history: &SubagentHistoryStore,
+        cancel: &CancelToken,
+        deadline: Deadline,
+        wait_nudge: Option<WaitNudge>,
+        running: RunningShell,
+        settle: S,
+    ) -> Result<TaskCard, (String, Option<RunningShell>)>
+    where
+        S: FnOnce(ToolDoneEvent) -> Fut + Send + 'static,
+        Fut: Future<Output = ToolDoneEvent> + Send + 'static,
+    {
+        let call_id = metadata.call_id.clone();
+        let slot = Arc::new(Mutex::new(Some(running)));
+        let held = Arc::clone(&slot);
+        let admitted = self
+            .admit_shell_cancellable(
+                metadata,
+                history,
+                cancel,
+                deadline,
+                wait_nudge,
+                move |cancel, _| async move {
+                    let adopted = match cancel.is_cancelled() {
+                        true => None,
+                        false => lock_running(&held).take(),
+                    };
+                    let done = match adopted {
+                        Some(mut running) => running.finish(&cancel).await,
+                        None => ToolDoneEvent::error(call_id, ADOPTION_WITHDRAWN)
+                            .with_failure(ToolFailure::Cancelled),
+                    };
+                    settle(done).await
+                },
+            )
+            .await;
+        match admitted {
+            // A retried admission drops `execute` unrun, so the command is still here.
+            Ok(_) if Arc::strong_count(&slot) == 1 && lock_running(&slot).is_some() => {
+                Err((ADOPTION_RETRIED.into(), lock_running(&slot).take()))
+            }
+            Ok(card) => Ok(card),
+            Err(message) => Err((message, lock_running(&slot).take())),
+        }
     }
 
     /// Admits a `question` the main agent asked without waiting. `execute`
@@ -407,6 +542,7 @@ impl JobScope {
             identity: QUESTION_IDENTITY.into(),
             mode: QUESTION_MODE.into(),
             payload: JobPayload::Question(metadata),
+            wait_nudge: None,
         };
         self.admit_job(
             spec,
@@ -452,6 +588,7 @@ impl JobScope {
             return Err("job metadata exceeds admission byte limit".into());
         }
         let questions = matches!(spec.payload, JobPayload::Question(_));
+        let wait_nudge = spec.wait_nudge;
         let admission = Admission {
             scope: self.clone(),
             cancel: cancel.clone(),
@@ -560,7 +697,6 @@ impl JobScope {
             request,
             outcome: None,
             output_ref: None,
-            history: Value::Null,
             spec: Value::Null,
             events: Vec::new(),
         };
@@ -589,7 +725,7 @@ impl JobScope {
                 };
                 let admitted = scope
                     .tasks
-                    .persist_record(record, Some(admission.clone()))
+                    .persist_record(record, Some(admission.clone()), TranscriptWrite::Keep)
                     .await;
                 scope.tasks.lock().admitting.remove(&driver_id);
                 if let Err(error) = admitted {
@@ -616,7 +752,9 @@ impl JobScope {
                 if current.is_ok() {
                     let _ = admitted_tx.send(Ok(card));
                 }
-                let result = scope.run_job(&driver_id, cancel, provenance, execute).await;
+                let result = scope
+                    .run_job(&driver_id, cancel, provenance, wait_nudge, execute)
+                    .await;
                 if let Err(error) = result {
                     let mut state = scope.tasks.lock();
                     state.failure = Some(error.clone());
@@ -645,6 +783,7 @@ impl JobScope {
         invocation: &str,
         cancel: CancelToken,
         provenance: TaskProvenance,
+        wait_nudge: Option<WaitNudge>,
         execute: F,
     ) -> Result<(), String>
     where
@@ -666,10 +805,26 @@ impl JobScope {
             execute_job(execute, cancel, provenance).await?;
             return Err(error);
         }
-        let done = execute_job(execute, cancel.clone(), provenance).await?;
+        let nudges = wait_nudge.map(|nudge| {
+            let (stop, stopped) = flume::bounded::<()>(1);
+            let scope = self.clone();
+            let invocation = invocation.to_owned();
+            let nudges =
+                smol::spawn(async move { scope.keep_nudging(&invocation, nudge, stopped).await });
+            (stop, nudges)
+        });
+        let done = execute_job(execute, cancel.clone(), provenance).await;
+        if let Some((stop, nudges)) = nudges {
+            drop(stop);
+            nudges.await;
+        }
+        let done = done?;
         let _gate = self.tasks.0.gate.lock().await;
         let mut record = self.tasks.record(invocation)?;
         record.state = shell_job_state(cancel.is_cancelled(), &done).into();
+        for event in &mut record.events {
+            event.suppressed |= event.wait_nudge && !event.accepted;
+        }
         let terminal = done.composed_model_output();
         let reference = match done.output_ref {
             Some(reference) => reference,
@@ -699,8 +854,12 @@ impl JobScope {
         };
         let mut outcome = json!({"output": bounded(&terminal, MAX_RESULT_BYTES), "is_error": done.is_error, TASK_DURATION_FIELD: done.accounting.duration_ms, "outcome": done.accounting.outcome});
         outcome[output_field] = json!(done.output);
+        let interrupting = self.tasks.interrupting() && cancel.is_cancelled();
+        if interrupting {
+            super::mark_shutdown_interrupted(&mut record, &mut outcome);
+        }
         record.outcome = Some(outcome);
-        let suppressed = self.current().is_err();
+        let suppressed = interrupting || self.current().is_err();
         record.events.push(TaskEvent {
             sequence: self.tasks.next_sequence(),
             event_id: CaudraId::generate().to_string(),
@@ -709,8 +868,111 @@ impl JobScope {
             terminal: true,
             accepted: false,
             suppressed,
+            wait_nudge: false,
         });
         self.tasks.persist(record).await
+    }
+
+    /// Asks the owner every interval the shell runs whether it is still
+    /// worth the wait, until `stop` closes.
+    async fn keep_nudging(&self, invocation: &str, nudge: WaitNudge, stop: flume::Receiver<()>) {
+        let mut previous: Option<String> = None;
+        let mut due = nudge.started;
+        loop {
+            while due <= Instant::now() {
+                due += nudge.interval;
+            }
+            let ticked = async {
+                smol::Timer::at(due).await;
+                true
+            }
+            .or(async {
+                let _ = stop.recv_async().await;
+                false
+            })
+            .await;
+            if !ticked {
+                return;
+            }
+            let tail = self
+                .tasks
+                .shells()
+                .snapshot()
+                .jobs
+                .get(invocation)
+                .and_then(ShellLive::lines)
+                .and_then(|lines| nudge.tail(&lines));
+            let output = wait_nudge::Output::since(tail, previous.as_deref());
+            if let Err(error) = self
+                .nudge(invocation, nudge.started.elapsed(), nudge.interval, &output)
+                .await
+            {
+                warn!(invocation, %error, "shell wait nudge save failed");
+            }
+            previous = output.tail().map(str::to_owned);
+        }
+    }
+
+    /// Puts one nudge in front of the owner. One it has not claimed yet is
+    /// brought up to date rather than joined by another, and one it holds
+    /// already will reach it, so this one is left out.
+    async fn nudge(
+        &self,
+        invocation: &str,
+        elapsed: Duration,
+        interval: Duration,
+        output: &wait_nudge::Output,
+    ) -> Result<(), String> {
+        let _gate = self.tasks.0.gate.lock().await;
+        if self.current().is_err() {
+            return Ok(());
+        }
+        let mut record = self.tasks.record(invocation)?;
+        let JobPayload::Shell(metadata) = &record.payload else {
+            return Ok(());
+        };
+        if record.state != RUNNING_STATE {
+            return Ok(());
+        }
+        let body = wait_nudge::render(&record.task_id, metadata, elapsed, interval, output);
+        let pending = record
+            .events
+            .iter()
+            .position(|event| event.wait_nudge && deliverable(&record, event));
+        match pending {
+            Some(index)
+                if self
+                    .tasks
+                    .lock()
+                    .claims
+                    .contains_key(&record.events[index].event_id) =>
+            {
+                return Ok(());
+            }
+            Some(index) => record.events[index].body = body,
+            None => record.events.push(TaskEvent {
+                sequence: self.tasks.next_sequence(),
+                event_id: CaudraId::generate().to_string(),
+                call_id: invocation.into(),
+                body,
+                terminal: false,
+                accepted: false,
+                suppressed: false,
+                wait_nudge: true,
+            }),
+        }
+        self.tasks.persist(record).await
+    }
+
+    /// Lets a child that [`Self::cancel_and_drain`] closed admit work again,
+    /// for a replacement turn that carries on the same invocation. A stop,
+    /// shutdown or failure of the whole runtime still refuses it.
+    pub(crate) fn reopen(&self) {
+        debug_assert!(matches!(self.owner, JobOwner::Child { .. }));
+        let mut state = self.tasks.lock();
+        if state.generation == self.generation {
+            state.closed_owners.remove(&self.owner);
+        }
     }
 
     pub async fn cancel_and_drain(&self) -> Result<(), String> {
@@ -889,12 +1151,14 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
-    use caudra_config::ExecutionMode;
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::{
-        StateDir, background::JobKind, id::CaudraId, sessions::SessionDatabase,
+        StateDir,
+        background::{JobKind, TaskEvent},
+        id::CaudraId,
+        sessions::SessionDatabase,
         tool_outputs::ToolOutputStore,
     };
     use futures_lite::future::poll_once;
@@ -903,12 +1167,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        BackgroundTasks, CLOSED, FOREIGN_JOB, MAX_DEFERRED_QUESTIONS, QUESTION_CAPACITY,
-        QUESTION_CLOSED, QuestionJobMetadata, RETRY_MISMATCH, STALE_INVOCATION, ShellJobMetadata,
+        BackgroundTasks, CLOSED, FOREIGN_JOB, JobScope, MAX_DEFERRED_QUESTIONS, QUESTION_CAPACITY,
+        QUESTION_CLOSED, QuestionJobMetadata, RETRY_MISMATCH, RunningShell, STALE_INVOCATION,
+        ShellJobMetadata, WaitNudge,
     };
     use crate::{
-        AgentEvent, AgentMode, Envelope, History, StoredSession, SubagentHistoryStore,
-        SubagentInfo, TaskCard, TaskProvenance, ToolDoneEvent,
+        AgentEvent, AgentMode, Envelope, History, SharedBuf, SnapshotLine, StoredSession,
+        SubagentHistoryStore, SubagentInfo, TaskCard, TaskProvenance, ToolDoneEvent,
         agent::{
             subagent::{
                 RESERVATION_SESSION_MISMATCH, TaskIdentity, TaskOptions, open_task,
@@ -917,7 +1182,7 @@ mod tests {
             task_runner::{ModelResolver, SubagentTaskRunner, TaskRunner, WorkflowHostContext},
         },
         background::{
-            ADMISSION_CANCELLED, MAX_BATCH_BYTES, MAX_HISTORY_PAGE, MAX_INVOCATIONS,
+            ADMISSION_CANCELLED, DELIVERY_CUE, MAX_BATCH_BYTES, MAX_HISTORY_PAGE, MAX_INVOCATIONS,
             MAX_RESULT_BYTES, MAX_SHELL_COMMAND_BYTES, QUESTION_INTERRUPTED,
             tests::{
                 ARCHIVE_LIFECYCLE_COUNT, assert_archive_count, hold_writer, seed_archived_tasks,
@@ -926,7 +1191,8 @@ mod tests {
         background_reminder::render,
         cancel::{CancelMap, CancelToken},
         tools::{
-            DEADLINE_EXCEEDED, Deadline, LocalTools, native::question, test_support::stub_ctx,
+            DEADLINE_EXCEEDED, Deadline, LocalTools, PartialOutputFilter, native::question,
+            test_support::stub_ctx,
         },
         types::BACKGROUND_EVENT_RUN_ID,
     };
@@ -1003,6 +1269,7 @@ mod tests {
             workdir: ".".into(),
             timeout_ms: TIMEOUT_MS,
             mode: "build".into(),
+            eta: None,
         }
     }
 
@@ -1071,6 +1338,89 @@ mod tests {
                 .unwrap_err();
             assert!(error.starts_with(super::CAPACITY));
             assert_eq!(fixture.tasks.active_count(), count);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// A command that finishes with [`OUTPUT`] once `release` sends.
+    fn running_shell() -> (RunningShell, flume::Sender<()>) {
+        let (release, released) = flume::bounded::<()>(1);
+        let (trigger, cancel) = CancelToken::new();
+        let task = smol::spawn(async move {
+            let _ = cancel.race(released.recv_async()).await;
+            done()
+        });
+        (RunningShell::new(task, trigger), release)
+    }
+
+    #[test]
+    fn an_adopted_shell_settles_as_its_job_without_rerunning() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let scope = fixture.tasks.main_scope();
+            let (running, release) = running_shell();
+            let settled = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&settled);
+            let card = scope
+                .adopt_shell(
+                    metadata(),
+                    &fixture.history,
+                    &CancelToken::none(),
+                    Deadline::None,
+                    None,
+                    running,
+                    move |done| async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        done
+                    },
+                )
+                .await
+                .map_err(|(message, _)| message)
+                .unwrap();
+            release.send(()).unwrap();
+            fixture.tasks.join_jobs().await.unwrap();
+            assert_eq!(scope.status(&card.task_id).unwrap().state, SUCCEEDED);
+            assert_eq!(settled.load(Ordering::SeqCst), 1);
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(false; "admission_closed")]
+    #[test_case(true; "call_already_admitted")]
+    fn a_refused_adoption_hands_the_command_back_still_running(retried: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let scope = fixture.tasks.main_scope();
+            if retried {
+                scope
+                    .admit_shell(metadata(), &fixture.history, |_, _| async { done() })
+                    .await
+                    .unwrap();
+                fixture.tasks.join_jobs().await.unwrap();
+            } else {
+                fixture.tasks.stop().await.unwrap();
+            }
+            let (running, release) = running_shell();
+            let (message, returned) = scope
+                .adopt_shell(
+                    metadata(),
+                    &fixture.history,
+                    &CancelToken::none(),
+                    Deadline::None,
+                    None,
+                    running,
+                    |_| async { panic!("a refused adoption cannot settle") },
+                )
+                .await
+                .unwrap_err();
+            if retried {
+                assert_eq!(message, super::ADOPTION_RETRIED);
+            }
+            let mut returned = returned.unwrap();
+            release.send(()).unwrap();
+            let finished = returned.finish(&CancelToken::none()).await;
+            assert!(!finished.is_error);
+            assert_eq!(finished.output.as_text(), OUTPUT);
             fixture.tasks.shutdown().await.unwrap();
         });
     }
@@ -1226,6 +1576,7 @@ mod tests {
                         &history,
                         &cancel,
                         Deadline::None,
+                        None,
                         move |cancel, _| async move {
                             factory_count.fetch_add(1, Ordering::SeqCst);
                             if !cancel.is_cancelled() {
@@ -1318,6 +1669,7 @@ mod tests {
                         &history,
                         &cancel,
                         Deadline::None,
+                        None,
                         |_, _| async { panic!("cancelled admission executed") },
                     )
                     .await
@@ -1356,6 +1708,7 @@ mod tests {
                     &fixture.history,
                     &CancelToken::none(),
                     deadline,
+                    None,
                     |cancel, _| async move {
                         assert!(cancel.is_cancelled());
                         done()
@@ -1404,6 +1757,7 @@ mod tests {
                         &history,
                         &cancel,
                         Deadline::None,
+                        None,
                         move |cancel, _| async move {
                             cleanup_tx.send(()).unwrap();
                             execute_rx.recv_async().await.unwrap();
@@ -1825,12 +2179,10 @@ mod tests {
         });
     }
 
-    #[test_case(ExecutionMode::Sync; "task_sync_does_not_disable_shell")]
-    #[test_case(ExecutionMode::Async; "task_async_does_not_change_shell")]
-    fn shell_policy_independence_and_scoped_reminders(mode: ExecutionMode) {
+    #[test]
+    fn shell_reminders_are_scoped_to_their_owner() {
         smol::block_on(async {
             let fixture = Fixture::new().await;
-            fixture.tasks.set_task_execution(mode);
             let main = fixture.tasks.main_scope();
             let child = fixture.tasks.child_scope(CHILD);
             let main_card = main
@@ -1951,7 +2303,6 @@ mod tests {
                             .find(|record| record.invocation_id == provenance.invocation_id)
                             .unwrap();
                         assert_eq!(record.kind(), JobKind::Shell);
-                        assert!(record.history.is_null());
                         assert!(record.spec.is_null());
                         done()
                     },
@@ -2368,6 +2719,52 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy)]
+    enum AfterDrain {
+        Reopen,
+        StayClosed,
+        ReopenFromOldGeneration,
+    }
+
+    #[test_case(AfterDrain::Reopen, None; "reopened_owner_admits_and_delivers")]
+    #[test_case(AfterDrain::StayClosed, Some(CLOSED); "drained_owner_stays_closed")]
+    #[test_case(AfterDrain::ReopenFromOldGeneration, Some(CLOSED); "old_generation_cannot_reopen")]
+    fn reopening_a_drained_child_owner(after: AfterDrain, refusal: Option<&str>) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let old = fixture.tasks.child_scope(CHILD);
+            if matches!(after, AfterDrain::ReopenFromOldGeneration) {
+                fixture.tasks.stop().await.unwrap();
+                fixture.tasks.rearm();
+            }
+            let scope = fixture.tasks.child_scope(CHILD);
+            scope
+                .admit_shell(metadata(), &fixture.history, |_, _| async { done() })
+                .await
+                .unwrap();
+            scope.cancel_and_drain().await.unwrap();
+            match after {
+                AfterDrain::Reopen => scope.reopen(),
+                AfterDrain::StayClosed => {}
+                AfterDrain::ReopenFromOldGeneration => old.reopen(),
+            }
+            let next = ShellJobMetadata {
+                call_id: OTHER.into(),
+                ..metadata()
+            };
+            let admitted = scope
+                .admit_shell(next, &fixture.history, |_, _| async { done() })
+                .await;
+            assert_eq!(admitted.as_ref().err().map(String::as_str), refusal);
+            if admitted.is_ok() {
+                fixture.tasks.join_jobs().await.unwrap();
+                scope.settle_launches(&[receipt()]).await.unwrap();
+                assert!(!scope.claim_messages().unwrap().is_empty());
+            }
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
     #[test_case(false; "new_generation_fences_old_handle")]
     #[test_case(true; "recovery_never_replays")]
     fn stopped_and_restored_jobs_do_not_execute_again(restore: bool) {
@@ -2621,6 +3018,138 @@ mod tests {
                 Some(QUESTION_INTERRUPTED)
             );
             restored.shutdown().await.unwrap();
+        });
+    }
+
+    const NUDGE_HEADING: &str = "# Long-running shell";
+    const NUDGE_INTERVAL: Duration = Duration::from_millis(1);
+    const PRINTED: &str = "Compiling caudra v0.2.0";
+    const FILTERED: &str = "[filtered: 1 compile line]";
+    const ONE_NUDGE: &str = "a nudge nobody claimed yet is updated, never stacked";
+    const NO_CUE: &str = "a nudge alone is not a task report, so it needs no delivery cue";
+    const STALE_NUDGE: &str = "a finished shell must not ask whether to keep waiting on it";
+
+    struct HungShell {
+        card: TaskCard,
+        release: flume::Sender<()>,
+    }
+
+    /// A shell that prints [`PRINTED`] and runs until released, asked about
+    /// at every [`NUDGE_INTERVAL`] once its receipt reached the owner.
+    async fn hung_shell(fixture: &Fixture, scope: &JobScope) -> HungShell {
+        let (release, released) = flume::bounded::<()>(1);
+        let (attached, printed) = flume::bounded::<()>(1);
+        let shells = fixture.tasks.shells().clone();
+        let reduce: PartialOutputFilter = Arc::new(|_: &str| FILTERED.to_owned());
+        let nudge = WaitNudge {
+            interval: NUDGE_INTERVAL,
+            reduce: Some(reduce),
+            started: Instant::now(),
+        };
+        let card = scope
+            .admit_shell_cancellable(
+                metadata(),
+                &fixture.history,
+                &CancelToken::none(),
+                Deadline::None,
+                Some(nudge),
+                move |_, provenance| async move {
+                    let observed = shells.observe_job(&provenance.invocation_id);
+                    let buffer = Arc::new(SharedBuf::new());
+                    buffer.append(SnapshotLine::plain(PRINTED.into()));
+                    observed.live().attach(&buffer);
+                    attached.send(()).unwrap();
+                    let _ = released.recv_async().await;
+                    done()
+                },
+            )
+            .await
+            .unwrap();
+        scope.settle_launches(&[receipt()]).await.unwrap();
+        printed.recv_async().await.unwrap();
+        // The second save after the output appeared read it after the first.
+        let revision = scope.wait_for_change(scope.revision()).await.unwrap();
+        scope.wait_for_change(revision).await.unwrap();
+        HungShell { card, release }
+    }
+
+    fn nudges(fixture: &Fixture, invocation: &str) -> Vec<TaskEvent> {
+        fixture
+            .tasks
+            .record(invocation)
+            .unwrap()
+            .events
+            .into_iter()
+            .filter(|event| event.wait_nudge)
+            .collect()
+    }
+
+    fn says_nudge(message: &Message) -> bool {
+        message
+            .first_text_content()
+            .is_some_and(|text| text.contains(NUDGE_HEADING))
+    }
+
+    #[test_case(false ; "main")]
+    #[test_case(true ; "child")]
+    fn a_long_shell_asks_its_owner_whether_to_keep_waiting(child: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let scope = if child {
+                fixture.tasks.child_scope(CHILD)
+            } else {
+                fixture.tasks.main_scope()
+            };
+            let shell = hung_shell(&fixture, &scope).await;
+            assert_eq!(
+                nudges(&fixture, &shell.card.invocation_id).len(),
+                1,
+                "{ONE_NUDGE}"
+            );
+
+            let messages = scope.claim_messages().unwrap();
+            assert_eq!(messages.len(), 1, "{NO_CUE}");
+            let nudge = &messages[0];
+            assert!(nudge.task_event.is_some());
+            let text = nudge.first_text_content().unwrap();
+            for expected in [
+                NUDGE_HEADING,
+                shell.card.task_id.as_str(),
+                COMMAND,
+                FILTERED,
+            ] {
+                assert!(text.contains(expected), "{expected} missing: {text}");
+            }
+            assert!(!text.contains(PRINTED), "the output is filtered: {text}");
+
+            shell.release.send(()).unwrap();
+            fixture.tasks.join_jobs().await.unwrap();
+            let delivered = scope.claim_messages().unwrap();
+            assert!(!delivered.iter().any(says_nudge), "{STALE_NUDGE}");
+            assert!(delivered.iter().any(|message| message.task_event.is_some()));
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_finished_shell_drops_the_nudge_nobody_claimed() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let scope = fixture.tasks.main_scope();
+            let shell = hung_shell(&fixture, &scope).await;
+            shell.release.send(()).unwrap();
+            fixture.tasks.join_jobs().await.unwrap();
+
+            let stale = nudges(&fixture, &shell.card.invocation_id);
+            assert!(stale.iter().all(|event| event.suppressed), "{STALE_NUDGE}");
+            let delivered = scope.claim_messages().unwrap();
+            assert!(!delivered.iter().any(says_nudge), "{STALE_NUDGE}");
+            assert_eq!(
+                delivered[0].first_text_content(),
+                Some(DELIVERY_CUE),
+                "a result keeps its delivery cue"
+            );
+            fixture.tasks.shutdown().await.unwrap();
         });
     }
 }

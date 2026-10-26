@@ -39,6 +39,7 @@ use crate::sandbox::{
     SandboxControl, SandboxReadiness,
 };
 use caudra_agent::automation::frontend::wake_origin;
+use caudra_agent::autopilot::autopilot_caveats;
 use caudra_agent::background::BackgroundTransition;
 use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
@@ -49,6 +50,7 @@ use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::tools::ToolRegistry;
+use caudra_agent::types::AutopilotEvent;
 use caudra_agent::workflow::WorkflowTransition;
 use caudra_agent::worktree::git::Git;
 use caudra_agent::worktree::{
@@ -108,7 +110,7 @@ use serde_json::json;
 use tracing::{info, warn};
 
 use crate::agent::{AgentCommand, AgentHandles, ModelSlot, shared_queue::QueueItem};
-use crate::app::background_delivery::DeliveryReply;
+use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
 use crate::app::decisions::feature_saved;
 use crate::app::file_revert::{self, RecorderSlot};
 use crate::app::permission_editor::{ConversationPermissions, attach_session_permissions};
@@ -135,7 +137,7 @@ use crate::inline_image;
 use crate::input::InputReader;
 use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
-use crate::update::{self, UpdateNotice};
+use crate::update::{self, UpdateFlow, UpdateNotice};
 use crate::{
     AppSession, ChangeServiceFactory, PatternSuggestionLoader, PermissionAuthorityFactory,
     SessionRelocationHandoff, SessionTab,
@@ -153,6 +155,16 @@ use caudra_terminal_host::workspaces::{PaneSite, Workspaces};
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
+const DELIVERY_SITE_REPLY: &str = "delivery_reply";
+const DELIVERY_SITE_CHECKPOINT: &str = "checkpoint";
+const DELIVERY_SITE_QUEUE_DRAINED: &str = "queue_drained";
+const DELIVERY_SITE_TERMINAL: &str = "terminal_event";
+const DELIVERY_SITE_MAILBOX: &str = "mailbox_persist";
+const DELIVERY_SITE_WORKFLOW_CLAIM: &str = "workflow_claim";
+const DELIVERY_SITE_BACKGROUND_CLAIM: &str = "background_claim";
+const DELIVERY_SITE_MAILBOX_RUN: &str = "mailbox_run";
+const DELIVERY_SITE_PEER_RUN: &str = "peer_run";
+const WAKE_RUN_NOT_STARTED: &str = "the woken run could not start";
 const NO_GLOBAL_CONFIG: &str = "No global config directory to save the decision feature in";
 /// Messages from other sessions wait for the user to let them in.
 const PEER_MESSAGES_BLOCKER: &str = "Peer messages await approval";
@@ -373,6 +385,8 @@ pub struct EventLoopParams {
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub default_prompt_profile: Option<Arc<SystemPromptProfile>>,
     pub prompt_profile_override: Option<String>,
+    /// What choosing to update from the banner does in this process.
+    pub update_flow: UpdateFlow,
     /// Reports to the terminal host Caudra runs in, which outlives this
     /// loop.
     pub host_reporter: Option<ReporterHandle>,
@@ -1273,6 +1287,7 @@ struct SpawnCtx {
     /// session, so the loop publishes the rest here for the picker to read.
     live_sessions: Arc<ArcSwap<Vec<SessionRow>>>,
     update_notice: Arc<UpdateNotice>,
+    update_flow: UpdateFlow,
     config_problems: Arc<ConfigProblems>,
     workspace_session: Option<caudra_workspace::WorkspaceSession>,
     websearch: Option<WebsearchControl>,
@@ -1522,7 +1537,7 @@ impl SpawnCtx {
             } else if let Some(context) = &remote_project_context {
                 Arc::from(caudra_agent::command::discover_remote_commands(
                     context,
-                    self.config.builtin_skills.pstack,
+                    &self.config.builtin_skills.packs(),
                 ))
             } else {
                 Arc::clone(&self.custom_commands)
@@ -1535,7 +1550,8 @@ impl SpawnCtx {
         );
         app.local_documents = self.local_documents.clone();
         app.summarize_memory = self.config.summarize_memory;
-        app.pstack = self.config.builtin_skills.pstack;
+        app.skill_packs = self.config.builtin_skills.packs();
+        app.settings.task_model_choice = self.config.task_model_choice;
         app.sandbox_live.connector = self.sandbox_connector.clone();
         app.sandbox_live.transfer_connector = self.transfer_connector.clone();
         app.sandbox_live.readiness = self.sandbox_readiness.clone();
@@ -1689,6 +1705,8 @@ pub(crate) struct EventLoop<'t> {
     warn_tx: flume::Sender<String>,
     title_rx: flume::Receiver<GeneratedTitle>,
     title_tx: flume::Sender<GeneratedTitle>,
+    caveat_rx: flume::Receiver<AutopilotCaveats>,
+    caveat_tx: flume::Sender<AutopilotCaveats>,
     ui_action_rx: flume::Receiver<UiAction>,
     worktrees: Backend,
     host_workspaces: Option<Arc<dyn Workspaces>>,
@@ -1782,8 +1800,15 @@ enum Wake {
     Shell(usize, ShellEvent),
     Warn(String),
     Title(GeneratedTitle),
+    Caveats(AutopilotCaveats),
     Config(BTreeSet<ConfigSource>),
     Release(ReleaseRequest),
+}
+
+/// What an engagement of session `id` runs without, as its autopilot events.
+struct AutopilotCaveats {
+    id: CaudraId,
+    events: Vec<AutopilotEvent>,
 }
 
 /// What a model-written title came back as, for the session that asked. The
@@ -1968,6 +1993,7 @@ impl<'t> EventLoop<'t> {
             prompt_profiles,
             default_prompt_profile,
             prompt_profile_override,
+            update_flow,
             host_reporter,
             worktrees,
             host_workspaces,
@@ -1992,7 +2018,7 @@ impl<'t> EventLoop<'t> {
         static PROCESS_WARMUP: std::sync::Once = std::sync::Once::new();
         PROCESS_WARMUP.call_once(|| {
             std::thread::spawn(crate::highlight::warmup);
-            crate::update::spawn_check(ui_config.update_check, ui_config.update_channel.clone());
+            crate::update::spawn_check(ui_config.update_check, ui_config.update_channel);
         });
 
         let cwd =
@@ -2015,6 +2041,7 @@ impl<'t> EventLoop<'t> {
         let bg = spawn_model_fetch(&model_slot, timeouts, Arc::clone(&model_policy));
         let storage_writer = Arc::new(StorageWriter::new(storage.clone(), bg.warn_tx.clone()));
         let (title_tx, title_rx) = flume::unbounded::<GeneratedTitle>();
+        let (caveat_tx, caveat_rx) = flume::unbounded::<AutopilotCaveats>();
 
         match ui_config.math {
             caudra_config::MathStyle::Unicode => caudra_markdown::render::MathStyle::Unicode,
@@ -2079,6 +2106,7 @@ impl<'t> EventLoop<'t> {
             prompt_profile_override,
             live_sessions: Arc::default(),
             update_notice: crate::update::notice(),
+            update_flow,
             config_problems: Arc::default(),
             host_cwd: workspace_session.as_ref().map(|_| cwd.clone()),
             workspace_session,
@@ -2165,6 +2193,8 @@ impl<'t> EventLoop<'t> {
             warn_tx: bg.warn_tx,
             title_rx,
             title_tx,
+            caveat_rx,
+            caveat_tx,
             ui_action_rx,
             worktrees,
             host_workspaces,
@@ -2259,6 +2289,7 @@ impl<'t> EventLoop<'t> {
                 self.dispatch(self.focused, actions);
                 dirty = Dirty::YES;
             }
+            self.check_autopilots();
             self.checkpoint_all();
             self.persist_workspace_tabs_if_changed();
             // An exit leaves the loop right below, so its frame can never be
@@ -2351,6 +2382,7 @@ impl<'t> EventLoop<'t> {
         if let Some(releases) = &self.release_rx {
             sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
         }
+        sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
         sel = sel.recv(self.config_reload.changes(), |res| {
             res.ok().map(Wake::Config)
         });
@@ -2391,9 +2423,12 @@ impl<'t> EventLoop<'t> {
             }
             Wake::Background => {}
             Wake::Delivery(index, reply) => {
-                if let Err(error) = self.sessions[index].app.apply_delivery_reply(*reply) {
-                    self.sessions[index].app.suppress_background_wakes();
-                    self.sessions[index].app.flash(error);
+                if let Err(failure) = self.sessions[index].app.apply_delivery_reply(*reply) {
+                    self.sessions[index].app.delivery_failed(
+                        DELIVERY_SITE_REPLY,
+                        failure,
+                        Instant::now(),
+                    );
                 }
             }
             Wake::Shell(i, event) => self.handle_shell_event(i, event),
@@ -2405,6 +2440,13 @@ impl<'t> EventLoop<'t> {
                 self.focused_app().flash(warning);
             }
             Wake::Title(GeneratedTitle { id, result }) => self.apply_generated_title(id, result),
+            Wake::Caveats(AutopilotCaveats { id, events }) => {
+                if let Some(index) = self.position(id) {
+                    for event in events {
+                        self.sessions[index].app.note_autopilot_event(event);
+                    }
+                }
+            }
             Wake::Config(sources) => self.apply_config_changes(sources),
             Wake::Release(request) => self.hear_release(request),
         }
@@ -2485,11 +2527,11 @@ impl<'t> EventLoop<'t> {
                 }
             }
             let final_save = rt.delivery_idle();
-            if let Err(error) = rt.app.persist_background_delivery(final_save) {
-                rt.app.suppress_background_wakes();
-                rt.app
-                    .flash(format!("Failed to persist background delivery: {error}"));
-            }
+            rt.app.persist_or_retry_background_delivery(
+                final_save,
+                DELIVERY_SITE_CHECKPOINT,
+                Instant::now(),
+            );
         }
     }
 
@@ -2918,10 +2960,11 @@ impl<'t> EventLoop<'t> {
                 if current {
                     rt.notifications.on_drain();
                     let final_save = rt.delivery_idle();
-                    if let Err(error) = rt.app.persist_background_delivery(final_save) {
-                        rt.app.suppress_background_wakes();
-                        rt.app.flash(error);
-                    }
+                    rt.app.persist_or_retry_background_delivery(
+                        final_save,
+                        DELIVERY_SITE_QUEUE_DRAINED,
+                        Instant::now(),
+                    );
                 }
                 return;
             }
@@ -2943,10 +2986,11 @@ impl<'t> EventLoop<'t> {
         if terminal {
             let rt = &mut self.sessions[idx];
             let final_save = rt.delivery_idle();
-            if let Err(error) = rt.app.persist_background_delivery(final_save) {
-                rt.app.suppress_background_wakes();
-                rt.app.flash(error);
-            }
+            rt.app.persist_or_retry_background_delivery(
+                final_save,
+                DELIVERY_SITE_TERMINAL,
+                Instant::now(),
+            );
         }
         self.dispatch(idx, actions);
     }
@@ -3001,6 +3045,7 @@ impl<'t> EventLoop<'t> {
             dirty |= runtime.sync_adopted_selection();
             runtime.request_settled_adoption();
         }
+        dirty |= self.start_interrupted_resumes();
         dirty |= self.start_goal_checkins();
         dirty |= self.sync_automations();
         self.emit_status_changes();
@@ -3300,6 +3345,7 @@ impl<'t> EventLoop<'t> {
         if crate::sandbox::transfer::active() {
             return Dirty::NO;
         }
+        let now = Instant::now();
         let ready: Vec<_> = self
             .sessions
             .iter_mut()
@@ -3313,9 +3359,11 @@ impl<'t> EventLoop<'t> {
                 {
                     return None;
                 }
-                if let Err(error) = runtime.app.persist_background_delivery(true) {
-                    runtime.app.suppress_background_wakes();
-                    runtime.app.flash(error);
+                if !runtime.app.persist_or_retry_background_delivery(
+                    true,
+                    DELIVERY_SITE_MAILBOX,
+                    now,
+                ) {
                     return None;
                 }
                 if runtime.app.background_delivery.pending() {
@@ -3326,9 +3374,12 @@ impl<'t> EventLoop<'t> {
                 match runtime.app.claim_workflow_completions() {
                     Ok(messages) => preamble.extend(messages),
                     Err(error) => {
-                        runtime.app.suppress_background_wakes();
                         runtime.app.release_background_claims();
-                        runtime.app.flash(error);
+                        runtime.app.delivery_failed(
+                            DELIVERY_SITE_WORKFLOW_CLAIM,
+                            DeliveryFailure::Save(error),
+                            now,
+                        );
                         return None;
                     }
                 }
@@ -3340,9 +3391,17 @@ impl<'t> EventLoop<'t> {
                             preamble.extend(messages);
                         }
                         Err(error) => {
-                            runtime.app.suppress_background_wakes();
                             runtime.app.release_background_claims();
-                            runtime.app.flash(error);
+                            let failure = if background.failure().is_some() {
+                                DeliveryFailure::Halted(error)
+                            } else {
+                                DeliveryFailure::Save(error)
+                            };
+                            runtime.app.delivery_failed(
+                                DELIVERY_SITE_BACKGROUND_CLAIM,
+                                failure,
+                                now,
+                            );
                             return None;
                         }
                     }
@@ -3362,8 +3421,12 @@ impl<'t> EventLoop<'t> {
                 .app
                 .start_mailbox_run(preamble, started_by);
             if actions.is_empty() {
-                self.sessions[index].app.suppress_background_wakes();
                 self.sessions[index].app.release_background_claims();
+                self.sessions[index].app.delivery_failed(
+                    DELIVERY_SITE_MAILBOX_RUN,
+                    DeliveryFailure::Save(WAKE_RUN_NOT_STARTED.into()),
+                    now,
+                );
             }
             self.dispatch(index, actions);
         }
@@ -3384,9 +3447,22 @@ impl<'t> EventLoop<'t> {
         dirty
     }
 
-    fn start_goal_checkins(&mut self) -> Dirty {
+    /// Takes what a session's reopening found cut off, and resumes it once
+    /// the session is quiet enough for a run of its own.
+    fn start_interrupted_resumes(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        let configured = self.ctx.config.resume_interrupted;
+        let max_age_hours = self.ctx.config.resume_max_age_hours;
+        for runtime in &mut self.sessions {
+            if let Some((work, dangling)) = runtime.handles.interrupted.take() {
+                runtime
+                    .app
+                    .restore_interruption(work, dangling, configured, max_age_hours);
+                dirty = Dirty::YES;
+            }
+        }
         if crate::sandbox::transfer::active() {
-            return Dirty::NO;
+            return dirty;
         }
         let ready: Vec<_> = self
             .sessions
@@ -3395,7 +3471,33 @@ impl<'t> EventLoop<'t> {
             .filter_map(|(index, runtime)| {
                 (runtime.quiescent()
                     && runtime.handles.queue.is_empty()
+                    && runtime.app.sandbox_network_dispatch_blocker().is_none()
+                    && runtime.app.interrupted_resume_due())
+                .then_some(index)
+            })
+            .collect();
+        for index in ready {
+            let actions = self.sessions[index].app.resume_interrupted();
+            self.dispatch(index, actions);
+            dirty = Dirty::YES;
+        }
+        dirty
+    }
+
+    fn start_goal_checkins(&mut self) -> Dirty {
+        if crate::sandbox::transfer::active() {
+            return Dirty::NO;
+        }
+        let now = Instant::now();
+        let ready: Vec<_> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(index, runtime)| {
+                (runtime.quiescent()
+                    && runtime.handles.queue.is_empty()
                     && !runtime.app.automatic_wakes_suppressed
+                    && !runtime.app.background_delivery.retry_pending(now)
                     && runtime.app.sandbox_network_dispatch_blocker().is_none()
                     && runtime.app.goal_checkin_due()
                     && runtime.handles.active_background_tasks() == 0)
@@ -3649,6 +3751,30 @@ impl<'t> EventLoop<'t> {
             let _ = title_tx.send(GeneratedTitle { id, result });
         })
         .detach();
+    }
+
+    /// Detached, because resolving a bound delegate model may read the
+    /// catalog and credentials. The result comes back as [`Wake::Caveats`].
+    fn check_autopilots(&mut self) {
+        for rt in &mut self.sessions {
+            let app = &mut rt.app;
+            if !app.take_autopilot_check() {
+                continue;
+            }
+            let id = app.state.session.id;
+            let autopilot = app.state.autopilot.clone();
+            let decisions = app.permissions.decisions();
+            let chat_model = Arc::new(app.state.model.clone());
+            let policy = Arc::clone(&self.ctx.model_policy);
+            let caveat_tx = self.caveat_tx.clone();
+            smol::spawn(async move {
+                let events = autopilot_caveats(&autopilot, decisions, chat_model, policy).await;
+                if !events.is_empty() {
+                    let _ = caveat_tx.send(AutopilotCaveats { id, events });
+                }
+            })
+            .detach();
+        }
     }
 
     fn apply_generated_title(&mut self, id: CaudraId, result: Result<String, String>) {
@@ -5023,6 +5149,9 @@ impl<'t> EventLoop<'t> {
             Action::Btw(question) => {
                 self.sessions[idx].app.start_btw(question);
             }
+            Action::Catchup(focus) => {
+                self.sessions[idx].app.start_catchup(&focus);
+            }
             Action::Extract => {
                 let chat = self.ctx.model_slot.load_full();
                 self.sessions[idx]
@@ -5034,6 +5163,16 @@ impl<'t> EventLoop<'t> {
             Action::ForceRefreshUsage => self.force_refresh_usage(),
             Action::RefreshStorage => self.refresh_storage(),
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),
+            Action::OpenUpdatePrompt => {
+                let working = self
+                    .sessions
+                    .iter()
+                    .filter(|runtime| !runtime.quiescent())
+                    .count();
+                self.sessions[idx]
+                    .app
+                    .open_update_prompt(&self.ctx.update_flow, working);
+            }
         }
     }
 
@@ -5790,6 +5929,7 @@ mod tests {
             prompt_profile_override: None,
             live_sessions: Arc::default(),
             update_notice: Arc::default(),
+            update_flow: UpdateFlow::default(),
             config_problems: Arc::default(),
             workspace_session: None,
             websearch: None,
@@ -6062,7 +6202,7 @@ mod tests {
         let destination = TempDir::new().unwrap();
         let writer = Arc::new(StorageWriter::new(storage.clone(), flume::unbounded().0));
         let mut app = relocation_app(storage.clone(), source.path(), Arc::clone(&writer));
-        let command = format!("/move-session {}", destination.path().display());
+        let command = format!("/sessions move {}", destination.path().display());
         app.update(Msg::Paste(command.clone()));
         app.checkpoint_now();
         writer.save_sync(Arc::clone(&app.state.session)).unwrap();

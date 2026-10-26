@@ -6,9 +6,17 @@ use crate::page_header;
 
 const MAIN_ONLY_MARK: &str = "Main only";
 
+const ARGUMENT_COMPLETION: &str = r#"### Arguments
+
+Each row shows the arguments its command takes, dimmed, as in the Arguments column below: `<name>` must be given, `[name]` may be left out, and `a|b` lists the words a slot accepts. A verb such as `/goal clear` or `/stash pop` has a row of its own once you type a letter, and a dash finds it too, so `/goal-c` reaches `/goal clear`.
+
+After the command and a space, the palette lists what the slot under the cursor takes, with a description for each: subcommands, levels, task ids, workflow runs, automations, docs pages, and directories. The first row repeats the signature with the current slot in bold. A slot that takes free text shows its name as a dimmed placeholder, and the composer shows the rest of the highlighted value, or the slot name, after the cursor.
+
+`Tab` takes the highlighted value, `Up` and `Down` move, and `Esc` closes the list. `Enter` runs a word the slot accepts as typed. On a slot with a fixed set of words, `Enter` on any other word runs the highlighted one, so a typo such as `/thinking hg` runs `/thinking high`. When nothing matches, the draft stays and the usage line is shown. Free text always runs as typed. The `Ctrl+P` command modal shows the same rows and the same list under its argument field."#;
+
 const MODEL_JOBS: &str = r#"## Model jobs
 
-`/model` opens a Jobs overview and model list. Selecting a model there changes Chat. `/goal-model` opens the Goal assignment page directly.
+`/model` opens a Jobs overview and model list. Selecting a model there changes Chat. `/goal model` opens the Goal assignment page directly.
 
 See [Providers](/docs/providers/#model-jobs) for the jobs, picker controls, assignments, automatic resolution, and supply markers."#;
 
@@ -101,7 +109,7 @@ const GOALS: &str = r#"## Completion goals
 
 At the end of each natural work turn, a separate model call evaluates the condition against a private copy of the transcript. Background tasks, shell commands, workflows, and their result delivery must settle first. The main agent processes their results before the turn is complete. Queued user input takes priority over a goal check. The evaluator has no tools and its messages do not enter the conversation. A met goal clears itself. An unmet goal adds hidden guidance and starts another work turn. A genuinely impossible goal stops with the evaluator's reason and clears itself.
 
-Run `/goal-model` to open the Goal assignment page directly. `/goal model` is also accepted as an alias. Left unbound, Goal follows Fast. See [Model jobs](#model-jobs) for other assignments and failure behavior.
+Run `/goal model` to open the Goal assignment page directly. Left unbound, Goal follows Fast. See [Model jobs](#model-jobs) for other assignments and failure behavior.
 
 Run `/goal` without arguments to open the status panel. Its Status tab shows the condition, evaluator, elapsed time, evaluation count, spend, latest reason, and automatic-continuation limit. Use Left and Right or `-` and `+` to adjust the limit for the current session. The footer shows a compact indicator while a goal is active, and clicking that indicator opens the panel.
 
@@ -127,7 +135,7 @@ Run `/goal` without arguments to open the status panel. Its Status tab shows the
 
 The detail shows the check's start and end times, the evaluator's own verdict, what became of it, the full reason or error, and its tokens and cost. The transcript rows for checks that were not met, failed checks, and a goal's end come back when you resume. A session keeps its last 200 goals and 2,000 checks. The log goes when the session is deleted, and a fork starts without one.
 
-Use `/goal-clear` to stop early. `/goal clear` remains an alias, and `stop`, `off`, `reset`, `none`, and `cancel` are also accepted after `/goal`, without regard to case.
+Use `/goal clear` to stop early. `stop`, `off`, `reset`, `none`, and `cancel` are accepted in its place, without regard to case.
 
 Goal state belongs to the session. An active goal survives resume with its condition, evaluation count, spend, elapsed time, and latest reason, and completed status survives too, while `/new` clears them. A resumed goal is status rather than a trigger: it waits for your next message and is evaluated at the end of that turn. Normal permissions still apply, so unattended goals need rules or YOLO mode that already permit the required tools.
 
@@ -163,11 +171,11 @@ Subagents resume the same way. A `task` call that passes a `task_id` may omit `p
 
 const STASH: &str = r#"## Stash
 
-A prompt you are not ready to send does not have to block the composer. `/stash` (`Ctrl+X s`) moves the draft out of the way, `/stash-pop` (`Ctrl+X p`) brings the newest one back, and `/stash-list` opens the full list.
+A prompt you are not ready to send does not have to block the composer. `/stash` (`Ctrl+X s`) moves the draft out of the way, `/stash pop` (`Ctrl+X p`) brings the newest one back, and `/stash list` opens the full list.
 
 The stash keeps the whole composer, so pasted text keeps its `[Pasted N lines]` pill and attached images come back with the draft. Entries are stored in the `input.stash` row of Caudra's SQLite state database, capped at 50, and shared across every session and project. That makes the stash a way to carry a prompt from one project to another. Each entry records the directory it came from, and the list shows that name next to its age.
 
-`/stash-pop` and the list both refuse to restore into a composer that already holds a draft. Stash the current one first, then restore. In the list, `Enter` restores an entry and removes it, and `Ctrl+D` twice deletes without restoring.
+`/stash pop` and the list both refuse to restore into a composer that already holds a draft. Stash the current one first, then restore. In the list, `Enter` restores an entry and removes it, and `Ctrl+D` twice deletes without restoring.
 
 Stashing is for drafts you do not want to send yet. To line up prompts Caudra should send on its own, use the queue instead. See [Queue and Steering](/docs/queue/)."#;
 
@@ -177,7 +185,7 @@ Each `task` subagent has a separate transcript. Open the task picker with `/task
 
 `/tasks list` opens or refreshes the picker. `/tasks status <task_id>` opens it with that task selected and its details visible. Press Enter or click an agent row to open its chat. Workflow agents are listed too, and one without a transcript opens its run in the workflow inspector. An open [deferred question](/docs/sessions/#deferred-questions) shows `waiting for your answer`, and Enter opens its form. Escape restores the original focus. Inspection stays local and does not send a model prompt or add transcript messages. Shell commands have their own modal, described in [Shell commands](#shell-commands). `/tasks status` with a shell ID opens that modal instead.
 
-`/tasks background <task_id>` lets a foreground agent task continue asynchronously without restarting it when `agent.task_execution = "auto"`. `/tasks cancel <task_id>` cancels that invocation. The picker offers `Ctrl+L` to promote and `Ctrl+K` to cancel an eligible selected task. Ordinary letters filter the list. Main and finished tasks have no execution controls. See [background tasks](/docs/sessions/#background-tasks) for execution policies, delivery, and shutdown behavior.
+`/tasks background <task_id>` lets a foreground agent task continue asynchronously without restarting it. `/tasks cancel <task_id>` cancels that invocation. The picker offers `Ctrl+L` to promote and `Ctrl+K` to cancel an eligible selected task. Ordinary letters filter the list. Main and finished tasks have no execution controls. See [background tasks](/docs/sessions/#background-tasks) for execution policies, delivery, and shutdown behavior.
 
 Background rows show a right-aligned `bg` indicator beside the state or spinner, including after completion. New task IDs come from the description, such as `implement-active-footer-chips`, with `-2`, `-3`, and later suffixes for collisions. Display labels stay unchanged. Shell jobs use safe command labels such as `shell-cargo-test`, falling back to `shell`. Use the returned ID unchanged. Older IDs remain valid for inspection, control, and continuation. See [task and output IDs](/docs/sessions/#task-and-output-ids) for naming and compatibility.
 
@@ -187,7 +195,7 @@ An input box appears while the focused task is running. Press Enter to queue gui
 
 That input box is a full composer. Typing `/` opens the palette, `Ctrl+S` inserts a file path, `Ctrl+X e` edits the draft in the [workbench](/docs/workbench/#plans-memory-notes-and-prompt-drafts), and `Ctrl+V` attaches an image to the guidance. A custom `/project:` or `/user:` command expands its template and steers the focused task rather than the main session.
 
-Commands that reach the main session's turn or history have no task equivalent, so `/compact`, `/continue`, `/model`, `/system-prompt`, `/projection`, `/btw`, `/extract`, the `/goal` family, the workflow commands, and MCP prompts are drawn dimmed and report their scope when run. Return to Main to use them. `/context`, `/tools`, `/skills`, `/queue`, `/review`, and the stash commands already follow the focused transcript.
+Commands that reach the main session's turn or history have no task equivalent, so `/compact`, `/continue`, `/model`, `/system-prompt`, `/projection`, `/extract`, the `/goal` family, the workflow commands, and MCP prompts are drawn dimmed and report their scope when run. Return to Main to use them. `/context`, `/tools`, `/skills`, `/queue`, `/review`, and the stash commands already follow the focused transcript, and `/btw` and `/catchup` ask about the focused task's conversation instead of the main one.
 
 ### Models and reasoning
 
@@ -207,11 +215,11 @@ Starring or unstarring a model in `/model` updates the list with your next messa
 
 const SHELLS: &str = r#"## Shell commands
 
-`/shells` opens the shell modal. It lists the `shell` calls that the main agent, subagents, and workflow agents made in this session, in the foreground or the background. Running commands come first, oldest first, and finished ones follow, newest first. Each row shows the first line of its command, highlighted as shell code. Background rows show the same `bg` indicator as tasks. Click the shell count above the input to open the modal on the oldest running command. Commands you run with `!` or `!!` are not listed.
+`/shells` opens the shell modal. It lists the `shell` calls that the main agent, subagents, and workflow agents made in this session, in the foreground or the background. Running commands come first, oldest first, and finished ones follow, newest first. Each row shows the first line of its command, highlighted as shell code. Background rows show the same `bg` indicator as tasks. A running row shows how long the command has run, after its [ETA](/docs/configuration/#agent) when it has one, such as `ETA ~40s · 12.3s`. A finished row ends with how long the command took. Click the shell count above the input to open the modal on the oldest running command. Commands you run with `!` or `!!` are not listed.
 
-Press Enter or click a row to see the whole command with its owner, working directory, timeout, elapsed time, exit status, and output. A command longer than 8 KiB is shown without highlighting. Output appears as the command wrote it, with terminal control sequences escaped and no Markdown rendering. Output of a running command updates in place. Ordinary letters filter the list. Escape leaves the details, and a second Escape closes the modal without stopping anything.
+Press Enter or click a row to see the whole command with its owner, working directory, timeout, ETA while it runs, elapsed time, exit status, and output. A command longer than 8 KiB is shown without highlighting. Output appears as the command wrote it, with terminal control sequences escaped and no Markdown rendering. Output of a running command updates in place. Ordinary letters filter the list. Escape leaves the details, and a second Escape closes the modal without stopping anything.
 
-`Ctrl+K` stops the selected running command, from the list or its details. Only that call is cancelled. The row shows `cancelling` until the command settles. Its owner receives an ordinary cancelled result, and the rest of its work continues. Background shell jobs also accept `/tasks cancel <task_id>`. Shell jobs cannot be promoted or resumed.
+`Ctrl+K` stops the selected running command, from the list or its details. Only that call is cancelled. The row shows `cancelling` until the command settles. Its owner receives a cancelled result with the output so far, and the rest of its work continues. Background shell jobs also accept `/tasks cancel <task_id>`. A command that moved to the background at the [foreground limit](/docs/sessions/#execution-policies) stays one row. Shell jobs cannot be promoted by hand or resumed.
 
 Finished commands stay listed after a reload. See [shell history](/docs/sessions/#shell-history) for what a session keeps and how commands cut short by a crash appear."#;
 
@@ -246,9 +254,13 @@ fn write_row(out: &mut String, command: &BuiltinCommand) {
         .map(|feature| format!("`{}`", feature.key()))
         .collect::<Vec<_>>()
         .join(" or ");
+    let arguments = match command.signature() {
+        signature if signature.is_empty() => String::new(),
+        signature => format!("`{}`", signature.replace('|', "\\|")),
+    };
     writeln!(
         out,
-        "| `{name}` | {description} | {scope} | {experiments} |",
+        "| `{name}` | {arguments} | {description} | {scope} | {experiments} |",
         name = command.name,
         description = command.description.replace('|', "\\|"),
     )
@@ -262,9 +274,14 @@ pub fn generate() -> String {
     );
     writeln!(
         out,
-        "Type `/` in the input box to open the command palette."
+        "Type `/` in the input box to open the command palette. `Tab` completes the command \
+         word, up to the cursor, and keeps the rest of the draft, so a `/` typed in front of a \
+         written prompt makes the prompt the command's arguments. `Ctrl+Z` takes a completion \
+         back."
     )
     .unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "{ARGUMENT_COMPLETION}").unwrap();
     writeln!(out).unwrap();
 
     writeln!(out, "## Built-in commands").unwrap();
@@ -281,8 +298,16 @@ pub fn generate() -> String {
     )
     .unwrap();
     writeln!(out).unwrap();
-    writeln!(out, "| Command | Description | Scope | Experiment |").unwrap();
-    writeln!(out, "|---------|-------------|-------|------------|").unwrap();
+    writeln!(
+        out,
+        "| Command | Arguments | Description | Scope | Experiment |"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "|---------|-----------|-------------|-------|------------|"
+    )
+    .unwrap();
     for cmd in BUILTIN_COMMANDS {
         write_row(&mut out, cmd);
     }
@@ -298,7 +323,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. When a background session finishes or needs input, Caudra flashes a note in the status bar. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session opens a new one in its place."
+        "Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. When a background session finishes or needs input, Caudra flashes a note in the status bar. `/rename` renames the current session, and `/fork` copies it into a new one, the same as [**Fork here**](/docs/sessions/#message-actions) on its latest message. In the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session opens a new one in its place."
     )
     .unwrap();
 
@@ -364,7 +389,12 @@ pub fn generate() -> String {
     .unwrap();
     writeln!(
         out,
-        "- **`/btw`**: a side question over the conversation so far, with follow-ups in the same thread. The answer streams into a modal that reports elapsed time while it waits, and how much of the prompt has been prefilled when the provider says. Type under it and press `Enter` or click `Send a follow-up` to ask the next question, which is queued if the previous answer is still streaming. The follow-up field edits like the composer, with the keys under [Text Fields](/docs/keybindings/#text-fields). Drag over the thread to select a passage, and releasing the mouse button copies it as the transcript copies: one part as its text, with an answer's Markdown, and several parts as a Markdown document with a `## User`, `## Assistant`, `## Thinking`, or `## Error` section for each. `Ctrl+Y` copies the selection, or the whole answer when nothing is selected. `Ctrl+C` copies the selection, or the text selected in the field, and with nothing selected it stops the answer without losing the thread. `Esc` or `Close` closes. No tool runs, nothing enters history, and a marker in the transcript shows where the thread's view of the conversation ends.\n\n  While a main-session question form is waiting, press `F2` or click `Ask /btw` to clarify its choices. `Esc` returns to the unchanged form and stops any streaming side response. Reopening restores the clarification thread until the form is submitted, dismissed, or cancelled. Task and subagent questions do not support this action yet."
+        "- **`/btw`**: a side question over the conversation so far, with follow-ups in the same thread. The answer streams into a modal that reports elapsed time while it waits, and how much of the prompt has been prefilled when the provider says. Type under it and press `Enter` or click `Send a follow-up` to ask the next question, which is queued if the previous answer is still streaming. The follow-up field edits like the composer, with the keys under [Text Fields](/docs/keybindings/#text-fields). Drag over the thread to select a passage, and releasing the mouse button copies it as the transcript copies: one part as its text, with an answer's Markdown, and several parts as a Markdown document with a `## User`, `## Assistant`, `## Thinking`, or `## Error` section for each. `Ctrl+Y` copies the selection, or the whole answer when nothing is selected. `Ctrl+C` copies the selection, or the text selected in the field, and with nothing selected it stops the answer without losing the thread. `Esc` or `Close` closes. No tool runs, nothing enters history, and a marker in the transcript shows where the thread's view of the conversation ends.\n\n  In a task's chat, `/btw` reads that task's conversation and continues its cached prompt. A task that ran before Caudra restarted is read with the main session's prompt instead.\n\n  While a question form is waiting, press `F2` or click `Ask /btw` to clarify its choices. A question from a task or subagent is clarified over that task's conversation. `Esc` returns to the unchanged form and stops any streaming side response. Reopening restores the clarification thread until the form is submitted, dismissed, or cancelled."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "- **`/catchup`**: a `/btw` that brings you back up to speed when you have lost track of the session, after time away or while running several at once. The answer opens with the goal and where things stand, then lists what needs you, what the agent is doing now, what is done, what was decided, and what is still open, leaving out any that are empty. Add a few words after the command, such as `/catchup the migration`, to narrow it. Follow-ups and copying work as in `/btw`, and nothing enters history."
     )
     .unwrap();
     writeln!(
@@ -432,7 +462,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "With the [pstack skill](/docs/skills/#pstack) on, the palette also lists a `/pstack:<name>` command for each pstack skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. Their own prefix keeps them apart, so a command of yours with the same name never replaces one."
+        "With the [pstack skill](/docs/skills/#pstack) on, the palette also lists a `/pstack:<name>` command for each pstack skill you run directly. `/pstack:poteto-mode fix the flaky test` tells the agent to load `pstack/poteto-mode` and follow it for that request. The [mattpocock skill](/docs/skills/#mattpocock) adds a `/mattpocock:<name>` command for each of its skills the same way. Their own prefix keeps them apart, so a command of yours with the same name never replaces one."
     )
     .unwrap();
     writeln!(out).unwrap();

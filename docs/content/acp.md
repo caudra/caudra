@@ -87,6 +87,8 @@ ACP session ids are Caudra session ids, the same ones the TUI's session picker a
 
 A prompt, close, or option change naming a session that is not open fails with `-32002` (resource not found), and so does a load, resume, fork, or read of a session that does not exist. A load or resume of a session another Caudra process has open fails with `-32001` (session in use). Read it with `_caudra/session/read` instead, or close it there first. A new, load, resume, or fork of a session that runs on this machine, in a working directory that does not exist here, fails with `-32602` (invalid params) and `the directory <path> does not exist`. Extra directories an editor asks for are checked but grant nothing: a session reaches only its working directory.
 
+A session that Caudra stopping cut off mid-work resumes its tasks as it loads or resumes, and its next prompt picks the cut-off turn back up. The `session/load` and `session/resume` responses then carry `_meta.caudra.interrupted` with `main` (a turn was running), `tasks` (the task IDs of the main chat's tasks), and `resumed` (whether Caudra restarted them). See [Resuming after a restart](/docs/sessions/#resuming-after-a-restart).
+
 The model-written session name reaches the editor as a `session_info_update`. Loading, resuming, or forking a named session that is not open yet sends its stored title and last-update time right after the response. With a single editor connected, loading or resuming a session it already has open sends no title, because the editor got the title when the session opened or was named. Where several clients share a session, loading it sends its latest title and last-update time, and so does resuming it from a client that does not have it open yet.
 
 MCP servers the editor passes on `session/new` and `session/load` join the servers from `mcp.toml`. Caudra connects to stdio and HTTP servers and drops other transports with a warning. A remote Workcell session refuses editor servers with `invalid_params`. Project MCP startup trust must already be approved through `/mcp` in the TUI. ACP returns an actionable session error instead of silently omitting a parked server.
@@ -167,6 +169,7 @@ A steer with no running turn is an ordinary prompt.
 
 - **Message ids.** Every message and thought chunk carries a `messageId`, and so does every prompt chunk a load replays. A message keeps its id when the session is loaded later. Each run of thinking in a message gets `<message id>:thought:<n>`.
 - **Tool calls.** Every tool call names its tool in `_meta.caudra.toolName`. A shell call's `rawOutput` is `{stdout, stderr, exitCode}`, beside the output as text. A write that replaces a file sends a diff of the whole old and new file. A call still running when its turn ends or is cancelled is reported `failed` with the text `Cancelled` before the prompt is answered.
+- **Plans.** The agent's todo list is sent as a `plan` update. While the model writes a `todo_write` call, the plan grows by one entry each time an item is finished, and the stored list replaces it when the call completes. If the call fails, or its turn ends before the call runs, the client gets the last list a call stored, or an empty plan if no call in this process has stored one. Cancelled items are left out of the plan.
 - **Usage.** A `usage_update` follows every model response, and every load, resume, or fork. It carries the context gauge and the session's spend so far, including side calls such as titles and compaction. After a load, the gauge is estimated from the stored conversation. The prompt response repeats the turn's usage in `usage` and in `_meta`.
 - **Compaction and retries.** An editor that advertises `session.compaction` sees a `compaction_update` when compaction starts and when it completes, fails, or is cancelled. An editor that advertises `session.notices` gets a warning `notice` each time a provider request is retried. Other editors get neither. A loaded session does not replay past compactions.
 - **Stop reasons.** A provider refusal or content filter ends the prompt with stop reason `refusal`.
@@ -183,7 +186,7 @@ When `caudra serve` removes a worktree, it first closes its idle sessions there.
 
 ## Subagents and background tasks
 
-Subagents and background shell commands work as they do in the TUI, so the `auto` and `async` [execution policies](/docs/sessions/#background-tasks) can move them to the background. Workflows are not available over ACP. Cancelling a turn cancels its subagents and stops the session's background work. Closing a session stops both too.
+Subagents and background shell commands work as they do in the TUI: a task or shell command the model starts with `background: true` runs in the background, and so does a shell command still running at the [foreground limit](/docs/sessions/#execution-policies). Workflows are not available over ACP. Cancelling a turn cancels its subagents and stops the session's background work. Closing a session stops both too.
 
 Caudra picks one of three ways to show this work, from the editor's `initialize` request:
 

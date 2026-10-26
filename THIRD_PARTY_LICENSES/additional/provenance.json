@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "path_base": "repository_root",
-  "scope": "The 40 previously assigned application/worker missing-text package versions plus seven exact-version macOS objc2 package dependencies and the explicitly recorded sublime-rhai embedded asset. Excludes quote-use, quote-use-macros, siphasher, monty-typeshed and two-face package entries. Does not select build dependencies or audit other embedded assets. Canonical license terms may be referenced from another collected package directory.",
+  "scope": "The 40 previously assigned application/worker missing-text package versions plus seven exact-version macOS objc2 package dependencies and the explicitly recorded sublime-rhai and vscode-tlaplus embedded assets. Excludes quote-use, quote-use-macros, siphasher, monty-typeshed and two-face package entries. Does not select build dependencies or audit other embedded assets. Canonical license terms may be referenced from another collected package directory.",
   "verification": "46 cached .crate SHA-256 values match root or actual worker Cargo.lock. The worker-root monty-runtime archive matches the exact-version crates.io sparse-index checksum because its own lockfile has no checksum. Cached manifests and .cargo_vcs_info.json match the archives. All 47 original manifests match their reported revision Git blobs byte-for-byte. Upstream ancestor legal files match pinned Git blob hashes. Legal texts are unmodified. Existing texts are referenced when exact sources and contents match. The seven objc2 packages explicitly link canonical MIT terms rather than supply full historical license files; those terms are identified separately, with their original text extraction and reuse recorded. Upstream Apple SDK licensing uncertainty remains unresolved.",
   "worker_source": {
     "manifest_pointer": "target/code-worker/source-manifest-path",
@@ -31,9 +31,49 @@
         "The attribution policy includes the verbatim license and archives the complete caudra-highlight source, including the modified grammar, for distribution.",
         "The upstream LICENSE.md supplies no project-specific copyright notice. No copyright holder or year has been inferred from repository ownership or commit metadata."
       ]
+    },
+    {
+      "name": "vscode-tlaplus",
+      "repository": "https://github.com/tlaplus/vscode-tlaplus",
+      "revision": "2d54234dcb49b52e4b24e750c501e464e9c7aeb8",
+      "revision_evidence": "A shallow clone of the default branch resolved to this revision on 2026-10-23.",
+      "upstream_paths": {
+        "languages/tlaplus-grammar.json": "4297361d94ab25839e9ab4267dba2461b8d975b5",
+        "languages/pluscal-grammar.json": "ebcbb32c0375ad0ab367a71e274539c4ff3da66f",
+        "languages/cfg-grammar.json": "535f9c91f804a4a15bb81ef3db3bcb9365d1fa5a"
+      },
+      "paths": [
+        "caudra-highlight/syntaxes/tlaplus.sublime-syntax",
+        "caudra-highlight/syntaxes/pluscal.sublime-syntax",
+        "caudra-highlight/syntaxes/tlaplus-cfg.sublime-syntax"
+      ],
+      "declared_license": "MIT",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/VscodeTlaplus.txt"
+      ],
+      "modifications": [
+        "Converted the TextMate JSON grammars to Sublime syntax YAML for Syntect: repository entries became contexts, begin/end rules became push/pop contexts, and includes of the whole TLA+ grammar became includes of its module body.",
+        "Replaced the variable-width EXCEPT lookbehind and the sub-grammars applied to captures, which Syntect's fancy-regex backend and Sublime syntax do not support, with fixed-width patterns.",
+        "Highlighted TLA+ outside a MODULE header, recognised PlusCal algorithms in multi-line and nested comments, fixed WF_/SF_ fairness, added ASCII logic, comparison, arithmetic, function and definition operators, and aligned number, boolean, definition and label scopes with common theme scopes.",
+        "Extended the TLC model configuration grammar with assignment and substitution operators, model values and nested comments."
+      ],
+      "notes": [
+        "The grammars and their local modifications remain MIT. Other caudra-highlight files retain their own licenses.",
+        "The upstream LICENSE names Andrew Lygin (2019) and the TLA+ Foundation (2020) as copyright holders."
+      ]
     }
   ],
   "files": [
+    {
+      "path": "THIRD_PARTY_LICENSES/VscodeTlaplus.txt",
+      "kind": "license",
+      "sha256": "21cf6bad9e5a3cf3c167f27041e1faef2ddfb4d76bf02c542f0a2209f190bed2",
+      "repository": "https://github.com/tlaplus/vscode-tlaplus",
+      "revision": "2d54234dcb49b52e4b24e750c501e464e9c7aeb8",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/tlaplus/vscode-tlaplus/2d54234dcb49b52e4b24e750c501e464e9c7aeb8/LICENSE",
+      "git_blob_sha1": "3d4f39789bc28d455e9d8e00971928aa8b464c7a"
+    },
     {
       "path": "THIRD_PARTY_LICENSES/SublimeRhai.txt",
       "kind": "license",
@@ -1892,6 +1932,146 @@
       ],
       "notice_files": [],
       "status": "collected"
+    },
+    {
+      "name": "jsonschema-regex",
+      "version": "0.60.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "6f8a848331614144c03e815fb931f238c9e342bd7ab501b29e35d647e7cd5688",
+      "archive_checksum_verified": true,
+      "declared_license": "MIT",
+      "repository": "https://github.com/Stranger6667/jsonschema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "4eb7a64d9cf45bcbf38c7a69e544477294460751"
+        },
+        "path_in_vcs": "crates/jsonschema-regex"
+      },
+      "revision": "4eb7a64d9cf45bcbf38c7a69e544477294460751",
+      "path_in_vcs": "crates/jsonschema-regex",
+      "manifest_git_blob_sha1": "cd5d9277667b62c861bb53c8d74b4c22ad5c8f5d",
+      "manifest_match": "exact",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfiles": [
+        "Cargo.lock"
+      ],
+      "archive_checksum_source": "Prepared core-migrations/Cargo.lock and exact crates.io sparse-index entry",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "upstream_legal_blobs": {
+        "LICENSE": "20c070f6401feda6f47be1b158f4f5a4a9d14062"
+      },
+      "workspace_license_manifest_git_blob_sha1": "97e57b8a4663ec929a7cebcb80650d954033b6e6",
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
+        "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."
+      ],
+      "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "20c070f6401feda6f47be1b158f4f5a4a9d14062",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "preserved_path": "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "jsonschema-value",
+      "version": "0.60.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "5a5a947ef798eeacacb43edf29b1d0ab64bdf5e2c9fbcaad10ee8663d922b544",
+      "archive_checksum_verified": true,
+      "declared_license": "MIT",
+      "repository": "https://github.com/Stranger6667/jsonschema",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "4eb7a64d9cf45bcbf38c7a69e544477294460751"
+        },
+        "path_in_vcs": "crates/jsonschema-value"
+      },
+      "revision": "4eb7a64d9cf45bcbf38c7a69e544477294460751",
+      "path_in_vcs": "crates/jsonschema-value",
+      "manifest_git_blob_sha1": "60a8eef3977b416b408e757db22395b02cb4e55a",
+      "manifest_match": "exact",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfiles": [
+        "Cargo.lock"
+      ],
+      "archive_checksum_source": "Prepared core-migrations/Cargo.lock and exact crates.io sparse-index entry",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "upstream_legal_blobs": {
+        "LICENSE": "20c070f6401feda6f47be1b158f4f5a4a9d14062"
+      },
+      "workspace_license_manifest_git_blob_sha1": "97e57b8a4663ec929a7cebcb80650d954033b6e6",
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
+        "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."
+      ],
+      "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "20c070f6401feda6f47be1b158f4f5a4a9d14062",
+          "sha256": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038",
+          "preserved_path": "THIRD_PARTY_LICENSES/additional/jsonschema-0.52.1/LICENSE"
+        }
+      ]
+    },
+    {
+      "name": "tree-sitter-md",
+      "version": "0.5.4",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e",
+      "archive_checksum_verified": true,
+      "declared_license": "MIT",
+      "repository": "https://github.com/tree-sitter-grammars/tree-sitter-markdown",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "41ff24a6c775492c543b09228aeb98d1cd2b3a0f"
+        },
+        "path_in_vcs": ""
+      },
+      "revision": "41ff24a6c775492c543b09228aeb98d1cd2b3a0f",
+      "path_in_vcs": "",
+      "manifest_git_blob_sha1": "9b3fa51872884ef52302f38ba637bcb2b3680736",
+      "manifest_match": "exact",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfiles": [
+        "Cargo.lock"
+      ],
+      "archive_checksum_source": "Applicable lockfile checksum",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/additional/tree-sitter-md-0.5.3/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "lockfile": "Cargo.lock",
+      "verified_ancestor_legal_files": [
+        {
+          "path": "LICENSE",
+          "git_blob_sha1": "c125939af9e397f845811e9d8f31e07dc69170db",
+          "sha256": "52ec8a1bf8256511e2a92613e0bb41ffefba3897f16fa958d7bb28c466dd4804",
+          "preserved_path": "THIRD_PARTY_LICENSES/additional/tree-sitter-md-0.5.3/LICENSE"
+        }
+      ],
+      "notes": [
+        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
+        "Every packaged source file, excluding Cargo-generated metadata, matches its package-relative path in the pinned Git tree."
+      ]
     }
   ]
 }

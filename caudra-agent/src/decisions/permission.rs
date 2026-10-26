@@ -232,6 +232,8 @@ mod tests {
             usage: Usage {
                 input_tokens: 0,
                 output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
             },
             cache_hit: false,
         });
@@ -240,7 +242,7 @@ mod tests {
                 .permission_action(&DecisionFeature::AutoScreening, &response)
                 .is_none()
         );
-        service.mark_tainted();
+        service.mark_flagged();
         let action = service.permission_action(&DecisionFeature::AutoScreening, &response);
         if escalates {
             let Some(PermissionAction::Escalate(flags)) = action else {
