@@ -1020,8 +1020,10 @@ fn image_media_type(mime: &str) -> ImageMediaType {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::iter;
     use std::path::Path;
+    use std::sync::Mutex;
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
@@ -1036,15 +1038,19 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::StoredMode;
     use caudra_storage::usage_ledger::LedgerPurpose;
+    use caudra_terminal_host::status::PaneState;
     use serde_json::Value;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
     use crate::asks::permission_scope_summary;
     use crate::errors::DATA_DETAILS;
+    use crate::lifecycle::{STOP_WITHIN, close_session};
     use crate::outbound::{AskKind, Frame};
     use crate::restore::{restored_mode, restored_plan};
+    use crate::server::SessionSlot;
     use crate::test_support::{
         ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, PLAN_FILE, PROMPT_ID,
         TestServer, caller, no_server, owed, stored_local_plan,
@@ -1782,6 +1788,81 @@ mod tests {
             assert_eq!(shown.len(), 2, "the opener is shown the subagent's call");
             assert_eq!(kept, [TITLE, END_MARKER]);
         });
+    }
+
+    /// Keeps what each session does, by session, as a host shows it, and
+    /// forgets a session once told it ended.
+    fn showing(shown: &Arc<Mutex<HashMap<String, SessionActivity>>>) -> ActivitySink {
+        let shown = Arc::clone(shown);
+        Arc::new(move |change| match change {
+            ActivityChange::Doing(activity) => {
+                locked(&shown).insert(activity.session.clone(), activity);
+            }
+            ActivityChange::Ended { session } => {
+                locked(&shown).remove(&session);
+            }
+        })
+    }
+
+    /// A subagent's event the pump still holds as its session closes reports
+    /// nothing once the close told the session ended: what a host shows keeps
+    /// nothing of it, and what the session opened again does stands.
+    #[test_case(false ; "closed")]
+    #[test_case(true ; "opened_again")]
+    fn an_event_held_past_the_close_reports_nothing(opened_again: bool) {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let shown = Arc::new(Mutex::new(HashMap::new()));
+        test.session()
+            .outbound
+            .report_activity(&sid, showing(&shown));
+        let (held, events) = flume::unbounded();
+        let pump = EventPump {
+            events,
+            ..test.session().event_pump(no_server(), None)
+        };
+        let subagent = SubagentInfo {
+            parent_tool_use_id: TASK_CALL.into(),
+            task_id: TASK_CALL.into(),
+            name: TITLE.into(),
+            prompt: None,
+            model: None,
+            thinking: None,
+            fast: false,
+            answer_tx: None,
+            steer_tx: None,
+        };
+        let late = Envelope {
+            subagent: Some(subagent),
+            ..envelope(AgentEvent::TextDelta { text: TITLE.into() })
+        };
+        held.send(late).unwrap();
+        drop(held);
+        let Some(SessionSlot::Active(state)) = test.server.sessions.remove(&sid) else {
+            panic!("the test session is active");
+        };
+        assert!(
+            smol::block_on(close_session(*state, STOP_WITHIN))
+                .stopped()
+                .is_none()
+        );
+        let (reopened, _frames) = Outbound::channel();
+        if opened_again {
+            reopened.report_activity(&sid, showing(&shown));
+        }
+
+        smol::block_on(pump.run());
+
+        let expected: HashMap<String, SessionActivity> = opened_again
+            .then(|| SessionActivity {
+                session: sid.0.to_string(),
+                state: PaneState::Idle,
+                subagents: Vec::new(),
+            })
+            .into_iter()
+            .map(|activity| (activity.session.clone(), activity))
+            .collect();
+        assert_eq!(*locked(&shown), expected);
     }
 
     /// The updates that reach `frames` up to the end marker, by kind.

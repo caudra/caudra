@@ -923,7 +923,7 @@ impl SourceCodeGraphRow {
     }
 }
 
-fn is_zero(value: &usize) -> bool {
+pub(crate) fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 

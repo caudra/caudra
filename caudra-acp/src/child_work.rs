@@ -294,11 +294,13 @@ impl ChildWork {
         } = self;
         if !tracked.contains_key(&info.task_id) {
             children.insert(&info.task_id);
+            ctx.outbound.subagent_started(&info.task_id, &info.name);
             route.announce(ctx, info);
             tracked.insert(info.task_id.clone(), Tracked::new(info, now));
         }
         if let AgentEvent::SubagentFinished { end } = &event {
             children.finish(&info.task_id, end_status(end));
+            ctx.outbound.subagent_ended(&info.task_id);
             if let Some(child) = tracked.remove(&info.task_id) {
                 route.finish(ctx, info, child, end, now);
             }

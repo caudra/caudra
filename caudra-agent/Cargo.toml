@@ -66,4 +66,5 @@ tempfile = { workspace = true }
 shell-words = { workspace = true }
 
 [dev-dependencies]
+caudra-terminal-host = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }

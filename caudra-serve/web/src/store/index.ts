@@ -6,16 +6,18 @@ import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
+import { createStatusSlice, type StatusState } from "@/store/status"
 
 export * from "@/store/chat"
 export * from "@/store/projects"
 export * from "@/store/sessions"
 export * from "@/store/shell"
+export * from "@/store/status"
 
 /** The page's one store: the server connection, the chat over it, the
- * sessions the sidebar lists, and the projects and worktrees it groups
- * them under. */
-export type AppState = ShellState & ChatState & SessionsState & ProjectsState
+ * sessions the sidebar lists, the projects and worktrees it groups them
+ * under, and what each session does. */
+export type AppState = ShellState & ChatState & SessionsState & ProjectsState & StatusState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps
 
@@ -25,10 +27,15 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createChatSlice(deps)(...slice),
     ...createSessionsSlice(deps.fetch, deps.storage)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
+    ...createStatusSlice(deps)(...slice),
   }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
+      state.followStatus()
+    }
+    if (state.connection === "signed-out" && previous.connection !== "signed-out") {
+      state.stopStatus()
     }
   })
   return store

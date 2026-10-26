@@ -59,6 +59,12 @@ pub trait HostSessions: Send + Sync {
     /// Refuses the host's new starts inside the worktree at `root` until the
     /// claim is dropped. `None` once the host is stopping.
     fn claim(&self, root: &Path) -> Option<HostClaim>;
+
+    /// Which of `sessions` the host closed but has not stopped yet. A host
+    /// that never stops a session slowly has none.
+    fn stopping(&self, _sessions: &[CaudraId]) -> Vec<CaudraId> {
+        Vec::new()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -112,7 +118,7 @@ pub(crate) struct Segment {
 #[derive(Debug, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct HeldSession {
-    id: CaudraId,
+    pub id: CaudraId,
     /// `None` where the lease does not say, as on Windows.
     pid: Option<u32>,
 }
@@ -242,15 +248,24 @@ pub(crate) async fn held(
     Ok(Json(held))
 }
 
-/// The held sessions but the host's own, which it names by id. The host
-/// lists a session from before it takes its lease until after it lets go,
-/// so asking before and after the leases are read keeps a session it closed
-/// or opened meanwhile its own. Where a lease names its process, a lease
-/// this process holds is left out too; a stopping host names none.
+/// The held sessions but the host's own, as [`split_holders`] tells them.
 fn held_elsewhere(
     holders: impl FnOnce() -> Vec<LeasedSession>,
     host: &dyn HostSessions,
 ) -> Vec<HeldSession> {
+    split_holders(holders, host).1
+}
+
+/// The sessions the host runs, which it names by id, and the held sessions
+/// but those. The host lists a session from before it takes its lease until
+/// after it lets go, so asking before and after the leases are read keeps a
+/// session it closed or opened meanwhile its own. Where a lease names its
+/// process, a lease this process holds is left out too; a stopping host
+/// names none.
+pub(crate) fn split_holders(
+    holders: impl FnOnce() -> Vec<LeasedSession>,
+    host: &dyn HostSessions,
+) -> (HashSet<CaudraId>, Vec<HeldSession>) {
     let before = host.open_sessions();
     let holders = holders();
     let own: HashSet<CaudraId> = before
@@ -260,11 +275,12 @@ fn held_elsewhere(
         .map(|open| open.id)
         .collect();
     let this_process = process::id();
-    holders
+    let elsewhere = holders
         .into_iter()
         .filter(|LeasedSession { id, pid }| !own.contains(id) && *pid != Some(this_process))
         .map(|LeasedSession { id, pid }| HeldSession { id, pid })
-        .collect()
+        .collect();
+    (own, elsewhere)
 }
 
 fn session_match(hit: HistoryHit) -> SessionMatch {
@@ -324,7 +340,7 @@ pub(crate) fn search_path(words: &str, project: Option<&str>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::env;
     use std::io::{self, BufRead, BufReader, Write};
     use std::ops::Range;
@@ -651,10 +667,10 @@ mod tests {
     }
 
     /// A child process that holds the lease on a session until dropped.
-    struct LeaseHolder(Child);
+    pub(crate) struct LeaseHolder(Child);
 
     impl LeaseHolder {
-        fn spawn(state_dir: &StateDir, id: CaudraId) -> Self {
+        pub(crate) fn spawn(state_dir: &StateDir, id: CaudraId) -> Self {
             let mut child = Command::new(env::current_exe().unwrap())
                 .args(["--exact", CHILD_TEST, "--nocapture"])
                 .env(CHILD_STATE_ENV, state_dir.path())

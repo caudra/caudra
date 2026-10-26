@@ -1682,10 +1682,16 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<ExitCode> {
     let mut committed_relocation: Option<String> = None;
     let sandboxes = cli.startup.features.enabled(Feature::Sandboxes);
     let messaging_flags = cli.requests_messaging();
-    let peer_host = if workcell_runtime.is_remote() {
+    let peer_host = if workcell_runtime.is_remote() && sandbox_name.is_none() {
         None
     } else {
-        match PeerHost::start(cli.startup.features, &stack.config.agent.messaging) {
+        // A sandboxed TUI runs here, so it lists its sessions, but takes no messages.
+        let features = if workcell_runtime.is_remote() {
+            cli.startup.features.without(Feature::CrossSessionMessaging)
+        } else {
+            cli.startup.features
+        };
+        match PeerHost::start_listed(features, &stack.config.agent.messaging) {
             Ok(host) => host.map(Arc::new),
             Err(error) if messaging_flags => {
                 return Err(eyre!("{MESSAGING_UNAVAILABLE}: {error}"));
@@ -1699,6 +1705,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<ExitCode> {
     if messaging_flags {
         let host = peer_host
             .as_deref()
+            .filter(|host| host.messaging())
             .ok_or_else(|| eyre!(LAUNCH_NEEDS_LOCAL_MESSAGING))?;
         let session = &mut tabs[focused].session;
         if let Some(name) = &cli.name {

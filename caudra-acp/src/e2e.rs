@@ -503,7 +503,14 @@ impl Host {
     ) -> Self {
         let models = Models::default();
         let storage = StateDir::resolve().unwrap();
-        let host = AcpHost::start(params(&models), storage, Discovery::Off, budget, within);
+        let host = AcpHost::start(
+            params(&models),
+            storage,
+            Discovery::Off,
+            budget,
+            within,
+            None,
+        );
         Self {
             host,
             models,

@@ -28,6 +28,7 @@ use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 use crate::placeholder::pages;
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
+use crate::status::{self, STATUS_PATH, StatusHub};
 use crate::{SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -75,6 +76,7 @@ pub(crate) struct AppState {
     pub sockets: Arc<Sockets>,
     pub state_dir: StateDir,
     pub projects: Projects,
+    pub status: StatusHub,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -101,6 +103,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
         .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
         .route(SESSION_PATH, get(projects::session_directory))
+        .route(STATUS_PATH, get(status::stream))
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),

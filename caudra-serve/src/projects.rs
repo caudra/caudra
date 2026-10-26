@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use axum::extract::{self, State};
@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use caudra_agent::worktree::git::{Git, GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
+use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
 use caudra_agent::worktree::{
     self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
 };
@@ -28,6 +28,7 @@ use caudra_storage::sessions::{
 use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
 use caudra_storage::worktrees::{self as recorded, LeasedMove};
 use caudra_storage::{StateClass, StateDir, StorageError};
+use caudra_terminal_host::bounded_process::ProcessGroups;
 use http::StatusCode;
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -92,9 +93,9 @@ pub(crate) enum ProjectError {
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
-    Worktree(#[from] WorktreeError),
+    Worktree(WorktreeError),
     #[error(transparent)]
-    Git(#[from] GitError),
+    Git(GitError),
     #[error("{0} is not an absolute path")]
     Relative(PathBuf),
     #[error("{} is not a directory: {source}", path.display())]
@@ -130,9 +131,13 @@ pub(crate) enum ProjectError {
     )]
     Held { name: String, sessions: String },
     #[error(
-        "worktree {0} stays: the server is stopping, and its sessions run until it has stopped"
+        "the server is stopping, so no worktree was created or removed. Try again once it has restarted"
     )]
-    ServerStopping(String),
+    ServerStopping,
+    #[error(
+        "worktree changes are stuck: too much of the git they ran is still running, so no worktree was created or removed. Restart the server"
+    )]
+    ChangesStuck,
     #[error(
         "worktree {name} was removed, but its sessions could not be moved out of it: {source}. {}",
         LISTING_MOVES_THEM
@@ -173,7 +178,9 @@ impl ProjectError {
             | Self::BeingRemoved(_)
             | Self::Dirty { .. }
             | Self::Held { .. } => StatusCode::CONFLICT,
-            Self::ServerStopping(_) | Self::StillMoving(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServerStopping | Self::ChangesStuck | Self::StillMoving(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         }
     }
 
@@ -181,6 +188,38 @@ impl ProjectError {
     /// terminal would act on.
     fn message(&self) -> String {
         plain(&self.to_string())
+    }
+}
+
+/// Git a stop kept from starting reads as the stopping server's refusal,
+/// and git refused for too much still running as changes stuck: a change
+/// here runs no git after the one that changes the worktree, so nothing
+/// changed.
+impl From<GitError> for ProjectError {
+    fn from(error: GitError) -> Self {
+        unstarted(&error).unwrap_or(Self::Git(error))
+    }
+}
+
+impl From<WorktreeError> for ProjectError {
+    fn from(error: WorktreeError) -> Self {
+        match error {
+            WorktreeError::Git(error) => {
+                unstarted(&error).unwrap_or(Self::Worktree(WorktreeError::Git(error)))
+            }
+            error => Self::Worktree(error),
+        }
+    }
+}
+
+/// What git that never started reads as, if it did not.
+fn unstarted(error: &GitError) -> Option<ProjectError> {
+    if error.is_stopped() {
+        Some(ProjectError::ServerStopping)
+    } else if error.is_busy() {
+        Some(ProjectError::ChangesStuck)
+    } else {
+        None
     }
 }
 
@@ -309,7 +348,7 @@ pub(crate) async fn create(
     Json(request): Json<CreateWorktree>,
 ) -> Result<(StatusCode, Json<Worktree>), ProjectError> {
     let _hold = lifetime.hold(WORKTREE_LIFETIME);
-    let worktree = run(state, move |projects| {
+    let worktree = change(state, move |projects| {
         projects.create(&id, request.branch.as_deref(), request.base.as_deref())
     })
     .await?;
@@ -322,7 +361,7 @@ pub(crate) async fn remove(
     extract::Path(id): extract::Path<String>,
 ) -> Result<StatusCode, ProjectError> {
     let _hold = lifetime.hold(WORKTREE_LIFETIME);
-    run(state, move |projects| projects.remove(&id)).await?;
+    change(state, move |projects| projects.remove(&id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -347,6 +386,119 @@ pub(crate) async fn run<T: Send + 'static>(
     task::spawn_blocking(move || work(&state.projects)).await?
 }
 
+/// Runs a worktree change as [`run`] does, counted from before it is
+/// queued until it ends, so a stop waits for it even once its request is
+/// gone. Refused once a stop began waiting.
+async fn change<T: Send + 'static>(
+    state: Arc<AppState>,
+    work: impl FnOnce(&Projects) -> Result<T, ProjectError> + Send + 'static,
+) -> Result<T, ProjectError> {
+    #[cfg(test)]
+    state.projects.paused(Step::Admitting, Path::new(""));
+    let change = state
+        .projects
+        .changing
+        .start()
+        .ok_or(ProjectError::ServerStopping)?;
+    run(state, move |projects| {
+        #[cfg(test)]
+        projects.paused(Step::Queued, Path::new(""));
+        let _change = change;
+        work(projects)
+    })
+    .await
+}
+
+/// The worktree changes still running, which a stop waits for.
+#[derive(Default)]
+pub(crate) struct Changing {
+    admission: Mutex<Admission>,
+    changed: Condvar,
+    /// The git the changes run, in process groups of its own.
+    processes: ProcessGroups,
+}
+
+#[derive(Default)]
+struct Admission {
+    running: usize,
+    /// No change starts once a stop began waiting.
+    closed: bool,
+    /// A second stop request waits for none.
+    cut_short: bool,
+}
+
+/// One worktree change, running until dropped.
+pub(crate) struct Change(Arc<Changing>);
+
+impl Changing {
+    pub(crate) fn start(self: &Arc<Self>) -> Option<Change> {
+        let mut admission = self.admission();
+        if admission.closed {
+            return None;
+        }
+        admission.running += 1;
+        Some(Change(Arc::clone(self)))
+    }
+
+    /// Refuses every change from now on.
+    pub(crate) fn close(&self) {
+        self.admission().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Ends every wait for the changes at once.
+    pub(crate) fn cut_short(&self) {
+        self.admission().cut_short = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `within` for every change to end, or for the wait to be
+    /// cut short; whether they all ended.
+    pub(crate) fn ended_within(&self, within: Duration) -> bool {
+        let (admission, _) = self
+            .changed
+            .wait_timeout_while(self.admission(), within, |admission| {
+                admission.running > 0 && !admission.cut_short
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.running == 0
+    }
+
+    /// Kills the git the changes still run, and waits up to `within` for it
+    /// to end; whether it did.
+    pub(crate) fn kill_within(&self, within: Duration) -> bool {
+        self.processes.stop_within(within)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn processes(&self) -> &ProcessGroups {
+        &self.processes
+    }
+
+    /// Waits up to `within` for a stop to refuse changes; whether it did.
+    #[cfg(test)]
+    pub(crate) fn closed_within(&self, within: Duration) -> bool {
+        let (admission, _) = self
+            .changed
+            .wait_timeout_while(self.admission(), within, |admission| !admission.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.closed
+    }
+
+    fn admission(&self) -> MutexGuard<'_, Admission> {
+        self.admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.0.admission().running -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
 #[cfg(test)]
 type Pause = Box<dyn Fn(&Path) + Send + Sync>;
 
@@ -359,6 +511,10 @@ pub(crate) enum Step {
     Changing,
     /// Once git has removed the worktree, before its sessions move out.
     Gone,
+    /// Before a change is let in.
+    Admitting,
+    /// Once a change is let in and queued, before it runs.
+    Queued,
 }
 
 /// A storage step a test makes fail.
@@ -380,6 +536,7 @@ pub struct Projects {
     /// that the session database holds nothing of yet, and which starts
     /// none in a worktree being removed.
     host: Arc<dyn HostSessions>,
+    changing: Arc<Changing>,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -423,12 +580,16 @@ struct Holding {
 }
 
 impl Projects {
+    /// Runs the git of `backend`'s worktree changes in process groups of its
+    /// own, so a stop finishes them, or kills them when cut short.
     pub fn new(storage: StateDir, backend: Backend, host: Arc<dyn HostSessions>) -> Self {
+        let changing = Arc::<Changing>::default();
         Self {
             storage,
-            backend,
+            backend: backend.running_apart(changing.processes.clone()),
             removals: Arc::default(),
             host,
+            changing,
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
@@ -436,6 +597,11 @@ impl Projects {
             #[cfg(test)]
             settle_within: None,
         }
+    }
+
+    /// The worktree changes still running, which a stop waits for.
+    pub(crate) fn changing(&self) -> Arc<Changing> {
+        Arc::clone(&self.changing)
     }
 
     #[cfg(test)]
@@ -450,6 +616,18 @@ impl Projects {
         pause: impl Fn(&Path) + Send + Sync + 'static,
     ) -> Self {
         self.pause = Some((step, Box::new(pause)));
+        self
+    }
+
+    /// Runs the git of worktree changes in `processes`, as a test makes
+    /// them.
+    #[cfg(all(test, unix))]
+    pub(crate) fn running_apart_in(mut self, processes: ProcessGroups) -> Self {
+        self.backend = self.backend.running_apart(processes.clone());
+        self.changing = Arc::new(Changing {
+            processes,
+            ..Changing::default()
+        });
         self
     }
 
@@ -634,18 +812,18 @@ impl Projects {
             .removals
             .claim(&worktree.root)
             .ok_or_else(|| ProjectError::BeingRemoved(name.clone()))?;
-        unchanged(&worktree.root, worktree_id, &name)?;
+        unchanged(&self.backend, &worktree.root, worktree_id, &name)?;
         let claim = self
             .host
             .claim(&worktree.root)
-            .ok_or_else(|| ProjectError::ServerStopping(name.clone()))?;
+            .ok_or(ProjectError::ServerStopping)?;
         let bare = project.root == repository.as_path();
         let leaving = self.leaving(&worktree.root, &project.root, bare)?;
         let holding = self.hold(&name, &worktree.root, leaving, &claim)?;
         removing.moving(holding.moves.iter().map(|moving| moving.lease.id()));
         #[cfg(test)]
         self.paused(Step::Changing, &worktree.root);
-        unchanged(&worktree.root, worktree_id, &name)?;
+        unchanged(&self.backend, &worktree.root, worktree_id, &name)?;
         let unrecorded = |source| ProjectError::Unrecorded {
             name: name.clone(),
             source: Box::new(source),
@@ -843,15 +1021,19 @@ impl Projects {
         leaving: Vec<Leaving>,
         claim: &HostClaim,
     ) -> Result<Holding, ProjectError> {
-        let server_stopping = || ProjectError::ServerStopping(name.to_owned());
-        let hosted = inside(self.host.open_sessions().ok_or_else(server_stopping)?, root);
+        let hosted = inside(
+            self.host
+                .open_sessions()
+                .ok_or(ProjectError::ServerStopping)?,
+            root,
+        );
         let holders = match claim.close_idle(&hosted) {
             IdleClose::Closed => None,
             IdleClose::Busy(holders) | IdleClose::StillClosing(holders) if holders.is_empty() => {
                 Some(Holders::open(hosted.clone()))
             }
             IdleClose::Busy(holders) | IdleClose::StillClosing(holders) => Some(holders),
-            IdleClose::Stopping => return Err(server_stopping()),
+            IdleClose::Stopping => return Err(ProjectError::ServerStopping),
         };
         let held = holders.is_some();
         let Holders {
@@ -999,10 +1181,15 @@ fn path_id(path: &Path) -> String {
 
 /// Refuses the removal of the worktree at `root`, listed as `worktree_id`,
 /// while it has uncommitted changes, and as unknown once it is gone.
-fn unchanged(root: &Path, worktree_id: &str, name: &str) -> Result<(), ProjectError> {
-    let changed = Git::new(root).changed_files().map_err(|error| {
+fn unchanged(
+    backend: &Backend,
+    root: &Path,
+    worktree_id: &str,
+    name: &str,
+) -> Result<(), ProjectError> {
+    let changed = backend.git_in(root).changed_files().map_err(|error| {
         if root.is_dir() {
-            ProjectError::Git(error)
+            error.into()
         } else {
             ProjectError::UnknownWorktree(worktree_id.to_owned())
         }
@@ -1039,38 +1226,50 @@ fn lossy<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::ffi::CString;
     use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
     use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
     use std::net::TcpStream;
     #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread;
     use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
 
-    use caudra_agent::worktree::git::Git;
     use caudra_agent::worktree::git::recording::Recording;
+    use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{
         OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
     };
+    use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError};
     use http::{Method, StatusCode};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
-    #[cfg(unix)]
-    use super::Step;
     use super::{
-        Failing, LISTING_MOVES_THEM, NAMED, PROJECT_WORKTREES_PATH, PROJECTS_PATH, Project,
-        ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, WORKTREE_LIFETIME,
-        WORKTREE_PATH, Worktree, named, path_id, worktree_status,
+        Changing, Failing, LISTING_MOVES_THEM, NAMED, PROJECT_WORKTREES_PATH, PROJECTS_PATH,
+        Project, ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step,
+        WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
     };
     use crate::auth::LOCALHOST;
     #[cfg(unix)]
@@ -1080,11 +1279,54 @@ mod tests {
     use crate::removals::{Holders, IdleClose};
     use crate::sessions::HostSessions;
     use crate::test_server::{
-        FakeHost, Hosted, TestServer, UNFINISHED_BODY, projects_hosted_by, projects_of,
+        FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by, projects_of,
     };
-    use crate::{Limits, SERVE_LIMITS};
+    use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
 
     const MODEL: &str = "test-model";
+    /// Past the moment a stop that cut a removal off would have ended.
+    const PAST_THE_BUDGET: Duration = Duration::from_secs(1);
+    const LEASE_LET_GO: &str = "the stop let a moving session's lease go";
+    const NEVER_CLOSED: &str = "the stop never refused new worktree changes";
+    const SESSIONS_LEFT_RUNNING: &str =
+        "the stop left the sessions running while it waited for a removal";
+    const SERVICE_UNAVAILABLE_STATUS_LINE: &str = "HTTP/1.1 503 Service Unavailable";
+    #[cfg(unix)]
+    const HOOK_STARTED: &str = "hook-started";
+    #[cfg(unix)]
+    const POST_CHECKOUT: &str = "post-checkout";
+    #[cfg(unix)]
+    const FSMONITOR: &str = "fsmonitor";
+    /// Runs once: says through a named pipe which process it is, then holds
+    /// the pipe and outlives the test.
+    #[cfg(unix)]
+    const HOOK: &str = "#!/bin/sh\nmkdir '{started}.ran' 2>/dev/null || exit 0\nexec 3> '{started}'\necho $$ >&3\nexec sleep 3600\n";
+    #[cfg(unix)]
+    const EXECUTABLE: u32 = 0o755;
+    #[cfg(unix)]
+    const FIFO_MODE: libc::mode_t = 0o600;
+    #[cfg(unix)]
+    const NOT_APART: &str = "the worktree git runs in the server's process group";
+    #[cfg(unix)]
+    const GIT_LEFT_RUNNING: &str = "the worktree git still ran once the stop was cut short";
+    #[cfg(unix)]
+    const GIT_STILL_TRACKED: &str = "the stop cut short returned with worktree git tracked";
+    #[cfg(unix)]
+    const ACT_ENDED_FIRST: &str = "the worktree change ended before its hook ran";
+    #[cfg(unix)]
+    const HOOK_NEVER_RAN: &str = "the hook never said it runs";
+    #[cfg(unix)]
+    const HANDSHAKE_POLL: Duration = Duration::from_millis(10);
+    /// Leaves a process holding git's output, and says which.
+    #[cfg(unix)]
+    const LEAVES_OUTPUT_OPEN: &str =
+        "#!/bin/sh\nsh -c 'echo $$ >&3; exec sleep {seconds}' 3>'{left}' &\n";
+    #[cfg(unix)]
+    const LEFT_RUNNING_FOR: Duration = Duration::from_secs(30);
+    #[cfg(unix)]
+    const LEFT_RUNNING: &str = "left-running";
+    const NO_WORKTREE_CHANGED: &str = "so no worktree was created or removed";
+    const STATUS: &str = "status";
     const MAIN: &str = "main";
     const STATE: &str = "state";
     const VOLATILE: &str = "volatile";
@@ -1170,6 +1412,11 @@ mod tests {
     const CLAIMED_DIRTY: &str =
         "a worktree with changes must be refused before the host is claimed";
     const SERVER_STOPPING: &str = "the server is stopping";
+    const CHANGES_STUCK: &str = "worktree changes are stuck";
+    const SERVE_DOCS: &str = include_str!("../../docs/content/serve.md");
+    const STUCK_DOCS_BEFORE: &str = "So does one while ";
+    const STUCK_DOCS_AFTER: &str =
+        " git commands the server started are still starting, running or left behind";
 
     #[derive(Clone, Serialize, Deserialize)]
     struct Message;
@@ -2093,7 +2340,7 @@ mod tests {
 
         let error = fixture.projects.remove(&created.id).unwrap_err();
 
-        assert!(matches!(&error, ProjectError::ServerStopping(_)), "{error}");
+        assert!(matches!(&error, ProjectError::ServerStopping), "{error}");
         assert!(error.to_string().contains(SERVER_STOPPING), "{error}");
         assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(created.root.is_dir());
@@ -2908,6 +3155,203 @@ mod tests {
         assert_eq!(heard, [Ok(Wait::Began), Ok(Wait::Ended)], "{LEFT_WAITING}");
     }
 
+    /// Sends `method` to `path`, signed in, with `body`, on a connection of
+    /// its own, which it hands back to read the reply from.
+    fn sent(server: &TestServer, method: Method, path: &str, body: Option<Value>) -> TcpStream {
+        let address = server.server.url().addr();
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            server.server.secret().expose(),
+            body.len()
+        )
+        .unwrap();
+        stream
+    }
+
+    /// Everything the server sent on `stream` until it closed it.
+    fn reply_on(mut stream: TcpStream) -> String {
+        stream.set_read_timeout(Some(HEARD_WITHIN)).unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        reply
+    }
+
+    /// Stops `server` on a thread of its own, telling how the stop ended.
+    fn stopping(server: Server) -> Receiver<Result<(), ServeError>> {
+        let (stopped, stopping) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = stopped.send(server.stop());
+        });
+        stopping
+    }
+
+    /// Pauses at its step until told to go on, saying it got there.
+    fn gate() -> (
+        impl Fn(&Path) + Send + Sync + 'static,
+        Receiver<()>,
+        Sender<()>,
+    ) {
+        let (entered, on_entered) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel();
+        let gate = Mutex::new((entered, on_resume));
+        let pause = move |_: &Path| {
+            let gate = gate.lock().unwrap();
+            gate.0.send(()).unwrap();
+            gate.1.recv_timeout(HEARD_WITHIN).unwrap();
+        };
+        (pause, on_entered, resume)
+    }
+
+    /// A worktree creation that reaches admission only once a stop began
+    /// waiting for the changes is refused as the server stopping, and never
+    /// runs, so the stop ends cleanly with no worktree made.
+    #[test]
+    fn a_change_let_in_only_once_a_stop_waits_is_refused() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (pause, on_entered, resume) = gate();
+        let mut added = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            added = Some((projects.add(&main).unwrap().id, projects.changing()));
+            projects.pausing_at(Step::Admitting, pause)
+        });
+        let (project_id, changing) = added.unwrap();
+        let state_dir = server.state_dir.clone();
+        let creation = sent(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+            Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+        );
+        on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let closed = changing.closed_within(DRAIN_BUDGET + HEARD_WITHIN);
+        resume.send(()).unwrap();
+        let reply = reply_on(creation);
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(
+            reply.starts_with(SERVICE_UNAVAILABLE_STATUS_LINE) && reply.contains(SERVER_STOPPING),
+            "{reply}"
+        );
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+        assert_eq!(
+            projects_of(&state_dir)
+                .worktrees(&project_id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A worktree creation let in and queued before a stop began waiting,
+    /// that has not begun to run, is waited for past the budget of the rest
+    /// of the server's work, and runs to its end before the stop ends
+    /// cleanly.
+    #[test]
+    fn a_stop_waits_for_a_change_let_in_before_it_runs() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (pause, on_entered, resume) = gate();
+        let mut added = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            added = Some((projects.add(&main).unwrap().id, projects.changing()));
+            projects.pausing_at(Step::Queued, pause)
+        });
+        let (project_id, changing) = added.unwrap();
+        let state_dir = server.state_dir.clone();
+        let _creation = sent(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+            Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+        );
+        on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let closed = changing.closed_within(DRAIN_BUDGET + HEARD_WITHIN);
+        let waited = stopping.recv_timeout(RUNTIME_STOP_BUDGET + PAST_THE_BUDGET);
+        resume.send(()).unwrap();
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(
+            matches!(waited, Err(RecvTimeoutError::Timeout)),
+            "{waited:?}"
+        );
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+        assert_eq!(
+            projects_of(&state_dir)
+                .worktrees(&project_id)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// A stop stops the sessions while a removal that deleted its worktree
+    /// is still to move its sessions, then waits, past the budget of the
+    /// rest of the server's work, for it to move them, which stay leased
+    /// until then, and then stops cleanly.
+    #[test]
+    fn a_stop_stops_the_sessions_then_waits_for_a_removal_to_move_its_sessions() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let (pause, on_gone, resume) = gate();
+        let (sessions_stopped, on_sessions_stopped) = mpsc::channel();
+        let mut saved = None;
+        let server = TestServer::start_hosting(Arc::new(Stops(sessions_stopped)), |state_dir| {
+            let id = save_session(state_dir, &linked, TITLE);
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            saved = Some((id, projects.changing()));
+            projects.pausing_at(Step::Gone, pause)
+        });
+        let (id, changing) = saved.unwrap();
+        let state_dir = server.state_dir.clone();
+        let _removal = sent(
+            &server,
+            Method::DELETE,
+            &WORKTREE_PATH.replace("{id}", &path_id(&linked)),
+            None,
+        );
+        on_gone.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let sessions = on_sessions_stopped.recv_timeout(DRAIN_BUDGET + HEARD_WITHIN);
+        let closed = changing.closed_within(HEARD_WITHIN);
+        let waited = stopping.recv_timeout(RUNTIME_STOP_BUDGET + PAST_THE_BUDGET);
+        let leased = SessionLease::acquire(&state_dir, id).is_err();
+        resume.send(()).unwrap();
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert_eq!(sessions, Ok(()), "{SESSIONS_LEFT_RUNNING}");
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(
+            matches!(waited, Err(RecvTimeoutError::Timeout)),
+            "{waited:?}"
+        );
+        assert!(leased, "{LEASE_LET_GO}");
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+        assert_eq!(
+            SessionDatabase::open_state(&state_dir)
+                .unwrap()
+                .local_session_cwd(id)
+                .unwrap()
+                .map(PathBuf::from),
+            Some(main)
+        );
+    }
+
     /// The change waits until a connection made after it, whose request
     /// never finishes, has been dropped at the end of its lifetime and the
     /// drain budget after it, so a connection that only lived by its
@@ -2969,5 +3413,279 @@ mod tests {
         });
 
         assert_eq!(status, expected, "{body}");
+    }
+
+    /// The git of a worktree creation runs in a process group of its own,
+    /// with the hooks it starts, so the terminal's Ctrl-C never reaches it,
+    /// and a stop cut short kills it before it ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_cut_short_kills_the_worktree_git_it_ran_apart() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let hooks = fixture.path(HOOKS);
+        fs::create_dir(&hooks).unwrap();
+        git(
+            &main,
+            &["config", "core.hooksPath", &hooks.display().to_string()],
+        );
+        let project = fixture.projects.add(&main).unwrap();
+
+        assert_a_stop_cut_short_kills(&fixture, &hooks.join(POST_CHECKOUT), || {
+            fixture.projects.create(&project.id, Some(BRANCH), None)
+        });
+    }
+
+    /// A hook that leaves a process holding git's output holds up the
+    /// creation no longer than git runs and the output's grace after: it
+    /// succeeds, with the process left running.
+    #[cfg(unix)]
+    #[test]
+    fn a_creation_whose_hook_leaves_its_output_open_succeeds() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let hooks = fixture.path(HOOKS);
+        fs::create_dir(&hooks).unwrap();
+        git(
+            &main,
+            &["config", "core.hooksPath", &hooks.display().to_string()],
+        );
+        let pipe = fixture.path(LEFT_RUNNING);
+        let mut left = Writer::at(&pipe);
+        let hook = hooks.join(POST_CHECKOUT);
+        fs::write(
+            &hook,
+            LEAVES_OUTPUT_OPEN
+                .replace("{seconds}", &LEFT_RUNNING_FOR.as_secs().to_string())
+                .replace("{left}", &pipe.display().to_string()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, Permissions::from_mode(EXECUTABLE)).unwrap();
+        let project = fixture.projects.add(&main).unwrap();
+        let called = Instant::now();
+
+        let created = fixture.projects.create(&project.id, Some(BRANCH), None);
+
+        let took = called.elapsed();
+        assert!(created.is_ok(), "{:?}", created.err());
+        assert!(took < LEFT_RUNNING_FOR, "{took:?}");
+        assert!(left.alive().is_some());
+    }
+
+    /// The git status a removal checks the worktree with runs apart too.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_cut_short_kills_the_status_git_of_a_removal() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let monitor = fixture.path(FSMONITOR);
+        git(
+            &main,
+            &["config", "core.fsmonitor", &monitor.display().to_string()],
+        );
+
+        assert_a_stop_cut_short_kills(&fixture, &monitor, || fixture.projects.remove(&created.id));
+    }
+
+    /// Installs `hook` for the git `act` starts. Once it runs, a stop is
+    /// cut short, and must have killed it, in the group of a git the server
+    /// tracked, and with it all the server tracked, by the time it returns.
+    #[cfg(unix)]
+    fn assert_a_stop_cut_short_kills<T: Send>(
+        fixture: &Fixture,
+        hook: &Path,
+        act: impl FnOnce() -> Result<T, ProjectError> + Send,
+    ) {
+        let started = fixture.path(HOOK_STARTED);
+        fs::write(
+            hook,
+            HOOK.replace("{started}", &started.display().to_string()),
+        )
+        .unwrap();
+        fs::set_permissions(hook, Permissions::from_mode(EXECUTABLE)).unwrap();
+        let mut hook_runs = Writer::at(&started);
+        let changing = fixture.projects.changing();
+        let _change = changing.start();
+
+        let (finished, apart, ended, all_killed) = thread::scope(|scope| {
+            let acting = scope.spawn(act);
+            let Some(pid) = hook_runs.pid_within(|| acting.is_finished()) else {
+                panic!("{ACT_ENDED_FIRST}: {:?}", acting.join().unwrap().err());
+            };
+            let tracked = changing.processes().running_within(HEARD_WITHIN);
+            // SAFETY: getpgid only reads.
+            let apart = tracked.contains(&unsafe { libc::getpgid(pid) });
+            changing.cut_short();
+            let finished = crate::finish_worktree_changes(&changing);
+            let all_killed = changing.kill_within(Duration::ZERO);
+            (finished, apart, hook_runs.ended_within(), all_killed)
+        });
+
+        assert!(apart, "{NOT_APART}");
+        assert!(ended, "{GIT_LEFT_RUNNING}");
+        assert!(all_killed, "{GIT_STILL_TRACKED}");
+        assert!(
+            matches!(finished, Err(crate::ServeError::ChangesUnfinished)),
+            "{finished:?}"
+        );
+    }
+
+    /// A process a test has git start, which writes its process ID to a
+    /// named pipe it alone holds open while it lives, so the pipe says
+    /// whether it does. Killed when dropped while it does.
+    #[cfg(unix)]
+    struct Writer {
+        pipe: fs::File,
+        said: Vec<u8>,
+    }
+
+    #[cfg(unix)]
+    impl Writer {
+        /// Makes the named pipe at `path`, and opens it before the process
+        /// starts, so the process can open it to write.
+        fn at(path: &Path) -> Self {
+            let named = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: mkfifo only creates the named pipe at a path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), FIFO_MODE) }, 0);
+            let pipe = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap();
+            Self {
+                pipe,
+                said: Vec::new(),
+            }
+        }
+
+        /// Its process ID once it has said it, while it holds the pipe.
+        fn alive(&mut self) -> Option<libc::pid_t> {
+            let mut chunk = [0; 32];
+            loop {
+                match (&self.pipe).read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.said.extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            let line = self.said.strip_suffix(b"\n")?;
+            Some(String::from_utf8_lossy(line).parse().unwrap())
+        }
+
+        /// Its process ID, heard within [`HEARD_WITHIN`]; `None` when
+        /// `ended` says what starts it ended first.
+        fn pid_within(&mut self, ended: impl Fn() -> bool) -> Option<libc::pid_t> {
+            let called = Instant::now();
+            loop {
+                if let Some(pid) = self.alive() {
+                    return Some(pid);
+                }
+                if ended() {
+                    return None;
+                }
+                assert!(called.elapsed() < HEARD_WITHIN, "{HOOK_NEVER_RAN}");
+                thread::sleep(HANDSHAKE_POLL);
+            }
+        }
+
+        /// Whether, once it said which it is, it ended within
+        /// [`HEARD_WITHIN`]: a kill of its group can reach it a little
+        /// after its git has ended.
+        fn ended_within(&mut self) -> bool {
+            let called = Instant::now();
+            while self.alive().is_some() {
+                let left = HEARD_WITHIN.saturating_sub(called.elapsed());
+                if left.is_zero() {
+                    return false;
+                }
+                let mut ready = libc::pollfd {
+                    fd: self.pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let milliseconds =
+                    libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+                // SAFETY: poll only writes the events of the one open pipe it
+                // is given.
+                unsafe { libc::poll(&raw mut ready, 1, milliseconds) };
+            }
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            if let Some(pid) = self.alive() {
+                // SAFETY: the process is this test's, and its pipe shows it
+                // still lives.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// A stop that refuses a removal's git once the host has closed its idle
+    /// sessions says only that the worktree was not removed, and the
+    /// sessions it closed are closed.
+    #[test]
+    fn a_removal_a_stop_refuses_after_closing_sessions_says_no_worktree_was_removed() {
+        let stopping = Arc::new(OnceLock::<Arc<Changing>>::new());
+        let fixture = Fixture::new().pausing({
+            let stopping = Arc::clone(&stopping);
+            move |_| {
+                if let Some(changing) = stopping.get() {
+                    changing.kill_within(Duration::ZERO);
+                }
+            }
+        });
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        fixture.hosting(id, &created.root, false, true);
+        assert!(stopping.set(fixture.projects.changing()).is_ok());
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(matches!(error, ProjectError::ServerStopping), "{error}");
+        assert!(error.message().contains(NO_WORKTREE_CHANGED), "{error}");
+        assert_eq!(fixture.host.closed(), [id]);
+        assert!(created.root.exists());
+    }
+
+    #[test_case(ProjectError::from(stopped_git()) ; "git")]
+    #[test_case(ProjectError::from(WorktreeError::Git(stopped_git())) ; "worktree")]
+    fn git_a_stop_kept_from_starting_reads_as_the_server_stopping(error: ProjectError) {
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message().contains(SERVER_STOPPING), "{error}");
+    }
+
+    fn stopped_git() -> GitError {
+        GitError::Run {
+            command: STATUS,
+            source: ProcessError::Stopped,
+        }
+    }
+
+    #[test_case(ProjectError::from(busy_git()) ; "git")]
+    #[test_case(ProjectError::from(WorktreeError::Git(busy_git())) ; "worktree")]
+    fn git_refused_for_too_much_still_running_reads_as_changes_stuck(error: ProjectError) {
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message().contains(CHANGES_STUCK), "{error}");
+    }
+
+    #[test]
+    fn the_docs_say_how_many_git_commands_leave_changes_stuck() {
+        assert!(SERVE_DOCS.contains(&format!(
+            "{STUCK_DOCS_BEFORE}{MAX_IN_FLIGHT}{STUCK_DOCS_AFTER}"
+        )));
+    }
+
+    fn busy_git() -> GitError {
+        GitError::Run {
+            command: STATUS,
+            source: ProcessError::Busy,
+        }
     }
 }

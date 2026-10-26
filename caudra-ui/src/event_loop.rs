@@ -28,7 +28,7 @@ pub use config_reload::SettingsReloader;
 use fork_tab::ForkLaunch;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_agent::peers::PeerHost;
+use caudra_agent::peers::{PeerHost, PeerPresence};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
 use peers::PeerRegistration;
@@ -641,6 +641,8 @@ fn parse_session_id(id: &str) -> Result<CaudraId, String> {
 
 struct SessionRuntime {
     peer: Option<PeerRegistration>,
+    /// What other processes of this user are told the session does.
+    presence: Option<PeerPresence>,
     app: App,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
@@ -1187,6 +1189,8 @@ fn prepare_session_for_runtime(
 /// Everything needed to bring up a new session runtime after startup.
 struct SpawnCtx {
     peer_host: Option<Arc<PeerHost>>,
+    /// Lists every session with what it does, messaging or not.
+    status_host: Option<Arc<PeerHost>>,
     storage: StateDir,
     background_enabled: bool,
     config: AgentConfig,
@@ -1554,6 +1558,7 @@ impl SpawnCtx {
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
         Ok(SessionRuntime {
             peer: None,
+            presence: None,
             app,
             lease,
             handles,
@@ -1986,8 +1991,10 @@ impl<'t> EventLoop<'t> {
 
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
-            peer_host: peer_host.filter(|_| {
-                config.features.enabled(Feature::CrossSessionMessaging)
+            status_host: peer_host.clone(),
+            peer_host: peer_host.filter(|host| {
+                host.messaging()
+                    && config.features.enabled(Feature::CrossSessionMessaging)
                     && workspace_session.is_none()
                     && sandbox_name.is_none()
             }),
@@ -2951,6 +2958,7 @@ impl<'t> EventLoop<'t> {
         self.publish_live_sessions();
         dirty |= self.emit_task_changes();
         self.emit_pane_signals();
+        self.report_presences();
         // An `exit_on_done` exit waits on `QueueDrained`; a dead agent loop
         // can never send it, so fail instead of hanging forever.
         if let Some(runtime) = self.sessions.iter().find(|rt| {
@@ -5698,6 +5706,7 @@ mod tests {
         source.state.session_mut().cwd = std::env::current_dir().unwrap().to_str().unwrap().into();
         SpawnCtx {
             peer_host: None,
+            status_host: None,
             storage: source.storage.clone(),
             background_enabled: false,
             config: AgentConfig {

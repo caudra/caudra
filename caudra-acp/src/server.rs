@@ -22,11 +22,12 @@ use smol::{Task, Timer, Unblock, future};
 use tracing::{debug, error, warn};
 
 use crate::AcpParams;
+use crate::activity::ActivitySink;
 use crate::asks::ClientProfile;
 use crate::auth::AuthOutcome;
 use crate::catalog::{MODELS_CHANGED, ModelCatalog};
 use crate::claims::{
-    Activity, ClaimedRoot, Claims, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim,
+    Activity, ClaimedRoot, Claims, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim, asked_activity,
 };
 use crate::errors::{LINE_TOO_LONG, invalid_request};
 use crate::lifecycle::{
@@ -229,6 +230,8 @@ pub(crate) struct Server {
     /// Runs once the stopping loop handled what it had received.
     #[cfg(test)]
     pub(crate) drained: Option<Box<dyn FnOnce() + Send>>,
+    /// Told what each shared session does, for a host that shows it.
+    pub(crate) activity: Option<ActivitySink>,
 }
 
 pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
@@ -322,14 +325,16 @@ pub struct AcpHost {
 }
 
 /// A host that discovers models in the background and serves connections
-/// until [`AcpHost::shutdown`].
-pub fn host(params: AcpParams, storage: StateDir) -> AcpHost {
+/// until [`AcpHost::shutdown`], telling `activity` what each of its sessions
+/// does as that changes.
+pub fn host(params: AcpParams, storage: StateDir, activity: Option<ActivitySink>) -> AcpHost {
     AcpHost::start(
         params,
         storage,
         Discovery::Live,
         CONNECTION_BUDGET_BYTES,
         STOP_WITHIN,
+        activity,
     )
 }
 
@@ -340,6 +345,7 @@ impl AcpHost {
         discovery: Discovery,
         budget: usize,
         stop_within: Duration,
+        activity: Option<ActivitySink>,
     ) -> Self {
         let (events, inbox) = flume::unbounded();
         if discovery == Discovery::Live {
@@ -352,6 +358,7 @@ impl AcpHost {
             Hosting::Shared { budget },
         );
         server.stop_within = stop_within;
+        server.activity = activity;
         Self {
             events,
             served: Some(smol::spawn(server.serve(inbox))),
@@ -388,6 +395,15 @@ impl AcpHost {
         let (reply, answer) = flume::bounded(1);
         let _ = self.events.send(Incoming::Sessions(reply));
         async move { answer.recv_async().await.unwrap_or_default() }
+    }
+
+    /// What each of `sessions` the host has open is doing, as
+    /// [`WorktreeClaim::activity`] tells it.
+    pub fn activity(
+        &self,
+        sessions: &[CaudraId],
+    ) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
+        asked_activity(Some(self.events.clone()), sessions)
     }
 
     /// Refuses every start inside the worktree at `root`, however either
@@ -539,6 +555,7 @@ impl Server {
             incarnation: Incarnation::default(),
             #[cfg(test)]
             drained: None,
+            activity: None,
         }
     }
 
@@ -839,6 +856,11 @@ impl Server {
         state.outbound.respond_flushed(caller.request, Ok(response));
         if let Hosting::Shared { .. } = self.hosting {
             state.outbound.keep_runs(state.handle.saved_run.clone());
+            if let Some(activity) = &self.activity {
+                state
+                    .outbound
+                    .report_activity(session, Arc::clone(activity));
+            }
             // The caller may have gone while the session started.
             state
                 .outbound
@@ -1067,6 +1089,7 @@ mod tests {
     use std::io;
     use std::mem;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
@@ -1080,6 +1103,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{CUT_OFF, Hosting, Inbound, Incoming, SessionSlot, shutdown_result};
+    use crate::activity::ActivityChange;
     use crate::catalog::{MODELS_CHANGED, MODELS_LIST};
     use crate::claims::{Activity, ClaimedRoot, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim};
     use crate::commands::COMPACT_COMMAND;
@@ -1302,6 +1326,29 @@ mod tests {
         assert_eq!(
             future::block_on(future::poll_once(&mut answer)),
             Some(IdleClose::Closed)
+        );
+    }
+
+    /// Whoever is told what a hosted session does hears it ended once its
+    /// close settles, so nothing is kept of it there.
+    #[test]
+    fn a_closed_session_is_told_ended() {
+        let mut test = TestServer::with_session();
+        let sid = test.sid.clone();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&told);
+        test.session()
+            .outbound
+            .report_activity(&sid, Arc::new(move |change| locked(&sink).push(change)));
+
+        let (_claim, _answer) = close_for_removal(&mut test, &[&sid]);
+        test.settle_next();
+
+        assert_eq!(
+            locked(&told).last(),
+            Some(&ActivityChange::Ended {
+                session: sid.0.to_string()
+            })
         );
     }
 

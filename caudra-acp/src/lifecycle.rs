@@ -204,16 +204,24 @@ pub(crate) fn stop_on(stopping: Task<Option<FailedRuntime>>) {
 }
 
 /// Stops the session, then its runtime, holding the session's lease until
-/// both have, so no other process resumes it meanwhile.
+/// both have, so no other process resumes it meanwhile. Whoever is told what
+/// it does then hears it ended, and nothing of it after.
 async fn stop_session(session: SessionId, state: SessionState) -> Option<FailedRuntime> {
+    let outbound = state.outbound.clone();
     let (runtime, lease) = state.stop().await;
-    let guard = runtime.guard?;
-    smol::unblock(move || {
-        let failure = shut_down(session, guard);
-        drop(lease);
-        failure
-    })
-    .await
+    let failure = match runtime.guard {
+        Some(guard) => {
+            smol::unblock(move || {
+                let failure = shut_down(session, guard);
+                drop(lease);
+                failure
+            })
+            .await
+        }
+        None => None,
+    };
+    outbound.end_activity();
+    failure
 }
 
 /// Stops a started session no server runs.

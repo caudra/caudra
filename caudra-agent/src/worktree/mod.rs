@@ -13,6 +13,7 @@ use caudra_config::{WorktreeBackend, WorktreesConfig};
 use caudra_storage::id::CaudraId;
 use caudra_storage::{paths, random_task_id};
 use caudra_terminal_host::HostError;
+use caudra_terminal_host::bounded_process::ProcessGroups;
 use caudra_terminal_host::workspaces::{HostLocation, Opened, Workspaces};
 use thiserror::Error;
 use tracing::warn;
@@ -73,6 +74,10 @@ pub struct Backend {
     /// Where git puts checkouts when configured, else under the data
     /// directory.
     directory: Option<PathBuf>,
+    /// Runs the git that creates and removes worktrees in process groups of
+    /// its own, tracked there, so a Ctrl-C meant for this process leaves it
+    /// to finish.
+    apart: Option<ProcessGroups>,
 }
 
 impl Backend {
@@ -80,6 +85,7 @@ impl Backend {
         Self {
             host: host.filter(|_| config.backend.unwrap_or_default() == WorktreeBackend::Auto),
             directory: config.directory.as_deref().map(expand_home),
+            apart: None,
         }
     }
 
@@ -87,6 +93,17 @@ impl Backend {
         Self {
             host: None,
             directory,
+            apart: None,
+        }
+    }
+
+    /// Runs the git that creates and removes worktrees as
+    /// [`run_apart`](caudra_terminal_host::bounded_process::run_apart) does,
+    /// tracked in `groups`.
+    pub fn running_apart(self, groups: ProcessGroups) -> Self {
+        Self {
+            apart: Some(groups),
+            ..self
         }
     }
 
@@ -99,6 +116,12 @@ impl Backend {
 
     pub fn host(&self) -> Option<&dyn Workspaces> {
         self.host.as_deref()
+    }
+
+    /// Git in `dir`, run as this backend runs the git of its worktree
+    /// changes.
+    pub fn git_in<'a>(&'a self, dir: &'a Path) -> Git<'a> {
+        Git::apart(dir, self.apart.as_ref())
     }
 }
 
@@ -263,7 +286,7 @@ pub struct Created {
 /// were made on, where they always apply; should that still fail, they go
 /// back to the source and the worktree stays.
 pub fn create(backend: &Backend, request: &NewWorktree<'_>) -> Result<Created, WorktreeError> {
-    let source = Git::new(request.source);
+    let source = backend.git_in(request.source);
     let base = source.commit(request.base)?;
     if request.carry && base != source.head()? {
         return Err(WorktreeError::CarryNeedsHead);
@@ -351,7 +374,9 @@ fn add_with_git(
             source,
         })?;
     }
-    Git::new(request.source).add_worktree(&path, &branch, base)?;
+    backend
+        .git_in(request.source)
+        .add_worktree(&path, &branch, base)?;
     Ok(Created {
         root: canonical(path)?,
         branch: Some(branch),
@@ -365,7 +390,7 @@ fn add_with_git(
 /// it could not be dropped. When it will not apply it goes back into the
 /// source, and the error says why the changes did not come along.
 fn carry(source: &Git<'_>, root: &Path, stash: &str) -> Result<Option<String>, String> {
-    let error = match Git::new(root).stash_apply(stash) {
+    let error = match source.at(root).stash_apply(stash) {
         Ok(()) => {
             return Ok(source
                 .stash_drop(stash)
@@ -406,7 +431,7 @@ impl Removal {
         request: &RemoveRequest,
     ) -> Result<(Self, Option<String>), WorktreeError> {
         let stash = match request.changes {
-            Changes::Stash => Git::new(&request.root).stash_push(REMOVAL_MESSAGE)?,
+            Changes::Stash => backend.git_in(&request.root).stash_push(REMOVAL_MESSAGE)?,
             Changes::None | Changes::Discard => None,
         };
         let located = backend
@@ -434,7 +459,9 @@ impl Removal {
         {
             return Ok(());
         }
-        Ok(Git::new(&self.main_root).remove_worktree(&self.root, self.force)?)
+        Ok(backend
+            .git_in(&self.main_root)
+            .remove_worktree(&self.root, self.force)?)
     }
 }
 

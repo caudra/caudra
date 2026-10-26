@@ -17,6 +17,7 @@ mod projects;
 mod removals;
 mod routes;
 mod sessions;
+mod status;
 #[cfg(test)]
 mod test_server;
 
@@ -34,7 +35,7 @@ use std::process;
 #[cfg(unix)]
 use std::ptr;
 use std::sync::Arc;
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -49,7 +50,7 @@ use jiff::Timestamp;
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, Runtime};
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 #[cfg(windows)]
@@ -63,7 +64,9 @@ use auth::{Auth, Secret};
 use holder::{PortHolder, by_holder, port_holder};
 use instance::ServerUrl;
 use lifetime::Lifetime;
+use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
+use status::StatusHub;
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
 pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
@@ -74,6 +77,7 @@ pub use projects::{CLOSING_WITHIN, Projects};
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 pub use sessions::HostSessions;
+pub use status::{Activity, ListedSession, MAX_LISTED_SUBAGENTS, StatusFeed, TerminalSessions};
 
 /// "CAUDR" on a phone keypad. Unassigned at IANA and below the ephemeral
 /// ranges of Linux (32768 and up), macOS and Windows (49152 and up), so an
@@ -102,6 +106,19 @@ const WORKER_THREADS: usize = 2;
 /// requested, or once they reach their lifetime. Whatever is still open after
 /// it is dropped, so a stop always ends.
 const DRAIN_BUDGET: Duration = Duration::from_secs(1);
+/// How long the blocking work still running on the server's runtime once it
+/// drained and its worktree changes ended may take to finish: a status poll
+/// that waits on the terminals or on the sessions, or a session listing.
+/// Work still running after it is left to the process's exit, and the stop
+/// counts as unclean. The sessions' own stop deadline starts after it.
+const RUNTIME_STOP_BUDGET: Duration = Duration::from_secs(3);
+/// How long a stop waits for the worktree changes still running before it
+/// says it does.
+const CHANGES_NOTICED_AFTER: Duration = Duration::from_secs(1);
+/// How long the git of the worktree changes a stop cut short has to end once
+/// killed, so none runs on once the lock is let go.
+const GIT_KILLED_WITHIN: Duration = Duration::from_secs(2);
+const FINISHING_CHANGES_LINE: &str = "Finishing a worktree change before the server stops; this can take a few minutes. Press Ctrl-C again to stop now and leave it unfinished";
 /// Every request a client of this server makes takes milliseconds, so a
 /// connection that is still open after this long is winding down: one that
 /// sends its head or body a byte at a time, never sends them, or never reads
@@ -109,7 +126,8 @@ const DRAIN_BUDGET: Duration = Duration::from_secs(1);
 /// connection upgraded to a socket leaves its slot and this lifetime behind
 /// once the upgrade is answered, and lives by the socket's own pings. One
 /// creating or removing a worktree, which runs git over a whole tree, holds
-/// its connection until it answers.
+/// its connection until it answers, and one that carries a session status
+/// stream until the stream ends.
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 /// Far below a default descriptor limit of 1024, so the process never runs
 /// out of descriptors and stops accepting altogether.
@@ -220,6 +238,12 @@ pub enum ServeError {
     AcpStop(AcpStopError),
     #[error("the ACP sessions did not stop within {deadline:?}")]
     AcpStopTimedOut { deadline: Duration },
+    #[error(
+        "the server's own work, such as asking the terminals what their sessions do or listing sessions, did not finish within {budget:?}"
+    )]
+    WorkStillRunning { budget: Duration },
+    #[error("a worktree change, or the git it ran, was still running when the server stopped")]
+    ChangesUnfinished,
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -267,7 +291,12 @@ impl Server {
     /// Listens on `addr` before it returns, so a client may connect at once.
     /// With a `claim`, it also listens on the claim's socket on Unix, and
     /// then publishes both. Port 0 picks a free port. Each ACP socket is one
-    /// more client of `acp`. The session routes read `state_dir`.
+    /// more client of `acp`. The session routes read `state_dir`, and the
+    /// status stream learns from `status`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one independent part the server is built from"
+    )]
     pub(crate) fn start(
         addr: SocketAddr,
         state_dir: StateDir,
@@ -276,7 +305,10 @@ impl Server {
         socket_limits: SocketLimits,
         acp: Arc<dyn AcpConnector>,
         projects: Projects,
+        status: StatusFeed,
     ) -> Result<Self, ServeError> {
+        #[cfg(unix)]
+        reap_own_children()?;
         let listener = net::TcpListener::bind(addr).map_err(|source| match source.kind() {
             io::ErrorKind::AddrInUse => ServeError::PortInUse {
                 addr,
@@ -299,8 +331,10 @@ impl Server {
             .thread_name(THREAD_NAME)
             .enable_all()
             .build()?;
-        let (serving, signals) = {
+        let (serving, signals, status) = {
             let _context = runtime.enter();
+            let status =
+                StatusHub::start(status, Arc::clone(&acp), state_dir.clone(), stop.clone());
             let serving = Serving {
                 web: Pool::new(TcpListener::from_std(listener)?, limits),
                 #[cfg(unix)]
@@ -312,8 +346,14 @@ impl Server {
                 sockets: Arc::clone(&sockets),
                 stop: stop.clone(),
             };
-            (serving, StopSignals::register()?)
+            (serving, StopSignals::register()?, status)
         };
+        let changing = projects.changing();
+        runtime.spawn(hear_stop_requests(
+            signals,
+            stop.clone(),
+            Arc::clone(&changing),
+        ));
         let router = routes::router(AppState {
             auth: Arc::clone(&auth),
             info: ServerInfo {
@@ -325,6 +365,7 @@ impl Server {
             sockets,
             state_dir,
             projects,
+            status,
         });
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
@@ -332,9 +373,16 @@ impl Server {
         let thread = thread::Builder::new()
             .name(THREAD_NAME.to_owned())
             .spawn(move || {
-                let claim = runtime.block_on(serving.run(router, signals));
-                drop(runtime);
-                let stopped = stop_sessions(acp, stop_deadline);
+                let claim = runtime.block_on(serving.run(router));
+                let sessions = stop_sessions(acp);
+                let runtime_stopped = match finish_worktree_changes(&changing) {
+                    Ok(()) => stop_runtime(runtime),
+                    Err(unfinished) => {
+                        runtime.shutdown_background();
+                        Err(unfinished)
+                    }
+                };
+                let stopped = sessions_stopped(sessions, stop_deadline).and(runtime_stopped);
                 if sessions_may_run(&stopped) {
                     tracing::error!(
                         ?stopped,
@@ -408,16 +456,94 @@ impl Drop for Server {
     }
 }
 
-/// Stops the sessions on a thread of their own, so a stop that never
-/// returns costs the server `deadline`, not its exit.
-fn stop_sessions(acp: Arc<dyn AcpConnector>, deadline: Duration) -> Result<(), ServeError> {
+/// Refuses new worktree changes, then waits for those already let in, up
+/// to the [`WORKTREE_LIFETIME`] each may take, so none is cut off with its
+/// sessions leased and unmoved, and says so past a moment. A second stop
+/// request ends the wait at once. Then the git still running, even for a
+/// change that ended once its git ran out of time, is killed, and the
+/// stop is unclean unless all of it ended.
+fn finish_worktree_changes(changing: &Changing) -> Result<(), ServeError> {
+    let started = Instant::now();
+    changing.close();
+    let ended = changing.ended_within(CHANGES_NOTICED_AFTER) || {
+        print_line(FINISHING_CHANGES_LINE);
+        changing.ended_within(WORKTREE_LIFETIME.saturating_sub(started.elapsed()))
+    };
+    if !ended {
+        tracing::error!(lifetime = ?WORKTREE_LIFETIME, "a worktree change still ran at stop");
+    }
+    let killed = changing.kill_within(GIT_KILLED_WITHIN);
+    if !killed {
+        tracing::error!(within = ?GIT_KILLED_WITHIN, "worktree git still ran once killed");
+    }
+    if ended && killed {
+        Ok(())
+    } else {
+        Err(ServeError::ChangesUnfinished)
+    }
+}
+
+/// Stops the server at the first stop request, and ends its wait for the
+/// worktree changes at any after it.
+async fn hear_stop_requests(
+    mut requests: impl StopRequests,
+    stop: CancellationToken,
+    changing: Arc<Changing>,
+) {
+    loop {
+        let request = requests.recv().await;
+        if stop.is_cancelled() {
+            tracing::warn!(
+                request,
+                "stop requested again; not waiting for worktree changes"
+            );
+            changing.cut_short();
+            return;
+        }
+        tracing::info!(request, "stop requested");
+        stop.cancel();
+    }
+}
+
+/// Where the requests to stop the server come from.
+trait StopRequests: Send + 'static {
+    /// The next request, by name.
+    fn recv(&mut self) -> impl Future<Output = &'static str> + Send;
+}
+
+/// Stops the runtime, leaving blocking work that outlasts
+/// [`RUNTIME_STOP_BUDGET`] running, which fails the stop: a stop that reached
+/// the budget may have left some.
+fn stop_runtime(runtime: Runtime) -> Result<(), ServeError> {
+    let started = Instant::now();
+    runtime.shutdown_timeout(RUNTIME_STOP_BUDGET);
+    if started.elapsed() < RUNTIME_STOP_BUDGET {
+        return Ok(());
+    }
+    tracing::error!(budget = ?RUNTIME_STOP_BUDGET, "blocking work still running at stop");
+    Err(ServeError::WorkStillRunning {
+        budget: RUNTIME_STOP_BUDGET,
+    })
+}
+
+/// Begins stopping the sessions on a thread of their own, so a stop that
+/// never returns costs the server its deadline, not its exit.
+fn stop_sessions(acp: Arc<dyn AcpConnector>) -> io::Result<Receiver<Result<(), AcpStopError>>> {
     let (stopped, stopping) = mpsc::channel();
     thread::Builder::new()
         .name(STOP_THREAD_NAME.to_owned())
         .spawn(move || {
             let _ = stopped.send(acp.shutdown());
         })?;
-    match stopping.recv_timeout(deadline) {
+    Ok(stopping)
+}
+
+/// Waits up to `deadline` for the sessions' stop.
+fn sessions_stopped(
+    stopping: io::Result<Receiver<Result<(), AcpStopError>>>,
+    deadline: Duration,
+) -> Result<(), ServeError> {
+    match stopping?.recv_timeout(deadline) {
         Ok(stopped) => stopped.map_err(ServeError::AcpStop),
         Err(RecvTimeoutError::Timeout) => Err(ServeError::AcpStopTimedOut { deadline }),
         Err(RecvTimeoutError::Disconnected) => Err(ServeError::AcpStop(STOP_PANICKED.into())),
@@ -438,7 +564,7 @@ struct Serving {
 impl Serving {
     /// Serves until a stop, then withdraws the record and drains, and hands
     /// back the claim for the caller to let go of once the sessions stopped.
-    async fn run(self, router: Router, mut signals: StopSignals) -> Option<Instance> {
+    async fn run(self, router: Router) -> Option<Instance> {
         let Self {
             mut web,
             #[cfg(unix)]
@@ -447,12 +573,6 @@ impl Serving {
             sockets,
             stop,
         } = self;
-        let on_signal = stop.clone();
-        tokio::spawn(async move {
-            let signal = signals.recv().await;
-            tracing::info!(signal, "stop requested");
-            on_signal.cancel();
-        });
         tokio::join!(web.serve(&router, &stop), async {
             #[cfg(unix)]
             if let Some(control) = &mut control {
@@ -569,7 +689,10 @@ impl StopSignals {
                 .transpose()?,
         })
     }
+}
 
+#[cfg(unix)]
+impl StopRequests for StopSignals {
     async fn recv(&mut self) -> &'static str {
         let Self {
             interrupt,
@@ -594,13 +717,42 @@ impl StopSignals {
 /// undo that.
 #[cfg(unix)]
 fn ignored(signal: libc::c_int) -> io::Result<bool> {
-    let mut action = MaybeUninit::<libc::sigaction>::uninit();
+    Ok(action(signal)?.sa_sigaction == libc::SIG_IGN)
+}
+
+#[cfg(unix)]
+fn action(signal: libc::c_int) -> io::Result<libc::sigaction> {
+    let mut action = MaybeUninit::<libc::sigaction>::zeroed();
     // SAFETY: with no new action, sigaction only writes the current one to `action`.
     if unsafe { libc::sigaction(signal, ptr::null(), action.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: sigaction succeeded, so it filled `action`.
-    Ok(unsafe { action.assume_init() }.sa_sigaction == libc::SIG_IGN)
+    // SAFETY: `action` started zeroed, a valid `sigaction`, and sigaction
+    // wrote the current action over it, leaving any field it skips zero.
+    Ok(unsafe { action.assume_init() })
+}
+
+/// Has this process reap its own children again when it started with
+/// `SIGCHLD` ignored or `SA_NOCLDWAIT` set, which have the kernel reap them:
+/// the group ID of a worktree git the server still tracks could then name
+/// another group. An ignored `SIGCHLD` gets its default action, and a
+/// handler stays, without `SA_NOCLDWAIT`.
+#[cfg(unix)]
+fn reap_own_children() -> io::Result<()> {
+    let mut reaping = action(libc::SIGCHLD)?;
+    if reaping.sa_sigaction != libc::SIG_IGN && reaping.sa_flags & libc::SA_NOCLDWAIT == 0 {
+        return Ok(());
+    }
+    if reaping.sa_sigaction == libc::SIG_IGN {
+        reaping.sa_sigaction = libc::SIG_DFL;
+    }
+    reaping.sa_flags &= !libc::SA_NOCLDWAIT;
+    // SAFETY: sigaction only installs `reaping`, the current action changed
+    // as above, writing nothing back.
+    if unsafe { libc::sigaction(libc::SIGCHLD, &raw const reaping, ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -617,7 +769,10 @@ impl StopSignals {
             close: ctrl_close()?,
         })
     }
+}
 
+#[cfg(windows)]
+impl StopRequests for StopSignals {
     async fn recv(&mut self) -> &'static str {
         tokio::select! {
             _ = self.ctrl_c.recv() => CTRL_C,
@@ -628,12 +783,18 @@ impl StopSignals {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::env;
+    use std::future;
     use std::io::Write;
     use std::net::TcpStream;
     use std::sync::mpsc;
 
+    #[cfg(unix)]
+    use caudra_terminal_host::bounded_process;
     use http::Method;
     use test_case::test_case;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     use super::*;
     use crate::test_server::{TestServer, UNFINISHED_BODY};
@@ -643,9 +804,30 @@ mod tests {
     const HELD_FOR: Duration = Duration::from_secs(3600);
     const ONE_SLOT: u32 = 1;
     const WHILE_HELD: Duration = Duration::from_millis(200);
+    const HEARD_WITHIN: Duration = Duration::from_secs(30);
+    const STOP_REQUEST: &str = "test stop request";
     const ANSWERED_EARLY: &str = "answered while every slot was held";
     const UNFINISHED_HEAD: &str = "GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n";
     const UNREAD_REQUEST: &str = "GET /placeholder.js HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n";
+    /// How the process [`server_reaping_process`] runs in starts with
+    /// `SIGCHLD` set.
+    #[cfg(unix)]
+    const SIGCHLD_VAR: &str = "CAUDRA_TEST_SIGCHLD";
+    #[cfg(unix)]
+    const IGNORED: &str = "ignored";
+    #[cfg(unix)]
+    const NO_CHILD_WAIT: &str = "no-child-wait";
+    /// `SA_NOCLDWAIT` set on a handler.
+    #[cfg(unix)]
+    const HANDLED: &str = "handled";
+    #[cfg(unix)]
+    const HANDLER_DROPPED: &str = "the server dropped the SIGCHLD handler it started with";
+    #[cfg(unix)]
+    const REAPING_TEST: &str = "tests::server_reaping_process";
+    #[cfg(unix)]
+    const RAN_ALONE: &str = "test result: ok. 1 passed";
+    #[cfg(unix)]
+    const SUCCEEDS: &str = "true";
 
     enum Holder {
         UnfinishedHead,
@@ -706,5 +888,113 @@ mod tests {
         });
 
         assert_eq!(reply.status, StatusCode::OK);
+    }
+
+    impl StopRequests for UnboundedReceiver<&'static str> {
+        async fn recv(&mut self) -> &'static str {
+            match UnboundedReceiver::recv(self).await {
+                Some(request) => request,
+                None => future::pending().await,
+            }
+        }
+    }
+
+    /// The first stop request stops the server and leaves its wait for the
+    /// worktree changes to run; the next ends that wait at once, and the
+    /// stop counts as unclean.
+    #[test]
+    fn a_second_stop_request_ends_the_wait_for_worktree_changes() {
+        let runtime = Builder::new_current_thread().build().unwrap();
+        let changing = Arc::new(Changing::default());
+        let _change = changing.start();
+        let stop = CancellationToken::new();
+        let (request, requests) = unbounded_channel();
+        let hearing = runtime.spawn(hear_stop_requests(
+            requests,
+            stop.clone(),
+            Arc::clone(&changing),
+        ));
+        let (finished, finishing) = mpsc::channel();
+
+        request.send(STOP_REQUEST).unwrap();
+        runtime.block_on(stop.cancelled());
+        thread::spawn(move || {
+            let _ = finished.send(finish_worktree_changes(&changing));
+        });
+        let waited = finishing.recv_timeout(WHILE_HELD);
+        request.send(STOP_REQUEST).unwrap();
+        runtime.block_on(hearing).unwrap();
+        let ended = finishing.recv_timeout(HEARD_WITHIN);
+
+        assert!(
+            matches!(waited, Err(RecvTimeoutError::Timeout)),
+            "{waited:?}"
+        );
+        assert!(
+            matches!(ended, Ok(Err(ServeError::ChangesUnfinished))),
+            "{ended:?}"
+        );
+    }
+
+    /// Starts a server in a process whose `SIGCHLD` the environment set,
+    /// and checks it can then wait for a child of its own, when a test runs
+    /// it as a process of its own. A no-op otherwise.
+    #[cfg(unix)]
+    #[test]
+    fn server_reaping_process() {
+        let Some(sigchld) = env::var_os(SIGCHLD_VAR) else {
+            return;
+        };
+        // SAFETY: all zeroes is the default action, with no flags and no
+        // signal blocked while it runs.
+        let mut set = unsafe { MaybeUninit::<libc::sigaction>::zeroed().assume_init() };
+        if sigchld == IGNORED {
+            set.sa_sigaction = libc::SIG_IGN;
+        } else {
+            set.sa_flags = libc::SA_NOCLDWAIT;
+        }
+        if sigchld == HANDLED {
+            set.sa_sigaction = heard as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        }
+        // SAFETY: this process is the test's own, and sigaction only installs
+        // `set`.
+        let installed = unsafe { libc::sigaction(libc::SIGCHLD, &raw const set, ptr::null_mut()) };
+        assert_eq!(installed, 0);
+
+        let _server = TestServer::start();
+
+        let waited = process::Command::new(SUCCEEDS).status();
+        let kept = action(libc::SIGCHLD).unwrap().sa_sigaction;
+        assert!(waited.is_ok(), "{waited:?}");
+        if sigchld == HANDLED {
+            assert_eq!(kept, set.sa_sigaction, "{HANDLER_DROPPED}");
+        }
+    }
+
+    #[cfg(unix)]
+    extern "C" fn heard(_: libc::c_int) {}
+
+    /// A server started with `SIGCHLD` ignored, or with the kernel told to
+    /// reap its children, waits for its children itself again, keeping a
+    /// handler it was started with.
+    #[cfg(unix)]
+    #[test_case(IGNORED ; "ignored")]
+    #[test_case(NO_CHILD_WAIT ; "no_child_wait")]
+    #[test_case(HANDLED ; "handled")]
+    fn a_server_reaps_its_own_children_however_it_started(sigchld: &str) {
+        let child = bounded_process::run(
+            process::Command::new(env::current_exe().unwrap())
+                .args(["--exact", REAPING_TEST, "--nocapture"])
+                .env(SIGCHLD_VAR, sigchld),
+            HEARD_WITHIN,
+        )
+        .unwrap();
+
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains(RAN_ALONE),
+            "{said}{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
     }
 }

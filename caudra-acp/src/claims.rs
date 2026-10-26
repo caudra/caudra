@@ -126,13 +126,21 @@ impl WorktreeClaim {
         &self,
         sessions: &[CaudraId],
     ) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
-        let (reply, answer) = flume::bounded(1);
-        if let Some(events) = self.events.upgrade() {
-            let sessions = session_ids(sessions);
-            let _ = events.send(Incoming::Activity { sessions, reply });
-        }
-        async move { answer.recv_async().await.ok() }
+        asked_activity(self.events.upgrade(), sessions)
     }
+}
+
+/// Asks the host's loop on `events` what each of `sessions` is doing.
+pub(crate) fn asked_activity(
+    events: Option<Sender<Incoming>>,
+    sessions: &[CaudraId],
+) -> impl Future<Output = Option<Vec<(CaudraId, Activity)>>> + Send + use<> {
+    let (reply, answer) = flume::bounded(1);
+    if let Some(events) = events {
+        let sessions = session_ids(sessions);
+        let _ = events.send(Incoming::Activity { sessions, reply });
+    }
+    async move { answer.recv_async().await.ok() }
 }
 
 fn session_ids(sessions: &[CaudraId]) -> Vec<SessionId> {

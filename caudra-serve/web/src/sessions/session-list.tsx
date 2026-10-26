@@ -8,16 +8,17 @@ import {
   SidebarGroupContent,
   SidebarGroupLabel,
   SidebarMenu,
-  SidebarMenuBadge,
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 import { baseName } from "@/lib/paths"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
+import { SessionStatus, SessionSubagents, useHasStatus } from "@/status/session-status"
 import { useApp } from "@/store"
 
+export { IN_A_TERMINAL } from "@/status/session-status"
+
 export const NO_SESSIONS = "No sessions yet."
-export const IN_A_TERMINAL = "In a terminal"
 export const SHOW_MORE = "Show more"
 export const SEARCH_LABEL = "Search"
 export const SESSIONS_LABEL = "Sessions"
@@ -79,26 +80,28 @@ function SessionRow({ session, showProject }: { session: ListedSession; showProj
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
   const held = useApp((state) => Object.hasOwn(state.held, session.id))
+  const hasStatus = useHasStatus(session.id)
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
-        size={showProject ? "lg" : "default"}
+        size={showProject || hasStatus ? "lg" : "default"}
         isActive={active}
         onClick={() => open(session)}
         title={session.name}
         data-testid="session-row"
         data-session-id={session.id}
         data-held={held}
-        className={held ? "pr-24" : undefined}
+        className={showProject && hasStatus ? "h-auto py-1.5" : undefined}
       >
         <span className="flex min-w-0 flex-col">
           <span className="truncate">{session.name}</span>
           {showProject && (
             <span className="truncate font-mono text-xs text-muted-foreground">{baseName(session.cwd)}</span>
           )}
+          <SessionStatus id={session.id} />
         </span>
       </SidebarMenuButton>
-      {held && <SidebarMenuBadge className="text-muted-foreground">{IN_A_TERMINAL}</SidebarMenuBadge>}
+      <SessionSubagents id={session.id} />
     </SidebarMenuItem>
   )
 }

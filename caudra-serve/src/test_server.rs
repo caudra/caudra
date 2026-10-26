@@ -27,7 +27,8 @@ use crate::instance::ServerUrl;
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::{
     AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions, IdleClose,
-    Limits, Projects, SERVE_LIMITS, ServeRecord, Server, VERSION,
+    Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
+    TerminalSessions, VERSION,
 };
 
 /// Long enough for any request a test makes, so a server that never answers
@@ -74,7 +75,7 @@ impl TestServer {
         socket_limits: SocketLimits,
         acp: Arc<dyn AcpConnector>,
     ) -> Self {
-        Self::start_full(limits, socket_limits, acp, projects_of)
+        Self::start_full(limits, socket_limits, acp, projects_of, no_status())
     }
 
     /// A server whose projects `projects` makes in its state directory.
@@ -82,7 +83,24 @@ impl TestServer {
         limits: Limits,
         projects: impl FnOnce(&StateDir) -> Projects,
     ) -> Self {
-        Self::start_full(limits, SOCKET_LIMITS, echo(), projects)
+        Self::start_full(limits, SOCKET_LIMITS, echo(), projects, no_status())
+    }
+
+    /// A server whose projects `projects` makes, hosting its sessions in
+    /// `acp`.
+    pub(crate) fn start_hosting(
+        acp: Arc<dyn AcpConnector>,
+        projects: impl FnOnce(&StateDir) -> Projects,
+    ) -> Self {
+        Self::start_full(SERVE_LIMITS, SOCKET_LIMITS, acp, projects, no_status())
+    }
+
+    pub(crate) fn start_with_status(
+        limits: Limits,
+        acp: Arc<dyn AcpConnector>,
+        status: StatusFeed,
+    ) -> Self {
+        Self::start_full(limits, SOCKET_LIMITS, acp, projects_of, status)
     }
 
     fn start_full(
@@ -90,6 +108,7 @@ impl TestServer {
         socket_limits: SocketLimits,
         acp: Arc<dyn AcpConnector>,
         projects: impl FnOnce(&StateDir) -> Projects,
+        status: StatusFeed,
     ) -> Self {
         let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let state = TempDir::new().unwrap();
@@ -104,6 +123,7 @@ impl TestServer {
                 socket_limits,
                 acp,
                 projects,
+                status,
             )
             .unwrap(),
             state_dir,
@@ -117,16 +137,22 @@ impl TestServer {
         }
     }
 
+    pub(crate) fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.client
+            .request(method, format!("{}{path}", self.server.url()))
+    }
+
+    pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        self.runtime.block_on(future)
+    }
+
     pub(crate) fn send(
         &self,
         method: Method,
         path: &str,
         build: impl FnOnce(RequestBuilder) -> RequestBuilder,
     ) -> Reply {
-        let request = build(
-            self.client
-                .request(method, format!("{}{path}", self.server.url())),
-        );
+        let request = build(self.request(method, path));
         self.runtime.block_on(async {
             let response = request.send().await.unwrap();
             Reply {
@@ -159,10 +185,11 @@ impl TestServer {
 
 /// Stands in for the ACP host: writes each line it reads back twice in one
 /// write, as the host batches frames, reports each client whose input
-/// ended, and says it has `open` open.
+/// ended, and says it has `open` open, of which `stopping` still stop.
 pub(crate) struct Echo {
     detached: Sender<()>,
     open: Vec<OpenSession>,
+    stopping: Vec<CaudraId>,
 }
 
 impl Echo {
@@ -171,8 +198,20 @@ impl Echo {
     }
 
     pub(crate) fn hosting(open: Vec<OpenSession>) -> (Arc<Self>, Receiver<()>) {
+        Self::hosting_stopping(open, Vec::new())
+    }
+
+    pub(crate) fn hosting_stopping(
+        open: Vec<OpenSession>,
+        stopping: Vec<CaudraId>,
+    ) -> (Arc<Self>, Receiver<()>) {
         let (detached, detaches) = mpsc::channel();
-        (Arc::new(Self { detached, open }), detaches)
+        let echo = Self {
+            detached,
+            open,
+            stopping,
+        };
+        (Arc::new(echo), detaches)
     }
 }
 
@@ -183,6 +222,14 @@ impl HostSessions for Echo {
 
     fn claim(&self, _: &Path) -> Option<HostClaim> {
         Some(HostClaim::new(|_| IdleClose::Closed))
+    }
+
+    fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
+        sessions
+            .iter()
+            .copied()
+            .filter(|session| self.stopping.contains(session))
+            .collect()
     }
 }
 
@@ -204,6 +251,33 @@ impl AcpConnector for Echo {
     }
 
     fn shutdown(&self) -> Result<(), AcpStopError> {
+        Ok(())
+    }
+}
+
+/// Stands in for an ACP host with no session, telling its owner once it
+/// has stopped.
+pub(crate) struct Stops(pub(crate) Sender<()>);
+
+impl HostSessions for Stops {
+    fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+        Some(Vec::new())
+    }
+
+    fn claim(&self, _: &Path) -> Option<HostClaim> {
+        Some(HostClaim::new(|_| IdleClose::Closed))
+    }
+
+    fn stopping(&self, _: &[CaudraId]) -> Vec<CaudraId> {
+        Vec::new()
+    }
+}
+
+impl AcpConnector for Stops {
+    fn connect(&self, _: AcpInput, _: AcpOutput) {}
+
+    fn shutdown(&self) -> Result<(), AcpStopError> {
+        let _ = self.0.send(());
         Ok(())
     }
 }
@@ -348,6 +422,15 @@ impl HostSessions for FakeHost {
         Some(hosted.iter().map(|session| session.open.clone()).collect())
     }
 
+    fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
+        let hosted = self.state.hosted.lock().unwrap();
+        hosted
+            .iter()
+            .filter(|session| session.stopping && sessions.contains(&session.open.id))
+            .map(|session| session.open.id)
+            .collect()
+    }
+
     fn claim(&self, root: &Path) -> Option<HostClaim> {
         if self.state.stopping.load(Ordering::SeqCst) {
             return None;
@@ -384,6 +467,19 @@ pub(crate) fn projects_of(state_dir: &StateDir) -> Projects {
 pub(crate) fn projects_hosted_by(state_dir: &StateDir, host: Arc<FakeHost>) -> Projects {
     let worktrees = state_dir.persistent_path().join(WORKTREES_DIRECTORY);
     Projects::new(state_dir.clone(), Backend::git(Some(worktrees)), host)
+}
+
+/// Lists no session in a terminal.
+struct NoTerminals;
+
+impl TerminalSessions for NoTerminals {
+    fn listed(&self) -> Vec<ListedSession> {
+        Vec::new()
+    }
+}
+
+pub(crate) fn no_status() -> StatusFeed {
+    StatusFeed::new(Arc::new(NoTerminals))
 }
 
 /// An HTTP/1.1 response with `status_and_headers` after the version and

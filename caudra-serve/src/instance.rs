@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
-use crate::{AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, VERSION};
+use crate::{AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION};
 
 pub const RECORD_FILE: &str = "serve.json";
 const RECORD_MODE: u32 = 0o600;
@@ -202,6 +202,7 @@ impl Instance {
         addr: SocketAddr,
         acp: Arc<dyn AcpConnector>,
         projects: Projects,
+        status: StatusFeed,
     ) -> Result<Server, ServeError> {
         let state_dir = self.state_dir.clone();
         Server::start(
@@ -212,6 +213,7 @@ impl Instance {
             SOCKET_LIMITS,
             acp,
             projects,
+            status,
         )
     }
 
@@ -518,6 +520,8 @@ mod tests {
     use std::sync::mpsc::{self, Receiver, Sender};
 
     use caudra_storage::sessions::OpenSession;
+    #[cfg(unix)]
+    use caudra_terminal_host::bounded_process::{ProcessError, ProcessGroups, run_apart};
     use http::StatusCode;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -526,7 +530,9 @@ mod tests {
     #[cfg(unix)]
     use crate::Limits;
     use crate::acp_socket::SocketLimits;
-    use crate::test_server::{answer_always, answer_once, closed, echo, projects_of, raw_reply};
+    use crate::test_server::{
+        answer_always, answer_once, closed, echo, no_status, projects_of, raw_reply,
+    };
     use crate::{
         AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, HostSessions, IdleClose,
         LOGIN_FRAGMENT,
@@ -544,6 +550,21 @@ mod tests {
     const SESSIONS_LEFT_RUNNING: &str = "a claimant won while sessions that did not stop ran on";
     const STOP_HUNG: &str = "the server's stop never ended";
     const STOP_REFUSED: &str = "a session would not stop";
+    #[cfg(unix)]
+    const GIT_LEFT_RUNNING: &str = "a claimant won while worktree git the kill left ran on";
+    #[cfg(unix)]
+    const NOTHING_LEFT: &str = "the timed-out command was no longer tracked";
+    #[cfg(unix)]
+    const SLEEP: &str = "sleep";
+    #[cfg(unix)]
+    const LONGER_THAN_THE_TEST: &str = "3600";
+    #[cfg(unix)]
+    const GIT_TIMEOUT: Duration = Duration::from_millis(200);
+    /// How long the git may take to start, or to end once killed.
+    #[cfg(unix)]
+    const GIT_TRACKED_WITHIN: Duration = Duration::from_secs(5);
+    #[cfg(unix)]
+    const NEVER_SETTLED: &str = "the git left running never ended once kills worked again";
     /// Long enough for a stop that returns at once, far too short for one
     /// that waits to be let finish.
     const TINY_DEADLINE: Duration = Duration::from_millis(50);
@@ -676,7 +697,7 @@ mod tests {
     fn second_claimant_gets_a_login_link_from_the_holder() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
 
         let running = running(&state_dir);
@@ -712,6 +733,7 @@ mod tests {
             SOCKET_LIMITS,
             echo(),
             projects_of(&state_dir),
+            no_status(),
         )
         .unwrap();
         let _held: Vec<TcpStream> = (0..=PORT_SLOTS)
@@ -726,7 +748,7 @@ mod tests {
     fn socket_sits_where_only_its_owner_may_enter() {
         let (_temp, state_dir) = state_dir();
         let _server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
         let socket = recorded(&state_dir).unwrap().socket;
 
@@ -746,7 +768,7 @@ mod tests {
         let (_temp, state_dir) = state_dir();
         set_mode(state_dir.persistent_path(), OTHERS_MAY_ENTER);
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
@@ -828,7 +850,7 @@ mod tests {
         let elsewhere_before = entry(&socket_elsewhere);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -852,7 +874,7 @@ mod tests {
         set_mode(&directory, OWNER_MAY_ONLY_LIST);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -875,7 +897,7 @@ mod tests {
         let state_dir = StateDir::from_path(long);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -901,7 +923,7 @@ mod tests {
         symlink(&home, &linked_home).unwrap();
         let state_dir = StateDir::from_path(linked_home.join(STATE_DIRECTORY));
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
@@ -920,7 +942,7 @@ mod tests {
         let instance = won(&state_dir);
         assert!(recorded(&state_dir).is_none());
         let server = instance
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
 
         let running = running(&state_dir);
@@ -944,7 +966,7 @@ mod tests {
     fn stopped_server_withdraws_its_record_and_lets_go() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
 
         drop(server);
@@ -959,7 +981,7 @@ mod tests {
     fn record_is_gone_before_the_port_closes() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
         let record = recorded(&state_dir).unwrap();
         let addr = record.url.addr();
@@ -998,7 +1020,7 @@ mod tests {
         let (fake, asked) = answer_once(reply);
         write_record(&state_dir, &fake.record(process::id()));
         let server = won(&served)
-            .serve(ANY_PORT, echo(), projects_of(&served))
+            .serve(ANY_PORT, echo(), projects_of(&served), no_status())
             .unwrap();
 
         let claim = thread::scope(|scope| {
@@ -1123,7 +1145,7 @@ mod tests {
     fn replace_serves_once_the_running_server_stops() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir))
+            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
             .unwrap();
         let running = recorded(&state_dir).unwrap();
 
@@ -1170,7 +1192,7 @@ mod tests {
             finish: Mutex::new(finishing),
         });
         let server = won(&state_dir)
-            .serve(ANY_PORT, host, projects_of(&state_dir))
+            .serve(ANY_PORT, host, projects_of(&state_dir), no_status())
             .unwrap();
         let stopped = thread::spawn(move || drop(server));
 
@@ -1218,7 +1240,12 @@ mod tests {
     fn failed_stop_keeps_the_claim_while_the_process_lives() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, Arc::new(Refusing), projects_of(&state_dir))
+            .serve(
+                ANY_PORT,
+                Arc::new(Refusing),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
 
         let stopped = stop_within(server);
@@ -1255,6 +1282,7 @@ mod tests {
             socket_limits,
             host,
             projects_of(&state_dir),
+            no_status(),
         )
         .unwrap();
 
@@ -1267,5 +1295,43 @@ mod tests {
             "{stopped:?}"
         );
         assert!(!claimed_after, "{SESSIONS_LEFT_RUNNING}");
+    }
+
+    /// A worktree git that its timeout's kill left running, once its change
+    /// has ended, keeps the stop unclean and the claim held while it lives.
+    #[cfg(unix)]
+    #[test]
+    fn git_a_timeout_left_running_keeps_the_claim() {
+        let (_temp, state_dir) = state_dir();
+        let (groups, ignoring) = ProcessGroups::ignoring_kills();
+        let projects = projects_of(&state_dir).running_apart_in(groups.clone());
+        let changing = projects.changing();
+        let server = won(&state_dir)
+            .serve(ANY_PORT, echo(), projects, no_status())
+            .unwrap();
+        let change = changing.start();
+        let mut git = process::Command::new(SLEEP);
+        git.arg(LONGER_THAN_THE_TEST);
+
+        let timed_out = run_apart(git, GIT_TIMEOUT, &groups);
+        drop(change);
+        let tracked = groups.running_within(GIT_TRACKED_WITHIN);
+        let stopped = stop_within(server);
+        let claimed_while_it_lives = Instance::try_claim(&state_dir).unwrap().is_some();
+        drop(ignoring);
+        let settled = groups.stop_within(GIT_TRACKED_WITHIN);
+
+        assert!(
+            matches!(timed_out, Err(ProcessError::Timeout(GIT_TIMEOUT))),
+            "{:?}",
+            timed_out.err()
+        );
+        assert!(
+            matches!(stopped, Err(ServeError::ChangesUnfinished)),
+            "{stopped:?}"
+        );
+        assert_eq!(tracked.len(), 1, "{NOTHING_LEFT}");
+        assert!(!claimed_while_it_lives, "{GIT_LEFT_RUNNING}");
+        assert!(settled, "{NEVER_SETTLED}");
     }
 }

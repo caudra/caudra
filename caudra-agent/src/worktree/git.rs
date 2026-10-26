@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::bounded_process::{self, Finished, ProcessError};
+use crate::bounded_process::{self, Finished, ProcessError, ProcessGroups};
 
 const GIT: &str = "git";
 const TERMINAL_PROMPT_VAR: &str = "GIT_TERMINAL_PROMPT";
@@ -113,6 +113,9 @@ const STATUS_ARGS: [&str; 5] = [
     "--ignore-submodules=none",
 ];
 const NUL_SEPARATED: &str = "-z";
+/// Stands on a line of its own before the tail of what git printed on
+/// stderr, when some before it was cut.
+const CUT_OFF: &str = "[cut off]";
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -129,6 +132,8 @@ pub enum GitError {
     },
     #[error("git {command} printed output that is not UTF-8")]
     Output { command: &'static str },
+    #[error("git {command} printed more output than is kept")]
+    CutOff { command: &'static str },
     #[error("a branch name cannot start with '-': {0}")]
     OptionLikeBranch(String),
     #[error("{0} names no commit")]
@@ -168,6 +173,29 @@ impl GitError {
             Self::NotACommit(revision) => revision == HEAD,
             _ => false,
         }
+    }
+
+    /// Whether git never started because its process groups were stopped.
+    pub fn is_stopped(&self) -> bool {
+        matches!(
+            self,
+            Self::Run {
+                source: ProcessError::Stopped,
+                ..
+            }
+        )
+    }
+
+    /// Whether git never started because too many commands its process
+    /// groups ran were still starting, running or left behind.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Run {
+                source: ProcessError::Busy,
+                ..
+            }
+        )
     }
 }
 
@@ -214,11 +242,27 @@ pub mod recording {
 #[derive(Debug, Clone, Copy)]
 pub struct Git<'a> {
     dir: &'a Path,
+    /// Runs each command in a process group of its own, tracked there.
+    apart: Option<&'a ProcessGroups>,
 }
 
 impl<'a> Git<'a> {
     pub fn new(dir: &'a Path) -> Self {
-        Self { dir }
+        Self { dir, apart: None }
+    }
+
+    /// Git in `dir`, each command run as [`bounded_process::run_apart`]
+    /// runs it, tracked in `groups`.
+    pub fn apart(dir: &'a Path, groups: Option<&'a ProcessGroups>) -> Self {
+        Self { dir, apart: groups }
+    }
+
+    /// Git in `dir`, run as this one is.
+    pub fn at<'b>(&self, dir: &'b Path) -> Git<'b>
+    where
+        'a: 'b,
+    {
+        Git::apart(dir, self.apart)
     }
 
     /// Whether the checkout has changes another checkout would not see:
@@ -423,7 +467,7 @@ impl<'a> Git<'a> {
         if !finished.status.success() {
             return Err(failure(command, &finished));
         }
-        text(command, finished.stdout)
+        text(command, finished)
     }
 
     /// Stdout of a check that exits 1 to say no.
@@ -434,7 +478,7 @@ impl<'a> Git<'a> {
     ) -> Result<Option<String>, GitError> {
         let finished = self.run(command, args, QUERY_TIMEOUT)?;
         match finished.status.code() {
-            Some(0) => text(command, finished.stdout).map(Some),
+            Some(0) => text(command, finished).map(Some),
             Some(MISSING_EXIT_CODE) => Ok(None),
             _ => Err(failure(command, &finished)),
         }
@@ -454,7 +498,11 @@ impl<'a> Git<'a> {
             .args(args)
             .env(TERMINAL_PROMPT_VAR, PROMPT_DISABLED);
         untranslated(&mut git);
-        bounded_process::run(&mut git, timeout).map_err(|source| GitError::Run { command, source })
+        match self.apart {
+            Some(groups) => bounded_process::run_apart(git, timeout, groups),
+            None => bounded_process::run(&mut git, timeout),
+        }
+        .map_err(|source| GitError::Run { command, source })
     }
 }
 
@@ -471,11 +519,27 @@ fn untranslated(git: &mut Command) {
     }
 }
 
+/// A command that failed, with the tail of what it printed on stderr, where
+/// the line git dies with is, and a line of its own before it when more than
+/// whitespace was cut.
 fn failure(command: &'static str, finished: &Finished) -> GitError {
-    GitError::Failed {
-        command,
-        stderr: String::from_utf8_lossy(finished.stderr.trim_ascii()).into_owned(),
-    }
+    let tail = &finished.stderr_tail;
+    let cut_before = finished.stderr_truncated || said_bytes(&finished.stderr) > said_bytes(tail);
+    let said = String::from_utf8_lossy(tail.trim_ascii());
+    let stderr = if cut_before {
+        format!("{CUT_OFF}\n{said}")
+    } else {
+        said.into_owned()
+    };
+    GitError::Failed { command, stderr }
+}
+
+/// The bytes of `output` that are not whitespace.
+fn said_bytes(output: &[u8]) -> usize {
+    output
+        .iter()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count()
 }
 
 /// A `check-ref-format --branch` that failed because of the name.
@@ -526,9 +590,12 @@ impl Diagnostic {
         }
     }
 
+    /// Whether a line of `stderr` is this one, after any whitespace before
+    /// it, such as a return or a space a hook left on the line git ends.
     fn is_in(&self, stderr: &str) -> bool {
         stderr.lines().any(|line| {
-            line.strip_prefix(self.opens)
+            line.trim_ascii_start()
+                .strip_prefix(self.opens)
                 .and_then(|rest| rest.strip_suffix(self.closes))
                 .is_some_and(|between| match self.between {
                     Between::Anything => true,
@@ -539,8 +606,14 @@ impl Diagnostic {
     }
 }
 
-fn text(command: &'static str, stdout: Vec<u8>) -> Result<String, GitError> {
-    String::from_utf8(stdout)
+/// The output of a command whose output is read, which must be whole.
+/// Output a process the command left running held open still is: the
+/// command wrote all its own before it exited.
+fn text(command: &'static str, finished: Finished) -> Result<String, GitError> {
+    if finished.stdout_truncated {
+        return Err(GitError::CutOff { command });
+    }
+    String::from_utf8(finished.stdout)
         .map(|text| text.trim_end().to_owned())
         .map_err(|_| GitError::Output { command })
 }
@@ -628,7 +701,7 @@ mod tests {
     use std::fs::Permissions;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
     #[cfg(unix)]
     use std::time::Duration;
 
@@ -642,9 +715,17 @@ mod tests {
         ALL_VAR, Between, LANGUAGE_VAR, MESSAGES_VAR, OVERRIDDEN_CATEGORIES, UNTRANSLATED,
         WORKTREE_REFUSALS, bounded_process,
     };
-    use super::{GIT, Git, GitError, HOLDS_CONTROL, invalid_branch, refusal};
+    use super::{
+        CUT_OFF, Finished, GIT, Git, GitError, HOLDS_CONTROL, failure, invalid_branch, refusal,
+        text,
+    };
+    use crate::bounded_process::{OUTPUT_LIMIT, STDERR_TAIL, stderr_tail_of};
 
     const BRANCH: &str = "feature/login";
+    const STATUS: &str = "status";
+    const PARTIAL: &[u8] = b"partial";
+    const ALREADY_EXISTS: &str = "fatal: '/work/app.worktrees/login' already exists";
+    const BRANCH_EXISTS: &str = "fatal: a branch named 'b' already exists";
     const STASH_MESSAGE: &str = "caudra: carry";
     const RENAMED: &str = "renamed.txt";
     const ODD_NAME: &str = " notes ü.txt";
@@ -1148,5 +1229,119 @@ mod tests {
         let repository = Repository::new();
 
         assert_eq!(repository.git().stash_push(STASH_MESSAGE).unwrap(), None);
+    }
+
+    /// Output that was cut off is not read as if whole, and an error that
+    /// shows what git said marks it as cut off.
+    #[test]
+    fn output_cut_off_is_not_read_and_its_error_says_so() {
+        let finished = Finished {
+            status: ExitStatus::default(),
+            stdout: PARTIAL.to_vec(),
+            stderr: PARTIAL.to_vec(),
+            stdout_truncated: true,
+            stderr_truncated: true,
+            stderr_tail: PARTIAL.to_vec(),
+            output_held_open: false,
+        };
+
+        let failed = failure(STATUS, &finished);
+        let read = text(STATUS, finished);
+
+        assert!(matches!(read, Err(GitError::CutOff { .. })), "{read:?}");
+        assert!(
+            matches!(&failed, GitError::Failed { stderr, .. } if stderr.starts_with(CUT_OFF)),
+            "{failed}"
+        );
+    }
+
+    /// Output a process git left running held open once git exited is read
+    /// as git's whole output.
+    #[test]
+    fn output_held_open_past_the_exit_is_read_whole() {
+        let finished = Finished {
+            status: ExitStatus::default(),
+            stdout: PARTIAL.to_vec(),
+            stderr: Vec::new(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stderr_tail: Vec::new(),
+            output_held_open: true,
+        };
+
+        assert_eq!(text(STATUS, finished).unwrap().as_bytes(), PARTIAL);
+    }
+
+    /// A failure keeps the tail of what git printed, where it says why, with
+    /// a line of its own before it where some was cut, so the refusal is
+    /// still told, even once git printed past the output limit.
+    #[test_case(STDERR_TAIL ; "chatter_before_it_cut")]
+    #[test_case(OUTPUT_LIMIT ; "past_the_output_limit")]
+    fn a_refusal_cut_short_is_still_a_refusal(chatter: usize) {
+        let mut printed = vec![b'x'; chatter];
+        printed.push(b'\n');
+        printed.extend_from_slice(ALREADY_EXISTS.as_bytes());
+        let finished = Finished {
+            status: ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: printed[..printed.len().min(OUTPUT_LIMIT)].to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: printed.len() > OUTPUT_LIMIT,
+            stderr_tail: printed[printed.len() - STDERR_TAIL..].to_vec(),
+            output_held_open: false,
+        };
+
+        let refused = refusal(failure(STATUS, &finished));
+
+        let GitError::Refused { stderr, .. } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(stderr.lines().next(), Some(CUT_OFF), "{stderr}");
+        assert_eq!(stderr.lines().last(), Some(ALREADY_EXISTS), "{stderr}");
+        assert!(stderr.len() <= CUT_OFF.len() + 1 + STDERR_TAIL);
+    }
+
+    /// A refusal git says once chatter has filled the tail, the line break
+    /// that ends the chatter written on its own, is still a conflict.
+    #[test]
+    fn a_refusal_after_a_line_break_written_alone_is_still_a_conflict() {
+        let chatter = vec![b'x'; STDERR_TAIL];
+        let said = format!("{ALREADY_EXISTS}\n");
+        let reads: [&[u8]; 3] = [&chatter, b"\n", said.as_bytes()];
+        let finished = Finished {
+            status: ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: reads.concat(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stderr_tail: stderr_tail_of(&reads),
+            output_held_open: false,
+        };
+
+        let refused = refusal(failure(STATUS, &finished));
+
+        assert!(refused.is_conflict(), "{refused:?}");
+    }
+
+    /// A refusal that whitespace written before it, on the same line, sets
+    /// apart from where the line starts is still a conflict.
+    #[test_case(&[b"x\n", b"\n\r"] ; "after_a_return")]
+    #[test_case(&[b"x\n", b" "] ; "after_a_space")]
+    fn a_refusal_with_whitespace_before_it_is_still_a_conflict(before: &[&[u8]]) {
+        let said = format!("{BRANCH_EXISTS}\n");
+        let reads = [before, &[said.as_bytes()]].concat();
+        let finished = Finished {
+            status: ExitStatus::default(),
+            stdout: Vec::new(),
+            stderr: reads.concat(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            stderr_tail: stderr_tail_of(&reads),
+            output_held_open: false,
+        };
+
+        let refused = refusal(failure(STATUS, &finished));
+
+        assert!(refused.is_conflict(), "{refused:?}");
     }
 }

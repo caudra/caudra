@@ -484,6 +484,7 @@ impl TestServer {
             stop_within: STOP_WITHIN,
             incarnation: Incarnation::default(),
             drained: None,
+            activity: None,
         };
         Self {
             server: Connected { server, outbound },

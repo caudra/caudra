@@ -1,0 +1,175 @@
+import { expect, test } from "bun:test"
+
+import { RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, STATUS_PATH, type SessionStatus } from "@/status/stream"
+import { createAppStore, STATUS_RETRY_FIRST_MS, STATUS_RETRY_MAX_MS, UNAUTHORIZED } from "@/store"
+
+const SERVER_BUSY = 503
+const BUSY_REASON = "too many session status streams are open"
+/** Enough turns of the event loop for a read to reach the store. */
+const TURNS = 50
+const NOT_REACHED = "the store never got there"
+
+const status = (session: string, state: SessionStatus["state"], holder: SessionStatus["holder"] = "server") => ({
+  session,
+  state,
+  subagents: [],
+  more: 0,
+  holder,
+})
+
+function frame(name: string, data: unknown): string {
+  return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+}
+
+/** A response whose body the test writes. */
+function stream() {
+  const encoder = new TextEncoder()
+  let controller!: ReadableStreamDefaultController<Uint8Array>
+  const body = new ReadableStream<Uint8Array>({
+    start: (opened) => {
+      controller = opened
+    },
+  })
+  return {
+    response: new Response(body),
+    send: (text: string) => controller.enqueue(encoder.encode(text)),
+    end: () => controller.close(),
+  }
+}
+
+/** A store whose status stream answers each request with the next of
+ * `answers`, and whose timers wait for the test to run them. */
+function statusStore(answers: (() => Promise<Response>)[]) {
+  const timers: { ms: number; run: () => void }[] = []
+  const store = createAppStore({
+    fetch: (async (path: string) => {
+      expect(path).toBe(STATUS_PATH)
+      const answer = answers.shift()
+      if (answer === undefined) {
+        return new Promise(() => undefined)
+      }
+      return answer()
+    }) as typeof globalThis.fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: (run, ms) => {
+      timers.push({ ms, run })
+      return () => undefined
+    },
+  })
+  return { store, timers }
+}
+
+const turn = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+async function until(reached: () => boolean) {
+  for (let turns = 0; turns < TURNS && !reached(); turns++) {
+    await turn()
+  }
+  expect(reached(), NOT_REACHED).toBe(true)
+}
+
+/** Lets every read the store started settle. */
+async function settled() {
+  for (let turns = 0; turns < TURNS; turns++) {
+    await turn()
+  }
+}
+
+test("a reconnect's snapshot replaces what was heard before the stream dropped", async () => {
+  const first = stream()
+  const second = stream()
+  const { store, timers } = statusStore([async () => first.response, async () => second.response])
+  store.getState().followStatus()
+  first.send(frame(SNAPSHOT_EVENT, [status("s1", "working"), status("s2", { blocked: "permission" })]))
+  first.send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => store.getState().statuses.s1?.state === "idle")
+
+  first.end()
+  await until(() => timers.length === 1)
+  expect(store.getState().statusLive).toBe(false)
+  timers[0]!.run()
+  second.send(frame(SNAPSHOT_EVENT, [status("s2", "idle", "terminal")]))
+  await until(() => store.getState().statusLive)
+
+  expect(store.getState().statuses).toEqual({ s2: status("s2", "idle", "terminal") })
+})
+
+test("a stream the server renews opens again at once and stays live until the next snapshot", async () => {
+  const first = stream()
+  const second = stream()
+  const answers = [async () => first.response, async () => second.response]
+  const { store, timers } = statusStore(answers)
+  store.getState().followStatus()
+  first.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
+  await until(() => store.getState().statusLive)
+
+  first.send(frame(RENEW_EVENT, {}))
+  first.end()
+  await until(() => answers.length === 0)
+  const meanwhile = store.getState()
+  second.send(frame(SNAPSHOT_EVENT, [status("s2", "idle")]))
+  await until(() => Object.hasOwn(store.getState().statuses, "s2"))
+
+  expect(timers).toEqual([])
+  expect(meanwhile.statusLive).toBe(true)
+  expect(meanwhile.statuses).toEqual({ s1: status("s1", "working") })
+  expect(store.getState().statuses).toEqual({ s2: status("s2", "idle") })
+})
+
+test("a session open nowhere drops out", async () => {
+  const opened = stream()
+  const { store } = statusStore([async () => opened.response])
+  store.getState().followStatus()
+  opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
+  await until(() => store.getState().statusLive)
+
+  opened.send(frame(STATUS_EVENT, status("s1", null, null)))
+
+  await until(() => !Object.hasOwn(store.getState().statuses, "s1"))
+})
+
+test("reconnects back off to a cap, and start over once a stream opens", async () => {
+  const opened = stream()
+  const refusals = Array.from({ length: 6 }, () => async () => new Response(BUSY_REASON, { status: SERVER_BUSY }))
+  const { store, timers } = statusStore([...refusals, async () => opened.response])
+  store.getState().followStatus()
+
+  for (let attempt = 1; attempt <= refusals.length; attempt++) {
+    await until(() => timers.length === attempt)
+    timers.at(-1)!.run()
+  }
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().statusLive)
+  opened.end()
+  await until(() => timers.length === refusals.length + 1)
+
+  expect(timers.map((timer) => timer.ms)).toEqual([
+    STATUS_RETRY_FIRST_MS,
+    STATUS_RETRY_FIRST_MS * 2,
+    STATUS_RETRY_FIRST_MS * 4,
+    STATUS_RETRY_FIRST_MS * 8,
+    STATUS_RETRY_MAX_MS,
+    STATUS_RETRY_MAX_MS,
+    STATUS_RETRY_FIRST_MS,
+  ])
+})
+
+test("a signed-out browser stops asking", async () => {
+  let asked = false
+  const { store, timers } = statusStore([
+    async () => {
+      asked = true
+      return new Response(null, { status: UNAUTHORIZED })
+    },
+  ])
+
+  store.getState().followStatus()
+  await until(() => asked)
+  await settled()
+
+  expect(timers).toEqual([])
+})

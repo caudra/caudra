@@ -932,6 +932,7 @@ dependencies = [
  "caudra-otel",
  "caudra-providers",
  "caudra-storage",
+ "caudra-terminal-host",
  "caudra-workspace",
  "color-eyre",
  "flume",
@@ -1375,6 +1376,7 @@ dependencies = [
  "base64 0.23.1",
  "caudra-agent",
  "caudra-storage",
+ "caudra-terminal-host",
  "futures-lite",
  "futures-util",
  "getrandom 0.4.3",
@@ -1439,6 +1441,7 @@ version = "0.2.0-preview.12"
 dependencies = [
  "base64 0.23.1",
  "flume",
+ "libc",
  "serde",
  "serde_json",
  "shell-words",
@@ -1447,6 +1450,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "wait-timeout",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

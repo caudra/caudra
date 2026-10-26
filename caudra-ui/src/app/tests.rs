@@ -6532,7 +6532,7 @@ fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
     assert!(app.state.session.messages().is_empty());
 }
 
-fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
+pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
     let workspace = remote_workspace_session();
     let binding = StoredWorkspaceBinding::new_with_cursor(
         workspace.binding().clone(),

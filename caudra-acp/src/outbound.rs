@@ -13,6 +13,7 @@ use agent_client_protocol_schema::v1::{
     SessionNotification, SessionUpdate, StopReason,
 };
 use caudra_agent::headless::SavedRun;
+use caudra_terminal_host::status::BlockKind;
 #[cfg(test)]
 use flume::Receiver;
 use flume::Sender;
@@ -27,6 +28,7 @@ pub(crate) use self::child_states::KEPT_CHILDREN;
 pub(crate) use self::queue::{Frame, Frames, Written};
 use self::queue::{Queue, Reserved};
 use self::run_buffer::RunBuffer;
+use crate::activity::{Activity, ActivitySink, session_state};
 use crate::locked;
 use crate::turn::{CancelSignal, OwedPrompt};
 
@@ -251,9 +253,31 @@ struct Audience {
     /// What the connections were told of the session itself, such as its
     /// name, for those attaching later. `None` where none does.
     info: Option<(SessionId, SessionInfoUpdate)>,
+    /// `None` where nobody is told what the session does.
+    activity: Option<Activity>,
+}
+
+impl Rendering {
+    fn block(self) -> BlockKind {
+        match self {
+            Self::Permission => BlockKind::Permission,
+            Self::Form | Self::Url | Self::QuestionAsPermission => BlockKind::Question,
+        }
+    }
 }
 
 impl Audience {
+    fn tell_activity(&mut self) {
+        let Some(activity) = self.activity.as_mut() else {
+            return;
+        };
+        let waiting = self.asks.values().filter_map(|ask| match ask {
+            Ask::Open { rendering, .. } => Some(rendering.block()),
+            Ask::Answered => None,
+        });
+        activity.tell(session_state(waiting, self.turn.is_some()));
+    }
+
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
         if let Some(turn) = self.turn.as_ref().filter(|turn| turn.prompter != id) {
             queue.push(&turn.started, false);
@@ -467,6 +491,38 @@ impl Outbound {
             .iter()
             .map(|(&id, member)| (id, Member::new(member.queue.clone(), member.asks.clone())))
             .collect()
+    }
+
+    /// Tells `sink` what session `sid` does from now on, each time it changes.
+    pub(crate) fn report_activity(&self, sid: &SessionId, sink: ActivitySink) {
+        let mut audience = locked(&self.0);
+        audience.activity = Some(Activity::new(sid.clone(), sink));
+        audience.tell_activity();
+    }
+
+    /// Tells the sink the session ended and lets it go, under the lock every
+    /// report takes, so nothing still on its way reports after the end.
+    pub(crate) fn end_activity(&self) {
+        let mut audience = locked(&self.0);
+        if let Some(activity) = audience.activity.take() {
+            activity.end();
+        }
+    }
+
+    pub(crate) fn subagent_started(&self, subagent: &str, name: &str) {
+        let mut audience = locked(&self.0);
+        if let Some(activity) = audience.activity.as_mut() {
+            activity.subagent_started(subagent, name);
+            audience.tell_activity();
+        }
+    }
+
+    pub(crate) fn subagent_ended(&self, subagent: &str) {
+        let mut audience = locked(&self.0);
+        if let Some(activity) = audience.activity.as_mut() {
+            activity.subagent_ended(subagent);
+            audience.tell_activity();
+        }
     }
 
     pub(crate) fn attached(&self, connection: ConnectionId) -> bool {
@@ -709,6 +765,7 @@ impl Outbound {
             Some(Ask::Open { sent_to, .. }) => Some(sent_to),
             _ => None,
         };
+        audience.tell_activity();
         audience.deliver(&line, false, |connection, _| {
             asked
                 .as_ref()
@@ -814,6 +871,7 @@ impl Outbound {
             prompt_id: prompt_id.to_owned(),
             started,
         });
+        audience.tell_activity();
     }
 
     /// Closes the open turn, telling every connection but the prompter's how
@@ -823,6 +881,7 @@ impl Outbound {
         let Some(turn) = audience.turn.take() else {
             return;
         };
+        audience.tell_activity();
         let outcome = match end {
             Ok(stop) => TurnOutcome::StopReason(*stop),
             Err(error) => TurnOutcome::Error(error),
@@ -889,6 +948,8 @@ impl Outbound {
             },
         );
         owed.asks.insert(id, kind);
+        drop(owed);
+        audience.tell_activity();
         Some(id)
     }
 
@@ -921,6 +982,7 @@ impl Outbound {
                 connection != by && sent_to.contains(&connection)
             });
         }
+        audience.tell_activity();
         Answer::First(kind)
     }
 
@@ -929,7 +991,9 @@ impl Outbound {
     pub(crate) fn forget(&self, pending: &PendingState, id: i64) {
         let mut owed = locked(pending);
         owed.asks.remove(&id);
-        locked(&self.0).asks.remove(&id);
+        let mut audience = locked(&self.0);
+        audience.asks.remove(&id);
+        audience.tell_activity();
     }
 }
 
@@ -1014,11 +1078,15 @@ mod tests {
     use test_case::test_case;
 
     use super::child_states::{KEPT_CHILD_BYTES, KEPT_CHILDREN};
+    use caudra_terminal_host::status::PaneState;
+
     use super::run_buffer::RUN_BUFFER_BYTES;
     use super::*;
+    use crate::activity::{ActivityChange, SessionActivity};
     use crate::translate;
 
     const SESSION: &str = "session";
+    const PROMPT_ID: &str = "prompt";
     const ENDED: &str = "ended-subagent";
     const WORKING: &str = "working-subagent";
     const CHILD_NOTICE: &str = "_child";
@@ -1573,6 +1641,129 @@ mod tests {
             "updatedAt": UPDATED_AT,
         });
         assert_eq!(told, [json!({"sessionId": SESSION, "update": update})]);
+    }
+
+    fn watched(session: &Outbound) -> Arc<Mutex<Vec<SessionActivity>>> {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&told);
+        session.report_activity(
+            &sid(),
+            Arc::new(move |change| {
+                if let ActivityChange::Doing(activity) = change {
+                    locked(&sink).push(activity);
+                }
+            }),
+        );
+        told
+    }
+
+    fn states(told: &Mutex<Vec<SessionActivity>>) -> Vec<PaneState> {
+        locked(told).iter().map(|activity| activity.state).collect()
+    }
+
+    fn prompted(connection: ConnectionId) -> Caller {
+        Caller {
+            connection,
+            request: RequestId::Number(1),
+        }
+    }
+
+    #[test]
+    fn a_turn_and_its_permission_request_are_told_as_they_change() {
+        let (opener, session, _frames) = opened();
+        let told = watched(&session);
+        let pending = PendingState::default();
+
+        session.turn_started(&sid(), &prompted(opener), PROMPT_ID);
+        session.session_update(&sid(), chunk(LIVE));
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            session.answer(&pending, id, opener),
+            Answer::First(_)
+        ));
+        session.turn_ended(&Ok(StopReason::EndTurn));
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Working,
+                PaneState::Blocked(Some(BlockKind::Permission)),
+                PaneState::Working,
+                PaneState::Idle,
+            ]
+        );
+        assert!(
+            locked(&told)
+                .iter()
+                .all(|activity| activity.session == SESSION)
+        );
+    }
+
+    #[test]
+    fn a_question_blocks_until_it_is_withdrawn() {
+        let (_, opener, _frames) = connection(&FORMS);
+        let session = opener.session();
+        let told = watched(&session);
+        let pending = PendingState::default();
+
+        let id = session
+            .ask(
+                &pending,
+                AskKind::Elicitation,
+                Rendering::Form,
+                request(),
+                None,
+            )
+            .unwrap();
+        session.forget(&pending, id);
+
+        assert_eq!(
+            states(&told),
+            [
+                PaneState::Idle,
+                PaneState::Blocked(Some(BlockKind::Question)),
+                PaneState::Idle,
+            ]
+        );
+    }
+
+    #[test]
+    fn subagents_are_told_as_they_start_and_end() {
+        let (_, session, _frames) = opened();
+        let told = watched(&session);
+
+        session.subagent_started(WORKING, WORKING_SESSION);
+        session.subagent_started(WORKING, WORKING_SESSION);
+        session.subagent_ended(ENDED);
+        session.subagent_ended(WORKING);
+
+        let subagents: Vec<Vec<String>> = locked(&told)
+            .iter()
+            .map(|activity| {
+                activity
+                    .subagents
+                    .iter()
+                    .map(|subagent| format!("{}:{}", subagent.id, subagent.name))
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            subagents,
+            [
+                Vec::new(),
+                vec![format!("{WORKING}:{WORKING_SESSION}")],
+                Vec::new()
+            ]
+        );
     }
 
     /// A connection cut off at its budget is asked nothing more: a question

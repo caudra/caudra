@@ -1,3 +1,4 @@
+mod activity;
 mod asks;
 mod auth;
 mod catalog;
@@ -52,6 +53,7 @@ use flume::Sender;
 #[cfg(test)]
 use lifecycle::{StartHook, ThreadHook};
 
+pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;

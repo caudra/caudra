@@ -1,12 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::Path;
 use std::time::Instant;
 
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::peers::{
     AssignedWork, ChannelPage, ChannelSummary, HistoryVersion, MAX_HISTORY_PAGE, ManagedWork,
-    PeerDecision, PeerDecisionResult, PeerDescriptor, PeerReviewToken, PeerSession, PeerSummary,
-    PolicyHold, SkippedWork, WorkAction, WorkGroup, handle_address, literal,
+    PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost, PeerReviewToken, PeerSession,
+    PeerStatus, PeerSummary, PolicyHold, SkippedWork, WorkAction, WorkGroup, bound_label,
+    handle_address, literal,
 };
 use caudra_automation::event::StartedBy;
 use caudra_config::{Feature, InboundPolicy};
@@ -369,6 +371,23 @@ fn peer_eligible(app: &App) -> bool {
         && app.sandbox_live.name.is_none()
 }
 
+/// Whether the session lists what it does, by its own workspace binding. One
+/// on a remote workspace lists nothing, but one bound to a sandbox does: its
+/// TUI runs here, and only this user's own processes read the list. A
+/// session with no remote binding lists unless its TUI works on a remote
+/// workspace.
+fn lists_status(app: &App) -> bool {
+    match app
+        .state
+        .session
+        .workspace_binding()
+        .filter(|binding| !binding.is_local())
+    {
+        Some(binding) => binding.sandbox_record().is_some(),
+        None => app.workspace_session.is_none(),
+    }
+}
+
 fn peer_blocked(app: &App) -> bool {
     app.automatic_wakes_suppressed
         || app.cancelling_run.is_some()
@@ -471,9 +490,11 @@ impl SessionRuntime {
     }
 
     fn peer_descriptor(&self, inbound: InboundPolicy) -> PeerDescriptor {
+        let mut name = self.app.state.session.title.clone();
+        bound_label(&mut name);
         PeerDescriptor {
             session_id: self.id(),
-            name: self.app.state.session.title.clone(),
+            name,
             cwd: self.app.state.session.cwd.clone().into(),
             mode: self.app.execution_agent_mode(),
             permission_mode: self.app.permissions.mode(),
@@ -611,6 +632,36 @@ impl SessionRuntime {
             .push(DisplayMessage::new(DisplayRole::Notice, text));
     }
 
+    /// Tells the other processes of this user what the session does, under
+    /// its current id: a new id lists anew, so a session left behind is no
+    /// longer listed.
+    fn report_presence(&mut self, host: &PeerHost) {
+        if !lists_status(&self.app) {
+            self.presence = None;
+            return;
+        }
+        let id = self.id();
+        if self
+            .presence
+            .as_ref()
+            .is_none_or(|presence| presence.session_id() != id)
+        {
+            self.presence = None;
+            self.presence = host
+                .show(id)
+                .inspect_err(|error| warn!(%error, session = %id, "session not listed"))
+                .ok();
+        }
+        if self.presence.is_none() {
+            return;
+        }
+        let status = PeerStatus::new(self.pane_status().state, self.app.running_subagents());
+        if let Some(presence) = &mut self.presence {
+            let session = &self.app.state.session;
+            presence.report(&session.title, Path::new(&session.cwd), status);
+        }
+    }
+
     /// Warns, once registered, when this session's inbound policy keeps it
     /// from some work of the consumer groups its launch joined.
     pub(super) fn warn_joined_groups(&mut self) {
@@ -625,6 +676,15 @@ impl SessionRuntime {
 }
 
 impl EventLoop<'_> {
+    pub(super) fn report_presences(&mut self) {
+        let Some(host) = self.ctx.status_host.clone() else {
+            return;
+        };
+        for runtime in &mut self.sessions {
+            runtime.report_presence(&host);
+        }
+    }
+
     pub(super) fn sync_peers(&mut self) -> Dirty {
         if self.ctx.peer_host.is_none() {
             return Dirty::NO;
@@ -1190,6 +1250,7 @@ fn subscriptions_summary(topics: &[String], broadcasts: bool) -> String {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use caudra_config::{Feature, FeatureFlags, InboundPolicy, sandbox::SandboxName};
@@ -1204,14 +1265,19 @@ mod tests {
         LOAD_STOPPED, Load, MEMBER_MARK, MEMBERS_LEGEND, MISSING_GROUPS, NO_GROUPS, NO_OWNED_WORK,
         NO_TOPICS, NON_MEMBER_MARK, OWNED_WORK, RETRY_REPEATS, SKIPPED_COHORT, SKIPPED_SCRIPTS,
         SKIPS, SubscriptionRequest, TOPICS_LABEL, WORK_INDENT, ensure_load, groups_overview,
-        joined_notice, managed_line, peer_blocked, peer_eligible, poll_due, poll_load,
-        subscription_request, subscriptions_summary,
+        joined_notice, lists_status, managed_line, peer_blocked, peer_eligible, poll_due,
+        poll_load, subscription_request, subscriptions_summary,
     };
-    use crate::app::{App, tests::test_app};
+    use crate::AppSession;
+    use crate::app::App;
+    use crate::app::tests::{remote_binding, test_app};
     use crate::components::peer_manager::{HISTORY_POLL, SubscriptionChange};
     use crate::components::{ExitRequest, Status};
 
     const ERROR: &str = "The model request failed";
+    const MODEL: &str = "test";
+    const CWD: &str = ".";
+    const SANDBOX: &str = "test";
     const GENERATION: u64 = 7;
     const SUBSCRIBED: &str = "ci.*";
     const ADDED: &str = "deploy.**";
@@ -1362,6 +1428,28 @@ mod tests {
                 _task: smol::spawn(pending()),
             }),
         )
+    }
+
+    #[test_case(None, false, true; "local")]
+    #[test_case(Some(false), false, false; "remote_workspace")]
+    #[test_case(Some(true), true, true; "sandboxed")]
+    #[test_case(Some(false), true, false; "remote_workspace_in_a_sandboxed_tui")]
+    #[test_case(Some(true), false, true; "bound_to_a_sandbox_the_tui_left")]
+    fn only_sessions_on_a_remote_workspace_list_nothing(
+        binding: Option<bool>,
+        sandboxed: bool,
+        expected: bool,
+    ) {
+        let mut app = test_app();
+        if let Some(sandbox) = binding {
+            app.state.session = Arc::new(AppSession::new_with_workspace(
+                MODEL,
+                CWD,
+                remote_binding(sandbox),
+            ));
+        }
+        app.sandbox_live.name = sandboxed.then(|| SandboxName::parse(SANDBOX).unwrap());
+        assert_eq!(lists_status(&app), expected);
     }
 
     #[test_case(false, false, false; "disabled_local")]

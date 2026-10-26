@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_acp::{AcpHost, Activity, IdleClose as HostClose};
+use caudra_acp::{AcpHost, Activity, ActivityChange, ActivitySink, IdleClose as HostClose};
+use caudra_agent::peers;
 use caudra_agent::worktree::Backend;
 use caudra_serve::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, CLOSING_WITHIN, Claim, Holders, HostClaim,
-    HostSessions, IdleClose, Instance, Projects, READY_LINE, RUNNING_LINE, Running, STOPPED_LINE,
-    ServeError, Server, VERSION, pid_line, print_line, sessions_may_run,
+    AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, CLOSING_WITHIN,
+    Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession, Projects,
+    READY_LINE, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, StatusFeed,
+    TerminalSessions, VERSION, pid_line, print_line, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -71,6 +73,13 @@ impl HostSessions for SharedHost {
         (!self.stopping()).then_some(open)
     }
 
+    fn stopping(&self, sessions: &[CaudraId]) -> Vec<CaudraId> {
+        let Some(asked) = self.host().as_ref().map(|host| host.activity(sessions)) else {
+            return Vec::new();
+        };
+        still_stopping(smol::block_on(asked).unwrap_or_default())
+    }
+
     /// Claims through the host without holding it, as the asking does.
     fn claim(&self, root: &Path) -> Option<HostClaim> {
         if self.stopping() {
@@ -92,6 +101,13 @@ impl HostSessions for SharedHost {
             )
         }))
     }
+}
+
+/// The sessions the host said are closed but not stopped yet.
+fn still_stopping(said: Vec<(CaudraId, Activity)>) -> Vec<CaudraId> {
+    said.into_iter()
+        .filter_map(|(session, doing)| (doing == Activity::Stopping).then_some(session))
+        .collect()
 }
 
 /// What the host answers about its closes of `asked` within `within`, an
@@ -171,6 +187,57 @@ impl AcpConnector for SharedHost {
     }
 }
 
+/// The sessions the TUIs of this user list through their peer hosts, with
+/// what each does.
+struct PeerTerminals;
+
+impl TerminalSessions for PeerTerminals {
+    fn listed(&self) -> Vec<ListedSession> {
+        match smol::block_on(peers::list_sessions()) {
+            Ok(listed) => listed
+                .into_iter()
+                .map(|peer| ListedSession {
+                    id: peer.session_id,
+                    activity: peer.status.map(|status| {
+                        let mut activity = StatusActivity::new(status.state, status.subagents);
+                        activity.more = activity.more.saturating_add(status.more);
+                        activity
+                    }),
+                })
+                .collect(),
+            Err(error) => {
+                tracing::debug!(%error, "no terminal lists its sessions");
+                Vec::new()
+            }
+        }
+    }
+}
+
+/// Hands what each hosted session does, and that it ended, to the status
+/// stream.
+fn told_to(status: &StatusFeed) -> ActivitySink {
+    let status = status.clone();
+    Arc::new(move |change: ActivityChange| {
+        let (session, doing) = match change {
+            ActivityChange::Doing(activity) => {
+                (activity.session, Some((activity.state, activity.subagents)))
+            }
+            ActivityChange::Ended { session } => (session, None),
+        };
+        match session.parse() {
+            Ok(id) => match doing {
+                Some((state, subagents)) => {
+                    status.hosted(id, StatusActivity::new(state, subagents))
+                }
+                None => status.ended(id),
+            },
+            Err(error) => {
+                tracing::warn!(%error, session, "hosted session without a Caudra id")
+            }
+        }
+    })
+}
+
 pub fn run(
     port: u16,
     bind: IpAddr,
@@ -197,14 +264,16 @@ pub fn run(
             logging,
         },
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
-    let host = Arc::new(SharedHost::new(caudra_acp::host(params, storage.clone())));
+    let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
+    let host = Arc::new(SharedHost::new(host));
     let projects = Projects::new(
         storage,
         Backend::select(&worktrees, None),
         Arc::clone(&host) as Arc<dyn HostSessions>,
     );
 
-    let server = instance.serve(SocketAddr::new(bind, port), host, projects)?;
+    let server = instance.serve(SocketAddr::new(bind, port), host, projects, status)?;
     let login_url = server.login_url();
     served(server, login_url, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
@@ -349,7 +418,7 @@ mod tests {
             accounts: Arc::new(SignedIn),
             stored_tools: Arc::default(),
         };
-        SharedHost::new(caudra_acp::host(params, storage))
+        SharedHost::new(caudra_acp::host(params, storage, None))
     }
 
     /// From the moment the stop begins, before it takes the host, and after,
@@ -488,6 +557,19 @@ mod tests {
     /// doing, but before the wait runs out, counts as closed, though the
     /// host said it was still stopping.
     #[test]
+    fn only_sessions_the_host_says_still_stop_are_stopping() {
+        let [working, stopping, idle] = [(); 3].map(|()| CaudraId::generate());
+
+        let said = vec![
+            (working, Activity::Working),
+            (stopping, Activity::Stopping),
+            (idle, Activity::Idle),
+        ];
+
+        assert_eq!(still_stopping(said), [stopping]);
+    }
+
+    #[test]
     fn a_close_that_ends_in_the_last_of_the_wait_counts_as_closed() {
         let id = CaudraId::generate();
         let (release, released) = smol::channel::bounded::<()>(1);
@@ -603,6 +685,7 @@ mod tests {
                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
                 host,
                 projects,
+                StatusFeed::new(Arc::new(PeerTerminals)),
             )
             .unwrap();
         let Claim::Running(running) = Instance::claim(&storage, CLAIM_BUDGET).unwrap() else {
@@ -692,6 +775,8 @@ mod tests {
     #[test_case(ServeError::Io(io::Error::other(STOP_THREAD_FAILED)); "a_stop_thread_that_never_started")]
     #[test_case(ServeError::AcpStop(STOP_REFUSED.into()); "sessions_that_refused_to_stop")]
     #[test_case(ServeError::AcpStopTimedOut { deadline: STOP_DEADLINE }; "sessions_still_stopping_at_the_deadline")]
+    #[test_case(ServeError::WorkStillRunning { budget: STOP_DEADLINE }; "server_work_still_running_at_its_budget")]
+    #[test_case(ServeError::ChangesUnfinished; "a_worktree_change_left_unfinished")]
     fn every_failed_stop_keeps_the_guards_until_exit_and_the_state_after(error: ServeError) {
         let temp = TempDir::new().unwrap();
 
