@@ -6,6 +6,7 @@ mod acp_socket;
 mod assets;
 mod auth;
 mod client;
+mod devices;
 mod grouped;
 mod holder;
 mod instance;
@@ -22,7 +23,7 @@ mod terminal;
 #[cfg(test)]
 mod test_server;
 
-use std::fmt::Display;
+use std::fmt::{self, Display};
 #[cfg(unix)]
 use std::future;
 use std::io::{self, Write};
@@ -45,9 +46,11 @@ use axum::{Extension, Router};
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
+use hyper::service::Service;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
@@ -59,11 +62,13 @@ use tokio::signal::windows::{CtrlC, CtrlClose, ctrl_c, ctrl_close};
 use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
+use url::Host;
 
 use acp_socket::{SocketLimits, Sockets};
-use auth::{Auth, Secret};
+use auth::{Auth, Hosts, Secret, reachable_addresses};
+use devices::Devices;
 use holder::{PortHolder, by_holder, port_holder};
-use instance::ServerUrl;
+use instance::{SERVE_DIRECTORY, ServerUrl};
 use lifetime::Lifetime;
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
@@ -98,6 +103,13 @@ pub const READY_LINE: &str = "Caudra server ready";
 pub const RUNNING_LINE: &str = "Caudra server already running";
 pub const STOPPED_LINE: &str = "Caudra server stopped";
 pub const SIGNED_IN_LINE: &str = "A browser signed in";
+/// What `caudra serve pair` prints before a link for each address.
+pub const PAIR_LINE: &str = "Open one of these links on the other device. A link signs in one device, once, within 5 minutes:";
+pub const NO_SERVER_LINE: &str = "No Caudra server runs. Start one that other devices can reach, such as caudra serve --bind 0.0.0.0, then run caudra serve pair again.";
+pub const LOOPBACK_ONLY: &str =
+    "The Caudra server listens on loopback only, so no other device can reach it.";
+pub const NO_REACHABLE_ADDRESS: &str = "The Caudra server has no address another device can reach.";
+pub const REBIND_ADVICE: &str = "Restart it on an address other devices reach: caudra serve --replace --bind 0.0.0.0 for every address, or --bind with one address, such as a Tailscale one.";
 const PID_LINE_PREFIX: &str = "PID ";
 const THREAD_NAME: &str = "caudra-serve";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
@@ -133,6 +145,12 @@ const CONNECTION_LIFETIME: Duration = Duration::from_secs(10);
 /// Far below a default descriptor limit of 1024, so the process never runs
 /// out of descriptors and stops accepting altogether.
 const MAX_CONNECTIONS: u32 = 256;
+/// What tokio's own listeners queue: room for a burst while every slot is
+/// taken.
+const LISTEN_BACKLOG: i32 = 1024;
+/// How the sign-in line names a browser that came over the control socket.
+#[cfg(unix)]
+const CONTROL_PEER: &str = "this machine's control socket";
 pub(crate) const SERVE_LIMITS: Limits = Limits {
     lifetime: CONNECTION_LIFETIME,
     connections: MAX_CONNECTIONS,
@@ -188,6 +206,10 @@ pub enum ServeError {
     Unreachable { pid: u32, source: io::Error },
     #[error("the Caudra server (PID {pid}) answered {status}")]
     Refused { pid: u32, status: StatusCode },
+    #[error(
+        "serve.json names {addr} for the Caudra server (PID {pid}), which is no longer an address of this machine, so the server secret is not sent there; end that process and start the server again"
+    )]
+    NotThisMachine { pid: u32, addr: SocketAddr },
     #[error("serve.json names PID {recorded}, but the server that answered is PID {answered}")]
     Impostor { recorded: u32, answered: u32 },
     #[error(
@@ -235,6 +257,17 @@ pub enum ServeError {
         .path.as_os_str().len()
     )]
     SocketPathTooLong { path: PathBuf, max: usize },
+    #[error(
+        "{} is a link, or not a regular file of yours, so it is not read as the list of signed-in browsers; remove it and run caudra serve again",
+        .path.display()
+    )]
+    DevicesInTheWay { path: PathBuf },
+    #[error(
+        "{} lists the signed-in browsers but other users may read or write it (mode {mode:o}); run: chmod 600 {}",
+        .path.display(),
+        .path.display()
+    )]
+    DevicesNotPrivate { path: PathBuf, mode: u32 },
     #[error("the ACP sessions did not stop cleanly: {0}")]
     AcpStop(AcpStopError),
     #[error("the ACP sessions did not stop within {deadline:?}")]
@@ -272,6 +305,25 @@ pub fn print_line(line: impl Display) {
     }
 }
 
+/// What `caudra serve pair` says when the server it found has no address
+/// another device reaches: why, then how to restart it on one.
+pub fn no_pair_line(listens_beyond_loopback: bool) -> String {
+    let why = if listens_beyond_loopback {
+        NO_REACHABLE_ADDRESS
+    } else {
+        LOOPBACK_ONLY
+    };
+    format!("{why} {REBIND_ADVICE}")
+}
+
+/// Prints a warning the user must see on the server's terminal, not only in
+/// its log.
+pub(crate) fn print_warning(line: impl Display) {
+    if let Err(error) = writeln!(io::stderr(), "{line}") {
+        tracing::debug!(%error, "terminal output lost");
+    }
+}
+
 /// A server listening on its own runtime until SIGINT, SIGTERM, SIGHUP,
 /// `POST /api/shutdown`, or drop, which all run the same stop.
 pub struct Server {
@@ -279,6 +331,15 @@ pub struct Server {
     auth: Arc<Auth>,
     stop: CancellationToken,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
+}
+
+/// Whom a server answers besides loopback and the addresses it listens on:
+/// more names a browser may reach it under, and the origins of pages besides
+/// its own that may send it requests that change something.
+#[derive(Default)]
+pub struct Access {
+    pub allowed_hosts: Vec<Host<String>>,
+    pub allowed_origins: Vec<String>,
 }
 
 /// What the clients of one listener may hold: how long a connection lasts,
@@ -292,8 +353,9 @@ impl Server {
     /// Listens on `addr` before it returns, so a client may connect at once.
     /// With a `claim`, it also listens on the claim's socket on Unix, and
     /// then publishes both. Port 0 picks a free port. Each ACP socket is one
-    /// more client of `acp`. The session routes read `state_dir`, and the
-    /// status stream learns from `status`.
+    /// more client of `acp`. The session routes read `state_dir`, which also
+    /// keeps the signed-in devices, and the status stream learns from
+    /// `status`.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is one independent part the server is built from"
@@ -304,13 +366,14 @@ impl Server {
         claim: Option<Instance>,
         limits: Limits,
         socket_limits: SocketLimits,
+        access: Access,
         acp: Arc<dyn AcpConnector>,
         projects: Projects,
         status: StatusFeed,
     ) -> Result<Self, ServeError> {
         #[cfg(unix)]
         reap_own_children()?;
-        let listener = net::TcpListener::bind(addr).map_err(|source| match source.kind() {
+        let (listener, dual_stack) = listen(addr).map_err(|source| match source.kind() {
             io::ErrorKind::AddrInUse => ServeError::PortInUse {
                 addr,
                 holder: port_holder(addr),
@@ -318,15 +381,27 @@ impl Server {
             _ => ServeError::Bind { addr, source },
         })?;
         listener.set_nonblocking(true)?;
-        let url = ServerUrl::from(listener.local_addr()?);
+        let bound = listener.local_addr()?;
+        let url = ServerUrl::from(bound);
         #[cfg(unix)]
         let mut claim = claim;
         #[cfg(unix)]
         let control = claim.as_mut().map(Instance::listen).transpose()?;
-        let auth = Arc::new(Auth::new(Secret::generate()?));
         let stop = CancellationToken::new();
+        let devices = Devices::load(
+            &state_dir.persistent_path().join(SERVE_DIRECTORY),
+            stop.clone(),
+            Timestamp::now(),
+        )?;
+        let auth = Arc::new(Auth::new(Secret::generate()?, devices));
+        let listens_beyond_loopback = !bound.ip().is_loopback();
+        let reachable = reachable_addresses(bound.ip(), dual_stack);
+        let pair_addresses = reachable
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, bound.port()))
+            .collect();
         let stop_deadline = socket_limits.stop_deadline;
-        let sockets = Arc::new(Sockets::new(Arc::clone(&acp), socket_limits, stop.clone()));
+        let sockets = Arc::new(Sockets::new(Arc::clone(&acp), socket_limits));
         let terminals = projects.terminals();
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
@@ -337,6 +412,8 @@ impl Server {
             let _context = runtime.enter();
             let status =
                 StatusHub::start(status, Arc::clone(&acp), state_dir.clone(), stop.clone());
+            let expiring = Arc::clone(&auth);
+            tokio::spawn(async move { expiring.devices().expire_when_due(Timestamp::now).await });
             let serving = Serving {
                 web: Pool::new(TcpListener::from_std(listener)?, limits),
                 #[cfg(unix)]
@@ -370,6 +447,10 @@ impl Server {
             state_dir,
             projects,
             status,
+            hosts: Hosts::new(reachable, &access.allowed_hosts),
+            allowed_origins: access.allowed_origins,
+            pair_addresses,
+            listens_beyond_loopback,
         });
         if let Some(instance) = &serving.claim {
             instance.publish(&url, auth.secret())?;
@@ -555,6 +636,74 @@ fn sessions_stopped(
     }
 }
 
+/// Listens on `addr`, and says whether it also takes IPv4 connections for
+/// an IPv6 wildcard. It does where the system lets it, as on Linux, macOS
+/// and Windows, rather than by each system's default.
+fn listen(addr: SocketAddr) -> io::Result<(net::TcpListener, bool)> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    let dual_stack = matches!(addr, SocketAddr::V6(v6) if v6.ip().is_unspecified())
+        && socket
+            .set_only_v6(false)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "the IPv6 wildcard takes IPv6 connections only");
+            })
+            .is_ok();
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(LISTEN_BACKLOG)?;
+    Ok((socket.into(), dual_stack))
+}
+
+/// Who sent a request, as the line a sign-in prints names them.
+#[derive(Clone)]
+pub(crate) enum Peer {
+    Network(SocketAddr),
+    #[cfg(unix)]
+    ControlSocket,
+}
+
+/// An IPv4 peer of the IPv6 wildcard shows as IPv4, not in its mapped form.
+impl From<SocketAddr> for Peer {
+    fn from(addr: SocketAddr) -> Self {
+        Self::Network(SocketAddr::new(addr.ip().to_canonical(), addr.port()))
+    }
+}
+
+#[cfg(unix)]
+impl From<tokio::net::unix::SocketAddr> for Peer {
+    fn from(_: tokio::net::unix::SocketAddr) -> Self {
+        Self::ControlSocket
+    }
+}
+
+impl Display for Peer {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Network(addr) => addr.fmt(formatter),
+            #[cfg(unix)]
+            Self::ControlSocket => formatter.write_str(CONTROL_PEER),
+        }
+    }
+}
+
+/// Hands each request on a connection the [`Peer`] at its other end.
+struct WithPeer<S> {
+    service: S,
+    peer: Peer,
+}
+
+impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn call(&self, mut request: http::Request<B>) -> Self::Future {
+        request.extensions_mut().insert(self.peer.clone());
+        self.service.call(request)
+    }
+}
+
 /// The bound listeners and what their accept loops need, moved onto the
 /// server thread.
 struct Serving {
@@ -609,7 +758,7 @@ struct Pool<L> {
     limits: Limits,
 }
 
-impl<L: Listener> Pool<L> {
+impl<L: Listener<Addr: Into<Peer>>> Pool<L> {
     fn new(listener: L, limits: Limits) -> Self {
         Self {
             listener,
@@ -625,10 +774,10 @@ impl<L: Listener> Pool<L> {
         loop {
             let accepted = async {
                 let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
-                let (stream, _) = self.listener.accept().await;
-                Some((stream, slot))
+                let (stream, peer) = self.listener.accept().await;
+                Some((stream, peer.into(), slot))
             };
-            let (stream, slot) = tokio::select! {
+            let (stream, peer, slot) = tokio::select! {
                 () = stop.cancelled() => break,
                 accepted = accepted => match accepted {
                     Some(accepted) => accepted,
@@ -639,7 +788,12 @@ impl<L: Listener> Pool<L> {
             let connection = http
                 .serve_connection(
                     TokioIo::new(stream),
-                    TowerToHyperService::new(router.clone().layer(Extension(lifetime.clone()))),
+                    WithPeer {
+                        service: TowerToHyperService::new(
+                            router.clone().layer(Extension(lifetime.clone())),
+                        ),
+                        peer,
+                    },
                 )
                 .with_upgrades();
             let stop = stop.clone();
@@ -792,7 +946,7 @@ mod tests {
     use std::env;
     use std::future;
     use std::io::Write;
-    use std::net::TcpStream;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream};
     use std::sync::mpsc;
 
     #[cfg(unix)]
@@ -834,6 +988,23 @@ mod tests {
     #[cfg(unix)]
     const SUCCEEDS: &str = "true";
 
+    const NO_IPV6_SKIP: &str = "skipped: this host has no IPv6";
+    const MAPPED_PEER: &str = "[::ffff:192.0.2.7]:5000";
+    const IPV4_PEER: &str = "192.0.2.7:5000";
+    const IPV6_PEER: &str = "[2001:db8::7]:5000";
+    /// What Winsock answers for an address family the host does not have.
+    #[cfg(windows)]
+    const ADDRESS_FAMILY_UNSUPPORTED: i32 = 10047;
+    #[cfg(unix)]
+    const ADDRESS_FAMILY_UNSUPPORTED: i32 = libc::EAFNOSUPPORT;
+
+    /// Whether IPv6 is off on this host: unsupported, or with no address to
+    /// bind.
+    fn no_ipv6(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::AddrNotAvailable
+            || error.raw_os_error() == Some(ADDRESS_FAMILY_UNSUPPORTED)
+    }
+
     enum Holder {
         UnfinishedHead,
         UnfinishedBody,
@@ -851,6 +1022,42 @@ mod tests {
             }
         }
         stream
+    }
+
+    #[test_case(Ipv6Addr::UNSPECIFIED.into(), true ; "ipv6_wildcard")]
+    #[test_case(Ipv4Addr::UNSPECIFIED.into(), false ; "ipv4_wildcard")]
+    #[test_case(Ipv6Addr::LOCALHOST.into(), false ; "ipv6_loopback")]
+    fn only_the_ipv6_wildcard_takes_both_families(ip: IpAddr, dual_stack: bool) {
+        let (listener, listened) = match listen(SocketAddr::new(ip, 0)) {
+            Err(error) if ip.is_ipv6() && no_ipv6(&error) => {
+                eprintln!("{NO_IPV6_SKIP}: {error}");
+                return;
+            }
+            listening => listening.unwrap(),
+        };
+
+        assert_eq!(listened, dual_stack);
+        if dual_stack {
+            let port = listener.local_addr().unwrap().port();
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        }
+    }
+
+    #[test_case(io::Error::from_raw_os_error(ADDRESS_FAMILY_UNSUPPORTED), true ; "no_ipv6_support")]
+    #[test_case(io::ErrorKind::AddrNotAvailable.into(), true ; "no_ipv6_address")]
+    #[test_case(io::ErrorKind::AddrInUse.into(), false ; "port_in_use")]
+    #[test_case(io::ErrorKind::PermissionDenied.into(), false ; "not_permitted")]
+    fn only_a_host_without_ipv6_skips_the_ipv6_cases(error: io::Error, skipped: bool) {
+        assert_eq!(no_ipv6(&error), skipped);
+    }
+
+    #[test_case(MAPPED_PEER, IPV4_PEER ; "ipv4_mapped_on_the_ipv6_wildcard")]
+    #[test_case(IPV4_PEER, IPV4_PEER ; "ipv4")]
+    #[test_case(IPV6_PEER, IPV6_PEER ; "ipv6")]
+    fn peer_shows_in_its_own_family(addr: &str, shown: &str) {
+        let peer = Peer::from(addr.parse::<SocketAddr>().unwrap());
+
+        assert_eq!(peer.to_string(), shown);
     }
 
     #[test]

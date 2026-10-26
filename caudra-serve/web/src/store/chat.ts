@@ -2,20 +2,23 @@ import { RequestError, type SessionInfo } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import type { OpenSocket } from "@/acp/socket"
+import { omittedCount } from "@/acp/meta"
+import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
-import { emptySession, reduce } from "@/chat/reducer"
+import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, Holder, RequestId } from "@/chat/types"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
-import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const RETRY_FIRST_MS = 500
 export const RETRY_MAX_MS = 8000
 const NO_TICKET = "The Caudra server gave no chat ticket"
 export const NOT_CONNECTED = "The chat is not connected, so it cannot let go of the session"
 export const CLOSE_UNANSWERED = "The chat lost the server before it let go of the session"
+export const TOO_BIG_TO_SHOW =
+  "The server had more of this session to send at once than the browser takes, so it stopped loading. Open it again to try once more."
 /** How many pages of the server's session list a reload looks through for
  * the session its address names. */
 const MAX_LIST_PAGES = 50
@@ -170,7 +173,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     let connecting: Promise<AcpChannel> | null = null
     let retryMs = RETRY_FIRST_MS
     let queued: [string, ChatEvent][] = []
-    const pending = new Map<RequestId, { ask: Ask; settle: (answer: AskAnswer) => void }>()
+    /** Each question waiting on the person, by the session it was asked in.
+     * One asked again under its id settles what was asked before with it. */
+    const pending = new Map<RequestId, { sessionId: string; ask: Ask; settle: (answer: AskAnswer) => void }>()
+    /** The questions each session settled in its turn. One asked again after
+     * it was settled, as a change to it that crossed the answer, is
+     * answered as cancelled unseen, which the agent drops as late. A session
+     * released forgets them: an answer that crossed its release reached
+     * nobody, so the session opened again is asked again. */
+    const settledAsks = new Map<string, Set<RequestId>>()
     /** What arrives for each session a load is fetching, held until the
      * load succeeds so the view keeps what it shows meanwhile. */
     const loading = new Map<string, ChatEvent[]>()
@@ -180,6 +191,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Counts the channels opened, so a restoration names its channel
      * without keeping a dropped one alive. */
     let channelNumber = 0
+    /** Sessions whose load the server closed the socket on as too big to
+     * send, which no reconnect loads again until the user opens them. */
+    const tooBig = new Set<string>()
     const api = sessionsApi(deps.fetch, deps.storage)
     /** The closed sessions the page is asking the server where they moved. */
     const reopening = new Set<string>()
@@ -214,6 +228,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     function enqueue(sessionId: string, event: ChatEvent) {
+      if (event.type === "turn-ended") {
+        settledAsks.delete(sessionId)
+      }
       if (queued.length === 0) {
         deps.schedule(flush)
       }
@@ -236,6 +253,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return
       }
       pending.delete(requestId)
+      settledAsks.set(open.sessionId, (settledAsks.get(open.sessionId) ?? new Set()).add(requestId))
       open.settle(answer ?? cancelAnswer(open.ask))
       for (const sessionId of Object.keys(get().sessions)) {
         deliver(sessionId, { type: "ask-settled", requestId })
@@ -246,7 +264,19 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       update: ({ sessionId, update }) => deliver(sessionId, { type: "update", update }),
       ask: (sessionId, ask, signal) =>
         new Promise((resolve) => {
-          pending.set(ask.requestId, { ask, settle: resolve })
+          if (settledAsks.get(sessionId)?.has(ask.requestId)) {
+            resolve(cancelAnswer(ask))
+            return
+          }
+          const earlier = pending.get(ask.requestId)
+          const answered =
+            earlier === undefined
+              ? resolve
+              : (answer: AskAnswer) => {
+                  earlier.settle(answer)
+                  resolve(answer)
+                }
+          pending.set(ask.requestId, { sessionId, ask, settle: answered })
           signal.addEventListener("abort", () => settle(ask.requestId, null))
           deliver(sessionId, { type: "ask", ask })
         }),
@@ -257,6 +287,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       resolved: (requestId) => settle(requestId, null),
       subagent: (report) => deliver(report.sessionId, { type: "subagent", report }),
       sessionClosed: ({ sessionId, worktree }) => deliver(sessionId, { type: "closed", worktree }),
+      unshown: (sessionId) => deliver(sessionId, { type: "notice", text: UNSHOWN_TEXT }),
     }
 
     async function ticket(): Promise<string> {
@@ -265,6 +296,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         method: "POST",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       })
+      if (response.status === UNAUTHORIZED) {
+        throw new SignedOut()
+      }
       if (!response.ok) {
         throw new Error(`${NO_TICKET}: ${response.status}`)
       }
@@ -272,8 +306,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     /** A dropped socket costs the page its live view, not its sessions, which
-     * run on in the server. The next socket loads each of them again. */
-    function closed(lost: AcpChannel) {
+     * run on in the server. The next socket loads each of them again, but
+     * for those it was loading when it closed as too big to send. */
+    function closed(lost: AcpChannel, code: number) {
       if (channel !== lost) {
         return
       }
@@ -282,14 +317,31 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         ask.abort()
       }
       asks.clear()
+      if (code === TOO_BIG_CLOSE) {
+        for (const sessionId of loading.keys()) {
+          tooBig.add(sessionId)
+          patch(sessionId, { readiness: "failed", failure: TOO_BIG_TO_SHOW, catchingUp: false })
+        }
+      }
       for (const requestId of [...pending.keys()]) {
         settle(requestId, null)
       }
+      settledAsks.clear()
       set({ chatConnection: "reconnecting" })
       retry()
     }
 
     /** Backs off while the server is away, and waits out a signed-out page. */
+    /** What a chat failure shows: none once the browser is signed out, which
+     * the shell then finds, so the page shows only the sign-in. */
+    function shown(error: unknown): string | null {
+      if (error instanceof SignedOut) {
+        void get().refresh()
+        return null
+      }
+      return message(error)
+    }
+
     function retry() {
       const delay = retryMs
       retryMs = Math.min(retryMs * 2, RETRY_MAX_MS)
@@ -314,11 +366,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       const sessions = Object.fromEntries(
         Object.entries(get().sessions).map(([id, session]) => [
           id,
-          session.readiness === "closed" ? session : { ...session, readiness: "loading" as const },
+          session.readiness === "closed" || tooBig.has(id) ? session : { ...session, readiness: "loading" as const },
         ])
       )
       set({ chatConnection: "open", chatError: null, sessions })
-      void opened.closed.then(() => closed(opened))
+      void opened.closed.then((code) => closed(opened, code))
       void loadAll(opened, channelNumber)
       return opened
     }
@@ -332,7 +384,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     async function loadAll(through: AcpChannel, number: number) {
       const inTurn = serial()
       const restoring = Object.entries(get().sessions).filter(
-        ([sessionId, session]) => session.readiness !== "closed" && restorations.get(sessionId)?.channel !== number
+        ([sessionId, session]) =>
+          session.readiness !== "closed" && !tooBig.has(sessionId) && restorations.get(sessionId)?.channel !== number
       )
       await Promise.all(restoring.map(([sessionId]) => load(through, number, sessionId, true, inTurn)))
     }
@@ -367,7 +420,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
       connecting ??= open()
         .catch((error: unknown) => {
-          set({ chatConnection: "reconnecting", chatError: message(error) })
+          set({ chatConnection: "reconnecting", chatError: shown(error) })
           retry()
           throw error
         })
@@ -415,8 +468,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Loads a session, then says how it settles. */
     function loaded(through: AcpChannel, sessionId: string, cwd: string) {
       return async (): Promise<ChatEvent[]> => {
-        const { configOptions } = await through.loadSession(sessionId, cwd)
-        return [{ type: "config", configOptions: configOptions ?? [] }, { type: "ready" }]
+        const loaded = await through.loadSession(sessionId, cwd)
+        return [
+          { type: "config", configOptions: loaded.configOptions ?? [], omitted: omittedCount(loaded._meta) },
+          { type: "ready" },
+        ]
       }
     }
 
@@ -678,6 +734,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           const session = {
             ...emptySession(opened.sessionId, cwd),
             configOptions: opened.configOptions ?? [],
+            configOmitted: omittedCount(opened._meta),
             readiness: "ready" as const,
           }
           set({
@@ -687,7 +744,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           })
           deps.route.write(session.id)
         } catch (error) {
-          set({ chatError: message(error) })
+          set({ chatError: shown(error) })
         }
       },
       send: (text) => {
@@ -711,10 +768,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
         const [session, through] = open
         try {
-          const { configOptions } = await through.setConfigOption(session.id, configId, value)
-          enqueue(session.id, { type: "config", configOptions })
+          const updated = await through.setConfigOption(session.id, configId, value)
+          const omitted = omittedCount(updated._meta)
+          enqueue(session.id, { type: "config", configOptions: updated.configOptions, omitted })
         } catch (error) {
-          set({ chatError: message(error) })
+          set({ chatError: shown(error) })
         }
       },
       answer: (requestId, answer) => settle(requestId, answer),
@@ -762,6 +820,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           void reopenSession(listed.id)
           return
         }
+        tooBig.delete(listed.id)
         const session = shown ?? { ...emptySession(listed.id, listed.cwd), title: listed.title }
         set({ sessions: { ...get().sessions, [listed.id]: { ...session, cwd: listed.cwd, missing: false } } })
         if (channel === null) {
@@ -779,6 +838,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           await closeOn(channel, sessionId)
         }
         restorations.delete(sessionId)
+        tooBig.delete(sessionId)
+        settledAsks.delete(sessionId)
         const { activeSessionId } = get()
         set({
           sessions: Object.fromEntries(Object.entries(get().sessions).filter(([id]) => id !== sessionId)),

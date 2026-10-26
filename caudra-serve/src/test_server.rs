@@ -1,11 +1,13 @@
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::Duration;
 
@@ -15,36 +17,55 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
-use http::{HeaderMap, Method, StatusCode};
+use futures_util::{SinkExt, StreamExt};
+use http::header::ORIGIN;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite, ReadBuf};
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::watch;
+use tokio::time;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::{Bytes, Message};
 
 use crate::acp_socket::{SOCKET_LIMITS, SocketLimits};
 use crate::auth::{LOGIN_FRAGMENT, Secret};
+use crate::devices::DEVICES_PATH;
 use crate::instance::ServerUrl;
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions, IdleClose,
-    Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
+    Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions,
+    IdleClose, Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
     TerminalSessions, VERSION,
 };
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 #[cfg(unix)]
 const FAKE_SOCKET: &str = "fake.sock";
 const TOKEN_FIELD: &str = "token";
+const ID_FIELD: &str = "id";
+const CURRENT_FIELD: &str = "current";
 /// The page every build serves, with or without the web UI.
 pub(crate) const PAGE_PATH: &str = "/";
 const WORKTREES_DIRECTORY: &str = "worktrees";
-/// A login whose body never arrives, so the server is still reading it when
-/// the connection reaches its lifetime, and drops it once the drain budget
-/// after that has passed.
-pub(crate) const UNFINISHED_BODY: &str = "POST /auth/login HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"code\":";
+/// A login from a page this server served whose body never arrives, so the
+/// server is still reading it when the connection reaches its lifetime, and
+/// drops it once the drain budget after that has passed.
+pub(crate) const UNFINISHED_BODY: &str = "POST /auth/login HTTP/1.1\r\nhost: 127.0.0.1\r\norigin: http://127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"code\":";
 const VOLATILE_ROOT: &str = "volatile";
+/// RFC 6455: the largest payload of a control frame, and the head of a
+/// server's frame with a payload that short.
+const MAX_CONTROL_PAYLOAD: usize = 125;
+const SHORT_FRAME_HEAD_BYTES: usize = 2;
+/// RFC 6455: the masking key every frame a client sends carries.
+const MASK_BYTES: usize = 4;
+const PINGS_NEVER_READ: &str = "the server never read the last of the pings";
+const PING_PAYLOAD: [u8; MAX_CONTROL_PAYLOAD] = [0; MAX_CONTROL_PAYLOAD];
 
 pub(crate) struct Reply {
     pub status: StatusCode,
@@ -69,6 +90,59 @@ impl TestServer {
 
     pub(crate) fn start_with(limits: Limits) -> Self {
         Self::start_serving(limits, SOCKET_LIMITS, echo())
+    }
+
+    pub(crate) fn start_with_access(access: Access) -> Self {
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            access,
+            echo(),
+            projects_of,
+            no_status(),
+        )
+    }
+
+    /// A server over the state directory another one left, as after a restart.
+    pub(crate) fn restart(self) -> Self {
+        let Self {
+            server,
+            state_dir,
+            _state: state,
+            ..
+        } = self;
+        drop(server);
+        Self::start_over(
+            LOOPBACK,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            Access::default(),
+            echo(),
+            projects_of,
+            no_status(),
+        )
+    }
+
+    /// A server bound to `ip` rather than loopback.
+    pub(crate) fn start_bound(ip: IpAddr) -> Self {
+        let (state, state_dir) = fresh_state();
+        Self::start_over(
+            ip,
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            Access::default(),
+            echo(),
+            projects_of,
+            no_status(),
+        )
     }
 
     pub(crate) fn start_serving(
@@ -110,10 +184,12 @@ impl TestServer {
         let root = state.path().canonicalize().unwrap();
         let state_dir = StateDir::split(root.join(VOLATILE_ROOT), root);
         Self::start_over(
+            LOOPBACK,
             state,
             state_dir,
             SERVE_LIMITS,
             SOCKET_LIMITS,
+            Access::default(),
             echo(),
             projects_of,
             no_status(),
@@ -127,29 +203,33 @@ impl TestServer {
         projects: impl FnOnce(&StateDir) -> Projects,
         status: StatusFeed,
     ) -> Self {
-        let state = TempDir::new().unwrap();
-        let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
+        let (state, state_dir) = fresh_state();
         Self::start_over(
+            LOOPBACK,
             state,
             state_dir,
             limits,
             socket_limits,
+            Access::default(),
             acp,
             projects,
             status,
         )
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn start_over(
+        ip: IpAddr,
         state: TempDir,
         state_dir: StateDir,
         limits: Limits,
         socket_limits: SocketLimits,
+        access: Access,
         acp: Arc<dyn AcpConnector>,
         projects: impl FnOnce(&StateDir) -> Projects,
         status: StatusFeed,
     ) -> Self {
-        let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let any_port = SocketAddr::new(ip, 0);
         let projects = projects(&state_dir);
         Self {
             server: Server::start(
@@ -158,6 +238,7 @@ impl TestServer {
                 None,
                 limits,
                 socket_limits,
+                access,
                 acp,
                 projects,
                 status,
@@ -183,15 +264,49 @@ impl TestServer {
         self.runtime.block_on(future)
     }
 
+    /// As a page this server served sends it, naming that page's origin
+    /// unless `build` names another.
     pub(crate) fn send(
         &self,
         method: Method,
         path: &str,
         build: impl FnOnce(RequestBuilder) -> RequestBuilder,
     ) -> Reply {
-        let request = build(self.request(method, path));
+        self.send_from(Some(self.origin()), method, path, build)
+    }
+
+    /// As the command line sends it, naming no page.
+    pub(crate) fn send_without_origin(
+        &self,
+        method: Method,
+        path: &str,
+        build: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> Reply {
+        self.send_from(None, method, path, build)
+    }
+
+    /// The origin of the pages this server serves.
+    pub(crate) fn origin(&self) -> String {
+        self.server.url().to_string()
+    }
+
+    fn send_from(
+        &self,
+        origin: Option<String>,
+        method: Method,
+        path: &str,
+        build: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> Reply {
+        let mut request = build(self.request(method, path)).build().unwrap();
+        if let Some(origin) = origin
+            && !request.headers().contains_key(ORIGIN)
+        {
+            request
+                .headers_mut()
+                .insert(ORIGIN, HeaderValue::from_str(&origin).unwrap());
+        }
         self.runtime.block_on(async {
-            let response = request.send().await.unwrap();
+            let response = self.client.execute(request).await.unwrap();
             Reply {
                 status: response.status(),
                 headers: response.headers().clone(),
@@ -217,6 +332,28 @@ impl TestServer {
         let reply = self.redeem(&self.login_code());
         let body: Value = serde_json::from_str(&reply.body).unwrap();
         body[TOKEN_FIELD].as_str().unwrap().to_owned()
+    }
+
+    /// The id of the device that holds `token`, as its Devices panel marks it.
+    pub(crate) fn device_id(&self, token: &str) -> String {
+        let reply = self.send(Method::GET, DEVICES_PATH, |request| {
+            request.bearer_auth(token)
+        });
+        let listed: Vec<Value> = serde_json::from_str(&reply.body).unwrap();
+        let current = listed
+            .iter()
+            .find(|device| device[CURRENT_FIELD] == Value::Bool(true))
+            .unwrap();
+        current[ID_FIELD].as_str().unwrap().to_owned()
+    }
+
+    /// Signs out the device with `id`, as the command line would.
+    pub(crate) fn sign_out(&self, id: &str) {
+        let secret = self.server.secret().expose().to_owned();
+        let reply = self.send(Method::DELETE, &format!("{DEVICES_PATH}/{id}"), |request| {
+            request.bearer_auth(secret)
+        });
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     }
 }
 
@@ -271,7 +408,7 @@ impl HostSessions for Echo {
 }
 
 impl AcpConnector for Echo {
-    fn connect(&self, mut input: AcpInput, mut output: AcpOutput) {
+    fn connect(&self, mut input: AcpInput, mut output: AcpOutput, _max_line: usize) {
         let detached = self.detached.clone();
         thread::spawn(move || {
             future::block_on(async {
@@ -311,7 +448,7 @@ impl HostSessions for Stops {
 }
 
 impl AcpConnector for Stops {
-    fn connect(&self, _: AcpInput, _: AcpOutput) {}
+    fn connect(&self, _: AcpInput, _: AcpOutput, _: usize) {}
 
     fn shutdown(&self) -> Result<(), AcpStopError> {
         let _ = self.0.send(());
@@ -515,6 +652,14 @@ impl TerminalSessions for NoTerminals {
     }
 }
 
+/// A state directory of its own, canonical so paths under it compare equal
+/// to the ones the server resolves.
+fn fresh_state() -> (TempDir, StateDir) {
+    let state = TempDir::new().unwrap();
+    let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
+    (state, state_dir)
+}
+
 pub(crate) fn no_status() -> StatusFeed {
     StatusFeed::new(Arc::new(NoTerminals))
 }
@@ -615,4 +760,97 @@ pub(crate) fn answer_always(reply: String) -> Fake {
 fn read_head(stream: impl Read) {
     let mut head = BufReader::new(stream).lines();
     while !head.next().unwrap().unwrap().is_empty() {}
+}
+
+/// One end of a pipe that says, each time a read finds nothing more to read,
+/// how many bytes it had read by then.
+pub(crate) struct ReadsWatched<S> {
+    inner: S,
+    read: usize,
+    waiting: watch::Sender<Option<usize>>,
+}
+
+/// `end`, and what it says each time it waits for more to read.
+pub(crate) fn reads_watched<S>(end: S) -> (ReadsWatched<S>, watch::Receiver<Option<usize>>) {
+    let (waiting, waits) = watch::channel(None);
+    let watched = ReadsWatched {
+        inner: end,
+        read: 0,
+        waiting,
+    };
+    (watched, waits)
+}
+
+impl<S: SocketRead + Unpin> SocketRead for ReadsWatched<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buffer.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(context, buffer);
+        match polled {
+            Poll::Pending => {
+                let read = self.read;
+                self.waiting.send_replace(Some(read));
+            }
+            Poll::Ready(_) => self.read += buffer.filled().len() - before,
+        }
+        polled
+    }
+}
+
+impl<S: SocketWrite + Unpin> SocketWrite for ReadsWatched<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+/// Sends pings with the largest payload, reading nothing, until their pongs
+/// come to twice `bound` bytes or the server closes, then closes, and returns
+/// how many bytes of pongs the server held for the page until then. The page
+/// must have sent nothing before. It closes only once the server's end, as
+/// `server_waits` says, has read every ping and waits for more, so no pong
+/// to a ping still on its way counts as held.
+pub(crate) async fn pongs_buffered_for_a_ping_flood<S: SocketRead + SocketWrite + Unpin>(
+    page: &mut WebSocketStream<S>,
+    bound: usize,
+    mut server_waits: watch::Receiver<Option<usize>>,
+) -> usize {
+    let pong_bytes = SHORT_FRAME_HEAD_BYTES + MAX_CONTROL_PAYLOAD;
+    let ping_bytes = pong_bytes + MASK_BYTES;
+    let mut pinged = 0;
+    for _ in 0..2 * bound / pong_bytes {
+        let ping = Message::Ping(Bytes::from_static(&PING_PAYLOAD));
+        if page.send(ping).await.is_err() {
+            break;
+        }
+        pinged += ping_bytes;
+    }
+    let _ = time::timeout(
+        CLIENT_TIMEOUT,
+        server_waits.wait_for(|read| *read == Some(pinged)),
+    )
+    .await
+    .expect(PINGS_NEVER_READ);
+    let _ = page.send(Message::Close(None)).await;
+    let mut buffered = 0;
+    while let Some(Ok(message)) = page.next().await {
+        if message.is_pong() {
+            buffered += pong_bytes;
+        }
+    }
+    buffered
 }

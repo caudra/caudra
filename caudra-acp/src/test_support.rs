@@ -24,6 +24,7 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
+use smol::{Timer, future};
 use tempfile::TempDir;
 use tracing::subscriber;
 
@@ -63,9 +64,22 @@ const PROJECT: &str = "/project";
 /// How long a frame or a spawned task's report may take before the test
 /// fails instead of hanging.
 pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an ask settled at once may take before the test fails instead
+/// of waiting on it for good.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 #[cfg(unix)]
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
+
+/// What `settling` comes to, which `what` names, failing the test once
+/// [`SETTLE_TIMEOUT`] passes rather than waiting on it for good.
+pub(crate) async fn settled<T>(what: &str, settling: impl Future<Output = T>) -> T {
+    future::or(settling, async {
+        Timer::after(SETTLE_TIMEOUT).await;
+        panic!("{what} was not settled within {SETTLE_TIMEOUT:?}")
+    })
+    .await
+}
 
 /// Holds each start where `held` says, until the test lets it go on, and
 /// counts the starts that came to read a stored size and a conversation,
@@ -594,8 +608,22 @@ impl TestServer {
     /// Connects another client, as [`Self::connect`] does, that is cut off
     /// once it falls `budget` bytes behind.
     pub(crate) fn connect_within(&mut self, budget: usize) -> (ConnectionId, Receiver<Frame>) {
+        self.connect_limited(budget, usize::MAX)
+    }
+
+    /// Connects another client, as [`Self::connect`] does, whose lines take
+    /// at most `max_line` bytes, as a browser's do.
+    pub(crate) fn connect_taking(&mut self, max_line: usize) -> (ConnectionId, Receiver<Frame>) {
+        self.connect_limited(usize::MAX, max_line)
+    }
+
+    fn connect_limited(
+        &mut self,
+        budget: usize,
+        max_line: usize,
+    ) -> (ConnectionId, Receiver<Frame>) {
         let id = ConnectionId::next();
-        let (outbound, frames) = Outbound::connection(id, budget);
+        let (outbound, frames) = Outbound::connection(id, budget, max_line);
         let connection = Connection {
             outbound,
             client: Some(ClientProfile::default()),

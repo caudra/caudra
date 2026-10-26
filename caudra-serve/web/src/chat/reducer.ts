@@ -4,7 +4,7 @@ import type {
   ToolCallUpdate,
 } from "@agentclientprotocol/sdk"
 
-import { caudraMeta } from "@/acp/meta"
+import { caudraMeta, omittedCount } from "@/acp/meta"
 import type {
   ChatEvent,
   ChatItem,
@@ -12,10 +12,13 @@ import type {
   MessageItem,
   Role,
   ToolCallState,
+  ToolCardStatus,
   ToolItem,
 } from "@/chat/types"
 
 const STOPPED_TEXT = "Stopped."
+export const UNSHOWN_TEXT = "Part of this turn was too long to show in the browser."
+const UNSETTLED: ReadonlySet<ToolCardStatus> = new Set(["pending", "in_progress"])
 const CHUNK_ROLES = {
   user_message_chunk: "user",
   agent_message_chunk: "agent",
@@ -37,6 +40,7 @@ export function emptySession(id: string, cwd: string | null): ChatSession {
     positions: {},
     plan: [],
     configOptions: [],
+    configOmitted: null,
     turn: null,
     asks: [],
     subagents: [],
@@ -51,6 +55,7 @@ export function clearedSession(session: ChatSession): ChatSession {
     ...emptySession(session.id, session.cwd),
     title: session.title,
     configOptions: session.configOptions,
+    configOmitted: session.configOmitted,
     readiness: session.readiness,
     heldBy: session.heldBy,
   }
@@ -181,6 +186,17 @@ function applyTool(
         }
 }
 
+/** Shows every call still pending or running whose maker `ended` names as
+ * interrupted, so no card spins after the turn or subagent whose end it
+ * missed. */
+function interruptTools(session: ChatSession, ended: (subagentId: string | null) => boolean) {
+  session.items.forEach((item, position) => {
+    if (item.type === "tool" && UNSETTLED.has(item.call.status) && ended(item.call.subagentId)) {
+      session.items[position] = { ...item, call: { ...item.call, status: "interrupted" } }
+    }
+  })
+}
+
 function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }>) {
   switch (event.type) {
     case "update": {
@@ -207,6 +223,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
           return
         case "config_option_update":
           session.configOptions = update.configOptions
+          session.configOmitted = omittedCount(update._meta)
           return
         case "current_mode_update":
           session.configOptions = session.configOptions.map((option) =>
@@ -241,18 +258,21 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "turn-started":
       session.turn = { promptId: event.promptId }
       return
-    case "turn-ended":
+    case "turn-ended": {
       if (session.turn !== null && event.promptId !== null && session.turn.promptId !== event.promptId) {
         return
       }
       session.turn = null
       session.asks = []
+      const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
+      interruptTools(session, (subagentId) => subagentId === null || !working.has(subagentId))
       if (event.error !== null) {
         push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.error })
       } else if (event.stopReason === "cancelled") {
         push(session, { type: "notice", key: `notice:${session.items.length}`, text: STOPPED_TEXT })
       }
       return
+    }
     case "ask":
       session.asks = [...session.asks.filter((ask) => ask.requestId !== event.ask.requestId), event.ask]
       return
@@ -273,10 +293,14 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       session.subagents = known
         ? session.subagents.map((existing) => (existing === known ? row : existing))
         : [...session.subagents, row]
+      if (row.state !== "working") {
+        interruptTools(session, (subagentId) => subagentId === row.id)
+      }
       return
     }
     case "config":
       session.configOptions = event.configOptions
+      session.configOmitted = event.omitted
       return
     case "ready":
       session.readiness = "ready"

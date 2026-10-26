@@ -3,7 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import type { SessionGroup } from "@/projects/api"
 import { sessionsApi, type HeldSession, type ListedSession, type SessionMatch, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
-import type { Fetch, TokenStorage } from "@/store/shell"
+import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 /** The words searched for, and what matched them once the server answers. */
 export interface Search {
@@ -33,10 +33,6 @@ export interface SessionsState {
   clearSearch: () => void
 }
 
-function message(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 function heldById(sessions: HeldSession[]): Record<string, number | null> {
   return Object.fromEntries(sessions.map((session) => [session.id, session.pid]))
 }
@@ -47,6 +43,7 @@ export function createSessionsSlice(
 ): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
     const api = sessionsApi(fetch, storage)
+    const message = (error: unknown) => failureText(error, get().refresh)
     /** Counts lists and searches asked for, so only the latest one shows. */
     let listing = 0
     let searching = 0

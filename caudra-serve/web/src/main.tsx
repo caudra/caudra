@@ -8,6 +8,7 @@ import { App } from "@/App"
 import { openAcpSocket, socketUrl } from "@/acp/socket"
 import { locationRoute } from "@/lib/session-route"
 import { takeLoginCode } from "@/lib/login-link"
+import { randomId } from "@/lib/random-id"
 import { createAppStore, StoreContext } from "@/store"
 
 const styleNonce = document.querySelector<HTMLMetaElement>(
@@ -24,7 +25,7 @@ const store = createAppStore({
   openSocket: (ticket) => openAcpSocket(socketUrl(location), ticket),
   route: locationRoute(),
   schedule: (flush) => requestAnimationFrame(flush),
-  newPromptId: () => crypto.randomUUID(),
+  newPromptId: randomId,
   setTimeout: (run, ms) => {
     const timer = setTimeout(run, ms)
     return () => clearTimeout(timer)

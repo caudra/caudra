@@ -20,6 +20,7 @@ const STATUS_LABELS = {
   in_progress: "Running",
   completed: "Done",
   failed: "Failed",
+  interrupted: "Interrupted",
 } as const
 
 const DIFF_STYLES = {

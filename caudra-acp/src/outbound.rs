@@ -1,6 +1,7 @@
 mod child_states;
 mod queue;
 mod run_buffer;
+pub(crate) mod shape;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -26,7 +27,7 @@ use self::child_states::ChildStates;
 #[cfg(test)]
 pub(crate) use self::child_states::KEPT_CHILDREN;
 pub(crate) use self::queue::{Frame, Frames, Written};
-use self::queue::{Queue, Reserved};
+use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::RunBuffer;
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::locked;
@@ -44,6 +45,9 @@ pub(crate) const TURN_STARTED_METHOD: &str = "_caudra/turn/started";
 /// Tells every connection told a turn started how it ended: `sessionId`,
 /// `promptId`, and the `stopReason` or `error` its prompt was answered with.
 pub(crate) const TURN_ENDED_METHOD: &str = "_caudra/turn/ended";
+/// Tells a connection that it was sent nothing of an update of the session
+/// whose routing takes more than its line limit: `sessionId`. Once a turn.
+pub(crate) const UNSHOWN_METHOD: &str = "_caudra/session/unshown";
 /// What a load counts against its connection's budget from when it is
 /// admitted until what its conversation holds as stored, or once read, the
 /// conversation itself, is counted instead.
@@ -106,6 +110,8 @@ pub(crate) enum AskKind {
     Permission {
         request_id: String,
         exact_project_deny: bool,
+        /// The card it was asked on, which a change to it is shown on too.
+        tool_call_id: String,
     },
     ResolvedPermission,
     Elicitation,
@@ -151,9 +157,16 @@ pub(crate) enum Ask {
     Open {
         rendering: Rendering,
         sent_to: BTreeSet<ConnectionId>,
+        /// The connections among `sent_to` sent it as a stand-in, whose
+        /// acceptance of it accepts nothing.
+        replaced: BTreeSet<ConnectionId>,
         request: Line,
         /// The subagent that asks it, which every connection sent it knows.
         subagent: Option<String>,
+        /// Whether `request` is a stand-in, as it is once a change to what
+        /// it shows could not be framed: whoever is sent it from then on is
+        /// sent a stand-in.
+        stand_in_only: bool,
     },
     /// One connection answered; any other's answer changes nothing.
     Answered,
@@ -161,10 +174,20 @@ pub(crate) enum Ask {
 
 /// What became of a client's answer to a request.
 pub(crate) enum Answer {
-    First(AskKind),
+    /// It settles the request, which the connection answering was sent as
+    /// a stand-in where `replaced`.
+    First {
+        kind: AskKind,
+        replaced: bool,
+    },
     Late,
     NotAsked,
 }
+
+/// A request no connection can be sent, which is to be settled as
+/// cancelled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Undeliverable;
 
 /// One serialized JSON-RPC message, shared by every connection it goes to.
 type Line = Arc<str>;
@@ -205,7 +228,7 @@ impl Member {
             && self.strangers.remove(subagent)
             && let Some(announced) = children.and_then(|children| children.unkept.get(subagent))
         {
-            self.queue.push(announced, false);
+            self.queue.push_line(announced, false);
         }
     }
 }
@@ -241,6 +264,12 @@ struct RequestResolved {
     request_id: i64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Unshown<'a> {
+    session_id: &'a SessionId,
+}
+
 #[derive(Default)]
 struct Audience {
     members: BTreeMap<ConnectionId, Member>,
@@ -255,6 +284,9 @@ struct Audience {
     info: Option<(SessionId, SessionInfoUpdate)>,
     /// `None` where nobody is told what the session does.
     activity: Option<Activity>,
+    /// The connections told, since the latest turn started or ended, that
+    /// they were sent nothing of an update.
+    told_unshown: BTreeSet<ConnectionId>,
 }
 
 impl Rendering {
@@ -280,7 +312,7 @@ impl Audience {
 
     fn show_turn(&self, id: ConnectionId, queue: &Queue) {
         if let Some(turn) = self.turn.as_ref().filter(|turn| turn.prompter != id) {
-            queue.push(&turn.started, false);
+            queue.push_line(&turn.started, false);
         }
     }
 
@@ -289,13 +321,13 @@ impl Audience {
             let update = SessionUpdate::SessionInfoUpdate(info.clone());
             frame(session_notification(sid, update, None))
         });
-        queue.replay(shown.as_slice());
+        queue.replay_lines(shown.as_slice());
     }
 
     fn show_children(&self, queue: &Queue) {
         if let Some(buffer) = &self.buffer {
             let children = &buffer.children;
-            queue.replay(
+            queue.replay_lines(
                 &children
                     .standing()
                     .chain(children.ended())
@@ -334,11 +366,44 @@ impl Audience {
         }
     }
 
-    fn deliver(&self, line: &Line, flush: bool, wanted: impl Fn(ConnectionId, &Member) -> bool) {
-        for (&id, member) in &self.members {
-            if wanted(id, member) {
-                member.queue.push(line, flush);
-            }
+    /// Sends `line` to every member `wanted` names, shaped once for each
+    /// line limit among them it is longer than, and names those it could
+    /// send nothing of it.
+    fn deliver(
+        &self,
+        line: &Line,
+        flush: bool,
+        wanted: impl Fn(ConnectionId, &Member) -> bool,
+    ) -> Vec<ConnectionId> {
+        let targets = || {
+            self.members
+                .iter()
+                .filter(|&(&id, member)| wanted(id, member))
+        };
+        let shaped = Shaped::live(line, targets().map(|(_, member)| &member.queue));
+        targets()
+            .filter(|(_, member)| member.queue.push(&shaped, flush) == Pushed::Undeliverable)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// Tells each of `unshown`, sent nothing of an update of `sid`, so, once
+    /// a turn: the update's own routing is what it could not take, so the
+    /// notice names only the session.
+    fn tell_unshown(&mut self, sid: &SessionId, unshown: &[ConnectionId]) {
+        let untold: Vec<ConnectionId> = unshown
+            .iter()
+            .copied()
+            .filter(|&id| self.told_unshown.insert(id))
+            .collect();
+        if untold.is_empty() {
+            return;
+        }
+        if let Some(notice) = frame(Notification {
+            method: Arc::from(UNSHOWN_METHOD),
+            params: Some(Unshown { session_id: sid }),
+        }) {
+            self.deliver(&notice, false, |id, _| untold.contains(&id));
         }
     }
 
@@ -387,8 +452,9 @@ impl ReservedReplay {
     /// Holds the conversation `updates` replay, counted as what is sent.
     pub(crate) fn hold(&mut self, sid: &SessionId, updates: Vec<SessionUpdate>) {
         let lines = replay_lines(sid, updates);
+        let replay = ShapedReplay::new(&lines, self.0.iter().map(Reserved::max_line));
         for reserved in &mut self.0 {
-            reserved.hold(lines.clone());
+            reserved.hold(&replay);
         }
     }
 
@@ -409,7 +475,7 @@ pub(crate) struct Outbound(Arc<Mutex<Audience>>);
 impl Outbound {
     #[cfg(test)]
     pub(crate) fn channel() -> (Self, Receiver<Frame>) {
-        let (outbound, frames) = Self::connection(ConnectionId::TEST, usize::MAX);
+        let (outbound, frames) = Self::connection(ConnectionId::TEST, usize::MAX, usize::MAX);
         outbound.renders(&AskCaps {
             form: true,
             url: true,
@@ -430,16 +496,18 @@ impl Outbound {
             Ask::Open {
                 rendering: Rendering::Permission,
                 sent_to,
+                replaced: BTreeSet::new(),
                 request,
                 subagent: None,
+                stand_in_only: false,
             },
         );
     }
 
     /// A connection that queues at most `budget` bytes its client has not
-    /// taken yet.
-    pub(crate) fn connection(id: ConnectionId, budget: usize) -> (Self, Frames) {
-        let (queue, frames) = Queue::new(budget);
+    /// taken yet, in lines of at most `max_line` bytes.
+    pub(crate) fn connection(id: ConnectionId, budget: usize, max_line: usize) -> (Self, Frames) {
+        let (queue, frames) = Queue::new(budget, max_line);
         let audience = Audience {
             members: BTreeMap::from([(id, Member::new(queue, AskCaps::default()))]),
             ..Audience::default()
@@ -532,19 +600,22 @@ impl Outbound {
     /// Attaches `connection` without a replay, shown the session's name, the
     /// turn still running, and the session's subagents as they stand; one
     /// already attached stays as it is.
-    pub(crate) fn join(&self, connection: &Outbound) {
+    /// Names the open requests it could send none, as [`admit`] does.
+    pub(crate) fn join(&self, connection: &Outbound) -> Vec<i64> {
         let mut audience = locked(&self.0);
         if let Some(buffer) = audience.buffer.as_mut() {
             buffer.release_stored();
         }
+        let mut unsent = Vec::new();
         for (id, member) in connection.members() {
             if !audience.members.contains_key(&id) {
                 audience.show_info(&member.queue);
                 audience.show_turn(id, &member.queue);
                 audience.show_children(&member.queue);
-                admit(&mut audience, id, member);
+                unsent.extend(admit(&mut audience, id, member));
             }
         }
+        unsent
     }
 
     /// Attaches `connection`: the stored conversation `replay` reads and the
@@ -556,13 +627,14 @@ impl Outbound {
     /// reaches the connection once: from storage, or as updates.
     /// One already attached is replayed again, but told of the turn and the
     /// questions only once, and introduced again to each subagent whose
-    /// question it holds.
+    /// question it holds. Names the open requests it could send none, as
+    /// [`admit`] does.
     pub(crate) fn attach(
         &self,
         connection: &Outbound,
         sid: &SessionId,
         replay: impl FnOnce() -> Result<Vec<SessionUpdate>, AcpError>,
-    ) -> Result<(), AcpError> {
+    ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
         let (updates, loaded_through) = match audience.buffer.as_mut() {
@@ -581,6 +653,10 @@ impl Outbound {
             .as_ref()
             .map(|buffer| buffer.missed(loaded_through))
             .unwrap_or_default();
+        let limits = || joining.values().map(|member| member.queue.max_line());
+        let stored = ShapedReplay::new(&stored, limits());
+        let kept = ShapedReplay::new(&kept, limits());
+        let mut unsent = Vec::new();
         for (id, mut member) in joining {
             member.queue.replay(&stored);
             audience.show_info(&member.queue);
@@ -593,10 +669,10 @@ impl Outbound {
             if attached {
                 audience.reload(id, loaded_through);
             } else {
-                admit(&mut audience, id, member);
+                unsent.extend(admit(&mut audience, id, member));
             }
         }
-        Ok(())
+        Ok(unsent)
     }
 
     /// Counts a load being admitted, before the conversation it replays is
@@ -644,9 +720,14 @@ impl Outbound {
     pub(crate) fn detach(&self, gone: impl Fn(ConnectionId) -> bool) {
         let mut audience = locked(&self.0);
         audience.members.retain(|&id, _| !gone(id));
+        audience.told_unshown.retain(|&id| !gone(id));
         for ask in audience.asks.values_mut() {
-            if let Ask::Open { sent_to, .. } = ask {
+            if let Ask::Open {
+                sent_to, replaced, ..
+            } = ask
+            {
                 sent_to.retain(|&id| !gone(id));
+                replaced.retain(|&id| !gone(id));
             }
         }
     }
@@ -749,7 +830,8 @@ impl Outbound {
         if let Some(run) = run {
             audience.keep(run, &line);
         }
-        audience.deliver(&line, false, wanted);
+        let unshown = audience.deliver(&line, false, wanted);
+        audience.tell_unshown(sid, &unshown);
     }
 
     /// Withdraws a request the client was asked, which it may still be showing.
@@ -849,6 +931,111 @@ impl Outbound {
         self.send_of_run(sid, None, update, meta, |_, member| member.knows(subagent));
     }
 
+    /// Sends `update`, which changes what the open requests `asks` show, as
+    /// [`Self::session_update`] does, or as [`Self::subagent_update`] does
+    /// for `subagent`, and asks each as `amended` from then on, so whoever
+    /// attaches is asked what it shows now. A browser asked one keeps its
+    /// card until it is asked again, so each connection with a line limit
+    /// asked one is sent it again under its id, as it takes it. One sent a
+    /// stand-in, or nothing, was not shown what it would approve and answers
+    /// as one sent a stand-in. Stdio is not asked again, so an ACP client is
+    /// never sent two requests under one id.
+    pub(crate) fn amend_asks(
+        &self,
+        asks: &[i64],
+        sid: &SessionId,
+        update: SessionUpdate,
+        amended: &AgentRequest,
+        subagent: Option<&str>,
+    ) {
+        let Some(line) = frame(session_notification(sid, update, None)) else {
+            return;
+        };
+        let method: Arc<str> = Arc::from(amended.method());
+        let reframed: Vec<(i64, Option<Line>)> = asks
+            .iter()
+            .map(|&ask| {
+                let request = frame(Request {
+                    id: RequestId::Number(ask),
+                    method: Arc::clone(&method),
+                    params: Some(amended),
+                });
+                (ask, request)
+            })
+            .collect();
+        self.amend(&line, sid, &reframed, subagent);
+    }
+
+    /// Sends `line` as [`Self::amend_asks`] does, and asks each of `asks`
+    /// as its line from then on, or only as a stand-in where it has none.
+    /// One whose line is the request as it is asked already is left as it
+    /// is, and nobody is asked it again.
+    fn amend(
+        &self,
+        line: &Line,
+        sid: &SessionId,
+        asks: &[(i64, Option<Line>)],
+        subagent: Option<&str>,
+    ) {
+        let mut audience = locked(&self.0);
+        let wanted = |member: &Member| subagent.is_none_or(|subagent| member.knows(subagent));
+        let Audience {
+            members,
+            asks: open,
+            ..
+        } = &mut *audience;
+        let shaped = Shaped::live(
+            line,
+            members
+                .values()
+                .filter(|member| wanted(member))
+                .map(|member| &member.queue),
+        );
+        let mut unshown = Vec::new();
+        for (&id, member) in members.iter().filter(|(_, member)| wanted(member)) {
+            if member.queue.push(&shaped, false) == Pushed::Undeliverable {
+                unshown.push(id);
+            }
+        }
+        for (ask, reframed) in asks {
+            let Some(Ask::Open {
+                sent_to,
+                replaced,
+                request,
+                stand_in_only,
+                ..
+            }) = open.get_mut(ask)
+            else {
+                continue;
+            };
+            if reframed.as_ref() == Some(&*request) {
+                continue;
+            }
+            *stand_in_only = reframed.is_none();
+            match reframed {
+                Some(reframed) => *request = Arc::clone(reframed),
+                None => {
+                    if let Some(stand_in) = shape::standing_in(request) {
+                        *request = Line::from(stand_in);
+                    }
+                }
+            }
+            let resent: Vec<(ConnectionId, &Queue)> = sent_to
+                .iter()
+                .filter(|id| !replaced.contains(id))
+                .filter_map(|id| members.get(id).map(|member| (*id, &member.queue)))
+                .filter(|(_, queue)| queue.limited())
+                .collect();
+            let shaped = Shaped::live(request, resent.iter().map(|(_, queue)| *queue));
+            for (id, queue) in resent {
+                if queue.push(&shaped, false) != Pushed::Queued || *stand_in_only {
+                    replaced.insert(id);
+                }
+            }
+        }
+        audience.tell_unshown(sid, &unshown);
+    }
+
     pub(crate) fn notify(&self, notification: AgentNotification) {
         self.send(Notification {
             method: Arc::from(notification.method()),
@@ -864,6 +1051,7 @@ impl Outbound {
         };
         let prompter = caller.connection;
         let mut audience = locked(&self.0);
+        audience.told_unshown.clear();
         audience.deliver(&started, false, |id, _| id != prompter);
         audience.turn = Some(OpenTurn {
             prompter,
@@ -878,6 +1066,7 @@ impl Outbound {
     /// its prompt was answered.
     pub(crate) fn turn_ended(&self, end: &Result<StopReason, AcpError>) {
         let mut audience = locked(&self.0);
+        audience.told_unshown.clear();
         let Some(turn) = audience.turn.take() else {
             return;
         };
@@ -901,9 +1090,8 @@ impl Outbound {
     /// that attaches before it is answered, each introduced first to the
     /// `subagent` asking it if it never was. The ask is registered and sent
     /// under both locks, pending first as a turn takes them, so no answer can
-    /// race past it and no withdrawal can fall between the two. `None` when
-    /// no connection attached renders it and still reads; a permission
-    /// request waits for one instead, since every client renders those.
+    /// race past it and no withdrawal can fall between the two. Undeliverable
+    /// where it reaches no connection and none could take it.
     pub(crate) fn ask(
         &self,
         pending: &PendingState,
@@ -911,13 +1099,15 @@ impl Outbound {
         rendering: Rendering,
         request: AgentRequest,
         subagent: Option<&str>,
-    ) -> Option<i64> {
+    ) -> Result<i64, Undeliverable> {
         let id = next_request_id();
+        let method: Arc<str> = Arc::from(request.method());
         let line = frame(Request {
             id: RequestId::Number(id),
-            method: Arc::from(request.method()),
+            method: Arc::clone(&method),
             params: Some(request),
-        })?;
+        })
+        .ok_or(Undeliverable)?;
         let mut owed = locked(pending);
         let mut audience = locked(&self.0);
         let Audience {
@@ -927,35 +1117,76 @@ impl Outbound {
             ..
         } = &mut *audience;
         let children = buffer.as_ref().map(|buffer| &buffer.children);
-        let sent_to: BTreeSet<ConnectionId> = members
-            .iter_mut()
-            .filter(|(_, member)| member.asks.renders(rendering))
-            .filter_map(|(&id, member)| {
-                member.introduce(subagent, children);
-                member.queue.push(&line, false).then_some(id)
-            })
-            .collect();
-        if sent_to.is_empty() && rendering != Rendering::Permission {
-            return None;
+        let eligible = members
+            .values()
+            .filter(|member| member.asks.renders(rendering))
+            .map(|member| &member.queue);
+        let shaped = Shaped::live(&line, eligible);
+        let mut sent_to = BTreeSet::new();
+        let mut replaced = BTreeSet::new();
+        let mut undeliverable = 0_usize;
+        for (&connection, member) in members.iter_mut() {
+            if !member.asks.renders(rendering) {
+                continue;
+            }
+            member.introduce(subagent, children);
+            match member.queue.push(&shaped, false) {
+                Pushed::Queued => {}
+                Pushed::StandIn => {
+                    replaced.insert(connection);
+                }
+                Pushed::Undeliverable => {
+                    undeliverable += 1;
+                    continue;
+                }
+                Pushed::CutOff => continue,
+            }
+            sent_to.insert(connection);
+        }
+        // Sent to none, it is cancelled where a connection that renders it
+        // was there and could not be sent it, or where what routes it takes
+        // more than any connection with a line limit takes, which no
+        // browser attaching later could be sent either. Otherwise nobody who
+        // could answer it was there, or every such connection was just cut
+        // off: it waits for the next connection that attaches, as the
+        // terminal waits for its user.
+        let unroutable = || {
+            !shaped
+                .routable()
+                .unwrap_or_else(|| shape::routable(&line).is_some())
+        };
+        if sent_to.is_empty() && (undeliverable > 0 || unroutable()) {
+            warn!(
+                id,
+                method = &*method,
+                bytes = line.len(),
+                connections = undeliverable,
+                "settled as cancelled a request no connection could be sent"
+            );
+            return Err(Undeliverable);
         }
         asks.insert(
             id,
             Ask::Open {
                 rendering,
                 sent_to,
+                replaced,
                 request: line,
                 subagent: subagent.map(str::to_owned),
+                stand_in_only: false,
             },
         );
         owed.asks.insert(id, kind);
         drop(owed);
         audience.tell_activity();
-        Some(id)
+        Ok(id)
     }
 
     /// Takes `by`'s answer to `id`, which only a connection asked and not cut
     /// off since can give. The first answer settles the request, and every
-    /// other connection asked is told it is resolved.
+    /// other connection asked is told it is resolved, as is `by` where its
+    /// lines are limited: it may have been asked again under the same id,
+    /// and the notice follows any such request still queued for it.
     pub(crate) fn answer(&self, pending: &PendingState, id: i64, by: ConnectionId) -> Answer {
         let mut owed = locked(pending);
         let mut audience = locked(&self.0);
@@ -963,11 +1194,13 @@ impl Outbound {
             .members
             .get(&by)
             .is_some_and(|member| !member.queue.cut_off());
-        match audience.asks.get(&id) {
+        let replaced = match audience.asks.get(&id) {
             Some(Ask::Answered) => return Answer::Late,
-            Some(Ask::Open { sent_to, .. }) if reads && sent_to.contains(&by) => {}
+            Some(Ask::Open {
+                sent_to, replaced, ..
+            }) if reads && sent_to.contains(&by) => replaced.contains(&by),
             _ => return Answer::NotAsked,
-        }
+        };
         let Some(kind) = owed.asks.remove(&id) else {
             return Answer::NotAsked;
         };
@@ -978,12 +1211,43 @@ impl Outbound {
                 params: Some(RequestResolved { request_id: id }),
             })
         {
-            audience.deliver(&notice, false, |connection, _| {
-                connection != by && sent_to.contains(&connection)
+            audience.deliver(&notice, false, |connection, member| {
+                sent_to.contains(&connection) && (connection != by || member.queue.limited())
             });
         }
         audience.tell_activity();
-        Answer::First(kind)
+        Answer::First { kind, replaced }
+    }
+
+    /// Withdraws each of `ids` still asked of no connection, which is to be
+    /// settled as cancelled, and gives what waits on each. Pending first, as
+    /// [`Self::ask`] takes the locks.
+    pub(crate) fn withdraw_unsent(
+        &self,
+        pending: &PendingState,
+        ids: &[i64],
+    ) -> Vec<(i64, AskKind)> {
+        let mut owed = locked(pending);
+        let mut audience = locked(&self.0);
+        let withdrawn: Vec<(i64, AskKind)> = ids
+            .iter()
+            .filter_map(|id| {
+                let unsent = matches!(
+                    audience.asks.get(id),
+                    Some(Ask::Open { sent_to, .. }) if sent_to.is_empty()
+                );
+                if !unsent {
+                    return None;
+                }
+                audience.asks.remove(id);
+                owed.asks.remove(id).map(|kind| (*id, kind))
+            })
+            .collect();
+        drop(owed);
+        if !withdrawn.is_empty() {
+            audience.tell_activity();
+        }
+        withdrawn
     }
 
     /// Drops `id` once nothing waits on its answer, so a late one is refused
@@ -998,26 +1262,52 @@ impl Outbound {
 }
 
 /// Adds `member` and sends it every open request it renders, which it may
-/// answer too, each subagent asking one introduced ahead of it.
-fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) {
+/// answer too, each subagent asking one introduced ahead of it. Names each
+/// it could not be sent that no connection was sent and no other that
+/// renders it and still reads could be, which nobody can answer.
+fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i64> {
     member.strangers = audience.unkept_children();
-    let children = audience.buffer.as_ref().map(|buffer| &buffer.children);
-    for ask in audience.asks.values_mut() {
+    let Audience {
+        members,
+        asks,
+        buffer,
+        ..
+    } = audience;
+    let children = buffer.as_ref().map(|buffer| &buffer.children);
+    let mut unsent = Vec::new();
+    for (&ask_id, ask) in asks.iter_mut() {
         if let Ask::Open {
             rendering,
             sent_to,
+            replaced,
             request,
             subagent,
+            stand_in_only,
         } = ask
             && member.asks.renders(*rendering)
         {
             member.introduce(subagent.as_deref(), children);
-            if member.queue.push(request, false) {
-                sent_to.insert(id);
+            match member.queue.push_line(request, false) {
+                Pushed::Queued if !*stand_in_only => {}
+                Pushed::Queued | Pushed::StandIn => {
+                    replaced.insert(id);
+                }
+                Pushed::Undeliverable => {
+                    let rendered_elsewhere = members
+                        .values()
+                        .any(|other| other.asks.renders(*rendering) && !other.queue.cut_off());
+                    if sent_to.is_empty() && !rendered_elsewhere {
+                        unsent.push(ask_id);
+                    }
+                    continue;
+                }
+                Pushed::CutOff => continue,
             }
+            sent_to.insert(id);
         }
     }
-    audience.members.insert(id, member);
+    members.insert(id, member);
+    unsent
 }
 
 fn frame(message: impl Serialize) -> Option<Line> {
@@ -1070,8 +1360,9 @@ pub(crate) fn next_request_id() -> i64 {
 #[cfg(test)]
 mod tests {
     use agent_client_protocol_schema::v1::{
-        ContentBlock, ContentChunk, RequestPermissionRequest, TextContent, ToolCallId,
-        ToolCallUpdate, ToolCallUpdateFields,
+        ContentBlock, ContentChunk, RequestPermissionRequest, TextContent, ToolCall,
+        ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+        ToolCallUpdateFields,
     };
     use serde_json::json;
     use smol::future;
@@ -1083,7 +1374,7 @@ mod tests {
     use super::run_buffer::RUN_BUFFER_BYTES;
     use super::*;
     use crate::activity::{ActivityChange, SessionActivity};
-    use crate::translate;
+    use crate::{permissions, translate};
 
     const SESSION: &str = "session";
     const PROMPT_ID: &str = "prompt";
@@ -1121,6 +1412,17 @@ mod tests {
     const REPLAY_NEVER_CUTS: &str = "a replay alone does not cut a connection off";
     /// Chunks of a run that together just outgrow the run buffer.
     const OVERFLOWING_CHUNKS: usize = 2;
+    /// Too short for a long call id, long enough for its stand-in.
+    const BROWSER_LINE: usize = 1024;
+    const BIG_BROWSER_LINE: usize = 64 * 1024;
+    /// A budget a request of [`BROWSER_LINE`] fits, and a chunk of it does not.
+    const SENT_BUDGET: usize = 4 * BROWSER_LINE;
+    const LOCATION: &str = "/project/src/file-";
+    const CAUTION: &str = "Decision engine caution: May delete files (91%).";
+    const REJECT_KINDS: [&str; 2] = ["reject_once", "reject_always"];
+    /// As deep as serde parses a value on its own, so a tool call wrapping
+    /// it nests past that.
+    const DEEP_INPUT_LEVELS: usize = 127;
     const FORMS: AskCaps = AskCaps {
         form: true,
         url: false,
@@ -1139,7 +1441,7 @@ mod tests {
 
     fn connection(asks: &AskCaps) -> (ConnectionId, Outbound, Receiver<Frame>) {
         let id = ConnectionId::next();
-        let (outbound, frames) = Outbound::connection(id, usize::MAX);
+        let (outbound, frames) = Outbound::connection(id, usize::MAX, usize::MAX);
         outbound.renders(asks);
         (id, outbound, frames.queue)
     }
@@ -1687,7 +1989,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             session.answer(&pending, id, opener),
-            Answer::First(_)
+            Answer::First { .. }
         ));
         session.turn_ended(&Ok(StopReason::EndTurn));
 
@@ -1766,25 +2068,56 @@ mod tests {
         );
     }
 
-    /// A connection cut off at its budget is asked nothing more: a question
-    /// only it renders is not asked at all.
-    #[test]
-    fn a_question_only_a_cut_off_connection_renders_is_not_asked() {
-        let (_, session, _) = opened();
-        let (cut, _cut_frames) = Outbound::connection(ConnectionId::next(), STALLED_BUDGET);
+    /// A connection cut off at its budget is asked nothing more: a request
+    /// only such connections render waits for the next that attaches, as
+    /// the page reconnecting, which is asked it.
+    #[test_case(Rendering::Permission ; "permission")]
+    #[test_case(Rendering::Form ; "form")]
+    fn a_request_only_cut_off_connections_render_waits_for_the_next(rendering: Rendering) {
+        let (cut, cut_frames) =
+            Outbound::connection(ConnectionId::next(), STALLED_BUDGET, usize::MAX);
         cut.renders(&FORMS);
-        session.join(&cut);
+        let session = cut.session();
         session.session_update(&sid(), chunk(&LIVE.repeat(STALLED_BUDGET)));
+        let pending = PendingState::default();
 
-        let asked = session.ask(
-            &PendingState::default(),
-            AskKind::Elicitation,
-            Rendering::Form,
-            request(),
-            None,
-        );
+        let id = session
+            .ask(&pending, AskKind::Elicitation, rendering, request(), None)
+            .unwrap();
+        let (page_id, page, page_frames) = connection(&FORMS);
+        let unsent = session.join(&page);
 
-        assert!(asked.is_none());
+        assert!(asked(&cut_frames.queue).is_empty());
+        assert!(unsent.is_empty());
+        assert_eq!(asked(&page_frames), [Value::from(id)]);
+        assert!(matches!(
+            session.answer(&pending, id, page_id),
+            Answer::First { .. }
+        ));
+    }
+
+    /// A request asked while no connection is attached is held, not
+    /// cancelled, and sent to the next that attaches.
+    #[test]
+    fn a_request_asked_of_nobody_waits_for_the_next_connection() {
+        let (_, session, _) = opened();
+        session.detach(|_| true);
+        let pending = PendingState::default();
+
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+        let (_, page, page_frames) = connection(&AskCaps::default());
+        let unsent = session.join(&page);
+
+        assert!(unsent.is_empty());
+        assert_eq!(asked(&page_frames), [Value::from(id)]);
     }
 
     /// A connection cut off after it was asked can no longer answer, since
@@ -1793,7 +2126,7 @@ mod tests {
     fn an_answer_from_a_connection_cut_off_since_its_ask_is_refused() {
         let (opener, session, _) = opened();
         let cut_id = ConnectionId::next();
-        let (cut, _cut_frames) = Outbound::connection(cut_id, STALLED_BUDGET);
+        let (cut, _cut_frames) = Outbound::connection(cut_id, STALLED_BUDGET, usize::MAX);
         session.join(&cut);
         let pending = PendingState::default();
         let id = session
@@ -1814,7 +2147,10 @@ mod tests {
         ));
         assert!(matches!(
             session.answer(&pending, id, opener),
-            Answer::First(AskKind::ResolvedPermission)
+            Answer::First {
+                kind: AskKind::ResolvedPermission,
+                replaced: false
+            }
         ));
     }
 
@@ -1823,7 +2159,8 @@ mod tests {
     #[test]
     fn a_connection_past_its_budget_is_cut_off_while_the_others_stream() {
         let (_, session, read) = opened();
-        let (stalled, stalled_frames) = Outbound::connection(ConnectionId::next(), STALLED_BUDGET);
+        let (stalled, stalled_frames) =
+            Outbound::connection(ConnectionId::next(), STALLED_BUDGET, usize::MAX);
         session.join(&stalled);
 
         for _ in 0..SENT {
@@ -1849,7 +2186,8 @@ mod tests {
     #[test]
     fn a_replay_past_the_budget_is_queued_and_a_stall_after_it_is_cut_off() {
         let (_, session, _) = opened();
-        let (stalled, stalled_frames) = Outbound::connection(ConnectionId::next(), STALLED_BUDGET);
+        let (stalled, stalled_frames) =
+            Outbound::connection(ConnectionId::next(), STALLED_BUDGET, usize::MAX);
 
         replay_past_the_budget(&session, &stalled);
         let replayed = stalled_frames.queued();
@@ -1870,7 +2208,8 @@ mod tests {
     fn two_replays_past_the_budget_on_one_connection_are_both_queued() {
         let (_, first, _) = opened();
         let (_, second, _) = opened();
-        let (loader, frames) = Outbound::connection(ConnectionId::next(), STALLED_BUDGET);
+        let (loader, frames) =
+            Outbound::connection(ConnectionId::next(), STALLED_BUDGET, usize::MAX);
 
         replay_past_the_budget(&first, &loader);
         replay_past_the_budget(&second, &loader);
@@ -1905,7 +2244,8 @@ mod tests {
     /// load refused or given up counts no more.
     #[test]
     fn a_load_counts_from_its_admission_until_its_client_reads_it_or_it_is_given_up() {
-        let (loader, frames) = Outbound::connection(ConnectionId::next(), LOADING_BUDGET);
+        let (loader, frames) =
+            Outbound::connection(ConnectionId::next(), LOADING_BUDGET, usize::MAX);
 
         let first = loader.reserve_load().unwrap();
         let second = loader.reserve_load().unwrap();
@@ -1995,27 +2335,28 @@ mod tests {
         ));
         assert!(matches!(
             session.answer(&pending, id, opener),
-            Answer::First(AskKind::ResolvedPermission)
+            Answer::First {
+                kind: AskKind::ResolvedPermission,
+                replaced: false
+            }
         ));
     }
 
     /// A question goes only to the connections that render it, on asking
-    /// and on attaching; with none attached that does, it is not asked.
+    /// and on attaching; with none attached that does, it waits for one.
     #[test]
     fn a_question_reaches_only_the_connections_that_render_it() {
         let (_, session, opener_frames) = opened();
         let pending = PendingState::default();
-        assert!(
-            session
-                .ask(
-                    &pending,
-                    AskKind::Elicitation,
-                    Rendering::Form,
-                    request(),
-                    None
-                )
-                .is_none()
-        );
+        let held = session
+            .ask(
+                &pending,
+                AskKind::Elicitation,
+                Rendering::Form,
+                request(),
+                None,
+            )
+            .unwrap();
         let (_, capable, capable_frames) = connection(&FORMS);
         session.join(&capable);
 
@@ -2035,7 +2376,851 @@ mod tests {
 
         assert!(asked(&opener_frames).is_empty());
         assert!(asked(&unable_frames).is_empty());
-        assert_eq!(asked(&capable_frames), [Value::from(id)]);
-        assert_eq!(asked(&also_capable_frames), [Value::from(id)]);
+        let mut both = [Value::from(held), Value::from(id)];
+        assert_eq!(asked(&capable_frames), both);
+        let mut joined = asked(&also_capable_frames);
+        joined.sort_by_key(|id| id.as_i64());
+        both.sort_by_key(|id| id.as_i64());
+        assert_eq!(joined, both);
+    }
+
+    /// A browser's: one line takes at most this.
+    fn browser() -> (ConnectionId, Outbound, Receiver<Frame>) {
+        limited(BROWSER_LINE)
+    }
+
+    /// A browser whose line limit is past [`shape::MAX_ROUTING_BYTES`].
+    fn big_browser() -> (ConnectionId, Outbound, Receiver<Frame>) {
+        limited(BIG_BROWSER_LINE)
+    }
+
+    fn limited(max_line: usize) -> (ConnectionId, Outbound, Receiver<Frame>) {
+        let id = ConnectionId::next();
+        let (outbound, frames) = Outbound::connection(id, usize::MAX, max_line);
+        (id, outbound, frames.queue)
+    }
+
+    /// A permission request on a card `call` names, with `locations`, which
+    /// are never cut.
+    fn permission_on(call: String, locations: usize) -> AgentRequest {
+        let locations: Vec<ToolCallLocation> = (0..locations)
+            .map(|index| ToolCallLocation::new(format!("{LOCATION}{index}")))
+            .collect();
+        AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
+            sid(),
+            ToolCallUpdate::new(
+                ToolCallId::from(call),
+                ToolCallUpdateFields::new().locations(locations),
+            ),
+            Vec::new(),
+        ))
+    }
+
+    fn unroutable() -> AgentRequest {
+        permission_on("c".repeat(BROWSER_LINE), 0)
+    }
+
+    /// A request no connection attached could be sent, by what routes it,
+    /// is asked of none and left to be settled as cancelled, with nothing
+    /// waiting, so a connection attaching later is not asked it either.
+    #[test]
+    fn an_ask_no_connection_can_be_sent_is_undeliverable() {
+        let (_, opener, frames) = browser();
+        let session = opener.session();
+        let pending = PendingState::default();
+
+        let asked_of = session.ask(
+            &pending,
+            AskKind::ResolvedPermission,
+            Rendering::Permission,
+            unroutable(),
+            None,
+        );
+        let (_, roomy, roomy_frames) = connection(&AskCaps::default());
+        let unsent = session.join(&roomy);
+
+        assert_eq!(asked_of, Err(Undeliverable));
+        assert!(frames.is_empty());
+        assert!(locked(&pending).asks.is_empty());
+        assert!(unsent.is_empty());
+        assert!(asked(&roomy_frames).is_empty());
+    }
+
+    /// Routing longer than [`shape::MAX_ROUTING_BYTES`] reaches no
+    /// connection with a line limit, so a request routed by it is cancelled
+    /// at once whoever is attached, unless one without a limit is sent it.
+    #[test_case(false, false => None ; "nobody_attached")]
+    #[test_case(true, false => None ; "a_browser_attached")]
+    #[test_case(false, true => Some(true) ; "a_stdio_client_attached")]
+    fn an_ask_routed_past_the_cap_is_cancelled_unless_stdio_takes_it(
+        browser_attached: bool,
+        stdio_attached: bool,
+    ) -> Option<bool> {
+        let (_, session, _) = opened();
+        session.detach(|_| true);
+        let (_, page, page_frames) = big_browser();
+        let (_, stdio, stdio_frames) = connection(&AskCaps::default());
+        if browser_attached {
+            session.join(&page);
+        }
+        if stdio_attached {
+            session.join(&stdio);
+        }
+        let pending = PendingState::default();
+
+        let asked_of = session.ask(
+            &pending,
+            AskKind::ResolvedPermission,
+            Rendering::Permission,
+            permission_on("c".repeat(shape::MAX_ROUTING_BYTES + 1), 0),
+            None,
+        );
+
+        assert!(asked(&page_frames).is_empty());
+        let open = locked(&pending).asks.is_empty();
+        asked_of
+            .ok()
+            .map(|id| asked(&stdio_frames) == [Value::from(id)] && !open)
+    }
+
+    /// An ask held for a connection that, once it attaches, cannot be sent
+    /// it, which no other could be either, is named for cancelling.
+    #[test]
+    fn a_held_ask_the_next_connection_cannot_be_sent_is_named_unsent() {
+        let (_, session, _) = opened();
+        session.detach(|_| true);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                unroutable(),
+                None,
+            )
+            .unwrap();
+        let (_, page, page_frames) = browser();
+
+        let unsent = session.join(&page);
+        let withdrawn = session.withdraw_unsent(&pending, &unsent);
+
+        assert_eq!(unsent, [id]);
+        assert!(matches!(
+            withdrawn.as_slice(),
+            [(withdrawn_id, AskKind::ResolvedPermission)] if *withdrawn_id == id
+        ));
+        assert!(page_frames.is_empty());
+        assert!(locked(&pending).asks.is_empty());
+        assert!(matches!(
+            session.answer(&pending, id, ConnectionId::TEST),
+            Answer::NotAsked
+        ));
+    }
+
+    /// Only an ask still sent to nobody is withdrawn as unsent.
+    #[test]
+    fn an_ask_sent_since_is_not_withdrawn_as_unsent() {
+        let (_, session, _) = opened();
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+
+        assert!(session.withdraw_unsent(&pending, &[id]).is_empty());
+        assert!(locked(&pending).asks.contains_key(&id));
+    }
+
+    /// A connection that cannot be sent a held ask names it for cancelling
+    /// only while no connection was sent it: one cut off before it was sent
+    /// does not count, and one sent it before it was cut off keeps it open.
+    #[test_case(STALLED_BUDGET => true ; "cut_off_before_it_was_sent")]
+    #[test_case(SENT_BUDGET => false ; "cut_off_after_it_was_sent")]
+    fn a_held_ask_is_named_unsent_only_while_nobody_was_sent_it(budget: usize) -> bool {
+        let (cut, _cut_frames) = Outbound::connection(ConnectionId::next(), budget, usize::MAX);
+        let session = cut.session();
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                unroutable(),
+                None,
+            )
+            .unwrap();
+        session.session_update(&sid(), chunk(&LIVE.repeat(budget)));
+        let (_, page, _) = browser();
+
+        session.join(&page) == [id]
+    }
+
+    /// A held ask is named for cancelling by the first connection that
+    /// cannot be sent it, and not again while that one still reads.
+    #[test]
+    fn a_held_ask_is_named_unsent_once_while_its_namer_still_reads() {
+        let (_, session, _) = opened();
+        session.detach(|_| true);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                unroutable(),
+                None,
+            )
+            .unwrap();
+        let (_, first, _) = browser();
+        let (_, second, _) = browser();
+
+        let named = [session.join(&first), session.join(&second)];
+
+        assert_eq!(named, [vec![id], Vec::new()]);
+    }
+
+    /// A held ask the next connection is sent as a stand-in is answered by
+    /// that connection as one.
+    #[test]
+    fn a_held_ask_sent_as_a_stand_in_is_answered_as_one() {
+        let (_, session, _) = opened();
+        session.detach(|_| true);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_on(CALL.to_owned(), BROWSER_LINE / LOCATION.len()),
+                None,
+            )
+            .unwrap();
+        let (page_id, page, page_frames) = browser();
+
+        let unsent = session.join(&page);
+
+        assert!(unsent.is_empty());
+        assert_eq!(asked(&page_frames), [Value::from(id)]);
+        assert!(matches!(
+            session.answer(&pending, id, page_id),
+            Answer::First { replaced: true, .. }
+        ));
+    }
+
+    /// A permission request on the card [`CALL`] that shows `shown` and
+    /// offers every option.
+    fn permission_showing(shown: &str) -> AgentRequest {
+        AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
+            sid(),
+            ToolCallUpdate::new(
+                ToolCallId::from(CALL.to_owned()),
+                ToolCallUpdateFields::new().content(vec![ToolCallContent::from(
+                    ContentBlock::Text(TextContent::new(shown)),
+                )]),
+            ),
+            permissions::permission_options(),
+        ))
+    }
+
+    /// The option kinds a request `asked` offers.
+    fn option_kinds(asked: &Value) -> Vec<Value> {
+        asked["params"]["options"]
+            .as_array()
+            .expect("options")
+            .iter()
+            .map(|option| option["kind"].clone())
+            .collect()
+    }
+
+    fn replaced_mark(asked: &Value) -> &Value {
+        &asked["params"]["_meta"][translate::META_NAMESPACE][shape::REPLACED_FIELD]
+    }
+
+    /// A change to an open request's card that a connection is shown less
+    /// of leaves it answering as one sent a stand-in, since it was not shown
+    /// what it would approve; a connection shown the change whole answers
+    /// as asked.
+    #[test_case(true, BROWSER_LINE => true ; "by_a_browser_shown_less")]
+    #[test_case(false, BROWSER_LINE => false ; "by_stdio_shown_it_whole")]
+    #[test_case(true, 1 => false ; "by_a_browser_shown_a_short_change_whole")]
+    fn an_amended_ask_is_answered_as_a_stand_in_where_shown_less(
+        by_browser: bool,
+        repeats: usize,
+    ) -> bool {
+        let (browser_id, opener, browser_frames) = browser();
+        let session = opener.session();
+        let (stdio_id, stdio, _) = connection(&AskCaps::default());
+        session.join(&stdio);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_on(CALL.to_owned(), 0),
+                None,
+            )
+            .unwrap();
+        assert_eq!(asked(&browser_frames), [Value::from(id)]);
+
+        let amended = permission_showing(&LIVE.repeat(repeats));
+
+        session.amend_asks(&[id], &sid(), tool_output(CALL, repeats), &amended, None);
+
+        let by = if by_browser { browser_id } else { stdio_id };
+        let Answer::First { replaced, .. } = session.answer(&pending, id, by) else {
+            panic!("the first answer");
+        };
+        replaced
+    }
+
+    /// A connection shown less of a change to an open request's card is
+    /// asked it again under its id, as the stand-in it takes, which offers
+    /// only its rejections; stdio, shown the change whole, is not asked again.
+    #[test]
+    fn an_ask_a_connection_is_shown_less_of_is_asked_again_as_a_stand_in() {
+        let (_, opener, browser_frames) = browser();
+        let session = opener.session();
+        let (_, stdio, stdio_frames) = connection(&AskCaps::default());
+        session.join(&stdio);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        let asked_whole = browser_frames.try_recv().unwrap().message();
+        assert_eq!(asked(&stdio_frames), [Value::from(id)]);
+        let amended = permission_showing(&LIVE.repeat(BROWSER_LINE));
+
+        session.amend_asks(
+            &[id],
+            &sid(),
+            tool_output(CALL, BROWSER_LINE),
+            &amended,
+            None,
+        );
+
+        let shown: Vec<Value> = browser_frames
+            .drain()
+            .map(|frame| frame.message())
+            .collect();
+        let [update, asked_again] = shown.as_slice() else {
+            panic!("an update and the request again: {shown:?}");
+        };
+        assert!(replaced_mark(&asked_whole).is_null());
+        assert_eq!(update["method"], SESSION_UPDATE_METHOD);
+        assert_eq!(asked_again["id"], id);
+        assert_eq!(*replaced_mark(asked_again), true);
+        assert_eq!(option_kinds(asked_again), REJECT_KINDS);
+        assert!(asked(&stdio_frames).is_empty());
+    }
+
+    /// A connection that attaches after an open request's card changed is
+    /// asked what the request shows now: whole, with the change, where it
+    /// takes it, else as a stand-in it answers as one.
+    #[test_case(BIG_BROWSER_LINE => (true, false) ; "a_browser_that_takes_it_whole")]
+    #[test_case(BROWSER_LINE => (false, true) ; "a_browser_sent_a_stand_in")]
+    fn a_connection_joining_after_a_change_is_asked_what_it_shows_now(
+        max_line: usize,
+    ) -> (bool, bool) {
+        let (_, session, _) = opened();
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        let shown = format!("{}\n\n{CAUTION}", LIVE.repeat(BROWSER_LINE));
+        let update = SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            ToolCallId::from(CALL.to_owned()),
+            ToolCallUpdateFields::new(),
+        ));
+        session.amend_asks(&[id], &sid(), update, &permission_showing(&shown), None);
+        let (page_id, page, page_frames) = limited(max_line);
+
+        session.join(&page);
+
+        let asked: Vec<Value> = page_frames
+            .drain()
+            .map(|frame| frame.message())
+            .filter(|message| message["id"] == id)
+            .collect();
+        let [asked] = asked.as_slice() else {
+            panic!("the request once: {asked:?}");
+        };
+        let Answer::First { replaced, .. } = session.answer(&pending, id, page_id) else {
+            panic!("the first answer");
+        };
+        assert_eq!(*replaced_mark(asked) == true, replaced);
+        (asked.to_string().contains(CAUTION), replaced)
+    }
+
+    /// A browser keeps the card it was asked on until it is asked again, so
+    /// a change it is shown whole asks it again under the same id, whole,
+    /// caution included, and it answers as asked. Stdio is not asked again.
+    #[test]
+    fn a_change_a_browser_is_shown_whole_asks_it_again_whole() {
+        let (browser_id, opener, browser_frames) = browser();
+        let session = opener.session();
+        let (_, stdio, stdio_frames) = connection(&AskCaps::default());
+        session.join(&stdio);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        browser_frames.drain();
+        assert_eq!(asked(&stdio_frames), [Value::from(id)]);
+        let shown = format!("{CALL}\n\n{CAUTION}");
+
+        session.amend_asks(
+            &[id],
+            &sid(),
+            tool_output(CALL, 1),
+            &permission_showing(&shown),
+            None,
+        );
+
+        let sent: Vec<Value> = browser_frames
+            .drain()
+            .map(|frame| frame.message())
+            .collect();
+        let [update, asked_again] = sent.as_slice() else {
+            panic!("an update and the request again: {sent:?}");
+        };
+        assert_eq!(update["method"], SESSION_UPDATE_METHOD);
+        assert_eq!(asked_again["id"], id);
+        assert!(asked_again.to_string().contains(CAUTION));
+        assert!(replaced_mark(asked_again).is_null());
+        assert!(asked(&stdio_frames).is_empty());
+        assert!(matches!(
+            session.answer(&pending, id, browser_id),
+            Answer::First {
+                replaced: false,
+                ..
+            }
+        ));
+    }
+
+    /// A connection already sent a request as a stand-in is not sent it
+    /// again when what it shows changes again: only the change is queued.
+    #[test]
+    fn a_connection_sent_a_stand_in_is_not_asked_again_on_the_next_change() {
+        let page_id = ConnectionId::next();
+        let (opener, frames) = Outbound::connection(page_id, usize::MAX, BROWSER_LINE);
+        let session = opener.session();
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        let amended = |repeats| permission_showing(&LIVE.repeat(repeats));
+        let change = || tool_output(CALL, BROWSER_LINE);
+        session.amend_asks(&[id], &sid(), change(), &amended(BROWSER_LINE), None);
+        assert_eq!(asked(&frames.queue), [Value::from(id), Value::from(id)]);
+        let queued = frames.queued();
+
+        session.amend_asks(&[id], &sid(), change(), &amended(BROWSER_LINE + 1), None);
+
+        assert_only_updates_queued_since(&frames, queued);
+    }
+
+    /// A change that leaves a request as it was asked asks nobody again:
+    /// only the change is queued.
+    #[test]
+    fn a_change_that_leaves_a_request_as_it_was_asks_nobody_again() {
+        let (opener, frames) = Outbound::connection(ConnectionId::next(), usize::MAX, BROWSER_LINE);
+        let session = opener.session();
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        assert_eq!(asked(&frames.queue), [Value::from(id)]);
+        let queued = frames.queued();
+
+        session.amend_asks(
+            &[id],
+            &sid(),
+            tool_output(CALL, 1),
+            &permission_showing(CALL),
+            None,
+        );
+
+        assert_only_updates_queued_since(&frames, queued);
+    }
+
+    /// Asserts that each line `frames` holds is a session update, and that
+    /// they are all it queued since it held `queued` bytes.
+    fn assert_only_updates_queued_since(frames: &Frames, queued: usize) {
+        let lines: Vec<Line> = frames
+            .queue
+            .drain()
+            .map(|frame| match frame {
+                Frame::Line { line, .. } => line,
+                other => panic!("a live line: {:?}", other.message()),
+            })
+            .collect();
+        assert!(lines.iter().all(|line| {
+            serde_json::from_str::<Value>(line).unwrap()["method"] == SESSION_UPDATE_METHOD
+        }));
+        assert_eq!(
+            frames.queued() - queued,
+            lines.iter().map(|line| line.len()).sum::<usize>()
+        );
+    }
+
+    /// A request whose change could not be framed is asked only as a
+    /// stand-in from then on: a browser asked it is sent one under its id,
+    /// and so is whoever attaches later, each answering as one sent a
+    /// stand-in.
+    #[test_case(true ; "by_the_browser_asked_it")]
+    #[test_case(false ; "by_a_connection_attaching_later")]
+    fn an_ask_whose_change_cannot_be_framed_is_asked_only_as_a_stand_in(by_browser: bool) {
+        let (browser_id, opener, browser_frames) = browser();
+        let session = opener.session();
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        browser_frames.drain();
+        let change = frame(session_notification(&sid(), tool_output(CALL, 1), None)).unwrap();
+
+        session.amend(&change, &sid(), &[(id, None)], None);
+
+        let (late_id, late, late_frames) = connection(&AskCaps::default());
+        session.join(&late);
+        for frames in [&browser_frames, &late_frames] {
+            let stood_in: Vec<Value> = frames
+                .drain()
+                .map(|frame| frame.message())
+                .filter(|message| message["id"] == id)
+                .collect();
+            let [stood_in] = stood_in.as_slice() else {
+                panic!("the request once: {stood_in:?}");
+            };
+            assert_eq!(*replaced_mark(stood_in), true);
+            assert_eq!(option_kinds(stood_in), REJECT_KINDS);
+        }
+        let by = if by_browser { browser_id } else { late_id };
+        assert!(matches!(
+            session.answer(&pending, id, by),
+            Answer::First { replaced: true, .. }
+        ));
+    }
+
+    /// The connection that settles a request is told it is resolved where
+    /// its lines are limited, after the request queued for it again under
+    /// the same id, so a browser that answered before that arrived drops it.
+    /// Stdio, never asked twice, is not told.
+    #[test_case(true => true ; "a_browser")]
+    #[test_case(false => false ; "stdio")]
+    fn the_connection_that_answers_is_told_where_its_lines_are_limited(by_browser: bool) -> bool {
+        let (browser_id, opener, browser_frames) = browser();
+        let session = opener.session();
+        let (stdio_id, stdio, stdio_frames) = connection(&AskCaps::default());
+        session.join(&stdio);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_showing(CALL),
+                None,
+            )
+            .unwrap();
+        session.amend_asks(
+            &[id],
+            &sid(),
+            tool_output(CALL, BROWSER_LINE),
+            &permission_showing(&LIVE.repeat(BROWSER_LINE)),
+            None,
+        );
+        let (by, frames) = if by_browser {
+            (browser_id, &browser_frames)
+        } else {
+            (stdio_id, &stdio_frames)
+        };
+
+        session.answer(&pending, id, by);
+
+        let sent: Vec<Value> = frames.drain().map(|frame| frame.message()).collect();
+        let [.., before, last] = sent.as_slice() else {
+            panic!("the request and the change: {sent:?}");
+        };
+        let told = last["method"] == REQUEST_RESOLVED_METHOD;
+        if told {
+            assert_eq!(last["params"]["requestId"], id);
+            assert_eq!(before["id"], id);
+        }
+        told
+    }
+
+    /// Another connection that takes the request keeps it waiting for its
+    /// answer, while the one that cannot take it is not counted as asked.
+    #[test]
+    fn an_ask_another_connection_can_be_sent_stays_pending_for_it() {
+        let (browser_id, opener, browser_frames) = browser();
+        let session = opener.session();
+        let (other_id, other, other_frames) = connection(&AskCaps::default());
+        session.join(&other);
+        let pending = PendingState::default();
+
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                unroutable(),
+                None,
+            )
+            .unwrap();
+
+        assert!(asked(&browser_frames).is_empty());
+        assert_eq!(asked(&other_frames), [Value::from(id)]);
+        assert!(locked(&pending).asks.contains_key(&id));
+        assert!(matches!(
+            session.answer(&pending, id, browser_id),
+            Answer::NotAsked
+        ));
+        assert!(matches!(
+            session.answer(&pending, id, other_id),
+            Answer::First {
+                replaced: false,
+                ..
+            }
+        ));
+    }
+
+    /// A connection sent a request as a stand-in answers it as one; a
+    /// connection sent it whole answers it as asked.
+    #[test_case(true ; "by_the_connection_sent_a_stand_in")]
+    #[test_case(false ; "by_the_connection_sent_it_whole")]
+    fn an_answer_says_whether_its_connection_was_sent_a_stand_in(by_browser: bool) {
+        let (browser_id, opener, browser_frames) = browser();
+        let session = opener.session();
+        let (other_id, other, _) = connection(&AskCaps::default());
+        session.join(&other);
+        let pending = PendingState::default();
+        let id = session
+            .ask(
+                &pending,
+                AskKind::ResolvedPermission,
+                Rendering::Permission,
+                permission_on(CALL.to_owned(), BROWSER_LINE / LOCATION.len()),
+                None,
+            )
+            .unwrap();
+        let stand_in = browser_frames.try_recv().unwrap().message();
+        assert!(
+            stand_in
+                .to_string()
+                .contains(shape::NOT_SHOWN_IN_THE_BROWSER),
+            "{stand_in}"
+        );
+
+        let by = if by_browser { browser_id } else { other_id };
+        let answered = session.answer(&pending, id, by);
+
+        assert!(matches!(
+            answered,
+            Answer::First { replaced, .. } if replaced == by_browser
+        ));
+    }
+
+    fn tool_call(id: &str) -> SessionUpdate {
+        SessionUpdate::ToolCall(ToolCall::new(ToolCallId::from(id.to_owned()), CALL))
+    }
+
+    fn tool_done(id: &str) -> SessionUpdate {
+        tool_output(id, BIG_BROWSER_LINE)
+    }
+
+    /// The end of the call `id`, showing [`LIVE`] `repeats` times.
+    fn tool_output(id: &str, repeats: usize) -> SessionUpdate {
+        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+            ToolCallId::from(id.to_owned()),
+            ToolCallUpdateFields::new()
+                .status(ToolCallStatus::Completed)
+                .content(vec![ToolCallContent::from(ContentBlock::Text(
+                    TextContent::new(LIVE.repeat(repeats)),
+                ))]),
+        ))
+    }
+
+    /// The longest tool call id whose announcement still fits a line of
+    /// [`BIG_BROWSER_LINE`], by what the announcement takes besides it.
+    fn longest_announced_id() -> String {
+        let overhead = frame(session_notification(&sid(), tool_call(""), None))
+            .unwrap()
+            .len();
+        "c".repeat(BIG_BROWSER_LINE - overhead)
+    }
+
+    fn methods_and_calls(frames: &Receiver<Frame>) -> Vec<(Value, Value)> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .map(|message| {
+                let call = message["params"]["update"]["toolCallId"].clone();
+                (message["method"].clone(), call)
+            })
+            .collect()
+    }
+
+    /// A tool call whose id fits its announcement but takes more than any
+    /// connection with a line limit takes is never announced to a browser,
+    /// so no card of it is left waiting for an end the browser could never
+    /// be sent; the browser is told once a turn that something was not
+    /// shown, by the session alone, while a stdio client is sent it all.
+    #[test]
+    fn a_tool_call_routed_past_the_cap_is_never_announced_to_a_browser() {
+        let (page_id, page, page_frames) = big_browser();
+        let session = page.session();
+        let (_, stdio, stdio_frames) = connection(&AskCaps::default());
+        session.join(&stdio);
+        let id = longest_announced_id();
+        assert!(id.len() > shape::MAX_ROUTING_BYTES);
+
+        session.session_update(&sid(), tool_call(&id));
+        session.session_update(&sid(), tool_done(&id));
+        let first_turn = methods_and_calls(&page_frames);
+        let caller = Caller {
+            connection: page_id,
+            request: RequestId::Number(1),
+        };
+        session.turn_started(&sid(), &caller, CALL);
+        session.session_update(&sid(), tool_call(&id));
+
+        let unshown = || (Value::from(UNSHOWN_METHOD), Value::Null);
+        assert_eq!(first_turn, [unshown()]);
+        assert_eq!(methods_and_calls(&page_frames), [unshown()]);
+        let called = Value::from(id);
+        let streamed: Vec<Value> = methods_and_calls(&stdio_frames)
+            .into_iter()
+            .filter(|(method, _)| method == SESSION_UPDATE_METHOD)
+            .map(|(_, call)| call)
+            .collect();
+        assert_eq!(streamed, [called.clone(), called.clone(), called]);
+    }
+
+    /// A tool call whose input parses on its own but nests past what serde
+    /// parses once the call wraps it.
+    fn deep_tool_call(id: &str) -> SessionUpdate {
+        let input = (0..DEEP_INPUT_LEVELS).fold(Value::Null, |inner, _| Value::Array(vec![inner]));
+        assert!(serde_json::from_str::<Value>(&input.to_string()).is_ok());
+        let call = ToolCall::new(ToolCallId::from(id.to_owned()), CALL).raw_input(input);
+        let update = SessionUpdate::ToolCall(call);
+        let line = frame(session_notification(&sid(), update.clone(), None)).unwrap();
+        assert!(serde_json::from_str::<Value>(&line).is_err());
+        update
+    }
+
+    fn sent_lines(frames: &Receiver<Frame>) -> Vec<Line> {
+        frames
+            .drain()
+            .map(|frame| match frame {
+                Frame::Line { line, .. } => line,
+                Frame::Replay(_) | Frame::End => panic!("only live lines were sent"),
+            })
+            .collect()
+    }
+
+    /// A call whose input nests past what serde parses is routed by its id
+    /// all the same: one past the cap is never shown to a browser, start or
+    /// end, while a stdio client is sent both.
+    #[test]
+    fn a_deep_tool_call_routed_past_the_cap_reaches_only_stdio() {
+        let (_, page, page_frames) = big_browser();
+        let session = page.session();
+        let (_, stdio, stdio_frames) = connection(&AskCaps::default());
+        session.join(&stdio);
+        let id = "c".repeat(shape::MAX_ROUTING_BYTES + 1);
+
+        session.session_update(&sid(), deep_tool_call(&id));
+        session.session_update(&sid(), tool_done(&id));
+
+        assert_eq!(
+            methods_and_calls(&page_frames),
+            [(Value::from(UNSHOWN_METHOD), Value::Null)]
+        );
+        let called = format!(r#""toolCallId":"{id}""#);
+        let streamed = sent_lines(&stdio_frames);
+        assert_eq!(streamed.len(), 2);
+        assert!(streamed.iter().all(|line| line.contains(&called)));
+    }
+
+    /// A call whose input nests past what serde parses, routed within the
+    /// cap, reaches a browser as it is written, and so does its end.
+    #[test]
+    fn a_deep_tool_call_routed_within_the_cap_reaches_a_browser() {
+        let (_, page, page_frames) = big_browser();
+        let session = page.session();
+        let started = deep_tool_call(CALL);
+        let start = frame(session_notification(&sid(), started.clone(), None)).unwrap();
+
+        session.session_update(&sid(), started);
+        session.session_update(&sid(), tool_done(CALL));
+
+        let shown = sent_lines(&page_frames);
+        let [shown_start, shown_end] = shown.as_slice() else {
+            panic!("a start and an end: {}", shown.len());
+        };
+        assert_eq!(**shown_start, *start);
+        let end: Value = serde_json::from_str(shown_end).unwrap();
+        assert_eq!(end["params"]["update"]["toolCallId"], CALL);
+        assert_eq!(end["params"]["update"]["status"], "completed");
+    }
+
+    /// Connections sharing a line limit are sent the same lines, shaped once.
+    #[test]
+    fn connections_sharing_a_line_limit_share_the_shaped_lines() {
+        let (_, opener, first) = browser();
+        let session = opener.session();
+        let (_, second_browser, second) = browser();
+        session.join(&second_browser);
+
+        session.session_update(&sid(), chunk(&"x".repeat(2 * BROWSER_LINE)));
+
+        let (first, second) = (sent_lines(&first), sent_lines(&second));
+        assert!(first.len() > 1, "{}", first.len());
+        assert_eq!(first.len(), second.len());
+        assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 }

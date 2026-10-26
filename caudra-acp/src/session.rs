@@ -13,6 +13,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill;
@@ -34,8 +35,8 @@ use smol::{Timer, future};
 use tracing::{debug, warn};
 
 use crate::asks::{
-    ClientUpdates, request_permission, resolve_presented_permission, update_presented_permission,
-    withdraw_asks,
+    ClientUpdates, PermissionAsker, present_permission_update, request_permission,
+    resolve_presented_permission, withdraw_asks,
 };
 use crate::child_work::{
     ChildContext, ChildTier, ChildWork, Children, StopOutcome, UNKNOWN_SUBAGENT, watch_tasks,
@@ -204,7 +205,7 @@ impl SessionState {
     /// While one is still owed an answer, a prompt delivered as a steer joins
     /// the running turn and any other is refused.
     pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
-        let directive = PromptDirective::of(request.meta.as_ref());
+        let directive = PromptDirective::of(request.meta.as_ref())?;
         let mut pending = locked(&self.pending);
         if pending.agent_gone {
             return Err(session_ended());
@@ -457,6 +458,7 @@ impl SessionState {
             outbound: self.outbound.clone(),
             server,
             pending: Arc::clone(&self.pending),
+            permissions: Arc::clone(&self.handle.permissions),
             registry: Arc::clone(&self.runtime.registry),
             cwd: self.cwd.clone(),
             home: paths::home(),
@@ -502,6 +504,8 @@ pub(crate) struct EventPump {
     /// the main loop owns them.
     pub(crate) server: WeakSender<Incoming>,
     pub(crate) pending: PendingState,
+    /// What settles a permission request no connection could be sent.
+    pub(crate) permissions: Arc<PermissionManager>,
     /// The session's own tools, which name the kind each call reports.
     pub(crate) registry: Arc<ToolRegistry>,
     pub(crate) cwd: PathBuf,
@@ -530,6 +534,7 @@ impl EventPump {
             outbound,
             server,
             pending,
+            permissions,
             registry,
             cwd,
             home,
@@ -652,6 +657,7 @@ impl EventPump {
                 let ctx = ChildContext {
                     outbound: &outbound,
                     pending: &pending,
+                    permissions: &permissions,
                     registry: &registry,
                     cwd: &cwd,
                     home: home.as_deref(),
@@ -723,11 +729,16 @@ impl EventPump {
                     translate::usage_update(&event, cost_total)
                 }
                 AgentEvent::PermissionRequest(request) => {
-                    request_permission(&outbound, &pending, &sid, &announced, *request);
+                    let asker = PermissionAsker {
+                        outbound: &outbound,
+                        pending: &pending,
+                        permissions: &permissions,
+                    };
+                    request_permission(&asker, &sid, &announced, *request);
                     continue;
                 }
                 AgentEvent::PermissionRequestUpdated(request) => {
-                    update_presented_permission(&outbound, &pending, &sid, &announced, &request);
+                    present_permission_update(&outbound, &pending, &sid, &request, None);
                     continue;
                 }
                 AgentEvent::PermissionRequestResolved { request_id, .. } => {
@@ -1053,7 +1064,7 @@ mod tests {
     use crate::server::SessionSlot;
     use crate::test_support::{
         ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, PLAN_FILE, PROMPT_ID,
-        TestServer, caller, no_server, owed, stored_local_plan,
+        TestServer, caller, no_server, owed, permission_manager, stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID, PromptIdentity};
 
@@ -1151,6 +1162,7 @@ mod tests {
             outbound,
             server: no_server(),
             pending: PendingState::default(),
+            permissions: permission_manager(),
             registry: Arc::default(),
             cwd: PathBuf::new(),
             home: None,
@@ -1726,7 +1738,8 @@ mod tests {
                 != END_MARKER
             {}
 
-            let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
             outbound
                 .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
                 .unwrap();
@@ -1775,7 +1788,8 @@ mod tests {
             event_tx.send(run_envelope(end, PROMPTED_RUN)).unwrap();
             let shown = kinds_until_end(&opener_frames).await;
 
-            let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
             outbound
                 .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
                 .unwrap();
@@ -1899,7 +1913,8 @@ mod tests {
                 .unwrap();
             opener_frames.recv_async().await.unwrap();
             saved.record(PROMPTED_RUN, || Ok::<(), ()>(())).unwrap();
-            let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
             outbound
                 .attach(&late, &SessionId::from(String::new()), || Ok(Vec::new()))
                 .unwrap();

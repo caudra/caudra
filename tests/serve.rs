@@ -16,8 +16,9 @@ use std::thread;
 use std::time::Duration;
 
 use caudra_serve::{
-    HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, READY_LINE, RECORD_FILE,
-    RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE, STOPPED_LINE, pid_line,
+    HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, NO_SERVER_LINE, READY_LINE,
+    RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE, STOPPED_LINE,
+    no_pair_line, pid_line,
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -36,6 +37,7 @@ const XDG_HOMES: [(&str, &str); 4] = [
 const OWNER_ONLY: u32 = 0o700;
 const STATE_HOME: &str = "state";
 const SERVE_ANY_PORT: [&str; 3] = ["serve", "--port", "0"];
+const SERVE_PAIR: [&str; 2] = ["serve", "pair"];
 const LOOPBACK_ADDRESS: &str = "127.0.0.1:";
 const LINE_TIMEOUT: Duration = Duration::from_secs(60);
 const NO_LINE: &str = "caudra serve printed no line in time";
@@ -45,6 +47,7 @@ const NO_EXIT: &str = "caudra serve did not exit in time";
 const STATUS_FIELD: usize = 1;
 const SIGNED_IN: &str = "200";
 const REFUSED: &str = "401";
+const SIGNED_IN_FROM: &str = " from ";
 /// The ready line and the login link.
 const STARTED_LINES: usize = 2;
 
@@ -60,6 +63,10 @@ impl Home {
     }
 
     fn serve(&self) -> Command {
+        self.caudra(&SERVE_ANY_PORT)
+    }
+
+    fn caudra(&self, args: &[&str]) -> Command {
         let mut command = Command::new(BINARY);
         for (variable, _) in env::vars_os() {
             if variable
@@ -70,7 +77,7 @@ impl Home {
             }
         }
         command
-            .args(SERVE_ANY_PORT)
+            .args(args)
             .env(NAMESPACE_ENV, NAMESPACE)
             .current_dir(self.0.path());
         for (variable, dir) in XDG_HOMES {
@@ -125,12 +132,19 @@ impl Home {
     }
 
     fn run_to_exit(&self) -> Output {
-        let mut child = self
-            .serve()
+        Self::output(self.serve())
+    }
+
+    fn pair(&self) -> Output {
+        Self::output(self.caudra(&SERVE_PAIR))
+    }
+
+    fn output(mut command: Command) -> Output {
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("a second caudra serve runs");
+            .expect("caudra serve runs");
         exit_status(&mut child);
         child.wait_with_output().expect("output")
     }
@@ -192,8 +206,20 @@ fn exit_status(child: &mut Child) -> ExitStatus {
     panic!("{NO_EXIT}");
 }
 
-/// Trades `code` for a device token the way the page does, and returns the
-/// status code the server answered.
+/// Trades `code` for a device token the way the page `origin` served does,
+/// and returns the status code the server answered.
+/// The line a sign-in prints names the browser and where it came from.
+fn assert_signed_in_from_loopback(line: &str) {
+    let peer = line
+        .strip_prefix(SIGNED_IN_LINE)
+        .and_then(|signed_in| signed_in.split_once(SIGNED_IN_FROM))
+        .map(|(_, peer)| peer);
+    assert!(
+        peer.is_some_and(|peer| peer.starts_with(LOOPBACK_ADDRESS)),
+        "{line}"
+    );
+}
+
 fn redeem(origin: &str, code: &str) -> String {
     let address = origin.strip_prefix(HTTP_SCHEME).expect(origin);
     let body = format!(r#"{{"{LOGIN_CODE_FIELD}":"{code}"}}"#);
@@ -203,7 +229,7 @@ fn redeem(origin: &str, code: &str) -> String {
         .expect("read timeout");
     write!(
         stream,
-        "POST {LOGIN_PATH} HTTP/1.1\r\nhost: {address}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        "POST {LOGIN_PATH} HTTP/1.1\r\nhost: {address}\r\norigin: {origin}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     )
     .expect("send the login request");
@@ -229,7 +255,7 @@ fn second_start_points_at_the_running_server() {
     let (origin, first_code) = login_url.split_once(LOGIN_FRAGMENT).expect(&login_url);
 
     assert_eq!(redeem(origin, first_code), SIGNED_IN);
-    assert_eq!(server.next_line(), SIGNED_IN_LINE);
+    assert_signed_in_from_loopback(&server.next_line());
     assert_eq!(redeem(origin, first_code), REFUSED);
 
     let second = home.run_to_exit();
@@ -249,7 +275,7 @@ fn second_start_points_at_the_running_server() {
     let (fresh_origin, fresh_code) = fresh_url.split_once(LOGIN_FRAGMENT).expect(fresh_url);
     assert_eq!(fresh_origin, origin);
     assert_eq!(redeem(origin, fresh_code), SIGNED_IN);
-    assert_eq!(server.next_line(), SIGNED_IN_LINE);
+    assert_signed_in_from_loopback(&server.next_line());
     let record = home.state().join(RECORD_FILE);
     let socket = home.state().join(SOCKET_DIRECTORY).join(SOCKET_FILE);
     assert!(record.exists() && socket.exists());
@@ -298,4 +324,36 @@ fn hangup_under_nohup_leaves_the_server_running() {
     let (status, rest) = server.stop(libc::SIGTERM);
     assert!(status.success(), "{status}");
     assert_eq!(rest, [STOPPED_LINE]);
+}
+
+#[test]
+fn pair_without_a_server_says_so_and_fails() {
+    let home = Home::new();
+
+    let pair = home.pair();
+
+    assert!(!pair.status.success());
+    assert!(pair.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&pair.stderr).trim_end(),
+        NO_SERVER_LINE
+    );
+}
+
+#[test]
+fn pair_with_a_loopback_server_says_how_to_rebind() {
+    let home = Home::new();
+    let mut server = home.start();
+    assert_eq!(server.next_line(), READY_LINE);
+    server.next_line();
+
+    let pair = home.pair();
+
+    assert!(!pair.status.success());
+    assert!(pair.stdout.is_empty());
+    let stderr = String::from_utf8(pair.stderr).expect("utf-8 output");
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines, [no_pair_line(false), pid_line(server.child.id())]);
+    let (status, _) = server.stop(libc::SIGTERM);
+    assert!(status.success(), "{status}");
 }

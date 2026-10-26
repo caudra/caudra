@@ -3,13 +3,25 @@ import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
-import type { AcpSocket } from "@/acp/socket"
-import { SESSION_CLOSE, SESSION_CLOSED, SESSION_READ, STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
+import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
+import {
+  REQUEST_RESOLVED,
+  SESSION_CLOSE,
+  SESSION_CLOSED,
+  SESSION_READ,
+  SESSION_UNSHOWN,
+  STEER_DELIVERY,
+  TURN_STARTED,
+} from "@/acp/wire"
+import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
+import { UNSHOWN_TEXT } from "@/chat/reducer"
 import { locationRoute } from "@/lib/session-route"
 import {
   CLOSED_REFUSAL,
   createAppStore,
+  INFO_PATH,
+  UNAUTHORIZED,
   EPHEMERAL_REFUSAL,
   RECONNECTING_REFUSAL,
   RETRY_FIRST_MS,
@@ -30,6 +42,7 @@ import {
   TRY_AGAIN_ATTEMPTS,
   TRY_AGAIN_FIRST_MS,
   TRY_AGAIN,
+  TOO_BIG_TO_SHOW,
 } from "@/store/chat"
 
 const SESSION = "s1"
@@ -63,6 +76,13 @@ const ASKED = "ask-1"
 const TURN_PROMPT = "prompt-before-the-reload"
 const ALLOW = { optionId: "allow", name: "Allow", kind: "allow_once" as const }
 const ALLOWED = { outcome: { outcome: "selected" as const, optionId: ALLOW.optionId } }
+const REJECTS = [
+  { optionId: "reject_once", name: "Reject once", kind: "reject_once" as const },
+  { optionId: "reject_always", name: "Reject always", kind: "reject_always" as const },
+]
+const STOOD_IN = "[message, 9.0 MiB, not shown in the browser]"
+const CANCELLED = { outcome: { outcome: "cancelled" as const } }
+const CAUTION = "Decision engine caution: May delete files (91%)."
 /** JSON-RPC's code for a request the agent failed to answer. */
 const INTERNAL_ERROR = -32603
 const HELD_SESSION = "s7"
@@ -84,6 +104,10 @@ const moved = () => Response.json({ cwd: MOVED_DIR, remote: false })
 /** More waits than a load and a read may take together, so a retry that
  * never gives up fails the test instead of hanging it. */
 const WAITS_BOUND = 4 * TRY_AGAIN_ATTEMPTS
+/** The codes a socket closes with when the page closes it, and when it
+ * drops with no close frame. */
+const NORMAL_CLOSE = 1000
+const DROPPED_CLOSE = 1006
 
 type Request = { id: number; method: string; params: Record<string, unknown> }
 type Listed = { sessionId: string; cwd: string; title?: string; _meta?: unknown }
@@ -134,18 +158,20 @@ class ScriptedAgent {
   heldCloses: (() => void)[] | null = null
   /** The pickers a load answers with. */
   loadedOptions: unknown[] = []
+  /** The `_meta` a load answers with. */
+  loadedMeta: unknown = undefined
   /** Sessions another process holds, whose loads are refused as in use. */
   heldElsewhere = new Set<string>()
   /** What every load to come fails with, when set. */
   failedLoads: RefusedWith | null = null
   private opened = 0
   private controllers: ReadableStreamDefaultController<AnyMessage>[] = []
-  private closers: (() => void)[] = []
+  private closers: ((code: number) => void)[] = []
 
   socket(): AcpSocket {
     let controller!: ReadableStreamDefaultController<AnyMessage>
-    let close!: () => void
-    const closed = new Promise<void>((resolve) => (close = resolve))
+    let close!: (code: number) => void
+    const closed = new Promise<number>((resolve) => (close = resolve))
     const readable = new ReadableStream<AnyMessage>(
       { start: (opened) => void (controller = opened) },
       { highWaterMark: 0 }
@@ -204,7 +230,7 @@ class ScriptedAgent {
     })
     this.controllers.push(controller)
     this.closers.push(close)
-    return { stream: { readable, writable }, closed, close }
+    return { stream: { readable, writable }, closed, close: () => close(NORMAL_CLOSE) }
   }
 
   private answer({ method, params }: Request): unknown {
@@ -214,7 +240,7 @@ class ScriptedAgent {
       case "session/new":
         return { sessionId: `s${++this.opened}` }
       case "session/load":
-        return { configOptions: this.loadedOptions }
+        return { configOptions: this.loadedOptions, _meta: this.loadedMeta }
       case SESSION_READ:
       case SESSION_CLOSE:
         return {}
@@ -228,8 +254,8 @@ class ScriptedAgent {
     }
   }
 
-  dropLatest() {
-    this.closers.at(-1)!()
+  dropLatest(code = DROPPED_CLOSE) {
+    this.closers.at(-1)!(code)
   }
 
   /** Sends `message` on the latest socket, as the agent would unasked. */
@@ -330,6 +356,147 @@ function terminalServer(agent: ScriptedAgent, sessionId: string) {
   }) as typeof globalThis.fetch
   return { fetch, started }
 }
+
+test("a turn told it was not all shown says so, and a permission standing in for one is marked", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  const asked = permission(SESSION) as { params: Record<string, unknown> }
+
+  agent.push({ jsonrpc: "2.0", method: SESSION_UNSHOWN, params: { sessionId: SESSION } })
+  agent.push({ ...asked, params: { ...asked.params, _meta: { caudra: { replaced: true } } } } as AnyMessage)
+  await until(() => store.getState().sessions[SESSION]!.asks.length === 1)
+
+  const session = store.getState().sessions[SESSION]!
+  expect(session.items.at(-1)).toMatchObject({ type: "notice", text: UNSHOWN_TEXT })
+  expect(session.asks[0]).toMatchObject({ kind: "permission", replaced: true })
+})
+
+test("a permission asked again as a stand-in after a change shown shortened offers only reject and Dismiss", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  const asked = permission(SESSION) as { params: Record<string, unknown> }
+  const asks = () => store.getState().sessions[SESSION]!.asks
+  agent.push({ ...asked, params: { ...asked.params, options: [ALLOW, ...REJECTS] } } as AnyMessage)
+  await until(() => asks().length === 1)
+  agent.push({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: SESSION,
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "edit",
+        content: [{ type: "content", content: { type: "text", text: STOOD_IN } }],
+      },
+    },
+  })
+  agent.push({
+    ...asked,
+    params: {
+      sessionId: SESSION,
+      toolCall: { toolCallId: "edit", title: STOOD_IN },
+      options: REJECTS,
+      _meta: { caudra: { replaced: true } },
+    },
+  } as AnyMessage)
+  await until(() => asks()[0]?.replaced === true)
+
+  const [ask] = asks()
+  if (ask?.kind !== "permission") throw new Error("a permission")
+  const card = document.createElement("div")
+  card.innerHTML = renderToStaticMarkup(createElement(PermissionCard, { ask, answer: () => undefined }))
+  store.getState().answer(ASKED, CANCELLED)
+
+  expect(asks()).toHaveLength(1)
+  const labels = [...card.querySelectorAll("button")].map((button) => button.textContent)
+  expect(labels).toEqual(["Reject once", "Reject always", "Dismiss"])
+  const cancelled = { jsonrpc: "2.0" as const, id: ASKED, result: CANCELLED }
+  expect(await answered(agent, 2)).toEqual([cancelled, cancelled])
+})
+
+test("a permission asked again with a change shows the change, and the answer goes to each time it was asked", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  const asked = permission(SESSION) as { params: { toolCall: Record<string, unknown> } }
+  const asks = () => store.getState().sessions[SESSION]!.asks
+  const caution = [{ type: "content" as const, content: { type: "text" as const, text: CAUTION } }]
+  agent.push(asked as unknown as AnyMessage)
+  await until(() => asks().length === 1)
+
+  agent.push({ ...asked, params: { ...asked.params, toolCall: { ...asked.params.toolCall, content: caution } } } as AnyMessage)
+  const shown = () => {
+    const [ask] = asks()
+    return ask?.kind === "permission" ? ask.toolCall.content : undefined
+  }
+  await until(() => shown() !== undefined)
+  expect(shown()).toEqual(caution)
+  store.getState().answer(ASKED, ALLOWED)
+
+  const allowed = { jsonrpc: "2.0" as const, id: ASKED, result: ALLOWED }
+  expect(await answered(agent, 2)).toEqual([allowed, allowed])
+  await until(() => asks().length === 0)
+})
+
+/** The page answers a permission, then is asked it again under its id as a
+ * stand-in, as a change that crossed the answer is, told it is resolved after
+ * that where `resolved`. */
+async function answeredBeforeItsStandIn(resolved: boolean) {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  const asked = permission(SESSION) as { params: Record<string, unknown> }
+  agent.push(asked as AnyMessage)
+  await until(() => store.getState().sessions[SESSION]!.asks.length === 1)
+  store.getState().answer(ASKED, ALLOWED)
+  agent.push({
+    ...asked,
+    params: { ...asked.params, options: REJECTS, _meta: { caudra: { replaced: true } } },
+  } as AnyMessage)
+  if (resolved) {
+    agent.push({ jsonrpc: "2.0", method: REQUEST_RESOLVED, params: { requestId: ASKED } })
+  }
+  await until(() => agent.unread() === 0)
+  await tick()
+  return { asks: store.getState().sessions[SESSION]!.asks, answers: await answered(agent, 2) }
+}
+
+for (const resolved of [true, false]) {
+  test(
+    `a stand-in that crosses the answer to its permission shows no card and waits on nothing (resolved: ${resolved})`,
+    async () => {
+      const { asks, answers } = await answeredBeforeItsStandIn(resolved)
+
+      expect(asks).toEqual([])
+      expect(answers).toEqual([
+        { jsonrpc: "2.0", id: ASKED, result: ALLOWED },
+        { jsonrpc: "2.0", id: ASKED, result: CANCELLED },
+      ])
+    }
+  )
+}
+
+test("a permission answered as its session was released is shown when the reopened session is asked it again", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  agent.push(permission(SESSION))
+  await until(() => store.getState().sessions[SESSION]!.asks.length === 1)
+  store.getState().answer(ASKED, ALLOWED)
+  await answered(agent)
+  await store.getState().release(SESSION)
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+
+  agent.push(permission(SESSION))
+  await until(() => agent.unread() === 0)
+  await tick()
+
+  expect(store.getState().sessions[SESSION]!.asks).toEqual([expect.objectContaining({ requestId: ASKED })])
+  expect(agent.answers).toEqual([{ jsonrpc: "2.0", id: ASKED, result: ALLOWED }])
+})
 
 test("open in terminal closes the session the chat holds, then runs Caudra on it in a terminal", async () => {
   const agent = new ScriptedAgent()
@@ -466,6 +633,36 @@ test("a dropped socket backs off, reconnects, and loads the session again", asyn
   expect(retries).toEqual([RETRY_FIRST_MS])
   expect(store.getState().chatConnection).toBe("open")
   expect(agent.methods()).toEqual(["initialize", "session/new", "initialize", "session/load"])
+})
+
+test("a session whose load closed the socket as too big shows why and loads again only once opened again", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldLoads = []
+  const { store, retries, fireTimers, pendingTimers } = start(agent)
+  const loadsOf = (sessionId: string) => agent.loads().filter((params) => params.sessionId === sessionId).length
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldLoads!.length === 1)
+  store.getState().open({ id: OTHER_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldLoads!.length === 2)
+  agent.heldLoads[1]!()
+  await until(() => store.getState().sessions[OTHER_SESSION]?.readiness === "ready")
+
+  agent.heldLoads = null
+  agent.dropLatest(TOO_BIG_CLOSE)
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => loadsOf(OTHER_SESSION) === 2 && store.getState().sessions[OTHER_SESSION]?.readiness === "ready")
+  const failed = store.getState().sessions[SESSION]
+
+  expect(retries).toEqual([RETRY_FIRST_MS])
+  expect(pendingTimers()).toEqual([])
+  expect(loadsOf(SESSION)).toBe(1)
+  expect(failed?.readiness).toBe("failed")
+  expect(failed?.failure).toBe(TOO_BIG_TO_SHOW)
+
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+  expect(loadsOf(SESSION)).toBe(2)
 })
 
 test("each reconnect shows every open session's transcript once", async () => {
@@ -722,6 +919,18 @@ test("a session a reconnect loads again takes no prompt, though the load before 
   expect(store.getState().send(FIRST_PROMPT)).toBe(false)
 })
 
+test("a load the host cut short counts the settings it left out", async () => {
+  const omitted = 4
+  const agent = new ScriptedAgent()
+  agent.loadedMeta = { caudra: { omitted } }
+  const { store, fireTimers } = await reloaded(agent)
+
+  fireTimers()
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+
+  expect(store.getState().sessions[SESSION]!.configOmitted).toBe(omitted)
+})
+
 test("what a load replays shows before what the agent says after the load answers", async () => {
   const agent = new ScriptedAgent()
   const { store, fireTimers } = await reloaded(agent)
@@ -833,9 +1042,11 @@ test("a session opened while a reconnect loads another keeps its running turn an
   expect(missing().asks).toEqual([expect.objectContaining({ requestId: ASKED })])
 })
 
-/** The page's answers to `ASKED`, once there is one. */
-async function answered(agent: ScriptedAgent) {
-  await until(() => agent.answers.length > 0)
+/** Every answer the page gave the agent's own requests, once `count` came
+ * and the page had the chance to send more. */
+async function answered(agent: ScriptedAgent, count = 1) {
+  await until(() => agent.answers.length >= count)
+  await tick()
   return agent.answers
 }
 
@@ -1434,4 +1645,44 @@ test("Reopen loads a closed session in a remote workspace where the page has it"
 
   expect(agent.loads()).toEqual([expect.objectContaining({ sessionId: SESSION, cwd: WORKTREE })])
   expect(closedSession(store).cwd).toBe(WORKTREE)
+})
+
+/** A server that signed this browser out: every request gets 401. */
+function signedOutServer(): typeof globalThis.fetch {
+  const fetch = async (_path: string | URL | Request) => new Response(null, { status: UNAUTHORIZED })
+  return fetch as typeof globalThis.fetch
+}
+
+test("a chat ticket refused with 401 shows the sign-in, not an error", async () => {
+  const { store } = start(new ScriptedAgent(), { fetch: signedOutServer() })
+
+  await store.getState().newSession(DIR)
+  await until(() => store.getState().connection === "signed-out")
+
+  expect(store.getState().chatError).toBeNull()
+})
+
+test("a session list refused with 401 shows the sign-in, not an error", async () => {
+  const { store } = start(new ScriptedAgent(), { fetch: signedOutServer() })
+
+  await store.getState().refreshSessions()
+  await until(() => store.getState().connection === "signed-out")
+
+  expect(store.getState().listError).toBeNull()
+})
+
+test("signing out clears what failed while signed in", async () => {
+  let status = 200
+  const fetch = (async (path: string | URL | Request) =>
+    path === INFO_PATH
+      ? Response.json({ version: "0", pid: 1, started_at: "", ephemeral: false }, { status })
+      : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch
+  const { store } = start(new ScriptedAgent(), { fetch })
+  await store.getState().refresh()
+  store.setState({ chatError: BUSY, listError: BUSY, devicesError: BUSY })
+
+  status = UNAUTHORIZED
+  await store.getState().refresh()
+
+  expect(store.getState()).toMatchObject({ connection: "signed-out", chatError: null, listError: null, devicesError: null })
 })

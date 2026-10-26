@@ -2,11 +2,20 @@ import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import type { ElicitationSchema } from "@agentclientprotocol/sdk"
+import type { ElicitationSchema, SessionConfigOption } from "@agentclientprotocol/sdk"
 
-import { FormCard } from "@/chat/ask-card"
+import { FormCard, PermissionCard } from "@/chat/ask-card"
 import { SHOWN_LINES } from "@/chat/budget"
-import { ChatPane, CLOSED_PLACEHOLDER, closedNotice, HELD_PLACEHOLDER, REOPEN } from "@/chat/chat-pane"
+import { MODEL_OPTION } from "@/acp/wire"
+import {
+  ChatPane,
+  CLOSED_PLACEHOLDER,
+  closedNotice,
+  HELD_PLACEHOLDER,
+  omittedNote,
+  omittedSettingsNote,
+  REOPEN,
+} from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { emptySession } from "@/chat/reducer"
@@ -33,6 +42,11 @@ const REOPEN_BUTTON = '[data-testid="reopen-session"]'
 const WORKTREE = "/work/app.worktrees/login"
 const HOLDER_PID = 4242
 const TITLE = "Explain the build"
+const STOOD_IN = "[message, 9.0 MiB, not shown in the browser]"
+const OMITTED = '[data-testid="picker-omitted"]'
+const OMITTED_COUNT = 41
+const CHOICE = "provider/model-0"
+const CHOICE_NAME = "Model 0"
 const manyLines = (count: number) => Array.from({ length: count }, (_, index) => `line ${index}`).join("\n")
 
 declare global {
@@ -369,5 +383,148 @@ describe("a session the server closed for a worktree removal", () => {
     expect(container.querySelector(CLOSED_BANNER)).toBeNull()
     expect(prompt.disabled).toBe(false)
     expect(prompt.placeholder).not.toBe(CLOSED_PLACEHOLDER)
+  })
+})
+
+describe("a form that stands in for one too long to show", () => {
+  const schema = { type: "object", properties: {} } as ElicitationSchema
+
+  test("offers only to decline, and an enter that would submit sends nothing", () => {
+    const answer = mock((_: unknown, __: unknown) => undefined)
+    const { container } = mount(
+      <FormCard ask={{ kind: "form", requestId: 1, message: STOOD_IN, schema, replaced: true }} answer={answer} />
+    )
+
+    act(() => {
+      container.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    expect(answer).not.toHaveBeenCalled()
+    expect(container.querySelector('button[type="submit"]')).toBeNull()
+    click(container.querySelector('button[type="button"]'))
+
+    expect(answer.mock.calls).toEqual([[1, { action: "decline" }]])
+  })
+})
+
+describe("a permission request that stands in for one too long to show", () => {
+  const options = [
+    { optionId: "allow_once", name: "Allow once", kind: "allow_once" as const },
+    { optionId: "allow_always", name: "Allow always", kind: "allow_always" as const },
+    { optionId: "reject_once", name: "Reject once", kind: "reject_once" as const },
+    { optionId: "reject_always", name: "Reject always", kind: "reject_always" as const },
+  ]
+  const toolCall = { toolCallId: "c", title: STOOD_IN }
+
+  function card(replaced: boolean) {
+    const answer = mock((_: unknown, __: unknown) => undefined)
+    const { container } = mount(
+      <PermissionCard ask={{ kind: "permission", requestId: 1, toolCall, options, replaced }} answer={answer} />
+    )
+    const buttons = [...container.querySelectorAll("button")]
+    return { answer, buttons, labels: buttons.map((button) => button.textContent) }
+  }
+
+  test("offers only its rejections and a dismissal, which answers cancelled", () => {
+    const { answer, buttons, labels } = card(true)
+
+    expect(labels).toEqual(["Reject once", "Reject always", "Dismiss"])
+    click(buttons.at(-1))
+    expect(answer.mock.calls).toEqual([[1, { outcome: { outcome: "cancelled" } }]])
+  })
+
+  test("one shown whole offers every option", () => {
+    expect(card(false).labels).toEqual(options.map((option) => option.name))
+  })
+})
+
+describe("a picker whose list the host cut short", () => {
+  type SelectChoices = Extract<SessionConfigOption, { type: "select" }>["options"]
+
+  /** A select opened under fake timers leaves the page's later tests
+   * waiting on timers that never fire. */
+  beforeEach(() => {
+    jest.useRealTimers()
+  })
+
+  function pickerPane(options: SelectChoices, meta: Record<string, unknown>) {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    const option = {
+      id: MODEL_OPTION,
+      name: "Model",
+      type: "select",
+      currentValue: CHOICE,
+      options,
+      _meta: meta,
+    } as SessionConfigOption
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready", configOptions: [option] } },
+      activeSessionId: SESSION,
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+    const trigger = container.querySelector(`[data-testid="picker-${MODEL_OPTION}"]`)!
+    act(() => {
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }))
+    })
+  }
+
+  test("a list of settings cut short says how many more it held", () => {
+    const store = createAppStore({
+      fetch: async () => Response.json({}),
+      storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      openSocket: () => new Promise(() => undefined),
+      route: { read: () => null, write: () => undefined },
+      schedule: (flush) => queueMicrotask(flush),
+      newPromptId: () => crypto.randomUUID(),
+      setTimeout: () => () => undefined,
+    })
+    store.setState({
+      chatConnection: "open",
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), readiness: "ready", configOmitted: OMITTED_COUNT } },
+      activeSessionId: SESSION,
+    })
+
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+
+    expect(container.querySelector('[data-testid="settings-omitted"]')?.textContent).toBe(
+      omittedSettingsNote(OMITTED_COUNT)
+    )
+  })
+
+  const notes = () => [...document.body.querySelectorAll(OMITTED)].map((note) => note.textContent)
+  const offered = () => [...document.body.querySelectorAll('[role="option"]')].map((choice) => choice.textContent)
+  const counted = (omitted: number) => ({ caudra: { omitted } })
+
+  test.each([
+    ["a flat list", [{ value: CHOICE, name: CHOICE_NAME }], counted(OMITTED_COUNT), [omittedNote(OMITTED_COUNT, false)], [CHOICE_NAME]],
+    [
+      "a grouped list, within a group and of the groups",
+      [{ group: "g", name: "Group", options: [{ value: CHOICE, name: CHOICE_NAME }], _meta: counted(OMITTED_COUNT) }],
+      counted(1),
+      [omittedNote(OMITTED_COUNT, false), omittedNote(1, true)],
+      [CHOICE_NAME],
+    ],
+    ["a list with no choice left", [], counted(OMITTED_COUNT), [omittedNote(OMITTED_COUNT, false)], []],
+  ])("in %s, says how many more it held, offering none of them", (_, options, meta, said, choices) => {
+    pickerPane(options as SelectChoices, meta)
+
+    expect(notes()).toEqual(said)
+    expect(offered()).toEqual(choices)
   })
 })

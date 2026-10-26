@@ -11,15 +11,17 @@ import {
   type NewSessionResponse,
   type PromptResponse,
   type RequestPermissionResponse,
-  type SessionConfigOption,
   type SessionNotification,
+  type SetSessionConfigOptionResponse,
 } from "@agentclientprotocol/sdk"
 
 import {
   closedNotice,
+  isReplaced,
   resolvedRequest,
   subagentReport,
   turnNotice,
+  unshownSession,
   type ClosedNotice,
   type SubagentReport,
   type TurnNotice,
@@ -32,6 +34,7 @@ import {
   SESSION_CLOSE,
   SESSION_CLOSED,
   SESSION_READ,
+  SESSION_UNSHOWN,
   STEER_DELIVERY,
   TURN_ENDED,
   TURN_STARTED,
@@ -54,6 +57,8 @@ export interface AcpEvents {
   subagent: (report: SubagentReport) => void
   /** The server closed a session because its worktree was removed. */
   sessionClosed: (notice: ClosedNotice) => void
+  /** Part of the session's turn could not be routed to the browser. */
+  unshown: (sessionId: string) => void
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
@@ -77,8 +82,9 @@ export interface AcpChannel {
     sessionId: string,
     configId: string,
     value: string
-  ) => Promise<{ configOptions: SessionConfigOption[] }>
-  closed: Promise<void>
+  ) => Promise<SetSessionConfigOptionResponse>
+  /** Settles with the socket's close code once it has closed. */
+  closed: Promise<number>
   close: () => void
 }
 
@@ -92,7 +98,13 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     .onRequest("session/request_permission", ({ params, requestId, signal }) =>
       events.ask(
         params.sessionId,
-        { kind: "permission", requestId, toolCall: params.toolCall, options: params.options },
+        {
+          kind: "permission",
+          requestId,
+          toolCall: params.toolCall,
+          options: params.options,
+          replaced: isReplaced(params._meta),
+        },
         signal
       ) as Promise<RequestPermissionResponse>
     )
@@ -103,7 +115,13 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const form = params as ElicitationFormMode & ElicitationSessionScope & { message: string }
       return events.ask(
         form.sessionId,
-        { kind: "form", requestId, message: form.message, schema: form.requestedSchema },
+        {
+          kind: "form",
+          requestId,
+          message: form.message,
+          schema: form.requestedSchema,
+          replaced: isReplaced(params._meta),
+        },
         signal
       ) as Promise<CreateElicitationResponse>
     })
@@ -122,6 +140,10 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     .onNotification(SESSION_CLOSED, identity, ({ params }) => {
       const notice = closedNotice(params)
       if (notice) events.sessionClosed(notice)
+    })
+    .onNotification(SESSION_UNSHOWN, identity, ({ params }) => {
+      const sessionId = unshownSession(params)
+      if (sessionId !== null) events.unshown(sessionId)
     })
   for (const method of CHILD_WORK_METHODS) {
     app.onNotification(method, identity, ({ params }) => {

@@ -36,7 +36,9 @@ use crate::lifecycle::{
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::session::SessionState;
-use crate::transport::{Inbound, MAX_LINE_BYTES, read_messages, write_frames};
+use crate::transport::{
+    Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
+};
 
 /// What a host connection may queue that its client has not read yet, on
 /// top of the stored conversations it asked to load. A client further
@@ -52,8 +54,9 @@ type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) enum Incoming {
-    /// A client the host serves from now on.
-    Connected(ConnectionId, Box<(Input, Output)>),
+    /// A client the host serves from now on, which takes lines of at most
+    /// the bytes it names.
+    Connected(ConnectionId, Box<(Input, Output)>, usize),
     Inbound(ConnectionId, Inbound),
     /// The connection's input ended.
     Disconnected(ConnectionId),
@@ -265,7 +268,8 @@ pub(crate) async fn serve_on(
 ) -> color_eyre::Result<()> {
     let (events, inbox) = flume::unbounded::<Incoming>();
     let connection = ConnectionId::next();
-    let (outbound, frames) = Outbound::connection(connection, STDIO_BUDGET_BYTES);
+    let (outbound, frames) =
+        Outbound::connection(connection, STDIO_BUDGET_BYTES, UNLIMITED_LINE_BYTES);
     let writer = spawn_writer(connection, frames, output, events.downgrade());
     let reader = smol::spawn(read_from(connection, input, events.clone()));
     if discovery == Discovery::Live {
@@ -374,17 +378,21 @@ impl AcpHost {
         self.resolving = Some(Arc::new(resolving));
     }
 
-    /// Serves one more client: requests in on `input`, frames out on `output`.
+    /// Serves one more client: requests in on `input`, frames out on
+    /// `output`, each a line of at most `max_line` bytes. A message longer
+    /// than that is shown in less: its text split across more lines, or
+    /// what it shows cut short with a notice, as `outbound::shape` says.
     pub fn connect(
         &self,
         input: impl AsyncBufRead + Unpin + Send + 'static,
         output: impl AsyncWrite + Unpin + Send + 'static,
+        max_line: usize,
     ) -> ConnectionId {
         let connection = ConnectionId::next();
         let streams: (Input, Output) = (Box::new(input), Box::new(output));
         let _ = self
             .events
-            .send(Incoming::Connected(connection, Box::new(streams)));
+            .send(Incoming::Connected(connection, Box::new(streams), max_line));
         connection
     }
 
@@ -650,7 +658,9 @@ impl Server {
 
     pub(crate) fn handle_incoming(&mut self, incoming: Incoming) -> ControlFlow<Stop> {
         match incoming {
-            Incoming::Connected(connection, streams) => self.connect(connection, *streams),
+            Incoming::Connected(connection, streams, max_line) => {
+                self.connect(connection, *streams, max_line);
+            }
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
             Incoming::Inbound(from, Inbound::Oversized(request)) => self.respond(
                 Caller {
@@ -696,12 +706,17 @@ impl Server {
 
     /// Starts reading and writing a host connection, which the server owns
     /// from now on.
-    fn connect(&mut self, connection: ConnectionId, (input, output): (Input, Output)) {
+    fn connect(
+        &mut self,
+        connection: ConnectionId,
+        (input, output): (Input, Output),
+        max_line: usize,
+    ) {
         let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
         else {
             return;
         };
-        let (outbound, frames) = Outbound::connection(connection, budget);
+        let (outbound, frames) = Outbound::connection(connection, budget, max_line);
         let writer = spawn_writer(connection, frames, output, self.events.clone());
         let reader = smol::spawn(async move {
             if let Err(error) = read_from(connection, input, events).await {

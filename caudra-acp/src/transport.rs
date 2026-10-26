@@ -16,15 +16,22 @@ use tracing::warn;
 use crate::outbound::{Frame, Frames, Written};
 
 pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
+/// Stdio writes every line whole, however long.
+pub(crate) const UNLIMITED_LINE_BYTES: usize = usize::MAX;
 pub(crate) const FELL_BEHIND: &str = "the client fell too far behind reading";
 /// Enough of an oversized line to find the id of a request that leads with it.
-const OVERSIZED_HEAD_BYTES: usize = 64 * 1024;
+pub(crate) const OVERSIZED_HEAD_BYTES: usize = 64 * 1024;
+/// What the line being read keeps room for between lines, so one long line
+/// does not hold its length for the connection's life.
+const READ_LINE_BYTES: usize = 64 * 1024;
 /// Batches many small frames into one write, while a writer holds no more
 /// than this between writes however much its client is sent.
 const BATCH_BYTES: usize = 1024 * 1024;
 const NEWLINE: u8 = b'\n';
 const ID_FIELD: &str = "id";
 const METHOD_FIELD: &str = "method";
+const RESULT_FIELD: &str = "result";
+const ERROR_FIELD: &str = "error";
 
 pub(crate) enum Inbound {
     Message(Value),
@@ -53,6 +60,7 @@ pub(crate) async fn read_messages(
             break;
         }
         line.clear();
+        line.shrink_to(READ_LINE_BYTES);
     }
     Ok(())
 }
@@ -117,14 +125,11 @@ fn parse_line(line: &[u8]) -> Option<Inbound> {
 }
 
 fn oversized_request(head: &[u8]) -> Option<Inbound> {
-    let mut found = RequestHead::default();
-    // The head is cut mid-value, so the parse always fails once past the
-    // fields it could read; those it did read are all that matter.
-    let _ = (&mut found).deserialize(&mut serde_json::Deserializer::from_slice(head));
-    match found {
+    match head_of(head) {
         RequestHead {
             id: Some(id),
             method: true,
+            ..
         } => {
             warn!(?id, "rejected a request over the stdin line limit");
             Some(Inbound::Oversized(id))
@@ -136,10 +141,24 @@ fn oversized_request(head: &[u8]) -> Option<Inbound> {
     }
 }
 
+/// What the fields leading a message say of it, read from its `head`. The
+/// head may be cut mid-value or nest past what serde reads, so the parse
+/// fails once past the fields it could read; those it did read are all that
+/// matter.
+pub(crate) fn head_of(head: &[u8]) -> RequestHead {
+    let mut found = RequestHead::default();
+    let _ = (&mut found).deserialize(&mut serde_json::Deserializer::from_slice(head));
+    found
+}
+
+/// The fields leading a JSON-RPC message, as far as they could be read.
 #[derive(Default)]
-struct RequestHead {
-    id: Option<RequestId>,
-    method: bool,
+pub(crate) struct RequestHead {
+    pub(crate) id: Option<RequestId>,
+    /// It names a method: a request or notification.
+    pub(crate) method: bool,
+    /// It holds a result or an error: an answer.
+    pub(crate) answers: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for &mut RequestHead {
@@ -164,6 +183,10 @@ impl<'de> Visitor<'de> for &mut RequestHead {
                 METHOD_FIELD => {
                     map.next_value::<IgnoredAny>()?;
                     self.method = true;
+                }
+                RESULT_FIELD | ERROR_FIELD => {
+                    self.answers = true;
+                    map.next_value::<IgnoredAny>()?;
                 }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
@@ -217,7 +240,8 @@ async fn write_batches(
             Frame::Replay(line) => (line, false, true),
             Frame::End => return hand_over(frames, out, batch, &mut written).await,
         };
-        if !batch.is_empty() && batch.len() + line.len() >= BATCH_BYTES {
+        let alone = line.len() >= BATCH_BYTES;
+        if !batch.is_empty() && (alone || batch.len() + line.len() >= BATCH_BYTES) {
             hand_over(frames, out, batch, &mut written).await?;
         }
         if replayed {
@@ -225,7 +249,7 @@ async fn write_batches(
         } else {
             written.live += line.len();
         }
-        if line.len() >= BATCH_BYTES {
+        if alone {
             out.write_all(line.as_bytes()).await?;
             out.write_all(&[NEWLINE]).await?;
             hand_over(frames, out, batch, &mut written).await?;
@@ -271,6 +295,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::outbound::shape::NOT_SHOWN_IN_THE_BROWSER;
     use crate::outbound::{ConnectionId, Outbound};
 
     const SMALL_LIMIT: usize = 64;
@@ -283,6 +308,10 @@ mod tests {
     const OVERSIZED_LINE_BYTES: usize = 3 * BATCH_BYTES;
     const HALF_BATCH_PLUS_LINE_BYTES: usize = 600 * 1024;
     const FED_LINES: usize = 10;
+    const BROWSER_LINE_BYTES: usize = 64 * 1024;
+    const BROWSER_BUDGET_BYTES: usize = 4 * BROWSER_LINE_BYTES;
+    /// A tool's output, which its card holds twice, past the budget alone.
+    const TOOL_OUTPUT_BYTES: usize = 2 * BROWSER_BUDGET_BYTES;
 
     fn read(input: &[u8], max_line: usize) -> Vec<Inbound> {
         let mut delivered = Vec::new();
@@ -417,7 +446,7 @@ mod tests {
     }
 
     fn connection(budget: usize) -> (Outbound, Frames) {
-        Outbound::connection(ConnectionId::TEST, budget)
+        Outbound::connection(ConnectionId::TEST, budget, UNLIMITED_LINE_BYTES)
     }
 
     fn mode_set() -> Result<AgentResponse, AcpError> {
@@ -642,6 +671,75 @@ mod tests {
 
         assert!(future::block_on(future::poll_once(frames.cut())).is_none());
         assert_eq!(frames.queued(), 0);
+    }
+
+    fn tool_result() -> Value {
+        let output = "x".repeat(TOOL_OUTPUT_BYTES);
+        json!({
+            "method": "session/update",
+            "params": {
+                "sessionId": "s",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "t",
+                    "status": "completed",
+                    "content": [{ "type": "content", "content": { "type": "text", "text": output } }],
+                    "rawOutput": output,
+                },
+            },
+        })
+    }
+
+    fn written_lines(writes: &Writes) -> Vec<Vec<u8>> {
+        writes
+            .0
+            .concat()
+            .split(|&byte| byte == NEWLINE)
+            .filter(|line| !line.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    /// A tool result longer than the budget before it is shaped reaches a
+    /// browser shaped, counted as what it is sent, so the browser stays
+    /// connected.
+    #[test]
+    fn a_tool_result_past_the_budget_reaches_a_browser_shaped_and_keeps_it_connected() {
+        let (outbound, frames) =
+            Outbound::connection(ConnectionId::TEST, BROWSER_BUDGET_BYTES, BROWSER_LINE_BYTES);
+        outbound.send(tool_result());
+        outbound.end();
+
+        assert!(outbound.fell_behind().is_none());
+        let mut writes = Writes::default();
+        smol::block_on(write_frames(frames, &mut writes)).unwrap();
+
+        let lines = written_lines(&writes);
+        let [line] = lines.as_slice() else {
+            panic!("one line: {}", lines.len());
+        };
+        assert!(line.len() <= BROWSER_LINE_BYTES, "{}", line.len());
+        let shown = String::from_utf8_lossy(line);
+        assert!(shown.contains(NOT_SHOWN_IN_THE_BROWSER));
+    }
+
+    /// Stdio queues a line whole, counted as it is.
+    #[test]
+    fn an_unlimited_connection_queues_a_line_whole() {
+        let (outbound, frames) = connection(usize::MAX);
+        outbound.send(tool_result());
+        let queued = frames.queued();
+        outbound.end();
+        let mut writes = Writes::default();
+
+        smol::block_on(write_frames(frames, &mut writes)).unwrap();
+
+        let lines = written_lines(&writes);
+        let [line] = lines.as_slice() else {
+            panic!("one line: {}", lines.len());
+        };
+        assert!(line.len() > 2 * TOOL_OUTPUT_BYTES, "{}", line.len());
+        assert_eq!(queued, line.len());
     }
 
     struct BrokenPipe;

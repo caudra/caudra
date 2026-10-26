@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
+use std::future;
 use std::ops::Not;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::session_holders;
 use caudra_terminal_host::status::{PaneState, PaneSubagent};
-use futures_util::stream;
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
 #[cfg(test)]
@@ -32,6 +33,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::AcpConnector;
+use crate::auth::{Principal, unauthorized};
 use crate::lifetime::{Hold, Lifetime};
 use crate::routes::AppState;
 use crate::sessions::split_holders;
@@ -219,26 +221,42 @@ pub(crate) struct StatusHub {
     streams: Arc<Semaphore>,
 }
 
-/// A stream the hub tells, until its client falls behind or goes, or it
-/// reaches its age. It holds the stream's slot and its connection open, so
-/// dropping it frees both though the client stopped reading.
+/// A stream the hub tells, until its client falls behind or goes, it
+/// reaches its age, or `closed` fires as its device is signed out. It holds
+/// the stream's slot and its connection open, so dropping it frees both
+/// though the client stopped reading.
 struct Joined {
     events: mpsc::Sender<Event>,
     snapshotted: bool,
     ends_at: time::Instant,
+    closed: CancellationToken,
     _slot: OwnedSemaphorePermit,
     _held: Hold,
 }
 
 impl Joined {
-    fn new(events: mpsc::Sender<Event>, slot: OwnedSemaphorePermit, held: Hold) -> Self {
+    fn new(
+        events: mpsc::Sender<Event>,
+        slot: OwnedSemaphorePermit,
+        held: Hold,
+        closed: CancellationToken,
+    ) -> Self {
         Self {
             events,
             snapshotted: false,
             ends_at: time::Instant::now() + MAX_STREAM_AGE,
+            closed,
             _slot: slot,
             _held: held,
         }
+    }
+
+    fn signed_in(&self) -> bool {
+        let signed_in = !self.closed.is_cancelled();
+        if !signed_in {
+            tracing::debug!("dropped a session status stream whose device was signed out");
+        }
+        signed_in
     }
 
     fn send(&self, name: &'static str, data: &str) -> bool {
@@ -347,8 +365,11 @@ impl Sources {
                     }
                     streams.append(&mut waiting);
                 }
+                () = any_closed(streams.iter().chain(&waiting)) => {}
                 () = stop.cancelled() => break,
             }
+            streams.retain(Joined::signed_in);
+            waiting.retain(Joined::signed_in);
             let now = time::Instant::now();
             let due = !streams.is_empty() && now >= next_poll;
             if polls.is_empty() && (due || !waiting.is_empty()) {
@@ -401,6 +422,17 @@ impl Sources {
                 None
             }
         }
+    }
+}
+
+/// Waits until the device of one of `streams` is signed out, so the hub
+/// frees its slot and connection though hyper, stuck writing to a client
+/// that stopped reading, never polls the stream's body again.
+async fn any_closed<'a>(streams: impl Iterator<Item = &'a Joined>) {
+    let mut closing: FuturesUnordered<_> =
+        streams.map(|stream| stream.closed.cancelled()).collect();
+    if closing.next().await.is_none() {
+        future::pending().await
     }
 }
 
@@ -490,35 +522,41 @@ fn json(value: &impl Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// One open stream's events.
+/// One open stream's events, until `closed`.
 struct Streamed {
     events: mpsc::Receiver<Event>,
-    stop: CancellationToken,
+    closed: CancellationToken,
 }
 
 /// `GET /api/status`: a snapshot of every session open anywhere, then each
 /// change, until the client goes or falls behind, the stream reaches
-/// [`MAX_STREAM_AGE`], or the server stops.
+/// [`MAX_STREAM_AGE`], the server stops, or the device that opened it is
+/// signed out or expires.
 pub(crate) async fn stream(
     State(state): State<Arc<AppState>>,
     Extension(lifetime): Extension<Lifetime>,
+    Extension(holder): Extension<Principal>,
 ) -> Response {
+    let Some(closed) = state.auth.closer(&holder) else {
+        return unauthorized();
+    };
     let Ok(slot) = Arc::clone(&state.status.streams).try_acquire_owned() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_STREAMS).into_response();
     };
     let (events, received) = mpsc::channel(STREAM_BUFFER);
-    let joined = Joined::new(events, slot, lifetime.hold_open());
+    let joined = Joined::new(events, slot, lifetime.hold_open(), closed.clone());
     if state.status.joins.send(joined).is_err() {
         return (StatusCode::SERVICE_UNAVAILABLE, STOPPING).into_response();
     }
     let streamed = Streamed {
         events: received,
-        stop: state.stop.clone(),
+        closed,
     };
     let events = stream::unfold(streamed, |mut streamed| async move {
         let event = tokio::select! {
+            biased;
+            () = streamed.closed.cancelled() => return None,
             event = streamed.events.recv() => event?,
-            () = streamed.stop.cancelled() => return None,
         };
         Some((Ok::<_, Infallible>(event), streamed))
     });
@@ -561,6 +599,7 @@ mod tests {
     const STOP_HUNG: &str = "the server's stop outlasted its budget";
     const NEVER_FREED: &str = "the stalled stream kept its slot";
     const NEVER_ENDED: &str = "the stream outlived its age";
+    const NEVER_CLOSED: &str = "the stalled stream's connection outlived its sign-out";
     /// Far past the age of any stream a test runs.
     const NEVER_AGES: Duration = Duration::from_secs(24 * 60 * 60);
     const CLOSE_CYCLES: usize = 1_000;
@@ -569,6 +608,7 @@ mod tests {
     /// them.
     const STALLED_SESSIONS: usize = 2_000;
     const TINY_RECEIVE_BUFFER: u32 = 1024;
+    const READ_CHUNK: usize = 64 * 1024;
 
     #[derive(Default)]
     struct Terminals(Mutex<Vec<ListedSession>>);
@@ -603,6 +643,7 @@ mod tests {
                 events,
                 Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
+                CancellationToken::new(),
             )
         }
     }
@@ -687,6 +728,12 @@ mod tests {
             read.extend_from_slice(&chunk[..length]);
         }
         stream
+    }
+
+    /// Reads what `stream` still has until the server closes it.
+    async fn read_to_end(stream: &mut TcpStream) {
+        let mut chunk = vec![0; READ_CHUNK];
+        while stream.read(&mut chunk).await.is_ok_and(|length| length > 0) {}
     }
 
     /// An open status stream, read an event at a time.
@@ -974,6 +1021,50 @@ mod tests {
         );
     }
 
+    /// A stream whose device is signed out frees its slot as the sign-out
+    /// fires, not at the next poll, though nothing changes.
+    #[test]
+    fn a_signed_out_stream_frees_its_slot_before_the_next_poll() {
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let state = TempDir::new().unwrap();
+        let (host, _detaches) = Echo::hosting(Vec::new());
+        let sources = Sources {
+            feed: no_status(),
+            host,
+            state_dir: StateDir::from_path(state.path().to_owned()),
+        };
+        let slots = Arc::new(Semaphore::new(1));
+        let closed = CancellationToken::new();
+        let (events, mut received) = mpsc::channel(STREAM_BUFFER);
+        let signed_in = Joined {
+            snapshotted: false,
+            closed: closed.clone(),
+            _slot: Arc::clone(&slots).try_acquire_owned().unwrap(),
+            ..joined(events)
+        };
+
+        let freed_after = runtime.block_on(async {
+            let (joins, joining) = mpsc::unbounded_channel();
+            let stop = CancellationToken::new();
+            let hub = tokio::spawn(sources.run(joining, stop.clone()));
+            joins.send(signed_in).unwrap();
+            let _snapshot = received.recv().await.expect(NEVER_SENT);
+            let signed_out = time::Instant::now();
+            closed.cancel();
+            let freed = time::timeout(KEEP_ALIVE_EVERY, slots.acquire()).await;
+            let freed_after = freed.map(|_| signed_out.elapsed());
+            stop.cancel();
+            hub.await.unwrap();
+            freed_after
+        });
+
+        assert!(freed_after.expect(NEVER_FREED) < POLL_EVERY);
+    }
+
     /// A stream ends at its age, telling its page to renew it, and frees its
     /// slot, though its client keeps up, and the one its page opens next
     /// starts from a snapshot.
@@ -998,6 +1089,7 @@ mod tests {
                 events,
                 slot,
                 Lifetime::starting_now(SHORT_LIFETIME).hold_open(),
+                CancellationToken::new(),
             )
         };
 
@@ -1043,10 +1135,10 @@ mod tests {
         assert!(next.starts_with(&snapshot), "{next}");
     }
 
-    /// Clients that stopped reading, with more queued than their sockets
-    /// take, fall behind and give their slots up to new streams.
-    #[test]
-    fn a_stream_whose_client_stopped_reading_frees_its_slot() {
+    /// A server hosting [`STALLED_SESSIONS`] sessions, each with its
+    /// subagents listed under long names, so a snapshot outgrows what a
+    /// socket and hyper buffer between them.
+    fn serve_large() -> (TestServer, StatusFeed, Vec<CaudraId>) {
         let own: Vec<CaudraId> = (0..STALLED_SESSIONS)
             .map(|_| CaudraId::generate())
             .collect();
@@ -1060,34 +1152,84 @@ mod tests {
         for &session in &own {
             feed.hosted(session, Activity::new(PaneState::Working, running.clone()));
         }
-        let token = server.device_token();
-        let _stalled: Vec<TcpStream> = server.block_on(async {
+        (server, feed, own)
+    }
+
+    /// Every slot taken by a stream of `token` whose client stopped reading
+    /// once its snapshot began.
+    fn stall_every_slot(server: &TestServer, token: &str) -> Vec<TcpStream> {
+        server.block_on(async {
             let mut stalled_streams = Vec::new();
             for _ in 0..MAX_STREAMS {
-                stalled_streams.push(stalled(&server, &token).await);
+                stalled_streams.push(stalled(server, token).await);
             }
             stalled_streams
-        });
+        })
+    }
+
+    fn open_status(server: &TestServer, token: &str) -> StatusCode {
+        let request = server.request(Method::GET, STATUS_PATH).bearer_auth(token);
+        server.block_on(async { request.send().await.unwrap().status() })
+    }
+
+    /// What a stream `token` opens gets, as soon as it is 200 or once
+    /// [`EVENT_BUDGET`] has passed.
+    fn opened_within_budget(server: &TestServer, token: &str) -> StatusCode {
+        let deadline = Instant::now() + EVENT_BUDGET;
+        loop {
+            let status = open_status(server, token);
+            if status == StatusCode::OK || Instant::now() > deadline {
+                break status;
+            }
+        }
+    }
+
+    /// Clients that stopped reading, with more queued than their sockets
+    /// take, fall behind and give their slots up to new streams.
+    #[test]
+    fn a_stream_whose_client_stopped_reading_frees_its_slot() {
+        let (server, feed, own) = serve_large();
+        let token = server.device_token();
+        let _stalled = stall_every_slot(&server, &token);
 
         for &session in own.iter().take(STREAM_BUFFER + 1) {
             feed.hosted(session, blocked());
         }
 
-        let deadline = Instant::now() + EVENT_BUDGET;
-        let opened = loop {
-            let reply = server.block_on(async {
-                server
-                    .request(Method::GET, STATUS_PATH)
-                    .bearer_auth(&token)
-                    .send()
+        assert_eq!(opened_within_budget(&server, &token), StatusCode::OK);
+    }
+
+    /// Signing a device out frees the slots its stalled streams hold though
+    /// nothing changes and hyper never polls their bodies again, and their
+    /// responses end once their clients read again.
+    #[test]
+    fn signing_a_device_out_frees_the_slots_of_its_stalled_streams() {
+        let (server, _feed, _own) = serve_large();
+        let token = server.device_token();
+        let other = server.device_token();
+        let device = server.device_id(&token);
+        let opened = time::Instant::now();
+        let stalled_streams = stall_every_slot(&server, &token);
+        assert_eq!(
+            open_status(&server, &other),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        server.sign_out(&device);
+
+        assert_eq!(
+            opened_within_budget(&server, &other),
+            StatusCode::OK,
+            "{NEVER_FREED}"
+        );
+        let ended_by = opened + SERVE_LIMITS.lifetime + DRAIN_BUDGET + EVENT_BUDGET;
+        server.block_on(async {
+            for mut stalled_stream in stalled_streams {
+                time::timeout_at(ended_by, read_to_end(&mut stalled_stream))
                     .await
-                    .unwrap()
-            });
-            if reply.status() == StatusCode::OK || Instant::now() > deadline {
-                break reply.status();
+                    .expect(NEVER_CLOSED);
             }
-        };
-        assert_eq!(opened, StatusCode::OK);
+        });
     }
 
     #[test]

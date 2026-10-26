@@ -3,6 +3,7 @@ import { useStore } from "zustand"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
+import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
@@ -10,6 +11,7 @@ import { createStatusSlice, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
 
 export * from "@/store/chat"
+export * from "@/store/devices"
 export * from "@/store/projects"
 export * from "@/store/sessions"
 export * from "@/store/shell"
@@ -18,13 +20,15 @@ export * from "@/store/terminals"
 
 /** The page's one store: the server connection, the chat over it, the
  * sessions the sidebar lists, the projects and worktrees it groups them
- * under, what each session does, and the terminals beside the chat. */
+ * under, what each session does, the terminals beside the chat, and the
+ * browsers signed in. */
 export type AppState = ShellState &
   ChatState &
   SessionsState &
   ProjectsState &
   StatusState &
-  TerminalsState
+  TerminalsState &
+  DevicesState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket" | "tabStorage">>
 
@@ -36,6 +40,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice(deps)(...slice),
     ...createTerminalsSlice(deps)(...slice),
+    ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
   }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
@@ -44,6 +49,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopStatus()
+      store.setState({ chatError: null, listError: null, devicesError: null, search: null })
     }
   })
   return store

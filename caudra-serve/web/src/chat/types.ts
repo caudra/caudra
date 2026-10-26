@@ -23,11 +23,14 @@ export interface MessageItem {
   text: string
 }
 
+/** A call still pending or running when its turn ended is shown ended. */
+export type ToolCardStatus = ToolCallStatus | "interrupted"
+
 export interface ToolCallState {
   title: string
   toolName: string | null
   kind: ToolKind | null
-  status: ToolCallStatus
+  status: ToolCardStatus
   content: ToolCallContent[]
   rawInput: unknown
   rawOutput: unknown
@@ -57,12 +60,16 @@ export type Ask =
       requestId: RequestId
       toolCall: ToolCallUpdate
       options: PermissionOption[]
+      /** It stands in for a call too long to show, so it can only be rejected. */
+      replaced?: boolean
     }
   | {
       kind: "form"
       requestId: RequestId
       message: string
       schema: ElicitationSchema
+      /** It stands in for a form too long to show, so it can only be declined. */
+      replaced?: boolean
     }
 
 export interface Subagent {
@@ -111,6 +118,8 @@ export interface ChatSession {
   positions: Record<string, number>
   plan: PlanEntry[]
   configOptions: SessionConfigOption[]
+  /** How many settings the host left out of the browser's line limit. */
+  configOmitted: number | null
   /** The turn running now, whoever prompted it. */
   turn: Turn | null
   asks: Ask[]
@@ -132,7 +141,7 @@ export type ChatEvent =
   | { type: "ask"; ask: Ask }
   | { type: "ask-settled"; requestId: RequestId }
   | { type: "subagent"; report: SubagentReport }
-  | { type: "config"; configOptions: SessionConfigOption[] }
+  | { type: "config"; configOptions: SessionConfigOption[]; omitted: number | null }
   /** The session's replay is in, so what it shows is current. */
   | { type: "ready" }
   /** What the session stored is in, but another process holds it. */

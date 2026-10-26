@@ -10,6 +10,8 @@ export const TURN_STARTED = "_caudra/turn/started"
 export const TURN_ENDED = "_caudra/turn/ended"
 export const REQUEST_RESOLVED = "_caudra/request/resolved"
 export const SESSION_CLOSED = "_caudra/session/closed"
+/** Part of a session's turn was too long to route to the browser. */
+export const SESSION_UNSHOWN = "_caudra/session/unshown"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"

@@ -8,6 +8,7 @@ export const LOGIN_PATH = "/auth/login"
 export const POLL_INTERVAL_MS = 2000
 const REQUEST_TIMEOUT_MS = 2000
 export const UNAUTHORIZED = 401
+export const SIGNED_OUT = "This browser is signed out"
 
 export type Connection = "connecting" | "online" | "signed-out" | "unreachable"
 
@@ -33,6 +34,33 @@ export interface ShellState {
 }
 
 type Outcome = Pick<ShellState, "connection"> & Partial<Pick<ShellState, "info">>
+
+/** What a request the server answered 401 throws: the page then shows the
+ * sign-in, not an error. */
+export class SignedOut extends Error {
+  constructor() {
+    super(SIGNED_OUT)
+  }
+}
+
+/** What a refused request throws: `SignedOut` for a 401, or the server's
+ * reason. */
+export async function refusalOf(response: Response): Promise<Error> {
+  if (response.status === UNAUTHORIZED) {
+    return new SignedOut()
+  }
+  return new Error((await response.text()) || `${response.status} ${response.statusText}`)
+}
+
+/** The text a failure shows: none for a signed-out browser, which `refresh`
+ * then finds signed out, or the failure's message. */
+export function failureText(error: unknown, refresh: () => Promise<void>): string | null {
+  if (error instanceof SignedOut) {
+    void refresh()
+    return null
+  }
+  return error instanceof Error ? error.message : String(error)
+}
 
 export function createShellSlice(
   fetch: Fetch,

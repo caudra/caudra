@@ -37,7 +37,9 @@ use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, WorkcellAuthAction, normalize_tool_name};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, ServeAction, WorkcellAuthAction, normalize_tool_name,
+};
 use crate::docs;
 use crate::startup::Startup;
 use crate::update;
@@ -663,6 +665,11 @@ pub fn dispatch(
             acp::run(model.as_deref(), &cli)?;
         }
         Some(Command::Serve {
+            action: Some(ServeAction::Pair),
+            ..
+        }) => return serve::pair(),
+        Some(Command::Serve {
+            action: None,
             port,
             bind,
             replace,

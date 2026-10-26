@@ -18,6 +18,7 @@ type Answer = (requestId: RequestId, answer: AskAnswer) => void
 const REJECTS: ReadonlySet<PermissionOptionKind> = new Set(["reject_once", "reject_always"])
 const SUBMIT = "Answer"
 const DECLINE = "Skip"
+const DISMISS = "Dismiss"
 const INPUT_LABEL = "Input"
 const UNTITLED_ASK = "Allow this tool call?"
 
@@ -54,9 +55,11 @@ function RawInput({ input, open }: { input: unknown; open: boolean }) {
 
 /** The call to allow as the agent asked about it: what it runs or writes,
  * the scopes and cautions the agent sent, its whole input, and the options
- * by the agent's own names. */
+ * by the agent's own names. One that stands in for a call too long to show
+ * can only be rejected or dismissed. */
 export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: Answer }) {
   const { toolCall } = ask
+  const options = ask.replaced ? ask.options.filter((option) => REJECTS.has(option.kind)) : ask.options
   const command = commandOf(toolCall.rawInput)
   const diff = inputDiff(toolCall.rawInput)
   return (
@@ -75,7 +78,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
         <RawInput input={toolCall.rawInput} open={command === null && diff === null} />
       </CardContent>
       <CardFooter className="flex flex-wrap gap-2">
-        {ask.options.map((option) => (
+        {options.map((option) => (
           <Button
             key={option.optionId}
             size="sm"
@@ -86,6 +89,11 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
             {brief(option.name)}
           </Button>
         ))}
+        {ask.replaced && (
+          <Button size="sm" variant="outline" onClick={() => answer(ask.requestId, { outcome: { outcome: "cancelled" } })}>
+            {DISMISS}
+          </Button>
+        )}
       </CardFooter>
     </Card>
   )
@@ -191,7 +199,8 @@ function FieldRow({ field, error, children }: { field: Field; error: string | un
 }
 
 /** A form the agent or an MCP server asks the user to fill, sent back with
- * each value typed as its schema says once every field checks out. */
+ * each value typed as its schema says once every field checks out. One that
+ * stands in for a form too long to show can only be declined. */
 export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
   const [fields] = useState(() => fieldsOf(ask.schema))
   const [drafts, setDrafts] = useState<Drafts>(() => draftsOf(fields))
@@ -199,6 +208,9 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
   const submit = (event: FormEvent) => {
     event.preventDefault()
     const checked = submission(fields, drafts)
+    if (ask.replaced) {
+      return
+    }
     if ("errors" in checked) {
       setErrors(checked.errors)
     } else {
@@ -225,9 +237,11 @@ export function FormCard({ ask, answer }: { ask: FormAsk; answer: Answer }) {
           ))}
         </CardContent>
         <CardFooter className="flex gap-2">
-          <Button type="submit" size="sm">
-            {SUBMIT}
-          </Button>
+          {!ask.replaced && (
+            <Button type="submit" size="sm">
+              {SUBMIT}
+            </Button>
+          )}
           <Button type="button" size="sm" variant="outline" onClick={() => answer(ask.requestId, { action: "decline" })}>
             {DECLINE}
           </Button>

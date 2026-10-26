@@ -118,6 +118,7 @@ pub mod own_writes;
 pub mod profile_tools;
 pub mod providers;
 pub mod sandbox;
+pub mod serve;
 pub mod settings_file;
 pub mod shell_env;
 pub mod steering;
@@ -133,6 +134,7 @@ pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
 };
+pub use serve::{ServeConfig, ServeFileConfig};
 pub use steering::SteeringConfig;
 pub use web::{WebConfig, WebFileConfig, WebHost, WebNetwork};
 
@@ -668,6 +670,8 @@ pub enum ConfigError {
     ProjectAutopilot,
     #[error("invalid project config: [web] is global-only; move it to the global caudra.toml")]
     ProjectWeb,
+    #[error("invalid project config: [serve] is global-only; move it to the global caudra.toml")]
+    ProjectServe,
     #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
@@ -692,6 +696,8 @@ pub enum ConfigError {
     Decisions(#[from] decisions::DecisionsConfigError),
     #[error(transparent)]
     Web(#[from] web::WebConfigError),
+    #[error(transparent)]
+    Serve(#[from] serve::ServeConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
     InvalidSteering { field: String, message: String },
     #[error("invalid config: {section}.{field} = {value} is below minimum ({min})")]
@@ -830,6 +836,9 @@ pub struct RawConfig {
     pub project_web_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_serve_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -855,6 +864,9 @@ pub struct RawConfig {
     /// `Some` for any `[web]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub web: Option<WebFileConfig>,
+    /// `Some` for any `[serve]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub serve: Option<ServeFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -875,6 +887,7 @@ impl RawConfig {
         self.project_autopilot_override |=
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
+        self.project_serve_override |= overlay.project_serve_override || overlay.serve.is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -935,6 +948,7 @@ impl RawConfig {
         self.project_automations_override |= overlay.project_automations_override;
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
+        self.project_serve_override |= overlay.project_serve_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -950,6 +964,9 @@ impl RawConfig {
         }
         if let Some(web) = overlay.web.take() {
             self.web.get_or_insert_default().merge(web);
+        }
+        if let Some(serve) = overlay.serve.take() {
+            self.serve.get_or_insert_default().merge(serve);
         }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
@@ -987,6 +1004,9 @@ impl RawConfig {
         }
         if self.project_web_override {
             return Err(ConfigError::ProjectWeb);
+        }
+        if self.project_serve_override {
+            return Err(ConfigError::ProjectServe);
         }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
@@ -1031,6 +1051,7 @@ impl RawConfig {
             automations: AutomationsConfig::from_file(self.automations.unwrap_or_default()),
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
+            serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins(self.plugins),
             websearch,
@@ -2369,6 +2390,7 @@ pub struct Config {
     pub automations: AutomationsConfig,
     pub autopilot: AutopilotConfig,
     pub web: WebConfig,
+    pub serve: ServeConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
     pub websearch: WebsearchConfig,
@@ -4824,6 +4846,10 @@ mod tests {
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
         "invalid project config: [web] is global-only; move it to the global caudra.toml";
+    const SERVE_TABLE: &str = "[serve]";
+    const ALLOWED_HOSTS_ENTRY: &str = "allowed_hosts = ['box.tailnet.ts.net']";
+    const PROJECT_SERVE_ERROR: &str =
+        "invalid project config: [serve] is global-only; move it to the global caudra.toml";
     const CUSTOM_AUTOPILOT_CONTINUATIONS: u32 = 40;
     const CUSTOM_AUTOPILOT_COST: f64 = 2.5;
     const DECISION_ENDPOINT_NAME: &str = "typesafe";
@@ -5197,6 +5223,18 @@ mod tests {
         raw.merge(web_layer(options));
         let error = raw.into_config(false).err().expect("project [web] refused");
         assert_eq!(error.to_string(), PROJECT_WEB_ERROR);
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case(ALLOWED_HOSTS_ENTRY; "hosts")]
+    fn project_layers_cannot_hold_serve(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("{SERVE_TABLE}\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [serve] refused");
+        assert_eq!(error.to_string(), PROJECT_SERVE_ERROR);
     }
 
     #[test]
@@ -6491,6 +6529,7 @@ mod tests {
             automations: AutomationsConfig::default(),
             autopilot: AutopilotConfig::default(),
             web: WebConfig::default(),
+            serve: ServeConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
             websearch: WebsearchConfig::default(),

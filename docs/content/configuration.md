@@ -887,6 +887,21 @@ An `http` URL to a listed target stays `http`, because a local server often has 
 
 With a proxy set in `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY`, a request to a listed target goes through the proxy unless `NO_PROXY` names its host. The proxy then resolves the name, so a special-use name such as `localhost` passes only through an `allow_private_hosts` entry. Each fetch reads the list once, when it starts, and an edit applies to the next fetch in every open session. See [Hot reload](#hot-reload).
 
+### `[serve]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `allowed_hosts` | string[] | `[]` | More host names the web server answers to on any port, besides localhost and the addresses it listens on, such as a Tailscale MagicDNS name `"box.tailnet.ts.net"`. Any other name gets 421 |
+| `allowed_origins` | string[] | `[]` | Origins of pages that may send the web server requests that change something and open its sockets, besides the server's own, such as a TLS proxy at `"https://box.tailnet.ts.net"`. Any other origin gets 403 |
+
+[`caudra serve`](/docs/serve/) answers to `localhost`, to loopback addresses, and to the addresses it listens on. A browser that reaches it under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` lists that name, so a page on another site cannot point a DNS name at your machine and read the server. A request that changes something, and every socket, must come from a page the server served, or from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it starts.
+
+```toml
+[serve]
+allowed_hosts = ["box.tailnet.ts.net"]
+allowed_origins = ["https://box.tailnet.ts.net"]
+```
+
 ## Plugins
 
 The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.

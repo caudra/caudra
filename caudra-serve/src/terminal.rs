@@ -22,7 +22,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU8, AtomicUsize};
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::sync::mpsc::{Receiver, channel};
 #[cfg(unix)]
 use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
@@ -32,9 +32,9 @@ use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use caudra_terminal_host::host_pane_variables;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
@@ -55,7 +55,9 @@ use url::form_urlencoded;
 
 use crate::acp_socket::{
     Handshake, SocketLimits, TOO_MANY_SOCKETS, TicketReply, accept, close_with, refusal_code, send,
+    unless_stopped,
 };
+use crate::auth::Principal;
 use crate::removals::{Working, judged};
 use crate::routes::AppState;
 
@@ -1967,11 +1969,12 @@ pub(crate) async fn close(
 pub(crate) async fn ticket(
     State(state): State<Arc<AppState>>,
     Path(id): Path<TerminalId>,
+    Extension(holder): Extension<Principal>,
 ) -> Response {
     if let Err(refusal) = state.terminals.get(id) {
         return refusal.into_response();
     }
-    match state.auth.mint_terminal_ticket(id, Instant::now()) {
+    match state.auth.mint_terminal_ticket(id, holder, Instant::now()) {
         Ok(ticket) => Json(TicketReply { ticket }).into_response(),
         Err(error) => {
             tracing::error!(%error, "no terminal ticket");
@@ -2022,7 +2025,7 @@ pub(crate) async fn connect(
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
     let limits = state.sockets.limits();
-    let stop = state.sockets.stop();
+    let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.await {
             Ok(upgraded) => {
@@ -2032,7 +2035,7 @@ pub(crate) async fn connect(
                     Some(config()),
                 )
                 .await;
-                bridge(socket, &terminal, cursor, &limits, stop).await;
+                bridge(socket, &terminal, cursor, &limits, closed).await;
             }
             Err(error) => tracing::debug!(%error, "a terminal upgrade did not finish"),
         }
@@ -2041,10 +2044,16 @@ pub(crate) async fn connect(
     accepted.response
 }
 
+/// The write buffer holds one output frame, the largest the server sends,
+/// past what the socket writes out at once, so pongs to a page that pings and
+/// never reads stop piling up in it.
 fn config() -> WebSocketConfig {
-    WebSocketConfig::default()
+    let config = WebSocketConfig::default();
+    let max_write_buffer = config.write_buffer_size + size_of_val(&OUTPUT_TAG) + CHUNK_BYTES;
+    config
         .max_message_size(Some(MAX_INPUT_BYTES))
         .max_frame_size(Some(MAX_INPUT_BYTES))
+        .max_write_buffer_size(max_write_buffer)
 }
 
 /// Sends the output from `cursor`, then a control frame with where live
@@ -2130,6 +2139,7 @@ async fn pump<S: SocketRead + SocketWrite + Unpin>(
             Reading::Idle { exited: true } => return Some(CloseCode::from(EXITED_CLOSE)),
             Reading::Idle { exited: false } => {
                 tokio::select! {
+                    biased;
                     () = ended.cancelled() => return None,
                     changed = changes.changed() => if changed.is_err() {
                         return Some(CloseCode::Away);
@@ -2157,10 +2167,9 @@ async fn deliver<S: SocketRead + SocketWrite + Unpin>(
     limits: &SocketLimits,
     ended: &CancellationToken,
 ) -> bool {
-    tokio::select! {
-        () = ended.cancelled() => false,
-        sent = send(sink, message, limits.send_timeout) => sent,
-    }
+    unless_stopped(ended, send(sink, message, limits.send_timeout))
+        .await
+        .unwrap_or(false)
 }
 
 /// What ends the socket on the page's side, or `None` once it closed or the
@@ -2173,6 +2182,7 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
 ) -> Option<CloseCode> {
     loop {
         let message = tokio::select! {
+            biased;
             () = ended.cancelled() => return None,
             message = time::timeout(limits.idle_timeout, stream.next()) => message,
         };
@@ -2190,11 +2200,13 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
                     );
                     continue;
                 };
-                tokio::select! {
-                    () = ended.cancelled() => return None,
-                    queued = queue.send(input) => if queued.is_err() {
-                        tracing::debug!(terminal = terminal.id.0, "dropped input for a terminal that exited");
-                    },
+                match unless_stopped(ended, queue.send(input)).await {
+                    None => return None,
+                    Some(Err(_)) => tracing::debug!(
+                        terminal = terminal.id.0,
+                        "dropped input for a terminal that exited"
+                    ),
+                    Some(Ok(())) => {}
                 }
             }
             Ok(Some(Ok(Message::Text(_)))) => return Some(CloseCode::Unsupported),
@@ -2209,6 +2221,8 @@ async fn listen<S: SocketRead + SocketWrite + Unpin>(
 
 #[cfg(test)]
 mod output_tests {
+    use std::sync::mpsc::{Receiver, channel};
+
     use test_case::test_case;
 
     use super::*;
@@ -2489,7 +2503,7 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
     use tokio::net::TcpStream;
     use tokio::runtime::{Builder, Runtime};
     use tokio_tungstenite::client_async;
@@ -2500,8 +2514,14 @@ mod tests {
     use portable_pty::ChildKiller;
 
     use super::*;
-    use crate::acp_socket::{SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
-    use crate::test_server::{Reply, TestServer};
+    use crate::SERVE_LIMITS;
+    use crate::acp_socket::{
+        ACP_PATH, ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
+    };
+    use crate::status::STATUS_PATH;
+    use crate::test_server::{
+        Reply, TestServer, echo, pongs_buffered_for_a_ping_flood, reads_watched,
+    };
 
     const PAGE_SCHEME: &str = "http://";
     const ID_PLACEHOLDER: &str = "{id}";
@@ -2682,6 +2702,29 @@ mod tests {
     /// Far more input than a terminal holds for a process yet to read it.
     const PASTE_BYTES: usize = 256 * 1024;
     const READY: &str = "ready";
+    /// Takes no input, with the terminal in raw mode so it keeps all of it.
+    const NEVER_READS: &str = "exec /bin/sh -c 'stty raw -echo; echo ready; exec sleep 1000'";
+    /// More input than the terminal and the queue to it hold.
+    const INPUT_FILLING_FRAMES: usize = 128;
+    const INPUT_FILLING_BYTES: usize = 512;
+    const WRITES_FOREVER: &str = "exec cat /dev/zero";
+    const HELD_FOR: Duration = Duration::from_secs(3600);
+    const SHORT_LENGTH_MASK: u8 = 0x7f;
+    /// RFC 6455: these short lengths say the length follows in more bytes.
+    const LENGTH_IN_TWO_BYTES: u8 = 126;
+    const LENGTH_IN_EIGHT_BYTES: u8 = 127;
+    const CLOSED_BEFORE_SIGN_OUT: &str = "the socket closed before its device was signed out";
+    /// Far less than the send and idle timeouts, which would close a socket
+    /// that the sign-out left open.
+    const SIGNED_OUT_WITHIN: Duration = Duration::from_secs(5);
+    const SOCKET_OUTLIVED_SIGN_OUT: &str = "a socket outlived its device's sign-out";
+    const STREAM_OUTLIVED_SIGN_OUT: &str = "a status stream outlived its device's sign-out";
+    const SNAPSHOT_EVENT_LINE: &str = "event: snapshot";
+    const NO_SNAPSHOT: &str = "the status stream sent no snapshot";
+    const STILL_READING: &str = "the server read past input the shell never took";
+    const UNBOUNDED_PONGS: &str = "the server buffered pongs past its write buffer cap";
+    /// Long enough for a socket to fill the buffers it writes to.
+    const QUIET: Duration = Duration::from_millis(300);
     #[cfg(target_os = "macos")]
     const DEV_NULL: &str = "/dev/null";
 
@@ -2714,8 +2757,12 @@ mod tests {
 
     impl Rig {
         fn start() -> Self {
+            Self::start_with(SOCKET_LIMITS)
+        }
+
+        fn start_with(socket_limits: SocketLimits) -> Self {
             Self {
-                server: TestServer::start(),
+                server: TestServer::start_serving(SERVE_LIMITS, socket_limits, echo()),
                 runtime: Builder::new_current_thread().enable_all().build().unwrap(),
                 dir: TempDir::new().unwrap(),
             }
@@ -2758,6 +2805,50 @@ mod tests {
             self.ticket_at(&at(TERMINAL_TICKET_PATH, id))
         }
 
+        /// A ticket from `path` for whoever holds `credential`.
+        fn ticket_for(&self, path: &str, credential: &str) -> String {
+            let reply = self.server.send(Method::POST, path, |request| {
+                request.bearer_auth(credential)
+            });
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            let body: Value = serde_json::from_str(&reply.body).unwrap();
+            body[TICKET_FIELD].as_str().unwrap().to_owned()
+        }
+
+        /// The chat socket, opened with `ticket` from a page this server
+        /// served.
+        fn open_chat(&self, ticket: &str) -> Client {
+            let addr = self.server.server.url().addr();
+            let mut request = format!("ws://{addr}{ACP_PATH}")
+                .into_client_request()
+                .unwrap();
+            let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}");
+            let headers = request.headers_mut();
+            headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
+            headers.insert(ORIGIN, format!("{PAGE_SCHEME}{addr}").parse().unwrap());
+            self.runtime.block_on(async {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                client_async(request, stream).await.unwrap().0
+            })
+        }
+
+        /// The code `client` was closed with, reading past whatever else
+        /// arrives first.
+        fn close_code(&self, client: &mut Client) -> Option<u16> {
+            self.runtime.block_on(async {
+                time::timeout(WAIT, async {
+                    while let Some(Ok(message)) = client.next().await {
+                        if let Message::Close(frame) = message {
+                            return frame.map(|frame| u16::from(frame.code));
+                        }
+                    }
+                    None
+                })
+                .await
+                .expect("the socket did not close in time")
+            })
+        }
+
         fn connect_with(
             &self,
             id: TerminalId,
@@ -2790,6 +2881,22 @@ mod tests {
         fn connect(&self, id: TerminalId, cursor: i64) -> Client {
             self.connect_with(id, cursor, Some(&self.ticket(id)))
                 .unwrap()
+        }
+
+        /// A socket to terminal `id` a signed-in browser opened, and its
+        /// device's id.
+        fn connect_as_device(&self, id: TerminalId) -> (Client, String) {
+            let token = self.server.device_token();
+            let reply = self
+                .server
+                .send(Method::POST, &at(TERMINAL_TICKET_PATH, id), |request| {
+                    request.bearer_auth(&token)
+                });
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            let body: Value = serde_json::from_str(&reply.body).unwrap();
+            let ticket = body[TICKET_FIELD].as_str().unwrap();
+            let client = self.connect_with(id, 0, Some(ticket)).unwrap();
+            (client, self.server.device_id(&token))
         }
 
         fn read_until(&self, client: &mut Client, page: &mut Page, done: impl Fn(&Page) -> bool) {
@@ -4234,6 +4341,207 @@ mod tests {
         assert_eq!(control["truncated"], true);
         assert_eq!(*replayed, RING_BYTES);
         assert_eq!(resumed.close, Some(EXITED_CLOSE));
+    }
+
+    /// The shell reads no input, so the socket waits on the terminal's input
+    /// queue when its device is signed out.
+    #[test]
+    fn signed_out_device_terminal_socket_closes_while_the_shell_reads_nothing() {
+        let rig = Rig::start();
+        let id = rig.open(Some(NEVER_READS));
+        let (mut client, device) = rig.connect_as_device(id);
+        let mut page = Page::default();
+        rig.read_until(&mut client, &mut page, |page| page.shows(READY));
+        rig.runtime.block_on(async {
+            for _ in 0..INPUT_FILLING_FRAMES {
+                let frame = Message::binary(vec![b'x'; INPUT_FILLING_BYTES]);
+                client.send(frame).await.unwrap();
+            }
+            client.send(Message::Ping(Bytes::new())).await.unwrap();
+            let answered = time::timeout(QUIET, async {
+                while let Some(Ok(message)) = client.next().await {
+                    if matches!(message, Message::Pong(_)) {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert!(answered.is_err(), "{STILL_READING}");
+        });
+
+        let signed_out = Instant::now();
+        rig.server.sign_out(&device);
+        rig.read_until(&mut client, &mut page, |_| false);
+
+        assert_eq!(page.close, Some(u16::from(CloseCode::Away)));
+        assert!(
+            signed_out.elapsed() < SIGNED_OUT_WITHIN,
+            "{SOCKET_OUTLIVED_SIGN_OUT}"
+        );
+    }
+
+    /// One sign-out ends all that its device holds open: the chat socket, a
+    /// terminal's socket, and the session status stream.
+    #[test]
+    fn signing_a_device_out_closes_its_chat_terminal_and_status_stream() {
+        let rig = Rig::start();
+        let id = rig.open(Some(NEVER_READS));
+        let token = rig.server.device_token();
+        let mut page = Page::default();
+        let ticket = rig.ticket_for(&at(TERMINAL_TICKET_PATH, id), &token);
+        let mut terminal = rig.connect_with(id, 0, Some(&ticket)).unwrap();
+        rig.read_until(&mut terminal, &mut page, |page| page.shows(READY));
+        let mut chat = rig.open_chat(&rig.ticket_for(TICKET_PATH, &token));
+        let request = rig
+            .server
+            .request(Method::GET, STATUS_PATH)
+            .bearer_auth(&token);
+        let mut status = rig.server.block_on(async { request.send().await.unwrap() });
+        assert_eq!(status.status(), StatusCode::OK);
+        let mut streamed = String::new();
+        rig.server.block_on(async {
+            time::timeout(WAIT, async {
+                while !streamed.contains(SNAPSHOT_EVENT_LINE) {
+                    let chunk = status.chunk().await.unwrap().expect(NO_SNAPSHOT);
+                    streamed.push_str(&String::from_utf8_lossy(&chunk));
+                }
+            })
+            .await
+            .expect(NO_SNAPSHOT);
+        });
+
+        let signed_out = Instant::now();
+        rig.server.sign_out(&rig.server.device_id(&token));
+
+        rig.read_until(&mut terminal, &mut page, |_| false);
+        assert_eq!(
+            page.close,
+            Some(u16::from(CloseCode::Away)),
+            "{SOCKET_OUTLIVED_SIGN_OUT}"
+        );
+        assert_eq!(
+            rig.close_code(&mut chat),
+            Some(u16::from(CloseCode::Away)),
+            "{SOCKET_OUTLIVED_SIGN_OUT}"
+        );
+        let rest = rig.server.block_on(async {
+            time::timeout(SIGNED_OUT_WITHIN, async {
+                while status.chunk().await.is_ok_and(|chunk| chunk.is_some()) {}
+            })
+            .await
+        });
+        assert!(rest.is_ok(), "{STREAM_OUTLIVED_SIGN_OUT}");
+        assert!(
+            signed_out.elapsed() < SIGNED_OUT_WITHIN,
+            "{SOCKET_OUTLIVED_SIGN_OUT}"
+        );
+    }
+
+    /// The shell writes without end, and the page reads nothing past the
+    /// head of a frame larger than the pipe between them, so the socket is
+    /// stuck sending that frame when its device is signed out.
+    #[test]
+    fn signed_out_device_terminal_socket_closes_while_its_page_reads_nothing() {
+        let dir = TempDir::new().unwrap();
+        let terminal = Arc::new(start_in(dir.path(), program(Some(WRITES_FOREVER))));
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let signed_out = CancellationToken::new();
+        let (server_end, mut page) = duplex(TINY_PIPE);
+        let served = runtime.spawn({
+            let terminal = Arc::clone(&terminal);
+            let signed_out = signed_out.clone();
+            async move {
+                let socket =
+                    WebSocketStream::from_raw_socket(server_end, Role::Server, Some(config()))
+                        .await;
+                let limits = SocketLimits {
+                    ping_interval: HELD_FOR,
+                    idle_timeout: HELD_FOR,
+                    send_timeout: HELD_FOR,
+                    ..SOCKET_LIMITS
+                };
+                bridge(socket, &terminal, None, &limits, signed_out).await;
+            }
+        });
+        runtime.block_on(async {
+            time::timeout(WAIT, read_to_a_frame_larger_than(&mut page, TINY_PIPE))
+                .await
+                .expect("the shell's output never filled the pipe");
+        });
+
+        assert!(!served.is_finished(), "{CLOSED_BEFORE_SIGN_OUT}");
+        signed_out.cancel();
+        let closed = runtime.block_on(async { time::timeout(SIGNED_OUT_WITHIN, served).await });
+
+        assert!(matches!(closed, Ok(Ok(()))), "{SOCKET_OUTLIVED_SIGN_OUT}");
+        close_all(&[&terminal]);
+    }
+
+    /// The page pings without end and reads nothing past the frame that says
+    /// where live output starts, of which the shell writes none, so each
+    /// ping's pong waits in the server's write buffer, then reads all of it
+    /// once it closes.
+    #[test]
+    fn page_that_pings_and_never_reads_holds_a_bounded_buffer() {
+        let dir = TempDir::new().unwrap();
+        let terminal = Arc::new(start_in(dir.path(), program(Some(WAITS_FOR_INPUT))));
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server_end, page) = duplex(TINY_PIPE);
+        let (server_end, server_waits) = reads_watched(server_end);
+        runtime.spawn({
+            let terminal = Arc::clone(&terminal);
+            async move {
+                let socket =
+                    WebSocketStream::from_raw_socket(server_end, Role::Server, Some(config()))
+                        .await;
+                let limits = SocketLimits {
+                    ping_interval: HELD_FOR,
+                    idle_timeout: HELD_FOR,
+                    send_timeout: HELD_FOR,
+                    close_timeout: WAIT,
+                    ..SOCKET_LIMITS
+                };
+                bridge(socket, &terminal, None, &limits, CancellationToken::new()).await;
+            }
+        });
+        let bound = WebSocketConfig::default().write_buffer_size + CHUNK_BYTES + 2 * TINY_PIPE;
+
+        let buffered = runtime.block_on(async {
+            let mut page = WebSocketStream::from_raw_socket(page, Role::Client, None).await;
+            let resumed = page.next().await.unwrap().unwrap();
+            assert_eq!(resumed.into_data()[0], CONTROL_TAG);
+            pongs_buffered_for_a_ping_flood(&mut page, bound, server_waits).await
+        });
+
+        assert!(buffered <= bound, "{buffered} > {bound}: {UNBOUNDED_PONGS}");
+        close_all(&[&terminal]);
+    }
+
+    /// Reads the server's frames whole off the wire until the head of one
+    /// whose payload is larger than `bytes`.
+    async fn read_to_a_frame_larger_than(page: &mut DuplexStream, bytes: usize) {
+        loop {
+            let mut head = [0; 2];
+            page.read_exact(&mut head).await.unwrap();
+            let len = match head[1] & SHORT_LENGTH_MASK {
+                LENGTH_IN_TWO_BYTES => u64::from(page.read_u16().await.unwrap()),
+                LENGTH_IN_EIGHT_BYTES => page.read_u64().await.unwrap(),
+                len => u64::from(len),
+            };
+            if len > bytes as u64 {
+                return;
+            }
+            let mut payload = vec![0; len as usize];
+            page.read_exact(&mut payload).await.unwrap();
+        }
     }
 
     #[test]

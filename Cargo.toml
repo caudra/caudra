@@ -202,6 +202,7 @@ hmac = { version = "0.13", default-features = false }
 base64 = "0.23"
 url = "2"
 getrandom = "0.4"
+if-addrs = "0.15"
 fastrand = "2"
 test-case = "3"
 ignore = "0.4"
@@ -344,6 +345,7 @@ resvg = { version = "=0.48.1", default-features = false }
 roxmltree = "0.21.1"
 rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.2.1"
+socket2 = "0.6.5"
 subtle = "2.6.1"
 tree-sitter-cmake = "0.7.5"
 tree-sitter-cuda = "0.21.2"

@@ -48,9 +48,7 @@ const AUTOMATION_REPEATED: &str = "is given more than once";
 const AUTOMATION_NAME: &str = "automation name";
 const AUTOMATION_ARGS_UNREADABLE: &str = "cannot read the args file";
 const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
-const NOT_LOOPBACK: &str = "is not a loopback address; serving other addresses needs device pairing, which is not available yet";
-const NAME_NOT_ADDRESS: &str =
-    "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost";
+const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
 const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 
 #[derive(Clone, ValueEnum, Default)]
@@ -472,17 +470,18 @@ fn parse_automation(value: &str) -> Result<ProfileArming, String> {
     })
 }
 
-fn parse_loopback(value: &str) -> Result<IpAddr, String> {
+fn parse_bind(value: &str) -> Result<IpAddr, String> {
     if value.eq_ignore_ascii_case(LOCALHOST) {
         return Err(NAME_NOT_ADDRESS.to_owned());
     }
-    let ip = value.parse::<IpAddr>().map_err(|error| error.to_string())?;
+    let ip = value
+        .parse::<IpAddr>()
+        .map_err(|_| NAME_NOT_ADDRESS.to_owned())?;
     match ip {
         IpAddr::V6(mapped) if let Some(ipv4) = mapped.to_ipv4_mapped() => {
             Err(format!("{ip} {IPV4_MAPPED} {ipv4}"))
         }
-        ip if ip.is_loopback() => Ok(ip),
-        ip => Err(format!("{ip} {NOT_LOOPBACK}")),
+        ip => Ok(ip),
     }
 }
 
@@ -636,12 +635,17 @@ pub enum Command {
         login: bool,
     },
     /// Start this user's Caudra web server, or show the one already running
+    #[command(args_conflicts_with_subcommands = true)]
     Serve {
+        #[command(subcommand)]
+        action: Option<ServeAction>,
         /// Port to listen on; 0 picks a free one
         #[arg(long, default_value_t = BUILD_PORT)]
         port: u16,
-        /// Loopback address to listen on
-        #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), value_parser = parse_loopback)]
+        /// Address to listen on: loopback, one of this machine's addresses,
+        /// or 0.0.0.0 or :: for every one. Other devices sign in with
+        /// `caudra serve pair`
+        #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), value_parser = parse_bind)]
         bind: IpAddr,
         /// Stop the running server and start this one in its place
         #[arg(long)]
@@ -1003,6 +1007,12 @@ pub struct MessageArgs {
     /// The message text; read from stdin when omitted
     #[arg(value_name = "TEXT")]
     pub text: Option<String>,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ServeAction {
+    /// Print a one-time link that signs another device in to the running server
+    Pair,
 }
 
 #[derive(Subcommand)]
@@ -1752,32 +1762,45 @@ mod tests {
 
     #[test_case(&["caudra", "serve"], IpAddr::V4(Ipv4Addr::LOCALHOST), BUILD_PORT ; "defaults")]
     #[test_case(&["caudra", "serve", "--bind", "::1", "--port", "0"], IpAddr::V6(Ipv6Addr::LOCALHOST), 0 ; "ipv6_loopback_any_port")]
-    fn serve_listens_on_loopback(args: &[&str], ip: IpAddr, expected_port: u16) {
+    #[test_case(&["caudra", "serve", "--bind", "0.0.0.0"], IpAddr::V4(Ipv4Addr::UNSPECIFIED), BUILD_PORT ; "every_ipv4_address")]
+    #[test_case(&["caudra", "serve", "--bind", "::"], IpAddr::V6(Ipv6Addr::UNSPECIFIED), BUILD_PORT ; "every_address")]
+    #[test_case(&["caudra", "serve", "--bind", "100.64.0.2"], IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), BUILD_PORT ; "tailnet_address")]
+    fn serve_listens_on_the_address_given(args: &[&str], ip: IpAddr, expected_port: u16) {
         let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Serve { bind, port, replace: false }) if bind == ip && port == expected_port
+            Some(Command::Serve { action: None, bind, port, replace: false }) if bind == ip && port == expected_port
         ));
     }
 
-    #[test_case("0.0.0.0" ; "unspecified")]
-    #[test_case("100.64.0.2" ; "tailnet")]
-    fn serve_refuses_other_addresses(bind: &str) {
-        let error = Cli::try_parse_from(["caudra", "serve", "--bind", bind])
+    #[test]
+    fn serve_pair_asks_the_running_server() {
+        let cli = Cli::try_parse_from(["caudra", "serve", "pair"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve {
+                action: Some(ServeAction::Pair),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn serve_pair_takes_no_server_options() {
+        let error = Cli::try_parse_from(["caudra", "serve", "--port", "0", "pair"])
             .err()
-            .expect("a non-loopback bind is refused");
-        assert!(error.to_string().contains(NOT_LOOPBACK), "{error}");
+            .expect("server options before pair are refused");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test_case("localhost", NAME_NOT_ADDRESS ; "name_for_loopback")]
+    #[test_case("box.tailnet.ts.net", NAME_NOT_ADDRESS ; "other_name")]
     #[test_case("::ffff:127.0.0.1", IPV4_MAPPED ; "ipv4_mapped_loopback")]
-    fn serve_points_loopback_spellings_at_an_address(bind: &str, message: &str) {
+    fn serve_points_other_spellings_at_an_address(bind: &str, message: &str) {
         let error = Cli::try_parse_from(["caudra", "serve", "--bind", bind])
             .err()
             .expect("the spelling is refused");
-        let error = error.to_string();
-        assert!(error.contains(message), "{error}");
-        assert!(!error.contains(NOT_LOOPBACK), "{error}");
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[test_case("stats"; "stats")]

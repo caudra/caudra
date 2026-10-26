@@ -6,18 +6,18 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_lite::io::{
-    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use futures_util::{Sink, SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http::header::{
-    CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
+    CONNECTION, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
     SEC_WEBSOCKET_VERSION, UPGRADE, WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -34,7 +34,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::Ticket;
+use crate::auth::{Principal, Ticket};
 use crate::routes::AppState;
 use crate::sessions::HostSessions;
 
@@ -55,16 +55,14 @@ const OTHER_VERSION: &str = "This server speaks WebSocket version 13 only\n";
 /// RFC 6455: the key is a random 16-byte value.
 const KEY_BYTES: usize = 16;
 const NO_ACP_PROTOCOL: &str = "Ask for the caudra.acp subprotocol\n";
-const FOREIGN_ORIGIN: &str = "Only a page this server served may open a socket\n";
-/// The server speaks plain HTTP on loopback, so its pages have this scheme.
-const PAGE_SCHEME: &str = "http://";
 const TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/acp/ticket, offered as a caudra.ticket.<ticket> subprotocol\n";
 pub(crate) const TOO_MANY_SOCKETS: &str = "Too many sockets are open; close a tab and try again\n";
 const NO_TICKET: &str = "No secure random source\n";
 pub(crate) const BEARER_SCHEME: &str = "Bearer";
 /// What one socket may hold, in pipe buffer each way and in frames queued for
-/// the page. Beyond it, the host's own queue holds what the page has not
-/// read, up to the budget at which the host cuts the connection off.
+/// the page, counted both one by one and in bytes. Beyond it, the host's own
+/// queue holds what the page has not read, up to the budget at which the host
+/// cuts the connection off.
 const PIPE_BYTES: usize = 256 * 1024;
 const QUEUED_FRAMES: usize = 64;
 /// Ends each frame on the host's side, so a message must not hold one.
@@ -73,6 +71,14 @@ const FRAME_END: u8 = b'\n';
 /// terminal UI attaches, 20 MiB and a third more once in base64, and its
 /// text.
 const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+/// The longest line the host writes to a page. The host fits a longer
+/// message into it: text goes in more chunks of the same message, a tool
+/// card is shortened, an image becomes a notice, and an answer an error. A
+/// line still longer closes the socket as too big.
+const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// The bytes the frames queued for a page, and the one being sent, hold at
+/// most: two of the longest.
+const QUEUED_BYTES: usize = 2 * MAX_FRAME_BYTES;
 /// Upgraded sockets outlive the lifetime of an HTTP connection. A page that
 /// is gone stops answering pings, and one that stops reading stalls a send.
 const PING_INTERVAL: Duration = Duration::from_secs(15);
@@ -88,6 +94,8 @@ const STOP_DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const SOCKET_LIMITS: SocketLimits = SocketLimits {
     max_sockets: MAX_SOCKETS,
     max_message_bytes: MAX_MESSAGE_BYTES,
+    max_frame_bytes: MAX_FRAME_BYTES,
+    queued_bytes: QUEUED_BYTES,
     ping_interval: PING_INTERVAL,
     idle_timeout: IDLE_TIMEOUT,
     send_timeout: IDLE_TIMEOUT,
@@ -98,12 +106,21 @@ pub(crate) const SOCKET_LIMITS: SocketLimits = SocketLimits {
 pub type AcpInput = Box<dyn AsyncBufRead + Unpin + Send>;
 pub type AcpOutput = Box<dyn AsyncWrite + Unpin + Send>;
 pub type AcpStopError = Box<dyn Error + Send + Sync>;
+type Outgoing = Result<Queued, CloseCode>;
+
+/// A frame on its way to the page, holding its bytes of the queue's room
+/// until it is sent.
+struct Queued {
+    frame: String,
+    room: OwnedSemaphorePermit,
+}
 
 /// What serves ACP to the sockets: in `caudra serve`, its one shared host.
 pub trait AcpConnector: HostSessions {
     /// Serves one more client: requests in on `input`, frames out on
-    /// `output`. Either one ending detaches the client.
-    fn connect(&self, input: AcpInput, output: AcpOutput);
+    /// `output`, each a line of at most `max_line` bytes. Either one ending
+    /// detaches the client.
+    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize);
 
     /// Stops every session, blocking until they have. The server calls it
     /// once its sockets have closed and lets go of its claim only once it
@@ -112,12 +129,15 @@ pub trait AcpConnector: HostSessions {
     fn shutdown(&self) -> Result<(), AcpStopError>;
 }
 
-/// How many sockets may be open, how large a message each may take, how
-/// long each waits for its page, and how long the sessions behind them get
-/// to stop.
+/// How many sockets may be open, how large a message each may take and
+/// send, how much each queues, how long each waits for its page, and how
+/// long the sessions behind them get to stop.
 pub(crate) struct SocketLimits {
     pub max_sockets: u32,
     pub max_message_bytes: usize,
+    pub max_frame_bytes: usize,
+    /// At least `max_frame_bytes`, or the longest frame never goes out.
+    pub queued_bytes: usize,
     pub ping_interval: Duration,
     /// How long a page may send nothing, not even a pong.
     pub idle_timeout: Duration,
@@ -127,12 +147,12 @@ pub(crate) struct SocketLimits {
     pub stop_deadline: Duration,
 }
 
-/// The open sockets, which the server's stop closes and waits for.
+/// The open sockets, which the server's stop waits for. Each closes once the
+/// server stops or its device is signed out.
 pub(crate) struct Sockets {
     connector: Arc<dyn AcpConnector>,
     limits: Arc<SocketLimits>,
     slots: Arc<Semaphore>,
-    stop: CancellationToken,
 }
 
 impl Sockets {
@@ -141,16 +161,11 @@ impl Sockets {
         Arc::clone(&self.connector)
     }
 
-    pub(crate) fn new(
-        connector: Arc<dyn AcpConnector>,
-        limits: SocketLimits,
-        stop: CancellationToken,
-    ) -> Self {
+    pub(crate) fn new(connector: Arc<dyn AcpConnector>, limits: SocketLimits) -> Self {
         Self {
             connector,
             slots: Arc::new(Semaphore::new(limits.max_sockets as usize)),
             limits: Arc::new(limits),
-            stop,
         }
     }
 
@@ -168,11 +183,6 @@ impl Sockets {
 
     pub(crate) fn limits(&self) -> Arc<SocketLimits> {
         Arc::clone(&self.limits)
-    }
-
-    /// Cancelled once the server stops, which closes every socket.
-    pub(crate) fn stop(&self) -> CancellationToken {
-        self.stop.clone()
     }
 
     /// Waits until the last socket has closed.
@@ -208,8 +218,11 @@ pub(crate) struct TicketReply {
     pub ticket: Ticket,
 }
 
-pub(crate) async fn ticket(State(state): State<Arc<AppState>>) -> Response {
-    match state.auth.mint_ticket(Instant::now()) {
+pub(crate) async fn ticket(
+    State(state): State<Arc<AppState>>,
+    Extension(holder): Extension<Principal>,
+) -> Response {
+    match state.auth.mint_ticket(holder, Instant::now()) {
         Ok(ticket) => Json(TicketReply { ticket }).into_response(),
         Err(error) => {
             tracing::error!(%error, "no socket ticket");
@@ -233,11 +246,13 @@ const ACP_HANDSHAKE: Handshake = Handshake {
     ticket_refused: TICKET_REFUSED,
 };
 
-/// A handshake a socket route took: the upgrade to serve once it lands, and
-/// the answer that switches protocols.
+/// A handshake a socket route took: the upgrade to serve once it lands, the
+/// answer that switches protocols, and what closes the socket: the server's
+/// stop, or its device's sign-out.
 pub(crate) struct Accepted {
     pub upgrading: OnUpgrade,
     pub response: Response,
+    pub closed: CancellationToken,
 }
 
 /// Upgrades a request that carries a fresh ticket, then serves ACP on it.
@@ -254,10 +269,10 @@ pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, mut request: Req
     };
     let connector = Arc::clone(&sockets.connector);
     let limits = sockets.limits();
-    let stop = sockets.stop();
+    let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.await {
-            Ok(upgraded) => serve(upgraded, connector.as_ref(), &limits, stop).await,
+            Ok(upgraded) => serve(upgraded, connector.as_ref(), &limits, closed).await,
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
         drop(slot);
@@ -265,23 +280,17 @@ pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, mut request: Req
     accepted.response
 }
 
-/// Takes a WebSocket opening handshake from a page this server served that
-/// asks for `handshake`'s subprotocol and offers a ticket `redeem` spends.
-/// Every check that refuses before the ticket leaves it unspent.
+/// Takes a WebSocket opening handshake, from a page the Origin check admitted,
+/// that asks for `handshake`'s subprotocol and offers a ticket `redeem`
+/// spends. Every check that refuses before the ticket leaves it unspent.
 pub(crate) fn accept(
     request: &mut Request,
     handshake: &Handshake,
-    redeem: impl FnOnce(&str) -> bool,
+    redeem: impl FnOnce(&str) -> Option<CancellationToken>,
 ) -> Result<Accepted, Box<Response>> {
     let headers = request.headers();
     let key = handshake_key(headers).map_err(|refusal| Box::new(refusal.into_response()))?;
     let accept = derive_accept_key(key.as_bytes());
-    if !same_origin(headers) {
-        tracing::debug!(origin = ?headers.get(ORIGIN), "refused a socket from another origin");
-        return Err(Box::new(
-            (StatusCode::FORBIDDEN, FOREIGN_ORIGIN).into_response(),
-        ));
-    }
     if !offered_protocols(headers).any(|protocol| protocol == handshake.protocol) {
         return Err(Box::new(
             (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
@@ -289,7 +298,7 @@ pub(crate) fn accept(
     }
     let ticket = offered_protocols(headers)
         .find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX));
-    if !ticket.is_some_and(redeem) {
+    let Some(closed) = ticket.and_then(redeem) else {
         tracing::debug!("refused a socket without a fresh ticket");
         return Err(Box::new(
             (
@@ -299,7 +308,7 @@ pub(crate) fn accept(
             )
                 .into_response(),
         ));
-    }
+    };
     let Ok(accept) = HeaderValue::from_str(&accept) else {
         tracing::error!("unusable accept key");
         return Err(Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()));
@@ -317,6 +326,7 @@ pub(crate) fn accept(
     Ok(Accepted {
         upgrading: hyper::upgrade::on(request),
         response,
+        closed,
     })
 }
 
@@ -346,23 +356,10 @@ fn handshake_key(headers: &HeaderMap) -> Result<&str, Refusal> {
 }
 
 /// The one value of a field the request sends once.
-fn single(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+pub(crate) fn single(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
-}
-
-/// A browser names the page that opens a socket in its one Origin field, and
-/// the page this server serves has the origin of the Host it asked for, which
-/// the loopback check admitted. Any other page, or a request that names none,
-/// does not get to spend a ticket.
-fn same_origin(headers: &HeaderMap) -> bool {
-    let (Some(origin), Some(host)) = (single(headers, ORIGIN), single(headers, HOST)) else {
-        return false;
-    };
-    origin
-        .strip_prefix(PAGE_SCHEME)
-        .is_some_and(|origin_host| origin_host.eq_ignore_ascii_case(host))
 }
 
 fn offered_protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
@@ -389,17 +386,24 @@ async fn serve(
     bridge(socket, connector, limits, stop).await;
 }
 
+/// The write buffer holds one frame past what the socket writes out at once,
+/// so pongs to a page that pings and never reads stop piling up in it.
 fn config(limits: &SocketLimits) -> WebSocketConfig {
-    WebSocketConfig::default()
+    let config = WebSocketConfig::default();
+    let max_write_buffer = config.write_buffer_size + limits.max_frame_bytes;
+    config
         .max_message_size(Some(limits.max_message_bytes))
         .max_frame_size(Some(limits.max_message_bytes))
+        .max_write_buffer_size(max_write_buffer)
 }
 
 /// Bridges the socket to the host through two pipes: each text message in
 /// becomes one line of the host's input, and each line of its output, of
-/// which one write may carry several, becomes one text message out.
+/// which one write may carry several, becomes one text message out. Input
+/// and output run apart, so frames keep going out while the host is slow to
+/// take input, and either side ending ends both.
 async fn bridge<S: SocketRead + SocketWrite + Unpin>(
-    mut socket: WebSocketStream<S>,
+    socket: WebSocketStream<S>,
     connector: &dyn AcpConnector,
     limits: &SocketLimits,
     stop: CancellationToken,
@@ -409,63 +413,134 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     connector.connect(
         Box::new(BufReader::new(input_reader)),
         Box::new(output_writer),
+        limits.max_frame_bytes,
     );
     let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
-    let pump = tokio::spawn(split_frames(output, queue));
+    let room = Arc::new(Semaphore::new(limits.queued_bytes));
+    let pump = tokio::spawn(split_frames(output, queue, room, limits.max_frame_bytes));
 
-    let mut heard = time::Instant::now();
-    let mut ping = time::interval_at(heard + limits.ping_interval, limits.ping_interval);
+    let (mut sink, mut stream) = socket.split();
+    let ended = stop.child_token();
+    let (sent, heard) = tokio::join!(
+        async {
+            let close = send_frames(&mut sink, &mut frames, limits, &ended).await;
+            ended.cancel();
+            close
+        },
+        async {
+            let close = take_messages(&mut stream, &mut input, limits, &ended).await;
+            ended.cancel();
+            close
+        },
+    );
+    pump.abort();
+    drop(input);
+    let close = if stop.is_cancelled() {
+        Some(CloseCode::Away)
+    } else {
+        sent.or(heard)
+    };
+    let Ok(mut socket) = sink.reunite(stream) else {
+        return;
+    };
+    match close {
+        Some(code) => {
+            let _ = time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
+        }
+        None => {
+            let flushed = time::timeout(limits.close_timeout, socket.flush());
+            let _ = unless_stopped(&stop, flushed).await;
+        }
+    }
+}
+
+/// What ends the socket on the server's side, or `None` once a send failed
+/// or the page's side ended.
+async fn send_frames<K: Sink<Message, Error = SocketError> + Unpin>(
+    sink: &mut K,
+    frames: &mut mpsc::Receiver<Outgoing>,
+    limits: &SocketLimits,
+    ended: &CancellationToken,
+) -> Option<CloseCode> {
+    let mut ping = time::interval_at(
+        time::Instant::now() + limits.ping_interval,
+        limits.ping_interval,
+    );
     ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let close = loop {
-        tokio::select! {
-            () = stop.cancelled() => break Some(CloseCode::Away),
-            message = socket.next() => {
-                heard = time::Instant::now();
-                match message {
-                    Some(Ok(Message::Text(text))) => {
-                        if text.as_bytes().contains(&FRAME_END) {
-                            tracing::debug!("closed a socket that sent two frames in one message");
-                            break Some(CloseCode::Invalid);
-                        }
-                        if forward(&mut input, text.as_bytes()).await.is_err() {
-                            break Some(CloseCode::Away);
-                        }
+    loop {
+        let (message, _room) = tokio::select! {
+            biased;
+            () = ended.cancelled() => return None,
+            _ = ping.tick() => (Message::Ping(Bytes::new()), None),
+            frame = frames.recv() => match frame {
+                Some(Ok(Queued { frame, room })) => (Message::text(frame), Some(room)),
+                Some(Err(code)) => return Some(code),
+                None => return Some(CloseCode::Away),
+            },
+        };
+        let sent = send(sink, message, limits.send_timeout);
+        if !unless_stopped(ended, sent).await.unwrap_or(false) {
+            return None;
+        }
+    }
+}
+
+/// What ends the socket on the page's side, or `None` once it closed or the
+/// server's side ended.
+async fn take_messages<R: Stream<Item = Result<Message, SocketError>> + Unpin>(
+    stream: &mut R,
+    input: &mut piper::Writer,
+    limits: &SocketLimits,
+    ended: &CancellationToken,
+) -> Option<CloseCode> {
+    loop {
+        let message = tokio::select! {
+            biased;
+            () = ended.cancelled() => return None,
+            message = time::timeout(limits.idle_timeout, stream.next()) => message,
+        };
+        match message {
+            Err(_) => {
+                tracing::debug!(timeout = ?limits.idle_timeout, "closed a socket that went quiet");
+                return Some(CloseCode::Away);
+            }
+            Ok(None | Some(Ok(Message::Close(_)))) => return None,
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if text.as_bytes().contains(&FRAME_END) {
+                    tracing::debug!("closed a socket that sent two frames in one message");
+                    return Some(CloseCode::Invalid);
+                }
+                let forwarded = time::timeout(limits.send_timeout, forward(input, text.as_bytes()));
+                match unless_stopped(ended, forwarded).await {
+                    None => return None,
+                    Some(Err(_)) => {
+                        tracing::debug!(timeout = ?limits.send_timeout, "closed a socket whose host stopped taking input");
+                        return Some(CloseCode::Away);
                     }
-                    Some(Ok(Message::Binary(_))) => break Some(CloseCode::Unsupported),
-                    Some(Ok(Message::Close(_))) => {
-                        let _ = time::timeout(limits.close_timeout, socket.flush()).await;
-                        break None;
-                    }
-                    None => break None,
-                    Some(Ok(_)) => {}
-                    Some(Err(error)) => {
-                        tracing::debug!(%error, "socket failed");
-                        break refusal_code(&error);
-                    }
+                    Some(Ok(Err(_))) => return Some(CloseCode::Away),
+                    Some(Ok(Ok(()))) => {}
                 }
             }
-            frame = frames.recv() => match frame {
-                Some(frame) => {
-                    if !send(&mut socket, Message::text(frame), limits.send_timeout).await {
-                        break None;
-                    }
-                }
-                None => break Some(CloseCode::Away),
-            },
-            _ = ping.tick() => {
-                if heard.elapsed() >= limits.idle_timeout {
-                    tracing::debug!(timeout = ?limits.idle_timeout, "closed a socket that went quiet");
-                    break Some(CloseCode::Away);
-                }
-                if !send(&mut socket, Message::Ping(Bytes::new()), limits.send_timeout).await {
-                    break None;
-                }
+            Ok(Some(Ok(Message::Binary(_)))) => return Some(CloseCode::Unsupported),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(error))) => {
+                tracing::debug!(%error, "socket failed");
+                return refusal_code(&error);
             }
         }
-    };
-    pump.abort();
-    if let Some(code) = close {
-        let _ = time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
+    }
+}
+
+/// Runs `work` until `stop`, which wins whenever both are ready, so nothing
+/// a stopped socket holds gets through.
+pub(crate) async fn unless_stopped<T>(
+    stop: &CancellationToken,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        done = work => Some(done),
     }
 }
 
@@ -523,23 +598,57 @@ pub(crate) async fn send<K: Sink<Message, Error = SocketError> + Unpin>(
     }
 }
 
-async fn split_frames(output: impl AsyncRead + Unpin, frames: mpsc::Sender<String>) {
+/// Sends each line of the host's output as a frame once `room` has its
+/// bytes, and a line longer than `max_frame_bytes` as the code that closes
+/// the socket. Between lines it keeps room for what the pipe holds, not for
+/// the longest line so far.
+async fn split_frames(
+    output: impl AsyncRead + Unpin,
+    frames: mpsc::Sender<Outgoing>,
+    room: Arc<Semaphore>,
+    max_frame_bytes: usize,
+) {
     let mut output = BufReader::new(output);
-    let mut line = String::new();
+    let longest_line = u64::try_from(max_frame_bytes).map_or(u64::MAX, |bytes| bytes + 1);
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match output.read_line(&mut line).await {
+        line.shrink_to(PIPE_BYTES);
+        let mut bounded = (&mut output).take(longest_line);
+        match bounded.read_until(FRAME_END, &mut line).await {
             Ok(0) => return,
-            Ok(_) => {
-                let frame = line.trim_end_matches('\n');
-                if !frame.is_empty() && frames.send(frame.to_owned()).await.is_err() {
-                    return;
-                }
-            }
+            Ok(_) => {}
             Err(error) => {
-                tracing::warn!(%error, "the ACP host wrote a frame that is not UTF-8");
+                tracing::warn!(%error, "the ACP host's output failed");
                 return;
             }
+        }
+        if line.last() == Some(&FRAME_END) {
+            line.pop();
+        }
+        if line.len() > max_frame_bytes {
+            tracing::warn!(
+                max_frame_bytes,
+                "the ACP host wrote a frame longer than a socket sends"
+            );
+            let _ = frames.send(Err(CloseCode::Size)).await;
+            return;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(bytes) = u32::try_from(line.len()) else {
+            return;
+        };
+        let Ok(room) = Arc::clone(&room).acquire_many_owned(bytes).await else {
+            return;
+        };
+        let Ok(frame) = String::from_utf8(line.clone()) else {
+            tracing::warn!("the ACP host wrote a frame that is not UTF-8");
+            return;
+        };
+        if frames.send(Ok(Queued { frame, room })).await.is_err() {
+            return;
         }
     }
 }
@@ -550,26 +659,35 @@ mod tests {
     use std::io::{self, BufRead, Write};
     use std::iter;
     use std::net;
+    use std::path::Path;
     use std::pin::Pin;
+    use std::sync::Mutex;
     use std::sync::mpsc::Receiver;
     use std::task::{Context, Poll};
     use std::thread;
 
+    use caudra_storage::sessions::OpenSession;
     use futures_lite::future;
     use http::Method;
+    use http::header::ORIGIN;
     use serde_json::Value;
     use test_case::test_case;
-    use tokio::io::{AsyncReadExt, DuplexStream, duplex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt as _, DuplexStream, duplex};
     use tokio::net::TcpStream;
     use tokio::runtime::{Builder, Runtime};
+    use tokio::sync::watch;
+    use tokio::task::JoinHandle;
     use tokio_tungstenite::client_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     use super::*;
-    use crate::auth::LOCALHOST;
+    use crate::auth::{FOREIGN_ORIGIN, LOCALHOST};
+    use crate::instance::HTTP_SCHEME;
     use crate::routes::INFO_PATH;
-    use crate::test_server::{Echo, TestServer};
-    use crate::{Limits, SERVE_LIMITS};
+    use crate::test_server::{
+        Echo, TestServer, echo, pongs_buffered_for_a_ping_flood, reads_watched,
+    };
+    use crate::{HostClaim, IdleClose, Limits, SERVE_LIMITS};
 
     const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
     const TICKET_FIELD: &str = "ticket";
@@ -587,6 +705,8 @@ mod tests {
     const UPGRADE_REQUIRED_LINE: &str = "HTTP/1.1 426";
     const HUNG_UP_EARLY: &str = "the server hung up before the page answered its close";
     const SMALL_MESSAGE_BYTES: usize = 1024;
+    const SMALL_QUEUED_BYTES: usize = 2 * SMALL_MESSAGE_BYTES;
+    const QUEUED_PAST_ROOM: &str = "frames queued past their room";
     /// What the in-memory pipe between page and server holds each way.
     const PIPE_BETWEEN_BYTES: usize = 1024;
     /// More than that pipe holds, so a page that reads nothing stalls the
@@ -601,6 +721,26 @@ mod tests {
     const BATCH_WITH_PARTIAL_LINE: &[u8] = b"one\ntwo\nthr";
     const REST_OF_LINE: &[u8] = b"ee\n";
     const SPLIT_FRAMES: [&str; 3] = ["one", "two", "three"];
+    /// Far less than the send and idle timeouts, which would close a socket
+    /// that the sign-out left open.
+    const SIGNED_OUT_WITHIN: Duration = Duration::from_secs(5);
+    const SOCKET_OUTLIVED_SIGN_OUT: &str = "a socket outlived its device's sign-out";
+    /// More than the pipe to the host holds.
+    const PIPE_FILLING_MESSAGES: usize = 5;
+    const PIPE_FILLING_BYTES: usize = PIPE_BYTES / 4;
+    const STILL_READING: &str = "the server read past input the host never took";
+    /// More than the loopback buffers between server and page hold.
+    const OUTGROWING_BYTES: usize = 8 * 1024 * 1024;
+    /// A flood of small frames, which the frame queue counts one by one,
+    /// four times what the pipes to and from the host hold.
+    const FLOOD_MESSAGE_BYTES: usize = 1024;
+    const FLOOD_MESSAGES: usize = 4 * PIPE_BYTES / FLOOD_MESSAGE_BYTES;
+    /// Holds the whole flood and every echo of it.
+    const FLOOD_PIPE_BYTES: usize = 16 * 1024 * 1024;
+    const FLOOD_STALLED: &str = "the socket stopped sending while its page flooded it";
+    const FLUSH_OUTLIVED_STOP: &str = "a socket's last flush outlived the server's stop";
+    const HOST_PINNED_SOCKET: &str = "a host that took no input kept its socket open";
+    const UNBOUNDED_PONGS: &str = "the server buffered pongs past its write buffer cap";
 
     type Client = WebSocketStream<TcpStream>;
 
@@ -624,16 +764,31 @@ mod tests {
         }
 
         fn ticket(&self) -> String {
+            self.ticket_for(self.server.server.secret().expose())
+        }
+
+        fn ticket_for(&self, credential: &str) -> String {
             let reply = self.server.send(Method::POST, TICKET_PATH, |request| {
-                request.bearer_auth(self.server.server.secret().expose())
+                request.bearer_auth(credential)
             });
             assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
             let body: Value = serde_json::from_str(&reply.body).unwrap();
             body[TICKET_FIELD].as_str().unwrap().to_owned()
         }
 
+        /// A socket a signed-in browser opened, and its device's id.
+        fn open_as_device(&self) -> (Client, String) {
+            let token = self.server.device_token();
+            let protocols = format!(
+                "{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}",
+                self.ticket_for(&token)
+            );
+            let (client, _) = self.open(&protocols).unwrap();
+            (client, self.server.device_id(&token))
+        }
+
         fn open(&self, protocols: &str) -> Result<(Client, Response<()>), Box<SocketError>> {
-            let origin = format!("{PAGE_SCHEME}{}", self.server.server.url().addr());
+            let origin = format!("{HTTP_SCHEME}{}", self.server.server.url().addr());
             self.open_from(Some(&origin), protocols)
         }
 
@@ -714,23 +869,81 @@ mod tests {
     /// pipe, with no kernel buffer between, so a page that reads nothing
     /// stalls the server once the pipe is full.
     fn bridged(limits: SocketLimits) -> (Runtime, WebSocketStream<DuplexStream>, Receiver<()>) {
+        let (echo, detaches) = Echo::new();
+        let bridged = bridged_with(echo, limits, PIPE_BETWEEN_BYTES, Vec::new());
+        (bridged.runtime, bridged.page, detaches)
+    }
+
+    struct Bridged {
+        runtime: Runtime,
+        page: WebSocketStream<DuplexStream>,
+        stop: CancellationToken,
+        served: JoinHandle<()>,
+        server_waits: watch::Receiver<Option<usize>>,
+    }
+
+    /// Like `bridged`, to `host`, with `pipe_bytes` each way between page and
+    /// server, and with `sent_first` already sent once the server starts
+    /// reading.
+    fn bridged_with(
+        host: Arc<dyn AcpConnector>,
+        limits: SocketLimits,
+        pipe_bytes: usize,
+        sent_first: Vec<Message>,
+    ) -> Bridged {
         let runtime = Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
             .build()
             .unwrap();
-        let (echo, detaches) = Echo::new();
-        let (page, server) = duplex(PIPE_BETWEEN_BYTES);
-        let page = runtime.block_on(async move {
-            tokio::spawn(async move {
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
+        let (page, server) = duplex(pipe_bytes);
+        let (server, server_waits) = reads_watched(server);
+        let (page, served) = runtime.block_on(async move {
+            let mut page = WebSocketStream::from_raw_socket(page, Role::Client, None).await;
+            for message in sent_first {
+                page.send(message).await.unwrap();
+            }
+            let served = tokio::spawn(async move {
                 let socket =
                     WebSocketStream::from_raw_socket(server, Role::Server, Some(config(&limits)))
                         .await;
-                bridge(socket, echo.as_ref(), &limits, CancellationToken::new()).await;
+                bridge(socket, host.as_ref(), &limits, stopped).await;
             });
-            WebSocketStream::from_raw_socket(page, Role::Client, None).await
+            (page, served)
         });
-        (runtime, page, detaches)
+        Bridged {
+            runtime,
+            page,
+            stop,
+            served,
+            server_waits,
+        }
+    }
+
+    /// Stands in for a host that takes each client and never reads its input.
+    #[derive(Default)]
+    struct Deaf(Mutex<Vec<(AcpInput, AcpOutput, usize)>>);
+
+    impl HostSessions for Deaf {
+        fn open_sessions(&self) -> Option<Vec<OpenSession>> {
+            Some(Vec::new())
+        }
+
+        fn claim(&self, _: &Path) -> Option<HostClaim> {
+            Some(HostClaim::new(|_| IdleClose::Closed))
+        }
+    }
+
+    impl AcpConnector for Deaf {
+        fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) {
+            self.0.lock().unwrap().push((input, output, max_line));
+        }
+
+        fn shutdown(&self) -> Result<(), AcpStopError> {
+            Ok(())
+        }
     }
 
     /// Hands the host's output out a chunk per read, as its writes came.
@@ -765,7 +978,7 @@ mod tests {
         let mut stream = net::TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(DETACH_TIMEOUT)).unwrap();
         let request = format!(
-            "GET {ACP_PATH} HTTP/1.1\r\nhost: {addr}\r\norigin: {PAGE_SCHEME}{addr}\r\nconnection: Upgrade, close\r\nupgrade: websocket\r\nsec-websocket-protocol: {protocols}\r\n{fields}\r\n"
+            "GET {ACP_PATH} HTTP/1.1\r\nhost: {addr}\r\norigin: {HTTP_SCHEME}{addr}\r\nconnection: Upgrade, close\r\nupgrade: websocket\r\nsec-websocket-protocol: {protocols}\r\n{fields}\r\n"
         );
         stream.write_all(request.as_bytes()).unwrap();
         let mut answer = String::new();
@@ -1064,14 +1277,318 @@ mod tests {
         detaches.recv_timeout(DETACH_TIMEOUT).unwrap();
     }
 
+    /// The host reads nothing, so the socket waits on the pipe to the host
+    /// when its device is signed out.
+    #[test]
+    fn signed_out_device_socket_closes_while_its_host_reads_nothing() {
+        let rig = Rig::start(SERVE_LIMITS, SOCKET_LIMITS, Arc::new(Deaf::default()));
+        let (mut client, device) = rig.open_as_device();
+        rig.runtime.block_on(async {
+            for _ in 0..PIPE_FILLING_MESSAGES {
+                let message = Message::text("x".repeat(PIPE_FILLING_BYTES));
+                client.send(message).await.unwrap();
+            }
+            client.send(Message::Ping(Bytes::new())).await.unwrap();
+            let answered = time::timeout(QUIET, async {
+                while let Some(Ok(message)) = client.next().await {
+                    if matches!(message, Message::Pong(_)) {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert!(answered.is_err(), "{STILL_READING}");
+        });
+
+        let signed_out = Instant::now();
+        rig.server.sign_out(&device);
+
+        assert_eq!(close_code(&rig.runtime, &mut client), Some(CloseCode::Away));
+        assert!(
+            signed_out.elapsed() < SIGNED_OUT_WITHIN,
+            "{SOCKET_OUTLIVED_SIGN_OUT}"
+        );
+    }
+
+    /// The page reads nothing of an echo larger than the loopback buffers
+    /// hold, so the socket waits on its send to the page when its device is
+    /// signed out.
+    #[test]
+    fn signed_out_device_socket_closes_while_its_page_reads_nothing() {
+        let (rig, detaches) = echo_rig(SERVE_LIMITS);
+        let (mut client, device) = rig.open_as_device();
+        rig.runtime.block_on(async {
+            let message = Message::text("x".repeat(OUTGROWING_BYTES));
+            client.send(message).await.unwrap();
+            time::sleep(QUIET).await;
+        });
+
+        rig.server.sign_out(&device);
+
+        detaches
+            .recv_timeout(SIGNED_OUT_WITHIN)
+            .expect(SOCKET_OUTLIVED_SIGN_OUT);
+    }
+
+    /// The whole flood waits on the wire before the server reads any of it,
+    /// and takes more than the pipes to and from the host and the frame
+    /// queue hold together, so a socket that only sends while its page sends
+    /// nothing would never get to.
+    #[test]
+    fn page_that_floods_before_reading_is_served() {
+        let flood = vec![Message::text("x".repeat(FLOOD_MESSAGE_BYTES)); FLOOD_MESSAGES];
+        let Bridged {
+            runtime, mut page, ..
+        } = bridged_with(
+            echo(),
+            SocketLimits {
+                ping_interval: HELD_FOR,
+                idle_timeout: HELD_FOR,
+                send_timeout: HELD_FOR,
+                ..SOCKET_LIMITS
+            },
+            FLOOD_PIPE_BYTES,
+            flood,
+        );
+
+        let echoed = runtime.block_on(async {
+            time::timeout(DETACH_TIMEOUT, async {
+                for _ in 0..2 * FLOOD_MESSAGES {
+                    let message = page.next().await.unwrap().unwrap();
+                    assert!(message.is_text(), "{message:?}");
+                }
+            })
+            .await
+        });
+
+        assert!(echoed.is_ok(), "{FLOOD_STALLED}");
+    }
+
+    /// The page closes while the server is stuck mid-send on a frame it
+    /// never reads, so the server's last flush can never finish.
+    #[test]
+    fn page_that_closes_under_backpressure_detaches_before_the_flush() {
+        let (echo, detaches) = Echo::new();
+        let Bridged {
+            runtime,
+            mut page,
+            stop,
+            served,
+            ..
+        } = bridged_with(
+            echo,
+            SocketLimits {
+                ping_interval: HELD_FOR,
+                idle_timeout: HELD_FOR,
+                send_timeout: HELD_FOR,
+                close_timeout: HELD_FOR,
+                ..SOCKET_LIMITS
+            },
+            PIPE_BETWEEN_BYTES,
+            Vec::new(),
+        );
+        runtime.block_on(async {
+            let message = Message::text("x".repeat(STALLING_BYTES));
+            page.send(message).await.unwrap();
+            let mut head = [0; 2];
+            page.get_mut().read_exact(&mut head).await.unwrap();
+            page.send(Message::Close(None)).await.unwrap();
+        });
+
+        detaches.recv_timeout(DETACH_TIMEOUT).unwrap();
+        stop.cancel();
+
+        let ended = runtime.block_on(async { time::timeout(DETACH_TIMEOUT, served).await });
+        assert!(matches!(ended, Ok(Ok(()))), "{FLUSH_OUTLIVED_STOP}");
+    }
+
+    /// What `split_frames` queued, with the room each frame holds let go.
+    fn sent(frames: &mut mpsc::Receiver<Outgoing>) -> Vec<Result<String, CloseCode>> {
+        iter::from_fn(|| frames.try_recv().ok())
+            .map(|queued| queued.map(|queued| queued.frame))
+            .collect()
+    }
+
+    fn room(bytes: usize) -> Arc<Semaphore> {
+        Arc::new(Semaphore::new(bytes))
+    }
+
     #[test]
     fn frame_split_across_writes_goes_out_whole() {
         let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
         let output = Chunks(VecDeque::from([BATCH_WITH_PARTIAL_LINE, REST_OF_LINE]));
 
-        future::block_on(split_frames(output, queue));
-        let sent: Vec<String> = iter::from_fn(|| frames.try_recv().ok()).collect();
+        future::block_on(split_frames(
+            output,
+            queue,
+            room(QUEUED_BYTES),
+            MAX_FRAME_BYTES,
+        ));
 
-        assert_eq!(sent, SPLIT_FRAMES);
+        assert_eq!(
+            sent(&mut frames),
+            SPLIT_FRAMES.map(|frame| Ok(frame.to_owned()))
+        );
+    }
+
+    /// A frame as long as the cap goes out, and one a byte longer closes the
+    /// socket before anything after it.
+    #[test]
+    fn host_frame_over_the_cap_closes_as_too_big() {
+        let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
+        let at_cap = "x".repeat(SMALL_MESSAGE_BYTES);
+        let output = format!("{at_cap}\n{at_cap}x\n{at_cap}\n");
+
+        future::block_on(split_frames(
+            output.as_bytes(),
+            queue,
+            room(QUEUED_BYTES),
+            SMALL_MESSAGE_BYTES,
+        ));
+
+        assert_eq!(sent(&mut frames), [Ok(at_cap), Err(CloseCode::Size)]);
+    }
+
+    /// The host writes far more long frames than the queue has room for,
+    /// and nothing reads them: what waits for the page stays within the room,
+    /// as its permits count, and the rest waits in the host.
+    #[test]
+    fn frames_for_a_page_that_reads_nothing_queue_within_their_room() {
+        let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
+        let room = room(SMALL_QUEUED_BYTES);
+        let frame = "x".repeat(SMALL_MESSAGE_BYTES);
+        let output = format!("{frame}\n").repeat(QUEUED_FRAMES);
+
+        let pumping = split_frames(
+            output.as_bytes(),
+            queue,
+            Arc::clone(&room),
+            SMALL_MESSAGE_BYTES,
+        );
+        let finished = future::block_on(future::poll_once(pumping));
+        let held = SMALL_QUEUED_BYTES - room.available_permits();
+        let queued: usize = sent(&mut frames)
+            .iter()
+            .map(|frame| frame.as_ref().map_or(0, String::len))
+            .sum();
+
+        assert!(finished.is_none(), "{QUEUED_PAST_ROOM}");
+        assert_eq!(queued, SMALL_QUEUED_BYTES, "{QUEUED_PAST_ROOM}");
+        assert_eq!(held, queued);
+    }
+
+    /// The host never takes input, so the socket waits on the pipe to it,
+    /// while the page reads all the server sends and sends nothing more, or
+    /// half-closes. Neither ping nor idle timeout ends the socket.
+    #[test_case(false ; "quiet")]
+    #[test_case(true ; "half_closed")]
+    fn host_that_stops_taking_input_ends_the_socket(half_close: bool) {
+        let Bridged {
+            runtime,
+            mut page,
+            served,
+            ..
+        } = bridged_with(
+            Arc::new(Deaf::default()),
+            SocketLimits {
+                ping_interval: TICK,
+                idle_timeout: HELD_FOR,
+                send_timeout: QUIET,
+                close_timeout: TICK,
+                ..SOCKET_LIMITS
+            },
+            FLOOD_PIPE_BYTES,
+            vec![Message::text("x".repeat(PIPE_FILLING_BYTES)); PIPE_FILLING_MESSAGES],
+        );
+
+        let closed = runtime.block_on(async {
+            let page = page.get_mut();
+            if half_close {
+                page.shutdown().await.unwrap();
+            }
+            time::timeout(DETACH_TIMEOUT, async {
+                let code = raw_close_code(page).await;
+                let mut buffer = [0; PIPE_BETWEEN_BYTES];
+                while page.read(&mut buffer).await.unwrap() > 0 {}
+                code
+            })
+            .await
+        });
+        let ended = runtime.block_on(async { time::timeout(DETACH_TIMEOUT, served).await });
+
+        assert_eq!(
+            closed.ok(),
+            Some(u16::from(CloseCode::Away)),
+            "{HOST_PINNED_SOCKET}"
+        );
+        assert!(matches!(ended, Ok(Ok(()))), "{HOST_PINNED_SOCKET}");
+    }
+
+    /// The host is asked for lines no longer than the socket sends, so it
+    /// fits what is longer rather than have the socket close.
+    #[test]
+    fn host_is_asked_for_lines_the_socket_sends() {
+        let host = Arc::new(Deaf::default());
+        let Bridged {
+            runtime, mut page, ..
+        } = bridged_with(
+            Arc::clone(&host) as Arc<dyn AcpConnector>,
+            SOCKET_LIMITS,
+            PIPE_BETWEEN_BYTES,
+            vec![Message::Ping(Bytes::new())],
+        );
+
+        let answered = runtime.block_on(page.next());
+
+        assert!(
+            matches!(answered, Some(Ok(Message::Pong(_)))),
+            "{answered:?}"
+        );
+        let max_lines: Vec<usize> = host
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|client| client.2)
+            .collect();
+        assert_eq!(max_lines, [MAX_FRAME_BYTES]);
+    }
+
+    /// The page pings without end and reads nothing, so each ping's pong
+    /// waits in the server's write buffer, then reads all of it once it
+    /// closes.
+    #[test]
+    fn page_that_pings_and_never_reads_holds_a_bounded_buffer() {
+        let Bridged {
+            runtime,
+            mut page,
+            server_waits,
+            ..
+        } = bridged_with(
+            echo(),
+            SocketLimits {
+                max_message_bytes: SMALL_MESSAGE_BYTES,
+                max_frame_bytes: SMALL_MESSAGE_BYTES,
+                queued_bytes: SMALL_QUEUED_BYTES,
+                ping_interval: HELD_FOR,
+                idle_timeout: HELD_FOR,
+                send_timeout: HELD_FOR,
+                close_timeout: DETACH_TIMEOUT,
+                ..SOCKET_LIMITS
+            },
+            PIPE_BETWEEN_BYTES,
+            Vec::new(),
+        );
+        let bound = WebSocketConfig::default().write_buffer_size
+            + SMALL_MESSAGE_BYTES
+            + 2 * PIPE_BETWEEN_BYTES;
+
+        let buffered = runtime.block_on(pongs_buffered_for_a_ping_flood(
+            &mut page,
+            bound,
+            server_waits,
+        ));
+
+        assert!(buffered <= bound, "{buffered} > {bound}: {UNBOUNDED_PONGS}");
     }
 }

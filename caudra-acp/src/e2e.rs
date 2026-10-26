@@ -38,6 +38,7 @@ use tempfile::TempDir;
 use crate::lifecycle::STOP_WITHIN;
 use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Discovery, serve_on};
 use crate::test_support::{FRAME_TIMEOUT, SELECTED_SPEC, StopsInto, TestAccounts};
+use crate::transport::UNLIMITED_LINE_BYTES;
 use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 const CHILD_ENV: &str = "CAUDRA_ACP_E2E_CHILD";
@@ -530,16 +531,33 @@ impl Host {
         client
     }
 
+    /// A client past `initialize` that takes lines of at most `max_line`
+    /// bytes, as a browser does.
+    fn connect_taking(&self, max_line: usize) -> Client {
+        let mut client = self.connect_limited_through(max_line, |pipe| pipe);
+        client.initialize_as(&json!({}));
+        client
+    }
+
     /// A client the host writes to through what `output` makes of the pipe
     /// the client reads.
     fn connect_through<W: Write + Send + 'static>(
         &self,
         output: impl FnOnce(PipeWriter) -> W,
     ) -> Client {
+        self.connect_limited_through(UNLIMITED_LINE_BYTES, output)
+    }
+
+    fn connect_limited_through<W: Write + Send + 'static>(
+        &self,
+        max_line: usize,
+        output: impl FnOnce(PipeWriter) -> W,
+    ) -> Client {
         let pipes = Pipes::new();
         self.host.connect(
             smol::io::BufReader::new(Unblock::new(pipes.server_in)),
             Unblock::new(output(pipes.server_out)),
+            max_line,
         );
         Client {
             input: Some(pipes.input),
@@ -887,6 +905,7 @@ mod tests {
         TRY_AGAIN_ERROR_CODE,
     };
     use crate::lifecycle::StartStep;
+    use crate::outbound::shape::NOT_SHOWN_IN_THE_BROWSER;
     use crate::outbound::{
         CANCEL_REQUEST_METHOD, REQUEST_RESOLVED_METHOD, TURN_ENDED_METHOD, TURN_STARTED_METHOD,
     };
@@ -914,6 +933,16 @@ mod tests {
         "a claim must resolve its path once awaited, never while its caller holds the host";
     const PROMPT: &str = "rename foo to bar";
     const REPLY: &str = "Renamed.";
+    /// What a browser connection takes in one line.
+    const BROWSER_LINE_BYTES: usize = 8 * 1024 * 1024;
+    /// Over three browser lines, yet under what storage keeps of one message.
+    const LONG_PROMPT_BYTES: usize = 24 * 1024 * 1024;
+    const LONG_PROMPT_LINE: &str = "a line of a prompt pasted whole, \"quoted\", é\n";
+    /// Base64 of an image over the browser's limit, yet under what storage
+    /// keeps of one.
+    const LARGE_IMAGE_BASE64_BYTES: usize = 12 * 1024 * 1024;
+    const IMAGE_BASE64_CHARACTER: &str = "A";
+    const PNG_MIME: &str = "image/png";
     const OTHER_REPLY: &str = "Nothing to rename.";
     const STEER: &str = "and rename baz too";
     /// Fields whose values differ from run to run.
@@ -1807,6 +1836,112 @@ mod tests {
             );
             assert_eq!(echoed, message_ids(&replayed, updates::USER_MESSAGE_CHUNK));
             host.shutdown();
+        });
+    }
+
+    /// Stores `prompt` as the one turn of a session, then loads it after a
+    /// restart on a connection that takes lines of at most
+    /// [`BROWSER_LINE_BYTES`], as a browser does, and returns every update
+    /// of the prompt the load replays.
+    fn prompt_loaded_in_a_browser(prompt: Value) -> Vec<Value> {
+        let host = Host::start();
+        let mut opener = host.connect();
+        let (cwd, script) = opener.project(PROJECT);
+        let (sid, _) = opener.open(&cwd);
+        script.reply(Reply::Text(REPLY));
+        let id = opener.request(
+            methods::SESSION_PROMPT,
+            json!({"sessionId": sid, "prompt": prompt}),
+        );
+        opener.until_response(id);
+        until_stored(&sid, &cwd, &[REPLY]);
+        host.shutdown();
+
+        let host = Host::start();
+        script_for(&host.models, &cwd);
+        let mut browser = host.connect_taking(BROWSER_LINE_BYTES);
+        let id = browser.request(
+            methods::SESSION_LOAD,
+            json!({"sessionId": sid, "cwd": cwd, "mcpServers": []}),
+        );
+        let mut lines = Vec::new();
+        loop {
+            let line = browser.next_line();
+            let answered = is_response(&parse(&line), id);
+            lines.push(line);
+            if answered {
+                break;
+            }
+        }
+        host.shutdown();
+
+        assert!(
+            lines.iter().all(|line| line.len() <= BROWSER_LINE_BYTES),
+            "a line is over the limit"
+        );
+        lines
+            .iter()
+            .map(|line| parse(line))
+            .filter(|frame| update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK))
+            .map(|mut frame| frame["params"]["update"].take())
+            .collect()
+    }
+
+    /// A stored prompt longer than a browser takes in one line loads there
+    /// whole, in chunks of the one message, each within the browser's limit.
+    #[test]
+    fn stored_prompt_over_a_connections_line_limit_loads_whole_in_chunks() {
+        isolated(|| {
+            let prompt = LONG_PROMPT_LINE.repeat(LONG_PROMPT_BYTES / LONG_PROMPT_LINE.len());
+
+            let chunks = prompt_loaded_in_a_browser(json!([{"type": "text", "text": prompt}]));
+
+            assert!(chunks.len() > 1, "the prompt went in one chunk");
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk["messageId"] == chunks[0]["messageId"])
+            );
+            let loaded: String = chunks
+                .iter()
+                .map(|chunk| chunk["content"]["text"].as_str().unwrap())
+                .collect();
+            assert!(
+                loaded == prompt,
+                "the prompt loaded {} of {} bytes",
+                loaded.len(),
+                prompt.len()
+            );
+        });
+    }
+
+    /// A stored image larger than a browser takes in one line loads there as
+    /// a notice in its place, beside the prompt's text.
+    #[test]
+    fn stored_image_over_a_connections_line_limit_loads_as_a_notice() {
+        isolated(|| {
+            let image = json!({
+                "type": "image",
+                "data": IMAGE_BASE64_CHARACTER.repeat(LARGE_IMAGE_BASE64_BYTES),
+                "mimeType": PNG_MIME,
+            });
+
+            let blocks =
+                prompt_loaded_in_a_browser(json!([{"type": "text", "text": PROMPT}, image]));
+
+            let contents: Vec<&Value> = blocks.iter().map(|block| &block["content"]).collect();
+            assert!(
+                contents.iter().all(|content| content["type"] == "text"),
+                "{contents:#?}"
+            );
+            assert_eq!(contents[0]["text"], PROMPT);
+            assert!(
+                contents[1]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(NOT_SHOWN_IN_THE_BROWSER),
+                "{contents:#?}"
+            );
         });
     }
 

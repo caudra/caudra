@@ -547,10 +547,12 @@ Starts an [ACP](/docs/acp/) server on stdio for editors like Zed. Subcommand fla
 caudra serve
 caudra serve --port 0
 caudra serve --bind ::1
+caudra serve --bind 0.0.0.0
 caudra serve --replace
+caudra serve pair
 ```
 
-Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It is experimental. A build with the `web-ui` feature serves the [web UI](/docs/serve/#web-ui), and other builds serve a placeholder page. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` accepts loopback addresses only.
+Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It is experimental. A build with the `web-ui` feature serves the [web UI](/docs/serve/#web-ui), and other builds serve a placeholder page. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. `caudra serve pair` prints a sign-in link for another device.
 
 ### `caudra index`
 

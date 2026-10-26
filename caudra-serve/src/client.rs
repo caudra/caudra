@@ -1,9 +1,11 @@
 //! Calls the command line makes on the server a [`ServeRecord`] names: one
-//! HTTP/1 request over the server's socket on Unix, or over its loopback
-//! port on Windows. No proxy applies and no redirect is followed.
+//! HTTP/1 request over the server's socket on Unix, or over its port on
+//! Windows. No proxy applies and no redirect is followed.
 
 use std::error::Error;
 use std::io;
+#[cfg(any(windows, test))]
+use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
@@ -117,11 +119,39 @@ async fn connect(record: &ServeRecord) -> Result<UnixStream, ServeError> {
     Ok(stream)
 }
 
+/// Sends the secret only to an address of this machine as it is now: one
+/// it had when the server started may since belong to another machine.
 #[cfg(windows)]
 async fn connect(record: &ServeRecord) -> Result<TcpStream, ServeError> {
-    TcpStream::connect(record.url.addr())
+    let addr = record.url.addr();
+    let interfaces = || {
+        Ok(if_addrs::get_if_addrs()?
+            .into_iter()
+            .map(|interface| interface.ip()))
+    };
+    if !is_this_machine(addr.ip(), interfaces).map_err(|source| unreachable(record, source))? {
+        return Err(ServeError::NotThisMachine {
+            pid: record.pid,
+            addr,
+        });
+    }
+    TcpStream::connect(addr)
         .await
         .map_err(|source| unreachable(record, source))
+}
+
+/// Whether `ip` is a loopback address or one of the addresses `interfaces`
+/// lists, which it asks for only when `ip` is not loopback, so a loopback
+/// server is reached however the listing fares.
+#[cfg(any(windows, test))]
+fn is_this_machine<I: IntoIterator<Item = IpAddr>>(
+    ip: IpAddr,
+    interfaces: impl FnOnce() -> io::Result<I>,
+) -> io::Result<bool> {
+    if ip.is_loopback() {
+        return Ok(true);
+    }
+    Ok(interfaces()?.into_iter().any(|interface| interface == ip))
 }
 
 fn unreachable(record: &ServeRecord, source: io::Error) -> ServeError {
@@ -135,4 +165,35 @@ fn failed<E: Into<Box<dyn Error + Send + Sync>>>(
     record: &ServeRecord,
 ) -> impl Fn(E) -> ServeError + '_ {
     move |error| unreachable(record, io::Error::other(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use test_case::test_case;
+
+    use super::*;
+
+    const CURRENT_ADDRESS: &str = "10.0.58.22";
+    const FORMER_ADDRESS: &str = "10.0.58.23";
+    const NO_LISTING: &str = "the interfaces could not be listed";
+
+    #[test_case(Ipv4Addr::LOCALHOST.into(), true ; "ipv4_loopback")]
+    #[test_case(Ipv6Addr::LOCALHOST.into(), true ; "ipv6_loopback")]
+    #[test_case(CURRENT_ADDRESS.parse().unwrap(), true ; "current_address")]
+    #[test_case(FORMER_ADDRESS.parse().unwrap(), false ; "address_this_machine_no_longer_has")]
+    fn secret_goes_only_to_this_machine(ip: IpAddr, sent: bool) {
+        let interfaces = || Ok([CURRENT_ADDRESS.parse().unwrap()]);
+
+        assert_eq!(is_this_machine(ip, interfaces).unwrap(), sent);
+    }
+
+    #[test_case(Ipv4Addr::LOCALHOST.into(), Some(true) ; "loopback_lists_nothing")]
+    #[test_case(CURRENT_ADDRESS.parse().unwrap(), None ; "another_address_needs_the_list")]
+    fn only_an_address_besides_loopback_lists_the_interfaces(ip: IpAddr, known: Option<bool>) {
+        let unlisted = || Err::<[IpAddr; 0], _>(io::Error::other(NO_LISTING));
+
+        assert_eq!(is_this_machine(ip, unlisted).ok(), known);
+    }
 }

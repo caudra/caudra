@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test"
-import type { AnyMessage, SessionNotification, ToolCallStatus } from "@agentclientprotocol/sdk"
+import type { AnyMessage, SessionNotification } from "@agentclientprotocol/sdk"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AcpSocket } from "@/acp/socket"
 import { CLIENT_CAPABILITIES } from "@/acp/wire"
 import { MessageList } from "@/chat/message-list"
 import { emptySession, reduce } from "@/chat/reducer"
-import type { ChatSession, ToolCallState } from "@/chat/types"
+import type { ChatSession, ToolCallState, ToolCardStatus } from "@/chat/types"
 import { createAppStore, type AppStore, type TokenStorage } from "@/store"
 
 /** What a second tab saw while the first prompted, recorded from `caudra serve`
@@ -14,7 +14,7 @@ import { createAppStore, type AppStore, type TokenStorage } from "@/store"
  * prompt runs an approval-gated shell call, and the first tab allows it. */
 const RECORDING = new URL("./fixtures/second-tab.jsonl", import.meta.url)
 const SETTLE_TIMEOUT_MS = 2000
-const STATUS_RANK: Record<ToolCallStatus, number> = { pending: 0, in_progress: 1, completed: 2, failed: 2 }
+const STATUS_RANK: Record<ToolCardStatus, number> = { pending: 0, in_progress: 1, completed: 2, failed: 2, interrupted: 2 }
 const TICKET = "ticket"
 
 interface Recorded {

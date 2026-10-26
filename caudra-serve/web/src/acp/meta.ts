@@ -35,6 +35,19 @@ export function caudraMeta(meta: unknown): CaudraMeta {
   }
 }
 
+/** How many items of a list the host left out of the browser's line limit,
+ * by the count under its owner's `_meta.caudra`. */
+export function omittedCount(meta: unknown): number | null {
+  const omitted = count(record(record(meta)?.caudra)?.omitted)
+  return omitted === 0 ? null : omitted
+}
+
+/** Whether a request stands in for one too long for the browser, which can
+ * only be declined. */
+export function isReplaced(meta: unknown): boolean {
+  return record(record(meta)?.caudra)?.replaced === true
+}
+
 /** The first prompt `session/list` names a session by. */
 export function firstPrompt(meta: unknown): string | null {
   return text(record(record(meta)?.caudra)?.firstPrompt)
@@ -73,6 +86,11 @@ export function closedNotice(params: unknown): ClosedNotice | null {
   const sessionId = text(notice?.sessionId)
   const worktree = text(notice?.worktree)
   return sessionId === null || worktree === null ? null : { sessionId, worktree }
+}
+
+/** The session a `_caudra/session/unshown` notice names. */
+export function unshownSession(params: unknown): string | null {
+  return text(record(params)?.sessionId)
 }
 
 export function resolvedRequest(params: unknown): string | number | null {

@@ -21,6 +21,7 @@ getrandom = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+if-addrs = { workspace = true }
 include_dir = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"] }
 piper = { workspace = true }
@@ -28,6 +29,7 @@ portable-pty = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+socket2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "signal"] }

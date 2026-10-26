@@ -8,7 +8,7 @@ use caudra_storage::id::CaudraId;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Map, Value, json};
 
-use crate::errors::session_ended;
+use crate::errors::{invalid_target, session_ended};
 use crate::outbound::{Caller, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
 
@@ -22,6 +22,9 @@ pub(crate) const META_DELIVERY: &str = "delivery";
 pub(crate) const META_STEERING: &str = "steering";
 pub(crate) const META_STEERED_INTO: &str = "steeredInto";
 pub(crate) const DELIVERY_STEER: &str = "steer";
+/// The longest `_meta.promptId` a client may give a prompt, which every
+/// update of its turn carries.
+pub(crate) const MAX_PROMPT_ID_BYTES: usize = 128;
 
 /// Names one `session/prompt` on everything its turn sends.
 pub(crate) struct PromptIdentity {
@@ -63,20 +66,29 @@ pub(crate) struct PromptDirective {
 }
 
 impl PromptDirective {
-    pub(crate) fn of(meta: Option<&Meta>) -> Self {
-        let id = meta
+    /// Refuses an id longer than [`MAX_PROMPT_ID_BYTES`].
+    pub(crate) fn of(meta: Option<&Meta>) -> Result<Self, AcpError> {
+        let given = meta
             .and_then(|meta| meta.get(META_PROMPT_ID))
-            .and_then(Value::as_str)
-            .map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
+            .and_then(Value::as_str);
+        if let Some(given) = given
+            && given.len() > MAX_PROMPT_ID_BYTES
+        {
+            return Err(invalid_target(&format!(
+                "_meta.{META_PROMPT_ID} takes {} bytes, more than the {MAX_PROMPT_ID_BYTES} a prompt id may",
+                given.len()
+            )));
+        }
+        let id = given.map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
         let steer = meta
             .and_then(|meta| meta.get(META_NAMESPACE))
             .and_then(|caudra| caudra.get(META_DELIVERY))
             .and_then(Value::as_str)
             == Some(DELIVERY_STEER);
-        Self {
+        Ok(Self {
             identity: PromptIdentity::new(id),
             steer,
-        }
+        })
     }
 }
 
@@ -310,6 +322,7 @@ impl CancelSignal {
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol_schema::v1::ErrorCode;
     use test_case::test_case;
 
     use super::*;
@@ -323,11 +336,29 @@ mod tests {
         let Value::Object(meta) = meta else {
             panic!("meta is an object");
         };
-        let directive = PromptDirective::of(Some(&meta));
+        let directive = PromptDirective::of(Some(&meta)).unwrap();
         assert_eq!(directive.steer, steer);
         match id {
             Some(id) => assert_eq!(directive.identity.id, id),
             None => assert!(directive.identity.id.parse::<CaudraId>().is_ok()),
+        }
+    }
+
+    #[test_case(MAX_PROMPT_ID_BYTES, true ; "at_the_limit")]
+    #[test_case(MAX_PROMPT_ID_BYTES + 1, false ; "over_the_limit")]
+    fn a_prompt_id_longer_than_the_limit_is_refused(bytes: usize, taken: bool) {
+        let meta = Meta::from_iter([(META_PROMPT_ID.to_owned(), Value::from("p".repeat(bytes)))]);
+
+        match PromptDirective::of(Some(&meta)) {
+            Ok(directive) => {
+                assert!(taken, "an over-long id was taken");
+                assert_eq!(directive.identity.id.len(), bytes);
+            }
+            Err(error) => {
+                assert!(!taken, "an id within the limit was refused");
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(error.message.contains(&MAX_PROMPT_ID_BYTES.to_string()));
+            }
         }
     }
 }

@@ -17,7 +17,7 @@ use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
-use crate::asks::{ClientProfile, settle};
+use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::MODELS_LIST;
 use crate::child_work::{
@@ -259,7 +259,8 @@ impl Server {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
                     Reopen::Load => replay_active(state, connection, &self.model_specs, &cwd),
                     Reopen::Resume => {
-                        state.outbound.join(connection);
+                        let unsent = state.outbound.join(connection);
+                        cancel_unsent(state, &unsent);
                         Ok(resume_response(state, &self.model_specs))
                     }
                 };
@@ -694,7 +695,7 @@ impl Server {
                 continue;
             };
             match state.outbound.answer(&state.pending, id, from) {
-                Answer::First(kind) => return settle(state, kind, raw),
+                Answer::First { kind, replaced } => return settle(state, id, kind, raw, replaced),
                 Answer::Late => {
                     return debug!(id, connection = %from, "another connection answered first");
                 }
@@ -788,7 +789,7 @@ fn replay_active(
     model_specs: &[String],
     request_cwd: &Path,
 ) -> Result<AgentResponse, AcpError> {
-    state.outbound.attach(connection, &state.id(), || {
+    let unsent = state.outbound.attach(connection, &state.id(), || {
         replay_stored(
             &state.runtime.registry,
             &state.handle.state_dir,
@@ -796,6 +797,7 @@ fn replay_active(
             request_cwd,
         )
     })?;
+    cancel_unsent(state, &unsent);
     Ok(load_response(state, model_specs))
 }
 
@@ -879,7 +881,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
-    use agent_client_protocol_schema::v1::ErrorCode;
+    use agent_client_protocol_schema::v1::{
+        AgentRequest, ErrorCode, RequestPermissionRequest, ToolCallId, ToolCallUpdate,
+        ToolCallUpdateFields,
+    };
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::permissions::PermissionManager;
@@ -906,7 +911,10 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::asks::{McpElicitor, McpElicitors, resolve_presented_permission};
+    use crate::asks::{
+        McpElicitor, McpElicitors, PermissionAsker, ask_permission, resolve_presented_permission,
+        untagged,
+    };
     use crate::claims::ClaimedRoot;
     use crate::errors::{
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED,
@@ -914,14 +922,14 @@ mod tests {
     };
     use crate::lifecycle::{NO_DIRECTORY, STOP_WITHIN, StartOutcome, StartStep, close_session};
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
-    use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES};
+    use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
         MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PLAN_FILE, PROMPT_ID, RefusingGuard,
         SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, allow_once, caller,
         effort_model, history_items, mcp_form, no_server, owed, owed_request, permission_manager,
-        project_dir, selected_permission, state_dir,
+        project_dir, selected_permission, settled, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
@@ -1041,6 +1049,7 @@ mod tests {
         AskKind::Permission {
             request_id: request_id.into(),
             exact_project_deny: true,
+            tool_call_id: request_id.into(),
         }
     }
 
@@ -1134,6 +1143,131 @@ mod tests {
             test.server.handle_response(&allow_once(UNKNOWN_ID));
             assert!(test.answers.is_empty());
         });
+    }
+
+    /// A browser's line limit, which [`HELD_CALL_BYTES`] of routing passes.
+    const HELD_LINE: usize = 4 * 1024;
+    const HELD_CALL_BYTES: usize = 6 * 1024;
+    const PERMISSION_METHOD: &str = "session/request_permission";
+    const CANCELLED_FORM: &str = r#"{"action":"cancel"}"#;
+
+    /// The permission the broker asks of the session's client while no
+    /// connection is attached, on the card `call` names.
+    async fn ask_of_nobody(
+        manager: &Arc<PermissionManager>,
+        call: String,
+    ) -> (smol::Task<bool>, TestServer) {
+        let (task, event_rx) =
+            pending_permission(Arc::clone(manager), CAUDRA_REQUEST_ID, "cargo test");
+        let event = event_rx.recv_async().await.unwrap().event;
+        let AgentEvent::PermissionRequest(request) = event else {
+            panic!("expected a permission request, got {event:?}");
+        };
+        let test = TestServer::with_asks(Arc::clone(manager), HashMap::new());
+        store_history(test.session().handle.session_id.id());
+        let state = test.session();
+        state.outbound.detach(|_| true);
+        let asker = PermissionAsker {
+            outbound: &state.outbound,
+            pending: &state.pending,
+            permissions: manager,
+        };
+        ask_permission(&asker, &test.sid, call, *request, None);
+        (task, test)
+    }
+
+    fn reopen_from(test: &mut TestServer, connection: ConnectionId, method: &str) {
+        let sid = test.sid.clone();
+        Server::handle_message(
+            &mut test.server,
+            connection,
+            request(
+                PROMPT_ID,
+                method,
+                json!({"sessionId": sid, "cwd": project_dir(), "mcpServers": []}),
+            ),
+        );
+    }
+
+    fn permission_asked(frames: &Receiver<Frame>) -> Option<i64> {
+        frames
+            .drain()
+            .map(|frame| frame.message())
+            .find(|message| message["method"] == PERMISSION_METHOD)
+            .and_then(|message| message["id"].as_i64())
+    }
+
+    /// A permission asked while no connection is attached waits, and the
+    /// next connection to attach is asked it and settles it as it answers.
+    #[test_case(SESSION_LOAD ; "load")]
+    #[test_case(SESSION_RESUME ; "resume")]
+    fn a_permission_asked_of_nobody_is_answered_by_the_next_connection(method: &str) {
+        smol::block_on(async {
+            let manager = permission_manager();
+            let (task, mut test) = ask_of_nobody(&manager, MCP_TOOL_CALL.to_owned()).await;
+            let (page, page_frames) = test.connect();
+
+            reopen_from(&mut test, page, method);
+            let id = permission_asked(&page_frames).expect("the page is asked");
+            Server::handle_response(&test.server, page, &allow_once(id));
+
+            assert!(task.await);
+        });
+    }
+
+    /// A permission held for the next connection, which attaches and cannot
+    /// be sent it, nor could any other attached, is settled as cancelled.
+    #[test_case(SESSION_LOAD ; "load")]
+    #[test_case(SESSION_RESUME ; "resume")]
+    fn a_held_permission_the_next_connection_cannot_be_sent_is_cancelled(method: &str) {
+        smol::block_on(async {
+            let manager = permission_manager();
+            let (task, mut test) = ask_of_nobody(&manager, "c".repeat(HELD_CALL_BYTES)).await;
+            let (page, page_frames) = test.connect_taking(HELD_LINE);
+
+            reopen_from(&mut test, page, method);
+
+            assert!(!settled("the held permission", task).await);
+            assert_eq!(permission_asked(&page_frames), None);
+            assert!(locked(&test.session().pending).asks.is_empty());
+        });
+    }
+
+    /// A form held for the next connection, which attaches and cannot be
+    /// sent the request, nor could any other attached, is answered as
+    /// cancelled, never as accepted.
+    #[test]
+    fn a_held_form_the_next_connection_cannot_be_sent_is_cancelled() {
+        let mut test = TestServer::with_session();
+        let state = test.session();
+        state.outbound.detach(|_| true);
+        let (answer, answered) = flume::bounded(1);
+        let held = AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
+            test.sid.clone(),
+            ToolCallUpdate::new(
+                ToolCallId::from("c".repeat(HELD_CALL_BYTES)),
+                ToolCallUpdateFields::new(),
+            ),
+            Vec::new(),
+        ));
+        state
+            .outbound
+            .ask(
+                &state.pending,
+                AskKind::McpElicitation(answer),
+                Rendering::Permission,
+                held,
+                None,
+            )
+            .unwrap();
+        let (page, page_frames) = test.connect_taking(HELD_LINE);
+
+        reopen_from(&mut test, page, SESSION_RESUME);
+
+        let cancelled: Value = serde_json::from_str(CANCELLED_FORM).unwrap();
+        assert_eq!(answered.try_recv(), Ok(cancelled));
+        assert_eq!(permission_asked(&page_frames), None);
+        assert!(locked(&test.session().pending).asks.is_empty());
     }
 
     #[test]
@@ -1468,8 +1602,8 @@ mod tests {
         test.server.handle_response(&raw);
         let forwarded = test.answers.try_recv().unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(&forwarded).unwrap(),
-            raw["result"]
+            untagged(&forwarded, ANSWERED_ID),
+            Some(raw["result"].to_string())
         );
     }
 

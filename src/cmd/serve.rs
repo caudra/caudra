@@ -10,10 +10,11 @@ use caudra_acp::{AcpHost, Activity, ActivityChange, ActivitySink, IdleClose as H
 use caudra_agent::peers;
 use caudra_agent::worktree::Backend;
 use caudra_serve::{
-    AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity, CLOSING_WITHIN,
-    Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession, Projects,
-    READY_LINE, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, StatusFeed,
-    TerminalSessions, VERSION, pid_line, print_line, sessions_may_run,
+    Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
+    CLOSING_WITHIN, Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession,
+    NO_SERVER_LINE, PAIR_LINE, Projects, READY_LINE, RUNNING_LINE, Running, STOPPED_LINE,
+    ServeError, Server, StatusFeed, TerminalSessions, VERSION, no_pair_line, pid_line, print_line,
+    sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -37,6 +38,7 @@ const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 /// the rest asks the host what its sessions there are doing, in case they
 /// outlast it too.
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
+const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Sign in another device with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
 /// the stop takes it. `stopping` is set before the stop takes it, so a
@@ -171,9 +173,9 @@ fn holders(activity: Vec<(CaudraId, Activity)>) -> Holders {
 }
 
 impl AcpConnector for SharedHost {
-    fn connect(&self, input: AcpInput, output: AcpOutput) {
+    fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) {
         if let Some(host) = self.host().as_ref() {
-            host.connect(input, output);
+            host.connect(input, output, max_line);
         }
     }
 
@@ -263,6 +265,7 @@ pub fn run(
             ephemeral_root,
             logging,
         },
+        serve,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
     let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
@@ -273,7 +276,14 @@ pub fn run(
         Arc::clone(&host) as Arc<dyn HostSessions>,
     );
 
-    let server = instance.serve(SocketAddr::new(bind, port), host, projects, status)?;
+    let access = Access {
+        allowed_hosts: serve.allowed_hosts,
+        allowed_origins: serve.allowed_origins,
+    };
+    let server = instance.serve(SocketAddr::new(bind, port), access, host, projects, status)?;
+    if !bind.is_loopback() {
+        eprintln!("{PLAIN_HTTP}");
+    }
     let login_url = server.login_url();
     served(server, login_url, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
@@ -320,6 +330,29 @@ fn held_while_running(
         held.hold(guards);
     }
     stopped
+}
+
+/// Prints a link for each address the running server is reachable at from
+/// another device, all with one fresh login code.
+pub fn pair() -> Result<ExitCode> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    let running = match Instance::claim(&storage, CLAIM_BUDGET)? {
+        Claim::Won(_) => {
+            eprintln!("{NO_SERVER_LINE}");
+            return Ok(ExitCode::FAILURE);
+        }
+        Claim::Running(running) => running,
+    };
+    if running.pair_urls.is_empty() {
+        eprintln!("{}", no_pair_line(running.listens_beyond_loopback));
+        eprintln!("{}", pid_line(running.record.pid));
+        return Ok(ExitCode::FAILURE);
+    }
+    println!("{PAIR_LINE}");
+    for url in &running.pair_urls {
+        println!("{url}");
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn report_running(running: &Running) -> ExitCode {
@@ -373,6 +406,7 @@ mod tests {
     const LEFT_BEHIND: &str = "a clean stop left its ephemeral root behind";
     const NOT_A_SERVER: &str = "the state directory already had a server";
     const STOP_DEADLINE: Duration = Duration::from_secs(10);
+    const ANY_LINE: usize = usize::MAX;
     const MODEL_SPEC: &str = "openai/gpt-5";
     const NO_HOST_CLAIM: &str = "a running host must take a claim";
     const READ_AS_NONE_OPEN: &str = "a stopping host must never read as having nothing open";
@@ -471,7 +505,11 @@ mod tests {
             let claiming = scope.spawn(|| host.claim(temp.path()));
             resolving.recv_timeout(HEARD_WITHIN).expect(NOT_RESOLVING);
             scope.spawn(|| {
-                host.connect(Box::new(smol::io::empty()), Box::new(smol::io::sink()));
+                host.connect(
+                    Box::new(smol::io::empty()),
+                    Box::new(smol::io::sink()),
+                    ANY_LINE,
+                );
                 let _ = connected.send(());
             });
             let served_at_once = served.recv_timeout(HEARD_WITHIN).is_ok();
@@ -635,7 +673,7 @@ mod tests {
     }
 
     impl AcpConnector for Host {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
+        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) {}
 
         fn shutdown(&self) -> Result<(), AcpStopError> {
             if self.stops {
@@ -683,6 +721,7 @@ mod tests {
         let server = instance
             .serve(
                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 0),
+                Access::default(),
                 host,
                 projects,
                 StatusFeed::new(Arc::new(PeerTerminals)),

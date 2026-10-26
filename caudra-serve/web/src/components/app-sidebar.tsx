@@ -6,6 +6,7 @@ import {
   SidebarFooter,
   SidebarHeader,
 } from "@/components/ui/sidebar"
+import { DevicesPanel } from "@/devices/devices-panel"
 import { serverVersion } from "@/lib/server-status"
 import { ProjectTree } from "@/projects/project-tree"
 import { SearchBox, SessionList } from "@/sessions/session-list"
@@ -55,6 +56,7 @@ function useListedSessions() {
 
 export function AppSidebar() {
   const version = useApp(serverVersion)
+  const online = useApp((state) => state.connection === "online")
   useListedSessions()
   return (
     <Sidebar>
@@ -66,11 +68,11 @@ export function AppSidebar() {
         <ProjectTree />
         <SessionList />
       </SidebarContent>
-      <SidebarFooter
-        className="px-4 py-3 text-xs text-muted-foreground"
-        data-testid="server-version"
-      >
-        {version}
+      <SidebarFooter className="gap-1 px-2 py-3">
+        {online && <DevicesPanel />}
+        <span className="px-2 text-xs text-muted-foreground" data-testid="server-version">
+          {version}
+        </span>
       </SidebarFooter>
     </Sidebar>
   )

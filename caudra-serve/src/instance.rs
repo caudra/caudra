@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::mem;
 #[cfg(unix)]
 use std::mem::offset_of;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 #[cfg(unix)]
@@ -29,12 +29,17 @@ use serde::{Deserialize, Serialize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
-use crate::{AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION};
+use crate::{
+    Access, AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION,
+};
 
 pub const RECORD_FILE: &str = "serve.json";
 const RECORD_MODE: u32 = 0o600;
+/// Holds what the server keeps besides its record: its socket and the
+/// signed-in devices.
+pub(crate) const SERVE_DIRECTORY: &str = "serve";
 #[cfg(unix)]
-pub const SOCKET_DIRECTORY: &str = "serve";
+pub const SOCKET_DIRECTORY: &str = SERVE_DIRECTORY;
 #[cfg(unix)]
 const SOCKET_DIRECTORY_MODE: u32 = 0o700;
 #[cfg(unix)]
@@ -44,11 +49,11 @@ pub const SOCKET_FILE: &str = "socket";
 const MAX_SOCKET_PATH: usize =
     size_of::<libc::sockaddr_un>() - offset_of!(libc::sockaddr_un, sun_path) - 1;
 #[cfg(unix)]
-const OTHERS_ACCESS: u32 = 0o077;
+pub(crate) const OTHERS_ACCESS: u32 = 0o077;
 #[cfg(unix)]
 const OTHERS_WRITE: u32 = 0o022;
 #[cfg(unix)]
-const MODE_BITS: u32 = 0o777;
+pub(crate) const MODE_BITS: u32 = 0o777;
 const MAX_RECORD_BYTES: u64 = 4096;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Every attempt after the first starts with at least this long left, so the
@@ -57,16 +62,22 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const LEAST_ATTEMPT: Duration = Duration::from_millis(50);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HTTP_SCHEME: &str = "http://";
-const NOT_LOOPBACK_URL: &str = "is not an http:// URL of a loopback address and port";
+const NOT_SERVER_URL: &str = "is not an http:// URL of an IP address and port";
 
-/// Where a server listens: plain HTTP on a loopback address, the only kind a
-/// client trusts `serve.json` to name.
+/// Where a browser on this machine reaches a server: plain HTTP on an IP
+/// address and port, the only kind a client trusts `serve.json` to name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ServerUrl(SocketAddr);
 
+/// A server that listens on every address is reached on loopback.
 impl From<SocketAddr> for ServerUrl {
-    fn from(addr: SocketAddr) -> Self {
+    fn from(mut addr: SocketAddr) -> Self {
+        match addr.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => addr.set_ip(Ipv4Addr::LOCALHOST.into()),
+            IpAddr::V6(ip) if ip.is_unspecified() => addr.set_ip(Ipv6Addr::LOCALHOST.into()),
+            _ => {}
+        }
         Self(addr)
     }
 }
@@ -77,9 +88,9 @@ impl TryFrom<String> for ServerUrl {
     fn try_from(url: String) -> Result<Self, Self::Error> {
         url.strip_prefix(HTTP_SCHEME)
             .and_then(|authority| authority.parse::<SocketAddr>().ok())
-            .filter(|addr| addr.ip().is_loopback())
+            .filter(|addr| !addr.ip().is_unspecified() && !addr.ip().is_multicast())
             .map(Self)
-            .ok_or_else(|| format!("{url} {NOT_LOOPBACK_URL}"))
+            .ok_or_else(|| format!("{url} {NOT_SERVER_URL}"))
     }
 }
 
@@ -117,11 +128,16 @@ pub struct ServeRecord {
 }
 
 /// A server that answered as the process its record names, and the sign-in
-/// link it minted while answering.
+/// link it minted while answering, on this machine and on each address
+/// another device may reach it at.
 #[derive(Debug)]
 pub struct Running {
     pub record: ServeRecord,
     pub login_url: String,
+    pub pair_urls: Vec<String>,
+    /// Whether it listens on an address besides loopback, which another
+    /// device may reach once it has one.
+    pub listens_beyond_loopback: bool,
 }
 
 /// What a `caudra serve` finds when it asks to serve its state directory.
@@ -200,6 +216,7 @@ impl Instance {
     pub fn serve(
         self,
         addr: SocketAddr,
+        access: Access,
         acp: Arc<dyn AcpConnector>,
         projects: Projects,
         status: StatusFeed,
@@ -211,6 +228,7 @@ impl Instance {
             Some(self),
             SERVE_LIMITS,
             SOCKET_LIMITS,
+            access,
             acp,
             projects,
             status,
@@ -253,7 +271,7 @@ impl Instance {
                 max: MAX_SOCKET_PATH,
             });
         }
-        let directory = open_socket_directory(&self.socket_directory)?;
+        let directory = open_private_directory(&self.socket_directory)?;
         remove_own_socket(&directory, &path)?;
         let listener =
             UnixListener::bind(&path).map_err(|source| ServeError::BindSocket { path, source })?;
@@ -342,11 +360,12 @@ fn ensure_state_dir_private(path: &Path) -> Result<(), ServeError> {
     Ok(())
 }
 
-/// Opens the socket's directory, creating it when missing, and refuses a link
-/// or a directory another user may enter. Removals are named relative to the
-/// directory opened, so nothing put at `path` later redirects one.
+/// Opens the directory of the socket and the devices, creating it when
+/// missing, and refuses a link or a directory another user may enter.
+/// Removals are named relative to the directory opened, so nothing put at
+/// `path` later redirects one.
 #[cfg(unix)]
-fn open_socket_directory(path: &Path) -> Result<File, ServeError> {
+pub(crate) fn open_private_directory(path: &Path) -> Result<File, ServeError> {
     let failed = |source| ServeError::BindSocket {
         path: path.to_owned(),
         source,
@@ -417,6 +436,12 @@ fn confirm(
     }
     Ok(Running {
         login_url: reply.code.login_url(&record.url),
+        pair_urls: reply
+            .addresses
+            .into_iter()
+            .map(|addr| reply.code.login_url(&ServerUrl::from(addr)))
+            .collect(),
+        listens_beyond_loopback: reply.listens_beyond_loopback,
         record,
     })
 }
@@ -697,7 +722,13 @@ mod tests {
     fn second_claimant_gets_a_login_link_from_the_holder() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
 
         let running = running(&state_dir);
@@ -731,6 +762,7 @@ mod tests {
             Some(won(&state_dir)),
             limits,
             SOCKET_LIMITS,
+            Access::default(),
             echo(),
             projects_of(&state_dir),
             no_status(),
@@ -748,7 +780,13 @@ mod tests {
     fn socket_sits_where_only_its_owner_may_enter() {
         let (_temp, state_dir) = state_dir();
         let _server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
         let socket = recorded(&state_dir).unwrap().socket;
 
@@ -768,7 +806,13 @@ mod tests {
         let (_temp, state_dir) = state_dir();
         set_mode(state_dir.persistent_path(), OTHERS_MAY_ENTER);
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
@@ -850,7 +894,13 @@ mod tests {
         let elsewhere_before = entry(&socket_elsewhere);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -874,7 +924,13 @@ mod tests {
         set_mode(&directory, OWNER_MAY_ONLY_LIST);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -897,7 +953,13 @@ mod tests {
         let state_dir = StateDir::from_path(long);
 
         let error = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .err()
             .expect(SERVED_ANYWAY);
 
@@ -923,7 +985,13 @@ mod tests {
         symlink(&home, &linked_home).unwrap();
         let state_dir = StateDir::from_path(linked_home.join(STATE_DIRECTORY));
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
 
         assert_eq!(&running(&state_dir).record.url, server.url());
@@ -942,7 +1010,13 @@ mod tests {
         let instance = won(&state_dir);
         assert!(recorded(&state_dir).is_none());
         let server = instance
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
 
         let running = running(&state_dir);
@@ -966,7 +1040,13 @@ mod tests {
     fn stopped_server_withdraws_its_record_and_lets_go() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
 
         drop(server);
@@ -981,7 +1061,13 @@ mod tests {
     fn record_is_gone_before_the_port_closes() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
         let record = recorded(&state_dir).unwrap();
         let addr = record.url.addr();
@@ -1020,7 +1106,13 @@ mod tests {
         let (fake, asked) = answer_once(reply);
         write_record(&state_dir, &fake.record(process::id()));
         let server = won(&served)
-            .serve(ANY_PORT, echo(), projects_of(&served), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&served),
+                no_status(),
+            )
             .unwrap();
 
         let claim = thread::scope(|scope| {
@@ -1131,21 +1223,40 @@ mod tests {
 
     #[test_case("http://127.0.0.1:22837", true ; "ipv4_loopback")]
     #[test_case("http://[::1]:22837", true ; "ipv6_loopback")]
-    #[test_case("http://10.0.0.1:22837", false ; "other_address")]
+    #[test_case("http://10.0.0.1:22837", true ; "network_address")]
+    #[test_case("http://0.0.0.0:22837", false ; "every_address")]
+    #[test_case("http://[::]:22837", false ; "every_ipv6_address")]
+    #[test_case("http://224.0.0.1:22837", false ; "multicast")]
     #[test_case("https://127.0.0.1:22837", false ; "other_scheme")]
     #[test_case("http://localhost:22837", false ; "name")]
     #[test_case("http://user@127.0.0.1:22837", false ; "user_info")]
     #[test_case("http://127.0.0.1:22837/elsewhere", false ; "path")]
     #[test_case("http://127.0.0.1", false ; "no_port")]
-    fn record_names_only_a_loopback_http_address(url: &str, trusted: bool) {
+    fn record_names_only_an_http_address_a_client_reaches(url: &str, trusted: bool) {
         assert_eq!(ServerUrl::try_from(url.to_owned()).is_ok(), trusted);
+    }
+
+    #[test_case("0.0.0.0:22837", "http://127.0.0.1:22837" ; "every_address")]
+    #[test_case("[::]:22837", "http://[::1]:22837" ; "every_ipv6_address")]
+    #[test_case("10.0.0.1:22837", "http://10.0.0.1:22837" ; "network_address")]
+    fn server_on_every_address_is_reached_on_loopback(bound: &str, url: &str) {
+        assert_eq!(
+            ServerUrl::from(bound.parse::<SocketAddr>().unwrap()).to_string(),
+            url
+        );
     }
 
     #[test]
     fn replace_serves_once_the_running_server_stops() {
         let (_temp, state_dir) = state_dir();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
         let running = recorded(&state_dir).unwrap();
 
@@ -1173,7 +1284,7 @@ mod tests {
     }
 
     impl AcpConnector for Stalling {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
+        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) {}
 
         fn shutdown(&self) -> Result<(), AcpStopError> {
             self.began.send(())?;
@@ -1192,7 +1303,13 @@ mod tests {
             finish: Mutex::new(finishing),
         });
         let server = won(&state_dir)
-            .serve(ANY_PORT, host, projects_of(&state_dir), no_status())
+            .serve(
+                ANY_PORT,
+                Access::default(),
+                host,
+                projects_of(&state_dir),
+                no_status(),
+            )
             .unwrap();
         let stopped = thread::spawn(move || drop(server));
 
@@ -1220,7 +1337,7 @@ mod tests {
     }
 
     impl AcpConnector for Refusing {
-        fn connect(&self, _input: AcpInput, _output: AcpOutput) {}
+        fn connect(&self, _input: AcpInput, _output: AcpOutput, _max_line: usize) {}
 
         fn shutdown(&self) -> Result<(), AcpStopError> {
             Err(STOP_REFUSED.into())
@@ -1242,6 +1359,7 @@ mod tests {
         let server = won(&state_dir)
             .serve(
                 ANY_PORT,
+                Access::default(),
                 Arc::new(Refusing),
                 projects_of(&state_dir),
                 no_status(),
@@ -1280,6 +1398,7 @@ mod tests {
             Some(won(&state_dir)),
             SERVE_LIMITS,
             socket_limits,
+            Access::default(),
             host,
             projects_of(&state_dir),
             no_status(),
@@ -1307,7 +1426,7 @@ mod tests {
         let projects = projects_of(&state_dir).running_apart_in(groups.clone());
         let changing = projects.changing();
         let server = won(&state_dir)
-            .serve(ANY_PORT, echo(), projects, no_status())
+            .serve(ANY_PORT, Access::default(), echo(), projects, no_status())
             .unwrap();
         let change = changing.start();
         let mut git = process::Command::new(SLEEP);

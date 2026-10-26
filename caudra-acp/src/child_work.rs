@@ -13,6 +13,7 @@ use agent_client_protocol_schema::v1::{
     StateUpdate, SubagentSessionCapabilities, SubagentUpdate, ToolCallId,
 };
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AgentEvent;
 use caudra_agent::{SubagentActivity, SubagentEnd, SubagentInfo, TaskCard, ToolOutput};
@@ -22,7 +23,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::asks::{
-    ask_permission, present_permission_update, resolve_presented_permission, shown_call,
+    PermissionAsker, ask_permission, present_permission_update, resolve_presented_permission,
+    shown_call,
 };
 use crate::errors::invalid_target;
 use crate::locked;
@@ -184,6 +186,8 @@ pub(crate) fn split_child_session(child: &SessionId) -> Option<(SessionId, &str)
 pub(crate) struct ChildContext<'a> {
     pub(crate) outbound: &'a Outbound,
     pub(crate) pending: &'a PendingState,
+    /// What settles a permission request no connection could be sent.
+    pub(crate) permissions: &'a PermissionManager,
     pub(crate) registry: &'a ToolRegistry,
     pub(crate) cwd: &'a Path,
     pub(crate) home: Option<&'a Path>,
@@ -365,12 +369,17 @@ impl ChildWork {
             AgentEvent::PermissionRequest(request) => {
                 let (sid, call) = route.ask_target(ctx, info, &child.open, &request.id);
                 let asker = Some(info.task_id.as_str());
-                ask_permission(ctx.outbound, ctx.pending, &sid, call, *request, asker);
+                let by = PermissionAsker {
+                    outbound: ctx.outbound,
+                    pending: ctx.pending,
+                    permissions: ctx.permissions,
+                };
+                ask_permission(&by, &sid, call, *request, asker);
             }
             AgentEvent::PermissionRequestUpdated(request) => {
-                let (sid, call) = route.ask_target(ctx, info, &child.open, &request.id);
+                let (sid, _) = route.ask_target(ctx, info, &child.open, &request.id);
                 let asker = Some(info.task_id.as_str());
-                present_permission_update(ctx.outbound, ctx.pending, &sid, call, &request, asker);
+                present_permission_update(ctx.outbound, ctx.pending, &sid, &request, asker);
             }
             AgentEvent::PermissionRequestResolved { request_id, .. } => {
                 resolve_presented_permission(ctx.outbound, ctx.pending, &request_id);
@@ -779,7 +788,9 @@ mod tests {
     use crate::errors::unknown_session;
     use crate::outbound::{AskKind, ConnectionId, Frame, KEPT_CHILDREN};
     use crate::server::Server;
-    use crate::test_support::{CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owed, permission_request};
+    use crate::test_support::{
+        CAUDRA_REQUEST_ID, PROMPT_ID, TestServer, owed, permission_manager, permission_request,
+    };
 
     const PARENT: &str = "parent-session";
     const SUBAGENT: &str = "explore-1";
@@ -816,6 +827,7 @@ mod tests {
         outbound: Outbound,
         frames: Receiver<Frame>,
         pending: PendingState,
+        permissions: Arc<PermissionManager>,
         registry: ToolRegistry,
         started: Instant,
     }
@@ -828,6 +840,7 @@ mod tests {
                 outbound,
                 frames,
                 pending: PendingState::default(),
+                permissions: permission_manager(),
                 registry: ToolRegistry::default(),
                 started: Instant::now(),
             }
@@ -841,6 +854,7 @@ mod tests {
             let ctx = ChildContext {
                 outbound: &self.outbound,
                 pending: &self.pending,
+                permissions: &self.permissions,
                 registry: &self.registry,
                 cwd: Path::new(WORKDIR),
                 home: None,
@@ -1017,7 +1031,8 @@ mod tests {
     #[test_case(ChildTier::Vendor ; "vendor")]
     fn a_subagent_past_what_a_session_keeps_reaches_no_connection_attaching_after(tier: ChildTier) {
         let (mut harness, _) = past_what_a_session_keeps(tier);
-        let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+        let (late, late_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
         harness.outbound.join(&late);
 
         let output = AgentEvent::ToolOutput {
@@ -1109,7 +1124,8 @@ mod tests {
         load: bool,
     ) {
         let (mut harness, announced) = past_what_a_session_keeps(tier);
-        let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+        let (late, late_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
 
         if asked_first {
             harness.feed(ask(), Duration::ZERO);
@@ -1130,7 +1146,8 @@ mod tests {
     #[test_case(ChildTier::Vendor ; "vendor")]
     fn a_connection_loading_again_is_introduced_again_to_a_subagent_asking_it(tier: ChildTier) {
         let (mut harness, announced) = past_what_a_session_keeps(tier);
-        let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+        let (late, late_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
         attach(&harness, &late, false);
         harness.feed(ask(), Duration::ZERO);
         late_frames.queue.drain();
@@ -1154,11 +1171,13 @@ mod tests {
         tier: ChildTier,
     ) {
         let (mut harness, _) = past_what_a_session_keeps(tier);
-        let (late, late_frames) = Outbound::connection(ConnectionId::next(), usize::MAX);
+        let (late, late_frames) =
+            Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
         attach(&harness, &late, false);
         let unsent = AskKind::Permission {
             request_id: CAUDRA_REQUEST_ID.into(),
             exact_project_deny: false,
+            tool_call_id: CAUDRA_REQUEST_ID.into(),
         };
         locked(&harness.pending).asks.insert(UNSENT_ASK, unsent);
 

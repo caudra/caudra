@@ -6,6 +6,7 @@ import type {
 import { SquareTerminalIcon } from "lucide-react"
 import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 
+import { omittedCount } from "@/acp/meta"
 import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
 import { AskCard } from "@/chat/ask-card"
 import { brief } from "@/chat/budget"
@@ -17,7 +18,9 @@ import { Input } from "@/components/ui/input"
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
@@ -47,8 +50,25 @@ export const UNTITLED_SESSION = "New session"
 
 type SelectOption = Extract<SessionConfigOption, { type: "select" }>
 
-function choices(option: SelectOption): SessionConfigSelectOption[] {
-  return option.options.flatMap((entry) => ("group" in entry ? entry.options : [entry]))
+export const omittedNote = (count: number, groups: boolean) =>
+  `… ${count} more ${groups ? "groups " : ""}not shown in the browser`
+export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
+
+function Choice({ choice }: { choice: SessionConfigSelectOption }) {
+  return <SelectItem value={choice.value}>{choice.name}</SelectItem>
+}
+
+/** What the host left out of a list, said where the list ends and never
+ * offered as a choice. */
+function Omitted({ meta, groups = false }: { meta: unknown; groups?: boolean }) {
+  const count = omittedCount(meta)
+  return (
+    count !== null && (
+      <SelectLabel className="text-muted-foreground" data-testid="picker-omitted">
+        {omittedNote(count, groups)}
+      </SelectLabel>
+    )
+  )
 }
 
 function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
@@ -63,17 +83,29 @@ function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
         <SelectValue />
       </SelectTrigger>
       <SelectContent>
-        {choices(option).map((choice) => (
-          <SelectItem key={choice.value} value={choice.value}>
-            {choice.name}
-          </SelectItem>
-        ))}
+        {option.options.map((entry) =>
+          "group" in entry ? (
+            <SelectGroup key={entry.group}>
+              {entry.options.map((choice) => (
+                <Choice key={choice.value} choice={choice} />
+              ))}
+              <Omitted meta={entry._meta} />
+            </SelectGroup>
+          ) : (
+            <Choice key={entry.value} choice={entry} />
+          )
+        )}
+        {omittedCount(option._meta) !== null && (
+          <SelectGroup>
+            <Omitted meta={option._meta} groups={option.options.some((entry) => "group" in entry)} />
+          </SelectGroup>
+        )}
       </SelectContent>
     </Select>
   )
 }
 
-function Pickers({ options, ready }: { options: SessionConfigOption[]; ready: boolean }) {
+function Pickers({ options, omitted, ready }: { options: SessionConfigOption[]; omitted: number | null; ready: boolean }) {
   const shown = PICKERS.flatMap((id) =>
     options.filter((option): option is SelectOption => option.id === id && option.type === "select")
   )
@@ -82,6 +114,11 @@ function Pickers({ options, ready }: { options: SessionConfigOption[]; ready: bo
       {shown.map((option) => (
         <Picker key={option.id} option={option} ready={ready} />
       ))}
+      {omitted !== null && (
+        <span className="text-xs text-muted-foreground" data-testid="settings-omitted">
+          {omittedSettingsNote(omitted)}
+        </span>
+      )}
     </div>
   )
 }
@@ -296,7 +333,7 @@ function Session({ session }: { session: ChatSession }) {
             {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
           </p>
         </div>
-        <Pickers options={session.configOptions} ready={ready} />
+        <Pickers options={session.configOptions} omitted={session.configOmitted} ready={ready} />
         <OpenInTerminal session={session} />
       </header>
       <MessageList items={session.items} />

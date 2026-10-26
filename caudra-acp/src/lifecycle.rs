@@ -1548,7 +1548,8 @@ mod tests {
         let mut stored = StoredSession::new(OFFLINE_SPEC, FORK_CWD);
         stored.replace_messages(history_items(&[Message::user(FORK_PROMPT.into())]));
         stored.save(&test.server.storage).unwrap();
-        let (connection, frames) = Outbound::connection(ConnectionId::next(), LOAD_BUDGET);
+        let (connection, frames) =
+            Outbound::connection(ConnectionId::next(), LOAD_BUDGET, usize::MAX);
         let beside = connection.reserve_load().unwrap();
         let load = connection.reserve_load().unwrap();
         let _read_past_the_budget = beside.recount(PAST_THE_LOAD_BUDGET).unwrap();

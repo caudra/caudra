@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::process;
 use std::sync::Arc;
 use std::time::Instant;
@@ -6,12 +7,12 @@ use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use caudra_storage::StateDir;
 use http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use http::{HeaderValue, StatusCode};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -20,9 +21,10 @@ use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    Auth, DeviceToken, LoginCode, LoginRefusal, require_cli, require_credential,
-    require_loopback_host,
+    Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, require_cli, require_credential,
+    require_known_host, require_same_origin,
 };
+use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
@@ -32,7 +34,7 @@ use crate::status::{self, STATUS_PATH, StatusHub};
 use crate::terminal::{
     self, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
 };
-use crate::{SIGNED_IN_LINE, print_line};
+use crate::{Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
 pub(crate) const SHUTDOWN_PATH: &str = "/api/shutdown";
@@ -67,12 +69,19 @@ pub(crate) struct LoginReply {
     pub token: DeviceToken,
 }
 
-/// A fresh login code, and which server minted it, so one call both proves
-/// the server is the process its record names and signs a browser in.
+/// A fresh login code, which server minted it, and where other devices reach
+/// that server, so one call both proves the server is the process its record
+/// names and signs a browser in, on this machine or another.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct LoginCodeReply {
     pub pid: u32,
     pub code: LoginCode,
+    #[serde(default)]
+    pub addresses: Vec<SocketAddr>,
+    /// False from a server too old to say, which then reads as loopback
+    /// only, as it did.
+    #[serde(default)]
+    pub listens_beyond_loopback: bool,
 }
 
 pub(crate) struct AppState {
@@ -84,6 +93,11 @@ pub(crate) struct AppState {
     pub state_dir: StateDir,
     pub projects: Projects,
     pub status: StatusHub,
+    pub hosts: Hosts,
+    pub allowed_origins: Vec<String>,
+    /// Where other devices reach the server: none for one on loopback.
+    pub pair_addresses: Vec<SocketAddr>,
+    pub listens_beyond_loopback: bool,
 }
 
 pub(crate) fn router(state: AppState) -> Router {
@@ -114,6 +128,11 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
         .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
         .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
+        .route(
+            DEVICES_PATH,
+            get(devices::list).delete(devices::sign_out_all),
+        )
+        .route(DEVICE_PATH, delete(devices::sign_out))
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -127,8 +146,12 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(ACP_PATH, get(acp_socket::upgrade))
         .route(TERMINAL_CONNECT_PATH, get(terminal::connect))
         .merge(api)
-        .with_state(state)
-        .layer(middleware::from_fn(require_loopback_host))
+        .with_state(Arc::clone(&state))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_same_origin,
+        ))
+        .layer(middleware::from_fn_with_state(state, require_known_host))
         .layer(middleware::from_fn(harden_responses))
 }
 
@@ -163,10 +186,15 @@ async fn info(State(state): State<Arc<AppState>>) -> Json<ServerInfo> {
 /// does not go unnoticed.
 async fn login(
     State(state): State<Arc<AppState>>,
+    Extension(peer): Extension<Peer>,
+    headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginReply>, LoginRefusal> {
-    let token = state.auth.redeem(&request.code, Instant::now())?;
-    print_line(SIGNED_IN_LINE);
+    let label = device_label(&headers);
+    let token = state
+        .auth
+        .redeem(&request.code, label.clone(), Instant::now())?;
+    print_line(format_args!("{SIGNED_IN_LINE}: {label} from {peer}"));
     Ok(Json(LoginReply { token }))
 }
 
@@ -177,6 +205,8 @@ async fn login_code(
         Ok(code) => Ok(Json(LoginCodeReply {
             pid: process::id(),
             code,
+            addresses: state.pair_addresses.clone(),
+            listens_beyond_loopback: state.listens_beyond_loopback,
         })),
         Err(error) => {
             tracing::error!(%error, "no login code");
@@ -193,6 +223,8 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 
 #[cfg(test)]
 mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
     use http::Method;
     use test_case::test_case;
 
@@ -202,8 +234,28 @@ mod tests {
     #[cfg(not(feature = "web-ui"))]
     use crate::test_server::PAGE_PATH;
     use crate::test_server::TestServer;
+    use crate::{LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE, no_pair_line};
 
     const EPHEMERAL_FIELD: &str = "ephemeral";
+
+    /// The command line's answer when a server has no link to print: a
+    /// server on a wildcard may yet have no address another device reaches,
+    /// which is not the same as one on loopback.
+    #[test_case(Ipv4Addr::LOCALHOST.into(), LOOPBACK_ONLY ; "loopback_bind")]
+    #[test_case(Ipv4Addr::UNSPECIFIED.into(), NO_REACHABLE_ADDRESS ; "wildcard_bind")]
+    fn pair_without_a_link_says_why_then_how_to_rebind(ip: IpAddr, why: &str) {
+        let server = TestServer::start_bound(ip);
+
+        let reply = server.send_without_origin(Method::POST, LOGIN_CODE_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+        let reply: LoginCodeReply = serde_json::from_str(&reply.body).unwrap();
+
+        assert_eq!(
+            no_pair_line(reply.listens_beyond_loopback),
+            format!("{why} {REBIND_ADVICE}")
+        );
+    }
 
     #[test_case(false ; "persistent")]
     #[test_case(true ; "ephemeral")]

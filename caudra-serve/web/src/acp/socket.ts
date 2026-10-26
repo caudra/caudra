@@ -2,11 +2,15 @@ import type { AnyMessage, Stream } from "@agentclientprotocol/sdk"
 
 import { ACP_PATH, ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 
+/** The code a socket closes with when the server had a frame too large to
+ * send it. */
+export const TOO_BIG_CLOSE = 1009
+
 /** One WebSocket to the server's ACP host: each text message is one frame. */
 export interface AcpSocket {
   stream: Stream
-  /** Settles once the socket has closed, from either side. */
-  closed: Promise<void>
+  /** Settles with its close code once the socket has closed, from either side. */
+  closed: Promise<number>
   close: () => void
 }
 
@@ -20,8 +24,8 @@ export function socketUrl(location: Pick<Location, "protocol" | "host">): string
 /** Opens the socket with a one-time ticket, which never enters the URL. */
 export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
   const socket = new WebSocket(url, [ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
-  const closed = new Promise<void>((resolve) =>
-    socket.addEventListener("close", () => resolve())
+  const closed = new Promise<number>((resolve) =>
+    socket.addEventListener("close", (event) => resolve(event.code))
   )
   const readable = new ReadableStream<AnyMessage>({
     start(controller) {

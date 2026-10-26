@@ -1,4 +1,4 @@
-import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
 export type Send = (path: string, init?: RequestInit) => Promise<Response>
 
@@ -12,8 +12,9 @@ export class Refused extends Error {
   }
 }
 
-/** Sends requests as the signed-in browser. A refusal throws `Refused`,
- * with what the server said, its status when it said nothing. */
+/** Sends requests as the signed-in browser. A 401 throws `SignedOut`, and
+ * any other refusal `Refused`, with what the server said, its status when it
+ * said nothing. */
 export function signedIn(fetch: Fetch, storage: TokenStorage): Send {
   return async (path, init = {}) => {
     const token = storage.getItem(DEVICE_TOKEN)
@@ -22,6 +23,9 @@ export function signedIn(fetch: Fetch, storage: TokenStorage): Send {
       headers.set("Authorization", `Bearer ${token}`)
     }
     const response = await fetch(path, { ...init, headers })
+    if (response.status === UNAUTHORIZED) {
+      throw new SignedOut()
+    }
     if (!response.ok) {
       const said = (await response.text()).trim()
       throw new Refused(said || `${response.status} ${response.statusText}`, response.status)
