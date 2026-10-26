@@ -3,7 +3,7 @@
 //! agent reads before it carries on.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_config::ResumeInterrupted;
 use caudra_providers::{ContentBlock, HistoryItem, HistoryItemKind, Message, Role, expand_message};
@@ -267,6 +267,22 @@ impl InterruptedNotice {
                 .collect(),
             resumed,
         }
+    }
+}
+
+/// The [`InterruptedNotice`] a reopened session holds for the first host
+/// client to be told, until a run starts and resumes or reports what was cut
+/// off, after which it no longer describes the session.
+#[derive(Debug, Clone, Default)]
+pub struct HeldNotice(Arc<Mutex<Option<InterruptedNotice>>>);
+
+impl HeldNotice {
+    pub fn new(notice: InterruptedNotice) -> Self {
+        Self(Arc::new(Mutex::new(Some(notice))))
+    }
+
+    pub fn take(&self) -> Option<InterruptedNotice> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
 

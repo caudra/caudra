@@ -511,7 +511,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       try {
         const settled = await request()
         if (current()) {
-          for (const event of [{ type: "reset" } as const, ...held, ...settled]) {
+          const told = settled.filter((event) => event.type === "interrupted")
+          const rest = settled.filter((event) => event.type !== "interrupted")
+          for (const event of [{ type: "reset" } as const, ...told, ...held, ...rest]) {
             enqueue(sessionId, event)
           }
           flush()

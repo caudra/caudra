@@ -103,7 +103,9 @@ use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
-use crate::restart::{self, InterruptedJob, InterruptedNotice, Interruption, MainState};
+use crate::restart::{
+    self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
+};
 use crate::session_fork::ReachableTasks;
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -2162,8 +2164,9 @@ pub struct InteractiveHandle {
     pub event_rx: Receiver<Envelope>,
     pub run_rx: Receiver<InteractiveRun>,
     pub background: Option<BackgroundTasks>,
-    /// What the previous process left cut off when this session opened.
-    pub interrupted: Option<InterruptedNotice>,
+    /// What the previous process left cut off when this session opened,
+    /// until a client is told or a run starts.
+    pub interrupted: HeldNotice,
     pub tool_names: Vec<String>,
     pub input_tx: flume::Sender<AgentInput>,
     /// The prompts no run has taken yet, which a host withdraws to cancel them
@@ -3202,7 +3205,7 @@ impl InteractiveHandle {
             event_rx: flume::unbounded().1,
             run_rx: flume::unbounded().1,
             background: None,
-            interrupted: None,
+            interrupted: HeldNotice::default(),
             tool_names: Vec::new(),
             input_tx: flume::unbounded().0,
             pending_inputs: PendingInputs::default(),
@@ -4099,9 +4102,9 @@ async fn spawn_prepared_session(
                 events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
             });
             let (held, notice) = start_interrupted(&interruption, &params.config, restarter);
-            (held, Some(notice))
+            (held, HeldNotice::new(notice))
         }
-        None => (None, None),
+        None => (None, HeldNotice::default()),
     };
     let subagent_cancels = Arc::clone(&base.subagent_cancels);
     let learner = (params.config.continual_learning
@@ -4163,6 +4166,7 @@ async fn spawn_prepared_session(
         let autopilot = autopilot.clone();
         let autopilot_events = autopilot_events.clone();
         let pending_inputs = pending_inputs.clone();
+        let run_notice = interrupted.clone();
         async move {
             let _pending_inputs = ClosePendingInputs(pending_inputs);
             let event_forwarder = smol::spawn({
@@ -4945,6 +4949,7 @@ async fn spawn_prepared_session(
                         .splice(0..0, delivery.messages.iter().cloned());
                 }
                 input.preamble.extend(workflow_delivery.iter().cloned());
+                run_notice.take();
                 let resumed = held_resume.take().is_some_and(|held| {
                     input.preamble.insert(0, held.nudge);
                     input.resume |= held.resume;

@@ -1000,17 +1000,12 @@ pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) ->
         methods::load_session_response()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(interrupted_meta(&mut state.handle)),
+            .meta(interrupted_meta(&state.handle)),
     )
 }
 
 pub(crate) fn resume_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    AgentResponse::ResumeSessionResponse(
-        ResumeSessionResponse::new()
-            .modes(methods::mode_state(state.mode_id()))
-            .config_options(state.hand_over_options(model_specs))
-            .meta(interrupted_meta(&mut state.handle)),
-    )
+    resume(state, model_specs, true)
 }
 
 /// The answer to a `session/resume`, which leaves what was cut off for the
@@ -1024,10 +1019,16 @@ pub(crate) fn resume_for(leaves_notice: bool) -> fn(&mut SessionState, &[String]
 }
 
 fn resume_leaving_notice(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
-    let notice = state.handle.interrupted.take();
-    let response = resume_response(state, model_specs);
-    state.handle.interrupted = notice;
-    response
+    resume(state, model_specs, false)
+}
+
+fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> AgentResponse {
+    AgentResponse::ResumeSessionResponse(
+        ResumeSessionResponse::new()
+            .modes(methods::mode_state(state.mode_id()))
+            .config_options(state.hand_over_options(model_specs))
+            .meta(tells.then(|| interrupted_meta(&state.handle)).flatten()),
+    )
 }
 
 /// Whether a `session/resume` carrying `meta` asks to leave what was cut off
@@ -1041,8 +1042,9 @@ pub(crate) fn asks_to_leave_notice(meta: Option<&Meta>) -> bool {
 
 /// `_meta.caudra.interrupted` for a session that opened on work Caudra
 /// stopping cut off, so a client can offer to resume what was not. Said
-/// once: a later load of the open session finds nothing new cut off.
-fn interrupted_meta(handle: &mut InteractiveHandle) -> Option<Meta> {
+/// once, and only until a run starts: after either, a load of the open
+/// session finds nothing cut off.
+fn interrupted_meta(handle: &InteractiveHandle) -> Option<Meta> {
     let notice = serde_json::to_value(handle.interrupted.take()?).ok()?;
     Some(Meta::from_iter([(
         META_NAMESPACE.to_owned(),

@@ -15,7 +15,7 @@ import {
 } from "@/acp/wire"
 import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
-import { INTERRUPTED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
+import { RESUMED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
 import { UNSHOWN_TEXT } from "@/chat/reducer"
 import { locationRoute } from "@/lib/session-route"
 import {
@@ -166,6 +166,8 @@ class ScriptedAgent {
   loadedOptions: unknown[] = []
   /** The `_meta` a load answers with. */
   loadedMeta: unknown = undefined
+  /** The prompts and replies a load replays. */
+  replayedTurns: [string, string][] = [[SAID, REPLIED]]
   /** Sessions another process holds, whose loads are refused as in use. */
   heldElsewhere = new Set<string>()
   /** What every load to come fails with, when set. */
@@ -215,8 +217,10 @@ class ScriptedAgent {
         }
         if (request.method === "session/load" || request.method === SESSION_READ) {
           const sessionId = request.params.sessionId as string
-          controller.enqueue(chunk(sessionId, "user_message_chunk", SAID))
-          controller.enqueue(chunk(sessionId, "agent_message_chunk", REPLIED))
+          for (const [said, replied] of this.replayedTurns) {
+            controller.enqueue(chunk(sessionId, "user_message_chunk", said))
+            controller.enqueue(chunk(sessionId, "agent_message_chunk", replied))
+          }
         }
         const result = this.answer(request)
         if ("id" in message && result !== undefined) {
@@ -937,30 +941,81 @@ test("a load the host cut short counts the settings it left out", async () => {
   expect(store.getState().sessions[SESSION]!.configOmitted).toBe(omitted)
 })
 
+const readyIn = (tab: AppStore) => tab.getState().sessions[SESSION]?.readiness === "ready"
+const interruptedIn = (tab: AppStore) => paneText(tab, INTERRUPTED_NOTICE)
+const TOLD = RESUMED_TITLE + interruptedDetail(INTERRUPTED)
+
+/** A tab showing `SESSION`, whose load was told what a restart cut off;
+ * later loads are told nothing, as the host says it once. */
+async function toldTab() {
+  const agent = new ScriptedAgent()
+  agent.loadedMeta = { caudra: { interrupted: INTERRUPTED } }
+  const started = start(agent)
+  started.store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => readyIn(started.store))
+  agent.loadedMeta = undefined
+  return { agent, ...started }
+}
+
+/** Drops `agent`'s socket and waits for the tab to load again. */
+async function reconnected(agent: ScriptedAgent, store: AppStore, fireTimers: () => void) {
+  const loads = agent.loads().length
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => agent.loads().length === loads + 1 && readyIn(store))
+}
+
 test("the tab the host tells what a restart cut off says it through a reload until its next prompt", async () => {
-  const told = new ScriptedAgent()
-  told.loadedMeta = { caudra: { interrupted: INTERRUPTED } }
-  const first = start(told)
+  const { agent, store, fireTimers } = await toldTab()
   const second = start(new ScriptedAgent())
-  const tabs = [first.store, second.store]
-  const ready = (tab: AppStore) => tab.getState().sessions[SESSION]?.readiness === "ready"
-  const shown = (tab: AppStore) => paneText(tab, INTERRUPTED_NOTICE)
-  const notice = INTERRUPTED_TITLE + interruptedDetail(INTERRUPTED)
+  second.store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => readyIn(second.store))
+  expect([store, second.store].map(interruptedIn)).toEqual([TOLD, null])
 
-  tabs.forEach((tab) => tab.getState().open({ id: SESSION, cwd: DIR, title: null }))
-  await until(() => tabs.every(ready))
-  expect(tabs.map(shown)).toEqual([notice, null])
+  await reconnected(agent, store, fireTimers)
+  expect(interruptedIn(store)).toBe(TOLD)
 
-  told.loadedMeta = undefined
-  told.dropLatest()
-  await until(() => first.store.getState().chatConnection === "reconnecting")
-  first.fireTimers()
-  await until(() => told.loads().length === 2 && ready(first.store))
-  expect(shown(first.store)).toBe(notice)
+  expect(store.getState().send(FIRST_PROMPT)).toBe(true)
+  await until(() => store.getState().sessions[SESSION]!.turn !== null)
+  expect(interruptedIn(store)).toBeNull()
+})
 
-  expect(first.store.getState().send(FIRST_PROMPT)).toBe(true)
-  await until(() => first.store.getState().sessions[SESSION]!.turn !== null)
-  expect(shown(first.store)).toBeNull()
+test("a turn another tab starts ends the notice of what a restart cut off", async () => {
+  const { agent, store } = await toldTab()
+
+  agent.push(turnStarted(SESSION))
+  await until(() => store.getState().sessions[SESSION]!.turn !== null)
+
+  expect(interruptedIn(store)).toBeNull()
+})
+
+test("a reconnect that replays a turn run while the tab was away drops the notice of what a restart cut off", async () => {
+  const { agent, store, fireTimers } = await toldTab()
+  agent.replayedTurns.push([LIVE, REPLIED])
+
+  await reconnected(agent, store, fireTimers)
+
+  expect(transcript(store)).toHaveLength(4)
+  expect(interruptedIn(store)).toBeNull()
+})
+
+test("a turn that starts while the told load waits ends its notice", async () => {
+  const agent = new ScriptedAgent()
+  agent.loadedMeta = { caudra: { interrupted: INTERRUPTED } }
+  agent.heldLoads = []
+  let held = 0
+  const { store } = start(agent, { held: (_, count) => (held = count) })
+
+  store.getState().open({ id: SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldLoads!.length === 1 && held === REPLAYED_EVENTS)
+  agent.push(turnStarted(SESSION))
+  await until(() => held === REPLAYED_EVENTS + 1)
+  agent.heldLoads.shift()!()
+  await until(() => readyIn(store))
+
+  expect(store.getState().sessions[SESSION]!.turn).not.toBeNull()
+  expect(interruptedIn(store)).toBeNull()
 })
 
 test("what a load replays shows before what the agent says after the load answers", async () => {

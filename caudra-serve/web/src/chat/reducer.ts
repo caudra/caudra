@@ -9,6 +9,7 @@ import type {
   ChatEvent,
   ChatItem,
   ChatSession,
+  KeptNotice,
   MessageItem,
   Role,
   ToolCallState,
@@ -199,6 +200,15 @@ function interruptTools(session: ChatSession, ended: (subagentId: string | null)
   })
 }
 
+/** What a load that shows `shown` items leaves of `kept`: the first load
+ * records what it showed, and a later one showing more drops the notice. */
+function keptThrough(kept: KeptNotice | null, shown: number): KeptNotice | null {
+  if (kept === null || kept.shown === null) {
+    return kept && { ...kept, shown }
+  }
+  return shown > kept.shown ? null : kept
+}
+
 function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }>) {
   switch (event.type) {
     case "update": {
@@ -309,6 +319,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "ready":
       session.readiness = "ready"
       session.heldBy = null
+      session.interrupted = keptThrough(session.interrupted, session.items.length)
       return
     case "closed":
       session.readiness = "closed"
@@ -322,7 +333,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.text })
       return
     case "interrupted":
-      session.interrupted = event.interrupted
+      session.interrupted = { notice: event.interrupted, shown: null }
       return
   }
 }

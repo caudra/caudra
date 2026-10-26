@@ -2346,10 +2346,35 @@ mod tests {
         response["result"]["_meta"][META_NAMESPACE][META_INTERRUPTED]["main"].as_bool()
     }
 
+    /// A stored session a crash cut off mid-turn, its project, and the
+    /// script its turns answer from.
+    fn crashed(host: &Host) -> (PathBuf, Script, Value) {
+        let (cwd, script) = host.connect().project(PROJECT);
+        let mut stored = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
+        stored.replace_messages(history_items(&[Message::user(PROMPT.into())]));
+        stored.meta.open_run = Some(StoredOpenRun::start(None, false, 0));
+        stored.save(&StateDir::resolve().unwrap()).unwrap();
+        (cwd, script, json!(SessionRef::from(stored.id).to_string()))
+    }
+
+    /// Resumes `sid`, asking to leave what was cut off if `leaves`, as a
+    /// take-over does for the page it opens the session for.
+    fn resume_leaving(client: &mut Client, sid: &Value, cwd: &Path, leaves: bool) -> Value {
+        let id = client.request(
+            methods::SESSION_RESUME,
+            json!({
+                "sessionId": sid,
+                "cwd": cwd,
+                "mcpServers": [],
+                "_meta": { META_NAMESPACE: { META_LEAVE_INTERRUPTED: leaves } },
+            }),
+        );
+        client.response(id)
+    }
+
     /// A resume that opens a session a crash cut off mid-turn, asking to
-    /// leave what was cut off, as a take-over does for the page it opens it
-    /// for, answers without it, and the next load is told; one that does
-    /// not ask is told itself.
+    /// leave what was cut off, answers without it, and the next load is
+    /// told; one that does not ask is told itself.
     #[test_case(true, (None, Some(true)) ; "leaves_it_for_the_next_load")]
     #[test_case(false, (Some(true), None) ; "is_told_itself")]
     fn a_resume_after_a_crash_can_leave_the_interrupted_notice_for_the_next_load(
@@ -2358,32 +2383,36 @@ mod tests {
     ) {
         isolated(|| {
             let host = Host::start();
-            let (cwd, _script) = host.connect().project(PROJECT);
-            let mut stored = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
-            stored.replace_messages(history_items(&[Message::user(PROMPT.into())]));
-            stored.meta.open_run = Some(StoredOpenRun::start(None, false, 0));
-            stored.save(&StateDir::resolve().unwrap()).unwrap();
-            let sid = json!(SessionRef::from(stored.id).to_string());
+            let (cwd, _script, sid) = crashed(&host);
 
-            let mut opener = host.connect();
-            let id = opener.request(
-                methods::SESSION_RESUME,
-                json!({
-                    "sessionId": sid,
-                    "cwd": cwd,
-                    "mcpServers": [],
-                    "_meta": { META_NAMESPACE: { META_LEAVE_INTERRUPTED: leaves } },
-                }),
-            );
-            let resumed = opener.response(id);
-            let mut page = host.connect();
-            let loaded = page.load(&sid, &cwd).pop().unwrap();
+            let resumed = resume_leaving(&mut host.connect(), &sid, &cwd, leaves);
+            let loaded = host.connect().load(&sid, &cwd).pop().unwrap();
 
             assert_eq!(
                 (interrupted_main(&resumed), interrupted_main(&loaded)),
                 told,
                 "{resumed:#?} {loaded:#?}"
             );
+            host.shutdown();
+        });
+    }
+
+    /// A run that starts after a resume left what was cut off picks it back
+    /// up, so a load after it is told nothing was cut off.
+    #[test]
+    fn a_run_after_a_resume_that_left_the_interrupted_notice_ends_it() {
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let mut opener = host.connect();
+            resume_leaving(&mut opener, &sid, &cwd, true);
+
+            script.reply(Reply::Text(REPLY));
+            let id = opener.prompt(&sid, PROMPT);
+            opener.until_response(id);
+            let loaded = host.connect().load(&sid, &cwd).pop().unwrap();
+
+            assert_eq!(interrupted_main(&loaded), None, "{loaded:#?}");
             host.shutdown();
         });
     }

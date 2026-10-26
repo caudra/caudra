@@ -101,6 +101,14 @@ export interface Holder {
  * or at once, stopping it. */
 export type TakeOverWhen = "idle" | "now"
 
+/** A load's notice of what a restart cut off, and how many items that load
+ * showed once its replay was in. A later load that shows more replayed a
+ * run that started since, which the notice no longer describes. */
+export interface KeptNotice {
+  notice: Interrupted
+  shown: number | null
+}
+
 export interface ChatSession {
   id: string
   /** Where the session runs; `null` while the server's list is consulted. */
@@ -117,9 +125,9 @@ export interface ChatSession {
   failure: string | null
   /** The worktree whose removal closed the session, until it loads again. */
   closedFor: string | null
-  /** What a restart cut off, as the load that was told it said, until the
-   * next turn starts: no later load says it again. */
-  interrupted: Interrupted | null
+  /** What a restart cut off, as the load that was told it said, until a
+   * turn starts: no later load says it again. */
+  interrupted: KeptNotice | null
   title: string | null
   items: ChatItem[]
   /** Item position by key, so a chunk finds its message without a scan. */

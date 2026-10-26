@@ -51,12 +51,22 @@ export interface Interrupted {
 }
 
 /** What a load's `_meta.caudra.interrupted` says a restart cut off, which
- * the host tells only the first client to open the session. */
+ * the host tells only the first client to open the session. A notice not
+ * shaped as the host sends one reads as absent. */
 export function interrupted(meta: unknown): Interrupted | null {
   const notice = record(record(record(meta)?.caudra)?.interrupted)
-  const tasks = Array.isArray(notice?.tasks) ? notice.tasks.filter((task): task is string => text(task) !== null) : []
-  const main = notice?.main === true
-  return main || tasks.length > 0 ? { main, tasks, resumed: notice?.resumed === true } : null
+  const main = notice?.main
+  const tasks = notice?.tasks
+  const resumed = notice?.resumed
+  if (
+    typeof main !== "boolean" ||
+    typeof resumed !== "boolean" ||
+    !Array.isArray(tasks) ||
+    !tasks.every((task) => typeof task === "string")
+  ) {
+    return null
+  }
+  return main || tasks.length > 0 ? { main, tasks, resumed } : null
 }
 
 /** Whether a request stands in for one too long for the browser, which can

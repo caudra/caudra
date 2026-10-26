@@ -897,7 +897,7 @@ mod tests {
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::permissions::PermissionManager;
-    use caudra_agent::restart::InterruptedNotice;
+    use caudra_agent::restart::{HeldNotice, InterruptedNotice};
     use caudra_agent::tools::native;
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::{PermissionScopes, ToolRegistry, VIEW_IMAGE_TOOL_NAME};
@@ -2265,7 +2265,7 @@ mod tests {
             tasks: vec![INTERRUPTED_TASK.to_owned()],
             resumed: true,
         };
-        test.session_mut().handle.interrupted = Some(notice.clone());
+        test.session_mut().handle.interrupted = HeldNotice::new(notice.clone());
         let told = serde_json::to_value(&notice).unwrap();
 
         test.server.handle_message(request(
