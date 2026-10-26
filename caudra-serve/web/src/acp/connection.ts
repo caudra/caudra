@@ -29,6 +29,7 @@ import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
   REQUEST_RESOLVED,
+  SESSION_CLOSE,
   SESSION_CLOSED,
   SESSION_READ,
   STEER_DELIVERY,
@@ -70,6 +71,8 @@ export interface AcpChannel {
   readSession: (sessionId: string, cwd: string) => Promise<unknown>
   prompt: (sessionId: string, promptId: string, text: string, steer: boolean) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
+  /** Closes a session for every client, which lets go of its lease. */
+  closeSession: (sessionId: string) => Promise<unknown>
   setConfigOption: (
     sessionId: string,
     configId: string,
@@ -147,6 +150,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
         _meta: steer ? { promptId, caudra: { delivery: STEER_DELIVERY } } : { promptId },
       }),
     cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),
+    closeSession: (sessionId) => agent.request(SESSION_CLOSE, { sessionId }),
     setConfigOption: (sessionId, configId, value) =>
       agent.request("session/set_config_option", { sessionId, configId, value }),
     closed: socket.closed,

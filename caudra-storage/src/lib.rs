@@ -173,6 +173,15 @@ impl Drop for EphemeralRoot {
 
 static PROCESS_OVERRIDE: OnceLock<StateDir> = OnceLock::new();
 
+/// Where an ephemeral run keeps its volatile root: the runtime directory when
+/// it names one, the temporary directory otherwise.
+fn ephemeral_parent() -> PathBuf {
+    env::var_os(XDG_RUNTIME_DIR_ENV)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .unwrap_or_else(env::temp_dir)
+}
+
 pub struct SessionArtifactLock {
     _file: File,
 }
@@ -214,11 +223,7 @@ impl StateDir {
     /// this process return the split. Fails when ephemeral mode was already
     /// activated.
     pub fn activate_ephemeral(persistent: Self) -> Result<(Self, EphemeralRoot), StorageError> {
-        let parent = env::var_os(XDG_RUNTIME_DIR_ENV)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_dir())
-            .unwrap_or_else(env::temp_dir);
-        let (dir, root) = Self::ephemeral_in(&persistent, &parent)?;
+        let (dir, root) = Self::ephemeral_in(&persistent, &ephemeral_parent())?;
         if PROCESS_OVERRIDE.set(dir.clone()).is_err() {
             drop(root);
             return Err(StorageError::EphemeralAlreadyActive);

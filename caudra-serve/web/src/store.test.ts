@@ -17,6 +17,7 @@ const INFO: ServerInfo = {
   version: "0.2.0",
   pid: 42,
   started_at: "2026-10-23T00:00:00Z",
+  ephemeral: false,
 }
 const TOKEN = "device-token"
 const OFFLINE = "connection refused"

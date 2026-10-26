@@ -3,7 +3,8 @@
 //! or its own directory when it is bare, with every checkout git records for
 //! it. Worktrees are created and removed through the same code as
 //! `/worktree`, and a removal is refused while the worktree has uncommitted
-//! changes or a session open in any Caudra.
+//! changes, a session open in any Caudra, or a terminal of the server's
+//! started in it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -44,6 +45,7 @@ use crate::removals::{
 };
 use crate::routes::AppState;
 use crate::sessions::HostSessions;
+use crate::terminal::{Terminals, Unclaimed};
 
 pub(crate) const PROJECTS_PATH: &str = "/api/projects";
 pub(crate) const PROJECT_WORKTREES_PATH: &str = "/api/projects/{id}/worktrees";
@@ -130,6 +132,8 @@ pub(crate) enum ProjectError {
         "worktree {name} has a session open: {sessions}. Let the turns finish, or close the sessions, first"
     )]
     Held { name: String, sessions: String },
+    #[error("worktree {name} has {}", terminals_open(*.count))]
+    TerminalsOpen { name: String, count: usize },
     #[error(
         "the server is stopping, so no worktree was created or removed. Try again once it has restarted"
     )]
@@ -177,7 +181,8 @@ impl ProjectError {
             | Self::MainCheckout(_)
             | Self::BeingRemoved(_)
             | Self::Dirty { .. }
-            | Self::Held { .. } => StatusCode::CONFLICT,
+            | Self::Held { .. }
+            | Self::TerminalsOpen { .. } => StatusCode::CONFLICT,
             Self::ServerStopping | Self::ChangesStuck | Self::StillMoving(_) => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -209,6 +214,15 @@ impl From<WorktreeError> for ProjectError {
             }
             error => Self::Worktree(error),
         }
+    }
+}
+
+/// How many terminals are open in a worktree, and what to do about them.
+fn terminals_open(count: usize) -> String {
+    if count == 1 {
+        "1 terminal open in it. Close it first".to_owned()
+    } else {
+        format!("{count} terminals open in it. Close them first")
     }
 }
 
@@ -537,6 +551,8 @@ pub struct Projects {
     /// none in a worktree being removed.
     host: Arc<dyn HostSessions>,
     changing: Arc<Changing>,
+    /// The server's terminals, each holding the worktree it started in.
+    terminals: Arc<Terminals>,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -590,6 +606,7 @@ impl Projects {
             removals: Arc::default(),
             host,
             changing,
+            terminals: Arc::default(),
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
@@ -602,6 +619,10 @@ impl Projects {
     /// The worktree changes still running, which a stop waits for.
     pub(crate) fn changing(&self) -> Arc<Changing> {
         Arc::clone(&self.changing)
+    }
+
+    pub(crate) fn terminals(&self) -> Arc<Terminals> {
+        Arc::clone(&self.terminals)
     }
 
     #[cfg(test)]
@@ -789,13 +810,14 @@ impl Projects {
     /// to the same directory in the main checkout, or the main checkout
     /// itself; a bare repository's go to the repository's own directory.
     /// The host's idle sessions there close first. Refused while one of them
-    /// is busy or open elsewhere, so no running session loses its
-    /// directory, while it has uncommitted changes, checked before any closes
-    /// and again once they are leased, or while the server is stopping, and
-    /// then nothing else has changed. Its sessions stay leased
-    /// until they have moved, and the host starts no session in it
-    /// meanwhile; one another process started there moves too once the
-    /// worktree is gone and it is closed.
+    /// is busy or open elsewhere, or a terminal of the server's started in
+    /// it, so no running session or shell loses its directory, while it has
+    /// uncommitted changes, checked before any closes and again once they
+    /// are leased, or while the server is stopping, and then nothing else
+    /// has changed. Its sessions stay leased until they have moved, and
+    /// neither the host nor the terminals start one in it meanwhile; a
+    /// session another process started there moves too once the worktree is
+    /// gone and it is closed.
     /// The sessions found are recorded before git deletes anything, so the
     /// next listing moves any that could not move now, and are forgotten when
     /// git leaves the worktree in place.
@@ -817,6 +839,16 @@ impl Projects {
             .host
             .claim(&worktree.root)
             .ok_or(ProjectError::ServerStopping)?;
+        let _terminals =
+            self.terminals
+                .claim(&worktree.root)
+                .map_err(|unclaimed| match unclaimed {
+                    Unclaimed::Open(count) => ProjectError::TerminalsOpen {
+                        name: name.clone(),
+                        count,
+                    },
+                    Unclaimed::Stopping => ProjectError::ServerStopping,
+                })?;
         let bare = project.root == repository.as_path();
         let leaving = self.leaving(&worktree.root, &project.root, bare)?;
         let holding = self.hold(&name, &worktree.root, leaving, &claim)?;
@@ -1243,6 +1275,8 @@ mod tests {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    #[cfg(unix)]
+    use std::sync::Barrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1251,6 +1285,8 @@ mod tests {
     #[cfg(unix)]
     use std::time::Instant;
 
+    #[cfg(unix)]
+    use axum::response::IntoResponse;
     use caudra_agent::worktree::git::recording::Recording;
     use caudra_agent::worktree::git::{Git, GitError};
     use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
@@ -1278,6 +1314,8 @@ mod tests {
     use crate::removals::Wait;
     use crate::removals::{Holders, IdleClose};
     use crate::sessions::HostSessions;
+    #[cfg(unix)]
+    use crate::terminal::{OpenRequest, TerminalId, TerminalRefusal, Terminals};
     use crate::test_server::{
         FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by, projects_of,
     };
@@ -1413,6 +1451,19 @@ mod tests {
         "a worktree with changes must be refused before the host is claimed";
     const SERVER_STOPPING: &str = "the server is stopping";
     const CHANGES_STUCK: &str = "worktree changes are stuck";
+    /// A shell that runs until its terminal closes.
+    #[cfg(unix)]
+    const KEEPS_RUNNING: &str = "exec cat";
+    #[cfg(unix)]
+    const REMOVED_UNDER_A_TERMINAL: &str =
+        "a worktree must stay while a terminal started in it runs";
+    #[cfg(unix)]
+    const ONE_TERMINAL_OPEN: &str = "1 terminal open in it. Close it first";
+    #[cfg(unix)]
+    const TWO_TERMINALS_OPEN: &str = "2 terminals open in it. Close them first";
+    #[cfg(unix)]
+    const TERMINALS_LEFT_RUNNING: &str =
+        "the stop left the terminals running while it waited for a worktree change";
     const SERVE_DOCS: &str = include_str!("../../docs/content/serve.md");
     const STUCK_DOCS_BEFORE: &str = "So does one while ";
     const STUCK_DOCS_AFTER: &str =
@@ -1770,6 +1821,159 @@ mod tests {
         );
         assert!(created.root.is_dir());
         assert_eq!(fixture.cwd_of(id), created.root);
+    }
+
+    /// A terminal holds the worktree it started in, at its root, in a
+    /// directory inside it, or through a symlink that leads into it, and the
+    /// refusal counts them.
+    #[cfg(unix)]
+    #[test_case(&[""], ONE_TERMINAL_OPEN ; "at_its_root")]
+    #[test_case(&[NESTED], ONE_TERMINAL_OPEN ; "in_a_subdirectory")]
+    #[test_case(&[LINK], ONE_TERMINAL_OPEN ; "through_a_symlink")]
+    #[test_case(&["", NESTED], TWO_TERMINALS_OPEN ; "two_of_them")]
+    fn a_worktree_with_a_terminal_open_in_it_stays_and_the_refusal_counts_them(
+        starts: &[&str],
+        counted: &str,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        fs::create_dir(created.root.join(NESTED)).unwrap();
+        symlink(&created.root, fixture.path(LINK)).unwrap();
+        let terminals = fixture.projects.terminals();
+        let started: Vec<TerminalId> = starts
+            .iter()
+            .map(|start| {
+                let cwd = if *start == LINK {
+                    fixture.path(LINK)
+                } else {
+                    created.root.join(start)
+                };
+                open_terminal(&terminals, &cwd).unwrap()
+            })
+            .collect();
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+        for id in started {
+            terminals.close(id).unwrap();
+        }
+
+        assert!(
+            matches!(&error, ProjectError::TerminalsOpen { count, .. } if *count == starts.len()),
+            "{error}"
+        );
+        assert!(error.to_string().ends_with(counted), "{error}");
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(created.root.is_dir(), "{REMOVED_UNDER_A_TERMINAL}");
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_whose_terminal_closed_is_removed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let terminals = fixture.projects.terminals();
+        let id = open_terminal(&terminals, &created.root).unwrap();
+        terminals.close(id).unwrap();
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert!(!created.root.exists());
+    }
+
+    /// A refused removal lets go of the worktree, so terminals start there
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_removal_lets_terminals_start_in_the_worktree_again() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        let _open = SessionLease::acquire(&fixture.state_dir, id).unwrap();
+        let terminals = fixture.projects.terminals();
+
+        let refused = fixture.projects.remove(&created.id);
+        let started = open_terminal(&terminals, &created.root);
+
+        assert!(
+            matches!(refused, Err(ProjectError::Held { .. })),
+            "{refused:?}"
+        );
+        terminals.close(started.unwrap()).unwrap();
+    }
+
+    /// No terminal starts in a worktree while it is being removed, and one
+    /// elsewhere starts as ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_inside_a_worktree_being_removed_is_refused() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let terminals = Arc::new(OnceLock::<Arc<Terminals>>::new());
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let fixture = fixture.pausing({
+            let terminals = Arc::clone(&terminals);
+            let started = Arc::clone(&started);
+            let main = main.clone();
+            move |root| {
+                let terminals = terminals.get().unwrap();
+                let mut started = started.lock().unwrap();
+                started.push(open_terminal(terminals, &root.join(NESTED)));
+                started.push(open_terminal(terminals, &main));
+            }
+        });
+        fs::create_dir(created.root.join(NESTED)).unwrap();
+        assert!(terminals.set(fixture.projects.terminals()).is_ok());
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        let [inside, elsewhere] =
+            <[_; 2]>::try_from(std::mem::take(&mut *started.lock().unwrap())).unwrap();
+        terminals.get().unwrap().close(elsewhere.unwrap()).unwrap();
+        let refused = inside.unwrap_err();
+        assert!(
+            matches!(refused, TerminalRefusal::BeingRemoved(_)),
+            "{refused}"
+        );
+        assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
+    }
+
+    /// A terminal starting in a worktree and the worktree's removal, let go
+    /// at once, end with exactly one of them refused, whichever comes
+    /// second.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_start_racing_a_removal_leaves_exactly_one_winner() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let terminals = fixture.projects.terminals();
+        let barrier = Barrier::new(2);
+
+        let (started, removed) = thread::scope(|scope| {
+            let started = scope.spawn(|| {
+                barrier.wait();
+                open_terminal(&terminals, &created.root)
+            });
+            barrier.wait();
+            let removed = fixture.projects.remove(&created.id);
+            (started.join().unwrap(), removed)
+        });
+
+        match (&started, &removed) {
+            (Ok(id), Err(ProjectError::TerminalsOpen { count: 1, .. })) => {
+                assert!(created.root.is_dir(), "{REMOVED_UNDER_A_TERMINAL}");
+                terminals.close(*id).unwrap();
+            }
+            (Err(TerminalRefusal::BeingRemoved(_) | TerminalRefusal::NoDirectory(_)), Ok(())) => {
+                assert!(terminals.list().is_empty())
+            }
+            _ => panic!("{started:?} {removed:?}"),
+        }
     }
 
     /// A session saved through a symlink, or in a directory deleted since,
@@ -3179,6 +3383,16 @@ mod tests {
         reply
     }
 
+    #[cfg(unix)]
+    fn open_terminal(terminals: &Terminals, cwd: &Path) -> Result<TerminalId, TerminalRefusal> {
+        terminals
+            .start(OpenRequest::new(
+                cwd.to_path_buf(),
+                Some(KEEPS_RUNNING.to_owned()),
+            ))
+            .map(|info| info.id)
+    }
+
     /// Stops `server` on a thread of its own, telling how the stop ended.
     fn stopping(server: Server) -> Receiver<Result<(), ServeError>> {
         let (stopped, stopping) = mpsc::channel();
@@ -3294,6 +3508,51 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    /// A stop closes the terminals before it waits for a worktree change, so
+    /// none runs on for as long as the change takes, and starts none
+    /// meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_closes_the_terminals_before_it_waits_for_a_change() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (pause, on_entered, resume) = gate();
+        let mut added = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            added = Some((
+                projects.add(&main).unwrap().id,
+                projects.changing(),
+                projects.terminals(),
+            ));
+            projects.pausing_at(Step::Queued, pause)
+        });
+        let (project_id, changing, terminals) = added.unwrap();
+        open_terminal(&terminals, &main).unwrap();
+        let _creation = sent(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+            Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+        );
+        on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let closed = changing.closed_within(DRAIN_BUDGET + HEARD_WITHIN);
+        let listed = terminals.list();
+        let refused = open_terminal(&terminals, &main);
+        resume.send(()).unwrap();
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(listed.is_empty(), "{TERMINALS_LEFT_RUNNING}");
+        assert!(
+            matches!(refused, Err(TerminalRefusal::Stopping)),
+            "{refused:?}"
+        );
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
     }
 
     /// A stop stops the sessions while a removal that deleted its worktree

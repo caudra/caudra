@@ -1,0 +1,4275 @@
+//! Browser terminals: a shell on a pseudo terminal per terminal, run as the
+//! server's user, whose output a ring keeps for pages to replay from any
+//! offset it still holds, over a WebSocket of its own.
+
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
+use std::env;
+use std::error::Error;
+use std::ffi::OsString;
+#[cfg(unix)]
+use std::fs::File;
+use std::io::{self, Read, Write};
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::io::{PipeReader, PipeWriter};
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::{Path as FsPath, PathBuf};
+#[cfg(unix)]
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU8, AtomicUsize};
+#[cfg(any(unix, test))]
+use std::sync::mpsc::{Receiver, channel};
+#[cfg(unix)]
+use std::sync::mpsc::{RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+#[cfg(unix)]
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use axum::Json;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::response::{IntoResponse, Response};
+use caudra_terminal_host::host_pane_variables;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use http::StatusCode;
+use hyper_util::rt::TokioIo;
+use portable_pty::{Child, CommandBuilder, ExitStatus, MasterPty, PtySize, native_pty_system};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
+use tokio::sync::{mpsc, watch};
+use tokio::task::{self, JoinError};
+use tokio::time;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_util::sync::CancellationToken;
+use url::form_urlencoded;
+
+use crate::acp_socket::{
+    Handshake, SocketLimits, TOO_MANY_SOCKETS, TicketReply, accept, close_with, refusal_code, send,
+};
+use crate::removals::{Working, judged};
+use crate::routes::AppState;
+
+pub(crate) const TERMINALS_PATH: &str = "/api/terminals";
+pub(crate) const TERMINAL_PATH: &str = "/api/terminals/{id}";
+pub(crate) const TERMINAL_TICKET_PATH: &str = "/api/terminals/{id}/ticket";
+pub(crate) const TERMINAL_CONNECT_PATH: &str = "/api/terminals/{id}/connect";
+pub(crate) const TERMINAL_PROTOCOL: &str = "caudra.terminal";
+const NO_TERMINAL_PROTOCOL: &str = "Ask for the caudra.terminal subprotocol\n";
+const TERMINAL_TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/terminals/<id>/ticket for this terminal, offered as a caudra.ticket.<ticket> subprotocol\n";
+const NO_TICKET: &str = "No secure random source\n";
+const CURSOR_FIELD: &str = "cursor";
+/// The cursor a page sends for output from now on.
+const END_CURSOR: i64 = -1;
+/// The output the server keeps of each terminal for pages to replay.
+pub(crate) const RING_BYTES: usize = 2 * 1024 * 1024;
+/// The most output one read off the terminal and one frame to a page take.
+const CHUNK_BYTES: usize = 64 * 1024;
+/// Far more than one person keeps open, and each holds a process, a pseudo
+/// terminal, its threads and a ring.
+pub(crate) const MAX_TERMINALS: usize = 32;
+/// The largest input frame a page may send. A page splits a paste into
+/// frames of at most this.
+pub(crate) const MAX_INPUT_BYTES: usize = 64 * 1024;
+/// Input frames queued for a shell that does not read them yet, before the
+/// socket stops reading the page.
+const QUEUED_INPUT: usize = 64;
+/// How long a hung-up shell and what it started get to exit before they are
+/// killed, and how long a kill gets to land.
+const KILL_GRACE: Duration = Duration::from_millis(1_000);
+const EXIT_POLL: Duration = Duration::from_millis(20);
+/// How long a close waits for a terminal's threads, and the server's stop for
+/// the shells the reaper still waits on, before it leaves them running.
+#[cfg(unix)]
+const JOIN_GRACE: Duration = Duration::from_millis(2_000);
+/// Threads of closed terminals still running from which no terminal starts
+/// until some end. It refuses new terminals rather than caps the threads: a
+/// close leaves at most two, and closes already under way still add theirs.
+#[cfg(unix)]
+const REFUSE_FROM_LEFT_RUNNING: usize = 8;
+/// How often the reaper asks each shell it holds whether it exited.
+#[cfg(unix)]
+const REAP_POLL: Duration = Duration::from_millis(100);
+const START_SIZE: PtySize = PtySize {
+    rows: 24,
+    cols: 80,
+    pixel_width: 0,
+    pixel_height: 0,
+};
+const MAX_DIMENSION: u16 = 1_000;
+const TERM_VARIABLE: &str = "TERM";
+const TERM_VALUE: &str = "xterm-256color";
+const COLORTERM_VARIABLE: &str = "COLORTERM";
+const COLORTERM_VALUE: &str = "truecolor";
+#[cfg(unix)]
+const SHELL_VARIABLE: &str = "SHELL";
+#[cfg(unix)]
+const FALLBACK_SHELL: &str = "/bin/sh";
+#[cfg(unix)]
+const COMMAND_FLAG: &str = "-c";
+#[cfg(windows)]
+const SHELL_VARIABLE: &str = "COMSPEC";
+#[cfg(windows)]
+const FALLBACK_SHELL: &str = "cmd.exe";
+#[cfg(windows)]
+const COMMAND_FLAG: &str = "/C";
+const OUTPUT_THREAD: &str = "caudra-terminal-output";
+const INPUT_THREAD: &str = "caudra-terminal-input";
+#[cfg(unix)]
+const REAPER_THREAD: &str = "caudra-terminal-reaper";
+#[cfg(unix)]
+const NO_MASTER_FD: &str = "the pseudo terminal has no file descriptor";
+/// Names the user event on a worker's kqueue that says the terminal closed.
+#[cfg(target_os = "macos")]
+const CANCEL_IDENT: libc::uintptr_t = 0;
+#[cfg(target_os = "linux")]
+const PROC: &str = "/proc";
+#[cfg(target_os = "linux")]
+const STAT: &str = "stat";
+#[cfg(target_os = "linux")]
+const TASKS: &str = "task";
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
+const PS: &str = "ps";
+#[cfg(windows)]
+const WAIT_THREAD: &str = "caudra-terminal-wait";
+/// The first byte of each binary frame to a page says what the rest is.
+pub(crate) const CONTROL_TAG: u8 = 0x00;
+pub(crate) const OUTPUT_TAG: u8 = 0x01;
+/// The terminal exited and the page has all of its output.
+pub(crate) const EXITED_CLOSE: u16 = 4404;
+/// The page read so slowly that the ring dropped output it had not read.
+/// It reconnects with its cursor.
+pub(crate) const FELL_BEHIND_CLOSE: u16 = 4408;
+
+const TERMINAL_HANDSHAKE: Handshake = Handshake {
+    protocol: TERMINAL_PROTOCOL,
+    no_protocol: NO_TERMINAL_PROTOCOL,
+    ticket_refused: TERMINAL_TICKET_REFUSED,
+};
+
+/// Threads a close left running because they did not end in [`JOIN_GRACE`],
+/// until they end.
+#[cfg(unix)]
+static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(unix)]
+type Shell = Box<dyn Child + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct TerminalId(u64);
+
+#[cfg(test)]
+impl TerminalId {
+    pub(crate) const fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TerminalRefusal {
+    #[error("cwd must be an absolute path, not {}", .0.display())]
+    RelativeCwd(PathBuf),
+    #[error("cwd {} is not a directory on this machine", .0.display())]
+    NoDirectory(PathBuf),
+    #[error(
+        "{MAX_TERMINALS} terminals are open, the most one server runs; close one and try again"
+    )]
+    TooMany,
+    #[error("no terminal {0:?} runs on this server")]
+    Unknown(TerminalId),
+    #[error("terminal {0:?} is still starting; close it once it started")]
+    Starting(TerminalId),
+    #[error("the worktree {} is being removed, so no terminal starts in it", .0.display())]
+    BeingRemoved(PathBuf),
+    #[error("the server is stopping, so no terminal starts")]
+    Stopping,
+    #[error("cols and rows must each be from 1 to {MAX_DIMENSION}")]
+    BadSize,
+    #[error("cursor must be -1 or an offset into the terminal's output")]
+    BadCursor,
+    #[error("the terminal did not start: {0}")]
+    Start(Box<dyn Error + Send + Sync>),
+    #[cfg(target_os = "macos")]
+    #[error("this machine cannot wait on a terminal's output, so the terminal did not start: {0}")]
+    Unwatchable(io::Error),
+    #[cfg(unix)]
+    #[error(
+        "the server lost the thread that collects the exit of closed terminals' shells; restart the server"
+    )]
+    NoReaper,
+    #[cfg(unix)]
+    #[error(
+        "{REFUSE_FROM_LEFT_RUNNING} or more threads of closed terminals are still running; try again once they end, or restart the server"
+    )]
+    LeftRunning,
+    #[error("the terminal did not resize: {0}")]
+    Resize(Box<dyn Error + Send + Sync>),
+    #[error("terminal task: {0}")]
+    Task(#[from] JoinError),
+}
+
+impl TerminalRefusal {
+    fn start(error: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
+        Self::Start(error.into())
+    }
+}
+
+impl IntoResponse for TerminalRefusal {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::RelativeCwd(_) | Self::NoDirectory(_) | Self::BadSize | Self::BadCursor => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unknown(_) => StatusCode::NOT_FOUND,
+            Self::Starting(_) | Self::BeingRemoved(_) => StatusCode::CONFLICT,
+            Self::Stopping => StatusCode::SERVICE_UNAVAILABLE,
+            #[cfg(unix)]
+            Self::NoReaper => {
+                tracing::error!(error = %self, "terminal refused");
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            #[cfg(unix)]
+            Self::LeftRunning => StatusCode::SERVICE_UNAVAILABLE,
+            #[cfg(target_os = "macos")]
+            Self::Unwatchable(_) => {
+                tracing::error!(error = %self, "terminal refused");
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            Self::Start(_) | Self::Resize(_) | Self::Task(_) => {
+                tracing::error!(error = %self, "terminal route failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (status, self.to_string()).into_response()
+    }
+}
+
+/// The last [`RING_BYTES`] of a terminal's output, and the offset of its end
+/// in all the output the terminal wrote.
+pub(crate) struct RingBuffer {
+    bytes: VecDeque<u8>,
+    capacity: usize,
+    end_offset: u64,
+}
+
+impl RingBuffer {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            bytes: VecDeque::new(),
+            capacity,
+            end_offset: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, output: &[u8]) {
+        self.end_offset += output.len() as u64;
+        let kept = &output[output.len().saturating_sub(self.capacity)..];
+        let overflow = (self.bytes.len() + kept.len()).saturating_sub(self.capacity);
+        self.bytes.drain(..overflow);
+        self.bytes.extend(kept);
+    }
+
+    pub(crate) fn start_offset(&self) -> u64 {
+        self.end_offset - self.bytes.len() as u64
+    }
+
+    pub(crate) fn end_offset(&self) -> u64 {
+        self.end_offset
+    }
+
+    /// Appends `len` bytes from `cursor` to `into`. The caller keeps them
+    /// within the ring.
+    fn copy(&self, cursor: u64, len: usize, into: &mut Vec<u8>) {
+        let from = usize::try_from(cursor - self.start_offset()).unwrap_or(usize::MAX);
+        let until = from + len;
+        let (front, back) = self.bytes.as_slices();
+        if from < front.len() {
+            into.extend_from_slice(&front[from..until.min(front.len())]);
+        }
+        if until > front.len() {
+            into.extend_from_slice(&back[from.saturating_sub(front.len())..until - front.len()]);
+        }
+    }
+}
+
+struct Output {
+    ring: RingBuffer,
+    exited: bool,
+}
+
+/// What a page's socket reads at its cursor.
+enum Reading {
+    /// A frame of output, its tag first.
+    Output(Vec<u8>),
+    /// The ring dropped output at the cursor.
+    Behind,
+    /// Nothing more up to the limit read to.
+    Idle { exited: bool },
+}
+
+/// Where a page resumes: replay from `from` up to `until`, then live output.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Resume {
+    pub from: u64,
+    pub until: u64,
+    /// The page's cursor is no longer in the ring, so it clears its screen.
+    pub truncated: bool,
+}
+
+#[derive(Serialize)]
+struct Resumed {
+    cursor: u64,
+    truncated: bool,
+}
+
+/// The output the reader thread writes and the sockets read, and the signal
+/// that wakes them.
+struct Shared {
+    output: Mutex<Output>,
+    changes: watch::Sender<()>,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            output: Mutex::new(Output {
+                ring: RingBuffer::new(RING_BYTES),
+                exited: false,
+            }),
+            changes: watch::Sender::new(()),
+        }
+    }
+
+    fn output(&self) -> MutexGuard<'_, Output> {
+        self.output.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn push(&self, output: &[u8]) {
+        self.output().ring.push(output);
+        self.changes.send_replace(());
+    }
+
+    fn finish(&self) {
+        self.output().exited = true;
+        self.changes.send_replace(());
+    }
+
+    fn exited(&self) -> bool {
+        self.output().exited
+    }
+
+    /// A cursor of `None` asks for output from now on. One outside the ring
+    /// replays what it holds.
+    fn resume(&self, cursor: Option<u64>) -> Resume {
+        let output = self.output();
+        let (start, end) = (output.ring.start_offset(), output.ring.end_offset());
+        match cursor {
+            None => Resume {
+                from: end,
+                until: end,
+                truncated: false,
+            },
+            Some(cursor) if (start..=end).contains(&cursor) => Resume {
+                from: cursor,
+                until: end,
+                truncated: false,
+            },
+            Some(_) => Resume {
+                from: start,
+                until: end,
+                truncated: true,
+            },
+        }
+    }
+
+    fn read(&self, cursor: u64, limit: u64) -> Reading {
+        let output = self.output();
+        let ring = &output.ring;
+        if cursor < ring.start_offset() {
+            return Reading::Behind;
+        }
+        let until = ring.end_offset().min(limit);
+        if cursor >= until {
+            return Reading::Idle {
+                exited: output.exited,
+            };
+        }
+        let len = usize::try_from(until - cursor).map_or(CHUNK_BYTES, |len| len.min(CHUNK_BYTES));
+        let mut frame = Vec::with_capacity(len + 1);
+        frame.push(OUTPUT_TAG);
+        ring.copy(cursor, len, &mut frame);
+        Reading::Output(frame)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct OpenRequest {
+    cwd: PathBuf,
+    command: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenRequest {
+    pub(crate) fn new(cwd: PathBuf, command: Option<String>) -> Self {
+        Self { cwd, command }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TerminalInfo {
+    pub id: TerminalId,
+    pub cwd: PathBuf,
+    pub command: Option<String>,
+    pub exited: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TerminalSize {
+    cols: u16,
+    rows: u16,
+}
+
+/// A shell on a pseudo terminal, in a session of its own, and the output it
+/// wrote.
+pub(crate) struct Terminal {
+    id: TerminalId,
+    cwd: PathBuf,
+    command: Option<String>,
+    shared: Arc<Shared>,
+    /// Taken on Windows once the shell exited, which closes the pseudo
+    /// console so the reader gets what is left.
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    /// Taken as the terminal closes, so the thread that writes its input
+    /// hears of no more.
+    input: Mutex<Option<mpsc::Sender<Bytes>>>,
+    process: Process,
+    /// Taken as the terminal closes, which ends the threads that read its
+    /// output and write its input: a process that left the terminal's
+    /// session may hold it open, and never read.
+    #[cfg(unix)]
+    workers: Mutex<Option<Workers>>,
+    closed: AtomicBool,
+}
+
+impl Terminal {
+    /// Starts `program` in `cwd` with the server's environment, a terminal
+    /// type of its own, and nothing that names the terminal the server runs
+    /// in.
+    fn start(
+        id: TerminalId,
+        cwd: PathBuf,
+        command: Option<String>,
+        mut program: CommandBuilder,
+        #[cfg(unix)] reaper: Sender<Shell>,
+        #[cfg(unix)] left_running: &'static AtomicUsize,
+    ) -> Result<Self, TerminalRefusal> {
+        let pair = native_pty_system()
+            .openpty(START_SIZE)
+            .map_err(TerminalRefusal::start)?;
+        #[cfg(unix)]
+        let (cancel, reader, writer) = watched(&*pair.master)?;
+        #[cfg(windows)]
+        let (reader, writer) = (
+            pair.master
+                .try_clone_reader()
+                .map_err(TerminalRefusal::start)?,
+            pair.master.take_writer().map_err(TerminalRefusal::start)?,
+        );
+        program.cwd(&cwd);
+        for_a_page(&mut program);
+        let shell = pair
+            .slave
+            .spawn_command(program)
+            .map_err(TerminalRefusal::start)?;
+        drop(pair.slave);
+        let shared = Arc::new(Shared::new());
+        let (input, inputs) = mpsc::channel(QUEUED_INPUT);
+        #[cfg(windows)]
+        let process = Process::of(shell.as_ref(), &shared);
+        #[cfg(unix)]
+        let process = Process::of(shell, reaper);
+        let terminal = Self {
+            id,
+            cwd,
+            command,
+            process,
+            shared: Arc::clone(&shared),
+            master: Arc::new(Mutex::new(Some(pair.master))),
+            input: Mutex::new(Some(input)),
+            #[cfg(unix)]
+            workers: Mutex::default(),
+            closed: AtomicBool::new(false),
+        };
+        #[cfg(unix)]
+        {
+            let output = spawn(OUTPUT_THREAD, left_running, move || {
+                read_output(&reader.master, || reader.ready(), &shared);
+            })?;
+            let input = spawn(INPUT_THREAD, left_running, move || {
+                write_input(&writer.master, || writer.ready(), inputs);
+            })?;
+            *lock(&terminal.workers) = Some(Workers {
+                cancel,
+                threads: [output, input],
+            });
+        }
+        #[cfg(windows)]
+        {
+            spawn(OUTPUT_THREAD, move || {
+                read_output(reader, || Ok(true), &shared)
+            })?;
+            spawn(INPUT_THREAD, move || {
+                write_input(writer, || Ok(true), inputs)
+            })?;
+            let mut shell = shell;
+            let console = Arc::clone(&terminal.master);
+            spawn(WAIT_THREAD, move || close_console(shell.wait(), &console))?;
+        }
+        tracing::info!(
+            terminal = id.0,
+            cwd = %terminal.cwd.display(),
+            "terminal started"
+        );
+        tracing::debug!(
+            terminal = id.0,
+            command = terminal.command.as_deref(),
+            "terminal command"
+        );
+        Ok(terminal)
+    }
+
+    fn info(&self) -> TerminalInfo {
+        TerminalInfo {
+            id: self.id,
+            cwd: self.cwd.clone(),
+            command: self.command.clone(),
+            exited: self.shared.exited(),
+        }
+    }
+
+    fn resize(&self, size: &TerminalSize) -> Result<(), TerminalRefusal> {
+        let valid = 1..=MAX_DIMENSION;
+        if !(valid.contains(&size.cols) && valid.contains(&size.rows)) {
+            return Err(TerminalRefusal::BadSize);
+        }
+        let master = lock(&self.master);
+        let Some(master) = master.as_ref() else {
+            return Ok(());
+        };
+        master
+            .resize(PtySize {
+                rows: size.rows,
+                cols: size.cols,
+                ..START_SIZE
+            })
+            .map_err(|error| TerminalRefusal::Resize(error.into()))
+    }
+}
+
+impl Drop for Terminal {
+    /// Kills what the terminal still runs when it goes without a close, as
+    /// when the server unwinds from a panic.
+    fn drop(&mut self) {
+        if !*self.closed.get_mut() {
+            close_all(&[&*self]);
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts a thread that counts in `left_running` while a close leaves it
+/// running.
+#[cfg(unix)]
+fn spawn(
+    name: &str,
+    left_running: &'static AtomicUsize,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<Worker, TerminalRefusal> {
+    let (ending, ended) = channel();
+    let fate = Arc::new(Fate {
+        state: AtomicU8::new(Fate::RUNS),
+        left_running,
+    });
+    let running = Running {
+        _ending: ending,
+        fate: Arc::clone(&fate),
+    };
+    let thread = thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _running = running;
+            run();
+        })
+        .map_err(TerminalRefusal::start)?;
+    Ok(Worker {
+        thread,
+        ended,
+        fate,
+    })
+}
+
+/// On Windows a terminal's threads end with its pseudo console, and none is
+/// waited for.
+#[cfg(windows)]
+fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> Result<(), TerminalRefusal> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(run)
+        .map(drop)
+        .map_err(TerminalRefusal::start)
+}
+
+/// A thread of the terminals', and the channel its end, a panic included,
+/// disconnects, so a close waits for it no longer than it means to.
+#[cfg(unix)]
+struct Worker {
+    thread: JoinHandle<()>,
+    ended: Receiver<()>,
+    fate: Arc<Fate>,
+}
+
+/// Whether a thread of the terminals' runs, was left running by a close, or
+/// ended, so its count of threads left running holds only those that run.
+#[cfg(unix)]
+struct Fate {
+    state: AtomicU8,
+    left_running: &'static AtomicUsize,
+}
+
+#[cfg(unix)]
+impl Fate {
+    const RUNS: u8 = 0;
+    const LEFT: u8 = 1;
+    const ENDED: u8 = 2;
+
+    /// Counts the thread as left running unless it ended, and says whether
+    /// it was. The count rises first, so the thread's end never takes it
+    /// below zero.
+    fn leave(&self) -> bool {
+        self.left_running.fetch_add(1, Ordering::AcqRel);
+        let left = self
+            .state
+            .compare_exchange(Self::RUNS, Self::LEFT, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if !left {
+            self.left_running.fetch_sub(1, Ordering::AcqRel);
+        }
+        left
+    }
+
+    fn end(&self) {
+        if self.state.swap(Self::ENDED, Ordering::AcqRel) == Self::LEFT {
+            self.left_running.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// What a thread of the terminals' holds while it runs: its end, a panic
+/// included, takes it out of the count of threads left running, then
+/// disconnects the channel a close waits on.
+#[cfg(unix)]
+struct Running {
+    _ending: Sender<()>,
+    fate: Arc<Fate>,
+}
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.fate.end();
+    }
+}
+
+#[cfg(unix)]
+impl Worker {
+    /// Joins the thread once it ends, or leaves it running once `deadline`
+    /// passed and says so. Says whether it ended.
+    fn join_by(self, deadline: Instant) -> bool {
+        let name = self.thread.thread().name().unwrap_or_default().to_owned();
+        let waited = self
+            .ended
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        if matches!(waited, Err(RecvTimeoutError::Timeout)) && self.fate.leave() {
+            tracing::warn!(
+                thread = name,
+                left_running = self.fate.left_running.load(Ordering::Acquire),
+                grace_ms = JOIN_GRACE.as_millis(),
+                "a terminal's thread did not end in time and is left running"
+            );
+            return false;
+        }
+        if self.thread.join().is_err() {
+            tracing::warn!(thread = name, "a terminal's thread panicked");
+        }
+        true
+    }
+}
+
+fn shell() -> OsString {
+    env::var_os(SHELL_VARIABLE)
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| FALLBACK_SHELL.into())
+}
+
+/// The user's login shell, or `command` run through their shell.
+fn program(command: Option<&str>) -> CommandBuilder {
+    let Some(command) = command else {
+        return CommandBuilder::new_default_prog();
+    };
+    let mut program = CommandBuilder::new(shell());
+    program.args([COMMAND_FLAG, command]);
+    program
+}
+
+/// Sets the terminal type a page draws, and drops what tells a program it
+/// runs in the terminal the server was started from, which a page is not.
+fn for_a_page(program: &mut CommandBuilder) {
+    let environment: Vec<(OsString, OsString)> = env::vars_os()
+        .map(|(name, _)| name)
+        .chain(program.iter_full_env_as_str().map(|(name, _)| name.into()))
+        .filter_map(|name| {
+            let value = program.get_env(&name)?.to_owned();
+            Some((name, value))
+        })
+        .collect();
+    for variable in host_pane_variables(&environment) {
+        program.env_remove(variable);
+    }
+    program.env(TERM_VARIABLE, TERM_VALUE);
+    program.env(COLORTERM_VARIABLE, COLORTERM_VALUE);
+}
+
+/// Copies the terminal's output into its ring until every process that
+/// holds the terminal open has exited, or `ready` says the terminal closed,
+/// then marks the terminal exited, so a page that hears of the exit has all
+/// of its output.
+fn read_output(
+    mut reader: impl Read,
+    mut ready: impl FnMut() -> io::Result<bool>,
+    shared: &Shared,
+) {
+    let mut chunk = vec![0; CHUNK_BYTES];
+    loop {
+        match ready() {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                tracing::debug!(%error, "a terminal's output could not be waited for");
+                break;
+            }
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => shared.push(&chunk[..read]),
+            Err(error) if retryable(&error) => {}
+            Err(_) => break,
+        }
+    }
+    shared.finish();
+}
+
+/// Whether a read or write of the terminal may succeed once tried again: a
+/// signal cut it short, or the non-blocking master had nothing, or no room,
+/// as when a process that left the session opened the terminal again.
+fn retryable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+    )
+}
+
+/// Writes each input to the terminal until it closes. A write the terminal
+/// has no room for waits on `ready`, which says once the terminal closed, so
+/// a process that never reads cannot hold the thread.
+fn write_input(
+    mut writer: impl Write,
+    mut ready: impl FnMut() -> io::Result<bool>,
+    mut inputs: mpsc::Receiver<Bytes>,
+) {
+    while let Some(input) = inputs.blocking_recv() {
+        let mut rest = &input[..];
+        while !rest.is_empty() {
+            let stopped = match writer.write(rest) {
+                Ok(0) => Some(io::Error::from(io::ErrorKind::WriteZero)),
+                Ok(written) => {
+                    rest = &rest[written..];
+                    None
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => match ready() {
+                    Ok(true) => None,
+                    Ok(false) => return,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+                    Err(error) => Some(error),
+                },
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+                Err(error) => Some(error),
+            };
+            if let Some(error) = stopped {
+                tracing::debug!(%error, "a terminal stopped taking input");
+                return;
+            }
+        }
+        if let Err(error) = writer.flush() {
+            tracing::debug!(%error, "a terminal stopped taking input");
+            return;
+        }
+    }
+}
+
+/// Which way a worker moves bytes through the terminal.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum Waits {
+    Readable,
+    Writable,
+}
+
+/// A worker's own non-blocking duplicate of the terminal's master, and what
+/// says the terminal closed, which it waits on together.
+#[cfg(unix)]
+struct Watched {
+    master: File,
+    #[cfg(not(target_os = "macos"))]
+    cancelled: PipeReader,
+    #[cfg(not(target_os = "macos"))]
+    waits: Waits,
+    /// A kqueue that holds both, the close as a user event: macOS's poll does
+    /// not wait on terminals, and select takes no descriptor past FD_SETSIZE.
+    #[cfg(target_os = "macos")]
+    queue: Arc<OwnedFd>,
+}
+
+/// Ends a terminal's workers when dropped. On Linux and other Unix systems by
+/// closing the pipe they wait on, which `pipe2` makes close-on-exec as it
+/// makes it. On macOS, whose pipes become close-on-exec only after they
+/// exist, so a shell started meanwhile would inherit one, by triggering the
+/// user event on each worker's kqueue, which no child inherits.
+#[cfg(all(unix, not(target_os = "macos")))]
+struct Cancel(#[expect(dead_code, reason = "closed when dropped")] PipeWriter);
+
+#[cfg(target_os = "macos")]
+struct Cancel([Arc<OwnedFd>; 2]);
+
+#[cfg(target_os = "macos")]
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        let trigger = libc::kevent {
+            ident: CANCEL_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        for queue in &self.0 {
+            // SAFETY: one change and no events, so the call does not wait.
+            let triggered = unsafe {
+                libc::kevent(
+                    queue.as_raw_fd(),
+                    &trigger,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if triggered < 0 {
+                tracing::warn!(
+                    error = %io::Error::last_os_error(),
+                    "a closed terminal's worker was not told it closed"
+                );
+            }
+        }
+    }
+}
+
+/// What the workers of a terminal with `master` wait on, and what ends them:
+/// the reader's, the writer's, and their cancel.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn watched(master: &dyn MasterPty) -> Result<(Cancel, Watched, Watched), TerminalRefusal> {
+    let (cancelled, cancel) = io::pipe().map_err(TerminalRefusal::start)?;
+    let also_cancelled = cancelled.try_clone().map_err(TerminalRefusal::start)?;
+    let reader = Watched::new(master, cancelled, Waits::Readable)?;
+    let writer = Watched::new(master, also_cancelled, Waits::Writable)?;
+    Ok((Cancel(cancel), reader, writer))
+}
+
+/// What the workers of a terminal with `master` wait on, and what ends them:
+/// the reader's, the writer's, and their cancel.
+#[cfg(target_os = "macos")]
+fn watched(master: &dyn MasterPty) -> Result<(Cancel, Watched, Watched), TerminalRefusal> {
+    let reader = Watched::new(master, Waits::Readable)?;
+    let writer = Watched::new(master, Waits::Writable)?;
+    let cancel = Cancel([Arc::clone(&reader.queue), Arc::clone(&writer.queue)]);
+    Ok((cancel, reader, writer))
+}
+
+#[cfg(unix)]
+impl Watched {
+    /// Refuses the terminal, before it starts anything, when the master
+    /// cannot be waited on.
+    fn new(
+        master: &dyn MasterPty,
+        #[cfg(not(target_os = "macos"))] cancelled: PipeReader,
+        waits: Waits,
+    ) -> Result<Self, TerminalRefusal> {
+        let fd = master
+            .as_raw_fd()
+            .ok_or_else(|| TerminalRefusal::start(NO_MASTER_FD))?;
+        // SAFETY: the master owns `fd` for as long as this borrow, which only
+        // duplicates it.
+        let master = unsafe { BorrowedFd::borrow_raw(fd) }
+            .try_clone_to_owned()
+            .map(File::from)
+            .map_err(TerminalRefusal::start)?;
+        set_nonblocking(&master).map_err(TerminalRefusal::start)?;
+        #[cfg(target_os = "macos")]
+        let queue = watch(&master, waits).map_err(TerminalRefusal::Unwatchable)?;
+        Ok(Self {
+            master,
+            #[cfg(not(target_os = "macos"))]
+            cancelled,
+            #[cfg(not(target_os = "macos"))]
+            waits,
+            #[cfg(target_os = "macos")]
+            queue: Arc::new(queue),
+        })
+    }
+
+    /// Waits until the master can be read or written, `false` once the
+    /// terminal closed.
+    #[cfg(not(target_os = "macos"))]
+    fn ready(&self) -> io::Result<bool> {
+        const NO_TIMEOUT: libc::c_int = -1;
+        let events = match self.waits {
+            Waits::Readable => libc::POLLIN,
+            Waits::Writable => libc::POLLOUT,
+        };
+        let mut polled = [
+            libc::pollfd {
+                fd: self.master.as_raw_fd(),
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.cancelled.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let count = libc::nfds_t::try_from(polled.len()).unwrap_or_default();
+        // SAFETY: `polled` holds `count` pollfd entries.
+        if unsafe { libc::poll(polled.as_mut_ptr(), count, NO_TIMEOUT) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let [_, cancel] = polled;
+        Ok(cancel.revents == 0)
+    }
+
+    /// Waits until the master can be read or written, `false` once the
+    /// terminal closed.
+    #[cfg(target_os = "macos")]
+    fn ready(&self) -> io::Result<bool> {
+        // SAFETY: kevent is plain integers and a pointer, for which zero and
+        // null are valid.
+        let mut events: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+        let room = libc::c_int::try_from(events.len()).unwrap_or_default();
+        // SAFETY: `events` holds `room` kevents, there are no changes, and a
+        // null timeout waits without end.
+        let ready = unsafe {
+            libc::kevent(
+                self.queue.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                room,
+                std::ptr::null(),
+            )
+        };
+        let ready = usize::try_from(ready).map_err(|_| io::Error::last_os_error())?;
+        Ok(!events[..ready]
+            .iter()
+            .any(|event| event.filter == libc::EVFILT_USER))
+    }
+}
+
+#[cfg(unix)]
+fn set_nonblocking(file: &File) -> io::Result<()> {
+    // SAFETY: F_GETFL only reads the descriptor's status flags.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFL only sets the descriptor's status flags.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A kqueue that reports the master readable or writable, and the terminal
+/// closed once [`Cancel`] triggers its user event, which stays triggered.
+/// Old macOS releases refuse a pseudo terminal here.
+#[cfg(target_os = "macos")]
+fn watch(master: &File, waits: Waits) -> io::Result<OwnedFd> {
+    // SAFETY: kqueue only creates a descriptor.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `queue` is a fresh descriptor nothing else owns.
+    let queue = unsafe { OwnedFd::from_raw_fd(queue) };
+    let filter = match waits {
+        Waits::Readable => libc::EVFILT_READ,
+        Waits::Writable => libc::EVFILT_WRITE,
+    };
+    let change = |ident: libc::uintptr_t, filter: i16| libc::kevent {
+        ident,
+        filter,
+        flags: libc::EV_ADD | libc::EV_RECEIPT,
+        fflags: 0,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    let changes = [
+        change(
+            libc::uintptr_t::try_from(master.as_raw_fd()).unwrap_or_default(),
+            filter,
+        ),
+        change(CANCEL_IDENT, libc::EVFILT_USER),
+    ];
+    // SAFETY: kevent is plain integers and a pointer, for which zero and
+    // null are valid.
+    let mut receipts: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
+    let count = libc::c_int::try_from(changes.len()).unwrap_or_default();
+    // SAFETY: both arrays hold `count` kevents, and EV_RECEIPT answers each
+    // change at once, so no timeout is needed.
+    let received = unsafe {
+        libc::kevent(
+            queue.as_raw_fd(),
+            changes.as_ptr(),
+            count,
+            receipts.as_mut_ptr(),
+            count,
+            std::ptr::null(),
+        )
+    };
+    let received = usize::try_from(received).map_err(|_| io::Error::last_os_error())?;
+    if let Some(refused) = receipts[..received]
+        .iter()
+        .find(|receipt| receipt.flags & libc::EV_ERROR != 0 && receipt.data != 0)
+    {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(refused.data).unwrap_or(libc::EINVAL),
+        ));
+    }
+    Ok(queue)
+}
+
+/// The threads that read a terminal's output and write its input, and what
+/// ends them.
+#[cfg(unix)]
+struct Workers {
+    cancel: Cancel,
+    threads: [Worker; 2],
+}
+
+#[cfg(unix)]
+impl Workers {
+    /// Says how many threads it left running.
+    fn end(self, deadline: Instant) -> usize {
+        drop(self.cancel);
+        self.threads
+            .into_iter()
+            .map(|thread| usize::from(!thread.join_by(deadline)))
+            .sum()
+    }
+}
+
+/// Closes the pseudo console once the shell exited. Windows keeps a pseudo
+/// console's output open until it is closed, and closing it hands the reader
+/// what is left, then the end.
+#[cfg(any(windows, test))]
+fn close_console<T>(waited: io::Result<ExitStatus>, console: &Mutex<Option<T>>) {
+    if let Err(error) = waited {
+        tracing::debug!(%error, "a terminal's shell could not be waited for");
+    }
+    drop(lock(console).take());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Signal {
+    Hangup,
+    Kill,
+}
+
+/// What closing a terminal needs of the processes it started, so a test can
+/// stand in for them.
+trait Processes {
+    /// Sends `signal` to each process still running, or nothing for `None`,
+    /// and says how many run.
+    fn signal(&self, signal: Option<Signal>) -> usize;
+    /// Collects the shell's exit, which frees its process id for another
+    /// process, so it comes only after the last signal, from the reaper for
+    /// a shell that still runs.
+    fn reap(&self);
+}
+
+#[derive(Debug, PartialEq)]
+struct Stopped {
+    killed: usize,
+    survived: usize,
+}
+
+/// Hangs up on every process, kills those still running after
+/// [`KILL_GRACE`] and again on every poll for as long again, as a process
+/// may start another between two kills, then reaps the shells.
+fn stop(processes: &[&dyn Processes]) -> Stopped {
+    let mut running: Vec<&dyn Processes> = processes
+        .iter()
+        .copied()
+        .filter(|processes| processes.signal(Some(Signal::Hangup)) > 0)
+        .collect();
+    wait_for_exit(&mut running, None);
+    let killed = running.len();
+    wait_for_exit(&mut running, Some(Signal::Kill));
+    let survived = running.iter().map(|processes| processes.signal(None)).sum();
+    for processes in processes {
+        processes.reap();
+    }
+    Stopped { killed, survived }
+}
+
+/// Sends `signal` on every poll until nothing runs or [`KILL_GRACE`] passed.
+fn wait_for_exit(running: &mut Vec<&dyn Processes>, signal: Option<Signal>) {
+    let deadline = Instant::now() + KILL_GRACE;
+    loop {
+        running.retain(|processes| processes.signal(signal) > 0);
+        if running.is_empty() || Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(EXIT_POLL);
+    }
+}
+
+/// The processes a terminal started: every process in the shell's session,
+/// whichever process group it is in. A process that starts a session of its
+/// own leaves the terminal's. The shell stays unreaped until the terminal
+/// closes, so its process id, which names the session, is not reused.
+#[cfg(unix)]
+struct Process {
+    session: libc::pid_t,
+    /// Taken as the shell is reaped, with the way to the reaper, which ends
+    /// once no terminal holds one.
+    shell: Mutex<Option<(Shell, Sender<Shell>)>>,
+}
+
+#[cfg(unix)]
+impl Process {
+    fn of(shell: Shell, reaper: Sender<Shell>) -> Self {
+        Self {
+            session: shell
+                .process_id()
+                .and_then(|pid| libc::pid_t::try_from(pid).ok())
+                .unwrap_or_default(),
+            shell: Mutex::new(Some((shell, reaper))),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Processes for Process {
+    fn signal(&self, signal: Option<Signal>) -> usize {
+        signal_session(&SystemTable, self.session, signal)
+    }
+
+    /// Reaps a shell that exited at once, and hands one that did not, or
+    /// could not be waited for, to the reaper.
+    fn reap(&self) {
+        let Some((mut shell, reaper)) = lock(&self.shell).take() else {
+            return;
+        };
+        match shell.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => tracing::warn!(
+                session = self.session,
+                "a terminal's shell outlived its kill; the reaper waits for it"
+            ),
+            Err(error) => tracing::debug!(
+                session = self.session,
+                %error,
+                "a terminal's shell could not be waited for; the reaper tries again"
+            ),
+        }
+        if reaper.send(shell).is_err() {
+            tracing::warn!(
+                session = self.session,
+                "no reaper took a terminal's shell, which stays unreaped"
+            );
+        }
+    }
+}
+
+/// The one thread that collects the exit of every shell that outlived its
+/// terminal's close, so its process id is freed without a thread per shell.
+/// The server starts it with its terminals, and none starts without it.
+#[cfg(unix)]
+struct Reaper {
+    /// Taken as the reaper ends.
+    shells: Mutex<Option<Sender<Shell>>>,
+    worker: Mutex<Option<Worker>>,
+}
+
+#[cfg(unix)]
+impl Default for Reaper {
+    fn default() -> Self {
+        let (shells, adopted) = channel();
+        let worker = spawn(REAPER_THREAD, &LEFT_RUNNING, move || reap_shells(&adopted))
+            .inspect_err(|error| tracing::error!(%error, "no thread to reap terminals' shells"))
+            .ok();
+        Self {
+            shells: Mutex::new(worker.is_some().then_some(shells)),
+            worker: Mutex::new(worker),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Reaper {
+    /// The way a terminal hands the reaper its shell, unless the reaper is
+    /// gone.
+    fn adopter(&self) -> Result<Sender<Shell>, TerminalRefusal> {
+        let running = lock(&self.worker)
+            .as_ref()
+            .is_some_and(|worker| matches!(worker.ended.try_recv(), Err(TryRecvError::Empty)));
+        lock(&self.shells)
+            .clone()
+            .filter(|_| running)
+            .ok_or(TerminalRefusal::NoReaper)
+    }
+
+    /// Ends the reaper once it reaped the shells it holds, or leaves it
+    /// running once `deadline` passed.
+    fn end(&self, deadline: Instant) {
+        drop(lock(&self.shells).take());
+        if let Some(worker) = lock(&self.worker).take() {
+            worker.join_by(deadline);
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        self.end(Instant::now() + JOIN_GRACE);
+    }
+}
+
+/// Asks each shell it holds whether it exited, every [`REAP_POLL`], until
+/// it holds none and no terminal can hand it another.
+#[cfg(unix)]
+fn reap_shells(adopted: &Receiver<Shell>) {
+    let mut waiting: Vec<Shell> = Vec::new();
+    loop {
+        let next = if waiting.is_empty() {
+            adopted.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            adopted.recv_timeout(REAP_POLL)
+        };
+        match next {
+            Ok(shell) => waiting.push(shell),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) if waiting.is_empty() => return,
+            Err(RecvTimeoutError::Disconnected) => thread::sleep(REAP_POLL),
+        }
+        waiting.retain_mut(|shell| unreaped(shell.try_wait()));
+    }
+}
+
+/// Whether a shell the reaper asked is still to be reaped: it runs, or a
+/// signal cut the wait short. One the server cannot wait for at all is no
+/// child of the server's any more, and nothing is left to reap.
+#[cfg(unix)]
+fn unreaped(waited: io::Result<Option<ExitStatus>>) -> bool {
+    match waited {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => true,
+        Err(error) => {
+            tracing::warn!(%error, "a terminal's shell could not be waited for");
+            false
+        }
+    }
+}
+
+/// The processes on this machine as closing a terminal sees them, so a test
+/// can stand in a table of its own.
+#[cfg(unix)]
+trait ProcessTable {
+    /// The processes in `session` that have not exited, or why they could
+    /// not be listed.
+    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>>;
+    /// The session `pid` is in now, or `None` once it is gone.
+    fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t>;
+    fn send(&self, pid: libc::pid_t, signal: Signal);
+}
+
+/// Sends `signal` to every member of `session`, each only once it is still
+/// in the session, as one that exited since the table was read may have left
+/// its process id to another process. Says how many members it found. A
+/// table that could not be listed counts as one process still running, as
+/// nothing says the session is empty, and only the shell, which names the
+/// session, gets the signal.
+#[cfg(unix)]
+fn signal_session(
+    table: &impl ProcessTable,
+    session: libc::pid_t,
+    signal: Option<Signal>,
+) -> usize {
+    static UNLISTED: Once = Once::new();
+    if session <= 0 {
+        return 0;
+    }
+    let signal_each = |members: Vec<libc::pid_t>| {
+        members
+            .into_iter()
+            .filter(|pid| table.session_of(*pid) == Some(session))
+            .inspect(|pid| {
+                if let Some(signal) = signal {
+                    table.send(*pid, signal);
+                }
+            })
+            .count()
+    };
+    match table.members(session) {
+        Ok(members) => signal_each(members),
+        Err(error) => {
+            UNLISTED.call_once(|| {
+                tracing::warn!(%error, "could not list processes; closing a terminal signals only its shell");
+            });
+            signal_each(vec![session]).max(1)
+        }
+    }
+}
+
+#[cfg(unix)]
+struct SystemTable;
+
+#[cfg(unix)]
+impl ProcessTable for SystemTable {
+    /// Every process whose `/proc` stat names `session` and that still runs
+    /// a thread, and every process whose stat could not be read but whose
+    /// session is `session`, so none goes unsignalled.
+    #[cfg(target_os = "linux")]
+    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+        Ok(std::fs::read_dir(PROC)?
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let pid = entry.file_name().to_str()?.parse::<libc::pid_t>().ok()?;
+                let stat = std::fs::read(entry.path().join(STAT)).ok();
+                let stat = stat.as_deref().and_then(parse_stat);
+                in_session(
+                    stat,
+                    session,
+                    || self.session_of(pid),
+                    || threads_run(&entry.path()),
+                )
+                .then_some(pid)
+            })
+            .collect())
+    }
+
+    /// Every process libproc lists whose session is `session` and that is no
+    /// zombie.
+    #[cfg(target_os = "macos")]
+    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+        /// Room for processes that start between counting and listing.
+        const MORE_PROCESSES: usize = 64;
+        // SAFETY: a null buffer asks only for the number of processes.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+        let mut pids: Vec<libc::pid_t> = vec![0; count + MORE_PROCESSES];
+        let bytes = libc::c_int::try_from(pids.len() * size_of::<libc::pid_t>())
+            .unwrap_or(libc::c_int::MAX);
+        // SAFETY: the buffer holds `bytes` bytes of process ids.
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        pids.truncate(usize::try_from(listed).map_err(|_| io::Error::last_os_error())?);
+        pids.retain(|pid| self.session_of(*pid) == Some(session) && !zombie(*pid));
+        Ok(pids)
+    }
+
+    /// Every process `ps` lists whose session is `session` and that is no
+    /// zombie: other Unix systems share no call that lists processes.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn members(&self, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+        const PS_ARGS: [&str; 7] = ["-A", "-o", "pid=", "-o", "sid=", "-o", "stat="];
+        ps_members(
+            &std::process::Command::new(PS).args(PS_ARGS).output()?,
+            session,
+        )
+    }
+
+    fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t> {
+        // SAFETY: getsid only reads a process's session id.
+        let session = unsafe { libc::getsid(pid) };
+        (session >= 0).then_some(session)
+    }
+
+    fn send(&self, pid: libc::pid_t, signal: Signal) {
+        let raw = match signal {
+            Signal::Hangup => libc::SIGHUP,
+            Signal::Kill => libc::SIGKILL,
+        };
+        // SAFETY: kill only sends a signal; a process that already exited
+        // makes it fail with ESRCH.
+        unsafe { libc::kill(pid, raw) };
+    }
+}
+
+/// What closing a terminal reads of a `/proc/<pid>/stat`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[derive(Debug, PartialEq)]
+struct Stat {
+    session: libc::pid_t,
+    zombie: bool,
+    /// `None` where the stat ends before it.
+    threads: Option<u32>,
+}
+
+/// The fields after the command name, which is in parentheses and may hold
+/// any bytes, `)` and newlines among them, so they start after the last `)`.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn parse_stat(stat: &[u8]) -> Option<Stat> {
+    const ZOMBIE: &str = "Z";
+    /// Between the state and the session: the parent and the process group.
+    const FIELDS_BEFORE_SESSION: usize = 2;
+    /// Between the session and the thread count: the terminal and its
+    /// group, the flags, four fault counts, four times, the priority and
+    /// the nice value.
+    const FIELDS_BEFORE_THREADS: usize = 13;
+    let name_end = stat.iter().rposition(|byte| *byte == b')')?;
+    let mut fields = std::str::from_utf8(&stat[name_end + 1..])
+        .ok()?
+        .split_ascii_whitespace();
+    let state = fields.next()?;
+    let session = fields.nth(FIELDS_BEFORE_SESSION)?.parse().ok()?;
+    Some(Stat {
+        session,
+        zombie: state == ZOMBIE,
+        threads: fields
+            .nth(FIELDS_BEFORE_THREADS)
+            .and_then(|threads| threads.parse().ok()),
+    })
+}
+
+/// Whether a process whose stat reads `stat` runs in `session`. One whose
+/// stat could not be read or parsed counts by `session_of`, so no process
+/// goes unsignalled for a stat that is not as expected. A zombie counts while
+/// its stat counts more threads than one, or names none, or `threads_run`, as
+/// a first thread that exited leaves its process a zombie whose other threads
+/// still run.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn in_session(
+    stat: Option<Stat>,
+    session: libc::pid_t,
+    session_of: impl FnOnce() -> Option<libc::pid_t>,
+    threads_run: impl FnOnce() -> bool,
+) -> bool {
+    match stat {
+        Some(stat) => {
+            stat.session == session
+                && (!stat.zombie || stat.threads.is_none_or(|threads| threads > 1) || threads_run())
+        }
+        None => session_of() == Some(session),
+    }
+}
+
+/// Whether a thread of the process at `/proc/<pid>` is no zombie. A thread
+/// list or a thread's stat that cannot be read, or a stat not as expected,
+/// counts as running: Linux may hide the list once the first thread ended.
+#[cfg(target_os = "linux")]
+fn threads_run(process: &std::path::Path) -> bool {
+    let Ok(threads) = std::fs::read_dir(process.join(TASKS)) else {
+        return true;
+    };
+    threads.into_iter().any(|thread| {
+        thread
+            .and_then(|thread| std::fs::read(thread.path().join(STAT)))
+            .map_or(true, |stat| {
+                parse_stat(&stat).is_none_or(|stat| !stat.zombie)
+            })
+    })
+}
+
+/// The members of `session` in what `ps` listed, or why it failed: a `ps`
+/// that exited with an error may have listed only some processes.
+#[cfg(all(unix, any(test, not(any(target_os = "linux", target_os = "macos")))))]
+fn ps_members(listed: &std::process::Output, session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+    const ZOMBIE: char = 'Z';
+    if !listed.status.success() {
+        return Err(io::Error::other(format!(
+            "{PS} exited with {}: {}",
+            listed.status,
+            String::from_utf8_lossy(&listed.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?.parse::<libc::pid_t>().ok()?;
+            let in_session = fields.next()?.parse::<libc::pid_t>().ok()? == session;
+            let zombie = fields.next()?.starts_with(ZOMBIE);
+            (in_session && !zombie).then_some(pid)
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn zombie(pid: libc::pid_t) -> bool {
+    // SAFETY: proc_bsdshortinfo is plain integers, for which zero is valid.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(size_of::<libc::proc_bsdshortinfo>()).unwrap_or_default();
+    // SAFETY: the buffer is one proc_bsdshortinfo of `size` bytes.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDT_SHORTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    read != size || info.pbsi_status == libc::SZOMB
+}
+
+/// On Windows the shell is killed, and closing its pseudo console ends the
+/// console programs attached to it. A program that detached runs on.
+#[cfg(windows)]
+struct Process {
+    killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    shared: Arc<Shared>,
+}
+
+#[cfg(windows)]
+impl Process {
+    fn of(shell: &(dyn Child + Send + Sync), shared: &Arc<Shared>) -> Self {
+        Self {
+            killer: Mutex::new(shell.clone_killer()),
+            shared: Arc::clone(shared),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Processes for Process {
+    fn signal(&self, signal: Option<Signal>) -> usize {
+        let running = !self.shared.exited();
+        if running
+            && signal.is_some()
+            && let Err(error) = lock(&self.killer).kill()
+        {
+            tracing::debug!(%error, "a terminal's shell could not be killed");
+        }
+        usize::from(running)
+    }
+
+    /// The thread that waits for the shell reaps it.
+    fn reap(&self) {}
+}
+
+/// Closes every terminal and warns of any process that outlived its kill.
+/// Waits for the terminals' threads no longer than [`JOIN_GRACE`], and says
+/// how many it left running.
+fn close_all(terminals: &[&Terminal]) -> usize {
+    let started = Instant::now();
+    let processes: Vec<&dyn Processes> = terminals
+        .iter()
+        .map(|terminal| &terminal.process as &dyn Processes)
+        .collect();
+    let Stopped { killed, survived } = stop(&processes);
+    #[cfg(unix)]
+    let deadline = Instant::now() + JOIN_GRACE;
+    let left_running: usize = terminals
+        .iter()
+        .map(|terminal| {
+            terminal.closed.store(true, Ordering::Relaxed);
+            drop(lock(&terminal.input).take());
+            #[cfg(unix)]
+            if let Some(workers) = lock(&terminal.workers).take() {
+                return workers.end(deadline);
+            }
+            0
+        })
+        .sum();
+    if survived > 0 {
+        tracing::warn!(survived, "processes a terminal started outlived their kill");
+    }
+    tracing::info!(
+        terminals = terminals.len(),
+        killed,
+        survived,
+        left_running,
+        elapsed_ms = started.elapsed().as_millis(),
+        "terminals closed"
+    );
+    left_running
+}
+
+/// The server's terminals, which its stop closes, the reaper of their
+/// shells, which ends after them, and the count of their threads that closes
+/// left running.
+#[cfg_attr(windows, derive(Default))]
+pub(crate) struct Terminals {
+    open: Mutex<Open>,
+    last_id: AtomicU64,
+    #[cfg(unix)]
+    reaper: Reaper,
+    #[cfg(unix)]
+    left_running: &'static AtomicUsize,
+    /// Runs once a start took what it needs, before it holds a place.
+    #[cfg(test)]
+    reserving: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Runs once a start holds its place, before the terminal starts.
+    #[cfg(test)]
+    reserved: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
+#[cfg(unix)]
+impl Default for Terminals {
+    fn default() -> Self {
+        Self {
+            open: Mutex::default(),
+            last_id: AtomicU64::default(),
+            reaper: Reaper::default(),
+            left_running: &LEFT_RUNNING,
+            #[cfg(test)]
+            reserving: None,
+            #[cfg(test)]
+            reserved: None,
+        }
+    }
+}
+
+/// The places under the limit, the worktrees being removed that no terminal
+/// starts in, and whether the server's stop closed them all for good.
+#[derive(Default)]
+struct Open {
+    places: HashMap<TerminalId, Place>,
+    claims: Vec<Claimed>,
+    last_claim: u64,
+    closed: bool,
+}
+
+/// Where a terminal started, which holds a worktree it is in, and the
+/// terminal, `None` while it is starting.
+struct Place {
+    working: Working,
+    terminal: Option<Arc<Terminal>>,
+}
+
+/// A worktree being removed, as claimed and with each symlink resolved.
+struct Claimed {
+    id: u64,
+    roots: [PathBuf; 2],
+}
+
+/// A place held under the limit for a terminal starting, freed as it drops
+/// unless the terminal started in it, so a start that fails or panics
+/// holds no place and no worktree.
+#[must_use]
+struct Reservation<'a> {
+    terminals: &'a Terminals,
+    id: TerminalId,
+}
+
+/// Terminals refusing to start inside a worktree, until dropped.
+#[must_use]
+pub(crate) struct TerminalClaim<'a> {
+    terminals: &'a Terminals,
+    id: u64,
+}
+
+/// Why the terminals did not claim a worktree.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unclaimed {
+    /// This many terminals started inside it, or are starting there.
+    Open(usize),
+    /// The server's stop closed the terminals.
+    Stopping,
+}
+
+impl Terminals {
+    fn open(&self) -> MutexGuard<'_, Open> {
+        lock(&self.open)
+    }
+
+    /// Has no terminal start inside the worktree at `root` until the claim
+    /// drops, unless one started or is starting there, counted where its
+    /// directory is written or leads, as a removal counts a session.
+    pub(crate) fn claim(&self, root: &FsPath) -> Result<TerminalClaim<'_>, Unclaimed> {
+        let mut claimed = Claimed {
+            id: 0,
+            roots: [root.to_path_buf(), judged(root)],
+        };
+        let mut open = self.open();
+        if open.closed {
+            return Err(Unclaimed::Stopping);
+        }
+        let inside = open
+            .places
+            .values()
+            .filter(|place| claimed.holds(&place.working))
+            .count();
+        if inside > 0 {
+            return Err(Unclaimed::Open(inside));
+        }
+        open.last_claim += 1;
+        let id = open.last_claim;
+        claimed.id = id;
+        open.claims.push(claimed);
+        Ok(TerminalClaim {
+            terminals: self,
+            id,
+        })
+    }
+
+    /// Takes a place under the limit, then starts the terminal without
+    /// holding the others, so a slow start keeps no request waiting. Its
+    /// directory is looked for once it holds its place, so a worktree removed
+    /// before then is gone, and one whose removal comes after is refused.
+    pub(crate) fn start(&self, request: OpenRequest) -> Result<TerminalInfo, TerminalRefusal> {
+        let OpenRequest { cwd, command } = request;
+        if !cwd.is_absolute() {
+            return Err(TerminalRefusal::RelativeCwd(cwd));
+        }
+        let working = Working::new(&cwd);
+        #[cfg(unix)]
+        let reaper = self.reaper.adopter().map_err(|refusal| {
+            if self.open().closed {
+                TerminalRefusal::Stopping
+            } else {
+                refusal
+            }
+        })?;
+        #[cfg(test)]
+        if let Some(reserving) = &self.reserving {
+            reserving();
+        }
+        let reservation = self.reserve(working)?;
+        #[cfg(test)]
+        if let Some(reserved) = &self.reserved {
+            reserved();
+        }
+        if !cwd.is_dir() {
+            return reservation.settle(Err(TerminalRefusal::NoDirectory(cwd)));
+        }
+        let program = program(command.as_deref());
+        let started = Terminal::start(
+            reservation.id,
+            cwd,
+            command,
+            program,
+            #[cfg(unix)]
+            reaper,
+            #[cfg(unix)]
+            self.left_running,
+        );
+        reservation.settle(started)
+    }
+
+    /// Holds a place under the limit for a terminal that starts in
+    /// `working`, unless too many threads of closed terminals still run.
+    fn reserve(&self, working: Working) -> Result<Reservation<'_>, TerminalRefusal> {
+        #[cfg(unix)]
+        {
+            let left_running = self.left_running.load(Ordering::Acquire);
+            if left_running >= REFUSE_FROM_LEFT_RUNNING {
+                tracing::warn!(
+                    left_running,
+                    refuse_from = REFUSE_FROM_LEFT_RUNNING,
+                    "refused a terminal while closed terminals' threads run"
+                );
+                return Err(TerminalRefusal::LeftRunning);
+            }
+        }
+        let mut open = self.open();
+        if open.closed {
+            return Err(TerminalRefusal::Stopping);
+        }
+        if let Some(claimed) = open.claims.iter().find(|claimed| claimed.holds(&working)) {
+            return Err(TerminalRefusal::BeingRemoved(claimed.roots[0].clone()));
+        }
+        if open.places.len() >= MAX_TERMINALS {
+            tracing::warn!(max = MAX_TERMINALS, "refused a terminal beyond the limit");
+            return Err(TerminalRefusal::TooMany);
+        }
+        let id = TerminalId(self.last_id.fetch_add(1, Ordering::Relaxed) + 1);
+        open.places.insert(
+            id,
+            Place {
+                working,
+                terminal: None,
+            },
+        );
+        Ok(Reservation {
+            terminals: self,
+            id,
+        })
+    }
+
+    fn get(&self, id: TerminalId) -> Result<Arc<Terminal>, TerminalRefusal> {
+        self.open()
+            .places
+            .get(&id)
+            .and_then(|place| place.terminal.clone())
+            .ok_or(TerminalRefusal::Unknown(id))
+    }
+
+    pub(crate) fn list(&self) -> Vec<TerminalInfo> {
+        let mut listed: Vec<TerminalInfo> = self
+            .open()
+            .places
+            .values()
+            .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
+            .collect();
+        listed.sort_by_key(|info| info.id.0);
+        listed
+    }
+
+    /// Closes a terminal that started. One still starting keeps its place
+    /// under the limit, and is refused as still starting.
+    pub(crate) fn close(&self, id: TerminalId) -> Result<(), TerminalRefusal> {
+        let terminal = match self.open().places.entry(id) {
+            Entry::Occupied(place) if place.get().terminal.is_some() => place.remove().terminal,
+            Entry::Occupied(_) => return Err(TerminalRefusal::Starting(id)),
+            Entry::Vacant(_) => None,
+        }
+        .ok_or(TerminalRefusal::Unknown(id))?;
+        close_all(&[&terminal]);
+        Ok(())
+    }
+
+    /// Closes every terminal, as the server stops, and starts none from
+    /// then on, then ends the reaper once it reaped what it holds. One still
+    /// starting is closed as its start ends.
+    pub(crate) fn close_every(&self) {
+        let closing: Vec<Arc<Terminal>> = {
+            let mut open = self.open();
+            open.closed = true;
+            open.places
+                .drain()
+                .filter_map(|(_, place)| place.terminal)
+                .collect()
+        };
+        if !closing.is_empty() {
+            close_all(&closing.iter().map(Arc::as_ref).collect::<Vec<_>>());
+        }
+        #[cfg(unix)]
+        self.reaper.end(Instant::now() + JOIN_GRACE);
+    }
+}
+
+impl Claimed {
+    fn holds(&self, working: &Working) -> bool {
+        working
+            .below(&self.roots.each_ref().map(PathBuf::as_path))
+            .is_some()
+    }
+}
+
+impl Reservation<'_> {
+    /// Puts a terminal that started in the place, which then stays as the
+    /// reservation drops. One whose place went with the server's stop is
+    /// closed as it drops.
+    fn settle(
+        self,
+        started: Result<Terminal, TerminalRefusal>,
+    ) -> Result<TerminalInfo, TerminalRefusal> {
+        let terminal = Arc::new(started?);
+        let info = terminal.info();
+        let mut open = self.terminals.open();
+        let place = open
+            .places
+            .get_mut(&self.id)
+            .ok_or(TerminalRefusal::Unknown(self.id))?;
+        place.terminal = Some(terminal);
+        Ok(info)
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut open = self.terminals.open();
+        if let Entry::Occupied(place) = open.places.entry(self.id)
+            && place.get().terminal.is_none()
+        {
+            place.remove();
+        }
+    }
+}
+
+impl Drop for TerminalClaim<'_> {
+    fn drop(&mut self) {
+        self.terminals
+            .open()
+            .claims
+            .retain(|claimed| claimed.id != self.id);
+    }
+}
+
+pub(crate) async fn open(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<OpenRequest>,
+) -> Result<(StatusCode, Json<TerminalInfo>), TerminalRefusal> {
+    let terminals = Arc::clone(&state.terminals);
+    let info = task::spawn_blocking(move || terminals.start(request)).await??;
+    Ok((StatusCode::CREATED, Json(info)))
+}
+
+pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<Vec<TerminalInfo>> {
+    Json(state.terminals.list())
+}
+
+pub(crate) async fn resize(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<TerminalId>,
+    Json(size): Json<TerminalSize>,
+) -> Result<StatusCode, TerminalRefusal> {
+    state.terminals.get(id)?.resize(&size)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn close(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<TerminalId>,
+) -> Result<StatusCode, TerminalRefusal> {
+    let terminals = Arc::clone(&state.terminals);
+    task::spawn_blocking(move || terminals.close(id)).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(crate) async fn ticket(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<TerminalId>,
+) -> Response {
+    if let Err(refusal) = state.terminals.get(id) {
+        return refusal.into_response();
+    }
+    match state.auth.mint_terminal_ticket(id, Instant::now()) {
+        Ok(ticket) => Json(TicketReply { ticket }).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "no terminal ticket");
+            (StatusCode::INTERNAL_SERVER_ERROR, NO_TICKET).into_response()
+        }
+    }
+}
+
+/// `-1`, or no cursor, asks for output from now on.
+fn parse_cursor(query: Option<&str>) -> Result<Option<u64>, TerminalRefusal> {
+    let cursor = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+        .find(|(field, _)| field == CURSOR_FIELD)
+        .map(|(_, value)| value.parse::<i64>().map_err(|_| TerminalRefusal::BadCursor))
+        .transpose()?;
+    match cursor {
+        None | Some(END_CURSOR) => Ok(None),
+        Some(cursor) => u64::try_from(cursor)
+            .map(Some)
+            .map_err(|_| TerminalRefusal::BadCursor),
+    }
+}
+
+/// Upgrades a request with a fresh ticket for terminal `id`, then streams
+/// its output from the cursor and takes the page's input.
+pub(crate) async fn connect(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<TerminalId>,
+    RawQuery(query): RawQuery,
+    mut request: Request,
+) -> Response {
+    let cursor = match parse_cursor(query.as_deref()) {
+        Ok(cursor) => cursor,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let accepted = match accept(&mut request, &TERMINAL_HANDSHAKE, |ticket| {
+        state
+            .auth
+            .redeem_terminal_ticket(ticket, id, Instant::now())
+    }) {
+        Ok(accepted) => accepted,
+        Err(refusal) => return *refusal,
+    };
+    let terminal = match state.terminals.get(id) {
+        Ok(terminal) => terminal,
+        Err(refusal) => return refusal.into_response(),
+    };
+    let Some(slot) = state.sockets.slot() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
+    };
+    let limits = state.sockets.limits();
+    let stop = state.sockets.stop();
+    tokio::spawn(async move {
+        match accepted.upgrading.await {
+            Ok(upgraded) => {
+                let socket = WebSocketStream::from_raw_socket(
+                    TokioIo::new(upgraded),
+                    Role::Server,
+                    Some(config()),
+                )
+                .await;
+                bridge(socket, &terminal, cursor, &limits, stop).await;
+            }
+            Err(error) => tracing::debug!(%error, "a terminal upgrade did not finish"),
+        }
+        drop(slot);
+    });
+    accepted.response
+}
+
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .max_message_size(Some(MAX_INPUT_BYTES))
+        .max_frame_size(Some(MAX_INPUT_BYTES))
+}
+
+/// Sends the output from `cursor`, then a control frame with where live
+/// output starts, then live output, while the page's input goes to the
+/// terminal. Either side ending ends both.
+async fn bridge<S: SocketRead + SocketWrite + Unpin>(
+    socket: WebSocketStream<S>,
+    terminal: &Terminal,
+    cursor: Option<u64>,
+    limits: &SocketLimits,
+    stop: CancellationToken,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let ended = stop.child_token();
+    let (sent, heard) = tokio::join!(
+        async {
+            let close = pump(&mut sink, &terminal.shared, cursor, limits, &ended).await;
+            ended.cancel();
+            close
+        },
+        async {
+            let close = listen(&mut stream, terminal, limits, &ended).await;
+            ended.cancel();
+            close
+        },
+    );
+    let close = if stop.is_cancelled() {
+        Some(CloseCode::Away)
+    } else {
+        sent.or(heard)
+    };
+    let Ok(mut socket) = sink.reunite(stream) else {
+        return;
+    };
+    match close {
+        Some(code) => {
+            let _ = time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
+        }
+        None => {
+            let _ = time::timeout(limits.close_timeout, socket.flush()).await;
+        }
+    }
+}
+
+/// What ends the socket on the server's side, or `None` once the page did.
+async fn pump<S: SocketRead + SocketWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    shared: &Shared,
+    cursor: Option<u64>,
+    limits: &SocketLimits,
+    ended: &CancellationToken,
+) -> Option<CloseCode> {
+    let mut changes = shared.changes.subscribe();
+    let resume = shared.resume(cursor);
+    let mut cursor = resume.from;
+    let mut replaying = true;
+    let mut next_ping = time::Instant::now() + limits.ping_interval;
+    loop {
+        if time::Instant::now() >= next_ping {
+            next_ping += limits.ping_interval;
+            if !deliver(sink, Message::Ping(Bytes::new()), limits, ended).await {
+                return None;
+            }
+        }
+        changes.borrow_and_update();
+        let limit = if replaying { resume.until } else { u64::MAX };
+        let message = match shared.read(cursor, limit) {
+            Reading::Behind => {
+                tracing::debug!(cursor, "closed a terminal socket that fell behind");
+                return Some(CloseCode::from(FELL_BEHIND_CLOSE));
+            }
+            Reading::Output(frame) => {
+                cursor += frame.len() as u64 - 1;
+                Message::Binary(frame.into())
+            }
+            Reading::Idle { .. } if replaying => {
+                replaying = false;
+                control_frame(&Resumed {
+                    cursor,
+                    truncated: resume.truncated,
+                })
+            }
+            Reading::Idle { exited: true } => return Some(CloseCode::from(EXITED_CLOSE)),
+            Reading::Idle { exited: false } => {
+                tokio::select! {
+                    () = ended.cancelled() => return None,
+                    changed = changes.changed() => if changed.is_err() {
+                        return Some(CloseCode::Away);
+                    },
+                    () = time::sleep_until(next_ping) => {}
+                }
+                continue;
+            }
+        };
+        if !deliver(sink, message, limits, ended).await {
+            return None;
+        }
+    }
+}
+
+fn control_frame(resumed: &Resumed) -> Message {
+    let mut frame = vec![CONTROL_TAG];
+    frame.extend(serde_json::to_vec(resumed).unwrap_or_default());
+    Message::Binary(frame.into())
+}
+
+async fn deliver<S: SocketRead + SocketWrite + Unpin>(
+    sink: &mut SplitSink<WebSocketStream<S>, Message>,
+    message: Message,
+    limits: &SocketLimits,
+    ended: &CancellationToken,
+) -> bool {
+    tokio::select! {
+        () = ended.cancelled() => false,
+        sent = send(sink, message, limits.send_timeout) => sent,
+    }
+}
+
+/// What ends the socket on the page's side, or `None` once it closed or the
+/// output side ended.
+async fn listen<S: SocketRead + SocketWrite + Unpin>(
+    stream: &mut SplitStream<WebSocketStream<S>>,
+    terminal: &Terminal,
+    limits: &SocketLimits,
+    ended: &CancellationToken,
+) -> Option<CloseCode> {
+    loop {
+        let message = tokio::select! {
+            () = ended.cancelled() => return None,
+            message = time::timeout(limits.idle_timeout, stream.next()) => message,
+        };
+        match message {
+            Err(_) => {
+                tracing::debug!(timeout = ?limits.idle_timeout, "closed a terminal socket that went quiet");
+                return Some(CloseCode::Away);
+            }
+            Ok(None | Some(Ok(Message::Close(_)))) => return None,
+            Ok(Some(Ok(Message::Binary(input)))) => {
+                let Some(queue) = lock(&terminal.input).clone() else {
+                    tracing::debug!(
+                        terminal = terminal.id.0,
+                        "dropped input for a terminal that closed"
+                    );
+                    continue;
+                };
+                tokio::select! {
+                    () = ended.cancelled() => return None,
+                    queued = queue.send(input) => if queued.is_err() {
+                        tracing::debug!(terminal = terminal.id.0, "dropped input for a terminal that exited");
+                    },
+                }
+            }
+            Ok(Some(Ok(Message::Text(_)))) => return Some(CloseCode::Unsupported),
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(error))) => {
+                tracing::debug!(%error, "terminal socket failed");
+                return refusal_code(&error);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod output_tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const LAST_OUTPUT: &[u8] = b"done";
+    const WAIT_FAILED: &str = "the shell could not be waited for";
+    const LONGER_THAN_THE_ROOM: &[u8] = b"a paste longer than the room";
+    const SOME_ROOM: usize = 5;
+
+    /// Reads chunks a test hands it, and ends once the test drops the
+    /// sending side, as a pseudo console's output ends once it is closed. It
+    /// notes on each read whether the terminal was marked exited by then.
+    struct Console {
+        chunks: Receiver<Vec<u8>>,
+        shared: Arc<Shared>,
+        exited_on_read: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Read for Console {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            lock(&self.exited_on_read).push(self.shared.exited());
+            let Ok(chunk) = self.chunks.recv() else {
+                return Ok(0);
+            };
+            into[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    fn console_reader(
+        chunks: Receiver<Vec<u8>>,
+        shared: &Arc<Shared>,
+    ) -> (Console, Arc<Mutex<Vec<bool>>>) {
+        let exited_on_read = Arc::default();
+        let console = Console {
+            chunks,
+            shared: Arc::clone(shared),
+            exited_on_read: Arc::clone(&exited_on_read),
+        };
+        (console, exited_on_read)
+    }
+
+    #[test_case(Ok(ExitStatus::with_exit_code(0)) ; "wait_succeeds")]
+    #[test_case(Err(io::Error::other(WAIT_FAILED)) ; "wait_fails")]
+    fn terminal_is_exited_only_once_its_output_is_read(waited: io::Result<ExitStatus>) {
+        let shared = Arc::new(Shared::new());
+        let (console, chunks) = channel();
+        console.send(LAST_OUTPUT.to_vec()).unwrap();
+        let console = Mutex::new(Some(console));
+        let (reader, exited_on_read) = console_reader(chunks, &shared);
+
+        close_console(waited, &console);
+        read_output(reader, || Ok(true), &shared);
+
+        assert!(lock(&console).is_none());
+        assert_eq!(*lock(&exited_on_read), [false, false]);
+        assert!(shared.exited());
+        assert!(shared.output().ring.bytes.iter().eq(LAST_OUTPUT));
+    }
+
+    #[test]
+    fn closed_terminal_stops_reading_its_output() {
+        let shared = Arc::new(Shared::new());
+        let (_, chunks) = channel();
+        let (reader, exited_on_read) = console_reader(chunks, &shared);
+
+        read_output(reader, || Ok(false), &shared);
+
+        assert!(lock(&exited_on_read).is_empty());
+        assert!(shared.exited());
+    }
+
+    /// Reads what a test lists in turn, then the end. A non-blocking
+    /// terminal that another process opened again may have nothing to read.
+    struct Spurious {
+        reads: VecDeque<io::Result<Vec<u8>>>,
+    }
+
+    impl Read for Spurious {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            let chunk = self.reads.pop_front().unwrap_or(Ok(Vec::new()))?;
+            into[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn read_with_nothing_to_read_waits_again() {
+        let shared = Shared::new();
+        let reader = Spurious {
+            reads: VecDeque::from([
+                Err(io::ErrorKind::WouldBlock.into()),
+                Ok(LAST_OUTPUT.to_vec()),
+            ]),
+        };
+        let mut waits = 0;
+
+        read_output(
+            reader,
+            || {
+                waits += 1;
+                Ok(true)
+            },
+            &shared,
+        );
+
+        assert_eq!(waits, 3);
+        assert!(shared.output().ring.bytes.iter().eq(LAST_OUTPUT));
+    }
+
+    /// Takes `room` bytes, then has no room until `ready` makes more.
+    struct Full {
+        written: Arc<Mutex<Vec<u8>>>,
+        room: Arc<Mutex<usize>>,
+    }
+
+    impl Write for Full {
+        fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+            let mut room = lock(&self.room);
+            if *room == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let taken = input.len().min(*room);
+            *room -= taken;
+            lock(&self.written).extend_from_slice(&input[..taken]);
+            Ok(taken)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test_case(true ; "room_comes")]
+    #[test_case(false ; "terminal_closes")]
+    fn input_the_terminal_has_no_room_for_waits_until_it_has_or_closes(room_comes: bool) {
+        let (written, room) = (Arc::default(), Arc::new(Mutex::new(SOME_ROOM)));
+        let writer = Full {
+            written: Arc::clone(&written),
+            room: Arc::clone(&room),
+        };
+        let (queue, inputs) = mpsc::channel(QUEUED_INPUT);
+        queue
+            .try_send(Bytes::from_static(LONGER_THAN_THE_ROOM))
+            .unwrap();
+        drop(queue);
+        let mut waits = 0;
+
+        write_input(
+            writer,
+            || {
+                waits += 1;
+                *lock(&room) = LONGER_THAN_THE_ROOM.len();
+                Ok(room_comes)
+            },
+            inputs,
+        );
+
+        let expected = if room_comes {
+            LONGER_THAN_THE_ROOM
+        } else {
+            &LONGER_THAN_THE_ROOM[..SOME_ROOM]
+        };
+        assert_eq!(waits, 1);
+        assert_eq!(*lock(&written), expected);
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use std::panic::{self, AssertUnwindSafe};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const ENTERED_WITHIN: Duration = Duration::from_secs(30);
+    const STARTING_PANICKED: &str = "a terminal's start panicked";
+    const EXITS: &str = "exit";
+
+    /// A start that took what it needs before the server's stop closed every
+    /// terminal, and holds its place only after, is refused as the server
+    /// stopping and starts nothing, as is a removal's claim after the stop.
+    #[test]
+    fn a_start_that_reserves_after_the_stop_closed_every_terminal_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let (entered, on_entered) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel::<()>();
+        let on_resume = Mutex::new(on_resume);
+        let terminals = Terminals {
+            reserving: Some(Box::new(move || {
+                entered.send(()).unwrap();
+                on_resume.lock().unwrap().recv().unwrap();
+            })),
+            ..Terminals::default()
+        };
+
+        let (started, claimed) = thread::scope(|scope| {
+            let started =
+                scope.spawn(|| terminals.start(OpenRequest::new(dir.path().to_path_buf(), None)));
+            on_entered.recv_timeout(ENTERED_WITHIN).unwrap();
+            terminals.close_every();
+            resume.send(()).unwrap();
+            (
+                started.join().unwrap(),
+                terminals.claim(dir.path()).map(drop),
+            )
+        });
+
+        let refused = started.unwrap_err();
+        assert_eq!(refused.to_string(), TerminalRefusal::Stopping.to_string());
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(terminals.open().places.is_empty());
+        assert_eq!(claimed, Err(Unclaimed::Stopping));
+    }
+
+    /// A start that panics once it holds its place, as many times as there
+    /// are places, frees each, so the worktree can be removed, and a terminal
+    /// starts there after.
+    #[test]
+    fn a_start_that_panics_after_it_holds_its_place_frees_the_place() {
+        let dir = TempDir::new().unwrap();
+        let panics_left = Arc::new(AtomicUsize::new(MAX_TERMINALS));
+        let panicking = Arc::clone(&panics_left);
+        let terminals = Terminals {
+            reserved: Some(Box::new(move || {
+                if panicking
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+                {
+                    panic!("{STARTING_PANICKED}");
+                }
+            })),
+            ..Terminals::default()
+        };
+        let request = || OpenRequest::new(dir.path().to_path_buf(), Some(EXITS.to_owned()));
+
+        for _ in 0..MAX_TERMINALS {
+            let panicked = panic::catch_unwind(AssertUnwindSafe(|| terminals.start(request())));
+            assert_eq!(
+                panicked
+                    .unwrap_err()
+                    .downcast_ref::<String>()
+                    .map(String::as_str),
+                Some(STARTING_PANICKED)
+            );
+        }
+
+        assert!(terminals.open().places.is_empty());
+        assert_eq!(terminals.claim(dir.path()).map(drop), Ok(()));
+        let started = terminals.start(request());
+        terminals.close_every();
+        assert!(started.is_ok(), "{started:?}");
+        assert_eq!(panics_left.load(Ordering::Acquire), 0);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    #[cfg(target_os = "macos")]
+    use std::os::fd::RawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Command;
+    use std::sync::LazyLock;
+
+    use futures_util::SinkExt;
+    use http::Method;
+    use http::header::{ORIGIN, SEC_WEBSOCKET_PROTOCOL};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+    use tokio::io::duplex;
+    use tokio::net::TcpStream;
+    use tokio::runtime::{Builder, Runtime};
+    use tokio_tungstenite::client_async;
+    use tokio_tungstenite::tungstenite::Error as SocketError;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    use caudra_terminal_host::PANE_ENVIRONMENT;
+    use portable_pty::ChildKiller;
+
+    use super::*;
+    use crate::acp_socket::{SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
+    use crate::test_server::{Reply, TestServer};
+
+    const PAGE_SCHEME: &str = "http://";
+    const ID_PLACEHOLDER: &str = "{id}";
+    const ID_FIELD: &str = "id";
+    const TICKET_FIELD: &str = "ticket";
+    /// Long enough for anything a terminal test waits for, so a terminal
+    /// that never answers fails the test instead of hanging it.
+    const WAIT: Duration = Duration::from_secs(30);
+    #[cfg(target_os = "linux")]
+    const THREAD: &str = "1";
+    #[cfg(target_os = "linux")]
+    const OTHER_THREAD: &str = "2";
+    #[cfg(target_os = "linux")]
+    const ZOMBIE_STAT: &str = "1 (sh) Z 1 1 1";
+    #[cfg(target_os = "linux")]
+    const RUNNING_STAT: &str = "2 (sh) S 1 1 1";
+    const PIDS_MARKER: &str = "pids ";
+    /// A shell and a child of it in its process group, which print their
+    /// process ids and wait.
+    const SAME_GROUP: &str = r#"exec /bin/sh -c 'sleep 1000 & echo "pids $! $$"; wait'"#;
+    /// The same with job control on, so the child gets a group of its own.
+    const OWN_GROUP: &str = r#"exec /bin/sh -c 'set -m; sleep 1000 & echo "pids $! $$"; wait'"#;
+    /// The same with hangups ignored, so only a kill ends them.
+    const IGNORES_HANGUP: &str =
+        r#"exec /bin/sh -c 'trap "" HUP; sleep 1000 & echo "pids $! $$"; wait'"#;
+    /// A background job in a group of its own that only a kill ends.
+    const OWN_GROUP_IGNORES_HANGUP: &str =
+        r#"exec /bin/sh -c 'set -m; trap "" HUP; sleep 1000 & echo "pids $! $$"; wait'"#;
+    /// A shell that ignores hangups and starts a process that does too until
+    /// it is killed, so a kill can land between two of its starts.
+    const FORKS_IGNORING_HANGUP: &str = r#"exec /bin/sh -c 'trap "" HUP; echo "pids $$"; while :; do sleep 1000 & sleep 0.01; done'"#;
+    const PRINTS_ITS_PID_AND_EXITS: &str = r#"echo "pids $$""#;
+    const WAITS_FOR_INPUT: &str = "exec cat";
+    const FIRST_WORD: &str = "one";
+    const SECOND_WORD: &str = "two";
+    const TWO_WORDS: &str = "exec /bin/sh -c 'printf one; read x; printf two; read y'";
+    const LAST_WORD: &str = "done";
+    const PRINTS_AND_EXITS: &str = "printf done";
+    const TERMINAL_TYPE: &str = r#"printf '%s %s' "$TERM" "$COLORTERM""#;
+    const TRUECOLOR_XTERM: &str = "xterm-256color truecolor";
+    const INHERITED_TERM: &str = "dumb";
+    const PRINTS_ITS_ENVIRONMENT: &str = "env; printf done";
+    const HOST_VALUE: &str = "from-the-servers-terminal";
+    /// What hosts, multiplexers, terminal apps and editors set beside the
+    /// variables a host forwards, Orca's secrets among them, and an overlay of
+    /// Orca's, VS Code's askpass and its commit editor, each beside what marks
+    /// it, all of one value.
+    const HOST_SET_VARIABLES: &[&str] = &[
+        "ORCA_AGENT_HOOK_TOKEN",
+        "ORCA_CONFIG_TOKEN",
+        "ORCA_OPENCODE_CONFIG_DIR",
+        "OPENCODE_CONFIG_DIR",
+        "GIT_ASKPASS",
+        "VSCODE_GIT_ASKPASS_MAIN",
+        "GIT_EDITOR",
+        "VSCODE_GIT_EDITOR_MAIN",
+        "VSCODE_GIT_IPC_HANDLE",
+        "VSCODE_NONCE",
+        "ALACRITTY_WINDOW_ID",
+        "KONSOLE_DBUS_SESSION",
+        "VTE_VERSION",
+        "WINDOWID",
+        "GHOSTTY_RESOURCES_DIR",
+        "TERMINATOR_UUID",
+        "ORCA_AGENT_LAUNCH_TOKEN",
+        "ORCA_CLOUD_AUTH_TOKEN",
+        "ORCA_AGENT_HOOK_PORT",
+        "ORCA_AGENT_HOOK_ENDPOINT",
+        "ZELLIJ",
+        "ZELLIJ_SESSION_NAME",
+        "TMUX",
+        "TMUX_PANE",
+        "STY",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "ZELLIJ_PANE_ID",
+        "WEZTERM_PANE",
+        "ITERM_SESSION_ID",
+        "KITTY_WINDOW_ID",
+        "KITTY_LISTEN_ON",
+        "KITTY_PID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+        "TERM_SESSION_ID",
+        "WT_SESSION",
+        "VSCODE_IPC_HOOK_CLI",
+        "NVIM",
+        "NVIM_LISTEN_ADDRESS",
+    ];
+    /// The user's own configuration of the terminal, host and agents the
+    /// server runs with, none beside what marks a host's.
+    const KEPT_CONFIGURATION: &[&str] = &[
+        "ZELLIJ_CONFIG_DIR",
+        "ZELLIJ_CONFIG_FILE",
+        "WEZTERM_CONFIG_FILE",
+        "WEZTERM_CONFIG_DIR",
+        "HERDR_CONFIG_PATH",
+        "ITERM_ENABLE_SHELL_INTEGRATION_WITH_TMUX",
+        "NVIM_APPNAME",
+        "OPENCODE_CONFIG_DIR",
+        "CODEX_HOME",
+        "GIT_ASKPASS",
+        "GIT_EDITOR",
+    ];
+    /// What marks a [`KEPT_CONFIGURATION`] variable as a host's own, which
+    /// the server's environment may hold.
+    const HOST_MARKS: &[&str] = &[
+        "VSCODE_GIT_ASKPASS_MAIN",
+        "VSCODE_GIT_ASKPASS_NODE",
+        "VSCODE_GIT_EDITOR_MAIN",
+        "VSCODE_GIT_EDITOR_NODE",
+        "ORCA_OPENCODE_CONFIG_DIR",
+        "ORCA_CODEX_HOME",
+    ];
+    /// Where Orca's data account keeps the state and data of what runs in its
+    /// terminals, the server's Caudra among them.
+    const ORCA_DATA_ACCOUNT: &[(&str, &str, &str)] = &[
+        ("XDG_STATE_HOME", "ORCA_DATA_ACCOUNT_STATE_HOME", "state"),
+        ("XDG_DATA_HOME", "ORCA_DATA_ACCOUNT_DATA_HOME", "data"),
+    ];
+    const RESOLVES_ITS_STATE_DIR: &str = "CAUDRA_TEST_RESOLVES_ITS_STATE_DIR";
+    const STATE_DIR_RESOLVER: &str = "terminal::tests::state_dir_resolver_process";
+    const STATE_DIR_MARK: &str = "state-dir=";
+    /// A shell that ignores hangups and names itself with bytes that are no
+    /// UTF-8, a `)` and a `(` among them.
+    #[cfg(target_os = "linux")]
+    const RENAMES_ITSELF: &str = r#"exec /bin/sh -c 'trap "" HUP; printf "\377\376 )(x" > /proc/$$/comm; echo "pids $$"; while :; do sleep 1; done'"#;
+    /// Leaves the terminal's session and keeps the terminal open.
+    #[cfg(target_os = "linux")]
+    const ESCAPES_HOLDING_THE_TERMINAL: &str =
+        r#"exec /bin/sh -c 'setsid /bin/sh -c "echo \"pids \$\$\"; exec sleep 1000" & wait'"#;
+    const UNLISTED: &str = "the process table could not be listed";
+    const LOGIN_SHELL: &str = "/bin/sh";
+    const HOME_VARIABLE: &str = "HOME";
+    const ASKS_ITS_NAME: &[u8] = b"echo \"argv0 $0\"\n";
+    const LOGIN_SHELL_NAME: &str = "argv0 -sh";
+    const SESSION: libc::pid_t = 100;
+    const OTHER_SESSION: libc::pid_t = 999;
+    const SHELL_PID: libc::pid_t = 100;
+    const BACKGROUND_PID: libc::pid_t = 205;
+    const REUSED_PID: libc::pid_t = 300;
+    /// Kills a fake process takes before it dies.
+    const KILLS_TO_DIE: usize = 3;
+    const PRINTS_ITS_SIZE: &str = "exec /bin/sh -c 'read x; stty size'";
+    const NEW_COLS: u16 = 123;
+    const NEW_ROWS: u16 = 45;
+    const NEW_SIZE: &str = "45 123";
+    const ENTER: &[u8] = b"\n";
+    const RELATIVE_DIR: &str = "relative/dir";
+    const MISSING_DIR: &str = "missing";
+    const PLAIN_FILE: &str = "file.txt";
+    /// More output than the ring and the loopback buffers between server and
+    /// page hold together.
+    const FLOOD_BYTES: usize = 32 * 1024 * 1024;
+    /// Prime, so each byte of the stream says where it is.
+    const STREAM_MODULUS: usize = 251;
+    const ODD_WRITE: usize = 7_919;
+    /// A pipe far smaller than a frame, so the server writes the next frame
+    /// only once the page read most of the last.
+    const TINY_PIPE: usize = 1024;
+    const REPLAY_CHUNKS: usize = 4;
+    const LIVE_OUTPUT: &[u8] = b"live";
+    #[cfg(target_os = "linux")]
+    const EXITS_AT_ONCE: &str = "/bin/true";
+    const TOUCHES: &str = "touch";
+    /// Where a wait status holds the exit code.
+    const WAIT_STATUS_SHIFT: i32 = 8;
+    const START_FAILED: &str = "no pseudo terminal";
+    /// Leaves the terminal's session holding the terminal in raw mode, so it
+    /// keeps all input for the process, which never reads it. A background
+    /// job's input is not the terminal, so it sets the one it writes to.
+    #[cfg(target_os = "linux")]
+    const ESCAPES_AND_NEVER_READS: &str = r#"exec /bin/sh -c 'setsid /bin/sh -c "stty raw -echo <&1; echo \"pids \$\$\"; exec sleep 1000" & wait'"#;
+    #[cfg(target_os = "linux")]
+    const CLOSES: usize = 3;
+    #[cfg(target_os = "linux")]
+    const DESCRIPTORS: &str = "/proc/self/fd";
+    /// Far more input than a terminal holds for a process yet to read it.
+    const PASTE_BYTES: usize = 256 * 1024;
+    const READY: &str = "ready";
+    #[cfg(target_os = "macos")]
+    const DEV_NULL: &str = "/dev/null";
+
+    type Client = WebSocketStream<TcpStream>;
+
+    /// What a page heard on one socket.
+    #[derive(Default)]
+    struct Page {
+        output: Vec<u8>,
+        /// The control frame, and how much output came before it.
+        resumed: Option<(Value, usize)>,
+        close: Option<u16>,
+    }
+
+    impl Page {
+        fn shows(&self, text: &str) -> bool {
+            contains(&self.output, text)
+        }
+
+        fn replayed(&self) -> &[u8] {
+            &self.output[..self.resumed.as_ref().unwrap().1]
+        }
+    }
+
+    struct Rig {
+        server: TestServer,
+        runtime: Runtime,
+        dir: TempDir,
+    }
+
+    impl Rig {
+        fn start() -> Self {
+            Self {
+                server: TestServer::start(),
+                runtime: Builder::new_current_thread().enable_all().build().unwrap(),
+                dir: TempDir::new().unwrap(),
+            }
+        }
+
+        fn api(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
+            let secret = self.server.server.secret().expose().to_owned();
+            self.server.send(method, path, |request| {
+                let request = request.bearer_auth(secret);
+                match body {
+                    Some(body) => request.json(&body),
+                    None => request,
+                }
+            })
+        }
+
+        fn open_in(&self, cwd: &std::path::Path, command: Option<&str>) -> Reply {
+            self.api(
+                Method::POST,
+                TERMINALS_PATH,
+                Some(json!({ "cwd": cwd, "command": command })),
+            )
+        }
+
+        fn open(&self, command: Option<&str>) -> TerminalId {
+            let reply = self.open_in(self.dir.path(), command);
+            assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+            let info: Value = serde_json::from_str(&reply.body).unwrap();
+            TerminalId(info[ID_FIELD].as_u64().unwrap())
+        }
+
+        fn ticket_at(&self, path: &str) -> String {
+            let reply = self.api(Method::POST, path, None);
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            let body: Value = serde_json::from_str(&reply.body).unwrap();
+            body[TICKET_FIELD].as_str().unwrap().to_owned()
+        }
+
+        fn ticket(&self, id: TerminalId) -> String {
+            self.ticket_at(&at(TERMINAL_TICKET_PATH, id))
+        }
+
+        fn connect_with(
+            &self,
+            id: TerminalId,
+            cursor: i64,
+            ticket: Option<&str>,
+        ) -> Result<Client, Box<SocketError>> {
+            let addr = self.server.server.url().addr();
+            let mut request = format!(
+                "ws://{addr}{}?{CURSOR_FIELD}={cursor}",
+                at(TERMINAL_CONNECT_PATH, id)
+            )
+            .into_client_request()
+            .unwrap();
+            let protocols = match ticket {
+                Some(ticket) => format!("{TERMINAL_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"),
+                None => TERMINAL_PROTOCOL.to_owned(),
+            };
+            let headers = request.headers_mut();
+            headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
+            headers.insert(ORIGIN, format!("{PAGE_SCHEME}{addr}").parse().unwrap());
+            self.runtime.block_on(async {
+                let stream = TcpStream::connect(addr).await.unwrap();
+                client_async(request, stream)
+                    .await
+                    .map(|(client, _)| client)
+                    .map_err(Box::new)
+            })
+        }
+
+        fn connect(&self, id: TerminalId, cursor: i64) -> Client {
+            self.connect_with(id, cursor, Some(&self.ticket(id)))
+                .unwrap()
+        }
+
+        fn read_until(&self, client: &mut Client, page: &mut Page, done: impl Fn(&Page) -> bool) {
+            self.runtime.block_on(async {
+                time::timeout(WAIT, async {
+                    while !done(page) && page.close.is_none() {
+                        match client.next().await {
+                            Some(Ok(Message::Binary(frame))) => match frame[0] {
+                                CONTROL_TAG => {
+                                    let control = serde_json::from_slice(&frame[1..]).unwrap();
+                                    page.resumed = Some((control, page.output.len()));
+                                }
+                                OUTPUT_TAG => page.output.extend_from_slice(&frame[1..]),
+                                tag => panic!("a frame tagged {tag}"),
+                            },
+                            Some(Ok(Message::Close(frame))) => {
+                                page.close = frame.map(|frame| u16::from(frame.code));
+                            }
+                            Some(Ok(_)) => {}
+                            None | Some(Err(_)) => return,
+                        }
+                    }
+                })
+                .await
+                .expect("the terminal did not answer in time");
+            });
+        }
+
+        fn type_in(&self, client: &mut Client, input: &[u8]) {
+            self.runtime
+                .block_on(client.send(Message::binary(input.to_vec())))
+                .unwrap();
+        }
+
+        /// The process ids a command that prints [`PIDS_MARKER`] printed.
+        fn pids(&self, id: TerminalId) -> Vec<libc::pid_t> {
+            let mut client = self.connect(id, 0);
+            let mut page = Page::default();
+            self.read_until(&mut client, &mut page, |page| {
+                printed_pids(&page.output).is_some()
+            });
+            printed_pids(&page.output).unwrap()
+        }
+
+        fn listed(&self) -> Vec<TerminalInfo> {
+            let reply = self.api(Method::GET, TERMINALS_PATH, None);
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            serde_json::from_str(&reply.body).unwrap()
+        }
+    }
+
+    fn at(template: &str, id: TerminalId) -> String {
+        template.replace(ID_PLACEHOLDER, &id.0.to_string())
+    }
+
+    fn contains(output: &[u8], text: &str) -> bool {
+        output
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    }
+
+    fn printed_pids(output: &[u8]) -> Option<Vec<libc::pid_t>> {
+        let output = String::from_utf8_lossy(output);
+        let (_, rest) = output.split_once(PIDS_MARKER)?;
+        let (line, _) = rest.split_once('\n')?;
+        Some(
+            line.split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn alive(pid: libc::pid_t) -> bool {
+        fs::read(format!("/proc/{pid}/stat"))
+            .ok()
+            .as_deref()
+            .and_then(parse_stat)
+            .is_some_and(|stat| !stat.zombie)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn alive(pid: libc::pid_t) -> bool {
+        !zombie(pid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn alive(pid: libc::pid_t) -> bool {
+        held(pid)
+    }
+
+    /// Whether `pid` still names a process, a zombie included.
+    fn held(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only asks whether the process exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    /// A reaper no test ends, for terminals a test starts on their own.
+    static TEST_REAPER: LazyLock<Reaper> = LazyLock::new(Reaper::default);
+
+    fn start_in(dir: &std::path::Path, program: CommandBuilder) -> Terminal {
+        let reaper = TEST_REAPER.adopter().unwrap();
+        Terminal::start(
+            TerminalId(1),
+            dir.to_path_buf(),
+            None,
+            program,
+            reaper,
+            &LEFT_RUNNING,
+        )
+        .unwrap()
+    }
+
+    fn type_into(terminal: &Terminal, input: &[u8]) {
+        lock(&terminal.input)
+            .as_ref()
+            .unwrap()
+            .try_send(Bytes::copy_from_slice(input))
+            .unwrap();
+    }
+
+    /// What the terminal wrote once `done` holds for it or it exited.
+    fn output_until(terminal: &Terminal, done: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        let mut changes = terminal.shared.changes.subscribe();
+        runtime.block_on(async {
+            time::timeout(WAIT, async {
+                loop {
+                    changes.borrow_and_update();
+                    let (held, exited) = {
+                        let output = terminal.shared.output();
+                        (ring_holds(&output.ring), output.exited)
+                    };
+                    if exited || done(&held) {
+                        return held;
+                    }
+                    changes.changed().await.unwrap();
+                }
+            })
+            .await
+            .expect("the terminal did not answer in time")
+        })
+    }
+
+    fn stream(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|at| u8::try_from(at % STREAM_MODULUS).unwrap())
+            .collect()
+    }
+
+    fn ring_holds(ring: &RingBuffer) -> Vec<u8> {
+        let mut held = Vec::new();
+        let len = usize::try_from(ring.end_offset() - ring.start_offset()).unwrap();
+        ring.copy(ring.start_offset(), len, &mut held);
+        held
+    }
+
+    #[test_case(&[RING_BYTES + 5] ; "one_write_larger_than_the_ring")]
+    #[test_case(&[RING_BYTES - 1, ODD_WRITE] ; "a_write_that_overflows")]
+    #[test_case(&[CHUNK_BYTES; 40] ; "many_writes")]
+    #[test_case(&[ODD_WRITE] ; "less_than_the_ring")]
+    fn ring_keeps_only_the_last_two_mebibytes(writes: &[usize]) {
+        let total: usize = writes.iter().sum();
+        let written = stream(total);
+        let mut ring = RingBuffer::new(RING_BYTES);
+
+        let mut at = 0;
+        for len in writes {
+            ring.push(&written[at..at + len]);
+            at += len;
+        }
+
+        let kept = total.min(RING_BYTES);
+        assert_eq!(ring.end_offset(), total as u64);
+        assert_eq!(ring.start_offset(), (total - kept) as u64);
+        assert_eq!(ring_holds(&ring), written[total - kept..]);
+    }
+
+    #[test_case(0 ; "from_the_ring_start")]
+    #[test_case(1 ; "one_byte_in")]
+    #[test_case(RING_BYTES / 2 + 3 ; "halfway")]
+    #[test_case(RING_BYTES ; "at_the_end")]
+    fn replay_from_any_cursor_in_the_ring_has_no_gap(into_ring: usize) {
+        let total = RING_BYTES + RING_BYTES / 2;
+        let written = stream(total);
+        let shared = Shared::new();
+        for chunk in written.chunks(ODD_WRITE) {
+            shared.push(chunk);
+        }
+        let start = (total - RING_BYTES) as u64;
+        let mut cursor = start + into_ring as u64;
+        let mut replayed = Vec::new();
+
+        while let Reading::Output(frame) = shared.read(cursor, u64::MAX) {
+            assert_eq!(frame[0], OUTPUT_TAG);
+            assert!(frame.len() <= CHUNK_BYTES + 1);
+            cursor += frame.len() as u64 - 1;
+            replayed.extend_from_slice(&frame[1..]);
+        }
+
+        assert_eq!(cursor, total as u64);
+        assert_eq!(
+            replayed,
+            written[usize::try_from(start).unwrap() + into_ring..]
+        );
+    }
+
+    enum Asked {
+        End,
+        AtTheStart,
+        InTheRing,
+        AtTheEnd,
+        BeforeTheRing,
+        PastTheEnd,
+    }
+
+    #[test_case(Asked::End ; "end")]
+    #[test_case(Asked::AtTheStart ; "at_the_start")]
+    #[test_case(Asked::InTheRing ; "in_the_ring")]
+    #[test_case(Asked::AtTheEnd ; "at_the_end")]
+    #[test_case(Asked::BeforeTheRing ; "before_the_ring")]
+    #[test_case(Asked::PastTheEnd ; "past_the_end")]
+    fn page_resumes_where_the_ring_still_holds_its_cursor(asked: Asked) {
+        let shared = Shared::new();
+        shared.push(&stream(RING_BYTES + ODD_WRITE));
+        let (start, end) = (ODD_WRITE as u64, (RING_BYTES + ODD_WRITE) as u64);
+        let in_the_ring = start + 1;
+
+        let (cursor, expected) = match asked {
+            Asked::End => (None, (end, false)),
+            Asked::AtTheStart => (Some(start), (start, false)),
+            Asked::InTheRing => (Some(in_the_ring), (in_the_ring, false)),
+            Asked::AtTheEnd => (Some(end), (end, false)),
+            Asked::BeforeTheRing => (Some(start - 1), (start, true)),
+            Asked::PastTheEnd => (Some(end + 1), (start, true)),
+        };
+
+        let (from, truncated) = expected;
+        assert_eq!(
+            shared.resume(cursor),
+            Resume {
+                from,
+                until: end,
+                truncated
+            }
+        );
+    }
+
+    #[test]
+    fn replay_ends_at_the_output_it_started_with_though_more_arrives_meanwhile() {
+        let shared = Shared::new();
+        let replay = stream(REPLAY_CHUNKS * CHUNK_BYTES);
+        shared.push(&replay);
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+
+        let page = runtime.block_on(async {
+            let (server_end, page_end) = duplex(TINY_PIPE);
+            let server = WebSocketStream::from_raw_socket(server_end, Role::Server, None).await;
+            let mut socket = WebSocketStream::from_raw_socket(page_end, Role::Client, None).await;
+            let (mut sink, _stream) = server.split();
+            let ended = CancellationToken::new();
+            let hearing = async {
+                let mut page = Page::default();
+                let mut live_sent = false;
+                while page.resumed.is_none() || page.output.len() < replay.len() + LIVE_OUTPUT.len()
+                {
+                    let Some(Ok(Message::Binary(frame))) = socket.next().await else {
+                        panic!("the socket ended before the replay did");
+                    };
+                    match frame[0] {
+                        CONTROL_TAG => {
+                            let control = serde_json::from_slice(&frame[1..]).unwrap();
+                            page.resumed = Some((control, page.output.len()));
+                        }
+                        _ => page.output.extend_from_slice(&frame[1..]),
+                    }
+                    if !live_sent {
+                        live_sent = true;
+                        shared.push(LIVE_OUTPUT);
+                    }
+                }
+                ended.cancel();
+                page
+            };
+            let (_, page) = tokio::join!(
+                pump(&mut sink, &shared, Some(0), &SOCKET_LIMITS, &ended),
+                hearing
+            );
+            page
+        });
+
+        let (control, _) = page.resumed.as_ref().unwrap();
+        assert_eq!(page.replayed(), replay);
+        assert_eq!(control["cursor"], replay.len() as u64);
+        assert_eq!(&page.output[replay.len()..], LIVE_OUTPUT);
+    }
+
+    #[test]
+    fn cursor_the_ring_dropped_reads_as_behind() {
+        let shared = Shared::new();
+        shared.push(&stream(RING_BYTES + ODD_WRITE));
+
+        assert!(matches!(shared.read(0, u64::MAX), Reading::Behind));
+    }
+
+    #[test_case(None, Some(None) ; "none")]
+    #[test_case(Some("cursor=-1"), Some(None) ; "end")]
+    #[test_case(Some("cursor=5"), Some(Some(5)) ; "offset")]
+    #[test_case(Some("cursor=-2"), None ; "other_negative")]
+    #[test_case(Some("cursor=five"), None ; "not_a_number")]
+    fn cursor_is_minus_one_or_an_offset(query: Option<&str>, parsed: Option<Option<u64>>) {
+        assert_eq!(parse_cursor(query).ok(), parsed);
+    }
+
+    #[test]
+    fn page_replays_from_its_cursor_then_hears_live_output() {
+        let rig = Rig::start();
+        let id = rig.open(Some(TWO_WORDS));
+        let mut first = rig.connect(id, 0);
+        let mut seen = Page::default();
+        rig.read_until(&mut first, &mut seen, |page| {
+            page.resumed.is_some() && page.shows(FIRST_WORD)
+        });
+
+        rig.type_in(&mut first, ENTER);
+        rig.read_until(&mut first, &mut seen, |page| page.shows(SECOND_WORD));
+        let after_first_word = seen
+            .output
+            .windows(FIRST_WORD.len())
+            .position(|window| window == FIRST_WORD.as_bytes())
+            .unwrap()
+            + FIRST_WORD.len();
+        let mut second = rig.connect(id, after_first_word as i64);
+        let mut resumed = Page::default();
+        rig.read_until(&mut second, &mut resumed, |page| page.resumed.is_some());
+
+        let (control, _) = resumed.resumed.as_ref().unwrap();
+        assert_eq!(resumed.replayed(), &seen.output[after_first_word..]);
+        assert_eq!(control["cursor"], seen.output.len() as u64);
+        assert_eq!(control["truncated"], false);
+    }
+
+    #[test]
+    fn exited_terminal_sends_all_its_output_then_closes_as_exited() {
+        let rig = Rig::start();
+        let id = rig.open(Some(PRINTS_AND_EXITS));
+        let mut client = rig.connect(id, 0);
+        let mut page = Page::default();
+
+        rig.read_until(&mut client, &mut page, |_| false);
+
+        assert!(page.shows(LAST_WORD));
+        assert!(page.resumed.is_some());
+        assert_eq!(page.close, Some(EXITED_CLOSE));
+    }
+
+    #[test]
+    fn terminal_says_it_is_a_truecolor_xterm_whatever_the_server_inherited() {
+        let dir = TempDir::new().unwrap();
+        let mut program = program(Some(TERMINAL_TYPE));
+        program.env(TERM_VARIABLE, INHERITED_TERM);
+        program.env(COLORTERM_VARIABLE, INHERITED_TERM);
+        let terminal = start_in(dir.path(), program);
+
+        let output = output_until(&terminal, |_| false);
+
+        assert!(
+            contains(&output, TRUECOLOR_XTERM),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn terminal_hides_the_terminal_the_server_runs_in() {
+        let dir = TempDir::new().unwrap();
+        let mut program = program(Some(PRINTS_ITS_ENVIRONMENT));
+        for variable in PANE_ENVIRONMENT.iter().chain(HOST_SET_VARIABLES) {
+            program.env(variable, HOST_VALUE);
+        }
+        let terminal = start_in(dir.path(), program);
+
+        let output = output_until(&terminal, |_| false);
+
+        let printed = String::from_utf8_lossy(&output);
+        assert!(contains(&output, LAST_WORD), "{printed}");
+        assert!(!contains(&output, HOST_VALUE), "{printed}");
+    }
+
+    #[test]
+    fn terminal_without_a_command_runs_a_login_shell() {
+        let dir = TempDir::new().unwrap();
+        let mut program = program(None);
+        program.env(SHELL_VARIABLE, LOGIN_SHELL);
+        program.env(HOME_VARIABLE, dir.path());
+        let terminal = start_in(dir.path(), program);
+
+        type_into(&terminal, ASKS_ITS_NAME);
+        let output = output_until(&terminal, |output| contains(output, LOGIN_SHELL_NAME));
+
+        assert!(
+            contains(&output, LOGIN_SHELL_NAME),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    /// A process table of fixed members, whose sessions may have changed
+    /// since it was read.
+    struct FakeTable {
+        /// `None` for a table that could not be listed.
+        members: Option<Vec<libc::pid_t>>,
+        sessions: HashMap<libc::pid_t, libc::pid_t>,
+        sent: Mutex<Vec<(libc::pid_t, Signal)>>,
+    }
+
+    impl ProcessTable for FakeTable {
+        fn members(&self, _session: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+            self.members
+                .clone()
+                .ok_or_else(|| io::Error::other(UNLISTED))
+        }
+
+        fn session_of(&self, pid: libc::pid_t) -> Option<libc::pid_t> {
+            self.sessions.get(&pid).copied()
+        }
+
+        fn send(&self, pid: libc::pid_t, signal: Signal) {
+            lock(&self.sent).push((pid, signal));
+        }
+    }
+
+    #[test_case(Some(Signal::Hangup) ; "hangup")]
+    #[test_case(Some(Signal::Kill) ; "kill")]
+    #[test_case(None ; "count")]
+    fn session_signal_reaches_every_group_and_skips_a_reused_pid(signal: Option<Signal>) {
+        let table = FakeTable {
+            members: Some(vec![SHELL_PID, BACKGROUND_PID, REUSED_PID]),
+            sessions: HashMap::from([
+                (SHELL_PID, SESSION),
+                (BACKGROUND_PID, SESSION),
+                (REUSED_PID, OTHER_SESSION),
+            ]),
+            sent: Mutex::default(),
+        };
+
+        let found = signal_session(&table, SESSION, signal);
+
+        let expected: Vec<(libc::pid_t, Signal)> = signal
+            .map(|signal| vec![(SHELL_PID, signal), (BACKGROUND_PID, signal)])
+            .unwrap_or_default();
+        assert_eq!(found, 2);
+        assert_eq!(*lock(&table.sent), expected);
+    }
+
+    #[test]
+    fn no_session_signals_nothing() {
+        let table = FakeTable {
+            members: Some(vec![SHELL_PID]),
+            sessions: HashMap::from([(SHELL_PID, 0)]),
+            sent: Mutex::default(),
+        };
+
+        let found = signal_session(&table, 0, Some(Signal::Kill));
+
+        assert_eq!(found, 0);
+        assert!(lock(&table.sent).is_empty());
+    }
+
+    #[test_case(true ; "shell_runs")]
+    #[test_case(false ; "shell_gone")]
+    fn table_that_could_not_be_listed_signals_the_shell_and_counts_one_running(shell_runs: bool) {
+        let table = FakeTable {
+            members: None,
+            sessions: HashMap::from_iter(shell_runs.then_some((SHELL_PID, SESSION))),
+            sent: Mutex::default(),
+        };
+
+        let found = signal_session(&table, SESSION, Some(Signal::Kill));
+
+        let expected: Vec<(libc::pid_t, Signal)> = shell_runs
+            .then_some((SHELL_PID, Signal::Kill))
+            .into_iter()
+            .collect();
+        assert_eq!(found, 1);
+        assert_eq!(*lock(&table.sent), expected);
+    }
+
+    #[test_case(b"42 (\xff\xfe) S 1 42 42 0 -1", Some(Stat { session: 42, zombie: false, threads: None }) ; "name_not_utf8")]
+    #[test_case(b"42 (a) b (c) Z 1 42 77 0", Some(Stat { session: 77, zombie: true, threads: None }) ; "name_with_parentheses")]
+    #[test_case(b"42 (two\nlines and spaces) S 1 2 3 4", Some(Stat { session: 3, zombie: false, threads: None }) ; "name_with_a_newline_and_spaces")]
+    #[test_case(b"42 (sh) Z 1 42 77 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 3 0 100", Some(Stat { session: 77, zombie: true, threads: Some(3) }) ; "zombie_counting_its_threads")]
+    #[test_case(b"42 (cut short) S 1", None ; "too_few_fields")]
+    #[test_case(b"42 no name S 1 2 3", None ; "no_name")]
+    fn stat_fields_follow_the_last_parenthesis(stat: &[u8], expected: Option<Stat>) {
+        assert_eq!(parse_stat(stat), expected);
+    }
+
+    #[test_case(Some(Stat { session: SESSION, zombie: false, threads: Some(1) }), None, false, true ; "member")]
+    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(1) }), None, false, false ; "zombie")]
+    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(1) }), None, true, true ; "zombie_whose_other_thread_runs")]
+    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: Some(2) }), None, false, true ; "zombie_counting_another_thread")]
+    #[test_case(Some(Stat { session: SESSION, zombie: true, threads: None }), None, false, true ; "zombie_counting_no_threads")]
+    #[test_case(Some(Stat { session: OTHER_SESSION, zombie: true, threads: Some(2) }), None, true, false ; "other_session")]
+    #[test_case(None, Some(SESSION), false, true ; "unparsed_but_in_the_session")]
+    #[test_case(None, None, true, false ; "unparsed_and_gone")]
+    fn process_counts_by_its_stat_or_else_by_its_session(
+        stat: Option<Stat>,
+        session_of: Option<libc::pid_t>,
+        threads_run: bool,
+        member: bool,
+    ) {
+        assert_eq!(
+            in_session(stat, SESSION, || session_of, || threads_run),
+            member
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_runs_while_a_thread_of_it_is_no_zombie() {
+        let mut exits = Command::new(EXITS_AT_ONCE).spawn().unwrap();
+        let exited = PathBuf::from(format!("/proc/{}", exits.id()));
+        let deadline = Instant::now() + WAIT;
+        while !fs::read(exited.join(STAT))
+            .ok()
+            .as_deref()
+            .and_then(parse_stat)
+            .is_some_and(|stat| stat.zombie)
+        {
+            assert!(Instant::now() < deadline, "the child did not exit in time");
+            thread::sleep(EXIT_POLL);
+        }
+
+        let zombie_runs = threads_run(&exited);
+        let this_runs = threads_run(&PathBuf::from(format!("/proc/{}", std::process::id())));
+        exits.wait().unwrap();
+
+        assert!(!zombie_runs);
+        assert!(this_runs);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(None, true ; "no_thread_list")]
+    #[test_case(Some(&[(THREAD, None)]), true ; "unreadable_thread_stat")]
+    #[test_case(Some(&[(THREAD, Some(ZOMBIE_STAT))]), false ; "zombie_thread")]
+    #[test_case(Some(&[(THREAD, Some(ZOMBIE_STAT)), (OTHER_THREAD, Some(RUNNING_STAT))]), true ; "running_thread")]
+    fn process_runs_unless_every_thread_reads_as_a_zombie(
+        threads: Option<&[(&str, Option<&str>)]>,
+        runs: bool,
+    ) {
+        let process = TempDir::new().unwrap();
+        for (thread, stat) in threads.into_iter().flatten() {
+            let thread = process.path().join(TASKS).join(thread);
+            fs::create_dir_all(&thread).unwrap();
+            match stat {
+                Some(stat) => fs::write(thread.join(STAT), stat).unwrap(),
+                None => fs::create_dir(thread.join(STAT)).unwrap(),
+            }
+        }
+
+        assert_eq!(threads_run(process.path()), runs);
+    }
+
+    #[test]
+    fn thread_left_running_leaves_the_count_once_it_ends() {
+        static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(0);
+        let blocked = |held: Receiver<()>| {
+            spawn(OUTPUT_THREAD, &LEFT_RUNNING, move || {
+                let _ = held.recv();
+            })
+            .unwrap()
+        };
+        let (release_first, first_held) = channel();
+        assert!(!blocked(first_held).join_by(Instant::now()));
+        drop(release_first);
+        let deadline = Instant::now() + WAIT;
+        while LEFT_RUNNING.load(Ordering::Acquire) > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the first thread never left the count"
+            );
+            thread::sleep(EXIT_POLL);
+        }
+        let (_release_second, second_held) = channel();
+
+        let second_ended = blocked(second_held).join_by(Instant::now());
+
+        assert!(!second_ended);
+        assert_eq!(LEFT_RUNNING.load(Ordering::Acquire), 1);
+    }
+
+    /// A shell that answers the reaper's waits in turn, then says on its way
+    /// out whether it was reaped.
+    #[derive(Debug)]
+    struct Scripted {
+        waits: VecDeque<io::Result<Option<ExitStatus>>>,
+        reaped: bool,
+        dropped: Sender<bool>,
+    }
+
+    impl Scripted {
+        fn shell(
+            waits: impl IntoIterator<Item = io::Result<Option<ExitStatus>>>,
+        ) -> (Shell, Receiver<bool>) {
+            let (dropped, reaped) = channel();
+            let shell = Self {
+                waits: waits.into_iter().collect(),
+                reaped: false,
+                dropped,
+            };
+            (Box::new(shell), reaped)
+        }
+    }
+
+    impl Drop for Scripted {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(self.reaped);
+        }
+    }
+
+    impl ChildKiller for Scripted {
+        fn kill(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            unreachable!("closing a terminal kills by its session")
+        }
+    }
+
+    impl Child for Scripted {
+        fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            let waited = self.waits.pop_front().unwrap_or(Ok(None));
+            self.reaped = matches!(waited, Ok(Some(_)));
+            waited
+        }
+
+        fn wait(&mut self) -> io::Result<ExitStatus> {
+            unreachable!("the reaper never blocks on one shell")
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    fn exited() -> io::Result<Option<ExitStatus>> {
+        Ok(Some(ExitStatus::with_exit_code(0)))
+    }
+
+    fn interrupted() -> io::Result<Option<ExitStatus>> {
+        Err(io::ErrorKind::Interrupted.into())
+    }
+
+    #[test_case(vec![Ok(None), Ok(None), Ok(None), exited()] ; "still_running")]
+    #[test_case(vec![interrupted(), interrupted(), exited()] ; "wait_interrupted")]
+    fn shell_that_outlives_its_kill_is_reaped_once_it_exits(
+        waits: Vec<io::Result<Option<ExitStatus>>>,
+    ) {
+        let reaper = Reaper::default();
+        let (shell, reaped) = Scripted::shell(waits);
+        let process = Process::of(shell, reaper.adopter().unwrap());
+
+        process.reap();
+        drop(process);
+
+        assert_eq!(reaped.recv_timeout(WAIT), Ok(true));
+    }
+
+    #[test]
+    fn terminal_is_refused_before_it_starts_anything_once_the_reaper_is_gone() {
+        let dir = TempDir::new().unwrap();
+        let terminals = Terminals::default();
+        terminals.reaper.end(Instant::now() + JOIN_GRACE);
+        let marker = dir.path().join(PLAIN_FILE);
+
+        let refused = terminals
+            .start(OpenRequest {
+                cwd: dir.path().to_path_buf(),
+                command: Some(format!("{TOUCHES} {}", marker.display())),
+            })
+            .unwrap_err();
+
+        assert_eq!(refused.to_string(), TerminalRefusal::NoReaper.to_string());
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(terminals.open().places.is_empty());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn terminal_is_refused_before_it_starts_anything_while_closed_ones_threads_run() {
+        static LEFT_RUNNING: AtomicUsize = AtomicUsize::new(REFUSE_FROM_LEFT_RUNNING);
+        let dir = TempDir::new().unwrap();
+        let terminals = Terminals {
+            left_running: &LEFT_RUNNING,
+            ..Terminals::default()
+        };
+        let marker = dir.path().join(PLAIN_FILE);
+        let request = || OpenRequest {
+            cwd: dir.path().to_path_buf(),
+            command: Some(format!("{TOUCHES} {}", marker.display())),
+        };
+
+        let refused = terminals.start(request()).unwrap_err();
+        assert!(terminals.open().places.is_empty());
+        assert!(!marker.exists());
+        LEFT_RUNNING.store(REFUSE_FROM_LEFT_RUNNING - 1, Ordering::Release);
+        let started = terminals.start(request());
+        terminals.close_every();
+
+        assert_eq!(
+            refused.to_string(),
+            TerminalRefusal::LeftRunning.to_string()
+        );
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(started.is_ok(), "{started:?}");
+    }
+
+    #[test]
+    fn reaper_whose_thread_ended_takes_no_shell() {
+        let (shells, _adopted) = channel();
+        let worker = spawn(REAPER_THREAD, &LEFT_RUNNING, || {}).unwrap();
+        let _ = worker.ended.recv();
+        let reaper = Reaper {
+            shells: Mutex::new(Some(shells)),
+            worker: Mutex::new(Some(worker)),
+        };
+
+        assert!(matches!(reaper.adopter(), Err(TerminalRefusal::NoReaper)));
+    }
+
+    #[test_case(0, Ok(vec![SHELL_PID]) ; "listed")]
+    #[test_case(1, Err(()) ; "ps_failed")]
+    fn ps_counts_only_once_it_listed_every_process(
+        code: i32,
+        members: Result<Vec<libc::pid_t>, ()>,
+    ) {
+        let listed = std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << WAIT_STATUS_SHIFT),
+            stdout: format!("{SHELL_PID} {SESSION} S\n{REUSED_PID} {OTHER_SESSION} S\n{BACKGROUND_PID} {SESSION} Z\n")
+                .into_bytes(),
+            stderr: Vec::new(),
+        };
+
+        assert_eq!(ps_members(&listed, SESSION).map_err(|_| ()), members);
+    }
+
+    /// Holds a place for a terminal starting where no worktree is removed.
+    fn reserved(terminals: &Terminals) -> Result<Reservation<'_>, TerminalRefusal> {
+        terminals.reserve(Working::new(&env::temp_dir()))
+    }
+
+    #[test]
+    fn failed_start_of_a_terminal_refused_a_delete_frees_its_place() {
+        let terminals = Terminals::default();
+        let mut starting: Vec<Reservation> = (0..MAX_TERMINALS)
+            .map(|_| reserved(&terminals).unwrap())
+            .collect();
+        let first = starting.swap_remove(0);
+        let refused = terminals.close(first.id);
+
+        let failed = first.settle(Err(TerminalRefusal::start(START_FAILED)));
+        let after = reserved(&terminals);
+
+        assert!(matches!(refused, Err(TerminalRefusal::Starting(_))));
+        assert!(matches!(failed, Err(TerminalRefusal::Start(_))));
+        assert!(after.is_ok());
+    }
+
+    /// Kills a process a test started, on its way out, or only if it failed
+    /// for a process the server reaps, whose process id another may get.
+    #[cfg(target_os = "linux")]
+    struct KillOnDrop {
+        pid: libc::pid_t,
+        only_on_failure: bool,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if !self.only_on_failure || thread::panicking() {
+                // SAFETY: kill only sends a signal.
+                unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn delete_kills_a_process_whose_name_is_no_utf8() {
+        let rig = Rig::start();
+        let id = rig.open(Some(RENAMES_ITSELF));
+        let [renamed] = rig.pids(id)[..] else {
+            panic!("the shell did not print its process id");
+        };
+        let _renamed = KillOnDrop {
+            pid: renamed,
+            only_on_failure: true,
+        };
+        let stat_is_utf8 = fs::read_to_string(format!("/proc/{renamed}/stat")).is_ok();
+
+        let reply = rig.api(Method::DELETE, &at(TERMINAL_PATH, id), None);
+
+        assert!(!stat_is_utf8);
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(!held(renamed));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closed_terminal_frees_its_output_though_an_escaped_process_holds_it_open() {
+        let dir = TempDir::new().unwrap();
+        let terminals = Terminals::default();
+        let id = terminals
+            .start(OpenRequest {
+                cwd: dir.path().to_path_buf(),
+                command: Some(ESCAPES_HOLDING_THE_TERMINAL.to_owned()),
+            })
+            .unwrap()
+            .id;
+        let terminal = terminals.get(id).unwrap();
+        let printed = output_until(&terminal, |output| printed_pids(output).is_some());
+        let [escaped] = printed_pids(&printed).unwrap()[..] else {
+            panic!("the shell did not print the escaped process id");
+        };
+        let _escaped = KillOnDrop {
+            pid: escaped,
+            only_on_failure: false,
+        };
+        let output = Arc::downgrade(&terminal.shared);
+        drop(terminal);
+
+        terminals.close(id).unwrap();
+
+        assert!(alive(escaped));
+        assert!(output.upgrade().is_none());
+    }
+
+    #[test]
+    fn delete_of_a_terminal_still_starting_keeps_its_place_under_the_limit() {
+        let terminals = Terminals::default();
+        let starting: Vec<Reservation> = (0..MAX_TERMINALS)
+            .map(|_| reserved(&terminals).unwrap())
+            .collect();
+
+        let refused = terminals.close(starting[0].id).unwrap_err();
+        let beyond = reserved(&terminals);
+
+        assert_eq!(
+            refused.to_string(),
+            TerminalRefusal::Starting(starting[0].id).to_string()
+        );
+        assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
+        assert!(matches!(beyond, Err(TerminalRefusal::TooMany)));
+    }
+
+    /// Waits on `watched` from a thread of its own, so a wait that never
+    /// ends fails the test, and hands it back.
+    fn ready_in_time(watched: Watched) -> (Watched, bool) {
+        let (answered, answer) = channel();
+        thread::spawn(move || {
+            let ready = watched.ready().unwrap();
+            answered.send((watched, ready)).unwrap();
+        });
+        answer
+            .recv_timeout(WAIT)
+            .expect("the terminal was not waited on")
+    }
+
+    #[test]
+    fn worker_waits_on_the_terminal_until_it_closes() {
+        let pair = native_pty_system().openpty(START_SIZE).unwrap();
+        let (cancel, reader, writer) = watched(&*pair.master).unwrap();
+        let mut slave = File::options()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(pair.master.tty_name().unwrap())
+            .unwrap();
+        slave.write_all(LIVE_OUTPUT).unwrap();
+
+        let (reader, output) = ready_in_time(reader);
+        let (_, room) = ready_in_time(writer);
+        drop(cancel);
+        let (_, after_close) = ready_in_time(reader);
+
+        assert!(output);
+        assert!(room);
+        assert!(!after_close);
+    }
+
+    /// Runs on macOS, where a descriptor past FD_SETSIZE once kept the
+    /// reader from ever waking for the close.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_reader_past_what_select_takes_ends_once_the_terminal_closes() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: getrlimit only fills `limit`.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) },
+            0
+        );
+        limit.rlim_cur = libc::rlim_t::try_from(libc::FD_SETSIZE * 2)
+            .unwrap()
+            .min(limit.rlim_max);
+        // SAFETY: setrlimit only reads `limit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        let past_select = RawFd::try_from(libc::FD_SETSIZE).unwrap();
+        let pair = native_pty_system().openpty(START_SIZE).unwrap();
+        let mut below = Vec::new();
+        while below
+            .last()
+            .is_none_or(|file: &File| file.as_raw_fd() < past_select)
+        {
+            below.push(File::open(DEV_NULL).unwrap());
+        }
+        let (cancel, reader, _writer) = watched(&*pair.master).unwrap();
+        let watched = [reader.master.as_raw_fd(), reader.queue.as_raw_fd()];
+        let shared = Arc::new(Shared::new());
+        let reading = Arc::clone(&shared);
+        let worker = spawn(OUTPUT_THREAD, &LEFT_RUNNING, move || {
+            read_output(&reader.master, || reader.ready(), &reading);
+        })
+        .unwrap();
+
+        drop(cancel);
+
+        assert!(watched.iter().all(|fd| *fd >= past_select), "{watched:?}");
+        assert!(worker.join_by(Instant::now() + WAIT));
+        assert!(shared.exited());
+    }
+
+    #[test]
+    fn close_leaves_a_thread_that_never_ends_running_once_its_grace_passed() {
+        let dir = TempDir::new().unwrap();
+        let terminal = start_in(dir.path(), program(Some(WAITS_FOR_INPUT)));
+        drop(lock(&terminal.input).take());
+        lock(&terminal.workers)
+            .take()
+            .unwrap()
+            .end(Instant::now() + JOIN_GRACE);
+        let (release, held) = channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let blocked = || {
+            let held = Arc::clone(&held);
+            spawn(OUTPUT_THREAD, &LEFT_RUNNING, move || {
+                let _ = lock(&held).recv();
+            })
+            .unwrap()
+        };
+        let pair = native_pty_system().openpty(START_SIZE).unwrap();
+        let (cancel, _reader, _writer) = watched(&*pair.master).unwrap();
+        *lock(&terminal.workers) = Some(Workers {
+            cancel,
+            threads: [blocked(), blocked()],
+        });
+        let (closed, closing) = channel();
+
+        let closer = thread::spawn(move || {
+            closed.send(close_all(&[&terminal])).unwrap();
+        });
+        let left_running = closing.recv_timeout(WAIT);
+        drop(release);
+
+        assert_eq!(left_running, Ok(2));
+        closer.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_a_terminal_an_escaped_process_holds_leaves_none_of_its_threads_running() {
+        let dir = TempDir::new().unwrap();
+        let terminal = start_in(dir.path(), program(Some(ESCAPES_HOLDING_THE_TERMINAL)));
+        let printed = output_until(&terminal, |output| printed_pids(output).is_some());
+        let [escaped] = printed_pids(&printed).unwrap()[..] else {
+            panic!("the shell did not print the escaped process id");
+        };
+        let _escaped = KillOnDrop {
+            pid: escaped,
+            only_on_failure: false,
+        };
+
+        assert_eq!(close_all(&[&terminal]), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn entries(dir: &str) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn closing_terminals_whose_escaped_process_never_reads_their_input_leaves_no_thread_or_descriptor()
+     {
+        let dir = TempDir::new().unwrap();
+        let mut escaped = Vec::new();
+        let mut close_one = || {
+            let terminal = start_in(dir.path(), program(Some(ESCAPES_AND_NEVER_READS)));
+            let printed = output_until(&terminal, |output| printed_pids(output).is_some());
+            let [pid] = printed_pids(&printed).unwrap()[..] else {
+                panic!("the shell did not print the escaped process id");
+            };
+            escaped.push(KillOnDrop {
+                pid,
+                only_on_failure: false,
+            });
+            let queue = lock(&terminal.input).clone().unwrap();
+            while queue
+                .try_send(Bytes::from(vec![b'x'; MAX_INPUT_BYTES]))
+                .is_ok()
+            {}
+            drop(queue);
+            close_all(&[&terminal])
+        };
+        close_one();
+        let before = entries(DESCRIPTORS);
+
+        let left_running: Vec<usize> = (0..CLOSES).map(|_| close_one()).collect();
+
+        assert_eq!(left_running, [0; CLOSES]);
+        assert_eq!(entries(DESCRIPTORS), before);
+    }
+
+    #[test]
+    fn input_larger_than_the_terminal_holds_arrives_whole() {
+        let dir = TempDir::new().unwrap();
+        let counts_its_input = format!(
+            "exec /bin/sh -c 'stty raw -echo; echo {READY}; head -c {PASTE_BYTES} | wc -c'"
+        );
+        let terminal = start_in(dir.path(), program(Some(&counts_its_input)));
+        output_until(&terminal, |output| contains(output, READY));
+        let counted = PASTE_BYTES.to_string();
+
+        for frame in vec![b'x'; PASTE_BYTES].chunks(MAX_INPUT_BYTES) {
+            type_into(&terminal, frame);
+        }
+        let output = output_until(&terminal, |output| contains(output, &counted));
+
+        assert!(
+            contains(&output, &counted),
+            "{}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+
+    #[test]
+    fn terminal_keeps_the_users_configuration_of_the_terminal_the_server_runs_in() {
+        let dir = TempDir::new().unwrap();
+        let mut program = program(Some(PRINTS_ITS_ENVIRONMENT));
+        for mark in HOST_MARKS {
+            program.env_remove(mark);
+        }
+        for variable in KEPT_CONFIGURATION {
+            program.env(variable, HOST_VALUE);
+        }
+        let terminal = start_in(dir.path(), program);
+
+        let output = output_until(&terminal, |_| false);
+
+        let printed = String::from_utf8_lossy(&output);
+        for variable in KEPT_CONFIGURATION {
+            assert!(
+                printed.contains(&format!("{variable}={HOST_VALUE}")),
+                "{variable}: {printed}"
+            );
+        }
+    }
+
+    /// Prints the state directory Caudra resolves from its environment, when
+    /// a test runs it as a child process. A no-op otherwise.
+    #[test]
+    fn state_dir_resolver_process() {
+        if env::var_os(RESOLVES_ITS_STATE_DIR).is_none() {
+            return;
+        }
+        let state_dir = caudra_storage::paths::state_dir_path().unwrap();
+        println!("\n{STATE_DIR_MARK}{}", state_dir.display());
+    }
+
+    fn resolved_state_dir(printed: &[u8]) -> PathBuf {
+        let printed = String::from_utf8_lossy(printed);
+        let line = printed
+            .lines()
+            .find_map(|line| line.split_once(STATE_DIR_MARK))
+            .unwrap_or_else(|| panic!("no state directory printed: {printed}"))
+            .1;
+        PathBuf::from(line.trim_end())
+    }
+
+    /// A page's `caudra` must find the sessions the server keeps, which
+    /// Orca's data account moves into its own homes.
+    #[test]
+    fn terminal_resolves_the_state_dir_the_server_does() {
+        let dir = TempDir::new().unwrap();
+        let resolver = env::current_exe().unwrap();
+        let arguments = ["--exact", STATE_DIR_RESOLVER, "--nocapture"];
+        let mut server = Command::new(&resolver);
+        let mut program = CommandBuilder::new(&resolver);
+        server
+            .args(arguments)
+            .env(RESOLVES_ITS_STATE_DIR, HOST_VALUE);
+        program.args(arguments);
+        program.env(RESOLVES_ITS_STATE_DIR, HOST_VALUE);
+        for (variable, record, home) in ORCA_DATA_ACCOUNT {
+            let home = dir.path().join(home);
+            server.env(variable, &home).env(record, &home);
+            program.env(variable, &home);
+            program.env(record, &home);
+        }
+        let servers = resolved_state_dir(&server.output().unwrap().stdout);
+        let terminal = start_in(dir.path(), program);
+
+        let pages = resolved_state_dir(&output_until(&terminal, |_| false));
+
+        assert!(servers.starts_with(dir.path()), "{}", servers.display());
+        assert_eq!(pages, servers);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Signalled(Option<Signal>),
+        Reaped,
+    }
+
+    /// A shell that ignores hangups and dies only on its [`KILLS_TO_DIE`]th
+    /// kill, as when it starts a process between two kills.
+    #[derive(Default)]
+    struct Stubborn {
+        events: Mutex<Vec<Event>>,
+    }
+
+    impl Stubborn {
+        fn kills(&self) -> usize {
+            let events = lock(&self.events);
+            events
+                .iter()
+                .filter(|event| **event == Event::Signalled(Some(Signal::Kill)))
+                .count()
+        }
+    }
+
+    impl Processes for Stubborn {
+        fn signal(&self, signal: Option<Signal>) -> usize {
+            lock(&self.events).push(Event::Signalled(signal));
+            usize::from(self.kills() < KILLS_TO_DIE)
+        }
+
+        fn reap(&self) {
+            lock(&self.events).push(Event::Reaped);
+        }
+    }
+
+    #[test]
+    fn kill_is_resent_until_nothing_runs_and_the_shell_is_reaped_last() {
+        let stubborn = Stubborn::default();
+
+        let stopped = stop(&[&stubborn]);
+
+        assert_eq!(stubborn.kills(), KILLS_TO_DIE);
+        let events = lock(&stubborn.events);
+        assert_eq!(
+            stopped,
+            Stopped {
+                killed: 1,
+                survived: 0
+            }
+        );
+        assert_eq!(events.last(), Some(&Event::Reaped));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| **event == Event::Reaped)
+                .count(),
+            1
+        );
+    }
+
+    enum Offer {
+        Nothing,
+        UsedTicket,
+        OtherTerminalsTicket,
+        ChatTicket,
+    }
+
+    #[test_case(Offer::Nothing ; "no_ticket")]
+    #[test_case(Offer::UsedTicket ; "used_ticket")]
+    #[test_case(Offer::OtherTerminalsTicket ; "another_terminals_ticket")]
+    #[test_case(Offer::ChatTicket ; "chat_ticket")]
+    fn upgrade_without_a_fresh_ticket_for_this_terminal_is_unauthorized(offer: Offer) {
+        let rig = Rig::start();
+        let id = rig.open(Some(WAITS_FOR_INPUT));
+        let other = rig.open(Some(WAITS_FOR_INPUT));
+        let ticket = match offer {
+            Offer::Nothing => None,
+            Offer::UsedTicket => {
+                let ticket = rig.ticket(id);
+                let _first = rig.connect_with(id, END_CURSOR, Some(&ticket)).unwrap();
+                Some(ticket)
+            }
+            Offer::OtherTerminalsTicket => Some(rig.ticket(other)),
+            Offer::ChatTicket => Some(rig.ticket_at(TICKET_PATH)),
+        };
+
+        let Err(error) = rig.connect_with(id, END_CURSOR, ticket.as_deref()) else {
+            panic!("upgraded without a fresh ticket for this terminal");
+        };
+        let SocketError::Http(response) = *error else {
+            panic!("refused without an answer: {error}");
+        };
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.body().as_deref(),
+            Some(TERMINAL_TICKET_REFUSED.as_bytes())
+        );
+    }
+
+    #[test]
+    fn ticket_for_no_terminal_is_not_found() {
+        let rig = Rig::start();
+
+        let reply = rig.api(Method::POST, &at(TERMINAL_TICKET_PATH, TerminalId(1)), None);
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            reply.body,
+            TerminalRefusal::Unknown(TerminalId(1)).to_string()
+        );
+    }
+
+    #[test_case(SAME_GROUP ; "same_group")]
+    #[test_case(OWN_GROUP ; "own_group")]
+    #[test_case(IGNORES_HANGUP ; "ignores_hangup")]
+    #[test_case(OWN_GROUP_IGNORES_HANGUP ; "own_group_ignores_hangup")]
+    fn delete_kills_every_process_the_terminal_started(command: &str) {
+        let rig = Rig::start();
+        let id = rig.open(Some(command));
+        let pids = rig.pids(id);
+        assert!(pids.iter().all(|pid| alive(*pid)), "{pids:?}");
+
+        let reply = rig.api(Method::DELETE, &at(TERMINAL_PATH, id), None);
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(pids.iter().all(|pid| !alive(*pid)), "{pids:?}");
+        assert!(rig.listed().is_empty());
+    }
+
+    #[test]
+    fn server_stop_leaves_no_process_behind() {
+        let rig = Rig::start();
+        let first = rig.open(Some(SAME_GROUP));
+        let second = rig.open(Some(OWN_GROUP));
+        let third = rig.open(Some(OWN_GROUP_IGNORES_HANGUP));
+        let pids = [rig.pids(first), rig.pids(second), rig.pids(third)].concat();
+        let Rig { server, .. } = rig;
+
+        drop(server);
+
+        assert!(pids.iter().all(|pid| !alive(*pid)), "{pids:?}");
+    }
+
+    #[test]
+    fn delete_ends_a_process_that_starts_others_while_it_is_killed() {
+        let rig = Rig::start();
+        let id = rig.open(Some(FORKS_IGNORING_HANGUP));
+        let [session] = rig.pids(id)[..] else {
+            panic!("the shell did not print its process id");
+        };
+
+        let reply = rig.api(Method::DELETE, &at(TERMINAL_PATH, id), None);
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        let left = SystemTable.members(session).unwrap();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn exited_shell_stays_unreaped_until_its_terminal_closes() {
+        let rig = Rig::start();
+        let id = rig.open(Some(PRINTS_ITS_PID_AND_EXITS));
+        let [shell] = rig.pids(id)[..] else {
+            panic!("the shell did not print its process id");
+        };
+        let mut client = rig.connect(id, END_CURSOR);
+        let mut page = Page::default();
+        rig.read_until(&mut client, &mut page, |_| false);
+
+        let held_after_exit = held(shell);
+        let reply = rig.api(Method::DELETE, &at(TERMINAL_PATH, id), None);
+
+        assert_eq!(page.close, Some(EXITED_CLOSE));
+        assert!(held_after_exit);
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(!held(shell));
+    }
+
+    #[test]
+    fn terminal_dropped_without_a_close_kills_what_it_started() {
+        let dir = TempDir::new().unwrap();
+        let terminal = start_in(dir.path(), program(Some(SAME_GROUP)));
+        let pids = printed_pids(&output_until(&terminal, |output| {
+            printed_pids(output).is_some()
+        }))
+        .unwrap();
+
+        drop(terminal);
+
+        assert!(pids.iter().all(|pid| !alive(*pid)), "{pids:?}");
+    }
+
+    enum Cwd {
+        Relative,
+        Missing,
+        File,
+    }
+
+    #[test_case(Cwd::Relative ; "relative")]
+    #[test_case(Cwd::Missing ; "missing")]
+    #[test_case(Cwd::File ; "file")]
+    fn terminal_opens_only_in_an_existing_directory(cwd: Cwd) {
+        let rig = Rig::start();
+        let file = rig.dir.path().join(PLAIN_FILE);
+        fs::write(&file, LAST_WORD).unwrap();
+        let (cwd, refusal) = match cwd {
+            Cwd::Relative => {
+                let cwd = PathBuf::from(RELATIVE_DIR);
+                (cwd.clone(), TerminalRefusal::RelativeCwd(cwd))
+            }
+            Cwd::Missing => {
+                let cwd = rig.dir.path().join(MISSING_DIR);
+                (cwd.clone(), TerminalRefusal::NoDirectory(cwd))
+            }
+            Cwd::File => (file.clone(), TerminalRefusal::NoDirectory(file)),
+        };
+
+        let reply = rig.open_in(&cwd, None);
+
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.body, refusal.to_string());
+    }
+
+    #[test]
+    fn terminal_beyond_the_limit_is_refused_until_one_closes() {
+        let rig = Rig::start();
+        let open: Vec<TerminalId> = (0..MAX_TERMINALS)
+            .map(|_| rig.open(Some(WAITS_FOR_INPUT)))
+            .collect();
+
+        let refused = rig.open_in(rig.dir.path(), Some(WAITS_FOR_INPUT));
+        rig.api(Method::DELETE, &at(TERMINAL_PATH, open[0]), None);
+        let after_close = rig.open_in(rig.dir.path(), Some(WAITS_FOR_INPUT));
+
+        assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.body, TerminalRefusal::TooMany.to_string());
+        assert_eq!(after_close.status, StatusCode::CREATED);
+    }
+
+    #[test]
+    fn resize_reaches_the_shell() {
+        let rig = Rig::start();
+        let id = rig.open(Some(PRINTS_ITS_SIZE));
+
+        let reply = rig.api(
+            Method::PUT,
+            &at(TERMINAL_PATH, id),
+            Some(json!({ "cols": NEW_COLS, "rows": NEW_ROWS })),
+        );
+        let mut client = rig.connect(id, 0);
+        rig.type_in(&mut client, ENTER);
+        let mut page = Page::default();
+        rig.read_until(&mut client, &mut page, |page| page.shows(NEW_SIZE));
+
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+        assert!(
+            page.shows(NEW_SIZE),
+            "{}",
+            String::from_utf8_lossy(&page.output)
+        );
+    }
+
+    #[test_case(0, NEW_ROWS ; "no_columns")]
+    #[test_case(NEW_COLS, 0 ; "no_rows")]
+    #[test_case(MAX_DIMENSION + 1, NEW_ROWS ; "too_wide")]
+    fn size_outside_the_range_is_refused(cols: u16, rows: u16) {
+        let rig = Rig::start();
+        let id = rig.open(Some(WAITS_FOR_INPUT));
+
+        let reply = rig.api(
+            Method::PUT,
+            &at(TERMINAL_PATH, id),
+            Some(json!({ "cols": cols, "rows": rows })),
+        );
+
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply.body, TerminalRefusal::BadSize.to_string());
+    }
+
+    #[test]
+    fn input_frame_over_the_cap_closes_as_too_big() {
+        let rig = Rig::start();
+        let id = rig.open(Some(WAITS_FOR_INPUT));
+        let mut client = rig.connect(id, END_CURSOR);
+
+        rig.type_in(&mut client, &vec![b'x'; MAX_INPUT_BYTES + 1]);
+        let mut page = Page::default();
+        rig.read_until(&mut client, &mut page, |_| false);
+
+        assert_eq!(page.close, Some(u16::from(CloseCode::Size)));
+    }
+
+    /// The slow page reads nothing until the flood has ended, by which time
+    /// the ring holds only its last part.
+    #[test]
+    fn page_that_falls_behind_is_dropped_and_resumes_from_the_ring() {
+        let rig = Rig::start();
+        let id = rig.open(Some(&format!("exec head -c {FLOOD_BYTES} /dev/zero")));
+        let mut slow = rig.connect(id, 0);
+        let deadline = Instant::now() + WAIT;
+        while !rig.listed()[0].exited {
+            assert!(Instant::now() < deadline, "the flood did not end in time");
+            thread::sleep(EXIT_POLL);
+        }
+
+        let mut dropped = Page::default();
+        rig.read_until(&mut slow, &mut dropped, |_| false);
+        let mut resumed_client = rig.connect(id, dropped.output.len() as i64);
+        let mut resumed = Page::default();
+        rig.read_until(&mut resumed_client, &mut resumed, |_| false);
+
+        assert_eq!(dropped.close, Some(FELL_BEHIND_CLOSE));
+        let (control, replayed) = resumed.resumed.as_ref().unwrap();
+        assert_eq!(control["truncated"], true);
+        assert_eq!(*replayed, RING_BYTES);
+        assert_eq!(resumed.close, Some(EXITED_CLOSE));
+    }
+
+    #[test]
+    fn terminals_list_until_deleted() {
+        let rig = Rig::start();
+        let first = rig.open(Some(WAITS_FOR_INPUT));
+        let second = rig.open(None);
+
+        let both = rig.listed();
+        let deleted = rig.api(Method::DELETE, &at(TERMINAL_PATH, first), None);
+        let left = rig.listed();
+        let deleted_again = rig.api(Method::DELETE, &at(TERMINAL_PATH, first), None);
+
+        let cwd = rig.dir.path().to_path_buf();
+        assert_eq!(
+            both,
+            [
+                TerminalInfo {
+                    id: first,
+                    cwd: cwd.clone(),
+                    command: Some(WAITS_FOR_INPUT.to_owned()),
+                    exited: false,
+                },
+                TerminalInfo {
+                    id: second,
+                    cwd,
+                    command: None,
+                    exited: false,
+                },
+            ]
+        );
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            left.iter().map(|info| info.id).collect::<Vec<_>>(),
+            [second]
+        );
+        assert_eq!(deleted_again.status, StatusCode::NOT_FOUND);
+    }
+}

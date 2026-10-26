@@ -3,6 +3,7 @@ import type {
   SessionConfigOption,
   SessionConfigSelectOption,
 } from "@agentclientprotocol/sdk"
+import { SquareTerminalIcon } from "lucide-react"
 import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 
 import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
@@ -23,7 +24,7 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { baseName } from "@/lib/paths"
 import { HeldBanner } from "@/sessions/held-banner"
-import { useApp } from "@/store"
+import { terminalRefusal, useApp } from "@/store"
 
 const PICKERS = [MODEL_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
 const PLAN_MARKS: Record<PlanEntryStatus, string> = {
@@ -253,6 +254,28 @@ function ClosedBanner({ worktree }: { worktree: string }) {
   )
 }
 
+export const OPEN_IN_TERMINAL = "Open in terminal"
+
+/** Opens the session in Caudra's terminal UI, in a browser terminal, once
+ * nothing else holds it. */
+function OpenInTerminal({ session }: { session: ChatSession }) {
+  const openInTerminal = useApp((state) => state.openInTerminal)
+  const refusal = useApp((state) => terminalRefusal(state, session))
+  return (
+    <Button
+      size="sm"
+      variant="outline"
+      disabled={refusal !== null}
+      title={refusal ?? OPEN_IN_TERMINAL}
+      onClick={() => void openInTerminal(session.id)}
+      data-testid="open-in-terminal"
+    >
+      <SquareTerminalIcon />
+      {OPEN_IN_TERMINAL}
+    </Button>
+  )
+}
+
 /** The header's name for `session`: its title's start, or a stand-in while
  * it has no title or an empty one. */
 export function sessionTitle({ title }: Pick<ChatSession, "title">): string {
@@ -274,6 +297,7 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         </div>
         <Pickers options={session.configOptions} ready={ready} />
+        <OpenInTerminal session={session} />
       </header>
       <MessageList items={session.items} />
       <div className="flex flex-col gap-2 px-4 empty:hidden">

@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 use crate::ServeError;
 use crate::instance::ServerUrl;
 use crate::routes::AppState;
+use crate::terminal::TerminalId;
 
 const UNAUTHORIZED: &str = "Unauthorized: open the link `caudra serve` prints, or send the secret in serve.json as a bearer token\n";
 const LOGIN_REFUSED: &str =
@@ -41,6 +42,8 @@ pub const LOGIN_FRAGMENT: &str = "/#code=";
 const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A page asks for a ticket right before it opens its socket.
 pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
+/// A terminal's page asks for its ticket once the terminal started.
+pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
 
 type Fingerprint = [u8; SHA256_BYTES];
 
@@ -145,14 +148,14 @@ impl fmt::Debug for Ticket {
     }
 }
 
-/// Random codes that each work once before they expire, kept only as
-/// fingerprints.
-struct OneTimeCodes {
+/// Random codes that each work once before they expire, each for what it
+/// was minted for, kept only as fingerprints.
+struct OneTimeCodes<T = ()> {
     lifetime: Duration,
-    expiries: HashMap<Fingerprint, Instant>,
+    expiries: HashMap<Fingerprint, (Instant, T)>,
 }
 
-impl OneTimeCodes {
+impl<T: PartialEq> OneTimeCodes<T> {
     fn new(lifetime: Duration) -> Self {
         Self {
             lifetime,
@@ -160,18 +163,20 @@ impl OneTimeCodes {
         }
     }
 
-    fn mint(&mut self, now: Instant) -> Result<String, ServeError> {
-        self.expiries.retain(|_, expiry| now < *expiry);
+    fn mint(&mut self, now: Instant, purpose: T) -> Result<String, ServeError> {
+        self.expiries.retain(|_, (expiry, _)| now < *expiry);
         let code = random_token()?;
         self.expiries
-            .insert(fingerprint(&code), now + self.lifetime);
+            .insert(fingerprint(&code), (now + self.lifetime, purpose));
         Ok(code)
     }
 
-    fn redeem(&mut self, code: &str, now: Instant) -> bool {
+    /// Spends `code` whatever it was minted for, so a code offered for the
+    /// wrong purpose works nowhere after.
+    fn redeem(&mut self, code: &str, now: Instant, purpose: &T) -> bool {
         self.expiries
             .remove(&fingerprint(code))
-            .is_some_and(|expiry| now < expiry)
+            .is_some_and(|(expiry, minted_for)| now < expiry && minted_for == *purpose)
     }
 }
 
@@ -179,6 +184,7 @@ struct SignIn {
     login_codes: OneTimeCodes,
     devices: HashSet<Fingerprint>,
     tickets: OneTimeCodes,
+    terminal_tickets: OneTimeCodes<TerminalId>,
 }
 
 /// Who sent a request to `/api`. A browser may read, but only the command
@@ -221,6 +227,7 @@ impl Auth {
                 login_codes: OneTimeCodes::new(LOGIN_CODE_LIFETIME),
                 devices: HashSet::new(),
                 tickets: OneTimeCodes::new(TICKET_LIFETIME),
+                terminal_tickets: OneTimeCodes::new(TERMINAL_TICKET_LIFETIME),
             }),
         }
     }
@@ -230,12 +237,12 @@ impl Auth {
     }
 
     pub(crate) fn mint_login_code(&self, now: Instant) -> Result<LoginCode, ServeError> {
-        self.sign_in().login_codes.mint(now).map(LoginCode)
+        self.sign_in().login_codes.mint(now, ()).map(LoginCode)
     }
 
     pub(crate) fn redeem(&self, code: &str, now: Instant) -> Result<DeviceToken, LoginRefusal> {
         let mut sign_in = self.sign_in();
-        if !sign_in.login_codes.redeem(code, now) {
+        if !sign_in.login_codes.redeem(code, now, &()) {
             tracing::debug!("refused an unknown or expired login code");
             return Err(LoginRefusal::Unknown);
         }
@@ -248,11 +255,29 @@ impl Auth {
     }
 
     pub(crate) fn mint_ticket(&self, now: Instant) -> Result<Ticket, ServeError> {
-        self.sign_in().tickets.mint(now).map(Ticket)
+        self.sign_in().tickets.mint(now, ()).map(Ticket)
     }
 
     pub(crate) fn redeem_ticket(&self, ticket: &str, now: Instant) -> bool {
-        self.sign_in().tickets.redeem(ticket, now)
+        self.sign_in().tickets.redeem(ticket, now, &())
+    }
+
+    /// A ticket that opens a socket to terminal `id` alone.
+    pub(crate) fn mint_terminal_ticket(
+        &self,
+        id: TerminalId,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in().terminal_tickets.mint(now, id).map(Ticket)
+    }
+
+    pub(crate) fn redeem_terminal_ticket(
+        &self,
+        ticket: &str,
+        id: TerminalId,
+        now: Instant,
+    ) -> bool {
+        self.sign_in().terminal_tickets.redeem(ticket, now, &id)
     }
 
     fn principal(&self, headers: &HeaderMap) -> Option<Principal> {
@@ -403,6 +428,8 @@ mod tests {
     const COOKIE_NAME: &str = "caudra_serve";
     const ONE_SECOND: Duration = Duration::from_secs(1);
     const WRONG_CODE_FLOOD: usize = 1000;
+    const TERMINAL: TerminalId = TerminalId::new(1);
+    const OTHER_TERMINAL: TerminalId = TerminalId::new(2);
 
     enum Credential {
         Missing,
@@ -548,6 +575,51 @@ mod tests {
 
         assert!(auth.redeem_ticket(&ticket.0, now));
         assert!(!auth.redeem_ticket(&ticket.0, now));
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(TERMINAL_TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(TERMINAL_TICKET_LIFETIME, false ; "expired")]
+    fn terminal_ticket_works_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let ticket = auth.mint_terminal_ticket(TERMINAL, minted).unwrap();
+
+        assert_eq!(
+            auth.redeem_terminal_ticket(&ticket.0, TERMINAL, minted + age),
+            admitted
+        );
+    }
+
+    #[test]
+    fn terminal_ticket_opens_its_own_terminal_once() {
+        let now = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let ticket = auth.mint_terminal_ticket(TERMINAL, now).unwrap();
+
+        assert!(auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now));
+        assert!(!auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now));
+    }
+
+    #[test]
+    fn terminal_ticket_offered_for_another_terminal_is_spent() {
+        let now = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let ticket = auth.mint_terminal_ticket(TERMINAL, now).unwrap();
+
+        assert!(!auth.redeem_terminal_ticket(&ticket.0, OTHER_TERMINAL, now));
+        assert!(!auth.redeem_terminal_ticket(&ticket.0, TERMINAL, now));
+    }
+
+    #[test]
+    fn chat_and_terminal_tickets_never_stand_in_for_each_other() {
+        let now = Instant::now();
+        let auth = Auth::new(Secret::generate().unwrap());
+        let chat = auth.mint_ticket(now).unwrap();
+        let terminal = auth.mint_terminal_ticket(TERMINAL, now).unwrap();
+
+        assert!(!auth.redeem_terminal_ticket(&chat.0, TERMINAL, now));
+        assert!(!auth.redeem_ticket(&terminal.0, now));
     }
 
     #[test]

@@ -33,5 +33,6 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+caudra-storage = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }

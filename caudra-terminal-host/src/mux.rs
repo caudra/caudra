@@ -4,9 +4,10 @@ use std::ffi::OsString;
 use crate::herdr::HerdrEnv;
 use crate::orca::OrcaEnv;
 
-const ZELLIJ: &str = "ZELLIJ";
-const TMUX: &str = "TMUX";
-const SCREEN: &str = "STY";
+pub(crate) const ZELLIJ: &str = "ZELLIJ";
+pub(crate) const TMUX: &str = "TMUX";
+pub(crate) const TMUX_PANE: &str = "TMUX_PANE";
+pub(crate) const SCREEN: &str = "STY";
 const HERDR_TERM_PROGRAM: &str = "herdr";
 const TMUX_TERM_PROGRAM: &str = "tmux";
 const TERM: &str = "TERM";

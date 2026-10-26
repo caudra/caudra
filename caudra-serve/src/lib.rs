@@ -18,6 +18,7 @@ mod removals;
 mod routes;
 mod sessions;
 mod status;
+mod terminal;
 #[cfg(test)]
 mod test_server;
 
@@ -326,6 +327,7 @@ impl Server {
         let stop = CancellationToken::new();
         let stop_deadline = socket_limits.stop_deadline;
         let sockets = Arc::new(Sockets::new(Arc::clone(&acp), socket_limits, stop.clone()));
+        let terminals = projects.terminals();
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -360,9 +362,11 @@ impl Server {
                 version: VERSION.to_owned(),
                 pid: process::id(),
                 started_at: Timestamp::now(),
+                ephemeral: state_dir.is_ephemeral(),
             },
             stop: stop.clone(),
             sockets,
+            terminals: Arc::clone(&terminals),
             state_dir,
             projects,
             status,
@@ -375,6 +379,7 @@ impl Server {
             .spawn(move || {
                 let claim = runtime.block_on(serving.run(router));
                 let sessions = stop_sessions(acp);
+                terminals.close_every();
                 let runtime_stopped = match finish_worktree_changes(&changing) {
                     Ok(()) => stop_runtime(runtime),
                     Err(unfinished) => {

@@ -1,0 +1,520 @@
+import { expect, test } from "bun:test"
+
+import { HIGH_WATERMARK, LOW_WATERMARK, REPLAY_ALL } from "@/terminal/flow"
+import {
+  CONTROL_TAG,
+  EXITED_CLOSE,
+  FELL_BEHIND_CLOSE,
+  inputFrames,
+  MAX_INPUT_BYTES,
+  OUTPUT_TAG,
+  RETRY_FIRST_MS,
+  RETRY_MAX_MS,
+  SCREEN_RESET,
+  TerminalGone,
+  TerminalLink,
+  type LinkDeps,
+  type Screen,
+  type SocketEvents,
+} from "@/terminal/link"
+
+const TERMINAL = 3
+const TICKET = "ticket"
+const EARLIER = "earlier"
+const LIVE = "live"
+/** A close that is not the server's exit: the page went away. */
+const DROPPED = 1006
+const TRUNCATED_AT = 4096
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+const RESET = decoder.decode(SCREEN_RESET)
+
+interface Opened {
+  cursor: number
+  ticket: string
+  events: SocketEvents
+  sent: Uint8Array[]
+  closed: boolean
+}
+
+function output(text: string): Uint8Array {
+  const body = encoder.encode(text)
+  const frame = new Uint8Array(body.length + 1)
+  frame[0] = OUTPUT_TAG
+  frame.set(body, 1)
+  return frame
+}
+
+function control(cursor: number, truncated: boolean): Uint8Array {
+  return Uint8Array.of(CONTROL_TAG, ...encoder.encode(JSON.stringify({ cursor, truncated })))
+}
+
+/** A link over fake sockets, with what its screen showed and the timers it
+ * set, which only `fire` runs. Its screen draws at once, or, with
+ * `drawsLater`, only when `draw` says. A test may hand a screen of its own. */
+function rig(ticket: LinkDeps["ticket"] = async () => TICKET, drawsLater = false, screen?: Screen) {
+  const shown: string[] = []
+  const undrawn: { bytes: number; drawn: () => void }[] = []
+  const opened: Opened[] = []
+  const ended: number[] = []
+  const timers: { ms: number; run: () => void }[] = []
+  const link = new TerminalLink(
+    TERMINAL,
+    screen ?? {
+      write: (bytes, drawn) => {
+        shown.push(decoder.decode(bytes))
+        if (drawsLater) {
+          undrawn.push({ bytes: bytes.length, drawn })
+        } else {
+          drawn()
+        }
+      },
+    },
+    {
+      ticket,
+      openSocket: (id, cursor, ticket, events) => {
+        expect(id).toBe(TERMINAL)
+        const socket: Opened = { cursor, ticket, events, sent: [], closed: false }
+        opened.push(socket)
+        return { send: (input) => socket.sent.push(input), close: () => (socket.closed = true) }
+      },
+      setTimeout: (run, ms) => {
+        const timer = { ms, run }
+        timers.push(timer)
+        return () => timers.splice(timers.indexOf(timer), 1)
+      },
+      ended: (id) => ended.push(id),
+    }
+  )
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 0))
+  const fire = async () => {
+    for (const timer of timers.splice(0)) {
+      timer.run()
+    }
+    await settled()
+  }
+  /** Draws the oldest `frames` writes the screen holds, or all of them. */
+  const draw = async (frames = undrawn.length) => {
+    for (const { drawn } of undrawn.splice(0, frames)) {
+      drawn()
+    }
+    await settled()
+  }
+  const undrawnBytes = () => undrawn.reduce((sum, { bytes }) => sum + bytes, 0)
+  return { link, shown, opened, ended, timers, settled, fire, draw, undrawnBytes }
+}
+
+const FLOOD = "x".repeat(HIGH_WATERMARK + 1)
+const FRAME_BYTES = 64 * 1024
+/** Frames that fill the high watermark, and the one more the link still
+ * shows at it. */
+const FRAMES_TO_HIGH = HIGH_WATERMARK / FRAME_BYTES
+const FRAMES_PAST_HIGH = FRAMES_TO_HIGH + 1
+/** Frames the screen draws from just past the high watermark until what is
+ * left is down to the low one. */
+const FRAMES_TO_LOW = FRAMES_PAST_HIGH - LOW_WATERMARK / FRAME_BYTES
+/** What the server's ring replays at most. */
+const RING_FRAMES = FRAMES_TO_HIGH
+const REPLAYS = 4
+const FIRST = "a"
+const SECOND = "b"
+const FILLER = "x"
+
+function frameOf(letter: string): Uint8Array {
+  return output(letter.repeat(FRAME_BYTES))
+}
+
+/** Replays `letters` as a frame each from the socket's cursor, then its
+ * control frame. */
+function replay(socket: Opened, letters: string[]) {
+  for (const letter of letters) {
+    socket.events.frame(frameOf(letter))
+  }
+  socket.events.frame(control(socket.cursor + letters.length * FRAME_BYTES, false))
+}
+
+/** A socket with nothing to replay, then `frames` frames of live output. */
+function flood(socket: Opened, frames: number) {
+  replay(socket, [])
+  for (let frame = 0; frame < frames; frame++) {
+    socket.events.frame(frameOf(FILLER))
+  }
+}
+
+test.each([
+  ["a server's fell-behind close", FELL_BEHIND_CLOSE],
+  ["a dropped socket", DROPPED],
+])("%s past the high watermark reconnects only once the screen drew down to the low one", async (_, code) => {
+  const { opened, settled, fire, draw } = rig(undefined, true)
+  await settled()
+  flood(opened[0]!, FRAMES_PAST_HIGH)
+
+  opened[0]!.events.closed(code)
+  await fire()
+  const whileAboveHigh = opened.length
+  await draw(FRAMES_TO_LOW - 1)
+  await fire()
+  const whileAboveLow = opened.length
+  await draw(1)
+
+  expect(whileAboveHigh).toBe(1)
+  expect(whileAboveLow).toBe(1)
+  expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, FRAMES_PAST_HIGH * FRAME_BYTES])
+})
+
+test("fell-behind closes on a screen that does not draw leave no more than one replay past the high watermark", async () => {
+  const { opened, settled, undrawnBytes } = rig(undefined, true)
+  await settled()
+  flood(opened[0]!, FRAMES_PAST_HIGH)
+
+  let most = undrawnBytes()
+  for (let close = 0; close < REPLAYS; close++) {
+    const sockets = opened.length
+    opened.at(-1)!.events.closed(FELL_BEHIND_CLOSE)
+    await settled()
+    if (opened.length > sockets) {
+      replay(opened.at(-1)!, Array(RING_FRAMES).fill(FILLER))
+    }
+    most = Math.max(most, undrawnBytes())
+  }
+
+  expect(most).toBeLessThanOrEqual(HIGH_WATERMARK + FRAME_BYTES + RING_FRAMES * FRAME_BYTES)
+})
+
+test("output after a held frame waits behind it, though the screen drew below the high watermark", async () => {
+  const { link, shown, opened, settled, draw } = rig(undefined, true)
+  await settled()
+  flood(opened[0]!, FRAMES_PAST_HIGH)
+  opened[0]!.events.frame(frameOf(FIRST))
+
+  await draw(1)
+  opened[0]!.events.frame(frameOf(SECOND))
+  await draw()
+  replay(opened.at(-1)!, [FIRST, SECOND])
+  await draw()
+
+  expect(shown.map((text) => text[0]).filter((letter) => letter !== FILLER)).toEqual([FIRST, SECOND])
+  expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, FRAMES_PAST_HIGH * FRAME_BYTES])
+  expect(link.shown).toBe((FRAMES_PAST_HIGH + 2) * FRAME_BYTES)
+})
+
+test("replayed output counts toward the high watermark like live output", async () => {
+  const { shown, opened, settled, draw, undrawnBytes } = rig(undefined, true)
+  await settled()
+  flood(opened[0]!, FRAMES_PAST_HIGH)
+  opened[0]!.events.closed(FELL_BEHIND_CLOSE)
+  await draw(FRAMES_TO_LOW)
+  replay(opened[1]!, Array(RING_FRAMES).fill(FILLER))
+  const afterReplay = undrawnBytes()
+
+  opened[1]!.events.frame(frameOf(FIRST))
+
+  expect(afterReplay).toBeGreaterThan(HIGH_WATERMARK)
+  expect(shown.map((text) => text[0])).not.toContain(FIRST)
+})
+
+test("one frame past the high watermark waits for the screen to draw, on the same socket", async () => {
+  const { link, shown, opened, settled, draw } = rig(undefined, true)
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+  opened[0]!.events.frame(output(FLOOD))
+
+  opened[0]!.events.frame(output(LIVE))
+  const heldBack = [...shown]
+  await draw()
+
+  expect(heldBack).toEqual([FLOOD])
+  expect(shown).toEqual([FLOOD, LIVE])
+  expect(link.shown).toBe(FLOOD.length + LIVE.length)
+  expect(opened).toHaveLength(1)
+  expect(opened[0]!.closed).toBe(false)
+})
+
+test("output past the high watermark stops the socket until the screen drew, then resumes from what it shows", async () => {
+  const { link, shown, opened, settled, draw } = rig(undefined, true)
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+  opened[0]!.events.frame(output(FLOOD))
+
+  opened[0]!.events.frame(output(EARLIER))
+  opened[0]!.events.frame(output(LIVE))
+  const stopped = opened[0]!.closed
+  const socketsWhileUndrawn = opened.length
+  await draw()
+
+  expect(stopped).toBe(true)
+  expect(socketsWhileUndrawn).toBe(1)
+  expect(shown).toEqual([FLOOD])
+  expect(link.shown).toBe(FLOOD.length)
+  expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, FLOOD.length])
+})
+
+test("a replay shows once its control frame confirms where live output starts", async () => {
+  const { link, shown, opened, settled } = rig()
+  await settled()
+  const [socket] = opened
+
+  socket!.events.frame(output(EARLIER))
+  const beforeControl = [...shown]
+  socket!.events.frame(control(EARLIER.length, false))
+  socket!.events.frame(output(LIVE))
+
+  expect(socket!.cursor).toBe(REPLAY_ALL)
+  expect(beforeControl).toEqual([])
+  expect(shown).toEqual([EARLIER, LIVE])
+  expect(link.shown).toBe(EARLIER.length + LIVE.length)
+})
+
+test("a replay the ring could not start at the cursor clears the screen first", async () => {
+  const { link, shown, opened, settled } = rig()
+  await settled()
+
+  opened[0]!.events.frame(output(EARLIER))
+  opened[0]!.events.frame(control(TRUNCATED_AT, true))
+
+  expect(shown).toEqual([RESET, EARLIER])
+  expect(link.shown).toBe(TRUNCATED_AT)
+})
+
+test("a dropped socket reconnects from what the screen shows, with a fresh ticket", async () => {
+  const tickets: string[] = []
+  const { opened, timers, settled, fire } = rig(async () => {
+    tickets.push(TICKET)
+    return TICKET
+  })
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+  opened[0]!.events.frame(output(LIVE))
+
+  opened[0]!.events.closed(DROPPED)
+  const delays = timers.map((timer) => timer.ms)
+  await fire()
+
+  expect(delays).toEqual([RETRY_FIRST_MS])
+  expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, LIVE.length])
+  expect(tickets).toHaveLength(2)
+})
+
+test("a socket that fell behind reconnects at once, from what the screen shows", async () => {
+  const { opened, timers, settled } = rig()
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+  opened[0]!.events.frame(output(LIVE))
+
+  opened[0]!.events.closed(FELL_BEHIND_CLOSE)
+  await settled()
+
+  expect(timers).toEqual([])
+  expect(opened.map((socket) => socket.cursor)).toEqual([REPLAY_ALL, LIVE.length])
+})
+
+test("each failed reconnect waits twice as long, up to a cap, and a socket that replays starts over", async () => {
+  const { opened, timers, settled, fire } = rig()
+  await settled()
+  const delays: number[] = []
+  const drop = async () => {
+    opened.at(-1)!.events.closed(DROPPED)
+    delays.push(...timers.map((timer) => timer.ms))
+    await fire()
+  }
+
+  for (const _ of [1, 2, 3, 4, 5, 6]) {
+    await drop()
+  }
+  opened.at(-1)!.events.frame(control(REPLAY_ALL, false))
+  await drop()
+
+  const doubling = [1, 2, 4, 8, 16, 16].map((times) => Math.min(RETRY_FIRST_MS * times, RETRY_MAX_MS))
+  expect(delays).toEqual([...doubling, RETRY_FIRST_MS])
+})
+
+test("output from a socket that was replaced shows nowhere", async () => {
+  const { shown, opened, settled, fire } = rig()
+  await settled()
+  const [stale] = opened
+  stale!.events.closed(DROPPED)
+  await fire()
+
+  stale!.events.frame(control(REPLAY_ALL, false))
+  stale!.events.frame(output(EARLIER))
+
+  expect(shown).toEqual([])
+})
+
+test("an exited terminal says so and connects no more", async () => {
+  const { opened, ended, timers, settled } = rig()
+  await settled()
+
+  opened[0]!.events.closed(EXITED_CLOSE)
+
+  expect(ended).toEqual([TERMINAL])
+  expect(timers).toEqual([])
+})
+
+test("a terminal the server no longer runs ends without a socket", async () => {
+  const { opened, ended, timers, settled } = rig(async () => {
+    throw new TerminalGone()
+  })
+  await settled()
+
+  expect(opened).toEqual([])
+  expect(ended).toEqual([TERMINAL])
+  expect(timers).toEqual([])
+})
+
+test("a disposed link closes its socket and does not reconnect", async () => {
+  const { link, opened, timers, settled } = rig()
+  await settled()
+  const [socket] = opened
+
+  link.dispose()
+  socket!.events.closed(DROPPED)
+
+  expect(socket!.closed).toBe(true)
+  expect(timers).toEqual([])
+})
+
+test("a paste larger than a frame goes out in frames the server takes, in order", async () => {
+  const { link, opened, settled } = rig()
+  await settled()
+  const paste = new Uint8Array(MAX_INPUT_BYTES * 2 + 1).map((_, at) => at % 251)
+
+  link.input(paste)
+
+  const sent = opened[0]!.sent
+  expect(sent.map((frame) => frame.length)).toEqual([MAX_INPUT_BYTES, MAX_INPUT_BYTES, 1])
+  expect(Uint8Array.from(sent.flatMap((frame) => [...frame]))).toEqual(paste)
+})
+
+test("input the size of a frame stays one frame", () => {
+  expect(inputFrames(new Uint8Array(MAX_INPUT_BYTES))).toHaveLength(1)
+})
+
+const ESC = "\x1b"
+const BEL = "\x07"
+const CAN = "\x18"
+const OSC_START = "]"
+const RIS_FINAL = "c"
+const OLD = "old"
+const NEW = "new"
+const UNFINISHED_TITLE = `${ESC}${OSC_START}0;ti`
+const VISIBLE = "visible"
+
+/**
+ * A screen that draws only when `draw` says, and parses as xterm does for
+ * what these tests need: an OSC string runs until BEL, CAN abandons it, and
+ * RIS clears the screen and the parser. Its `reset` clears what shows at
+ * once and leaves the parser be, as xterm's `reset()` does.
+ */
+function modelScreen() {
+  const queued: { bytes: Uint8Array; drawn: () => void }[] = []
+  let shows = ""
+  let state: "text" | "escape" | "osc" = "text"
+  const parse = (text: string) => {
+    for (const char of text) {
+      if (state === "osc") {
+        state = char === BEL || char === CAN ? "text" : "osc"
+      } else if (state === "escape") {
+        state = char === OSC_START ? "osc" : "text"
+        shows = char === RIS_FINAL ? "" : shows
+      } else if (char === ESC) {
+        state = "escape"
+      } else if (char !== CAN) {
+        shows += char
+      }
+    }
+  }
+  const screen = {
+    write: (bytes: Uint8Array, drawn: () => void) => queued.push({ bytes, drawn }),
+    reset: () => (shows = ""),
+  }
+  const draw = () => {
+    for (const { bytes, drawn } of queued.splice(0)) {
+      parse(decoder.decode(bytes))
+      drawn()
+    }
+  }
+  return { screen, draw, shows: () => shows }
+}
+
+/** Shows `before` on one socket, drops it, and replays `replayed` cut short
+ * on the next, drawing what came before the drop only if `drawnBeforeDrop`. */
+async function truncatedReplayAfter(before: string, replayed: string, drawnBeforeDrop: boolean) {
+  const model = modelScreen()
+  const { opened, settled, fire } = rig(undefined, true, model.screen)
+  await settled()
+  opened[0]!.events.frame(control(REPLAY_ALL, false))
+  opened[0]!.events.frame(output(before))
+  if (drawnBeforeDrop) {
+    model.draw()
+  }
+  opened[0]!.events.closed(DROPPED)
+  await fire()
+  opened[1]!.events.frame(output(replayed))
+  opened[1]!.events.frame(control(TRUNCATED_AT, true))
+  model.draw()
+  return model.shows()
+}
+
+test("a replay cut short clears output the screen had yet to draw before it", async () => {
+  expect(await truncatedReplayAfter(OLD, NEW, false)).toBe(NEW)
+})
+
+test("a replay cut short shows though the output before it left an escape string open", async () => {
+  expect(await truncatedReplayAfter(UNFINISHED_TITLE, VISIBLE, true)).toBe(VISIBLE)
+})
+
+test("a socket that falls behind before its control frame waits twice as long each time", async () => {
+  const { opened, timers, settled, fire } = rig()
+  await settled()
+  const delays: number[] = []
+
+  for (const _ of [1, 2, 3]) {
+    opened.at(-1)!.events.closed(FELL_BEHIND_CLOSE)
+    delays.push(...timers.map((timer) => timer.ms))
+    await fire()
+  }
+
+  expect(delays).toEqual([RETRY_FIRST_MS, RETRY_FIRST_MS * 2, RETRY_FIRST_MS * 4])
+  expect(opened).toHaveLength(4)
+})
+
+test.each([
+  ["no JSON", "{"],
+  ["a negative cursor", '{"cursor":-1,"truncated":false}'],
+  ["a fractional cursor", '{"cursor":1.5,"truncated":false}'],
+  ["a cursor past a safe integer", `{"cursor":${2 ** 53},"truncated":false}`],
+  ["a cursor in quotes", '{"cursor":"7","truncated":false}'],
+  ["no truncated", '{"cursor":7}'],
+  ["truncated in words", '{"cursor":7,"truncated":"yes"}'],
+  ["an array", "[7,false]"],
+  ["null", "null"],
+])("a control frame with %s closes its socket, which backs off", async (_, body) => {
+  const { shown, opened, timers, settled } = rig()
+  await settled()
+  opened[0]!.events.frame(output(EARLIER))
+
+  opened[0]!.events.frame(Uint8Array.of(CONTROL_TAG, ...encoder.encode(body)))
+
+  expect(opened[0]!.closed).toBe(true)
+  expect(timers.map((timer) => timer.ms)).toEqual([RETRY_FIRST_MS])
+  expect(shown).toEqual([])
+})
+
+test("a control frame's other fields change nothing but where live output starts", async () => {
+  const { shown, ended, opened, settled } = rig()
+  await settled()
+  const [socket] = opened
+  socket!.events.frame(output(EARLIER))
+
+  socket!.events.frame(
+    Uint8Array.of(
+      CONTROL_TAG,
+      ...encoder.encode(JSON.stringify({ cursor: EARLIER.length, truncated: false, kind: "closed", why: "exited" }))
+    )
+  )
+
+  expect(ended).toEqual([])
+  expect(shown).toEqual([EARLIER])
+  expect(socket!.closed).toBe(false)
+})

@@ -24,6 +24,7 @@ hyper-util = { workspace = true, features = ["service", "tokio"] }
 include_dir = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde"] }
 piper = { workspace = true }
+portable-pty = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

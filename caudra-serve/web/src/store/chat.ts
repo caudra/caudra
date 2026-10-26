@@ -14,6 +14,8 @@ import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 export const RETRY_FIRST_MS = 500
 export const RETRY_MAX_MS = 8000
 const NO_TICKET = "The Caudra server gave no chat ticket"
+export const NOT_CONNECTED = "The chat is not connected, so it cannot let go of the session"
+export const CLOSE_UNANSWERED = "The chat lost the server before it let go of the session"
 /** How many pages of the server's session list a reload looks through for
  * the session its address names. */
 const MAX_LIST_PAGES = 50
@@ -77,6 +79,9 @@ export interface ChatState {
   /** Shows a session the server lists, loading it unless it shows already;
    * one that failed or showed read-only is loaded again. */
   open: (session: Pick<ListedSession, "id" | "cwd" | "title">) => void
+  /** Closes a session the page shows and stops showing it, so another
+   * program may open it. */
+  release: (sessionId: string) => Promise<void>
   /** A page of the server's sessions, newest first: the newest page, or the
    * one `cursor` starts. */
   listSessions: (cursor?: string) => Promise<SessionPage>
@@ -370,6 +375,17 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           connecting = null
         })
       return connecting
+    }
+
+    /** Closes the session `through`, done only once the server said so. */
+    async function closeOn(through: AcpChannel | null, sessionId: string) {
+      if (through === null) {
+        throw new Error(NOT_CONNECTED)
+      }
+      const lost = through.closed.then(() => {
+        throw new Error(CLOSE_UNANSWERED)
+      })
+      await Promise.race([through.closeSession(sessionId), lost])
     }
 
     function patch(sessionId: string, change: Partial<ChatSession>) {
@@ -753,6 +769,21 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         } else {
           void load(channel, channelNumber, listed.id, shown !== undefined)
         }
+      },
+      release: async (sessionId) => {
+        const session = get().sessions[sessionId]
+        if (session === undefined) {
+          return
+        }
+        if (session.readiness === "ready") {
+          await closeOn(channel, sessionId)
+        }
+        restorations.delete(sessionId)
+        const { activeSessionId } = get()
+        set({
+          sessions: Object.fromEntries(Object.entries(get().sessions).filter(([id]) => id !== sessionId)),
+          activeSessionId: activeSessionId === sessionId ? null : activeSessionId,
+        })
       },
       listSessions: async (cursor) => {
         const through = await connect()

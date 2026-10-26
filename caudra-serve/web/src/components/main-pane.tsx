@@ -2,6 +2,7 @@ import { ChatPane } from "@/chat/chat-pane"
 import { ServerText } from "@/components/server-text"
 import { serverSummary } from "@/lib/server-status"
 import { useApp } from "@/store"
+import { MainTabs } from "@/terminal/terminal-tabs"
 
 const SIGN_IN = "Run `caudra serve` and open the link it prints to sign in."
 
@@ -11,13 +12,13 @@ export function MainPane() {
   const refusal = useApp((state) => state.refusal)
   if (connection === "online") {
     return (
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {refusal && (
           <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground">
             <ServerText message={refusal} /> You are still signed in.
           </p>
         )}
-        <ChatPane intro={summary && <p data-testid="server-summary">{summary}</p>} />
+        <MainTabs chat={<ChatPane intro={summary && <p data-testid="server-summary">{summary}</p>} />} />
       </div>
     )
   }

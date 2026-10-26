@@ -20,6 +20,7 @@ if (styleNonce) {
 const store = createAppStore({
   fetch: (path, init) => fetch(path, init),
   storage: localStorage,
+  tabStorage: sessionStorage,
   openSocket: (ticket) => openAcpSocket(socketUrl(location), ticket),
   route: locationRoute(),
   schedule: (flush) => requestAnimationFrame(flush),

@@ -5,7 +5,7 @@ use std::time::Instant;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use caudra_storage::StateDir;
 use http::header::{
@@ -29,6 +29,9 @@ use crate::placeholder::pages;
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::status::{self, STATUS_PATH, StatusHub};
+use crate::terminal::{
+    self, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
+};
 use crate::{SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -49,6 +52,9 @@ pub(crate) struct ServerInfo {
     pub version: String,
     pub pid: u32,
     pub started_at: Timestamp,
+    /// Sessions live in a root that goes with the server, which a `caudra`
+    /// started from a terminal does not find.
+    pub ephemeral: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +80,7 @@ pub(crate) struct AppState {
     pub info: ServerInfo,
     pub stop: CancellationToken,
     pub sockets: Arc<Sockets>,
+    pub terminals: Arc<Terminals>,
     pub state_dir: StateDir,
     pub projects: Projects,
     pub status: StatusHub,
@@ -104,6 +111,9 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
         .route(SESSION_PATH, get(projects::session_directory))
         .route(STATUS_PATH, get(status::stream))
+        .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
+        .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
+        .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -115,6 +125,7 @@ pub(crate) fn router(state: AppState) -> Router {
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
         .route(ACP_PATH, get(acp_socket::upgrade))
+        .route(TERMINAL_CONNECT_PATH, get(terminal::connect))
         .merge(api)
         .with_state(state)
         .layer(middleware::from_fn(require_loopback_host))
@@ -183,7 +194,6 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use http::Method;
-    #[cfg(not(feature = "web-ui"))]
     use test_case::test_case;
 
     use super::*;
@@ -192,6 +202,25 @@ mod tests {
     #[cfg(not(feature = "web-ui"))]
     use crate::test_server::PAGE_PATH;
     use crate::test_server::TestServer;
+
+    const EPHEMERAL_FIELD: &str = "ephemeral";
+
+    #[test_case(false ; "persistent")]
+    #[test_case(true ; "ephemeral")]
+    fn info_says_whether_sessions_go_with_the_server(ephemeral: bool) {
+        let server = if ephemeral {
+            TestServer::start_ephemeral()
+        } else {
+            TestServer::start()
+        };
+
+        let reply = server.send(Method::GET, INFO_PATH, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        let info: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        assert_eq!(info[EPHEMERAL_FIELD], ephemeral);
+    }
 
     #[test]
     fn api_responses_are_never_cached_framed_or_sniffed() {

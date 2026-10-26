@@ -15,17 +15,17 @@ use base64::engine::general_purpose::STANDARD;
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use http::header::{
     CONNECTION, HOST, ORIGIN, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_PROTOCOL,
     SEC_WEBSOCKET_VERSION, UPGRADE, WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use hyper::upgrade::Upgraded;
+use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, MissedTickBehavior};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -59,9 +59,9 @@ const FOREIGN_ORIGIN: &str = "Only a page this server served may open a socket\n
 /// The server speaks plain HTTP on loopback, so its pages have this scheme.
 const PAGE_SCHEME: &str = "http://";
 const TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/acp/ticket, offered as a caudra.ticket.<ticket> subprotocol\n";
-const TOO_MANY_SOCKETS: &str = "Too many sockets are open; close a tab and try again\n";
+pub(crate) const TOO_MANY_SOCKETS: &str = "Too many sockets are open; close a tab and try again\n";
 const NO_TICKET: &str = "No secure random source\n";
-const BEARER_SCHEME: &str = "Bearer";
+pub(crate) const BEARER_SCHEME: &str = "Bearer";
 /// What one socket may hold, in pipe buffer each way and in frames queued for
 /// the page. Beyond it, the host's own queue holds what the page has not
 /// read, up to the budget at which the host cuts the connection off.
@@ -154,6 +154,27 @@ impl Sockets {
         }
     }
 
+    /// A socket's share of the limit, while one is free.
+    pub(crate) fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
+        if slot.is_none() {
+            tracing::warn!(
+                max = self.limits.max_sockets,
+                "refused a socket beyond the limit"
+            );
+        }
+        slot
+    }
+
+    pub(crate) fn limits(&self) -> Arc<SocketLimits> {
+        Arc::clone(&self.limits)
+    }
+
+    /// Cancelled once the server stops, which closes every socket.
+    pub(crate) fn stop(&self) -> CancellationToken {
+        self.stop.clone()
+    }
+
     /// Waits until the last socket has closed.
     pub(crate) async fn drain(&self) {
         let _all_free = self.slots.acquire_many(self.limits.max_sockets).await;
@@ -197,51 +218,92 @@ pub(crate) async fn ticket(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// What a socket route asks of its opening handshake: the subprotocol the
+/// page asks for, and what a page hears that asks for another one or offers
+/// no fresh ticket.
+pub(crate) struct Handshake {
+    pub protocol: &'static str,
+    pub no_protocol: &'static str,
+    pub ticket_refused: &'static str,
+}
+
+const ACP_HANDSHAKE: Handshake = Handshake {
+    protocol: ACP_PROTOCOL,
+    no_protocol: NO_ACP_PROTOCOL,
+    ticket_refused: TICKET_REFUSED,
+};
+
+/// A handshake a socket route took: the upgrade to serve once it lands, and
+/// the answer that switches protocols.
+pub(crate) struct Accepted {
+    pub upgrading: OnUpgrade,
+    pub response: Response,
+}
+
 /// Upgrades a request that carries a fresh ticket, then serves ACP on it.
 pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, mut request: Request) -> Response {
-    let headers = request.headers();
-    let key = match handshake_key(headers) {
-        Ok(key) => key,
-        Err(refusal) => return refusal.into_response(),
+    let accepted = match accept(&mut request, &ACP_HANDSHAKE, |ticket| {
+        state.auth.redeem_ticket(ticket, Instant::now())
+    }) {
+        Ok(accepted) => accepted,
+        Err(refusal) => return *refusal,
     };
-    let accept = derive_accept_key(key.as_bytes());
-    if !same_origin(headers) {
-        tracing::debug!(origin = ?headers.get(ORIGIN), "refused a socket from another origin");
-        return (StatusCode::FORBIDDEN, FOREIGN_ORIGIN).into_response();
-    }
-    if !offered_protocols(headers).any(|protocol| protocol == ACP_PROTOCOL) {
-        return (StatusCode::BAD_REQUEST, NO_ACP_PROTOCOL).into_response();
-    }
-    let ticket = offered_protocols(headers)
-        .find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX));
-    if !ticket.is_some_and(|ticket| state.auth.redeem_ticket(ticket, Instant::now())) {
-        tracing::debug!("refused a socket without a fresh ticket");
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, BEARER_SCHEME)],
-            TICKET_REFUSED,
-        )
-            .into_response();
-    }
     let sockets = &state.sockets;
-    let Ok(slot) = Arc::clone(&sockets.slots).try_acquire_owned() else {
-        tracing::warn!(
-            max = sockets.limits.max_sockets,
-            "refused a socket beyond the limit"
-        );
+    let Some(slot) = sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
-    let upgrading = hyper::upgrade::on(&mut request);
     let connector = Arc::clone(&sockets.connector);
-    let limits = Arc::clone(&sockets.limits);
-    let stop = sockets.stop.clone();
+    let limits = sockets.limits();
+    let stop = sockets.stop();
     tokio::spawn(async move {
-        match upgrading.await {
+        match accepted.upgrading.await {
             Ok(upgraded) => serve(upgraded, connector.as_ref(), &limits, stop).await,
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
         drop(slot);
     });
+    accepted.response
+}
+
+/// Takes a WebSocket opening handshake from a page this server served that
+/// asks for `handshake`'s subprotocol and offers a ticket `redeem` spends.
+/// Every check that refuses before the ticket leaves it unspent.
+pub(crate) fn accept(
+    request: &mut Request,
+    handshake: &Handshake,
+    redeem: impl FnOnce(&str) -> bool,
+) -> Result<Accepted, Box<Response>> {
+    let headers = request.headers();
+    let key = handshake_key(headers).map_err(|refusal| Box::new(refusal.into_response()))?;
+    let accept = derive_accept_key(key.as_bytes());
+    if !same_origin(headers) {
+        tracing::debug!(origin = ?headers.get(ORIGIN), "refused a socket from another origin");
+        return Err(Box::new(
+            (StatusCode::FORBIDDEN, FOREIGN_ORIGIN).into_response(),
+        ));
+    }
+    if !offered_protocols(headers).any(|protocol| protocol == handshake.protocol) {
+        return Err(Box::new(
+            (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
+        ));
+    }
+    let ticket = offered_protocols(headers)
+        .find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX));
+    if !ticket.is_some_and(redeem) {
+        tracing::debug!("refused a socket without a fresh ticket");
+        return Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                [(WWW_AUTHENTICATE, BEARER_SCHEME)],
+                handshake.ticket_refused,
+            )
+                .into_response(),
+        ));
+    }
+    let Ok(accept) = HeaderValue::from_str(&accept) else {
+        tracing::error!("unusable accept key");
+        return Err(Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+    };
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     let headers = response.headers_mut();
@@ -249,18 +311,13 @@ pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, mut request: Req
     headers.insert(CONNECTION, HeaderValue::from_static(CONNECTION_UPGRADE));
     headers.insert(
         SEC_WEBSOCKET_PROTOCOL,
-        HeaderValue::from_static(ACP_PROTOCOL),
+        HeaderValue::from_static(handshake.protocol),
     );
-    match HeaderValue::from_str(&accept) {
-        Ok(accept) => {
-            headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
-        }
-        Err(error) => {
-            tracing::error!(%error, "unusable accept key");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    }
-    response
+    headers.insert(SEC_WEBSOCKET_ACCEPT, accept);
+    Ok(Accepted {
+        upgrading: hyper::upgrade::on(request),
+        response,
+    })
 }
 
 /// The client's key, when the request is a WebSocket opening handshake of
@@ -413,7 +470,7 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
 }
 
 /// What to tell a page whose message the socket could not take.
-fn refusal_code(error: &SocketError) -> Option<CloseCode> {
+pub(crate) fn refusal_code(error: &SocketError) -> Option<CloseCode> {
     match error {
         SocketError::Capacity(_) => Some(CloseCode::Size),
         SocketError::Utf8(_) => Some(CloseCode::Invalid),
@@ -424,7 +481,7 @@ fn refusal_code(error: &SocketError) -> Option<CloseCode> {
 
 /// Sends a close frame, then waits for the page's own close, or for it to
 /// hang up, before the caller drops the connection.
-async fn close_with<S: SocketRead + SocketWrite + Unpin>(
+pub(crate) async fn close_with<S: SocketRead + SocketWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
     code: CloseCode,
 ) {
@@ -448,8 +505,8 @@ async fn forward(input: &mut piper::Writer, message: &[u8]) -> std::io::Result<(
 }
 
 /// A send the page does not take within `timeout` ends the socket.
-async fn send<S: SocketRead + SocketWrite + Unpin>(
-    socket: &mut WebSocketStream<S>,
+pub(crate) async fn send<K: Sink<Message, Error = SocketError> + Unpin>(
+    socket: &mut K,
     message: Message,
     timeout: Duration,
 ) -> bool {

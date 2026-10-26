@@ -15,6 +15,8 @@ export interface ServerInfo {
   version: string
   pid: number
   started_at: string
+  /** Sessions go with the server, so no `caudra` it starts finds them. */
+  ephemeral: boolean
 }
 
 export type Fetch = (path: string, init?: RequestInit) => Promise<Response>

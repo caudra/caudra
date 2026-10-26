@@ -44,6 +44,7 @@ const WORKTREES_DIRECTORY: &str = "worktrees";
 /// the connection reaches its lifetime, and drops it once the drain budget
 /// after that has passed.
 pub(crate) const UNFINISHED_BODY: &str = "POST /auth/login HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 64\r\n\r\n{\"code\":";
+const VOLATILE_ROOT: &str = "volatile";
 
 pub(crate) struct Reply {
     pub status: StatusCode,
@@ -103,6 +104,22 @@ impl TestServer {
         Self::start_full(limits, SOCKET_LIMITS, acp, projects_of, status)
     }
 
+    /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
+    pub(crate) fn start_ephemeral() -> Self {
+        let state = TempDir::new().unwrap();
+        let root = state.path().canonicalize().unwrap();
+        let state_dir = StateDir::split(root.join(VOLATILE_ROOT), root);
+        Self::start_over(
+            state,
+            state_dir,
+            SERVE_LIMITS,
+            SOCKET_LIMITS,
+            echo(),
+            projects_of,
+            no_status(),
+        )
+    }
+
     fn start_full(
         limits: Limits,
         socket_limits: SocketLimits,
@@ -110,9 +127,29 @@ impl TestServer {
         projects: impl FnOnce(&StateDir) -> Projects,
         status: StatusFeed,
     ) -> Self {
-        let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let state = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
+        Self::start_over(
+            state,
+            state_dir,
+            limits,
+            socket_limits,
+            acp,
+            projects,
+            status,
+        )
+    }
+
+    fn start_over(
+        state: TempDir,
+        state_dir: StateDir,
+        limits: Limits,
+        socket_limits: SocketLimits,
+        acp: Arc<dyn AcpConnector>,
+        projects: impl FnOnce(&StateDir) -> Projects,
+        status: StatusFeed,
+    ) -> Self {
+        let any_port = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let projects = projects(&state_dir);
         Self {
             server: Server::start(

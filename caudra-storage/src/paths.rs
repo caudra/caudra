@@ -9,6 +9,28 @@ use std::sync::OnceLock;
 use etcetera::base_strategy::BaseStrategy;
 
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
+/// Every variable whose value can move a directory Caudra resolves: its
+/// namespace; etcetera's base strategy, XDG's below `HOME` on Linux and macOS
+/// and the known folders below `USERPROFILE` on Windows; the temporary
+/// directory `env::temp_dir` reads, `TMPDIR`, or on Windows `TMP`, `TEMP`, and
+/// for a process running as SYSTEM `SystemTemp`; and the runtime directory an
+/// ephemeral run keeps its sessions in.
+pub const RESOLVER_VARIABLES: &[&str] = &[
+    NAMESPACE_ENV,
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SystemTemp",
+    crate::XDG_RUNTIME_DIR_ENV,
+];
 #[cfg(unix)]
 const DIRECTORY_MODE: u32 = 0o700;
 #[cfg(unix)]
@@ -469,10 +491,19 @@ pub fn user_config_dir(config: Option<&Path>, subdir: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::process::Command;
+
     use test_case::test_case;
 
     use super::*;
 
+    const RESOLVES_ITS_DIRECTORIES: &str = "CAUDRA_TEST_RESOLVES_ITS_DIRECTORIES";
+    #[cfg(unix)]
+    const DIRECTORY_RESOLVER: &str = "paths::tests::directory_resolver_process";
+    const RESOLVED_MARK: &str = "resolved=";
+    #[cfg(unix)]
+    const RESOLVING: &str = "resolving";
     #[cfg(unix)]
     const MODE_MASK: u32 = 0o777;
     #[cfg(unix)]
@@ -524,6 +555,62 @@ mod tests {
         fn runtime_dir(&self) -> Option<PathBuf> {
             None
         }
+    }
+
+    /// Prints every directory Caudra resolves from its environment, when a
+    /// test runs it as a child process. A no-op otherwise.
+    #[test]
+    fn directory_resolver_process() {
+        if env::var_os(RESOLVES_ITS_DIRECTORIES).is_none() {
+            return;
+        }
+        let paths = resolve().unwrap();
+        let ephemeral = crate::ephemeral_parent();
+        for dir in [
+            &paths.config,
+            &paths.data,
+            &paths.state,
+            &paths.logs,
+            &paths.cache,
+            &paths.scratch,
+            &ephemeral,
+        ] {
+            println!("\n{RESOLVED_MARK}{}", dir.display());
+        }
+    }
+
+    #[cfg(unix)]
+    fn resolved_directories(mut resolver: Command) -> Vec<String> {
+        let output = resolver
+            .args(["--exact", DIRECTORY_RESOLVER, "--nocapture"])
+            .env(RESOLVES_ITS_DIRECTORIES, RESOLVING)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once(RESOLVED_MARK))
+            .map(|(_, dir)| dir.to_owned())
+            .collect()
+    }
+
+    /// Nothing outside [`RESOLVER_VARIABLES`] moves a directory Caudra
+    /// resolves, of what this environment holds.
+    #[cfg(unix)]
+    #[test]
+    fn directories_resolve_from_the_resolver_variables_alone() {
+        let resolver = env::current_exe().unwrap();
+        let mut alone = Command::new(&resolver);
+        alone.env_clear().envs(
+            RESOLVER_VARIABLES
+                .iter()
+                .filter_map(|name| Some((name, env::var_os(name)?))),
+        );
+
+        let from_everything = resolved_directories(Command::new(&resolver));
+        let from_the_resolver_variables = resolved_directories(alone);
+
+        assert!(!from_everything.is_empty());
+        assert_eq!(from_the_resolver_variables, from_everything);
     }
 
     #[test]

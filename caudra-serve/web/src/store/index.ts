@@ -7,19 +7,26 @@ import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
 import { createStatusSlice, type StatusState } from "@/store/status"
+import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
 
 export * from "@/store/chat"
 export * from "@/store/projects"
 export * from "@/store/sessions"
 export * from "@/store/shell"
 export * from "@/store/status"
+export * from "@/store/terminals"
 
 /** The page's one store: the server connection, the chat over it, the
  * sessions the sidebar lists, the projects and worktrees it groups them
- * under, and what each session does. */
-export type AppState = ShellState & ChatState & SessionsState & ProjectsState & StatusState
+ * under, what each session does, and the terminals beside the chat. */
+export type AppState = ShellState &
+  ChatState &
+  SessionsState &
+  ProjectsState &
+  StatusState &
+  TerminalsState
 export type AppStore = StoreApi<AppState>
-export type StoreDeps = ChatDeps
+export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket" | "tabStorage">>
 
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()((...slice) => ({
@@ -28,6 +35,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createSessionsSlice(deps.fetch, deps.storage)(...slice),
     ...createProjectsSlice(deps.fetch, deps.storage)(...slice),
     ...createStatusSlice(deps)(...slice),
+    ...createTerminalsSlice(deps)(...slice),
   }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {

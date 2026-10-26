@@ -4,13 +4,27 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import type { AcpSocket } from "@/acp/socket"
-import { SESSION_CLOSED, SESSION_READ, STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
+import { SESSION_CLOSE, SESSION_CLOSED, SESSION_READ, STEER_DELIVERY, TURN_STARTED } from "@/acp/wire"
 import { ChatPane } from "@/chat/chat-pane"
 import { locationRoute } from "@/lib/session-route"
-import { createAppStore, RETRY_FIRST_MS, StoreContext, type AppStore, type StoreDeps, type TokenStorage } from "@/store"
-import { HELD_PATH, sessionPath } from "@/sessions/api"
 import {
+  CLOSED_REFUSAL,
+  createAppStore,
+  EPHEMERAL_REFUSAL,
+  RECONNECTING_REFUSAL,
+  RETRY_FIRST_MS,
+  StoreContext,
+  terminalRefusal,
+  type AppStore,
+  type StoreDeps,
+  type TokenStorage,
+} from "@/store"
+import { HELD_PATH, sessionPath } from "@/sessions/api"
+import { resumeCommand, TERMINALS_PATH } from "@/terminal/api"
+import {
+  CLOSE_UNANSWERED,
   DIRECTORY_ASKS_AT_ONCE,
+  NOT_CONNECTED,
   openFailure,
   SESSION_IN_USE,
   TRY_AGAIN_ATTEMPTS,
@@ -116,6 +130,8 @@ class ScriptedAgent {
   heldLoads: ((error?: RefusedWith) => void)[] | null = null
   /** Answers to session list pages held back until released, when set. */
   heldLists: (() => void)[] | null = null
+  /** Answers to session closes held back until released, when set. */
+  heldCloses: (() => void)[] | null = null
   /** The pickers a load answers with. */
   loadedOptions: unknown[] = []
   /** Sessions another process holds, whose loads are refused as in use. */
@@ -178,6 +194,8 @@ class ScriptedAgent {
             this.heldLoads.push(reply)
           } else if (request.method === "session/list" && this.heldLists !== null) {
             this.heldLists.push(reply)
+          } else if (request.method === SESSION_CLOSE && this.heldCloses !== null) {
+            this.heldCloses.push(reply)
           } else {
             reply()
           }
@@ -198,6 +216,7 @@ class ScriptedAgent {
       case "session/load":
         return { configOptions: this.loadedOptions }
       case SESSION_READ:
+      case SESSION_CLOSE:
         return {}
       case "session/list": {
         const page = Number(params.cursor ?? 0)
@@ -291,6 +310,124 @@ async function running(store: AppStore, agent: ScriptedAgent) {
   void store.getState().send(FIRST_PROMPT)
   await until(() => agent.methods().includes("session/prompt") && store.getState().sessions[SESSION]?.turn !== null)
 }
+
+const OPENED_TERMINAL = 7
+
+/** A server that starts each terminal it is asked for, and says whether the
+ * chat had closed `sessionId` by then. */
+function terminalServer(agent: ScriptedAgent, sessionId: string) {
+  const started: { body: unknown; closedFirst: boolean }[] = []
+  const fetch = (async (path: string, init?: RequestInit) => {
+    if (path === HELD_PATH) {
+      return Response.json([{ id: sessionId, pid: HOLDER_PID }])
+    }
+    if (path === TERMINALS_PATH && init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { cwd: string; command: string }
+      started.push({ body, closedFirst: agent.requests(SESSION_CLOSE).some((params) => params.sessionId === sessionId) })
+      return Response.json({ id: OPENED_TERMINAL, cwd: body.cwd, command: body.command, exited: false }, { status: 201 })
+    }
+    return Response.json({ ticket: "ticket" })
+  }) as typeof globalThis.fetch
+  return { fetch, started }
+}
+
+test("open in terminal closes the session the chat holds, then runs Caudra on it in a terminal", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldCloses = []
+  const server = terminalServer(agent, SESSION)
+  const { store } = start(agent, { fetch: server.fetch })
+  await store.getState().newSession(DIR)
+
+  const opening = store.getState().openInTerminal(SESSION)
+  await until(() => agent.heldCloses!.length === 1)
+  const startedBeforeTheClose = [...server.started]
+  agent.heldCloses.splice(0).forEach((reply) => reply())
+  await opening
+
+  expect(startedBeforeTheClose).toEqual([])
+  expect(server.started).toEqual([{ body: { cwd: DIR, command: resumeCommand(SESSION) }, closedFirst: true }])
+  expect(agent.requests(SESSION_CLOSE)).toEqual([{ sessionId: SESSION }])
+  expect(store.getState().sessions[SESSION]).toBeUndefined()
+  expect(store.getState().activeSessionId).toBeNull()
+  expect(store.getState().view).toEqual({ kind: "terminal", id: OPENED_TERMINAL })
+})
+
+test("a session the chat holds opens in no terminal while the chat reconnects", async () => {
+  const agent = new ScriptedAgent()
+  const server = terminalServer(agent, SESSION)
+  const { store } = start(agent, { fetch: server.fetch })
+  await store.getState().newSession(DIR)
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+
+  const refusal = terminalRefusal(store.getState(), store.getState().sessions[SESSION]!)
+  await store.getState().openInTerminal(SESSION)
+  const released = store.getState().release(SESSION)
+
+  expect(refusal).toBe(RECONNECTING_REFUSAL)
+  await expect(released).rejects.toThrow(NOT_CONNECTED)
+  expect(server.started).toEqual([])
+  expect(store.getState().sessions[SESSION]?.readiness).toBe("ready")
+})
+
+test("a session the chat holds opens in no terminal when the socket drops before the close is answered", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldCloses = []
+  const server = terminalServer(agent, SESSION)
+  const { store } = start(agent, { fetch: server.fetch })
+  await store.getState().newSession(DIR)
+
+  const opening = store.getState().openInTerminal(SESSION)
+  await until(() => agent.heldCloses!.length === 1)
+  agent.dropLatest()
+  await opening
+
+  expect(server.started).toEqual([])
+  expect(store.getState().terminalError).toBe(CLOSE_UNANSWERED)
+  expect(store.getState().sessions[SESSION]).toBeDefined()
+})
+
+test("a session on an ephemeral server opens in no terminal", async () => {
+  const agent = new ScriptedAgent()
+  const server = terminalServer(agent, SESSION)
+  const { store } = start(agent, { fetch: server.fetch })
+  await store.getState().newSession(DIR)
+  store.setState({ info: { version: "0", pid: HOLDER_PID, started_at: "", ephemeral: true } })
+
+  const refusal = terminalRefusal(store.getState(), store.getState().sessions[SESSION]!)
+  await store.getState().openInTerminal(SESSION)
+
+  expect(refusal).toBe(EPHEMERAL_REFUSAL)
+  expect(server.started).toEqual([])
+  expect(agent.requests(SESSION_CLOSE)).toEqual([])
+})
+
+test("a session another process holds opens in no terminal until it lets go", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldElsewhere.add(HELD_SESSION)
+  const server = terminalServer(agent, HELD_SESSION)
+  const { store } = start(agent, { fetch: server.fetch })
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => store.getState().sessions[HELD_SESSION]?.readiness === "held")
+
+  await store.getState().openInTerminal(HELD_SESSION)
+
+  expect(server.started).toEqual([])
+  expect(agent.requests(SESSION_CLOSE)).toEqual([])
+  expect(store.getState().sessions[HELD_SESSION]?.readiness).toBe("held")
+})
+
+test("a session with a running turn opens in no terminal", async () => {
+  const agent = new ScriptedAgent()
+  const server = terminalServer(agent, SESSION)
+  const { store } = start(agent, { fetch: server.fetch })
+  await running(store, agent)
+
+  await store.getState().openInTerminal(SESSION)
+
+  expect(server.started).toEqual([])
+  expect(agent.requests(SESSION_CLOSE)).toEqual([])
+})
 
 test("a prompt sent while a turn runs steers it", async () => {
   const agent = new ScriptedAgent()
@@ -1037,6 +1174,20 @@ test("a session the server closed says why and takes no prompt until reopened", 
   expect(closedSession(store)).toMatchObject({ readiness: "closed", closedFor: WORKTREE })
   expect(store.getState().send(FIRST_PROMPT)).toBe(false)
   expect(agent.requests("session/prompt")).toEqual([])
+})
+
+test("a session the server closed opens in no terminal until reopened", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = await closedStart(agent)
+  const view = store.getState().view
+
+  const refusal = terminalRefusal(store.getState(), closedSession(store))
+  await store.getState().openInTerminal(SESSION)
+
+  expect(refusal).toBe(CLOSED_REFUSAL)
+  expect(store.getState().view).toEqual(view)
+  expect(store.getState().terminalError).toBeNull()
+  expect(agent.requests(SESSION_CLOSE)).toEqual([])
 })
 
 test.each([
