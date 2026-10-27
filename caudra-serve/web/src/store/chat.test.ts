@@ -963,10 +963,10 @@ async function sentBefore(agent: ScriptedAgent, store: AppStore, message: AnyMes
 /** A tab showing `SESSION`, whose load was told what a restart cut off;
  * later loads are told only that it is still open, as the host says what it
  * was once. */
-async function toldTab() {
+async function toldTab(overrides: Partial<StoreDeps> = {}) {
   const agent = new ScriptedAgent()
   agent.loadedMeta = { caudra: { interrupted: INTERRUPTED, interruptionOpen: true } }
-  const started = start(agent)
+  const started = start(agent, overrides)
   started.store.getState().open({ id: SESSION, cwd: DIR, title: null })
   await until(() => readyIn(started.store))
   agent.loadedMeta = STILL_OPEN
@@ -1031,6 +1031,32 @@ test("an interruption end that names no session ends no notice", async () => {
   await sentBefore(agent, store, interruptionEnded(7))
 
   expect(interruptedIn(store)).toBe(TOLD)
+})
+
+test("the told tab shows no notice of what a restart cut off once another process holds the session", async () => {
+  const { agent, store, fireTimers } = await toldTab({
+    fetch: (async (path: string | URL | Request) =>
+      path === HELD_PATH
+        ? Response.json([{ id: SESSION, pid: HOLDER_PID, takeOver: true }])
+        : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch,
+  })
+  agent.heldElsewhere.add(SESSION)
+
+  agent.dropLatest()
+  await until(() => store.getState().chatConnection === "reconnecting")
+  fireTimers()
+  await until(() => store.getState().sessions[SESSION]!.readiness === "held")
+
+  expect(interruptedIn(store)).toBeNull()
+})
+
+test("the told tab shows no notice of what a restart cut off once a worktree removal closed the session", async () => {
+  const { agent, store } = await toldTab()
+
+  agent.push({ jsonrpc: "2.0", method: SESSION_CLOSED, params: { sessionId: SESSION, worktree: WORKTREE } })
+  await until(() => store.getState().sessions[SESSION]!.readiness === "closed")
+
+  expect(interruptedIn(store)).toBeNull()
 })
 
 test.each([

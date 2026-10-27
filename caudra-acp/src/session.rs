@@ -491,6 +491,10 @@ enum Wake {
     Drained,
     /// The agent's events stopped for good.
     Ended,
+    /// A run started, which may say something before its first event does.
+    Announced(Box<InteractiveRun>),
+    /// The agent announces no more runs.
+    Unannounced,
 }
 
 /// Turns one session's agent events into the client's session updates.
@@ -583,6 +587,7 @@ impl EventPump {
         let mut answerless: HashSet<u64> = HashSet::new();
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
+        let mut runs_announced = true;
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
@@ -592,21 +597,40 @@ impl EventPump {
                         cancelled.raised().await;
                         Err(Wake::Cancelled)
                     },
-                    async {
-                        match drain_deadline {
-                            Some(deadline) => {
-                                Timer::at(deadline).await;
-                                Err(Wake::Drained)
+                    future::or(
+                        async {
+                            match drain_deadline {
+                                Some(deadline) => {
+                                    Timer::at(deadline).await;
+                                    Err(Wake::Drained)
+                                }
+                                None => future::pending().await,
                             }
-                            None => future::pending().await,
-                        }
-                    },
+                        },
+                        async {
+                            if !runs_announced {
+                                return future::pending().await;
+                            }
+                            Err(runs
+                                .recv_async()
+                                .await
+                                .map_or(Wake::Unannounced, |run| Wake::Announced(Box::new(run))))
+                        },
+                    ),
                 ),
             )
             .await;
+            let (started, wake) = match wake {
+                Err(Wake::Announced(run)) => (Some(*run), None),
+                Err(Wake::Unannounced) => {
+                    runs_announced = false;
+                    (None, None)
+                }
+                wake => (None, Some(wake)),
+            };
             // A run is announced before its first event, so every run whose
             // events or drain are handled below is known here.
-            for run in runs.try_iter() {
+            for run in started.into_iter().chain(runs.try_iter()) {
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
                 }
@@ -617,6 +641,9 @@ impl EventPump {
                     turn.echo_prompt(run.run_id);
                 }
             }
+            let Some(wake) = wake else {
+                continue;
+            };
             let Envelope {
                 event,
                 subagent,
@@ -650,6 +677,7 @@ impl EventPump {
                     });
                     continue;
                 }
+                Err(Wake::Announced(_) | Wake::Unannounced) => continue,
                 Err(Wake::Ended) => {
                     turn.settle_open_calls(&mut announced, &mut plans, true, None);
                     let mut owed = locked(&pending);
@@ -1140,6 +1168,8 @@ mod tests {
     const SECOND_PROMPT: i64 = 9;
     const STALE_RUN: u64 = 4;
     const AUTOMATIC_RUN: u64 = 6;
+    /// How long a run's announcement may take to reach the connections.
+    const ANNOUNCED_WITHIN: Duration = Duration::from_secs(10);
     const PROMPTED_RUN: u64 = 7;
     const TOOL_CALL: &str = "tool_call";
     const TOOL_CALL_UPDATE: &str = "tool_call_update";
@@ -2040,7 +2070,8 @@ mod tests {
 
     /// A run the agent starts on its own, which no turn-started announces,
     /// tells every attached connection when it closes what the session opened
-    /// on cut off.
+    /// on cut off, before the run says anything, as it may first wait on its
+    /// model or MCP servers.
     #[test]
     fn an_automatic_run_that_closes_the_interruption_tells_every_connection() {
         smol::block_on(async {
@@ -2065,15 +2096,25 @@ mod tests {
                     ..started_run(AUTOMATIC_RUN, true)
                 })
                 .unwrap();
+
+            for frames in [&opener_frames, &late_frames.queue] {
+                let ended = future::or(
+                    async { Some(frames.recv_async().await.unwrap().message()) },
+                    async {
+                        Timer::after(ANNOUNCED_WITHIN).await;
+                        None
+                    },
+                )
+                .await
+                .expect("the interruption ended before the run's first event");
+                assert_eq!(ended["method"], INTERRUPTION_ENDED_METHOD, "{ended}");
+                assert_eq!(ended["params"]["sessionId"], sid.0.as_ref(), "{ended}");
+            }
             let reply = AgentEvent::TextDelta {
                 text: END_MARKER.into(),
             };
             event_tx.send(run_envelope(reply, AUTOMATIC_RUN)).unwrap();
-
             for frames in [&opener_frames, &late_frames.queue] {
-                let ended = frames.recv_async().await.unwrap().message();
-                assert_eq!(ended["method"], INTERRUPTION_ENDED_METHOD, "{ended}");
-                assert_eq!(ended["params"]["sessionId"], sid.0.as_ref(), "{ended}");
                 let reply = frames.recv_async().await.unwrap().message();
                 assert_eq!(reply["params"]["update"]["content"]["text"], END_MARKER);
             }

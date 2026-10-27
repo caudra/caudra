@@ -313,10 +313,12 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "closed":
       session.readiness = "closed"
       session.closedFor = event.worktree
+      session.interrupted = null
       return
     case "held":
       session.readiness = "held"
       session.heldBy = event.holder
+      session.interrupted = null
       return
     case "notice":
       push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.text })
