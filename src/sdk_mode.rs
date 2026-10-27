@@ -3533,7 +3533,7 @@ impl EventPump {
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
             | AgentEvent::Compacting
-            | AgentEvent::CompactionDone
+            | AgentEvent::CompactionDone { .. }
             | AgentEvent::MemoryChanged
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::AuthRequired

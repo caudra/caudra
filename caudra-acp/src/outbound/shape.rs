@@ -28,6 +28,7 @@ use tracing::warn;
 
 use super::SESSION_UPDATE_METHOD;
 use crate::errors::internal;
+use crate::follow::ONCE_FIELDS;
 use crate::translate::META_NAMESPACE;
 
 /// Ends what a message too long for its connection shows in its place.
@@ -435,7 +436,11 @@ fn split_chunk(message: &mut Value, max_line: usize, room: usize) -> Option<Vec<
         return None;
     };
     let chunks = pieces(&text, text_room)
-        .map(|(piece, _)| {
+        .enumerate()
+        .map(|(index, (piece, _))| {
+            if index == 1 {
+                drop_once_fields(message);
+            }
             if let Some(chunk_text) = text_of(message) {
                 piece.clone_into(chunk_text);
             }
@@ -443,6 +448,21 @@ fn split_chunk(message: &mut Value, max_line: usize, room: usize) -> Option<Vec<
         })
         .collect();
     Some(chunks)
+}
+
+/// Takes off `message` the marks a client acts on once, which its first
+/// chunk already carried.
+fn drop_once_fields(message: &mut Value) {
+    if let Some(caudra) = message
+        .get_mut(PARAMS_FIELD)
+        .and_then(|params| params.get_mut(META_FIELD))
+        .and_then(|meta| meta.get_mut(META_NAMESPACE))
+        .and_then(Value::as_object_mut)
+    {
+        for field in ONCE_FIELDS {
+            caudra.remove(field);
+        }
+    }
 }
 
 fn text_of(message: &mut Value) -> Option<&mut String> {

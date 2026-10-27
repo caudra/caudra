@@ -45,6 +45,7 @@ use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::decisions::{DecisionFeature, Decisions};
+use caudra_agent::follow;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
@@ -682,6 +683,67 @@ struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    fn handle_agent(&mut self, envelope: Box<Envelope>) -> Option<Vec<Action>> {
+        let current = is_current_top_level(self.app.run_id, &envelope);
+        if envelope.run_id >= self.app.agent_first_run_id
+            && envelope.subagent.is_none()
+            && envelope.task.is_none()
+            && envelope.workflow.is_none()
+        {
+            let epoch = self.app.produced_in(&envelope.event);
+            if current && let Some(following) = follow::following() {
+                following.observe(
+                    self.id(),
+                    &envelope.event,
+                    self.app.shared_history.as_ref(),
+                    epoch,
+                );
+            }
+        }
+        let terminal = current
+            && matches!(
+                &envelope.event,
+                AgentEvent::Done { .. } | AgentEvent::Error { .. }
+            );
+        match &envelope.event {
+            AgentEvent::QueueDrained => {
+                if current {
+                    self.notifications.on_drain();
+                    let final_save = self.delivery_idle();
+                    self.app.persist_or_retry_background_delivery(
+                        final_save,
+                        DELIVERY_SITE_QUEUE_DRAINED,
+                        Instant::now(),
+                    );
+                }
+                return None;
+            }
+            AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
+                if current =>
+            {
+                self.notifications.on_queue_item_consumed();
+                if self.app.exit_on_done {
+                    self.app.clear_exit_request();
+                }
+            }
+            AgentEvent::TurnComplete(turn) if current => {
+                self.notifications.on_turn_complete(&turn.message);
+            }
+            event if current => self.notifications.on_done(event),
+            _ => {}
+        }
+        let actions = self.app.update(Msg::Agent(envelope));
+        if terminal {
+            let final_save = self.delivery_idle();
+            self.app.persist_or_retry_background_delivery(
+                final_save,
+                DELIVERY_SITE_TERMINAL,
+                Instant::now(),
+            );
+        }
+        Some(actions)
+    }
+
     fn id(&self) -> CaudraId {
         self.app.state.session.id
     }
@@ -1490,6 +1552,7 @@ impl SpawnCtx {
         let mut handles = AgentHandles::spawn(
             &self.model_slot,
             initial_history,
+            session.meta.rewrite_generation,
             archived_history,
             todos,
             self.config.clone(),
@@ -2116,6 +2179,7 @@ impl<'t> EventLoop<'t> {
 
         let provider_ms = lap();
 
+        follow::start_following(&ctx.storage);
         let armings = launch_armings(sessions.len(), focused, launch_automations);
         let mut runtimes: Vec<SessionRuntime> = sessions
             .into_iter()
@@ -2172,7 +2236,6 @@ impl<'t> EventLoop<'t> {
         if joined_groups {
             runtimes[focused].warn_joined_groups();
         }
-
         let input = InputReader::spawn();
         terminal::set_appearance_reporting(true);
         let release_rx = ctx.status_host.as_deref().map(PeerHost::take_releases);
@@ -2948,51 +3011,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_agent(&mut self, idx: usize, envelope: Box<caudra_agent::Envelope>) {
-        let rt = &mut self.sessions[idx];
-        let current = is_current_top_level(rt.app.run_id, &envelope);
-        let terminal = current
-            && matches!(
-                &envelope.event,
-                AgentEvent::Done { .. } | AgentEvent::Error { .. }
-            );
-        match &envelope.event {
-            AgentEvent::QueueDrained => {
-                if current {
-                    rt.notifications.on_drain();
-                    let final_save = rt.delivery_idle();
-                    rt.app.persist_or_retry_background_delivery(
-                        final_save,
-                        DELIVERY_SITE_QUEUE_DRAINED,
-                        Instant::now(),
-                    );
-                }
-                return;
-            }
-            AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
-                if current =>
-            {
-                rt.notifications.on_queue_item_consumed();
-                if rt.app.exit_on_done {
-                    rt.app.clear_exit_request();
-                }
-            }
-            AgentEvent::TurnComplete(turn) if current => {
-                rt.notifications.on_turn_complete(&turn.message);
-            }
-            event if current => rt.notifications.on_done(event),
-            _ => {}
+        if let Some(actions) = self.sessions[idx].handle_agent(envelope) {
+            self.dispatch(idx, actions);
         }
-        let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
-        if terminal {
-            let rt = &mut self.sessions[idx];
-            let final_save = rt.delivery_idle();
-            rt.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_TERMINAL,
-                Instant::now(),
-            );
-        }
-        self.dispatch(idx, actions);
     }
 
     fn drain_channels(&mut self) -> Result<Dirty> {
@@ -7112,6 +7133,35 @@ mod tests {
             .spawn_fresh_runtime(&source.state.session, None)
             .unwrap();
         (runtime, ctx)
+    }
+
+    #[test_case(false; "cancelled_run")]
+    #[test_case(true; "retired_agent")]
+    fn a_compaction_barrier_survives_cancel_but_not_agent_replacement(retired: bool) {
+        const COMPACTED: u64 = 1;
+        let mut runtime = idle_runtime();
+        let (tx, rx) = flume::unbounded();
+        let sender = caudra_agent::EventSender::new(tx.clone(), runtime.app.run_id);
+        sender
+            .send(AgentEvent::CompactionDone {
+                rewrite_generation: COMPACTED,
+            })
+            .unwrap();
+        runtime.app.begin_main_cancel(true, true);
+        if retired {
+            runtime.handles.apply_to_app(&mut runtime.app);
+        }
+        let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        let event = AgentEvent::MessageStarted {
+            id: CaudraId::generate(),
+        };
+        caudra_agent::EventSender::new(tx, runtime.app.run_id)
+            .send(event)
+            .unwrap();
+        let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        let expected = if retired { 0 } else { COMPACTED };
+        assert_eq!(runtime.app.agent_rewrite_generation, expected);
+        runtime.handles.cancel();
     }
 
     #[test_case(|_| {}, PaneState::Done; "settled")]

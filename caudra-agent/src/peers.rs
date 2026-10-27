@@ -69,6 +69,9 @@ mod unix;
 mod work;
 
 #[cfg(unix)]
+pub(crate) use unix::check_peer_uid;
+
+#[cfg(unix)]
 const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 #[cfg(unix)]

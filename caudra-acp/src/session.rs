@@ -816,7 +816,7 @@ impl EventPump {
                     compaction = Some(id);
                     update
                 }
-                AgentEvent::CompactionDone => match compaction.take() {
+                AgentEvent::CompactionDone { .. } => match compaction.take() {
                     Some(id) => {
                         translate::compaction_update(&id, CompactionStatus::Completed, None)
                     }
@@ -1520,8 +1520,8 @@ mod tests {
     }
 
     #[test_case(ClientUpdates::default(), vec![titled()], vec![format!("{SESSION_INFO_UPDATE} {TITLE}")] ; "title_needs_no_capability")]
-    #[test_case(ClientUpdates::default(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone], vec![] ; "compaction_without_capability")]
-    #[test_case(capable(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone], vec![compaction(IN_PROGRESS), compaction(COMPLETED)] ; "auto_compaction")]
+    #[test_case(ClientUpdates::default(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone { rewrite_generation: 1 }], vec![] ; "compaction_without_capability")]
+    #[test_case(capable(), vec![AgentEvent::Compacting, AgentEvent::CompactionDone { rewrite_generation: 1 }], vec![compaction(IN_PROGRESS), compaction(COMPLETED)] ; "auto_compaction")]
     #[test_case(capable(), vec![AgentEvent::Compacting, done(DoneReason::EndTurn)], vec![compaction(IN_PROGRESS), compaction(COMPLETED)] ; "manual_compaction_ends_with_its_run")]
     #[test_case(capable(), vec![AgentEvent::Compacting, done(DoneReason::Cancelled)], vec![compaction(IN_PROGRESS), compaction(CANCELLED)] ; "cancelled_compaction")]
     #[test_case(capable(), vec![AgentEvent::Compacting, failed()], vec![compaction(IN_PROGRESS), compaction(&format!("{FAILED} {COMPACTION_FAILURE}"))] ; "failed_compaction")]

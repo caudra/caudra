@@ -2,10 +2,10 @@ import { RequestError, type SessionInfo } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
+import { followMark, interrupted, interruptionOpen, notFollowedReason, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
-import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
+import { emptySession, NOT_FOLLOWED_TEXT, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } from "@/chat/types"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { AppState } from "@/store"
@@ -135,6 +135,12 @@ export function cancelAnswer(ask: Ask): AskAnswer {
     : { action: "cancel" }
 }
 
+/** One read of a session to follow it, by the channel it went through: its identity tells it
+ * from a later read of the same session. */
+interface Following {
+  through: AcpChannel
+}
+
 /** Runs what it is given once what it was given before has ended. */
 type InTurn = (run: () => Promise<void>) => Promise<void>
 
@@ -198,6 +204,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     /** Sessions whose load the server closed the socket on as too big to
      * send, which no reconnect loads again until the user opens them. */
     const tooBig = new Set<string>()
+    /** The mark each followed session last cleared for, which every chunk of one stored update
+     * carries but which clears what streamed only once. */
+    const appliedMarks = new Map<string, string>()
+    /** The read each session was last read to follow by on the open channel and not yet let go
+     * of, whatever became of it: each one goes is unfollowed, and a dropped channel lets go of
+     * them all. An earlier read that fails or goes unfollowed forgets only itself. */
+    const followed = new Map<string, Following>()
     const api = sessionsApi(deps.fetch, deps.storage)
     /** The closed sessions the page is asking the server where they moved. */
     const reopening = new Set<string>()
@@ -265,7 +278,23 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     const events: AcpEvents = {
-      update: ({ sessionId, update }) => deliver(sessionId, { type: "update", update }),
+      update: ({ sessionId, update, _meta }) => {
+        const { reset, retire, markId, holder } = followMark(_meta)
+        const applied = markId !== null && appliedMarks.get(sessionId) === markId
+        if (markId !== null) {
+          appliedMarks.set(sessionId, markId)
+        }
+        if (reset && !applied) {
+          deliver(sessionId, { type: "reset" })
+        }
+        if (retire.length > 0 && !applied) {
+          deliver(sessionId, { type: "retire", messageIds: retire })
+        }
+        if (holder !== undefined && !applied) {
+          deliver(sessionId, holder === null ? { type: "released" } : { type: "held", holder })
+        }
+        deliver(sessionId, { type: "update", update })
+      },
       ask: (sessionId, ask, signal) =>
         new Promise((resolve) => {
           if (settledAsks.get(sessionId)?.has(ask.requestId)) {
@@ -295,6 +324,14 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       interruptionEnded: (sessionId) => deliver(sessionId, { type: "interruption-ended" }),
     }
 
+    /** Stops following a session read `through` its channel, before it loads or goes. */
+    function unfollow(through: AcpChannel | null, sessionId: string) {
+      if (through !== null && followed.get(sessionId)?.through === through) {
+        followed.delete(sessionId)
+        void through.unfollow(sessionId).catch(() => undefined)
+      }
+    }
+
     async function ticket(): Promise<string> {
       const token = deps.storage.getItem(DEVICE_TOKEN)
       const response = await deps.fetch(TICKET_PATH, {
@@ -318,6 +355,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return
       }
       channel = null
+      followed.clear()
       for (const ask of asks) {
         ask.abort()
       }
@@ -486,8 +524,28 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
      * read-only. */
     function read(through: AcpChannel, sessionId: string, cwd: string, holder: Holder) {
       return async (): Promise<ChatEvent[]> => {
-        await through.readSession(sessionId, cwd)
-        return [{ type: "held", holder }]
+        const following: Following = { through }
+        followed.set(sessionId, following)
+        const forget = () => {
+          if (followed.get(sessionId) === following) {
+            followed.delete(sessionId)
+          }
+        }
+        let answer: unknown
+        try {
+          answer = await through.readSession(sessionId, cwd)
+        } catch (error) {
+          forget()
+          throw error
+        }
+        if (notFollowedReason(answer) === null) {
+          return [{ type: "held", holder }]
+        }
+        forget()
+        return [
+          { type: "held", holder },
+          { type: "notice", text: NOT_FOLLOWED_TEXT },
+        ]
       }
     }
 
@@ -511,9 +569,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       try {
         const settled = await request()
         if (current()) {
-          const told = settled.filter((event) => event.type === "interruption")
-          const rest = settled.filter((event) => event.type !== "interruption")
-          for (const event of [{ type: "reset" } as const, ...told, ...held, ...rest]) {
+          const fallback = settled.filter((event) => event.type === "held" || event.type === "interruption")
+          const after = settled.filter((event) => event.type !== "held" && event.type !== "interruption")
+          for (const event of [{ type: "reset" } as const, ...fallback, ...held, ...after]) {
             enqueue(sessionId, event)
           }
           flush()
@@ -578,6 +636,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       restorations.set(sessionId, restoration)
       const latest = () => restorations.get(sessionId) === restoration
       const current = () => latest() && channel === through
+      unfollow(through, sessionId)
       patch(sessionId, { readiness: "loading", failure: null })
       let cwd: string | null = null
       try {
@@ -846,9 +905,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (session.readiness === "ready") {
           await closeOn(channel, sessionId)
         }
+        unfollow(channel, sessionId)
         restorations.delete(sessionId)
         tooBig.delete(sessionId)
         settledAsks.delete(sessionId)
+        appliedMarks.delete(sessionId)
         const { activeSessionId } = get()
         set({
           sessions: Object.fromEntries(Object.entries(get().sessions).filter(([id]) => id !== sessionId)),

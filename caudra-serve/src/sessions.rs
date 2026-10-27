@@ -713,7 +713,7 @@ pub(crate) mod tests {
 
         /// The process its lease names, where a lease names one.
         pub(crate) fn named_pid(&self) -> Option<u32> {
-            cfg!(unix).then(|| self.0.id())
+            Some(self.0.id())
         }
     }
 

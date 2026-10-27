@@ -216,7 +216,7 @@ function PromptBox({ running, ready, locked }: PromptBoxProps) {
         className="max-h-48 min-h-10 flex-1 resize-none"
         data-testid="prompt"
       />
-      {running && (
+      {running && locked === null && (
         <Button type="button" variant="destructive" onClick={stop} disabled={!ready} data-testid="stop">
           Stop
         </Button>

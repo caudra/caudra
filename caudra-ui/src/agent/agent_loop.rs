@@ -519,9 +519,11 @@ impl AgentLoop {
                     ToolFilter::All,
                 )
         });
+        let rewrite_generation = shared_history.load().rewrite_generation;
         let (history, history_restore_error) = match restored_history {
             Ok(history) => (
                 history
+                    .with_rewrite_generation(rewrite_generation)
                     .with_mirror(shared_history)
                     .with_archived(archived_history)
                     .with_todos(todos),

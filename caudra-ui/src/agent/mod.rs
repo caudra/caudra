@@ -17,6 +17,7 @@ use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::automation::workflows::Workflows;
 use caudra_agent::background::{BackgroundTasks, BackgroundTransition};
 use caudra_agent::context::{ContextKey, ContextStore, RequestPrefix};
+use caudra_agent::follow::{self, Epoch};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
@@ -254,6 +255,8 @@ pub(crate) struct AgentHandles {
     pub(crate) agent_tx: flume::Sender<Envelope>,
     pub(crate) answer_tx: flume::Sender<String>,
     pub(crate) history: SharedHistory,
+    /// The rewrite generation the agent's history was restored in.
+    rewrite_generation: u64,
     pub(crate) btw_prompt: SharedBtwPrompt,
     pub(crate) context_store: ContextStore,
     tools_preview_source: Arc<ToolsPreviewSource>,
@@ -311,6 +314,7 @@ impl AgentHandles {
     pub(crate) fn spawn(
         model_slot: &Arc<ArcSwap<ModelSlot>>,
         initial_history: Vec<HistoryItem>,
+        rewrite_generation: u64,
         archived_history: Vec<HistoryItem>,
         todos: Option<Vec<TodoItem>>,
         config: AgentConfig,
@@ -354,6 +358,7 @@ impl AgentHandles {
             Arc::new(ArcSwap::new(model_slot.load_full())),
             Arc::new(ArcSwap::from_pointee(AgentMode::default())),
             initial_history,
+            rewrite_generation,
             archived_history,
             todos,
             config,
@@ -514,6 +519,11 @@ impl AgentHandles {
         app.answer_tx = Some(self.answer_tx.clone());
         app.cmd_tx = Some(self.cmd_tx.clone());
         app.shared_history = Some(Arc::clone(&self.history));
+        app.agent_rewrite_generation = self.rewrite_generation;
+        app.agent_first_run_id = app.run_id;
+        if let Some(following) = follow::following() {
+            following.began(app.state.session.id, Epoch(self.rewrite_generation));
+        }
         app.forget_merged_history();
         app.btw_prompt = Some(Arc::clone(&self.btw_prompt));
         app.subagent_history = Some(self.subagent_history.clone());
@@ -681,6 +691,18 @@ impl AgentHandles {
             (!same_session).then(|| take_interrupted(background.as_ref(), &mut history));
         let archived = crate::archived_session_history(&app.state.session);
         let todos = crate::session_todos(&app.state.session, &archived, &history);
+        let rewrite_generation = app
+            .state
+            .session
+            .meta
+            .rewrite_generation
+            .max(if same_session {
+                app.shared_history
+                    .as_ref()
+                    .map_or(0, |history| history.load().rewrite_generation)
+            } else {
+                0
+            });
         let mut new = spawn_agent_internal(
             (self.agent_tx.clone(), self.agent_rx.clone()),
             model_slot,
@@ -695,6 +717,7 @@ impl AgentHandles {
                 Arc::new(ArcSwap::from_pointee(app.execution_agent_mode()))
             },
             history,
+            rewrite_generation,
             archived,
             todos,
             config,
@@ -816,6 +839,7 @@ fn spawn_agent_internal(
     effective_model_slot: Arc<ArcSwap<ModelSlot>>,
     execution_mode: SharedMode,
     initial_history: Vec<HistoryItem>,
+    rewrite_generation: u64,
     archived_history: Vec<HistoryItem>,
     todos: Option<Vec<TodoItem>>,
     config: AgentConfig,
@@ -865,9 +889,10 @@ fn spawn_agent_internal(
     let queue_rx = Arc::new(queue_rx);
     // Keep the incoming items visible if restore validation fails. A valid
     // AgentLoop synchronously replaces this with its sanitized snapshot.
-    let shared_history: SharedHistory = Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(
-        initial_history.clone(),
-    )));
+    let shared_history: SharedHistory = Arc::new(ArcSwap::from_pointee(HistorySnapshot {
+        rewrite_generation,
+        ..HistorySnapshot::new(initial_history.clone())
+    }));
     let initial_model = effective_model_slot.load();
     let btw_prompt: SharedBtwPrompt = Arc::new(ArcSwap::from_pointee(BtwPrompt {
         provider: Arc::clone(&initial_model.provider),
@@ -998,6 +1023,7 @@ fn spawn_agent_internal(
         agent_tx,
         answer_tx,
         history: shared_history,
+        rewrite_generation,
         btw_prompt,
         context_store,
         tools_preview_source,
@@ -1329,6 +1355,7 @@ mod tests {
         let handles = AgentHandles::spawn(
             &model_slot,
             crate::history_items(&initial_history),
+            0,
             Vec::new(),
             None,
             AgentConfig {
@@ -1919,6 +1946,39 @@ mod tests {
         let mut app = crate::app::tests::test_app();
         respawn(&mut handles, &model_slot, &permissions, &mut app);
         assert!(Arc::ptr_eq(&handles.path_locks, &before));
+    }
+
+    #[test_case(0, 1, true, false, 1; "unsaved_compaction")]
+    #[test_case(2, 1, true, false, 2; "storage_ahead")]
+    #[test_case(0, 2, false, false, 0; "different_session")]
+    #[test_case(0, 2, true, true, 0; "reloaded_without_mirror")]
+    fn respawn_seeds_the_generation_from_the_history_it_restarts(
+        stored: u64,
+        mirrored: u64,
+        same_session: bool,
+        reloaded: bool,
+        expected: u64,
+    ) {
+        let mut app = crate::app::tests::test_app();
+        let session = if same_session {
+            app.state.session.id
+        } else {
+            CaudraId::generate()
+        };
+        let (mut handles, model_slot, permissions) =
+            stub_spawn_with_session(Vec::new(), Some(session.into()), None, None);
+        handles.apply_to_app(&mut app);
+        app.state.session_mut().meta.rewrite_generation = stored;
+        handles.history.store(Arc::new(HistorySnapshot {
+            rewrite_generation: mirrored,
+            ..HistorySnapshot::new(Vec::new())
+        }));
+        if reloaded {
+            app.shared_history = None;
+        }
+        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        assert_eq!(handles.history.load().rewrite_generation, expected);
+        assert_eq!(app.agent_rewrite_generation, expected);
     }
 
     #[test_case(AgentMode::Build; "build")]

@@ -28,6 +28,7 @@ use crate::errors::{
     invalid_request, params, parse_params, request_cancelled, still_replaying, still_stopping,
     unknown_session,
 };
+use crate::follow::Join;
 #[cfg(test)]
 use crate::lifecycle::StartStep;
 use crate::lifecycle::{
@@ -36,7 +37,9 @@ use crate::lifecycle::{
 };
 use crate::listing::{RELATIVE_CWD, list_sessions};
 use crate::methods;
-use crate::outbound::{Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound};
+use crate::outbound::{
+    Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReservedReplay,
+};
 use crate::restore::{read_stored, replay_stored, size_stored};
 use crate::server::{Queued, Server, SessionSlot};
 use crate::session::SessionState;
@@ -54,6 +57,11 @@ const SESSION_SET_MODE: &str = "session/set_mode";
 const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
 pub(crate) const SESSION_CANCEL: &str = "session/cancel";
 pub(crate) const SESSION_READ: &str = "_caudra/session/read";
+/// Stops showing the caller a session it read with `follow`.
+pub(crate) const SESSION_UNFOLLOW: &str = "_caudra/session/unfollow";
+/// In the answer to a read that asked to follow: why it shows only what
+/// storage holds, read once, as a read that does not follow does.
+pub(crate) const NOT_FOLLOWED_FIELD: &str = "notFollowed";
 const SESSION_METHOD_PREFIX: &str = "session/";
 const VALUE_ID_EXPECTED: &str = "config option expects a value id";
 const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
@@ -86,6 +94,9 @@ struct SubagentTarget {
 struct ReadTarget {
     session_id: SessionId,
     cwd: PathBuf,
+    /// Shows what the process holding the session does next, live.
+    #[serde(default)]
+    follow: bool,
 }
 
 #[derive(Deserialize)]
@@ -135,7 +146,9 @@ impl Server {
             return self.respond(caller, result);
         }
         if self.client(caller.connection).is_none()
-            && (method.starts_with(SESSION_METHOD_PREFIX) || method == SESSION_READ)
+            && (method.starts_with(SESSION_METHOD_PREFIX)
+                || method == SESSION_READ
+                || method == SESSION_UNFOLLOW)
         {
             return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
         }
@@ -151,6 +164,18 @@ impl Server {
                 self.respond(caller, result);
             }
             SESSION_READ => self.read_session(caller, &raw),
+            SESSION_UNFOLLOW => {
+                let result = parse_params::<SessionScoped>(&raw).and_then(|target| {
+                    let session = target
+                        .session_id
+                        .0
+                        .parse::<SessionRef>()
+                        .map_err(|_| unknown_session(&target.session_id))?;
+                    self.following.leave(caller.connection, Some(session.id()));
+                    ext_response(&json!({}))
+                });
+                self.respond(caller, result);
+            }
             SESSION_CLOSE => self.close_session(caller, raw, Closing::Close),
             SESSION_DELETE => self.close_session(caller, raw, Closing::Delete),
             SESSION_PROMPT | SESSION_SET_MODE | SESSION_SET_CONFIG_OPTION => {
@@ -350,7 +375,7 @@ impl Server {
     /// Replays a stored session to the caller, counted against its replay
     /// budget like a load, but takes no lease and starts no agent, so a
     /// session another process holds still shows, read-only.
-    fn read_session(&self, caller: Caller, raw: &Value) {
+    fn read_session(&mut self, caller: Caller, raw: &Value) {
         let target = match parse_params::<ReadTarget>(raw) {
             Ok(target) if !target.cwd.is_absolute() => {
                 return self.respond(caller, Err(invalid_params(RELATIVE_CWD)));
@@ -367,6 +392,40 @@ impl Server {
         let Some(reserved) = connection.reserve_load() else {
             return connection.respond(caller.request, Err(still_replaying()));
         };
+        if target.follow && self.following.follows() {
+            let join = Box::new(Join {
+                caller,
+                outbound: connection,
+                reserved,
+                cwd: target.cwd,
+            });
+            let tools = Arc::clone(&self.params.stored_tools);
+            if let Err((join, reason)) = self.following.join(session.clone(), join, &tools) {
+                let Join {
+                    caller,
+                    outbound,
+                    reserved,
+                    cwd,
+                } = *join;
+                let answer = json!({ NOT_FOLLOWED_FIELD: reason });
+                self.read_once(caller, outbound, reserved, session, cwd, answer);
+            }
+            return;
+        }
+        self.read_once(caller, connection, reserved, session, target.cwd, json!({}));
+    }
+
+    /// Replays what storage holds of `session` to the caller once, then
+    /// gives `answer`.
+    fn read_once(
+        &self,
+        caller: Caller,
+        connection: Outbound,
+        reserved: ReservedReplay,
+        session: SessionRef,
+        cwd: PathBuf,
+        answer: Value,
+    ) {
         let storage = self.storage.clone();
         let tools = Arc::clone(&self.params.stored_tools);
         #[cfg(test)]
@@ -386,12 +445,12 @@ impl Server {
                 let sized = size_stored(&storage, &session, reserved)?;
                 #[cfg(test)]
                 reached(StartStep::ReadingHistory);
-                read_stored(&tools, &storage, &session, sized, &target.cwd)
+                read_stored(&tools, &storage, &session, sized, &cwd)
             })
             .await;
             let result = read.and_then(|replay| {
                 replay.send();
-                ext_response(&json!({}))
+                ext_response(&answer)
             });
             connection.respond(caller.request, result);
         })
@@ -748,7 +807,7 @@ fn target<'a>(
     }
 }
 
-fn ext_response(result: &impl Serialize) -> Result<AgentResponse, AcpError> {
+pub(crate) fn ext_response(result: &impl Serialize) -> Result<AgentResponse, AcpError> {
     let raw = to_raw_value(result).map_err(|error| internal(&error))?;
     Ok(AgentResponse::ExtMethodResponse(ExtResponse::new(
         Arc::from(raw),

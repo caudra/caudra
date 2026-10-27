@@ -25,6 +25,7 @@ use crate::auth::{
     require_known_host, require_same_origin,
 };
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
+use crate::follow::{self, FOLLOW_PATH};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
@@ -108,6 +109,13 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
         .route_layer(middleware::from_fn(require_cli));
+    let following = Router::new()
+        .route(FOLLOW_PATH, post(follow::upgrade))
+        .route_layer(middleware::from_fn(require_cli))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_credential,
+        ));
     let api = Router::new()
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
@@ -148,6 +156,7 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route(ACP_PATH, get(acp_socket::upgrade))
         .route(TERMINAL_CONNECT_PATH, get(terminal::connect))
+        .merge(following)
         .merge(api)
         .with_state(Arc::clone(&state))
         .layer(middleware::from_fn_with_state(

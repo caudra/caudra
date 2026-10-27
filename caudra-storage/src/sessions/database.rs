@@ -3513,6 +3513,15 @@ impl SessionDatabase {
         Ok(summaries)
     }
 
+    /// SQLite's `data_version`: it changes whenever another connection
+    /// commits to the database, so a reader polls it to learn of a write
+    /// without reading what changed.
+    pub fn data_version(&self) -> Result<i64, SessionError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     pub fn write_version(&self, id: CaudraId) -> Result<Option<i64>, SessionError> {
         Ok(self
             .connection

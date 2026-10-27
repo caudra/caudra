@@ -542,7 +542,7 @@ impl Drop for Endpoint {
 }
 
 #[cfg(target_os = "linux")]
-fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
     let mut credential = libc::ucred {
         pid: 0,
         uid: 0,
@@ -569,7 +569,7 @@ fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
     let mut peer_uid = 0;
     let mut peer_gid = 0;
     // SAFETY: getpeereid receives valid output pointers and a live socket fd.
@@ -584,7 +584,7 @@ fn check_peer_uid(stream: &UnixStream) -> Result<(), String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn check_peer_uid(_stream: &UnixStream) -> Result<(), String> {
+pub(crate) fn check_peer_uid(_stream: &UnixStream) -> Result<(), String> {
     Err("Local peer credentials are unsupported on this Unix platform".into())
 }
 

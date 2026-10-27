@@ -4328,7 +4328,6 @@ impl<'h> Agent<'h> {
         self.code.forget_references();
         self.recent_calls =
             RecentCalls::with_threshold(steering::lock(&self.steering).repeat_threshold());
-        self.event_tx.send(AgentEvent::CompactionDone)?;
         self.push_injected(Message::synthetic(compaction::continue_message(
             &self.config,
         )));
@@ -6707,7 +6706,9 @@ mod tests {
             );
             assert!(!events.try_iter().any(|envelope| matches!(
                 envelope.event,
-                AgentEvent::Compacting | AgentEvent::CompactionDone | AgentEvent::Injected { .. }
+                AgentEvent::Compacting
+                    | AgentEvent::CompactionDone { .. }
+                    | AgentEvent::Injected { .. }
             )));
         });
     }
@@ -6944,7 +6945,7 @@ mod tests {
                 assert_eq!(agent.system, old_system);
                 assert!(!events.iter().any(|event| matches!(
                     event,
-                    AgentEvent::CompactionDone
+                    AgentEvent::CompactionDone { .. }
                         | AgentEvent::TurnComplete(_)
                         | AgentEvent::Injected { .. }
                 )));
@@ -6961,9 +6962,9 @@ mod tests {
                 let injected = events.iter().position(|event| matches!(event, AgentEvent::Injected { text, .. } if text == REFRESHED_ENVIRONMENT)).unwrap();
                 let done = events
                     .iter()
-                    .position(|event| matches!(event, AgentEvent::CompactionDone))
+                    .position(|event| matches!(event, AgentEvent::CompactionDone { rewrite_generation } if *rewrite_generation == agent.history.rewrite_generation()))
                     .unwrap();
-                assert!(injected < done);
+                assert!(done < injected);
                 assert!(
                     agent
                         .standing_reminders(agent.history.as_slice())
@@ -7024,7 +7025,7 @@ mod tests {
             )));
             assert!(!events.iter().any(|event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
                     | AgentEvent::TurnComplete(_)
                     | AgentEvent::Injected { .. }
             )));
@@ -10587,7 +10588,10 @@ mod tests {
             );
             let events = drain_events(&events);
             assert_eq!(
-                has_event(&events, |event| matches!(event, AgentEvent::CompactionDone)),
+                has_event(&events, |event| matches!(
+                    event,
+                    AgentEvent::CompactionDone { .. }
+                )),
                 compact
             );
             assert!(!has_event(&events, |event| matches!(
@@ -12542,7 +12546,7 @@ mod tests {
             }
             assert!(has_event(&drain_events(&events), |event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
             )));
         });
     }
@@ -12667,7 +12671,7 @@ mod tests {
             let events = drain_events(&events);
             assert!(has_event(&events, |event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
             )));
             assert_eq!(events.iter().filter(|event| matches!(&event.event, AgentEvent::Injected { text, .. } if text.starts_with(STEERING_CUSTOM))).count(), budget as usize);
         });

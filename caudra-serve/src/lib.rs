@@ -7,6 +7,7 @@ mod assets;
 mod auth;
 mod client;
 mod devices;
+mod follow;
 mod grouped;
 mod holder;
 mod instance;
@@ -31,6 +32,8 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::mem::MaybeUninit;
 use std::net::{self, SocketAddr};
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket;
 use std::panic;
 use std::path::PathBuf;
 use std::pin::pin;
@@ -64,6 +67,8 @@ use tokio::sync::Semaphore;
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use url::Host;
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
 
 use acp_socket::{SocketLimits, Sockets};
 use auth::{Auth, Hosts, Secret, reachable_addresses};
@@ -385,10 +390,11 @@ impl Server {
         listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
         let url = ServerUrl::from(bound);
-        #[cfg(unix)]
         let mut claim = claim;
         #[cfg(unix)]
         let control = claim.as_mut().map(Instance::listen).transpose()?;
+        #[cfg(windows)]
+        let follow_state = state_dir.clone();
         let stop = CancellationToken::new();
         let devices = Devices::load(
             &state_dir.persistent_path().join(SERVE_DIRECTORY),
@@ -417,8 +423,17 @@ impl Server {
                 StatusHub::start(status, Arc::clone(&acp), state_dir.clone(), stop.clone());
             let expiring = Arc::clone(&auth);
             tokio::spawn(async move { expiring.devices().expire_when_due(Timestamp::now).await });
+            #[cfg(windows)]
+            let follow_pipe = match (sockets.host().follow_hub(), claim.as_mut()) {
+                (Some(hub), Some(claim)) => Some(claim.listen_follow(hub)?),
+                _ => None,
+            };
             let serving = Serving {
                 web: Pool::new(TcpListener::from_std(listener)?, limits),
+                #[cfg(windows)]
+                follow_pipe,
+                #[cfg(windows)]
+                state_dir: follow_state,
                 #[cfg(unix)]
                 control: control
                     .map(UnixListener::from_std)
@@ -654,9 +669,33 @@ fn listen(addr: SocketAddr) -> io::Result<(net::TcpListener, bool)> {
             .is_ok();
     #[cfg(unix)]
     socket.set_reuse_address(true)?;
+    #[cfg(windows)]
+    exclusive_address_use(&socket)?;
     socket.bind(&addr.into())?;
     socket.listen(LISTEN_BACKLOG)?;
     Ok((socket.into(), dual_stack))
+}
+
+/// Keeps another process, whatever user it runs as, from binding the same
+/// port beside this one on a more specific address.
+#[cfg(windows)]
+fn exclusive_address_use(socket: &Socket) -> io::Result<()> {
+    let enabled: i32 = 1;
+    // SAFETY: an option of a socket open while `socket` lives, read from a
+    // value that lives through the call.
+    let set = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&raw const enabled).cast(),
+            size_of::<i32>() as i32,
+        )
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Who sent a request, as the line a sign-in prints names them.
@@ -712,6 +751,10 @@ impl<S: Service<http::Request<B>>, B> Service<http::Request<B>> for WithPeer<S> 
 /// server thread.
 struct Serving {
     web: Pool<TcpListener>,
+    #[cfg(windows)]
+    follow_pipe: Option<follow::FollowPipe>,
+    #[cfg(windows)]
+    state_dir: StateDir,
     #[cfg(unix)]
     control: Option<Pool<UnixListener>>,
     claim: Option<Instance>,
@@ -725,6 +768,10 @@ impl Serving {
     async fn run(self, router: Router) -> Option<Instance> {
         let Self {
             mut web,
+            #[cfg(windows)]
+            follow_pipe,
+            #[cfg(windows)]
+            state_dir,
             #[cfg(unix)]
             mut control,
             claim,
@@ -735,6 +782,10 @@ impl Serving {
             #[cfg(unix)]
             if let Some(control) = &mut control {
                 control.serve(&router, &stop).await;
+            }
+            #[cfg(windows)]
+            if let Some(pipe) = follow_pipe {
+                pipe.serve(state_dir, stop.clone()).await;
             }
         });
         if let Some(instance) = &claim {

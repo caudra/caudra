@@ -307,6 +307,7 @@ pub(super) fn prepare(
             model_policy: Arc::new(config.provider.model_policy.clone()),
             accounts,
             stored_tools,
+            follow: None,
             runtime_resolver: runtime_resolver(
                 storage.clone(),
                 cli.workcell.clone(),

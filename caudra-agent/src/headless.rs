@@ -3722,7 +3722,8 @@ async fn spawn_prepared_session(
     let dangling = restart::close_interrupted_items(&mut items, &restored);
     let mut history = History::restored(items)
         .map_err(|error| InteractiveStartError(format!("Failed to restore history: {error}")))?
-        .with_todos(store.todos());
+        .with_todos(store.todos())
+        .with_rewrite_generation(store.session.meta.rewrite_generation);
     let interruption = Interruption::new(
         restored,
         dangling,

@@ -10,14 +10,16 @@ import {
   SESSION_CLOSE,
   SESSION_CLOSED,
   SESSION_READ,
+  SESSION_UNFOLLOW,
   SESSION_UNSHOWN,
   STEER_DELIVERY,
+  TURN_ENDED,
   TURN_STARTED,
 } from "@/acp/wire"
 import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
 import { RESUMED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
-import { UNSHOWN_TEXT } from "@/chat/reducer"
+import { NOT_FOLLOWED_TEXT, UNSHOWN_TEXT } from "@/chat/reducer"
 import { locationRoute } from "@/lib/session-route"
 import {
   CLOSED_REFUSAL,
@@ -89,6 +91,13 @@ const CAUTION = "Decision engine caution: May delete files (91%)."
 const INTERNAL_ERROR = -32603
 const HELD_SESSION = "s7"
 const HOLDER_PID = 4242
+const STREAMED_MESSAGE = "m-streamed"
+const STREAMED = "Streamed so far"
+const STORED = "Streamed so far, and stored"
+const STORED_HEAD = "The stored copy, "
+const STORED_TAIL = "in two chunks"
+const MARK_ID = "mark-1"
+const TOO_MANY_FOLLOWED = "too many sessions are followed on this server"
 const IN_USE = "session is in use by another process"
 const INVALID_PARAMS = -32602
 const BARE_INVALID = "Invalid params"
@@ -159,6 +168,10 @@ class ScriptedAgent {
   /** Answers to loads held back until released, when set: each answers
    * its load, or refuses it with `error`. */
   heldLoads: ((error?: RefusedWith) => void)[] | null = null
+  /** Reads answered only once a test calls them, while not null. */
+  heldReads: ((error?: RefusedWith) => void)[] | null = null
+  /** What a read answers in place of `{}`. */
+  readResult: unknown = {}
   /** Answers to session list pages held back until released, when set. */
   heldLists: (() => void)[] | null = null
   /** Answers to session closes held back until released, when set. */
@@ -229,6 +242,8 @@ class ScriptedAgent {
             controller.enqueue((error ? { jsonrpc: "2.0", id: message.id, error } : { jsonrpc: "2.0", id: message.id, result }) as AnyMessage)
           if (request.method === "session/load" && this.heldLoads !== null) {
             this.heldLoads.push(reply)
+          } else if (request.method === SESSION_READ && this.heldReads !== null) {
+            this.heldReads.push(reply)
           } else if (request.method === "session/list" && this.heldLists !== null) {
             this.heldLists.push(reply)
           } else if (request.method === SESSION_CLOSE && this.heldCloses !== null) {
@@ -253,6 +268,8 @@ class ScriptedAgent {
       case "session/load":
         return { configOptions: this.loadedOptions, _meta: this.loadedMeta }
       case SESSION_READ:
+        return this.readResult
+      case SESSION_UNFOLLOW:
       case SESSION_CLOSE:
         return {}
       case "session/list": {
@@ -1318,7 +1335,7 @@ test("a session another process holds shows read-only from storage and names tha
 
   expect(agent.received.filter((request) => request.method !== "initialize").map(({ method, params }) => [method, params])).toEqual([
     ["session/load", { sessionId: HELD_SESSION, cwd: DIR, mcpServers: [] }],
-    [SESSION_READ, { sessionId: HELD_SESSION, cwd: DIR }],
+    [SESSION_READ, { sessionId: HELD_SESSION, cwd: DIR, follow: true }],
   ])
   expect(heldTranscript(store)).toEqual([
     ["user", SAID],
@@ -1339,6 +1356,7 @@ test("opening a held session again loads it, and it takes prompts once its holde
   store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
   await until(() => heldSession(store).readiness === "ready")
 
+  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ) + 1)).toEqual([SESSION_UNFOLLOW, "session/load"])
   expect(agent.loads().length).toBe(2)
   expect(heldSession(store).heldBy).toBeNull()
   expect(heldTranscript(store)).toEqual([
@@ -1376,11 +1394,17 @@ test("taking over a held session asks its terminal to let go as asked, then load
   store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
   await until(() => heldSession(store).readiness === "held")
 
+  agent.push(holderUpdate(HOLDER_PID, MARK_ID))
+  agent.push(followedChunk(STREAMED))
+  await until(() => heldTranscript(store).at(-1)?.[1] === STREAMED)
+  expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID, takeOver: true })
+
   await store.getState().takeOver(HELD_SESSION, "now")
   await until(() => heldSession(store).readiness === "ready")
 
   expect(asked).toEqual([["POST", { when: "now" }]])
   expect(agent.loads().length).toBe(2)
+  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ) + 1)).toEqual([SESSION_UNFOLLOW, "session/load"])
   expect(heldSession(store).heldBy).toBeNull()
   expect(heldTranscript(store)).toEqual([
     ["user", SAID],
@@ -1418,6 +1442,270 @@ test("a take-over the terminal refuses leaves the session read-only and says why
   expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID, takeOver: true })
 })
 
+/** A chunk of the followed reply, which storage's first copy marks as replacing what streamed. */
+function followedChunk(text: string, meta?: unknown): AnyMessage {
+  return {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: HELD_SESSION,
+      update: { sessionUpdate: "agent_message_chunk", messageId: STREAMED_MESSAGE, content: { type: "text", text } },
+      ...(meta === undefined ? {} : { _meta: meta }),
+    },
+  }
+}
+
+function notice(method: string, params: Record<string, unknown>): AnyMessage {
+  return { jsonrpc: "2.0", method, params: { sessionId: HELD_SESSION, ...params } }
+}
+
+function holderUpdate(pid: number | null, markId: string): AnyMessage {
+  return notice("session/update", {
+    update: { sessionUpdate: "session_info_update" },
+    _meta: { caudra: { holder: pid === null ? null : { pid }, markId } },
+  })
+}
+
+test("a held session follows its holder: a reply shows as it streams, its stored copy once, and a release says so", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  agent.push(turnStarted(HELD_SESSION))
+  agent.push(followedChunk(STREAMED.slice(0, 3)))
+  agent.push(followedChunk(STREAMED.slice(3)))
+  await until(() => heldTranscript(store).length === 3)
+  const streaming = heldSession(store)
+  agent.push(followedChunk(STORED, { caudra: { retire: [STREAMED_MESSAGE] } }))
+  agent.push(notice(TURN_ENDED, { promptId: null, stopReason: "end_turn" }))
+  agent.push(holderUpdate(null, `${MARK_ID}-released`))
+  await until(() => heldSession(store).released)
+
+  expect(streaming.turn).not.toBeNull()
+  expect(streaming.items.at(-1)).toMatchObject({ role: "agent", text: STREAMED })
+  expect(heldTranscript(store)).toEqual([
+    ["user", SAID],
+    ["agent", REPLIED],
+    ["agent", STORED],
+  ])
+  expect(heldSession(store)).toMatchObject({ readiness: "held", turn: null })
+  expect(store.getState().send(FIRST_PROMPT)).toBe(false)
+})
+
+test("a server holder update restores a released session without reopening the page", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+  agent.push(holderUpdate(null, `${MARK_ID}-released`))
+  await until(() => heldSession(store).released)
+  agent.push(holderUpdate(HOLDER_PID, MARK_ID))
+  agent.push(followedChunk(STREAMED))
+  await until(() => heldTranscript(store).at(-1)?.[1] === STREAMED)
+
+  expect(heldSession(store)).toMatchObject({ readiness: "held", heldBy: { pid: HOLDER_PID }, released: false })
+  expect(agent.loads()).toHaveLength(1)
+  expect(store.getState().send(FIRST_PROMPT)).toBe(false)
+})
+
+test.each([false, true])("ordered capability restores Take over after an unknown holder (buffered: %s)", async (buffered) => {
+  const agent = new ScriptedAgent()
+  if (buffered) agent.heldReads = []
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => buffered ? agent.heldReads!.length === 1 : heldSession(store).readiness === "held")
+  for (const [pid, takeOver] of [[null, false], [HOLDER_PID, true]] as const) {
+    agent.push(notice("session/update", {
+      update: { sessionUpdate: "session_info_update" },
+      _meta: { caudra: { holder: { pid, takeOver }, markId: `${MARK_ID}-${pid}` } },
+    }))
+  }
+  agent.push(followedChunk(STREAMED))
+  await until(() => agent.unread() === 0)
+  await tick()
+  if (buffered) agent.heldReads!.shift()!()
+  await until(() => heldTranscript(store).at(-1)?.[1] === STREAMED)
+
+  expect(heldSession(store)).toMatchObject({ heldBy: { pid: HOLDER_PID, takeOver: true }, released: false, readiness: "held" })
+  expect(agent.loads()).toHaveLength(1)
+})
+
+test("a buffered ownership snapshot beats the stale holder lookup when a read settles", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldReads = []
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldReads!.length === 1)
+  agent.push(holderUpdate(null, MARK_ID))
+  await until(() => agent.unread() === 0)
+  await tick()
+  agent.heldReads.shift()!()
+  await until(() => heldSession(store).readiness === "held")
+
+  expect(heldSession(store).released).toBe(true)
+  expect(store.getState().send(FIRST_PROMPT)).toBe(false)
+})
+
+test("a held snapshot without a known pid replaces the stale lookup without releasing the session", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldReads = []
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldReads!.length === 1)
+  agent.push(notice("session/update", {
+    update: { sessionUpdate: "session_info_update" },
+    _meta: { caudra: { holder: { pid: null }, markId: MARK_ID } },
+  }))
+  await until(() => agent.unread() === 0)
+  await tick()
+  agent.heldReads.shift()!()
+  await until(() => heldSession(store).readiness === "held")
+
+  expect(heldSession(store)).toMatchObject({ heldBy: { pid: null }, released: false })
+})
+
+test("a mark that more than one chunk carries retires what streamed once, so every chunk shows", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+  const mark = { caudra: { retire: [STREAMED_MESSAGE], markId: MARK_ID } }
+
+  agent.push(followedChunk(STREAMED))
+  agent.push(followedChunk(STORED_HEAD, mark))
+  agent.push(followedChunk(STORED_TAIL, mark))
+  await until(() => heldTranscript(store).at(-1)?.[1].endsWith(STORED_TAIL) === true)
+
+  expect(heldTranscript(store)).toEqual([
+    ["user", SAID],
+    ["agent", REPLIED],
+    ["agent", STORED_HEAD + STORED_TAIL],
+  ])
+})
+
+const FOLLOWED_PROMPT = "rename foo"
+const PROMPT_MESSAGE = "prompt-message"
+
+/** A prompt the followed turn answers, whole, retiring any copy of it shown before. */
+function followedPrompt(markId: string): AnyMessage {
+  return {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId: HELD_SESSION,
+      update: {
+        sessionUpdate: "user_message_chunk",
+        messageId: PROMPT_MESSAGE,
+        content: { type: "text", text: FOLLOWED_PROMPT },
+      },
+      _meta: { caudra: { retire: [PROMPT_MESSAGE], markId } },
+    },
+  }
+}
+
+test("a prompt told again, as after the terminal reconnects, shows once where it first showed", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  agent.push(followedPrompt(`${MARK_ID}-first`))
+  agent.push(followedChunk(STREAMED))
+  agent.push(followedPrompt(`${MARK_ID}-again`))
+  agent.push(followedChunk(STORED, { caudra: { retire: [STREAMED_MESSAGE] } }))
+  await until(() => heldTranscript(store).at(-1)?.[1] === STORED)
+
+  expect(heldTranscript(store)).toEqual([
+    ["user", SAID],
+    ["agent", REPLIED],
+    ["user", FOLLOWED_PROMPT],
+    ["agent", STORED],
+  ])
+})
+
+test("a held session whose storage no longer starts with what it showed shows again from the start", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  agent.push(followedChunk(STORED, { caudra: { reset: true } }))
+  await until(() => heldTranscript(store).length === 1)
+  expect(heldTranscript(store)).toEqual([["agent", STORED]])
+  expect(heldSession(store).readiness).toBe("held")
+})
+
+test("a revoke reset and the new holder's update stay ordered through the ACP SDK", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+  agent.push(followedChunk(STREAMED))
+  await until(() => heldTranscript(store).at(-1)?.[1] === STREAMED)
+
+  agent.push(notice("session/update", {
+    update: { sessionUpdate: "session_info_update" },
+    _meta: { caudra: { reset: true, markId: MARK_ID } },
+  }))
+  agent.push(followedChunk(STORED))
+  await until(() => agent.unread() === 0)
+  await tick()
+
+  expect(heldTranscript(store)).toEqual([["agent", STORED]])
+})
+
+test("a held session released while its read is still on its way stops being followed", async () => {
+  const agent = new ScriptedAgent()
+  agent.heldReads = []
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => agent.methods().includes(SESSION_READ))
+
+  await store.getState().release(HELD_SESSION)
+  await until(() => agent.methods().includes(SESSION_UNFOLLOW))
+
+  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ))).toEqual([SESSION_READ, SESSION_UNFOLLOW])
+})
+
+test.each([
+  ["fails", { code: INTERNAL_ERROR, message: REFUSED }],
+  ["is not followed", undefined],
+] as const)("a stale read that %s after a newer one began leaves the newer one followed", async (_, error) => {
+  const agent = new ScriptedAgent()
+  agent.heldReads = []
+  agent.readResult = { notFollowed: TOO_MANY_FOLLOWED }
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldReads!.length === 1)
+  await store.getState().release(HELD_SESSION)
+  agent.readResult = {}
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => agent.heldReads!.length === 2)
+  const [stale, newer] = agent.heldReads!
+
+  stale(error)
+  newer()
+  await until(() => heldSession(store)?.readiness === "held")
+  const unfollows = () => agent.methods().filter((method) => method === SESSION_UNFOLLOW).length
+  const before = unfollows()
+  await store.getState().release(HELD_SESSION)
+
+  await until(() => unfollows() === before + 1)
+})
+
+test("a held session the server cannot follow shows what it stored, saying it does not follow", async () => {
+  const agent = new ScriptedAgent()
+  agent.readResult = { notFollowed: TOO_MANY_FOLLOWED }
+  const { store } = heldStart(agent)
+  store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
+  await until(() => heldSession(store).readiness === "held")
+
+  expect(heldTranscript(store)).toEqual([["user", SAID], ["agent", REPLIED], "notice"])
+  expect(heldSession(store).items.at(-1)).toMatchObject({ text: NOT_FOLLOWED_TEXT })
+  expect(agent.methods()).not.toContain(SESSION_UNFOLLOW)
+})
+
 test("a link to a held session shows it read-only where the server lists it", async () => {
   const agent = new ScriptedAgent()
   agent.listed = [[{ sessionId: HELD_SESSION, cwd: LINKED_DIR }]]
@@ -1429,6 +1717,7 @@ test("a link to a held session shows it read-only where the server lists it", as
   expect(agent.received.find((request) => request.method === SESSION_READ)!.params).toEqual({
     sessionId: HELD_SESSION,
     cwd: LINKED_DIR,
+    follow: true,
   })
   expect(store.getState().activeSessionId).toBe(HELD_SESSION)
   expect(heldSession(store).heldBy).toEqual({ pid: HOLDER_PID, takeOver: true })

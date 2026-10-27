@@ -45,6 +45,7 @@ pub mod prompt_stash;
 pub mod remote_operation_journal;
 pub mod retention;
 pub mod sandbox_auth;
+pub mod serve_record;
 pub mod sessions;
 pub mod shell_history;
 pub mod shell_runs;

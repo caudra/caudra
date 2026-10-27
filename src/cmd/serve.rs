@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_acp::{AcpHost, Activity, ActivityChange, ActivitySink, IdleClose as HostClose};
+use caudra_agent::follow::FollowHub;
 use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::Backend;
 use caudra_serve::{
@@ -47,13 +48,15 @@ const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HT
 struct SharedHost {
     host: Mutex<Option<AcpHost>>,
     stopping: Arc<AtomicBool>,
+    follow: Option<Arc<FollowHub>>,
 }
 
 impl SharedHost {
-    fn new(host: AcpHost) -> Self {
+    fn new(host: AcpHost, follow: Option<Arc<FollowHub>>) -> Self {
         Self {
             host: Mutex::new(Some(host)),
             stopping: Arc::default(),
+            follow,
         }
     }
 
@@ -186,6 +189,10 @@ impl AcpConnector for SharedHost {
         Some(host.as_ref()?.connect(input, output, max_line).into())
     }
 
+    fn follow_hub(&self) -> Option<Arc<FollowHub>> {
+        self.follow.clone()
+    }
+
     /// Stops every session, answering its prompts and releasing its lease.
     fn shutdown(&self) -> Result<(), AcpStopError> {
         self.stopping.store(true, Ordering::SeqCst);
@@ -275,7 +282,7 @@ pub fn run(
     };
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
     let Served {
-        params,
+        mut params,
         storage,
         worktrees,
         guards: ServedGuards {
@@ -285,8 +292,10 @@ pub fn run(
         serve,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
+    let follow = FollowHub::new();
+    params.follow = Some(Arc::clone(&follow));
     let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
-    let host = Arc::new(SharedHost::new(host));
+    let host = Arc::new(SharedHost::new(host, Some(follow)));
     let projects = Projects::new(
         storage,
         Backend::select(&worktrees, None),
@@ -468,8 +477,9 @@ mod tests {
             runtime_resolver,
             accounts: Arc::new(SignedIn),
             stored_tools: Arc::default(),
+            follow: None,
         };
-        SharedHost::new(caudra_acp::host(params, storage, None))
+        SharedHost::new(caudra_acp::host(params, storage, None), None)
     }
 
     /// From the moment the stop begins, before it takes the host, and after,

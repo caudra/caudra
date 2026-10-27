@@ -113,6 +113,8 @@ export interface ChatSession {
   readiness: Readiness
   /** Who holds the session, while it shows read-only. */
   heldBy: Holder | null
+  /** The process that held the session let go of it, so it may be opened here. */
+  released: boolean
   /** Why the session's latest load failed, until it loads again. */
   failure: string | null
   /** The worktree whose removal closed the session, until it loads again. */
@@ -153,12 +155,16 @@ export type ChatEvent =
   /** The session's replay is in, so what it shows is current. */
   | { type: "ready" }
   /** What the session stored is in, but another process holds it. */
-  | { type: "held"; holder: Holder }
+  | { type: "held"; holder: Pick<Holder, "pid"> & Partial<Pick<Holder, "takeOver">> }
   | { type: "notice"; text: string }
   /** The load says whether what a restart cut off is still open, and what
    * it was if this load is the one told. */
   | { type: "interruption"; told: Interrupted | null; open: boolean }
   /** A run started, so what a restart cut off is no longer open. */
   | { type: "interruption-ended" }
+  /** Storage now holds these messages, whose stored chunks follow, so what streamed of them goes. */
+  | { type: "retire"; messageIds: string[] }
+  /** The process that held the session let go of it. */
+  | { type: "released" }
   /** The server closed the session so `worktree` could be removed. */
   | { type: "closed"; worktree: string }

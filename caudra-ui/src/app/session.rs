@@ -20,9 +20,11 @@ use crate::components::{
 };
 use crate::input_document::InputDraft;
 use crate::repaint::{Dirty, Watch};
+use caudra_agent::AgentEvent;
 use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
+use caudra_agent::follow::Epoch;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::worktree::ClosePlan;
@@ -432,6 +434,15 @@ impl App {
         self.main_chat().bind_sources(&messages);
     }
 
+    /// The epoch the agent produced `event` in, taken in the order it sent
+    /// its events: a compaction it reports carries it on from that event.
+    pub(crate) fn produced_in(&mut self, event: &AgentEvent) -> Epoch {
+        if let AgentEvent::CompactionDone { rewrite_generation } = event {
+            self.agent_rewrite_generation = *rewrite_generation;
+        }
+        Epoch(self.agent_rewrite_generation)
+    }
+
     /// Drops the merge memo so the next checkpoint walks the graph again.
     /// Called wherever a different history is installed, which is the one
     /// thing pointer identity cannot notice on its own.
@@ -519,6 +530,7 @@ impl App {
             },
             history_head: state.session.meta.history_head,
             pending_revert: state.session.meta.pending_revert.clone(),
+            rewrite_generation: state.session.meta.rewrite_generation,
             mode: Some(state.mode.into()),
             execution_mode: Some(if self.execution_agent_mode().is_planning() {
                 StoredMode::Plan
@@ -2488,6 +2500,7 @@ mod tests {
         HistorySnapshot {
             epoch: merged.epoch,
             messages: Arc::new(messages),
+            rewrite_generation: merged.rewrite_generation,
         }
     }
 

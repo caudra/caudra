@@ -998,6 +998,7 @@ dependencies = [
  "shell-words",
  "similar",
  "smol",
+ "socket2",
  "strum 0.28.0",
  "tempfile",
  "test-case",
@@ -1006,6 +1007,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
  "workcell-tool-contract",
  "yaml_serde",
 ]
@@ -1417,6 +1419,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

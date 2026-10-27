@@ -42,6 +42,9 @@ url = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true, features = ["fs", "std"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
 [dev-dependencies]
 caudra-agent = { workspace = true, features = ["test-support"] }
 caudra-storage = { workspace = true, features = ["test-support"] }

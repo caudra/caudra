@@ -3287,7 +3287,13 @@ pub enum AgentEvent {
         reason: DoneReason,
     },
     Compacting,
-    CompactionDone,
+    /// The history was swapped for its compaction, which carried it to
+    /// `rewrite_generation`. Every event sent before this one was produced in
+    /// an older generation.
+    CompactionDone {
+        #[serde(skip)]
+        rewrite_generation: u64,
+    },
     /// The project's memory changed outside a turn: the background summarizer
     /// stored a line. An open memory inspector reloads.
     MemoryChanged,
@@ -6540,7 +6546,7 @@ mod tests {
         Some((RETRYING_LABEL, None))
         ; "retrying"
     )]
-    #[test_case(AgentEvent::CompactionDone, None ; "unrelated_event_leaves_it_unchanged")]
+    #[test_case(AgentEvent::CompactionDone { rewrite_generation: 1 }, None ; "unrelated_event_leaves_it_unchanged")]
     #[test_case(AgentEvent::Nudge { attempt: 1, limit: 3 }, None ; "nudge_leaves_it_unchanged")]
     fn activity_reads_the_childs_own_events(
         event: AgentEvent,

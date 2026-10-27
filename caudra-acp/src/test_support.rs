@@ -31,6 +31,7 @@ use tracing::subscriber;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::child_work::Children;
 use crate::claims::Claims;
+use crate::follow::Following;
 use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
@@ -404,6 +405,7 @@ fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
         runtime_resolver: resolver,
         accounts,
         stored_tools: Arc::default(),
+        follow: None,
         start_steps: None,
         start_threads: None,
         stopped: None,
@@ -499,6 +501,7 @@ impl TestServer {
             incarnation: Incarnation::default(),
             drained: None,
             activity: None,
+            following: Following::new(None, state_dir(), events.downgrade()),
         };
         Self {
             server: Connected { server, outbound },

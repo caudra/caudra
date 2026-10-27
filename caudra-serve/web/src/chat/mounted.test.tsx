@@ -19,7 +19,7 @@ import {
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
 import { emptySession } from "@/chat/reducer"
-import type { ChatItem, Holder, Readiness } from "@/chat/types"
+import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import { Refused } from "@/lib/api"
 import {
   HELD_DETAIL,
@@ -28,6 +28,8 @@ import {
   TAKE_OVER_DETAIL,
   TAKE_OVER_NOW_QUESTION,
   TAKING_OVER,
+  RELEASED_DETAIL,
+  RELEASED_TITLE,
 } from "@/sessions/held-banner"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 
@@ -53,6 +55,8 @@ const TAKE_OVER_PROGRESS = '[data-testid="take-over-progress"]'
 const TAKE_OVER_ERROR = '[data-testid="take-over-error"]'
 const KEPT = "The terminal holding this session (pid 4242) did not let go of it within 10 s, so it keeps it."
 const GATEWAY_TIMEOUT = 504
+const WORKING = '[data-testid="working"]'
+const STOP = '[data-testid="stop"]'
 const CLOSED_BANNER = '[data-testid="closed-session"]'
 const REOPEN_BUTTON = '[data-testid="reopen-session"]'
 const WORKTREE = "/work/app.worktrees/login"
@@ -305,7 +309,7 @@ describe("a session's composer", () => {
 
 describe("a session another process holds", () => {
   /** Shows session `SESSION` read-only, held by `holder`, and records what it opens. */
-  function heldPane(holder: Holder, takeOver: (sessionId: string, when: string) => Promise<void> = async () => undefined) {
+  function heldPane(holder: Holder, takeOver: (sessionId: string, when: string) => Promise<void> = async () => undefined, live: Partial<ChatSession> = {}) {
     const store = createAppStore({
       fetch: async () => Response.json({}),
       storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -318,7 +322,7 @@ describe("a session another process holds", () => {
     const open = mock((_: unknown) => undefined)
     store.setState({
       chatConnection: "open",
-      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: TITLE, readiness: "held", heldBy: holder } },
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR), title: TITLE, readiness: "held", heldBy: holder, ...live } },
       activeSessionId: SESSION,
       open,
       takeOver: mock(takeOver),
@@ -395,6 +399,24 @@ describe("a session another process holds", () => {
     click(container.querySelector(TAKE_OVER))
     expect(takeOver).toHaveBeenCalledTimes(2)
     expect(container.querySelector(TAKE_OVER_ERROR)).toBeNull()
+  })
+
+  test("while its holder runs a turn, it shows working but offers no stop", () => {
+    const { container } = heldPane({ pid: HOLDER_PID, takeOver: true }, undefined, { turn: { promptId: null } })
+
+    expect(container.querySelector(WORKING)).not.toBeNull()
+    expect(container.querySelector(STOP)).toBeNull()
+  })
+
+  test("once its holder let go, it says so and offers to open it here", () => {
+    const { container, open } = heldPane({ pid: HOLDER_PID, takeOver: true }, undefined, { released: true })
+    const banner = container.querySelector(HELD_BANNER)
+
+    expect(banner?.textContent).toContain(RELEASED_TITLE)
+    expect(banner?.textContent).toContain(RELEASED_DETAIL)
+    click(container.querySelector(OPEN_HERE))
+
+    expect(open.mock.calls).toEqual([[{ id: SESSION, cwd: DIR, title: TITLE }]])
   })
 })
 

@@ -1,8 +1,8 @@
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 #[cfg(unix)]
-use std::fs::{DirBuilder, File, Metadata};
-use std::io::{self, Read};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io;
 use std::mem;
 #[cfg(unix)]
 use std::mem::offset_of;
@@ -17,6 +17,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+use caudra_agent::follow::FollowHub;
+use caudra_storage::serve_record::{
+    SERVE_RECORD_FILE, ServeRecordError, read_serve_record, serve_record_path,
+};
 use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
 #[cfg(unix)]
 use rustix::fs::{AtFlags, FileType, statat, unlinkat};
@@ -29,11 +34,13 @@ use serde::{Deserialize, Serialize};
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::auth::Secret;
 use crate::client::Client;
+#[cfg(windows)]
+use crate::follow::FollowPipe;
 use crate::{
     Access, AcpConnector, Projects, SERVE_LIMITS, ServeError, Server, StatusFeed, VERSION,
 };
 
-pub const RECORD_FILE: &str = "serve.json";
+pub const RECORD_FILE: &str = SERVE_RECORD_FILE;
 const RECORD_MODE: u32 = 0o600;
 /// Holds what the server keeps besides its record: its socket and the
 /// signed-in devices.
@@ -54,7 +61,6 @@ pub(crate) const OTHERS_ACCESS: u32 = 0o077;
 const OTHERS_WRITE: u32 = 0o022;
 #[cfg(unix)]
 pub(crate) const MODE_BITS: u32 = 0o777;
-const MAX_RECORD_BYTES: u64 = 4096;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Every attempt after the first starts with at least this long left, so the
 /// deadline never cuts short a request that a live server would answer and
@@ -116,7 +122,9 @@ impl fmt::Display for ServerUrl {
 /// Where the server of a state directory listens, for a client that wants to
 /// reach it. Holding the serve lock decides which process is the server. On
 /// Unix the command line reaches it over `socket`, which no other user can
-/// connect to, and browsers over `url`.
+/// connect to, and browsers over `url`. On Windows a terminal follows over
+/// `pipe`, which only this user can open; a record of a server that had
+/// none names none.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ServeRecord {
     pub pid: u32,
@@ -124,6 +132,9 @@ pub struct ServeRecord {
     pub(crate) url: ServerUrl,
     #[cfg(unix)]
     pub(crate) socket: PathBuf,
+    #[cfg(windows)]
+    #[serde(default)]
+    pub(crate) pipe: String,
     pub(crate) secret: Secret,
 }
 
@@ -160,6 +171,9 @@ pub struct Instance {
     /// Where this instance bound its socket, the only socket it removes.
     #[cfg(unix)]
     bound_in: Option<File>,
+    /// The follow pipe it publishes.
+    #[cfg(windows)]
+    follow_pipe: String,
 }
 
 impl Instance {
@@ -252,6 +266,8 @@ impl Instance {
             socket_directory: socket_directory(state_dir),
             #[cfg(unix)]
             bound_in: None,
+            #[cfg(windows)]
+            follow_pipe: String::new(),
         };
         remove_if_present(&instance.record_path)?;
         Ok(Some(instance))
@@ -280,6 +296,16 @@ impl Instance {
         Ok(listener)
     }
 
+    /// Creates the pipe terminals follow over to `hub`, which
+    /// [`Self::publish`] names. It must be called within the server's
+    /// runtime.
+    #[cfg(windows)]
+    pub(crate) fn listen_follow(&mut self, hub: Arc<FollowHub>) -> Result<FollowPipe, ServeError> {
+        let pipe = FollowPipe::create(hub)?;
+        self.follow_pipe.clone_from(&pipe.name);
+        Ok(pipe)
+    }
+
     #[cfg(unix)]
     fn socket_path(&self) -> PathBuf {
         self.socket_directory.join(SOCKET_FILE)
@@ -292,6 +318,8 @@ impl Instance {
             url: url.clone(),
             #[cfg(unix)]
             socket: self.socket_path(),
+            #[cfg(windows)]
+            pipe: self.follow_pipe.clone(),
             secret: secret.clone(),
         };
         let json = serde_json::to_vec(&record).map_err(|source| ServeError::Record {
@@ -330,7 +358,7 @@ impl Drop for Instance {
 }
 
 fn record_path(state_dir: &StateDir) -> PathBuf {
-    state_dir.persistent_path().join(RECORD_FILE)
+    serve_record_path(state_dir)
 }
 
 #[cfg(unix)]
@@ -446,55 +474,15 @@ fn confirm(
     })
 }
 
-/// Checks the file it opened rather than the path, so nothing can be swapped
-/// in between. `O_NONBLOCK` keeps the open of a FIFO from waiting for a writer.
+/// The record at `path`, read as [`read_serve_record`] does.
 fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-    let file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(ServeError::RecordNotFile {
-            path: path.to_owned(),
-        });
-    }
-    #[cfg(unix)]
-    ensure_private(&metadata, path)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_RECORD_BYTES).read_to_end(&mut bytes)?;
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|source| ServeError::Record {
-            path: path.to_owned(),
-            source,
-        })
-}
-
-/// The record holds the secret, so one another user owns or may read is not
-/// trusted. The check runs on the open file, the one that is then read.
-#[cfg(unix)]
-fn ensure_private(metadata: &Metadata, path: &Path) -> Result<(), ServeError> {
-    let uid = metadata.uid();
-    if uid != geteuid().as_raw() {
-        return Err(ServeError::RecordNotYours {
-            path: path.to_owned(),
-            uid,
-        });
-    }
-    let mode = metadata.mode() & MODE_BITS;
-    if mode & OTHERS_ACCESS != 0 {
-        return Err(ServeError::RecordNotPrivate {
-            path: path.to_owned(),
-            mode,
-        });
-    }
-    Ok(())
+    read_serve_record(path).map_err(|error| match error {
+        ServeRecordError::Json { path, source } => ServeError::Record { path, source },
+        ServeRecordError::NotYours { path, uid } => ServeError::RecordNotYours { path, uid },
+        ServeRecordError::NotPrivate { path, mode } => ServeError::RecordNotPrivate { path, mode },
+        ServeRecordError::NotFile { path } => ServeError::RecordNotFile { path },
+        ServeRecordError::Io(error) => error.into(),
+    })
 }
 
 fn remove_own_record(path: &Path) -> Result<(), ServeError> {

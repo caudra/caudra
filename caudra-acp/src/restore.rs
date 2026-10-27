@@ -6,13 +6,15 @@ use agent_client_protocol_schema::v1::{
     Error as AcpError, SessionId, SessionInfoUpdate, SessionUpdate,
 };
 use caudra_agent::agent::estimate_message_tokens;
+use caudra_agent::follow::Epoch;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentMode, History, StoredSession, open_stored_session};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
-    HistoryItem, TokenUsage, active_history_items, resolve_history_head, settle_session,
+    HistoryItem, HistoryItemKind, TokenUsage, active_history_items, resolve_history_head,
+    settle_session,
 };
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
@@ -33,6 +35,7 @@ use crate::{AcpRuntime, translate};
 #[derive(Debug)]
 pub(crate) struct Restored {
     pub(crate) history: Vec<HistoryItem>,
+    original_messages: Vec<CaudraId>,
     /// Only set when the session recorded an absolute cwd.
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) usage: TokenUsage,
@@ -51,6 +54,8 @@ pub(crate) struct Restored {
     pub(crate) title: String,
     /// Unix seconds.
     pub(crate) updated_at: u64,
+    /// How many times the conversation was rewritten, as stored.
+    pub(crate) rewrite_generation: u64,
 }
 
 impl Restored {
@@ -143,7 +148,17 @@ fn restored(session: StoredSession) -> Result<Restored, AcpError> {
         session.meta.pending_revert.is_some(),
     );
     let history = active_history_items(session.messages(), head).map_err(|e| internal(&e))?;
+    let groups: HashMap<_, _> = session
+        .messages()
+        .iter()
+        .map(|item| (item.id, item.group_id))
+        .collect();
+    let original_messages = history
+        .iter()
+        .filter_map(|item| item.happened_at().and_then(|id| groups.get(&id).copied()))
+        .collect();
     Ok(Restored {
+        original_messages,
         cwd: recorded,
         usage: session.token_usage,
         by_model: session.usage_by_model().clone(),
@@ -160,6 +175,7 @@ fn restored(session: StoredSession) -> Result<Restored, AcpError> {
         fast: session.meta.fast,
         title: session.title.clone(),
         updated_at: session.updated_at,
+        rewrite_generation: session.meta.rewrite_generation,
         history,
     })
 }
@@ -201,6 +217,61 @@ pub(crate) fn size_stored(
     Ok(reserved)
 }
 
+/// A stored conversation as read now: what it holds, the directory its
+/// paths resolve against, and the bytes it takes as stored.
+pub(crate) struct StoredView {
+    pub(crate) original_messages: Vec<CaudraId>,
+    pub(crate) history: History,
+    pub(crate) cwd: PathBuf,
+    pub(crate) bytes: usize,
+    /// The rewrite generation of the history as stored.
+    pub(crate) epoch: Epoch,
+}
+
+/// Reads `session` as stored, without its lease; `request_cwd` places one
+/// that recorded no absolute directory. With `running`, the calls it stored
+/// last run in the process that holds it, so they show no result yet
+/// instead of the lost one a restore records for them.
+pub(crate) fn read_view(
+    storage: &StateDir,
+    session: CaudraId,
+    request_cwd: &Path,
+    running: bool,
+) -> Result<StoredView, AcpError> {
+    let restored = read_history_from(storage, session)?;
+    let bytes = restored.history_bytes()?;
+    let cwd = restored
+        .cwd
+        .clone()
+        .unwrap_or_else(|| request_cwd.to_owned());
+    let unanswered = running && ends_in_calls(&restored.history);
+    let epoch = Epoch(restored.rewrite_generation);
+    let mut history = History::restored(restored.history).map_err(|e| internal(&e))?;
+    if unanswered {
+        history.truncate(history.len() - 1);
+    }
+    Ok(StoredView {
+        original_messages: restored.original_messages,
+        history,
+        cwd,
+        bytes,
+        epoch,
+    })
+}
+
+/// Whether the last message `items` hold makes calls, which a restore then
+/// answers with a result of its own in a message after it.
+fn ends_in_calls(items: &[HistoryItem]) -> bool {
+    let Some(last) = items.last() else {
+        return false;
+    };
+    items
+        .iter()
+        .rev()
+        .take_while(|item| item.group_id == last.group_id)
+        .any(|item| matches!(item.kind, HistoryItemKind::ToolCall { .. }))
+}
+
 /// Holds the replay of `session` as stored, counted as what it read, without
 /// its lease: what another process runs shows as far as it has stored, its
 /// tools by the kinds `tools` registers them as.
@@ -211,16 +282,9 @@ pub(crate) fn read_stored(
     sized: ReservedReplay,
     request_cwd: &Path,
 ) -> Result<ReservedReplay, AcpError> {
-    let restored = read_history_from(storage, session.id())?;
-    let mut reserved = sized
-        .recount(restored.history_bytes()?)
-        .ok_or_else(still_replaying)?;
-    let history = History::restored(restored.history).map_err(|e| internal(&e))?;
-    let updates = replay(
-        tools,
-        &history,
-        restored.cwd.as_deref().unwrap_or(request_cwd),
-    );
+    let view = read_view(storage, session.id(), request_cwd, false)?;
+    let mut reserved = sized.recount(view.bytes).ok_or_else(still_replaying)?;
+    let updates = replay(tools, &view.history, &view.cwd);
     reserved.hold(&SessionId::from(session.to_string()), updates);
     Ok(reserved)
 }

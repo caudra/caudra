@@ -178,6 +178,15 @@ pub(crate) fn prompt_echo(input: &AgentInput) -> Vec<SessionUpdate> {
         .collect()
 }
 
+/// The text of a user's prompt, as a replay shows it, under the id it is
+/// stored with.
+pub(crate) fn user_text(text: &str, message_id: &str) -> SessionUpdate {
+    SessionUpdate::UserMessageChunk(chunk(
+        ContentBlock::Text(TextContent::new(text)),
+        message_id,
+    ))
+}
+
 fn tool_meta(name: &str) -> Meta {
     Meta::from_iter([(META_NAMESPACE.to_owned(), json!({ META_TOOL_NAME: name }))])
 }
@@ -361,6 +370,13 @@ pub fn tool_output(id: &str, name: Option<&str>, content: &str) -> SessionUpdate
 
 /// A call the turn ended or was cancelled under before it finished, which a
 /// client would otherwise keep showing as running.
+/// A call a terminal runs, as it moves on. It never announces the call,
+/// which its stored message does, so whichever lands first leaves the card
+/// as far on as the other said.
+pub fn tool_status(id: &str, name: Option<&str>, status: ToolCallStatus) -> SessionUpdate {
+    call_update(id, name, ToolCallUpdateFields::new().status(status))
+}
+
 pub fn tool_cancelled(id: &str, name: &str) -> SessionUpdate {
     let fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::Failed)
@@ -597,12 +613,18 @@ pub fn retry_notice(attempt: u32, message: String, delay_ms: u64) -> SessionUpda
 /// items share, which is also the id its live chunks carried. A history whose
 /// items do not line up with its messages has none.
 fn message_ids(history: &History) -> Option<Vec<CaudraId>> {
-    let ids: Vec<_> = history
+    message_spans(history).map(|spans| spans.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Each message of `history` as the id it was committed under and how many
+/// items it holds, which grows as a message gains items.
+pub fn message_spans(history: &History) -> Option<Vec<(CaudraId, usize)>> {
+    let spans: Vec<_> = history
         .active_items()
         .chunk_by(|a, b| a.group_id == b.group_id)
-        .map(|group| group[0].group_id)
+        .map(|group| (group[0].group_id, group.len()))
         .collect();
-    (ids.len() == history.len()).then_some(ids)
+    (spans.len() == history.len()).then_some(spans)
 }
 
 pub fn replay_history(
@@ -610,6 +632,17 @@ pub fn replay_history(
     history: &History,
     cwd: &Path,
     home: Option<&Path>,
+) -> Vec<SessionUpdate> {
+    replay_history_from(registry, history, cwd, home, 0)
+}
+
+/// What [`replay_history`] shows of the messages from index `from` on.
+pub fn replay_history_from(
+    registry: &ToolRegistry,
+    history: &History,
+    cwd: &Path,
+    home: Option<&Path>,
+    from: usize,
 ) -> Vec<SessionUpdate> {
     let ids = message_ids(history);
     let mut replay = Replay {
@@ -624,9 +657,13 @@ pub fn replay_history(
             .as_ref()
             .map_or_else(CaudraId::generate, |ids| ids[index])
             .to_string();
+        let shown = replay.updates.len();
         match msg.role {
             MsgRole::User => replay.user(msg, &id),
             MsgRole::Assistant => replay.assistant(msg, id),
+        }
+        if index < from {
+            replay.updates.truncate(shown);
         }
     }
     replay.updates
@@ -647,10 +684,7 @@ impl<'a> Replay<'a> {
             return;
         }
         if let Some(text) = msg.user_text() {
-            self.updates.push(SessionUpdate::UserMessageChunk(chunk(
-                ContentBlock::Text(TextContent::new(text)),
-                id,
-            )));
+            self.updates.push(user_text(text, id));
         }
         for block in &msg.content {
             match block {

@@ -18,7 +18,10 @@ import type {
 
 const STOPPED_TEXT = "Stopped."
 export const UNSHOWN_TEXT = "Part of this turn was too long to show in the browser."
+export const NOT_FOLLOWED_TEXT =
+  "This shows what the session stored when it opened here: the server follows as many sessions as it can, so this one does not update as it runs."
 const UNSETTLED: ReadonlySet<ToolCardStatus> = new Set(["pending", "in_progress"])
+const THOUGHT_INFIX = ":thought:"
 const CHUNK_ROLES = {
   user_message_chunk: "user",
   agent_message_chunk: "agent",
@@ -33,6 +36,7 @@ export function emptySession(id: string, cwd: string | null): ChatSession {
     catchingUp: false,
     readiness: "loading",
     heldBy: null,
+    released: false,
     failure: null,
     closedFor: null,
     interrupted: null,
@@ -60,7 +64,27 @@ export function clearedSession(session: ChatSession): ChatSession {
     readiness: session.readiness,
     heldBy: session.heldBy,
     interrupted: session.interrupted,
+    released: session.released,
   }
+}
+
+/** The stored message a message item's key names: `<role>:<id>`, or `thought:<id>:thought:<n>`
+ * for a run of its thinking. */
+function storedMessage(key: string): string {
+  const id = key.slice(key.indexOf(":") + 1)
+  const thought = id.indexOf(THOUGHT_INFIX)
+  return thought === -1 ? id : id.slice(0, thought)
+}
+
+/** Empties the messages storage now holds, keeping their places, so the stored chunks that follow
+ * show each once. */
+function retire(session: ChatSession, messageIds: readonly string[]) {
+  const retired = new Set(messageIds)
+  session.items.forEach((item, position) => {
+    if (item.type === "message" && item.text !== "" && retired.has(storedMessage(item.key))) {
+      session.items[position] = { ...item, text: "" }
+    }
+  })
 }
 
 function blockText(block: ContentBlock): string {
@@ -309,6 +333,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "ready":
       session.readiness = "ready"
       session.heldBy = null
+      session.released = false
       return
     case "closed":
       session.readiness = "closed"
@@ -317,8 +342,18 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       return
     case "held":
       session.readiness = "held"
-      session.heldBy = event.holder
+      session.heldBy = {
+        ...event.holder,
+        takeOver: event.holder.takeOver ?? (event.holder.pid !== null && session.heldBy?.pid === event.holder.pid && session.heldBy.takeOver),
+      }
       session.interrupted = null
+      session.released = false
+      return
+    case "retire":
+      retire(session, event.messageIds)
+      return
+    case "released":
+      session.released = true
       return
     case "notice":
       push(session, { type: "notice", key: `notice:${session.items.length}`, text: event.text })

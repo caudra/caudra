@@ -704,6 +704,8 @@ impl Fake {
             url: self.url.clone(),
             #[cfg(unix)]
             socket: self.socket.clone(),
+            #[cfg(windows)]
+            pipe: String::new(),
             secret: Secret::generate().unwrap(),
         }
     }

@@ -128,6 +128,36 @@ export function noticedSession(params: unknown): string | null {
   return text(record(params)?.sessionId)
 }
 
+/** What the first update storage sends of a followed session clears before it shows: all it
+ * showed, or the messages whose streamed text the stored ones replace. */
+export interface FollowMark {
+  reset: boolean
+  retire: string[]
+  /** Absent leaves ownership unchanged; null says the lease was released. */
+  holder: { pid: number | null; takeOver?: boolean } | null | undefined
+  /** Names the one mark, which the browser acts on once whatever carries it again. */
+  markId: string | null
+}
+
+export function followMark(meta: unknown): FollowMark {
+  const caudra = record(record(meta)?.caudra)
+  const retire = caudra?.retire
+  const holder = record(caudra?.holder)
+  const pid = count(holder?.pid)
+  const takeOver = typeof holder?.takeOver === "boolean" ? { takeOver: holder.takeOver } : {}
+  return {
+    reset: caudra?.reset === true,
+    retire: Array.isArray(retire) ? retire.filter((id): id is string => text(id) !== null) : [],
+    markId: text(caudra?.markId),
+    holder: caudra?.holder === null ? null : pid !== null || holder?.pid === null ? { pid, ...takeOver } : undefined,
+  }
+}
+
+/** Why the server answered a read that asked to follow with only what it stored, if it did. */
+export function notFollowedReason(result: unknown): string | null {
+  return text(record(result)?.notFollowed)
+}
+
 export function resolvedRequest(params: unknown): string | number | null {
   const id = record(params)?.requestId
   return typeof id === "string" || typeof id === "number" ? id : null

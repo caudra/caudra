@@ -67,6 +67,12 @@ fastrand = { workspace = true }
 tempfile = { workspace = true }
 shell-words = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+socket2 = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
 [dev-dependencies]
 caudra-terminal-host = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }

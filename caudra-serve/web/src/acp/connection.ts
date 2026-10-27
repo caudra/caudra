@@ -35,6 +35,7 @@ import {
   SESSION_CLOSE,
   SESSION_CLOSED,
   SESSION_READ,
+  SESSION_UNFOLLOW,
   SESSION_UNSHOWN,
   STEER_DELIVERY,
   TURN_ENDED,
@@ -76,8 +77,11 @@ export interface AcpChannel {
    * `cwd` when it is given. */
   listSessions: (cursor?: string, cwd?: string) => Promise<ListSessionsResponse>
   /** Replays a stored session without opening it, so one another process
-   * holds still shows; `cwd` places a session that recorded no directory. */
+   * holds still shows, then follows what that process does with it; `cwd`
+   * places a session that recorded no directory. */
   readSession: (sessionId: string, cwd: string) => Promise<unknown>
+  /** Stops following a session read here. */
+  unfollow: (sessionId: string) => Promise<unknown>
   prompt: (sessionId: string, promptId: string, text: string, steer: boolean) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
   /** Closes a session for every client, which lets go of its lease. */
@@ -172,7 +176,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
     listSessions: (cursor, cwd) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }) }),
-    readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd }),
+    readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd, follow: true }),
+    unfollow: (sessionId) => agent.request(SESSION_UNFOLLOW, { sessionId }),
     prompt: (sessionId, promptId, text, steer) =>
       agent.request("session/prompt", {
         sessionId,
