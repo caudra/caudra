@@ -69,6 +69,13 @@ export function interrupted(meta: unknown): Interrupted | null {
   return main || tasks.length > 0 ? { main, tasks, resumed } : null
 }
 
+/** Whether a load's `_meta.caudra.interruptionOpen` says what a restart cut
+ * off still describes the session, as no run started since. Anything but
+ * `true` reads as closed. */
+export function interruptionOpen(meta: unknown): boolean {
+  return record(record(meta)?.caudra)?.interruptionOpen === true
+}
+
 /** Whether a request stands in for one too long for the browser, which can
  * only be declined. */
 export function isReplaced(meta: unknown): boolean {
@@ -115,8 +122,9 @@ export function closedNotice(params: unknown): ClosedNotice | null {
   return sessionId === null || worktree === null ? null : { sessionId, worktree }
 }
 
-/** The session a `_caudra/session/unshown` notice names. */
-export function unshownSession(params: unknown): string | null {
+/** The session a `_caudra/session/unshown` or `_caudra/interruption/ended`
+ * notice names. */
+export function noticedSession(params: unknown): string | null {
   return text(record(params)?.sessionId)
 }
 

@@ -18,10 +18,10 @@ import {
 import {
   closedNotice,
   isReplaced,
+  noticedSession,
   resolvedRequest,
   subagentReport,
   turnNotice,
-  unshownSession,
   type ClosedNotice,
   type SubagentReport,
   type TurnNotice,
@@ -30,6 +30,7 @@ import type { AcpSocket } from "@/acp/socket"
 import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
+  INTERRUPTION_ENDED,
   REQUEST_RESOLVED,
   SESSION_CLOSE,
   SESSION_CLOSED,
@@ -59,6 +60,9 @@ export interface AcpEvents {
   sessionClosed: (notice: ClosedNotice) => void
   /** Part of the session's turn could not be routed to the browser. */
   unshown: (sessionId: string) => void
+  /** A run started, so what a restart cut off no longer describes the
+   * session. */
+  interruptionEnded: (sessionId: string) => void
 }
 
 export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
@@ -142,8 +146,12 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (notice) events.sessionClosed(notice)
     })
     .onNotification(SESSION_UNSHOWN, identity, ({ params }) => {
-      const sessionId = unshownSession(params)
+      const sessionId = noticedSession(params)
       if (sessionId !== null) events.unshown(sessionId)
+    })
+    .onNotification(INTERRUPTION_ENDED, identity, ({ params }) => {
+      const sessionId = noticedSession(params)
+      if (sessionId !== null) events.interruptionEnded(sessionId)
     })
   for (const method of CHILD_WORK_METHODS) {
     app.onNotification(method, identity, ({ params }) => {

@@ -343,7 +343,7 @@ function Session({ session }: { session: ChatSession }) {
           <HeldBanner session={session} holder={session.heldBy} />
         )}
         {session.readiness === "closed" && session.closedFor !== null && <ClosedBanner worktree={session.closedFor} />}
-        {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted.notice} />}
+        {session.interrupted !== null && <InterruptedBanner interrupted={session.interrupted} />}
         {session.missing && <MissingSession />}
         {session.catchingUp && (
           <p className="text-xs text-muted-foreground" role="status" data-testid="catching-up">

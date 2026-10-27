@@ -2165,7 +2165,7 @@ pub struct InteractiveHandle {
     pub run_rx: Receiver<InteractiveRun>,
     pub background: Option<BackgroundTasks>,
     /// What the previous process left cut off when this session opened,
-    /// until a client is told or a run starts.
+    /// open until a run starts.
     pub interrupted: HeldNotice,
     pub tool_names: Vec<String>,
     pub input_tx: flume::Sender<AgentInput>,
@@ -2223,6 +2223,8 @@ pub struct InteractiveRun {
     pub run_id: u64,
     pub started: Instant,
     pub automatic: bool,
+    /// Whether the run closed what the session opened on cut off.
+    pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
     pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
@@ -4949,7 +4951,7 @@ async fn spawn_prepared_session(
                         .splice(0..0, delivery.messages.iter().cloned());
                 }
                 input.preamble.extend(workflow_delivery.iter().cloned());
-                run_notice.take();
+                let closes_interruption = run_notice.close();
                 let resumed = held_resume.take().is_some_and(|held| {
                     input.preamble.insert(0, held.nudge);
                     input.resume |= held.resume;
@@ -4963,6 +4965,7 @@ async fn spawn_prepared_session(
                         run_id,
                         started,
                         automatic,
+                        closes_interruption,
                         task_event_ids: input
                             .preamble
                             .iter()

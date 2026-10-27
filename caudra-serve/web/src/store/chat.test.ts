@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 
 import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
 import {
+  INTERRUPTION_ENDED,
   REQUEST_RESOLVED,
   SESSION_CLOSE,
   SESSION_CLOSED,
@@ -944,16 +945,31 @@ test("a load the host cut short counts the settings it left out", async () => {
 const readyIn = (tab: AppStore) => tab.getState().sessions[SESSION]?.readiness === "ready"
 const interruptedIn = (tab: AppStore) => paneText(tab, INTERRUPTED_NOTICE)
 const TOLD = RESUMED_TITLE + interruptedDetail(INTERRUPTED)
+/** What a load answers while what a restart cut off is still open. */
+const STILL_OPEN = { caudra: { interruptionOpen: true } }
+
+function interruptionEnded(sessionId: unknown): AnyMessage {
+  return { jsonrpc: "2.0", method: INTERRUPTION_ENDED, params: { sessionId } }
+}
+
+/** Sends `message`, then waits for a notice sent after it to show, so the
+ * tab took `message` in. */
+async function sentBefore(agent: ScriptedAgent, store: AppStore, message: AnyMessage) {
+  agent.push(message)
+  agent.push({ jsonrpc: "2.0", method: SESSION_UNSHOWN, params: { sessionId: SESSION } })
+  await until(() => store.getState().sessions[SESSION]!.items.some((item) => item.type === "notice"))
+}
 
 /** A tab showing `SESSION`, whose load was told what a restart cut off;
- * later loads are told nothing, as the host says it once. */
+ * later loads are told only that it is still open, as the host says what it
+ * was once. */
 async function toldTab() {
   const agent = new ScriptedAgent()
-  agent.loadedMeta = { caudra: { interrupted: INTERRUPTED } }
+  agent.loadedMeta = { caudra: { interrupted: INTERRUPTED, interruptionOpen: true } }
   const started = start(agent)
   started.store.getState().open({ id: SESSION, cwd: DIR, title: null })
   await until(() => readyIn(started.store))
-  agent.loadedMeta = undefined
+  agent.loadedMeta = STILL_OPEN
   return { agent, ...started }
 }
 
@@ -966,9 +982,11 @@ async function reconnected(agent: ScriptedAgent, store: AppStore, fireTimers: ()
   await until(() => agent.loads().length === loads + 1 && readyIn(store))
 }
 
-test("the tab the host tells what a restart cut off says it through a reload until its next prompt", async () => {
+test("the tab the host tells what a restart cut off says it through a reload while it is open, until its next prompt", async () => {
   const { agent, store, fireTimers } = await toldTab()
-  const second = start(new ScriptedAgent())
+  const other = new ScriptedAgent()
+  other.loadedMeta = STILL_OPEN
+  const second = start(other)
   second.store.getState().open({ id: SESSION, cwd: DIR, title: null })
   await until(() => readyIn(second.store))
   expect([store, second.store].map(interruptedIn)).toEqual([TOLD, null])
@@ -981,40 +999,57 @@ test("the tab the host tells what a restart cut off says it through a reload unt
   expect(interruptedIn(store)).toBeNull()
 })
 
-test("a turn another tab starts ends the notice of what a restart cut off", async () => {
-  const { agent, store } = await toldTab()
-
-  agent.push(turnStarted(SESSION))
-  await until(() => store.getState().sessions[SESSION]!.turn !== null)
-
-  expect(interruptedIn(store)).toBeNull()
-})
-
-test("a reconnect that replays a turn run while the tab was away drops the notice of what a restart cut off", async () => {
+test.each([
+  ["a compaction shortened what it replays", [] as [string, string][], undefined],
+  ["it replays as much as before", [[SAID, REPLIED]] as [string, string][], undefined],
+  ["its open marker is malformed", [[SAID, REPLIED]] as [string, string][], { caudra: { interruptionOpen: "true" } }],
+])("a reconnect whose load says nothing is open drops the notice of what a restart cut off, though %s", async (_, replayed, meta) => {
   const { agent, store, fireTimers } = await toldTab()
-  agent.replayedTurns.push([LIVE, REPLIED])
+  agent.replayedTurns = replayed
+  agent.loadedMeta = meta
 
   await reconnected(agent, store, fireTimers)
 
-  expect(transcript(store)).toHaveLength(4)
+  expect(transcript(store)).toHaveLength(2 * replayed.length)
   expect(interruptedIn(store)).toBeNull()
 })
 
-test("a turn that starts while the told load waits ends its notice", async () => {
+test.each([
+  ["a turn another tab starts", turnStarted(SESSION)],
+  ["a run that starts unprompted", interruptionEnded(SESSION)],
+])("%s ends the notice of what a restart cut off", async (_, ended) => {
+  const { agent, store } = await toldTab()
+
+  await sentBefore(agent, store, ended)
+
+  expect(interruptedIn(store)).toBeNull()
+})
+
+test("an interruption end that names no session ends no notice", async () => {
+  const { agent, store } = await toldTab()
+
+  await sentBefore(agent, store, interruptionEnded(7))
+
+  expect(interruptedIn(store)).toBe(TOLD)
+})
+
+test.each([
+  ["a turn that starts", turnStarted(SESSION)],
+  ["a run that starts unprompted", interruptionEnded(SESSION)],
+])("%s while the told load waits ends its notice", async (_, ended) => {
   const agent = new ScriptedAgent()
-  agent.loadedMeta = { caudra: { interrupted: INTERRUPTED } }
+  agent.loadedMeta = { caudra: { interrupted: INTERRUPTED, interruptionOpen: true } }
   agent.heldLoads = []
   let held = 0
   const { store } = start(agent, { held: (_, count) => (held = count) })
 
   store.getState().open({ id: SESSION, cwd: DIR, title: null })
   await until(() => agent.heldLoads!.length === 1 && held === REPLAYED_EVENTS)
-  agent.push(turnStarted(SESSION))
+  agent.push(ended)
   await until(() => held === REPLAYED_EVENTS + 1)
   agent.heldLoads.shift()!()
   await until(() => readyIn(store))
 
-  expect(store.getState().sessions[SESSION]!.turn).not.toBeNull()
   expect(interruptedIn(store)).toBeNull()
 })
 

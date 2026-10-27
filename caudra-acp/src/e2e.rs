@@ -925,10 +925,13 @@ mod tests {
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
         TRY_AGAIN_ERROR_CODE,
     };
-    use crate::lifecycle::{META_INTERRUPTED, META_LEAVE_INTERRUPTED, StartStep};
+    use crate::lifecycle::{
+        META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, StartStep,
+    };
     use crate::outbound::shape::NOT_SHOWN_IN_THE_BROWSER;
     use crate::outbound::{
-        CANCEL_REQUEST_METHOD, REQUEST_RESOLVED_METHOD, TURN_ENDED_METHOD, TURN_STARTED_METHOD,
+        CANCEL_REQUEST_METHOD, INTERRUPTION_ENDED_METHOD, REQUEST_RESOLVED_METHOD,
+        TURN_ENDED_METHOD, TURN_STARTED_METHOD,
     };
     use crate::restore::replay_stored;
     use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
@@ -2342,8 +2345,14 @@ mod tests {
         });
     }
 
-    fn interrupted_main(response: &Value) -> Option<bool> {
-        response["result"]["_meta"][META_NAMESPACE][META_INTERRUPTED]["main"].as_bool()
+    /// Whether `response` was told a main turn was cut off, and whether it
+    /// says the interruption is still open.
+    fn interruption(response: &Value) -> (Option<bool>, bool) {
+        let caudra = &response["result"]["_meta"][META_NAMESPACE];
+        (
+            caudra[META_INTERRUPTED]["main"].as_bool(),
+            caudra[META_INTERRUPTION_OPEN] == true,
+        )
     }
 
     /// A stored session a crash cut off mid-turn, its project, and the
@@ -2374,12 +2383,12 @@ mod tests {
 
     /// A resume that opens a session a crash cut off mid-turn, asking to
     /// leave what was cut off, answers without it, and the next load is
-    /// told; one that does not ask is told itself.
-    #[test_case(true, (None, Some(true)) ; "leaves_it_for_the_next_load")]
-    #[test_case(false, (Some(true), None) ; "is_told_itself")]
+    /// told; one that does not ask is told itself. Both say it is open.
+    #[test_case(true, [(None, true), (Some(true), true)] ; "leaves_it_for_the_next_load")]
+    #[test_case(false, [(Some(true), true), (None, true)] ; "is_told_itself")]
     fn a_resume_after_a_crash_can_leave_the_interrupted_notice_for_the_next_load(
         leaves: bool,
-        told: (Option<bool>, Option<bool>),
+        told: [(Option<bool>, bool); 2],
     ) {
         isolated(|| {
             let host = Host::start();
@@ -2389,7 +2398,7 @@ mod tests {
             let loaded = host.connect().load(&sid, &cwd).pop().unwrap();
 
             assert_eq!(
-                (interrupted_main(&resumed), interrupted_main(&loaded)),
+                [interruption(&resumed), interruption(&loaded)],
                 told,
                 "{resumed:#?} {loaded:#?}"
             );
@@ -2398,7 +2407,8 @@ mod tests {
     }
 
     /// A run that starts after a resume left what was cut off picks it back
-    /// up, so a load after it is told nothing was cut off.
+    /// up, so a load after it is told nothing was cut off, nor that anything
+    /// still is.
     #[test]
     fn a_run_after_a_resume_that_left_the_interrupted_notice_ends_it() {
         isolated(|| {
@@ -2412,7 +2422,45 @@ mod tests {
             opener.until_response(id);
             let loaded = host.connect().load(&sid, &cwd).pop().unwrap();
 
-            assert_eq!(interrupted_main(&loaded), None, "{loaded:#?}");
+            assert_eq!(interruption(&loaded), (None, false), "{loaded:#?}");
+            host.shutdown();
+        });
+    }
+
+    /// What a crash cut off stays open for every client that loads the
+    /// session, though only the first is told what it was, until a run
+    /// starts: every client attached then is told it ended, and a load while
+    /// the run still waits on its model, having stored no reply, finds it
+    /// closed.
+    #[test]
+    fn the_interruption_stays_open_for_every_load_until_a_run_starts() {
+        isolated(|| {
+            let host = Host::start();
+            let (cwd, script, sid) = crashed(&host);
+            let mut first = host.connect();
+            let told = first.load(&sid, &cwd).pop().unwrap();
+            let mut second = host.connect();
+            let attached = second.load(&sid, &cwd).pop().unwrap();
+
+            script.reply(Reply::Hang);
+            let running = first.prompt(&sid, PROMPT);
+            script.requested();
+            let ended = [&first, &second].map(|client| {
+                client
+                    .until(|frame| frame["method"] == INTERRUPTION_ENDED_METHOD)
+                    .pop()
+                    .unwrap()["params"]["sessionId"]
+                    .clone()
+            });
+            let during = host.connect().load(&sid, &cwd).pop().unwrap();
+            first.cancel(&sid);
+            first.until_response(running);
+
+            assert_eq!(ended, [sid.clone(), sid]);
+            assert_eq!(
+                [&told, &attached, &during].map(interruption),
+                [(Some(true), true), (None, true), (None, false)],
+            );
             host.shutdown();
         });
     }

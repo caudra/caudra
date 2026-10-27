@@ -12,6 +12,8 @@ export const REQUEST_RESOLVED = "_caudra/request/resolved"
 export const SESSION_CLOSED = "_caudra/session/closed"
 /** Part of a session's turn was too long to route to the browser. */
 export const SESSION_UNSHOWN = "_caudra/session/unshown"
+/** What a restart cut off in a session no longer describes it: a run started. */
+export const INTERRUPTION_ENDED = "_caudra/interruption/ended"
 export const SUBAGENT_SPAWNED = "_caudra/subagent/spawned"
 export const SUBAGENT_PROGRESS = "_caudra/subagent/progress"
 export const SUBAGENT_FINISHED = "_caudra/subagent/finished"

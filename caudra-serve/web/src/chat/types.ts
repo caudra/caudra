@@ -101,14 +101,6 @@ export interface Holder {
  * or at once, stopping it. */
 export type TakeOverWhen = "idle" | "now"
 
-/** A load's notice of what a restart cut off, and how many items that load
- * showed once its replay was in. A later load that shows more replayed a
- * run that started since, which the notice no longer describes. */
-export interface KeptNotice {
-  notice: Interrupted
-  shown: number | null
-}
-
 export interface ChatSession {
   id: string
   /** Where the session runs; `null` while the server's list is consulted. */
@@ -125,9 +117,9 @@ export interface ChatSession {
   failure: string | null
   /** The worktree whose removal closed the session, until it loads again. */
   closedFor: string | null
-  /** What a restart cut off, as the load that was told it said, until a
-   * turn starts: no later load says it again. */
-  interrupted: KeptNotice | null
+  /** What a restart cut off, as the load that was told it said, while the
+   * host says it is open: no later load says what it was again. */
+  interrupted: Interrupted | null
   title: string | null
   items: ChatItem[]
   /** Item position by key, so a chunk finds its message without a scan. */
@@ -163,7 +155,10 @@ export type ChatEvent =
   /** What the session stored is in, but another process holds it. */
   | { type: "held"; holder: Holder }
   | { type: "notice"; text: string }
-  /** The load says what a restart cut off. */
-  | { type: "interrupted"; interrupted: Interrupted }
+  /** The load says whether what a restart cut off is still open, and what
+   * it was if this load is the one told. */
+  | { type: "interruption"; told: Interrupted | null; open: boolean }
+  /** A run started, so what a restart cut off is no longer open. */
+  | { type: "interruption-ended" }
   /** The server closed the session so `worktree` could be removed. */
   | { type: "closed"; worktree: string }

@@ -26,7 +26,7 @@ use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
 use flume::{SendError, Sender};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use smol::{Task, Timer, future};
 use tracing::error;
 
@@ -62,6 +62,10 @@ pub(crate) const META_INTERRUPTED: &str = "interrupted";
 /// for another client to attach to, which should be the one told what was
 /// cut off.
 pub(crate) const META_LEAVE_INTERRUPTED: &str = "leaveInterrupted";
+/// `_meta.caudra.interruptionOpen` on a `session/load` or `session/resume`
+/// answer while no run has started since the session opened on work Caudra
+/// stopping cut off.
+pub(crate) const META_INTERRUPTION_OPEN: &str = "interruptionOpen";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
@@ -1000,7 +1004,7 @@ pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) ->
         methods::load_session_response()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(interrupted_meta(&state.handle)),
+            .meta(interrupted_meta(&state.handle, true)),
     )
 }
 
@@ -1027,7 +1031,7 @@ fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> Agen
         ResumeSessionResponse::new()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(tells.then(|| interrupted_meta(&state.handle)).flatten()),
+            .meta(interrupted_meta(&state.handle, tells)),
     )
 }
 
@@ -1040,16 +1044,19 @@ pub(crate) fn asks_to_leave_notice(meta: Option<&Meta>) -> bool {
         .unwrap_or(false)
 }
 
-/// `_meta.caudra.interrupted` for a session that opened on work Caudra
-/// stopping cut off, so a client can offer to resume what was not. Said
-/// once, and only until a run starts: after either, a load of the open
-/// session finds nothing cut off.
-fn interrupted_meta(handle: &InteractiveHandle) -> Option<Meta> {
-    let notice = serde_json::to_value(handle.interrupted.take()?).ok()?;
-    Some(Meta::from_iter([(
-        META_NAMESPACE.to_owned(),
-        json!({ META_INTERRUPTED: notice }),
-    )]))
+/// `_meta.caudra` for a session that opened on work Caudra stopping cut off,
+/// until a run starts: `interruptionOpen`, and the first time a client `tells`
+/// is asked for, `interrupted`, so it can offer to resume what was not.
+fn interrupted_meta(handle: &InteractiveHandle, tells: bool) -> Option<Meta> {
+    let (open, notice) = handle.interrupted.read(tells);
+    let mut caudra = Map::new();
+    if let Some(notice) = notice {
+        caudra.insert(META_INTERRUPTED.to_owned(), json!(notice));
+    }
+    if open {
+        caudra.insert(META_INTERRUPTION_OPEN.to_owned(), Value::Bool(true));
+    }
+    (!caudra.is_empty()).then(|| Meta::from_iter([(META_NAMESPACE.to_owned(), caudra.into())]))
 }
 
 fn fork_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {

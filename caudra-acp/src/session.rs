@@ -32,6 +32,7 @@ use caudra_storage::id::CaudraId;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, WeakSender};
+use serde_json::json;
 use smol::{Timer, future};
 use tracing::{debug, warn};
 
@@ -48,7 +49,7 @@ use crate::errors::{
     invalid_params, invalid_request, invalid_target, session_ended,
 };
 use crate::methods::SessionSettings;
-use crate::outbound::{Caller, ConnectionId, Outbound, PendingState};
+use crate::outbound::{Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState};
 use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
@@ -606,6 +607,9 @@ impl EventPump {
             // A run is announced before its first event, so every run whose
             // events or drain are handled below is known here.
             for run in runs.try_iter() {
+                if run.closes_interruption {
+                    outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
+                }
                 if run.automatic {
                     answerless.insert(run.run_id);
                 } else if turn_run.is_none() && turn.owed() {
@@ -1972,6 +1976,7 @@ mod tests {
             run_id,
             started: Instant::now(),
             automatic,
+            closes_interruption: false,
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
@@ -2030,6 +2035,48 @@ mod tests {
             let answered = out_rx.recv_async().await.unwrap().message();
             assert_eq!(answered["id"], PROMPT_ID);
             assert_eq!(answered["result"]["stopReason"], END_TURN);
+        });
+    }
+
+    /// A run the agent starts on its own, which no turn-started announces,
+    /// tells every attached connection when it closes what the session opened
+    /// on cut off.
+    #[test]
+    fn an_automatic_run_that_closes_the_interruption_tells_every_connection() {
+        smol::block_on(async {
+            let (event_tx, events) = flume::unbounded();
+            let (run_tx, runs) = flume::unbounded();
+            let (opener, opener_frames) = Outbound::channel();
+            let outbound = opener.session();
+            let (late, late_frames) =
+                Outbound::connection(ConnectionId::next(), usize::MAX, usize::MAX);
+            let sid = SessionId::from(SessionRef::generate().to_string());
+            outbound.attach(&late, &sid, || Ok(Vec::new())).unwrap();
+            EventPump {
+                runs,
+                session_id: sid.clone(),
+                ..test_pump(events, outbound)
+            }
+            .spawn();
+
+            run_tx
+                .send(InteractiveRun {
+                    closes_interruption: true,
+                    ..started_run(AUTOMATIC_RUN, true)
+                })
+                .unwrap();
+            let reply = AgentEvent::TextDelta {
+                text: END_MARKER.into(),
+            };
+            event_tx.send(run_envelope(reply, AUTOMATIC_RUN)).unwrap();
+
+            for frames in [&opener_frames, &late_frames.queue] {
+                let ended = frames.recv_async().await.unwrap().message();
+                assert_eq!(ended["method"], INTERRUPTION_ENDED_METHOD, "{ended}");
+                assert_eq!(ended["params"]["sessionId"], sid.0.as_ref(), "{ended}");
+                let reply = frames.recv_async().await.unwrap().message();
+                assert_eq!(reply["params"]["update"]["content"]["text"], END_MARKER);
+            }
         });
     }
 

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 
-import { interrupted, type Interrupted } from "@/acp/meta"
+import { interrupted, interruptionOpen, type Interrupted } from "@/acp/meta"
 import {
   NEW_TURN_TOLD,
   NOT_RESUMED_TITLE,
@@ -49,4 +49,14 @@ test.each([
   ["a cut-off task", cutOff({ main: false, tasks: [TASK], resumed: true }), { main: false, tasks: [TASK], resumed: true }],
 ])("a load with %s reads as its notice", (_, meta, notice) => {
   expect(interrupted(meta)).toEqual(notice)
+})
+
+test.each([
+  ["no meta", undefined, false],
+  ["a string for the marker", { caudra: { interruptionOpen: "true" } }, false],
+  ["a false marker", { caudra: { interruptionOpen: false } }, false],
+  ["a notice but no marker", cutOff({ main: true, tasks: [], resumed: true }), false],
+  ["the marker", { caudra: { interruptionOpen: true } }, true],
+])("a load with %s reads as open only when the host says so", (_, meta, open) => {
+  expect(interruptionOpen(meta)).toBe(open)
 })

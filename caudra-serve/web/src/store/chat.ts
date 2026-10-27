@@ -2,7 +2,7 @@ import { RequestError, type SessionInfo } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
-import { interrupted, omittedCount } from "@/acp/meta"
+import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
@@ -292,6 +292,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       subagent: (report) => deliver(report.sessionId, { type: "subagent", report }),
       sessionClosed: ({ sessionId, worktree }) => deliver(sessionId, { type: "closed", worktree }),
       unshown: (sessionId) => deliver(sessionId, { type: "notice", text: UNSHOWN_TEXT }),
+      interruptionEnded: (sessionId) => deliver(sessionId, { type: "interruption-ended" }),
     }
 
     async function ticket(): Promise<string> {
@@ -473,10 +474,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     function loaded(through: AcpChannel, sessionId: string, cwd: string) {
       return async (): Promise<ChatEvent[]> => {
         const loaded = await through.loadSession(sessionId, cwd)
-        const cutOff = interrupted(loaded._meta)
         return [
           { type: "config", configOptions: loaded.configOptions ?? [], omitted: omittedCount(loaded._meta) },
-          ...(cutOff === null ? [] : [{ type: "interrupted", interrupted: cutOff } as const]),
+          { type: "interruption", told: interrupted(loaded._meta), open: interruptionOpen(loaded._meta) },
           { type: "ready" },
         ]
       }
@@ -511,8 +511,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       try {
         const settled = await request()
         if (current()) {
-          const told = settled.filter((event) => event.type === "interrupted")
-          const rest = settled.filter((event) => event.type !== "interrupted")
+          const told = settled.filter((event) => event.type === "interruption")
+          const rest = settled.filter((event) => event.type !== "interruption")
           for (const event of [{ type: "reset" } as const, ...told, ...held, ...rest]) {
             enqueue(sessionId, event)
           }

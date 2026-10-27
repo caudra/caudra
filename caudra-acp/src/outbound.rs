@@ -45,6 +45,9 @@ pub(crate) const TURN_STARTED_METHOD: &str = "_caudra/turn/started";
 /// Tells every connection told a turn started how it ended: `sessionId`,
 /// `promptId`, and the `stopReason` or `error` its prompt was answered with.
 pub(crate) const TURN_ENDED_METHOD: &str = "_caudra/turn/ended";
+/// Tells every connection attached to a session that the work it opened on
+/// cut off is no longer open, because a run started: `sessionId`.
+pub(crate) const INTERRUPTION_ENDED_METHOD: &str = "_caudra/interruption/ended";
 /// Tells a connection that it was sent nothing of an update of the session
 /// whose routing takes more than its line limit: `sessionId`. Once a turn.
 pub(crate) const UNSHOWN_METHOD: &str = "_caudra/session/unshown";
