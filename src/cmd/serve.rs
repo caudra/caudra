@@ -13,9 +13,8 @@ use caudra_agent::worktree::Backend;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
     CLOSING_WITHIN, Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession,
-    NO_SERVER_LINE, PAIR_LINE, Projects, READY_LINE, RUNNING_LINE, Running, STOPPED_LINE,
-    ServeError, Server, StatusFeed, TerminalSessions, VERSION, no_pair_line, pid_line, print_line,
-    sessions_may_run,
+    NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, StatusFeed,
+    TerminalSessions, VERSION, no_pair_line, pair_lines, pid_line, print_line, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -39,7 +38,7 @@ const OTHER_VERSION: &str = "Pass --replace to serve this one instead.";
 /// the rest asks the host what its sessions there are doing, in case they
 /// outlast it too.
 const ASKING_WITHIN: Duration = Duration::from_secs(2);
-const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Sign in another device with: caudra serve pair";
+const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HTTP, which anyone on the network between them can read and change. Outside a network you trust, such as a tailnet, reach it through SSH forwarding (ssh -L) or a TLS proxy such as tailscale serve instead. Once another device has used a link below, sign in the next one with: caudra serve pair";
 
 /// The server's one ACP host, which every browser socket connects to until
 /// the stop takes it. `stopping` is set before the stop takes it, so a
@@ -310,31 +309,31 @@ pub fn run(
     if !bind.is_loopback() {
         eprintln!("{PLAIN_HTTP}");
     }
-    let login_url = server.login_url();
-    served(server, login_url, ephemeral_root, (logging, hold), held)?;
+    let ready = server.ready_lines();
+    served(server, ready, ephemeral_root, (logging, hold), held)?;
     print_line(STOPPED_LINE);
     Ok(ExitCode::SUCCESS)
 }
 
-/// Prints `login_url`, then waits for the server to stop. Without a link,
-/// stops it at once. Either stop passes on as [`held_while_running`] says,
-/// before the link's error.
+/// Prints `ready`, the ready line and its links, then waits for the server
+/// to stop. Without links, stops it at once. Either stop passes on as
+/// [`held_while_running`] says, before the links' error.
 fn served(
     server: Server,
-    login_url: Result<String, ServeError>,
+    ready: Result<String, ServeError>,
     ephemeral_root: Option<EphemeralRoot>,
     guards: impl Any,
     held: &mut HeldToExit,
 ) -> Result<(), ServeError> {
-    let stopped = match &login_url {
-        Ok(login_url) => {
-            print_line(format_args!("{READY_LINE}\n{login_url}"));
+    let stopped = match &ready {
+        Ok(ready) => {
+            print_line(ready);
             server.wait()
         }
         Err(_) => server.stop(),
     };
     held_while_running(stopped, ephemeral_root, guards, held)?;
-    login_url.map(drop)
+    ready.map(drop)
 }
 
 /// Passes on how the server stopped. A stop that may have left sessions
@@ -374,10 +373,7 @@ pub fn pair() -> Result<ExitCode> {
         eprintln!("{}", pid_line(running.record.pid));
         return Ok(ExitCode::FAILURE);
     }
-    println!("{PAIR_LINE}");
-    for url in &running.pair_urls {
-        println!("{url}");
-    }
+    println!("{}", pair_lines(&running.pair_urls));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -722,7 +718,7 @@ mod tests {
         (root, path)
     }
 
-    /// Serves a state directory with `host`, with `login_url` its link, asks
+    /// Serves a state directory with `host`, with `ready` its links, asks
     /// it to stop as `caudra serve --replace` does, and returns how it
     /// stopped, what it left for `main`, its state directory, and where its
     /// ephemeral root was. The replace runs on a thread of its own and is
@@ -731,7 +727,7 @@ mod tests {
     fn stop_server(
         temp: &TempDir,
         host: Host,
-        login_url: Result<String, ServeError>,
+        ready: Result<String, ServeError>,
     ) -> (Result<(), ServeError>, HeldToExit, StateDir, PathBuf) {
         #[cfg(unix)]
         fs::set_permissions(temp.path(), Permissions::from_mode(PRIVATE_MODE)).unwrap();
@@ -762,7 +758,7 @@ mod tests {
         let replacing = storage.clone();
         thread::spawn(move || Instance::replace(&replacing, &running.record, STOP_BUDGET));
         let mut held = HeldToExit::default();
-        let stopped = served(server, login_url, Some(root), hold, &mut held);
+        let stopped = served(server, ready, Some(root), hold, &mut held);
         (stopped, held, storage, root_path)
     }
 

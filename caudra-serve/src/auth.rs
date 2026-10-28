@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,15 @@ impl LoginCode {
     /// request line or log carries it.
     pub(crate) fn login_url(&self, server: &ServerUrl) -> String {
         format!("{server}{LOGIN_FRAGMENT}{}", self.0)
+    }
+
+    /// A link with this one code for each of `addresses`, so whichever one
+    /// device opens first spends them all.
+    pub(crate) fn pair_urls(&self, addresses: &[SocketAddr]) -> Vec<String> {
+        addresses
+            .iter()
+            .map(|addr| self.login_url(&ServerUrl::from(*addr)))
+            .collect()
     }
 }
 

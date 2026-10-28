@@ -312,6 +312,17 @@ pub fn print_line(line: impl Display) {
     }
 }
 
+/// What `caudra serve pair` prints, and a started server after its own link:
+/// [`PAIR_LINE`], then each of `urls`, a line each.
+pub fn pair_lines(urls: &[String]) -> String {
+    let mut lines = PAIR_LINE.to_owned();
+    for url in urls {
+        lines.push('\n');
+        lines.push_str(url);
+    }
+    lines
+}
+
 /// What `caudra serve pair` says when the server it found has no address
 /// another device reaches: why, then how to restart it on one.
 pub fn no_pair_line(listens_beyond_loopback: bool) -> String {
@@ -335,6 +346,7 @@ pub(crate) fn print_warning(line: impl Display) {
 /// `POST /api/shutdown`, or drop, which all run the same stop.
 pub struct Server {
     url: ServerUrl,
+    pair_addresses: Vec<SocketAddr>,
     auth: Arc<Auth>,
     stop: CancellationToken,
     thread: Option<JoinHandle<Result<(), ServeError>>>,
@@ -404,7 +416,7 @@ impl Server {
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
         let listens_beyond_loopback = !bound.ip().is_loopback();
         let reachable = reachable_addresses(bound.ip(), dual_stack);
-        let pair_addresses = reachable
+        let pair_addresses: Vec<SocketAddr> = reachable
             .iter()
             .map(|ip| SocketAddr::new(*ip, bound.port()))
             .collect();
@@ -468,7 +480,7 @@ impl Server {
             take_overs,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
-            pair_addresses,
+            pair_addresses: pair_addresses.clone(),
             listens_beyond_loopback,
         });
         if let Some(instance) = &serving.claim {
@@ -501,6 +513,7 @@ impl Server {
             })?;
         Ok(Self {
             url,
+            pair_addresses,
             auth,
             stop,
             thread: Some(thread),
@@ -523,6 +536,22 @@ impl Server {
             .auth
             .mint_login_code(Instant::now())?
             .login_url(&self.url))
+    }
+
+    /// What a started server prints: [`READY_LINE`], a link for a browser on
+    /// this machine, and on an address beyond loopback, the links `caudra
+    /// serve pair` would print, with a code of their own, so signing in here
+    /// spends none of them.
+    pub fn ready_lines(&self) -> Result<String, ServeError> {
+        let ready = format!("{READY_LINE}\n{}", self.login_url()?);
+        if self.pair_addresses.is_empty() {
+            return Ok(ready);
+        }
+        let code = self.auth.mint_login_code(Instant::now())?;
+        Ok(format!(
+            "{ready}\n{}",
+            pair_lines(&code.pair_urls(&self.pair_addresses))
+        ))
     }
 
     /// Blocks until a stop is requested and the server has wound down: its
@@ -1047,6 +1076,9 @@ mod tests {
     const MAPPED_PEER: &str = "[::ffff:192.0.2.7]:5000";
     const IPV4_PEER: &str = "192.0.2.7:5000";
     const IPV6_PEER: &str = "[2001:db8::7]:5000";
+    const NO_OWN_LINK: &str = "no link for this machine after the ready line";
+    const NO_PAIR_LINK: &str = "no pair link for an address another device reaches";
+    const SHARED_CODE: &str = "the pair links share the code of this machine's link";
     /// What Winsock answers for an address family the host does not have.
     #[cfg(windows)]
     const ADDRESS_FAMILY_UNSUPPORTED: i32 = 10047;
@@ -1263,5 +1295,46 @@ mod tests {
             "{said}{}",
             String::from_utf8_lossy(&child.stderr)
         );
+    }
+
+    /// A started server prints its own link after the ready line, and on a
+    /// wildcard, the links `caudra serve pair` prints for each address
+    /// another device reaches, with a code of their own that works too.
+    #[test_case(Ipv4Addr::LOCALHOST.into() ; "loopback_bind")]
+    #[test_case(Ipv4Addr::UNSPECIFIED.into() ; "wildcard_bind")]
+    fn ready_lines_add_a_pair_link_for_each_reachable_address(ip: IpAddr) {
+        let server = TestServer::start_bound(ip);
+        let url = server.server.url();
+
+        let ready = server.server.ready_lines().unwrap();
+
+        let mut lines = ready.lines();
+        assert_eq!(lines.next(), Some(READY_LINE));
+        let own = lines.next().expect(NO_OWN_LINK);
+        let (own_url, own_code) = own.split_once(LOGIN_FRAGMENT).expect(NO_OWN_LINK);
+        assert_eq!(own_url, url.to_string());
+        let pair: Vec<&str> = lines.collect();
+        let addresses = reachable_addresses(ip, false);
+        let expected = if addresses.is_empty() {
+            String::new()
+        } else {
+            let (_, pair_code) = pair
+                .get(1)
+                .and_then(|link| link.split_once(LOGIN_FRAGMENT))
+                .expect(NO_PAIR_LINK);
+            assert_ne!(pair_code, own_code, "{SHARED_CODE}");
+            assert_eq!(server.redeem(pair_code).status, StatusCode::OK);
+            let port = url.addr().port();
+            let links: Vec<String> = addresses
+                .into_iter()
+                .map(|ip| {
+                    let url = ServerUrl::from(SocketAddr::new(ip, port));
+                    format!("{url}{LOGIN_FRAGMENT}{pair_code}")
+                })
+                .collect();
+            pair_lines(&links)
+        };
+        assert_eq!(pair.join("\n"), expected);
+        assert_eq!(server.redeem(own_code).status, StatusCode::OK);
     }
 }

@@ -90,6 +90,16 @@ http://192.168.1.20:22837/#code=Vb2…
 
 It asks the running server for a sign-in code, as a second `caudra serve` does, and prints a link with it for each address other devices reach the server at. The code works once, so only the first device that opens one of the links signs in. Run `caudra serve pair` again for the next device. When no server runs, it says so and exits with code 1. When the server listens on loopback only, or has no address another device can reach, it says so and how to restart it on another address, and exits with code 1.
 
+A server started on an address beyond loopback prints the same lines when it starts, after its own link, so the first other device needs no `caudra serve pair`. Those links carry a code of their own, so signing in on the server's machine with its own link spends none of them:
+
+```text
+Caudra server ready
+http://127.0.0.1:22837/#code=Hk3…
+Open one of these links on the other device. A link signs in one device, once, within 5 minutes:
+http://100.64.0.2:22837/#code=Vb2…
+http://192.168.1.20:22837/#code=Vb2…
+```
+
 Through a TLS proxy, such as `tailscale serve`, open the proxy's address with the code from the link instead, such as `https://box.tailnet.ts.net/#code=Vb2…`, and list the proxy's name in `allowed_hosts` and its origin in `allowed_origins`, as [`[serve]`](/docs/configuration/#serve) shows.
 
 ### Devices

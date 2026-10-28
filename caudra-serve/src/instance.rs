@@ -464,11 +464,7 @@ fn confirm(
     }
     Ok(Running {
         login_url: reply.code.login_url(&record.url),
-        pair_urls: reply
-            .addresses
-            .into_iter()
-            .map(|addr| reply.code.login_url(&ServerUrl::from(addr)))
-            .collect(),
+        pair_urls: reply.code.pair_urls(&reply.addresses),
         listens_beyond_loopback: reply.listens_beyond_loopback,
         record,
     })
