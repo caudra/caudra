@@ -138,6 +138,7 @@ use crate::config_problems::ConfigProblems;
 use crate::inline_image;
 use crate::input::InputReader;
 use crate::loading_screen::{LoadPhase, LoadProgress, LoadingScreen};
+use crate::off_loop::let_go_off_loop;
 use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
 use crate::update::{self, UpdateFlow, UpdateNotice};
@@ -655,13 +656,6 @@ fn terminal_input_proves_focus(_event: &Event) -> bool {
 
 fn parse_session_id(id: &str) -> Result<CaudraId, String> {
     id.parse().map_err(|e: CaudraIdParseError| e.to_string())
-}
-
-/// Lets go of `lease` on a thread of its own, since letting go of the last
-/// share of a session's lease takes the lock every lease shares, which
-/// another process may hold.
-fn let_go_off_loop<Lease: Send + 'static>(lease: Lease) {
-    smol::unblock(move || drop(lease)).detach();
 }
 
 struct SessionRuntime {

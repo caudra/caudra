@@ -18,6 +18,24 @@ const STYLE_TAG = "style"
 const NONCE_ATTRIBUTE = "nonce"
 /** Emoji take two cells, as they do in the shell's own idea of widths. */
 const UNICODE_VERSION = "11"
+const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
+const VISIBLE = "visible"
+
+/** Whether the page coming back may hand the keyboard to the terminal on
+ * `screen`: not while a dialog is open, nor away from a field the reader was
+ * typing in. */
+function mayRefocus(screen: HTMLElement): boolean {
+  if (document.visibilityState !== VISIBLE || document.querySelector(OPEN_DIALOG) !== null) {
+    return false
+  }
+  const active = document.activeElement
+  const typing =
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    active instanceof HTMLSelectElement ||
+    (active instanceof HTMLElement && active.isContentEditable)
+  return !typing || screen.contains(active)
+}
 
 /** xterm adds `<style>` elements of its own as it opens. Each gets the
  * page's style nonce, so the page's policy admits them and still no inline
@@ -60,7 +78,8 @@ function drawWithWebgl(xterm: XTerm) {
 }
 
 /** One terminal's screen, streamed from the server while it is mounted.
- * It fits its pane while `shown`, and tells the server each new size. */
+ * It fits its pane while `shown`, and tells the server each new size. Shown,
+ * it takes the keyboard, and takes it back as the page regains focus. */
 export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
   const host = useRef<HTMLDivElement>(null)
   const focus = useRef<() => void>(() => undefined)
@@ -116,8 +135,24 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
     }
   }, [id, linkTerminal, resizeTerminal])
   useEffect(() => {
-    if (shown) {
-      focus.current()
+    const element = host.current
+    if (!shown || element === null) {
+      return
+    }
+    // A click on a tab focuses the tab itself once its handlers ran, so the
+    // terminal takes the keyboard on the next frame.
+    const frame = requestAnimationFrame(() => focus.current())
+    const refocus = () => {
+      if (mayRefocus(element)) {
+        focus.current()
+      }
+    }
+    window.addEventListener("focus", refocus)
+    document.addEventListener("visibilitychange", refocus)
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener("focus", refocus)
+      document.removeEventListener("visibilitychange", refocus)
     }
   }, [shown])
   return (

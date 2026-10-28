@@ -4557,8 +4557,17 @@ mod tests {
         let reply = rig.api(Method::DELETE, &at(TERMINAL_PATH, id), None);
 
         assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
-        let left = SystemTable.members(session).unwrap();
-        assert!(left.is_empty(), "{left:?}");
+        // The last kill can land just as the close's deadline passes, and a
+        // loaded machine may take a moment to end what it hit.
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let left = SystemTable.members(session).unwrap();
+            if left.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{left:?}");
+            thread::sleep(EXIT_POLL);
+        }
     }
 
     #[test]

@@ -2,16 +2,19 @@
 
 mod limits;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(windows)]
 use std::thread;
 #[cfg(windows)]
 use std::time::Duration;
+use std::time::SystemTime;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use limits::MAX_WORKER_BYTES;
@@ -21,11 +24,18 @@ use tempfile::NamedTempFile;
 const DIRECTORY_MODE: u32 = 0o700;
 const LOCK_MODE: u32 = 0o600;
 const WORKER_MODE: u32 = 0o700;
+#[cfg(unix)]
+const PERMISSION_BITS: u32 = 0o7777;
 const EXTRACTION_LOCK: &str = ".extract.lock";
 const USE_LOCK: &str = ".use.lock";
 const IO_BUFFER_BYTES: usize = 64 * 1024;
 #[cfg(windows)]
 const RENAME_ATTEMPTS: usize = 20;
+
+/// The cached workers this process has seen match their digest, by path, so
+/// a later start trusts one without hashing it again only while the file is
+/// still the one that matched.
+static VERIFIED_WORKERS: Mutex<BTreeMap<PathBuf, VerifiedWorker>> = Mutex::new(BTreeMap::new());
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -102,9 +112,12 @@ fn extract_at(cache_root: &Path, artifact: WorkerArtifact<'_>) -> Result<WorkerL
     let path = digest_root.join(artifact.file_name);
 
     match cached_worker_state(&path, artifact.digest)? {
-        CachedWorker::Valid => set_worker_permissions(&path)?,
+        CachedWorker::Valid => {}
         CachedWorker::Missing | CachedWorker::Corrupt => {
             atomic_extract(&path, artifact)?;
+            if let Some(metadata) = regular_file_metadata(&path)? {
+                remember_verified(&path, artifact.digest, FileIdentity::from(&metadata));
+            }
         }
     }
 
@@ -202,22 +215,90 @@ enum CachedWorker {
     Corrupt,
 }
 
+struct VerifiedWorker {
+    digest: String,
+    identity: FileIdentity,
+}
+
+/// What replacing or writing a file changes. On Unix that includes its inode
+/// and its status change time, which an in-place write, a chmod, or a rename
+/// always moves and no caller can set back.
+#[derive(Eq, PartialEq)]
+struct FileIdentity {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl From<&Metadata> for FileIdentity {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            inode: (metadata.dev(), metadata.ino()),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// Hashes the cached worker only when this process has not yet seen this
+/// very file match `expected_digest`. Its mode is repaired first, and only
+/// when wrong, because the repair moves the change time it is known by.
 fn cached_worker_state(path: &Path, expected_digest: &str) -> Result<CachedWorker, WorkerError> {
+    let Some(mut metadata) = regular_file_metadata(path)? else {
+        return Ok(CachedWorker::Missing);
+    };
+    if !has_worker_permissions(&metadata) {
+        set_worker_permissions(path)?;
+        metadata = regular_file_metadata(path)?.ok_or(WorkerError::UnsafeCacheTarget)?;
+    }
+    let identity = FileIdentity::from(&metadata);
+    if verified_workers()
+        .get(path)
+        .is_some_and(|verified| verified.digest == expected_digest && verified.identity == identity)
+    {
+        return Ok(CachedWorker::Valid);
+    }
+    if sha256_file(path)? != expected_digest {
+        return Ok(CachedWorker::Corrupt);
+    }
+    remember_verified(path, expected_digest, identity);
+    Ok(CachedWorker::Valid)
+}
+
+fn regular_file_metadata(path: &Path) -> Result<Option<Metadata>, WorkerError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(CachedWorker::Missing);
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(WorkerError::UnsafeCacheTarget);
     }
-    if sha256_file(path)? == expected_digest {
-        Ok(CachedWorker::Valid)
-    } else {
-        Ok(CachedWorker::Corrupt)
-    }
+    Ok(Some(metadata))
+}
+
+/// Records `identity`, read before the file was hashed or right after it was
+/// published, so any later change to the file makes it unknown again.
+fn remember_verified(path: &Path, digest: &str, identity: FileIdentity) {
+    verified_workers().insert(
+        path.to_path_buf(),
+        VerifiedWorker {
+            digest: digest.to_owned(),
+            identity,
+        },
+    );
+}
+
+fn verified_workers() -> MutexGuard<'static, BTreeMap<PathBuf, VerifiedWorker>> {
+    VERIFIED_WORKERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 fn decode_worker(artifact: WorkerArtifact<'_>, output: &mut impl Write) -> Result<(), WorkerError> {
@@ -303,6 +384,8 @@ fn retry_rename(source: &Path, destination: &Path) -> Result<(), io::Error> {
 }
 
 fn sha256_file(path: &Path) -> Result<String, io::Error> {
+    #[cfg(test)]
+    tests::FILES_HASHED.with(|hashed| hashed.set(hashed.get() + 1));
     let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0; IO_BUFFER_BYTES];
@@ -363,6 +446,16 @@ fn set_directory_permissions(path: &Path) -> Result<(), io::Error> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn has_worker_permissions(metadata: &Metadata) -> bool {
+    metadata.permissions().mode() & PERMISSION_BITS == WORKER_MODE
+}
+
+#[cfg(not(unix))]
+fn has_worker_permissions(_metadata: &Metadata) -> bool {
+    true
+}
+
 fn set_worker_permissions(path: &Path) -> Result<(), io::Error> {
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(WORKER_MODE))?;
@@ -382,10 +475,12 @@ fn sync_directory(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
     use std::io::{self, Write};
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
     use std::sync::Barrier;
     use std::thread;
 
@@ -409,7 +504,31 @@ mod tests {
     const SECOND_WORKER_DIGEST: &str =
         "cb712affff723bba2023f25a118505d51e5ce337c7259758c1a3125bdfd03adc";
     const CORRUPT_WORKER: &[u8] = b"corrupt";
+    const TAMPERED_WORKER: &[u8] = b"first w0rker";
+    const TAMPERED_SUFFIX: &str = "tampered";
     const EXTRACTION_THREADS: usize = 8;
+    const REHASHED: &str = "a worker this process verified was hashed again";
+
+    thread_local! {
+        pub(super) static FILES_HASHED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn files_hashed() -> usize {
+        FILES_HASHED.with(Cell::get)
+    }
+
+    fn overwrite_in_place(path: &Path) {
+        fs::write(path, CORRUPT_WORKER).expect("overwrite worker");
+    }
+
+    fn replace_with_same_length(path: &Path) {
+        let replacement = path.with_extension(TAMPERED_SUFFIX);
+        fs::write(&replacement, TAMPERED_WORKER).expect("replacement worker");
+        #[cfg(unix)]
+        fs::set_permissions(&replacement, fs::Permissions::from_mode(WORKER_MODE))
+            .expect("replacement permissions");
+        fs::rename(&replacement, path).expect("replace worker");
+    }
 
     fn compress(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
@@ -619,6 +738,54 @@ mod tests {
                 .mode()
                 & 0o777,
             WORKER_MODE
+        );
+    }
+
+    #[test_case(None, 0; "extracted here")]
+    #[test_case(Some(FIRST_WORKER), 1; "found in the cache")]
+    fn a_verified_worker_is_hashed_at_most_once_per_process(
+        existing: Option<&[u8]>,
+        first_hashes: usize,
+    ) {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let compressed = compress(FIRST_WORKER);
+        let artifact = artifact(&compressed, FIRST_WORKER.len(), FIRST_WORKER_DIGEST);
+        if let Some(bytes) = existing {
+            let digest_root = cache
+                .path()
+                .join("workers/monty/test-version/test-target")
+                .join(artifact.digest);
+            fs::create_dir_all(&digest_root).expect("digest root");
+            fs::write(digest_root.join(artifact.file_name), bytes).expect("existing cache");
+        }
+        let hashed_before = files_hashed();
+
+        drop(extract_at(cache.path(), artifact).expect("first extraction"));
+        assert_eq!(files_hashed() - hashed_before, first_hashes);
+        let reused = extract_at(cache.path(), artifact).expect("reuse extraction");
+
+        assert_eq!(files_hashed() - hashed_before, first_hashes, "{REHASHED}");
+        assert_eq!(fs::read(reused.path()).expect("read worker"), FIRST_WORKER);
+    }
+
+    #[test_case(overwrite_in_place; "overwritten in place")]
+    #[test_case(replace_with_same_length; "replaced with the same length")]
+    fn a_worker_changed_after_verification_is_hashed_and_repaired(tamper: fn(&Path)) {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let compressed = compress(FIRST_WORKER);
+        let artifact = artifact(&compressed, FIRST_WORKER.len(), FIRST_WORKER_DIGEST);
+        let first = extract_at(cache.path(), artifact).expect("first extraction");
+        let path = first.path().to_path_buf();
+        drop(first);
+        tamper(&path);
+        let hashed_before = files_hashed();
+
+        let repaired = extract_at(cache.path(), artifact).expect("repair extraction");
+
+        assert_eq!(files_hashed() - hashed_before, 1);
+        assert_eq!(
+            fs::read(repaired.path()).expect("read repaired worker"),
+            FIRST_WORKER
         );
     }
 

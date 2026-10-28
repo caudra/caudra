@@ -45,7 +45,7 @@ export function MainTabs({ chat }: { chat: ReactNode }) {
   const value = view.kind === "chat" ? CHAT_TAB : tabValue(view.id)
   const pick = (picked: string) => (picked === CHAT_TAB ? showChat() : showTerminal(Number(picked)))
   return (
-    <Tabs value={value} onValueChange={pick} className="min-h-0 min-w-0 flex-1 gap-0">
+    <Tabs value={value} onValueChange={pick} activationMode="manual" className="min-h-0 min-w-0 flex-1 gap-0">
       <div className="flex items-center gap-1 overflow-x-auto border-b px-2" data-testid="main-tabs">
         <TabsList variant="line">
           <TabsTrigger value={CHAT_TAB} data-testid="chat-tab">

@@ -31,7 +31,7 @@ pub(crate) fn list_sessions(
         cwd => cwd.map(Path::to_string_lossy),
     };
     let after = request.cursor.as_deref().map(decode_cursor).transpose()?;
-    let database = SessionDatabase::open(storage).map_err(|error| internal(&error))?;
+    let database = SessionDatabase::open_state(storage).map_err(|error| internal(&error))?;
     let mut page = database
         .local_session_page(cwd.as_deref(), after, PAGE_SIZE + 1)
         .map_err(|error| internal(&error))?;

@@ -23,6 +23,7 @@ mod inline_image;
 mod input_document;
 mod loading_screen;
 mod markdown;
+mod off_loop;
 mod pane_signals;
 mod provenance;
 mod render_worker;

@@ -56,6 +56,7 @@ use crate::app::App;
 use crate::app::automation::AutomationLink;
 use crate::app::background_delivery::DeliveryFence;
 use crate::app::file_revert::RecorderSlot;
+use crate::off_loop::LetGoOffLoop;
 
 use self::agent_loop::AgentLoop;
 pub(crate) use self::agent_loop::ToolsPreviewSource;
@@ -1015,6 +1016,7 @@ fn spawn_agent_internal(
         .map(Arc::new)
         .map_err(|error| warn!(%error, "task continuation host unavailable"))
         .ok();
+    let session_lease = session_lease.map(LetGoOffLoop::new);
     let task = smol::spawn(async move {
         let _session_lease = session_lease;
         agent_loop.run().await;
@@ -1193,6 +1195,7 @@ pub(crate) fn stored_subagent_history(session: &crate::AppSession) -> SubagentHi
 mod tests {
     use std::fs;
     use std::path::PathBuf;
+    use std::thread;
     use std::time::Instant;
 
     use caudra_agent::automation::manager::RuntimeDeps;
@@ -1215,9 +1218,10 @@ mod tests {
         AgentError, CacheKey, ContentBlock, ModelInfo, ProviderEvent, RequestOptions, Role,
         StopReason, StreamResponse,
     };
-    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::sessions::{PermissionMode, hold_lease_catalog};
     use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
     use caudra_workspace::PlanRef;
+    use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1229,6 +1233,10 @@ mod tests {
 
     const LONG_TIMEOUT: Duration = Duration::from_secs(60);
     const SHORT_TIMEOUT: Duration = Duration::from_millis(50);
+    const EXECUTOR_DEADLINE: Duration = Duration::from_secs(10);
+    const LEASE_POLL: Duration = Duration::from_millis(10);
+    const EXECUTOR_STALLED: &str = "letting go of the lease stalled the executor";
+    const LEASE_KEPT: &str = "the agent task never let go of the session lease";
     const PROBE_TEXT: &str = "probe-through-old-sender";
     const RESTORED_TEXT: &str = "restored-queued-message";
     const RESUMED_HISTORY_TEXT: &str = "resumed-conversation";
@@ -1841,7 +1849,53 @@ mod tests {
         ));
 
         smol::block_on(handles.into_task().cancel());
-        assert!(SessionLease::acquire(&state_dir, id).is_ok());
+        assert!(lease_freed(&state_dir, id), "{LEASE_KEPT}");
+    }
+
+    /// An agent task holding the last share of its session's lease lets go
+    /// of it off the executor, so a process keeping the lock every lease
+    /// shares stalls no other task, and the lease still comes free after.
+    #[test]
+    fn a_cancelled_agent_lets_go_of_its_lease_off_the_executor() {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let id = CaudraId::generate();
+        let (handles, _, _) = stub_spawn_with_session(
+            Vec::new(),
+            Some(SessionRef::from(id)),
+            Some(Arc::new(SessionLease::acquire(&state_dir, id).unwrap())),
+            None,
+        );
+        let catalog = hold_lease_catalog(&state_dir).unwrap();
+
+        let executor_ran = smol::block_on(future::or(
+            async {
+                handles.into_task().cancel().await;
+                smol::spawn(async {}).await;
+                true
+            },
+            async {
+                Timer::after(EXECUTOR_DEADLINE).await;
+                false
+            },
+        ));
+        drop(catalog);
+
+        assert!(executor_ran, "{EXECUTOR_STALLED}");
+        assert!(lease_freed(&state_dir, id), "{LEASE_KEPT}");
+    }
+
+    /// Whether `id`'s lease comes free within [`LONG_TIMEOUT`], since the
+    /// last share is let go of on a thread of its own.
+    fn lease_freed(state_dir: &StateDir, id: CaudraId) -> bool {
+        let until = Instant::now() + LONG_TIMEOUT;
+        while Instant::now() < until {
+            if SessionLease::acquire(state_dir, id).is_ok() {
+                return true;
+            }
+            thread::sleep(LEASE_POLL);
+        }
+        false
     }
 
     /// Settings under which an agent sends its provider nothing but its turns,

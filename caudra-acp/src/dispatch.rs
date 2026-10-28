@@ -208,12 +208,7 @@ impl Server {
             SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
             SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
             SESSION_FORK => self.fork_session(caller, raw),
-            SESSION_LIST => {
-                let result = parse_params::<ListSessionsRequest>(&raw)
-                    .and_then(|request| list_sessions(&self.storage, &request))
-                    .map(AgentResponse::ListSessionsResponse);
-                self.respond(caller, result);
-            }
+            SESSION_LIST => self.list_stored_sessions(caller, &raw),
             SESSION_READ => self.read_session(caller, &raw),
             SESSION_UNFOLLOW => {
                 let result = parse_params::<SessionScoped>(&raw).and_then(|target| {
@@ -650,6 +645,27 @@ impl Server {
                 ext_response(&answer)
             });
             connection.respond(caller.request, result);
+        })
+        .detach();
+    }
+
+    /// Lists stored sessions off the loop: opening storage may wait on a
+    /// lock another process holds, and previews decompress history.
+    fn list_stored_sessions(&self, caller: Caller, raw: &Value) {
+        let request = match parse_params::<ListSessionsRequest>(raw) {
+            Ok(request) => request,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let Some(connection) = self.reach(caller.connection).cloned() else {
+            return;
+        };
+        let storage = self.storage.clone();
+        smol::spawn(async move {
+            let listed = smol::unblock(move || list_sessions(&storage, &request)).await;
+            connection.respond(
+                caller.request,
+                listed.map(AgentResponse::ListSessionsResponse),
+            );
         })
         .detach();
     }
@@ -1175,6 +1191,7 @@ mod tests {
     use flume::Receiver;
     use rusqlite::{Connection, TransactionBehavior};
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -3127,6 +3144,54 @@ mod tests {
             [(RELOAD_IDS[0], json!(i32::from(ErrorCode::AuthRequired)))]
         );
         assert_eq!([counted.sized(), counted.reads()], [1, 1]);
+    }
+
+    #[test]
+    fn a_list_waiting_on_storage_holds_up_no_connection() {
+        let mut test = TestServer::initialized();
+        let project = TempDir::new().unwrap();
+        let cwd = project.path().to_str().unwrap();
+        let mut stored = StoredSession::new(OFFLINE_SPEC, cwd);
+        stored.save(&state_dir()).unwrap();
+        let (listing, listing_frames) = test.connect();
+        let (other, other_frames) = test.connect();
+        let list = request(PROMPT_ID, SESSION_LIST, json!({"cwd": cwd}));
+        let initialize = request(
+            SECOND_PROMPT_ID,
+            INITIALIZE,
+            json!({"protocolVersion": 1, "clientCapabilities": {}}),
+        );
+        let storage = File::open(state_dir().path().join(SESSIONS_DB_LOCK_FILE)).unwrap();
+        storage.lock().unwrap();
+        let (handled_tx, handled) = flume::unbounded();
+
+        let (handled_meanwhile, listing_answered, other_answered) = thread::scope(|scope| {
+            scope.spawn(|| {
+                Server::handle_message(&mut test.server, listing, list);
+                Server::handle_message(&mut test.server, other, initialize);
+                let _ = handled_tx.send(());
+            });
+            let handled_meanwhile = handled.recv_timeout(FRAME_TIMEOUT).is_ok();
+            let answers = (answered(&listing_frames), answered(&other_frames));
+            storage.unlock().unwrap();
+            (handled_meanwhile, answers.0, answers.1)
+        });
+        let listed = listing_frames
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("the list is answered once storage frees up")
+            .message();
+
+        assert!(handled_meanwhile, "the loop waits on no storage");
+        assert!(listing_answered.is_empty(), "the list waited on storage");
+        assert_eq!(other_answered, [(SECOND_PROMPT_ID, Value::Null)]);
+        assert_eq!(listed["id"], PROMPT_ID);
+        let sessions: Vec<_> = listed["result"]["sessions"]
+            .as_array()
+            .expect("a page of sessions")
+            .iter()
+            .map(|session| &session["sessionId"])
+            .collect();
+        assert_eq!(sessions, [&json!(stored_sid(stored.id))]);
     }
 
     /// Past [`MAX_STARTS_IN_FLIGHT`] starts, a new session is asked to try
