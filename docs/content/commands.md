@@ -54,7 +54,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/sessions` | `[move\|migrate]` | Browse and switch sessions, or move them to another directory |  |  |
 | `/rename` | `<title>` | Rename the current session |  |  |
 | `/fork` |  | Fork the session into a new one at its latest message | Main only |  |
-| `/model` | `[next]` | Switch chat model or assign job models | Main only |  |
+| `/model` | `[next]` | Switch the chat's model (a task's own in a task) or assign job models |  |  |
 | `/accounts` |  | Choose which account of the model's provider requests go to | Main only |  |
 | `/system-prompt` |  | Inspect the system prompt and switch profile | Main only |  |
 | `/projection` |  | Inspect the conversation as the provider receives it | Main only |  |
@@ -147,6 +147,14 @@ While the main agent can set `model`, a `# Model favorites` [reminder](/docs/con
 ```
 
 Starring or unstarring a model in `/model` updates the list with your next message. A change made in another Caudra window reaches this session after a restart.
+
+### Switch models while work runs
+
+`/model` and `/thinking` act on the chat on screen. In the main chat, a model or level picked while a turn runs reaches that turn. In a task chat, the pick moves only that task, whether it is running or finished. Clicking the model or thinking chip in the footer does the same. In the task picker, `Ctrl+T` opens the model list for the selected task, or for Main.
+
+The request in flight finishes on the model it started with, and the next request goes to the new one. A request that waits for a retry, a rate limit, or a spent account stops waiting and goes out at once. So a task stuck until a quota resets can continue on another provider: open it, pick another model, and it resumes. The [spent-account card](/docs/accounts/) offers **Use another model…** for the same case. A finished task keeps the pick and uses it when it is continued. A picked model becomes the one the conversation returns to after a provider move, and the next request rebuilds the prompt cache on it.
+
+Each reply records the model and thinking level that wrote it. Where they change between two messages, a row such as `Model: anthropic/claude-opus-5-5 → openai/gpt-6.1-sol` or `Thinking: high → low` marks the place, live and in a restored session. A provider move has its own row, so no second row follows it. Messages saved before Caudra recorded the model show no row. The [message menu](/docs/sessions/#message-actions) names the model of each message.
 
 ## Shell commands
 
@@ -301,6 +309,8 @@ Extract is a [model job](/docs/providers/#model-jobs) and follows Fast unless bo
 - **`/btw`**: a side question over the conversation so far, with follow-ups in the same thread. The answer streams into a modal that reports elapsed time while it waits, and how much of the prompt has been prefilled when the provider says. Type under it and press `Enter` or click `Send a follow-up` to ask the next question, which is queued if the previous answer is still streaming. The follow-up field edits like the composer, with the keys under [Text Fields](/docs/keybindings/#text-fields). Drag over the thread to select a passage, and releasing the mouse button copies it as the transcript copies: one part as its text, with an answer's Markdown, and several parts as a Markdown document with a `## User`, `## Assistant`, `## Thinking`, or `## Error` section for each. `Ctrl+Y` copies the selection, or the whole answer when nothing is selected. `Ctrl+C` copies the selection, or the text selected in the field, and with nothing selected it stops the answer without losing the thread. `Esc` or `Close` closes. No tool runs, nothing enters history, and a marker in the transcript shows where the thread's view of the conversation ends.
 
   In a task's chat, `/btw` reads that task's conversation and continues its cached prompt. A task that ran before Caudra restarted is read with the main session's prompt instead.
+
+  Press `F2` in a chat, with no modal open, to open an empty `/btw` and type the question there. It reads the conversation when you send it, not when the modal opens, and leaves the composer's draft alone. In a task's chat, including a finished one, it asks about that task. If you close it with a question typed but not sent, or with a follow-up still queued, the next `F2` brings the text back until the session changes.
 
   While a question form is waiting, press `F2` or click `Ask /btw` to clarify its choices. A question from a task or subagent is clarified over that task's conversation. `Esc` returns to the unchanged form and stops any streaming side response. Reopening restores the clarification thread until the form is submitted, dismissed, or cancelled.
 - **`/catchup`**: a `/btw` that brings you back up to speed when you have lost track of the session, after time away or while running several at once. The answer opens with the goal and where things stand, then lists what needs you, what the agent is doing now, what is done, what was decided, and what is still open, leaving out any that are empty. Add a few words after the command, such as `/catchup the migration`, to narrow it. Follow-ups and copying work as in `/btw`, and nothing enters history.

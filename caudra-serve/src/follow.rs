@@ -849,7 +849,11 @@ mod tests {
             let message = CaudraId::generate();
             client.observe(
                 held,
-                &AgentEvent::MessageStarted { id: message },
+                &AgentEvent::MessageStarted {
+                    id: message,
+                    model: String::new(),
+                    thinking: None,
+                },
                 None,
                 Epoch::default(),
             );

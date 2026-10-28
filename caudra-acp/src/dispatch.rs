@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -6,12 +7,14 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, CancelRequestNotification, CloseSessionRequest, DeleteSessionRequest,
     Error as AcpError, ExtResponse, ForkSessionRequest, InitializeRequest, ListSessionsRequest,
     LoadSessionRequest, NewSessionRequest, PromptRequest, RequestId, ResumeSessionRequest,
-    SessionConfigOptionValue, SessionId, SetSessionConfigOptionRequest,
+    SessionConfigOptionValue, SessionId, SessionUpdate, SetSessionConfigOptionRequest,
     SetSessionConfigOptionResponse, SetSessionModeRequest, SetSessionModeResponse,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_storage::id::SessionRef;
+use caudra_storage::sessions::mark_opened;
+use flume::WeakSender;
 use serde::{Deserialize, Serialize};
 use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
@@ -32,16 +35,16 @@ use crate::follow::Join;
 #[cfg(test)]
 use crate::lifecycle::StartStep;
 use crate::lifecycle::{
-    CloseContext, Closing, FailedRuntime, Reopen, StartContext, StartRequest, asks_to_leave_notice,
-    load_response, resume_for, spawn_close, spawn_start,
+    CloseContext, Closing, FailedRuntime, Incarnation, Reopen, StartContext, StartRequest,
+    asks_to_leave_notice, load_response, resume_for, spawn_close, spawn_start,
 };
 use crate::listing::{RELATIVE_CWD, list_sessions};
 use crate::methods;
 use crate::outbound::{
-    Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReservedReplay,
+    Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
 };
 use crate::restore::{read_stored, replay_stored, size_stored};
-use crate::server::{Queued, Server, SessionSlot};
+use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 
 const INITIALIZE: &str = "initialize";
@@ -114,11 +117,59 @@ enum Target<'a> {
     Stored(SessionRef),
 }
 
+pub(crate) struct Replayed {
+    id: Incarnation,
+    caller: Caller,
+    session: SessionId,
+    connection: Outbound,
+    reading: ReplayRead,
+    reserved: ReservedReplay,
+    result: Result<(Vec<SessionUpdate>, Option<u64>), AcpError>,
+}
+
+enum ReplayQueued {
+    Request(Value),
+    Cancelled(RequestId),
+}
+
+pub(crate) struct Replaying {
+    id: Incarnation,
+    caller: Caller,
+    session: SessionId,
+    outbound: Outbound,
+    events: WeakSender<Incoming>,
+    queued: Vec<ReplayQueued>,
+}
+
+impl Drop for Replaying {
+    fn drop(&mut self) {
+        self.outbound.resume_replay(self.caller.connection);
+        if let Some(opener) = self.outbound.release_attachment()
+            && let Some(events) = self.events.upgrade()
+        {
+            let _ = events.send(Incoming::ReplayReleased {
+                session: self.session.clone(),
+                outbound: self.outbound.clone(),
+                opener,
+            });
+        }
+    }
+}
+
 impl Server {
     pub(crate) fn handle_message(&mut self, from: ConnectionId, raw: Value) {
         let id = raw.get("id").map(request_id);
         if raw.get("result").is_some() || raw.get("error").is_some() {
             self.handle_response(from, &raw);
+            return;
+        }
+        if id.is_some()
+            && let Some(queued) = self
+                .connections
+                .get_mut(&from)
+                .and_then(|connection| connection.replaying.as_mut())
+        {
+            queued.queued.push(ReplayQueued::Request(raw));
             return;
         }
         let caller = id.map(|request| Caller {
@@ -285,7 +336,9 @@ impl Server {
                 let connection = &connection.outbound;
                 let result = match how {
                     _ if connection.behind_on_replays() => Err(still_replaying()),
-                    Reopen::Load => replay_active(state, connection, &self.model_specs, &cwd),
+                    Reopen::Load => {
+                        return self.replay_active(caller, sid, cwd);
+                    }
                     Reopen::Resume => {
                         let unsent = state.outbound.join(connection);
                         cancel_unsent(state, &unsent);
@@ -329,6 +382,150 @@ impl Server {
             Err(error) => Err(error),
         };
         self.respond(caller, result);
+    }
+
+    fn replay_active(&mut self, caller: Caller, session: SessionId, cwd: PathBuf) {
+        let Some(SessionSlot::Active(state)) = self.sessions.get(&session) else {
+            return;
+        };
+        let Some(connection) = self.connections.get_mut(&caller.connection) else {
+            return;
+        };
+        let Some(reserved) = connection.outbound.reserve_load() else {
+            return connection
+                .outbound
+                .respond(caller.request, Err(still_replaying()));
+        };
+        let mut reading = state.outbound.begin_replay();
+        reading.pause(&connection.outbound);
+        let storage = state.handle.state_dir.clone();
+        let session_ref = state.handle.session_id.clone();
+        let tools = Arc::clone(&state.runtime.registry);
+        let id = self.incarnation.take();
+        state.outbound.claim_attachment();
+        connection.replaying = Some(Replaying {
+            id,
+            caller: caller.clone(),
+            session: session.clone(),
+            outbound: state.outbound.clone(),
+            events: self.events.clone(),
+            queued: Vec::new(),
+        });
+        let connection = connection.outbound.clone();
+        let events = self.events.clone();
+        #[cfg(test)]
+        let steps = self.params.start_steps.clone();
+        smol::unblock(move || {
+            let result = reading.read(|| {
+                #[cfg(test)]
+                if let Some(reached) = &steps {
+                    reached(session_ref.id(), StartStep::ReadingHistory);
+                }
+                replay_stored(&tools, &storage, session_ref.id(), &cwd)
+            });
+            if let Some(events) = events.upgrade() {
+                let _ = events.send(Incoming::Replayed(Box::new(Replayed {
+                    id,
+                    caller,
+                    session,
+                    connection,
+                    reading,
+                    reserved,
+                    result,
+                })));
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn settle_replay(&mut self, replayed: Replayed) {
+        let Replayed {
+            id,
+            caller,
+            session,
+            connection,
+            reading,
+            reserved,
+            result,
+        } = replayed;
+        let Some(current) = self
+            .connections
+            .get_mut(&caller.connection)
+            .filter(|current| {
+                current.outbound.same_as(&connection)
+                    && current
+                        .replaying
+                        .as_ref()
+                        .is_some_and(|replaying| replaying.id == id)
+            })
+        else {
+            return;
+        };
+        let Some(mut replaying) = current.replaying.take() else {
+            return;
+        };
+        let queued = mem::take(&mut replaying.queued);
+        drop(reserved);
+        let result = match self.sessions.get_mut(&session) {
+            Some(SessionSlot::Active(state))
+                if reading.belongs_to(&state.outbound) && !self.stopping =>
+            {
+                result.and_then(|(updates, through)| {
+                    let unsent =
+                        state
+                            .outbound
+                            .attach_snapshot(&connection, &session, updates, through)?;
+                    cancel_unsent(state, &unsent);
+                    Ok(load_response(state, &self.model_specs))
+                })
+            }
+            _ => Err(request_cancelled()),
+        };
+        let reopened = result.is_ok();
+        connection.respond(caller.request, result);
+        if reopened && let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
+            state.reannounce_commands(&connection);
+            let storage = state.handle.state_dir.clone();
+            let session = state.handle.session_id.id();
+            #[cfg(test)]
+            let steps = self.params.start_steps.clone();
+            smol::unblock(move || {
+                if let Err(error) = mark_opened(session, &storage) {
+                    warn!(%session, %error, "active session open was not recorded");
+                }
+                #[cfg(test)]
+                if let Some(reached) = &steps {
+                    reached(session, StartStep::RecordedOpen);
+                }
+            })
+            .detach();
+        }
+        drop(reading);
+        drop(replaying);
+        self.after_replay(caller.connection, queued);
+    }
+
+    fn after_replay(&mut self, from: ConnectionId, queued: Vec<ReplayQueued>) {
+        for queued in queued {
+            if let Some(waiting) = self
+                .connections
+                .get_mut(&from)
+                .and_then(|connection| connection.replaying.as_mut())
+            {
+                waiting.queued.push(queued);
+            } else {
+                match queued {
+                    ReplayQueued::Request(raw) => self.handle_message(from, raw),
+                    ReplayQueued::Cancelled(request) => self.respond(
+                        Caller {
+                            connection: from,
+                            request,
+                        },
+                        Err(request_cancelled()),
+                    ),
+                }
+            }
+        }
     }
 
     /// A fork of a session this process runs carries its live permission
@@ -728,6 +925,25 @@ impl Server {
             connection: from,
             request: cancelled,
         };
+        if let Some(connection) = self.connections.get_mut(&from)
+            && connection
+                .replaying
+                .as_ref()
+                .is_some_and(|replaying| replaying.caller == caller)
+            && let Some(mut replaying) = connection.replaying.take()
+        {
+            let queued = mem::take(&mut replaying.queued);
+            self.respond(caller, Err(request_cancelled()));
+            drop(replaying);
+            self.after_replay(from, queued);
+            return;
+        }
+        if let Some(queued) = self.connections.get_mut(&from).and_then(|connection| connection.replaying.as_mut())
+            && let Some(request) = queued.queued.iter_mut().find(|queued| matches!(queued, ReplayQueued::Request(raw) if raw.get("id").map(request_id).as_ref() == Some(&caller.request)))
+        {
+            *request = ReplayQueued::Cancelled(caller.request);
+            return;
+        }
         for slot in self.sessions.values_mut() {
             match slot {
                 SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
@@ -849,24 +1065,6 @@ fn check_additional_directories(
         );
     }
     Ok(directories)
-}
-
-fn replay_active(
-    state: &mut SessionState,
-    connection: &Outbound,
-    model_specs: &[String],
-    request_cwd: &Path,
-) -> Result<AgentResponse, AcpError> {
-    let unsent = state.outbound.attach(connection, &state.id(), || {
-        replay_stored(
-            &state.runtime.registry,
-            &state.handle.state_dir,
-            state.handle.session_id.id(),
-            request_cwd,
-        )
-    })?;
-    cancel_unsent(state, &unsent);
-    Ok(load_response(state, model_specs))
 }
 
 fn set_mode(
@@ -995,6 +1193,7 @@ mod tests {
     };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
+    use crate::server::Hosting;
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
@@ -1260,6 +1459,9 @@ mod tests {
                 json!({"sessionId": sid, "cwd": project_dir(), "mcpServers": []}),
             ),
         );
+        if method == SESSION_LOAD {
+            test.settle_next();
+        }
     }
 
     fn permission_asked(frames: &Receiver<Frame>) -> Option<i64> {
@@ -1861,6 +2063,7 @@ mod tests {
 
         for id in [PROMPT_ID, SECOND_PROMPT_ID] {
             test.server.handle_message(load(id, &sid));
+            test.settle_next();
             let replayed = test.next_message();
             assert_eq!(replayed["params"]["sessionId"], sid.0.as_ref());
             assert_eq!(replayed["params"]["update"]["content"]["text"], PROMPT_TEXT);
@@ -1877,6 +2080,356 @@ mod tests {
             );
         }
         assert_eq!(test.server.sessions.len(), 1);
+    }
+
+    #[test]
+    fn an_active_reload_does_not_hold_the_dispatcher_or_the_audience() {
+        let mut test = TestServer::with_session();
+        let mut stored = StoredSession::new(crate::test_support::SELECTED_SPEC, project_dir());
+        stored.id = test.session().handle.session_id.id();
+        stored.replace_messages(history_items(&[Message::user(PROMPT_TEXT.into())]));
+        stored.save(&state_dir()).unwrap();
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::ReadingHistory
+        });
+        let sid = test.sid.clone();
+        let (dispatched, returned) = flume::bounded(1);
+        thread::spawn(move || {
+            test.server.handle_message(load(PROMPT_ID, &sid));
+            let _ = dispatched.send(test);
+        });
+        let read = held.next();
+        let mut test = returned
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("active replay leaves the dispatcher free");
+        let outbound = test.session().outbound.clone();
+        let (sent, sending) = flume::bounded(1);
+        thread::spawn(move || {
+            outbound.notify_ext(END_MARKER, json!({}));
+            let _ = sent.send(());
+        });
+        if let Err(error) = sending.recv_timeout(FRAME_TIMEOUT) {
+            drop(read);
+            panic!("the audience stays unlocked while storage is read: {error}");
+        }
+        let other = test.add_session();
+        let (cancelled, cancellation) = flume::bounded(1);
+        test.session_mut().handle.cancel_tx = cancelled;
+        test.server.handle_message(cancel(&test.sid));
+        cancellation.recv_timeout(FRAME_TIMEOUT).unwrap();
+        let (connected, frames) = test.connect();
+        test.server.server.handle_message(
+            connected,
+            request(
+                SECOND_PROMPT_ID,
+                SESSION_RESUME,
+                json!({"sessionId": other, "cwd": project_dir(), "mcpServers": []}),
+            ),
+        );
+        assert!(
+            frames
+                .try_iter()
+                .any(|frame| frame.message()["id"] == SECOND_PROMPT_ID)
+        );
+        drop(read);
+        test.settle_next();
+    }
+
+    #[test]
+    fn an_active_reload_reads_while_an_unrelated_writer_holds_the_database() {
+        let mut test = TestServer::with_session();
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::RecordedOpen
+        });
+        let id = test.session().handle.session_id.id();
+        store_history(id);
+        let mut writer = Connection::open(state_dir().path().join(SESSIONS_DB_FILE)).unwrap();
+        let writing = writer
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        test.server.handle_message(load(PROMPT_ID, &test.sid));
+        test.settle_next();
+        let carried = through_answer(&test.frames, PROMPT_ID);
+        assert!(
+            carried.last().unwrap().get("result").is_some(),
+            "{carried:?}"
+        );
+        let (cancelled, cancellation) = flume::bounded(1);
+        test.session_mut().handle.cancel_tx = cancelled;
+        test.server.handle_message(cancel(&test.sid));
+        cancellation.recv_timeout(FRAME_TIMEOUT).unwrap();
+        let other = test.add_session();
+        let (connected, frames) = test.connect();
+        test.server.server.handle_message(
+            connected,
+            request(
+                SECOND_PROMPT_ID,
+                SESSION_RESUME,
+                json!({"sessionId":other,"cwd":project_dir()}),
+            ),
+        );
+        assert!(
+            frames
+                .drain()
+                .any(|frame| frame.message()["id"] == SECOND_PROMPT_ID)
+        );
+        drop(writing);
+        let recorded = held.next();
+        let facts = SessionDatabase::open(&state_dir())
+            .unwrap()
+            .session_facts(None)
+            .unwrap();
+        assert!(
+            facts
+                .iter()
+                .find(|fact| fact.id == id)
+                .unwrap()
+                .last_opened_at
+                .is_some()
+        );
+        drop(recorded);
+    }
+
+    #[test_case(false ; "one_reload")]
+    #[test_case(true ; "two_reloads")]
+    fn cancelling_a_prompt_queued_behind_replay_preserves_response_order(second_reload: bool) {
+        let mut test = TestServer::with_session();
+        store_history(test.session().handle.session_id.id());
+        let (input, inputs) = flume::unbounded();
+        test.session_mut().handle.input_tx = input;
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::ReadingHistory
+        });
+        test.server.handle_message(load(PROMPT_ID, &test.sid));
+        let reading = held.next();
+        if second_reload {
+            test.server.handle_message(load(REFUSED_ID, &test.sid));
+        }
+        test.server
+            .handle_message(prompt(SECOND_PROMPT_ID, &test.sid));
+        let cancel = json!({"jsonrpc":"2.0","method":CANCEL_REQUEST_METHOD,"params":{"requestId":SECOND_PROMPT_ID}});
+        test.server.handle_message(cancel.clone());
+        test.server.handle_message(cancel);
+        assert!(test.frames.is_empty());
+        drop(reading);
+        test.settle_next();
+        if second_reload {
+            drop(held.next());
+            test.settle_next();
+        }
+        assert!(
+            inputs.is_empty(),
+            "a cancelled queued prompt must never run"
+        );
+        let mut expected = vec![(PROMPT_ID, Value::Null)];
+        if second_reload {
+            expected.push((REFUSED_ID, Value::Null));
+        }
+        expected.push((SECOND_PROMPT_ID, json!(ErrorCode::RequestCancelled)));
+        assert_eq!(answered(&test.frames), expected);
+    }
+
+    #[test_case(true ; "successful_read")]
+    #[test_case(false ; "failed_read")]
+    fn an_attached_reload_holds_streamed_text_until_replay_settles(stored: bool) {
+        let mut test = TestServer::with_session();
+        if stored {
+            store_history(test.session().handle.session_id.id());
+        }
+        test.session()
+            .outbound
+            .keep_runs(test.session().handle.saved_run.clone());
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::ReadingHistory
+        });
+        test.server.handle_message(load(PROMPT_ID, &test.sid));
+        let reading = held.next();
+        test.session().outbound.run_update(
+            &test.sid,
+            Some(TURN_RUN),
+            crate::translate::user_text(STEER_TEXT, STEER_PROMPT_ID),
+            None,
+            None,
+        );
+        assert!(
+            test.frames.is_empty(),
+            "live text must wait behind this member's replay boundary"
+        );
+        drop(reading);
+        test.settle_next();
+        let carried: Vec<_> = test.frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(
+            carried
+                .iter()
+                .filter(|frame| frame["params"]["update"]["content"]["text"] == STEER_TEXT)
+                .count(),
+            1,
+            "{carried:?}"
+        );
+        test.session().outbound.run_update(
+            &test.sid,
+            Some(TURN_RUN),
+            crate::translate::user_text(PROMPT_TEXT, STEER_PROMPT_ID),
+            None,
+            None,
+        );
+        assert_eq!(
+            test.next_message()["params"]["update"]["content"]["text"],
+            PROMPT_TEXT
+        );
+    }
+
+    #[test]
+    fn queued_reloads_each_hold_their_own_stream_boundary() {
+        let mut test = TestServer::with_session();
+        store_history(test.session().handle.session_id.id());
+        test.session()
+            .outbound
+            .keep_runs(test.session().handle.saved_run.clone());
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::ReadingHistory
+        });
+        test.server.handle_message(load(PROMPT_ID, &test.sid));
+        let first = held.next();
+        test.server
+            .handle_message(load(SECOND_PROMPT_ID, &test.sid));
+        test.session().outbound.run_update(
+            &test.sid,
+            Some(TURN_RUN),
+            crate::translate::user_text(STEER_TEXT, STEER_PROMPT_ID),
+            None,
+            None,
+        );
+        assert!(test.frames.is_empty());
+        drop(first);
+        test.settle_next();
+        let second = held.next();
+        let first: Vec<_> = test.frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(
+            first
+                .iter()
+                .filter(|frame| frame["params"]["update"]["content"]["text"] == STEER_TEXT)
+                .count(),
+            1
+        );
+        test.session().outbound.run_update(
+            &test.sid,
+            Some(TURN_RUN),
+            crate::translate::user_text(END_MARKER, STEER_PROMPT_ID),
+            None,
+            None,
+        );
+        assert!(test.frames.is_empty());
+        drop(second);
+        test.settle_next();
+        let second: Vec<_> = test.frames.drain().map(|frame| frame.message()).collect();
+        for text in [STEER_TEXT, END_MARKER] {
+            assert_eq!(
+                second
+                    .iter()
+                    .filter(|frame| frame["params"]["update"]["content"]["text"] == text)
+                    .count(),
+                1,
+                "{second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_active_reload_reconciles_a_run_saved_during_its_read() {
+        let mut test = TestServer::with_session();
+        let id = test.session().handle.session_id.id();
+        store_history(id);
+        let saved = test.session().handle.saved_run.clone();
+        test.session().outbound.keep_runs(saved.clone());
+        let reads = AtomicUsize::new(0);
+        let held = HeldStarts::hold(
+            Arc::get_mut(&mut test.server.params).unwrap(),
+            move |_, step| {
+                step == StartStep::ReadingHistory && reads.fetch_add(1, Ordering::SeqCst) == 0
+            },
+        );
+        let (connection, frames) = test.connect();
+        test.server
+            .server
+            .handle_message(connection, load(PROMPT_ID, &test.sid));
+        let reading = held.next();
+        test.session().outbound.run_update(
+            &test.sid,
+            Some(TURN_RUN),
+            crate::translate::user_text(STEER_TEXT, STEER_PROMPT_ID),
+            None,
+            None,
+        );
+        let (done, saved_rx) = flume::bounded(1);
+        thread::spawn(move || {
+            saved
+                .record(TURN_RUN, || {
+                    let mut stored: StoredSession = SessionDatabase::open_read_only(&state_dir())
+                        .unwrap()
+                        .load(id)
+                        .unwrap();
+                    stored.replace_messages(history_items(&[
+                        Message::user(PROMPT_TEXT.into()),
+                        Message::user(STEER_TEXT.into()),
+                    ]));
+                    stored.save(&state_dir()).unwrap();
+                    Ok::<_, AcpError>(())
+                })
+                .unwrap();
+            done.send(()).unwrap();
+        });
+        saved_rx.recv_timeout(FRAME_TIMEOUT).unwrap();
+        drop(reading);
+        test.settle_next();
+        let carried = through_answer(&frames, PROMPT_ID);
+        assert_eq!(
+            carried
+                .iter()
+                .filter(|frame| frame["params"]["update"]["content"]["text"] == STEER_TEXT)
+                .count(),
+            1,
+            "{carried:?}"
+        );
+        assert_eq!(held.reads(), 2);
+    }
+
+    #[test_case(true ; "connection_closed")]
+    #[test_case(false ; "session_ended")]
+    fn an_active_reload_drops_a_stale_completion(disconnect: bool) {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: usize::MAX };
+        store_history(test.session().handle.session_id.id());
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::ReadingHistory
+        });
+        let (connection, frames) = test.connect();
+        test.server
+            .server
+            .handle_message(connection, load(PROMPT_ID, &test.sid));
+        let reading = held.next();
+        let outbound = test.session().outbound.clone();
+        let ended = if disconnect {
+            assert!(
+                test.server
+                    .handle_incoming(Incoming::Disconnected(connection))
+                    .is_continue()
+            );
+            None
+        } else {
+            test.server.sessions.remove(&test.sid)
+        };
+        drop(reading);
+        test.settle_next();
+        assert!(!outbound.attached(connection));
+        let carried: Vec<_> = frames.drain().map(|frame| frame.message()).collect();
+        if disconnect {
+            assert!(carried.is_empty());
+        } else {
+            assert_eq!(carried.len(), 1);
+            assert_eq!(carried[0]["error"]["message"], REQUEST_CANCELLED);
+        }
+        drop(ended);
     }
 
     /// Reading a stored session replays it and answers without taking its
@@ -2338,6 +2891,7 @@ mod tests {
         ));
         let resumed = interrupted_in(&test, PROMPT_ID);
         test.server.handle_message(load(SECOND_PROMPT_ID, &sid));
+        test.settle_next();
         let loaded = interrupted_in(&test, SECOND_PROMPT_ID);
 
         let (expected_resumed, expected_loaded) = match leaves {
@@ -2382,6 +2936,10 @@ mod tests {
         Server::handle_message(&mut test.server, stalled, again);
         let malformed = request(MALFORMED_ID, method, json!({"cwd": project_dir()}));
         Server::handle_message(&mut test.server, stalled, malformed);
+
+        for _ in RELOAD_IDS {
+            test.settle_next();
+        }
 
         let sent: Vec<Value> = frames.drain().map(|frame| frame.message()).collect();
         let answers: Vec<(i64, Value)> = sent

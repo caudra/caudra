@@ -23,6 +23,7 @@ pub(super) struct Buffered {
 /// holds.
 pub(super) struct RunBuffer {
     pub(super) saved: SavedRun,
+    pub(super) readers: usize,
     pub(super) entries: VecDeque<Buffered>,
     bytes: usize,
     pub(super) overflowed: Option<u64>,
@@ -36,6 +37,7 @@ impl RunBuffer {
     pub(super) fn new(saved: SavedRun) -> Self {
         Self {
             saved,
+            readers: 0,
             entries: VecDeque::new(),
             bytes: 0,
             overflowed: None,
@@ -45,6 +47,9 @@ impl RunBuffer {
     }
 
     pub(super) fn release(&mut self, saved: Option<u64>) {
+        if self.readers != 0 {
+            return;
+        }
         self.stored = saved;
         self.children.release(saved);
         while self
@@ -60,8 +65,9 @@ impl RunBuffer {
 
     /// Drops what storage holds by now.
     pub(super) fn release_stored(&mut self) {
-        let saved = *self.saved.lock();
-        self.release(saved);
+        if let Some(saved) = self.saved.try_saved() {
+            self.release(saved);
+        }
     }
 
     /// What a connection whose replay held every run through `loaded_through`

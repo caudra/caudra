@@ -193,7 +193,7 @@ pub(crate) fn replay_stored(
     session: CaudraId,
     request_cwd: &Path,
 ) -> Result<Vec<SessionUpdate>, AcpError> {
-    let restored = load_history_from(storage, session)?;
+    let restored = read_history_from(storage, session)?;
     let history = History::restored(restored.history).map_err(|e| internal(&e))?;
     Ok(replay(
         registry,

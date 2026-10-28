@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::animation::live_elapsed;
 use crate::highlight::{fallback_span, highlight_line};
+use crate::inline_image::{self, ImageRef, ImageSpan};
 use crate::markdown::{
     LinkMap, expand_notice, should_truncate, text_to_wrapped, truncation_notice,
 };
@@ -30,7 +31,7 @@ use super::{
 use caudra_agent::code::output::CodeOutput;
 use caudra_agent::tools::{
     CODE_TOOL_NAME, PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
-    timeout_annotation,
+    VIEW_IMAGE_TOOL_NAME, timeout_annotation,
 };
 use caudra_agent::types::{AnswerSheet, TodoItem, TodoStatus};
 use caudra_agent::{
@@ -76,6 +77,11 @@ const CHILD_ACTIVITY_SEPARATOR: &str = " · ";
 /// Says a child is folded, so a row with nothing under it is not mistaken for
 /// one whose body was hidden.
 const BATCH_FOLDED_MARK: &str = " \u{2026}";
+pub(crate) const IMAGE_MISSING_PREFIX: &str = "[image missing: ";
+/// The tools whose card is a row with its picture under it, folded and opened
+/// from that row the way a read's is, rather than a card that rests open with
+/// no row to fold back to.
+const PICTURE_ROW_TOOLS: &[&str] = &[VIEW_IMAGE_TOOL_NAME];
 const QUEUED_ANNOTATION: &str = "queued";
 /// What the markdown renderer calls a width it should not wrap to.
 pub(super) const UNCONSTRAINED_WIDTH: u16 = 0;
@@ -1096,6 +1102,7 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
     let mut links = LinkMap::default();
     let mut spans_out = Vec::new();
     let mut chips = Vec::new();
+    let mut images = Vec::new();
     let mut trace = SourceTrace::default();
     let mut previous_has_body = false;
     for (index, entry) in entries.iter().enumerate() {
@@ -1304,8 +1311,18 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
             if let Some(span) = body.span {
                 spans_out.push(span.shifted(lines.len(), Some(index)));
             }
+            images.extend(shifted_images(body.images, lines.len()));
+            let draws_card = matches!(entry.output, Some(ToolOutput::Code(_)));
             rows.extend((0..body.lines.len()).map(|row| {
-                if let Some(Some(RowTarget::Raw(_))) = body.rows.get(row) {
+                if draws_card
+                    && let Some(Some(inner)) = body.rows.get(row)
+                    && let Some(inner) = inner.inner()
+                {
+                    Some(RowTarget::Inner {
+                        child: index,
+                        target: inner,
+                    })
+                } else if let Some(Some(RowTarget::Raw(_))) = body.rows.get(row) {
                     Some(RowTarget::Raw(index))
                 } else if let Some(Some(RowTarget::Node { tree, node, .. })) = body.rows.get(row) {
                     Some(RowTarget::Node {
@@ -1344,6 +1361,7 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
         rows,
         spans: spans_out,
         chips,
+        images,
     }
 }
 
@@ -1533,6 +1551,7 @@ struct BatchCard {
     spans: Vec<ScrollSpan>,
     source: Option<BodySource>,
     chips: Vec<ChildChips>,
+    images: Vec<ImageSpan>,
 }
 
 /// Where a batch child's decision chips landed: the line holding them, the
@@ -1663,7 +1682,13 @@ fn child_body(
             source,
             truncation: false,
             span: None,
+            images: Vec::new(),
         };
+    }
+    if entry.status != BatchToolStatus::Error
+        && let Some(picture) = output.and_then(|output| picture_body(output, limits.width))
+    {
+        return picture;
     }
     if entry.status != BatchToolStatus::Error
         && let Some(ToolOutput::Markdown(text)) = output
@@ -1725,7 +1750,6 @@ fn child_body(
             Some(ToolOutput::Plain(text) | ToolOutput::ReadDir(text)) => {
                 Some(plain_body(&text.text, limits.width))
             }
-            Some(ToolOutput::SavedImage { text, .. }) => Some(plain_body(text, limits.width)),
             Some(ToolOutput::Shell(shell)) => Some(plain_body(&shell.raw_text(), limits.width)),
             _ => None,
         }
@@ -1766,6 +1790,7 @@ struct ChildBody {
     source: Option<BodySource>,
     truncation: bool,
     span: Option<ScrollSpan>,
+    images: Vec<ImageSpan>,
 }
 
 impl ChildBody {
@@ -1778,10 +1803,14 @@ impl ChildBody {
             source: Some(source),
             truncation: false,
             span: None,
+            images: Vec::new(),
         }
     }
 
+    /// A picture cut by the kept rows is dropped whole: its rows would no
+    /// longer draw the picture its span names.
     fn keep_rows(&mut self, kept: Range<usize>) {
+        self.images = kept_images(std::mem::take(&mut self.images), &kept);
         self.highlights.retain_mut(|region| region.keep(&kept));
         self.links.rows = self
             .links
@@ -1839,6 +1868,7 @@ impl From<ToolContent> for ChildBody {
             source: content.source,
             truncation: content.truncation,
             span: None,
+            images: content.images,
         }
     }
 }
@@ -1866,6 +1896,8 @@ fn stacked(top: ChildBody, body: ChildBody, gap: bool) -> ChildBody {
     rows.resize(shift, None);
     rows.extend(body.rows);
     lines.extend(body.lines);
+    let mut images = top.images;
+    images.extend(shifted_images(body.images, shift));
     // The two halves were painted from different texts, so their ranges are
     // rebased onto the one the card ends up holding rather than spliced.
     let mut trace = SourceTrace::default();
@@ -1883,7 +1915,88 @@ fn stacked(top: ChildBody, body: ChildBody, gap: bool) -> ChildBody {
         rows,
         truncation: top.truncation || body.truncation,
         span: body.span.map(|span| span.shift_lines(shift)),
+        images,
     }
+}
+
+fn shifted_images(images: Vec<ImageSpan>, shift: usize) -> impl Iterator<Item = ImageSpan> {
+    images.into_iter().map(move |image| ImageSpan {
+        rows: image.rows.start + shift..image.rows.end + shift,
+        ..image
+    })
+}
+
+/// The pictures wholly inside `kept`, rebased onto its first row.
+fn kept_images(images: Vec<ImageSpan>, kept: &Range<usize>) -> Vec<ImageSpan> {
+    images
+        .into_iter()
+        .filter(|image| kept.start <= image.rows.start && image.rows.end <= kept.end)
+        .map(|image| ImageSpan {
+            rows: image.rows.start - kept.start..image.rows.end - kept.start,
+            ..image
+        })
+        .collect()
+}
+
+/// The picture a tool showed or saved, drawn to `width` columns, with what a
+/// click on it opens. A saved file that is gone since says so instead, and
+/// has nothing to open.
+pub(crate) fn picture_lines(
+    output: &ToolOutput,
+    width: u16,
+) -> Option<(Vec<Line<'static>>, Option<ImageRef>)> {
+    let image = match output {
+        ToolOutput::Image { source, .. } => ImageRef::from_source(source, ""),
+        ToolOutput::SavedImage { path, .. } => {
+            let file = Path::new(path);
+            if !file.exists() {
+                let missing = Span::styled(
+                    format!("{IMAGE_MISSING_PREFIX}{path}]"),
+                    theme::current().tool_dim,
+                );
+                return Some((vec![Line::from(missing)], None));
+            }
+            ImageRef::from_file(file, "")
+        }
+        _ => None,
+    }?;
+    let drawn = inline_image::draw(&image, width)?;
+    Some((drawn, Some(image)))
+}
+
+/// A child that showed or saved a picture: a saved file's caption, then the
+/// picture under it. The row already says what a viewed picture is.
+fn picture_body(output: &ToolOutput, width: u16) -> Option<ChildBody> {
+    let caption = match output {
+        ToolOutput::Image { .. } => None,
+        ToolOutput::SavedImage { text, .. } => Some(plain_body(text, width)),
+        _ => return None,
+    };
+    let mut trace = SourceTrace::default();
+    let mut lines = Vec::new();
+    if let Some((caption, source)) = caption {
+        trace.record(0, source);
+        lines = caption;
+    }
+    let mut images = Vec::new();
+    if let Some((drawn, image)) = picture_lines(output, width) {
+        let start = lines.len();
+        lines.extend(drawn);
+        images.extend(image.map(|image| ImageSpan {
+            rows: start..lines.len(),
+            image,
+        }));
+    }
+    Some(ChildBody {
+        highlights: Vec::new(),
+        links: LinkMap::none_for(&lines),
+        rows: vec![None; lines.len()],
+        source: trace.finish(&lines),
+        lines,
+        truncation: false,
+        span: None,
+        images,
+    })
 }
 
 /// Whether an opened child's body prints its summary row again. A shell or
@@ -3221,6 +3334,8 @@ pub struct BatchViews {
     nodes: Arc<[(usize, usize, usize)]>,
     /// The children whose decisions a click on their chips opened.
     decided: Arc<[usize]>,
+    /// The views of the card each child draws as its body, by child index in order.
+    inner: Arc<[(usize, BatchViews)]>,
 }
 
 /// The nodes a click moved from where they rest in each of one child's trees, as (tree, node).
@@ -3324,6 +3439,42 @@ impl BatchViews {
         }
     }
 
+    /// What a click on `target` changes. `rests_open` says whether the child an
+    /// [`InnerTarget::Item`] names opens without one.
+    pub fn clicked(&self, target: InnerTarget, rests_open: bool) -> Self {
+        match target {
+            InnerTarget::Item(index) => self.toggled(index, rests_open),
+            InnerTarget::Raw(index) => self.raw_toggled(index),
+            InnerTarget::Node { child, tree, node } => self.node_toggled(child, tree, node),
+        }
+    }
+
+    fn inner(&self, child: usize) -> Self {
+        self.inner
+            .binary_search_by_key(&child, |(index, _)| *index)
+            .map(|found| self.inner[found].1.clone())
+            .unwrap_or_default()
+    }
+
+    /// The same views with those of the card `child` draws as its body changed.
+    pub fn inner_changed(&self, child: usize, change: impl FnOnce(Self) -> Self) -> Self {
+        let changed = change(self.inner(child));
+        let mut inner: Vec<(usize, Self)> = self
+            .inner
+            .iter()
+            .filter(|(index, _)| *index != child)
+            .cloned()
+            .collect();
+        if changed != Self::default() {
+            let at = inner.partition_point(|(index, _)| *index < child);
+            inner.insert(at, (child, changed));
+        }
+        Self {
+            inner: inner.into(),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn tree_folds(&self, child: usize) -> TreeFolds {
         TreeFolds(
             self.nodes
@@ -3359,17 +3510,46 @@ pub(crate) fn code_child_rests_open(
     rests_open(policy, entry) || (!policy.compact && output.stands_in(index))
 }
 
-/// Whether a child that is a recognised server's answer rests whole: Caudra
-/// draws that card to be read, and three rows of it say next to nothing.
-/// Unlike [`always_whole`] a click still folds it, and compact and the
-/// always-collapsed list fold it the way they fold its own card.
+/// Whether call `inner` of the `code` run that batch child `child` draws rests open. A run drawn
+/// at its budget already holds its path's one body, so every call under it rests as its row.
+pub(crate) fn nested_child_rests_open(
+    limits: &RenderLimits,
+    entries: &[BatchToolEntry],
+    child: usize,
+    inner: usize,
+) -> bool {
+    let Some(entry) = entries.get(child) else {
+        return false;
+    };
+    let Some(ToolOutput::Code(output)) = entry.output.as_ref() else {
+        return false;
+    };
+    let Some(view) = limits.child(child, entry) else {
+        return false;
+    };
+    !view.body_taken
+        && code_card::entries(output)
+            .get(inner)
+            .is_some_and(|inner_entry| {
+                code_child_rests_open(&view.policy, output, inner, inner_entry)
+            })
+}
+
+/// Whether a child rests whole: a recognised server's answer, which Caudra
+/// draws to be read and three rows of which say next to nothing, or a picture,
+/// which is what the call was for. Unlike [`always_whole`] a click still folds
+/// it, and compact and the always-collapsed list fold it the way they fold its
+/// own card.
 pub(crate) fn rests_open(policy: &CardPolicy, entry: &BatchToolEntry) -> bool {
     !policy.compact
         && !policy.stays_collapsed(&entry.tool, entry.effect)
-        && matches!(
-            &entry.output,
-            Some(ToolOutput::Mcp(McpOutput { kind: Some(_), .. }))
-        )
+        && match &entry.output {
+            Some(ToolOutput::Mcp(McpOutput { kind: Some(_), .. })) => true,
+            Some(ToolOutput::Image { .. } | ToolOutput::SavedImage { .. }) => {
+                entry.status == BatchToolStatus::Success
+            }
+            _ => false,
+        }
 }
 
 fn index_set(indices: impl IntoIterator<Item = usize>) -> Arc<[usize]> {
@@ -3515,6 +3695,16 @@ impl CardPolicy {
                 None => names_tool(pattern, tool),
             }
         })
+    }
+
+    /// Whether this call's card is drawn as a row in every view: one no mode
+    /// opens, or a picture's, which rests open under its row so a click there
+    /// can fold it.
+    pub fn draws_as_row(&self, tool: &str, effect: ToolEffect) -> bool {
+        self.stays_collapsed(tool, effect)
+            || PICTURE_ROW_TOOLS
+                .iter()
+                .any(|known| names_tool(known, tool))
     }
 
     /// Whether this tool's body is drawn in a fixed window rather than
@@ -3712,8 +3902,9 @@ impl RenderLimits {
     /// draws whole, bounds nothing, and hands the path on to whatever *it*
     /// nests.
     ///
-    /// The views and the reports name this card's children, so both are
-    /// dropped on the way in or a nested batch would read them as its own.
+    /// The views and the reports name this card's children, so a child gets
+    /// only the views kept for the card it draws, and no reports, or it would
+    /// read its parent's as its own.
     fn child(&self, index: usize, entry: &BatchToolEntry) -> Option<Self> {
         let whole = always_whole(entry);
         if !whole && self.views.is_folded(index) {
@@ -3764,7 +3955,7 @@ impl RenderLimits {
             body_taken: budget != usize::MAX,
             policy: self.policy.clone(),
             child_scroll: Arc::default(),
-            views: BatchViews::default(),
+            views: self.views.inner(index),
             progress: ChildProgress::default(),
             live: ChildLive::default(),
             started: ChildStarted::default(),
@@ -3813,13 +4004,43 @@ pub enum RowTarget {
         tree: usize,
         node: usize,
     },
+    /// A control of the card `child` draws as its body, a `code` run's call or tree, which
+    /// answers to that child's own views.
+    Inner {
+        child: usize,
+        target: InnerTarget,
+    },
+}
+
+/// A control of a card that folds, opens or switches part of its own body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InnerTarget {
+    Item(usize),
+    Raw(usize),
+    Node {
+        child: usize,
+        tree: usize,
+        node: usize,
+    },
 }
 
 impl RowTarget {
     pub fn index(self) -> usize {
         match self {
             Self::Item(index) | Self::Raw(index) => index,
-            Self::Task { child, .. } | Self::Node { child, .. } => child,
+            Self::Task { child, .. } | Self::Node { child, .. } | Self::Inner { child, .. } => {
+                child
+            }
+        }
+    }
+
+    /// The control this row is, as a card drawn inside another card would name it.
+    pub fn inner(self) -> Option<InnerTarget> {
+        match self {
+            Self::Item(index) => Some(InnerTarget::Item(index)),
+            Self::Raw(index) => Some(InnerTarget::Raw(index)),
+            Self::Node { child, tree, node } => Some(InnerTarget::Node { child, tree, node }),
+            Self::Task { .. } | Self::Inner { .. } => None,
         }
     }
 }
@@ -3957,6 +4178,7 @@ pub struct ToolContent {
     /// changes the span count of every code row.
     pub source: Option<BodySource>,
     pub chips: Vec<ChildChips>,
+    pub(crate) images: Vec<ImageSpan>,
 }
 
 /// Where one window sits in a body, and how far into that body it sits, so a
@@ -4051,6 +4273,7 @@ pub fn render_tool_content(
     let mut output_source: Option<BodySource> = None;
     let mut output_links = LinkMap::default();
     let mut output_chips = Vec::new();
+    let mut output_images = Vec::new();
     let drawn_script = input.map(|i| match i {
         ToolInput::Script { language, code } | ToolInput::Code { language, code } => {
             (language, code)
@@ -4210,6 +4433,7 @@ pub fn render_tool_content(
             output_source = card.source;
             output_links = card.links;
             output_chips = card.chips;
+            output_images = card.images;
             (card.lines, false)
         }
         Some(ToolOutput::Code(output)) => {
@@ -4220,6 +4444,7 @@ pub fn render_tool_content(
             output_source = card.source;
             output_links = card.links;
             output_chips = card.chips;
+            output_images = card.images;
             (card.lines, truncated)
         }
         Some(ToolOutput::Mcp(output)) => {
@@ -4307,6 +4532,7 @@ pub fn render_tool_content(
             scroll_spans,
             source,
             chips,
+            images: shifted_images(output_images, body_start).collect(),
         },
         limits.width,
     )
@@ -4367,6 +4593,7 @@ pub(crate) fn render_mcp_content(
             scroll_spans: Vec::new(),
             source,
             chips: Vec::new(),
+            images: Vec::new(),
         },
         limits.width,
     );
@@ -4431,6 +4658,14 @@ fn wrapped_content(content: ToolContent, width: u16) -> ToolContent {
             .map(|chips| ChildChips {
                 line: wrapped.row_of(chips.line),
                 ..chips
+            })
+            .collect(),
+        images: content
+            .images
+            .into_iter()
+            .map(|image| ImageSpan {
+                rows: wrapped.row_of(image.rows.start)..wrapped.row_of(image.rows.end),
+                ..image
             })
             .collect(),
     }
@@ -4875,6 +5110,7 @@ mod tests {
             }]),
             source: None,
             chips: Vec::new(),
+            images: Vec::new(),
         };
 
         let wrapped = wrapped_content(content, CODE_CARD_WIDTH);
@@ -8964,6 +9200,40 @@ mod tests {
         )
     }
 
+    const NESTED_TARGETS_MSG: &str =
+        "a code run inside a batch names its own calls and trees, not the batch child";
+
+    /// A `code` run drawn inside a batch answers to the views kept for it: its call rows and its
+    /// printed tree are its controls, and a click on the tree's root opens it there.
+    #[test_case(BatchViews::default() => false ; "the_tree_rests_folded")]
+    #[test_case(BatchViews::default().node_toggled(1, 0, json_tree::ROOT) => true ; "a_click_opens_it")]
+    fn a_code_run_in_a_batch_answers_its_own_clicks(inner: BatchViews) -> bool {
+        let entry = BatchToolEntry {
+            output: Some(ToolOutput::Code(code_card::tests::repeating_run())),
+            ..batch_entry(CODE_TOOL_NAME, 0)
+        };
+        let views = BatchViews::new([0]).inner_changed(0, |_| inner);
+        let card = render_batch(&[entry], false, &limits(views));
+        let targets = unique_targets(&card.rows);
+        for target in [
+            InnerTarget::Item(0),
+            InnerTarget::Node {
+                child: 1,
+                tree: 0,
+                node: json_tree::ROOT,
+            },
+        ] {
+            assert!(
+                targets.contains(&RowTarget::Inner { child: 0, target }),
+                "{NESTED_TARGETS_MSG}: {targets:?}"
+            );
+        }
+        card.lines
+            .iter()
+            .map(line_text)
+            .any(|line| line.contains(code_card::tests::DUMP_FIELD))
+    }
+
     /// A `memory` write child stays drawn under the default list, while a
     /// read beside it folds as its own card does.
     #[test_case(ToolEffect::Mutating => true; "write_draws")]
@@ -9486,5 +9756,55 @@ mod tests {
         let wrapped = WrappedRows::new(lines, 0, ROWS_OF_WIDTH);
 
         assert_eq!(wrapped.rows_of(&[0, 1, 2, 3, 9]), [0, 3, 4, 6, 6]);
+    }
+
+    const PICTURE_CARD_WIDTH: u16 = 30;
+    const PICTURE_SIDE: u32 = 32;
+    const WRAPPING_SUMMARY: &str = "a summary long enough to wrap the row above the picture";
+    const PICTURE_ROWS_MSG: &str =
+        "a child's picture spans exactly the rows that draw it, after indent and wrap";
+
+    #[test]
+    fn a_batch_childs_picture_spans_only_its_own_rows() {
+        let wrapping = BatchToolEntry {
+            summary: WRAPPING_SUMMARY.into(),
+            ..batch_entry("read", 0)
+        };
+        let picture = BatchToolEntry {
+            output: Some(ToolOutput::Image {
+                source: inline_image::tests::png_source(PICTURE_SIDE, PICTURE_SIDE),
+                text: String::new(),
+            }),
+            ..batch_entry(VIEW_IMAGE_TOOL_NAME, 0)
+        };
+        let output = ToolOutput::Batch {
+            entries: vec![wrapping, picture],
+            text: String::new(),
+        };
+        let limits = limits(BatchViews::default()).with_width(PICTURE_CARD_WIDTH);
+        render_tool_content(None, Some(&output), false, limits.clone());
+        inline_image::tests::decode_queued();
+
+        let content = render_tool_content(None, Some(&output), false, limits);
+
+        let [span] = content.images.as_slice() else {
+            panic!("{PICTURE_ROWS_MSG}: {} pictures", content.images.len());
+        };
+        let pixel_rows: Vec<usize> = content
+            .lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.spans
+                    .iter()
+                    .any(|span| inline_image::is_pixel(span.style))
+            })
+            .map(|(row, _)| row)
+            .collect();
+        assert_eq!(
+            pixel_rows,
+            span.rows.clone().collect::<Vec<_>>(),
+            "{PICTURE_ROWS_MSG}"
+        );
     }
 }

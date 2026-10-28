@@ -17,6 +17,7 @@ pub(crate) const START_FAILED: &str = "session start failed unexpectedly";
 pub(crate) const LINE_TOO_LONG: &str = "message exceeds the stdin line limit";
 pub(crate) const STILL_REPLAYING: &str =
     "this connection is still receiving an earlier replay; try again once it has read it";
+pub(crate) const REPLAY_CHANGED: &str = "the conversation changed beyond the replay buffer; load the session again once its current turn is saved";
 pub(crate) const BUSY_STARTING: &str =
     "the server is busy starting other sessions; try again once one of them has started";
 pub(crate) const BEING_REMOVED: &str =
@@ -102,6 +103,10 @@ pub(crate) fn unknown_session(id: &SessionId) -> AcpError {
 /// it has read the replays it asked for before.
 pub(crate) fn still_replaying() -> AcpError {
     try_again(STILL_REPLAYING)
+}
+
+pub(crate) fn replay_changed() -> AcpError {
+    try_again(REPLAY_CHANGED)
 }
 
 /// A start refused for now, which the client may send again once one of

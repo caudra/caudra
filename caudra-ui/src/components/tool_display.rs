@@ -35,7 +35,7 @@ use jiff::tz::TimeZone;
 use caudra_markdown::render::truncate_long_lines;
 use caudra_providers::{TokenScale, token_label};
 
-use crate::inline_image::{self, ImageRef, ImageSpan};
+use crate::inline_image::ImageSpan;
 use crate::markdown::{LinkMap, expand_notice, should_truncate, text_to_painted};
 use caudra_agent::decisions::NoteOutcome;
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
@@ -66,7 +66,6 @@ const JSON_ESCAPE_CHARS: usize = 6;
 const REPORT_TOOL_NAME: &str = "report_to_parent";
 const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 const REPORT_BLOCKED: &str = "Blocked";
-const IMAGE_MISSING_PREFIX: &str = "[image missing: ";
 const REPORT_TITLE_MAX_CHARS: usize = 80;
 
 pub(crate) fn task_details(task: &TaskCard) -> String {
@@ -2410,10 +2409,15 @@ impl ToolLineBuilder {
     /// its budget with the call's own output.
     fn push_rendered_code(&mut self, input: Option<&ToolInput>, output: Option<&ToolOutput>) {
         let mut limits = self.limits.clone();
-        if self.is_in_progress() && matches!(output, Some(ToolOutput::Patch { .. })) {
+        let streaming_patch =
+            self.is_in_progress() && matches!(output, Some(ToolOutput::Patch { .. }));
+        if streaming_patch {
             limits.budget = usize::MAX;
         }
-        let content = code_view::render_tool_content(input, output, false, limits);
+        let mut content = code_view::render_tool_content(input, output, false, limits);
+        if streaming_patch {
+            content.highlights.clear();
+        }
         self.push_content(content);
     }
 
@@ -2482,6 +2486,11 @@ impl ToolLineBuilder {
                 .into_iter()
                 .map(|span| span.shift_lines(start)),
         );
+        self.images
+            .extend(content.images.into_iter().map(|image| ImageSpan {
+                rows: image.rows.start + start..image.rows.end + start,
+                ..image
+            }));
     }
 
     /// The window this card's own body is drawn in. A child's comes back from
@@ -2683,34 +2692,17 @@ impl ToolLineBuilder {
     /// The picture a tool showed or saved, drawn under its caption. A saved
     /// file that is gone since says so instead.
     fn push_picture(&mut self, output: Option<&ToolOutput>) {
-        let image = match output {
-            Some(ToolOutput::Image { source, .. }) => ImageRef::from_source(source, ""),
-            Some(ToolOutput::SavedImage { path, .. }) => {
-                let file = Path::new(path);
-                if !file.exists() {
-                    let dim = theme::current().tool_dim;
-                    self.lines.push(Line::from(vec![
-                        Span::styled(self.body_indent, dim),
-                        Span::styled(format!("{IMAGE_MISSING_PREFIX}{path}]"), dim),
-                    ]));
-                    return;
-                }
-                ImageRef::from_file(file, "")
-            }
-            _ => return,
-        };
-        let Some(image) = image else {
-            return;
-        };
-        let Some(drawn) = inline_image::draw(&image, self.body_width()) else {
+        let Some((drawn, image)) =
+            output.and_then(|output| code_view::picture_lines(output, self.body_width()))
+        else {
             return;
         };
         let start = self.lines.len();
         self.lines.extend(indented(drawn, self.body_indent));
-        self.images.push(ImageSpan {
+        self.images.extend(image.map(|image| ImageSpan {
             rows: start..self.lines.len(),
             image,
-        });
+        }));
     }
 
     /// The markdown renderer keeps its own provenance against the text it
@@ -3478,7 +3470,7 @@ pub fn build_tool_lines(
         }
         b.push_resolved_output(&resolved);
     }
-    if status == ToolStatus::Success && !rctx.compact {
+    if status == ToolStatus::Success {
         b.push_picture(msg.tool_output.as_deref());
     }
     if let Some(ToolOutput::Shell(output)) = msg.tool_output.as_deref() {
@@ -3767,6 +3759,7 @@ mod tests {
 
     const TOL: ToolOutputLines = ToolOutputLines::DEFAULT;
     use crate::animation::test_clock::{FrozenClock, FrozenSpinner};
+    use crate::components::code_view::IMAGE_MISSING_PREFIX;
     use crate::components::command_text::deferring;
     use crate::components::command_text::tests::{
         NOT_TOLD_APART, assert_command_coloured, coloured,
@@ -3780,13 +3773,13 @@ mod tests {
     use caudra_agent::decisions::DecisionFeature;
     use caudra_agent::peers::SendReceipt;
     use caudra_agent::tools::{
-        BATCH_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME, SHELL_TOOL_NAME,
-        SKILL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
+        BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME,
+        SHELL_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
     };
     use caudra_agent::{
         BatchToolEntry, BatchToolStatus, GrepFileEntry, GrepMatchGroup, McpBlock, McpServerKind,
-        ShellFilterInfo, SkillOutput, SnapshotLine, SnapshotSpan, SubagentActivity, TextOutput,
-        ToolInput, ToolOutput,
+        PatchedFile, ShellFilterInfo, SkillOutput, SnapshotLine, SnapshotSpan, SubagentActivity,
+        TextOutput, ToolInput, ToolOutput,
     };
     use std::time::Duration;
     use test_case::test_case;
@@ -3960,6 +3953,7 @@ mod tests {
             plan_path: None,
             truncated_lines: 0,
             created: None,
+            producer: None,
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
@@ -4052,6 +4046,7 @@ mod tests {
             plan_path: None,
             truncated_lines: 0,
             created: None,
+            producer: None,
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
@@ -4068,6 +4063,55 @@ mod tests {
             path: path.into(),
             byte_count: HEADING_SOURCE.len(),
             lines: vec![HEADING_SOURCE.into()],
+        }
+    }
+
+    const PATCH_BEFORE: &str = "fn old() {}";
+    const PATCH_PARTIAL: &str = "fn ne";
+    const PATCH_AFTER: &str = "fn new() {}";
+    const PATCH_HIGHLIGHT_MSG: &str = "only a settled patch schedules syntax highlighting";
+
+    #[test_case(false ; "resting")]
+    #[test_case(true ; "expanded")]
+    fn streaming_patch_has_no_syntax_highlight_requests(full: bool) {
+        for (status, after) in [
+            (ToolStatus::InProgress, PATCH_PARTIAL),
+            (ToolStatus::InProgress, PATCH_AFTER),
+            (ToolStatus::Success, PATCH_AFTER),
+        ] {
+            let output = ToolOutput::Patch {
+                files: vec![PatchedFile {
+                    path: SOURCE_PATH.into(),
+                    patch: format!("@@\n-{PATCH_BEFORE}\n+{after}\n"),
+                    additions: 1,
+                    deletions: 1,
+                    truncated: false,
+                }],
+            };
+            let mut msg = write_msg(SOURCE_PATH, None, Some(output));
+            if let DisplayRole::Tool(role) = &mut msg.role {
+                role.name = FILE_APPLY_PATCH_TOOL_NAME.into();
+                role.status = status;
+            }
+            let lines = build_tool_lines(&msg, status, &test_rctx(80), Some(exp(full)));
+            assert_eq!(
+                lines.highlight.is_empty(),
+                status == ToolStatus::InProgress,
+                "{PATCH_HIGHLIGHT_MSG}"
+            );
+            let text = lines_text(&lines);
+            assert!(text.contains(PATCH_BEFORE), "{text}");
+            assert!(text.contains(after), "{text}");
+            assert!(text.contains('-') && text.contains('+'), "{text}");
+            for style in [theme::current().diff_old, theme::current().diff_new] {
+                assert!(
+                    lines
+                        .lines
+                        .iter()
+                        .flat_map(|line| &line.spans)
+                        .any(|span| span.style == style)
+                );
+            }
         }
     }
 
@@ -5550,6 +5594,7 @@ mod tests {
             progress: None,
             plan_path: None,
             created: None,
+            producer: None,
             turn_usage: None,
             truncated_lines: 0,
             render_snapshot: None,
@@ -5655,6 +5700,7 @@ mod tests {
             progress: None,
             plan_path: None,
             created: None,
+            producer: None,
             turn_usage: None,
             truncated_lines: 0,
             render_snapshot: None,
@@ -5757,6 +5803,7 @@ mod tests {
             progress: None,
             plan_path: None,
             created: None,
+            producer: None,
             turn_usage: None,
             truncated_lines: 0,
             render_snapshot: Some(snapshot),
@@ -6075,6 +6122,7 @@ mod tests {
             plan_path: None,
             truncated_lines,
             created: None,
+            producer: None,
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
@@ -6719,6 +6767,7 @@ mod tests {
             plan_path: None,
             truncated_lines: 0,
             created: None,
+            producer: None,
             turn_usage: None,
             render_snapshot: None,
             render_header: None,
@@ -8286,6 +8335,7 @@ mod tests {
             progress: None,
             plan_path: None,
             created: None,
+            producer: None,
             turn_usage: None,
             truncated_lines: 0,
             render_snapshot: Some(snapshot),
@@ -8335,6 +8385,7 @@ mod tests {
             progress: None,
             plan_path: None,
             created: None,
+            producer: None,
             turn_usage: None,
             truncated_lines: 0,
             render_snapshot: Some(snapshot),
@@ -9671,7 +9722,7 @@ mod tests {
     const SAVED_PICTURE: &str = "saved.png";
     const SAVED_TEXT: &str = "Generated image saved to saved.png";
     const PICTURE_SIDE: u32 = 32;
-    const NO_CARD_PICTURE: &str = "a settled card draws its picture only when open and not compact";
+    const NO_CARD_PICTURE: &str = "a settled card draws its picture whenever it is open";
 
     #[derive(Clone, Copy, Debug)]
     enum Shown {
@@ -9706,7 +9757,7 @@ mod tests {
 
     #[test_case(Shown::Bytes, ToolStatus::Success, false, true ; "viewed_bytes")]
     #[test_case(Shown::SavedFile, ToolStatus::Success, false, true ; "saved_file")]
-    #[test_case(Shown::SavedFile, ToolStatus::Success, true, false ; "compact_card")]
+    #[test_case(Shown::SavedFile, ToolStatus::Success, true, true ; "compact_card")]
     #[test_case(Shown::SavedFile, ToolStatus::Error, false, false ; "failed_call")]
     #[test_case(Shown::MissingFile, ToolStatus::Success, false, false ; "missing_file")]
     fn a_picture_card_reserves_rows_for_its_picture(

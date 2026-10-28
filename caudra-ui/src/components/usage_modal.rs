@@ -556,15 +556,13 @@ fn build_lines(
     )));
 
     let covered = covered_spend(ctx.subscription_cost);
-    let mut totals = totals_row(ctx.total, theme);
-    totals.extend(spend_spans(
+    lines.extend(spend_lines(
+        totals_row(ctx.total, theme),
         ctx.total_cost,
         covered,
         SESSION_DECIMALS,
         theme,
     ));
-    lines.push(Line::from(totals));
-    lines.extend(subscription_legend(covered, theme));
 
     if let Some(state) = quota {
         lines.push(Line::default());
@@ -797,7 +795,7 @@ fn build_lifetime_lines(
     }
 
     let covered = covered_spend(Some(lifetime.subscription_cost));
-    let mut totals = vec![
+    let totals = vec![
         Span::raw(PREFIX),
         Span::styled(
             format!(
@@ -812,20 +810,17 @@ fn build_lifetime_lines(
             fg,
         ),
     ];
-    totals.extend(spend_spans(
+    let mut lines = vec![Line::from(Span::styled(
+        format!("{PREFIX}All time"),
+        theme.keybind_section,
+    ))];
+    lines.extend(spend_lines(
+        totals,
         Some(lifetime.cost),
         covered,
         LIFETIME_DECIMALS,
         theme,
     ));
-    let mut lines = vec![
-        Line::from(Span::styled(
-            format!("{PREFIX}All time"),
-            theme.keybind_section,
-        )),
-        Line::from(totals),
-    ];
-    lines.extend(subscription_legend(covered, theme));
     if lifetime.ephemeral_cost > 0.0 {
         lines.push(Line::from(Span::styled(
             format!(
@@ -1057,22 +1052,45 @@ fn covered_spend(cost: Option<f64>) -> Option<f64> {
     cost.filter(|cost| *cost > 0.0)
 }
 
-/// The headline's money, billed first and the subscription figure beside it.
-/// Never one sum: the bill is money owed, and a subscription owes none, but a
-/// few cents of billed calls must not hide what the subscription covered.
-fn spend_spans(
+fn spend_lines(
+    totals: Vec<Span<'static>>,
     billed: Option<f64>,
     covered: Option<f64>,
     decimals: usize,
     theme: &Theme,
-) -> Vec<Span<'static>> {
-    let billed = billed.map(|cost| format!("  ${cost:.decimals$}"));
-    let covered = covered.map(|cost| format!("  {NOT_BILLED_MARK}${cost:.decimals$}"));
-    [billed, covered]
+) -> Vec<Line<'static>> {
+    let mut legend = subscription_legend(covered, theme);
+    let billed = billed.map(|cost| format!("${cost:.decimals$}"));
+    let covered = covered.map(|cost| format!("{NOT_BILLED_MARK}${cost:.decimals$}"));
+    let amounts: Vec<_> = [billed, covered]
         .into_iter()
         .flatten()
         .map(|text| Span::styled(text, theme.accent))
-        .collect()
+        .collect();
+    let width = amounts.iter().map(Span::width).max().unwrap_or_default();
+    let mut lines = vec![Line::from(totals)];
+    let offset = lines[0].width().max(
+        legend
+            .as_ref()
+            .filter(|_| amounts.len() == 2)
+            .map_or(0, Line::width),
+    ) + COL_GAP;
+    for (index, amount) in amounts.into_iter().enumerate() {
+        let padding = width - amount.width();
+        if index == 0 {
+            let spacing = offset + padding - lines[0].width();
+            lines[0].spans.push(Span::raw(" ".repeat(spacing)));
+            lines[0].spans.push(amount);
+        } else {
+            let mut line = legend.take().unwrap_or_default();
+            line.spans
+                .push(Span::raw(" ".repeat(offset + padding - line.width())));
+            line.spans.push(amount);
+            lines.push(line);
+        }
+    }
+    lines.extend(legend);
+    lines
 }
 
 /// Says what the mark means, once there is a subscription figure to mark.
@@ -1487,6 +1505,7 @@ mod tests {
         cache_creation: 53,
         cost: Some(RECORDED_COST),
         subscription_cost: None,
+        no_cost_estimate: false,
     };
     const BUCKET_HEADERS: &str = "base in      out  cache read  cache write    total   hit    cost";
     const BUCKET_VALUES: &str = " 101       37         211           53      402      58%   0.123";
@@ -1521,6 +1540,20 @@ mod tests {
     const PURPOSE_HEADING: &str = "Per purpose";
     const GOAL_PURPOSE: &str = "goal";
     const CHAT_PURPOSE: &str = "chat";
+    const DECISION_PURPOSE: &str = "decision";
+    const OPENAI_PROVIDER: &str = "openai";
+    const OPENAI_DECISION_MODEL: &str = "openai/gpt-6-luna";
+    const OPENAI_CHAT_MODEL: &str = "openai/gpt-6-astra";
+    const LEGACY_DECISION_MODEL: &str = "decision/gpt-6-luna";
+    const LEGACY_DECISION_USAGE: StoredTokenUsage = StoredTokenUsage {
+        input: 23,
+        output: 19,
+        cache_read: 43,
+        cache_creation: 17,
+        cost: Some(RECORDED_COST),
+        subscription_cost: None,
+        no_cost_estimate: false,
+    };
     const HIDDEN_ROWS: usize = 2;
     const NONE_HIDDEN: &str = "a cap that would hide one row shows it instead";
     const PURPOSES_WHOLE: &str = "purposes are a short fixed list and always show whole";
@@ -2244,6 +2277,130 @@ mod tests {
         assert!(rows[heading + 3].ends_with(RECORDED_TEXT), "{rows:?}");
     }
 
+    #[test_case(false; "new_session")]
+    #[test_case(true; "resumed_session_with_legacy_decisions")]
+    fn decision_usage_groups_by_provider_without_rewriting_historical_models(legacy: bool) {
+        let model = test_model();
+        let ingested_decision = StoredTokenUsage {
+            no_cost_estimate: true,
+            ..ALL_BUCKETS
+        };
+        let mut by_model = HashMap::from([
+            (OPENAI_DECISION_MODEL.to_owned(), ingested_decision),
+            (OPENAI_CHAT_MODEL.to_owned(), ALL_BUCKETS),
+        ]);
+        let decision_usage = if legacy {
+            by_model.insert(LEGACY_DECISION_MODEL.to_owned(), LEGACY_DECISION_USAGE);
+            StoredTokenUsage {
+                input: 124,
+                output: 56,
+                cache_read: 254,
+                cache_creation: 70,
+                cost: Some(2.0 * RECORDED_COST),
+                subscription_cost: None,
+                no_cost_estimate: true,
+            }
+        } else {
+            ingested_decision
+        };
+        let by_purpose = HashMap::from([
+            (CHAT_PURPOSE.to_owned(), ALL_BUCKETS),
+            (DECISION_PURPOSE.to_owned(), decision_usage),
+        ]);
+        let ctx = UsageModalContext {
+            total: &TokenUsage::default(),
+            total_cost: None,
+            subscription_cost: None,
+            by_model: &by_model,
+            by_purpose: &by_purpose,
+            model: &model,
+            fast: false,
+            clock_format: ClockFormat::Hour24,
+            lifetime: None,
+            accounts: &[],
+            warming: None,
+        };
+
+        let models = model_rows(&ctx);
+        assert_eq!(models.len(), if legacy { 3 } else { 2 });
+        for row in &models {
+            assert_eq!(row.usage, by_model[&row.label]);
+            assert_eq!(row.spend.usd, row.usage.cost);
+            assert_eq!(row.spend.billing, Billing::Api);
+        }
+
+        let providers = provider_rows(&models, &model.provider);
+        assert_eq!(providers.len(), if legacy { 2 } else { 1 });
+        let openai = providers
+            .iter()
+            .find(|row| row.label == OPENAI_PROVIDER)
+            .unwrap();
+        assert_eq!(
+            openai.usage,
+            StoredTokenUsage {
+                input: 202,
+                output: 74,
+                cache_read: 422,
+                cache_creation: 106,
+                cost: Some(2.0 * RECORDED_COST),
+                subscription_cost: None,
+                no_cost_estimate: true,
+            }
+        );
+        assert_eq!(openai.spend.usd, Some(2.0 * RECORDED_COST));
+        assert_eq!(openai.spend.billing, Billing::Api);
+        let historical = providers.iter().find(|row| row.label == DECISION_PURPOSE);
+        assert_eq!(
+            historical.map(|row| row.usage),
+            legacy.then_some(LEGACY_DECISION_USAGE)
+        );
+
+        let purposes = purpose_rows(&by_purpose);
+        assert_eq!(purposes.len(), 2);
+        let decision = purposes
+            .iter()
+            .find(|row| row.label == DECISION_PURPOSE)
+            .unwrap();
+        assert_eq!(decision.usage, decision_usage);
+        assert_eq!(decision.spend.usd, decision_usage.cost);
+        assert_eq!(decision.spend.billing, Billing::Api);
+        let chat = purposes
+            .iter()
+            .find(|row| row.label == CHAT_PURPOSE)
+            .unwrap();
+        assert_eq!(chat.usage, ALL_BUCKETS);
+
+        let lines = line_texts(&build_lines(&ctx, None, &crate::theme::current()).0);
+        assert_eq!(
+            lines.iter().any(|line| line.ends_with(PROVIDER_HEADING)),
+            legacy
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().starts_with(OPENAI_DECISION_MODEL))
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().starts_with(LEGACY_DECISION_MODEL)),
+            legacy
+        );
+        let heading = lines
+            .iter()
+            .position(|line| line.ends_with(PURPOSE_HEADING))
+            .unwrap();
+        let decision_line = lines[heading..]
+            .iter()
+            .find(|line| line.split_whitespace().next() == Some(DECISION_PURPOSE))
+            .unwrap();
+        assert!(decision_line.ends_with(if legacy {
+            FOLDED_BUCKET_VALUES
+        } else {
+            BUCKET_VALUES
+        }));
+    }
+
     fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
     }
@@ -2737,12 +2894,9 @@ mod tests {
         assert!(own.contains(FOLDED_RATE), "{own}");
     }
 
-    /// A subscription owes nothing, so its figure stands beside the bill marked
-    /// as not billed rather than folded into it. A few cents billed beside it
-    /// must not hide it either, so both sit on the headline.
     #[test_case(Some(RECORDED_COST), None,                    Some(format!("  ${RECORDED_TEXT}"))                                ; "billed_only")]
     #[test_case(None,                Some(SUBSCRIPTION_COST), Some(format!("  {NOT_BILLED_MARK}${SUBSCRIPTION_TEXT}"))                           ; "covered_only")]
-    #[test_case(Some(RECORDED_COST), Some(SUBSCRIPTION_COST), Some(format!("  ${RECORDED_TEXT}  {NOT_BILLED_MARK}${SUBSCRIPTION_TEXT}"))         ; "both_side_by_side")]
+    #[test_case(Some(RECORDED_COST), Some(SUBSCRIPTION_COST), Some(format!("  ${RECORDED_TEXT}")) ; "both_stacked")]
     #[test_case(Some(RECORDED_COST), Some(0.0),               Some(format!("  ${RECORDED_TEXT}"))                                ; "nothing_covered_is_not_drawn")]
     #[test_case(None,                None,                    None                                                               ; "unpriced")]
     fn the_session_headline_shows_each_payer(
@@ -2766,8 +2920,8 @@ mod tests {
             .or_else(|| totals.find(&format!("  {NOT_BILLED_MARK}")))
             .map(|at| &totals[at..]);
         assert_eq!(
-            drawn.map(str::trim_end),
-            money.as_deref(),
+            drawn.map(str::trim),
+            money.as_deref().map(str::trim),
             "{TOTAL_STAYS_BILLED}"
         );
         assert_eq!(
@@ -2778,7 +2932,7 @@ mod tests {
     }
 
     #[test_case(0.0,               None                                                    ; "billed_only")]
-    #[test_case(SUBSCRIPTION_COST, Some(format!("  ${LIFETIME_RECORDED}  {NOT_BILLED_MARK}${LIFETIME_COVERED}")) ; "both_side_by_side")]
+    #[test_case(SUBSCRIPTION_COST, Some(format!("{NOT_BILLED_MARK}${LIFETIME_COVERED}")) ; "both_stacked")]
     fn the_lifetime_headline_shows_each_payer(covered: f64, both: Option<String>) {
         let texts = lifetime_texts(Some(&LifetimeUsage {
             subscription_cost: covered,
@@ -2789,14 +2943,82 @@ mod tests {
             .find(|t| t.contains(BASE_INPUT_LABEL))
             .unwrap_or_else(|| panic!("no totals row: {texts:?}"));
 
+        assert!(
+            totals
+                .trim_end()
+                .ends_with(&format!("${LIFETIME_RECORDED}")),
+            "{totals}"
+        );
         match both {
-            Some(both) => assert!(totals.trim_end().ends_with(&both), "{totals}"),
+            Some(both) => {
+                let index = texts.iter().position(|text| text == totals).unwrap();
+                assert!(texts[index + 1].trim_end().ends_with(&both));
+            }
             None => assert!(!totals.contains(NOT_BILLED_MARK), "{totals}"),
         }
         assert_eq!(
             texts.iter().any(|t| t.contains(SUBSCRIPTION_LEGEND)),
             covered > 0.0,
             "{texts:?}"
+        );
+    }
+
+    #[test_case(UsageScope::Session, 0.013, 15.352 ; "session_subscription_wider")]
+    #[test_case(UsageScope::Lifetime, 0.013, 15.352 ; "lifetime_subscription_wider")]
+    #[test_case(UsageScope::Session, 153.013, 1.352 ; "session_bill_wider")]
+    #[test_case(UsageScope::Lifetime, 153.013, 1.352 ; "lifetime_bill_wider")]
+    #[test_case(UsageScope::Session, 0.0, 9.9996 ; "session_rounding_carry")]
+    #[test_case(UsageScope::Lifetime, 0.0, 9.9996 ; "lifetime_rounding_carry")]
+    fn mixed_totals_align_decimal_points(scope: UsageScope, billed: f64, covered: f64) {
+        let (rows, decimals) = match scope {
+            UsageScope::Session => (
+                modal_rows_with_subscription(
+                    &TokenUsage::default(),
+                    Some(billed),
+                    Some(covered),
+                    &HashMap::new(),
+                    &test_model(),
+                ),
+                SESSION_DECIMALS,
+            ),
+            UsageScope::Lifetime => (
+                lifetime_texts(Some(&LifetimeUsage {
+                    cost: billed,
+                    subscription_cost: covered,
+                    ..lifetime()
+                })),
+                LIFETIME_DECIMALS,
+            ),
+        };
+        let index = rows
+            .iter()
+            .position(|row| row.contains(BASE_INPUT_LABEL))
+            .unwrap();
+        let top = &rows[index];
+        let bottom = &rows[index + 1];
+        assert!(
+            top.trim_end().ends_with(&format!("${billed:.decimals$}")),
+            "{top}"
+        );
+        assert!(!top.contains(NOT_BILLED_MARK), "{top}");
+        assert!(
+            bottom
+                .trim_end()
+                .ends_with(&format!("{NOT_BILLED_MARK}${covered:.decimals$}")),
+            "{bottom}"
+        );
+        assert!(bottom.contains(SUBSCRIPTION_LEGEND), "{bottom}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains(SUBSCRIPTION_LEGEND))
+                .count(),
+            1
+        );
+        let decimal_column = |row: &str| row.rsplit_once('.').unwrap().0.chars().count();
+        assert_eq!(
+            decimal_column(top),
+            decimal_column(bottom),
+            "{top}\n{bottom}"
         );
     }
 

@@ -28,12 +28,14 @@ use self::child_states::ChildStates;
 pub(crate) use self::child_states::KEPT_CHILDREN;
 pub(crate) use self::queue::{Frame, Frames, Written};
 use self::queue::{Pushed, Queue, Reserved, Shaped, ShapedReplay};
-use self::run_buffer::RunBuffer;
+use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
+use crate::errors::{replay_changed, still_replaying};
 use crate::locked;
 use crate::turn::{CancelSignal, OwedPrompt};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
+const REPLAY_READ_ATTEMPTS: usize = 8;
 const SESSION_UPDATE_METHOD: &str = "session/update";
 pub(crate) const CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
 /// Tells a connection that another one answered a request both were asked:
@@ -217,6 +219,28 @@ struct Member {
     /// The subagents still running this connection was never introduced
     /// to, which it is shown nothing of.
     strangers: HashSet<String>,
+    during_replay: Option<DuringReplay>,
+}
+
+#[derive(Default)]
+struct DuringReplay {
+    owner: Arc<()>,
+    lines: Vec<(Line, bool, Option<String>)>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+impl DuringReplay {
+    fn keep(&mut self, line: &Line, replayed: bool, subagent: Option<&str>) -> bool {
+        if self.overflowed || self.bytes + line.len() > RUN_BUFFER_BYTES {
+            self.overflowed = true;
+            return false;
+        }
+        self.bytes += line.len();
+        self.lines
+            .push((Arc::clone(line), replayed, subagent.map(str::to_owned)));
+        true
+    }
 }
 
 impl Member {
@@ -226,11 +250,27 @@ impl Member {
             asks,
             loaded_through: None,
             strangers: HashSet::new(),
+            during_replay: None,
         }
     }
 
     fn missed(&self, run: u64) -> bool {
         self.loaded_through.is_none_or(|through| run > through)
+    }
+
+    fn finish_replay(&mut self, succeeded: bool) {
+        if let Some(held) = self.during_replay.take() {
+            let lines = held
+                .lines
+                .into_iter()
+                .filter_map(|(line, replayed, subagent)| {
+                    (!succeeded
+                        || (!replayed && subagent.as_deref().is_none_or(|child| self.knows(child))))
+                    .then_some(line)
+                })
+                .collect::<Vec<_>>();
+            self.queue.replay_lines(&lines);
+        }
     }
 
     fn knows(&self, subagent: &str) -> bool {
@@ -289,11 +329,14 @@ struct Unshown<'a> {
 #[derive(Default)]
 struct Audience {
     members: BTreeMap<ConnectionId, Member>,
+    attachments: usize,
+    deferred_expiry: Option<ConnectionId>,
     asks: HashMap<i64, Ask>,
     /// The latest session run an update came from.
     run: Option<u64>,
     /// `None` where no connection attaches later.
     buffer: Option<RunBuffer>,
+    replay_info: bool,
     turn: Option<OpenTurn>,
     /// What the connections were told of the session itself, such as its
     /// name, for those attaching later. `None` where none does.
@@ -409,6 +452,35 @@ impl Audience {
             .collect()
     }
 
+    fn deliver_transcript(
+        &mut self,
+        line: &Line,
+        replayed: bool,
+        subagent: Option<&str>,
+        wanted: impl Fn(ConnectionId, &Member) -> bool,
+    ) -> Vec<ConnectionId> {
+        let shaped = Shaped::live(
+            line,
+            self.members
+                .iter()
+                .filter(|&(&id, member)| wanted(id, member) && member.during_replay.is_none())
+                .map(|(_, member)| &member.queue),
+        );
+        self.members
+            .iter_mut()
+            .filter_map(|(&id, member)| {
+                if !wanted(id, member) {
+                    return None;
+                }
+                let delivered = match member.during_replay.as_mut() {
+                    Some(held) => held.keep(line, replayed, subagent),
+                    None => member.queue.push(&shaped, false) != Pushed::Undeliverable,
+                };
+                (!delivered).then_some(id)
+            })
+            .collect()
+    }
+
     /// Tells each of `unshown`, sent nothing of an update of `sid`, so, once
     /// a turn: the update's own routing is what it could not take, so the
     /// notice names only the session.
@@ -494,7 +566,76 @@ impl ReservedReplay {
 #[derive(Clone)]
 pub(crate) struct Outbound(Arc<Mutex<Audience>>);
 
+/// Pins the bounded run buffer while storage is read without either lock.
+pub(crate) struct ReplayRead {
+    outbound: Outbound,
+    saved: Option<SavedRun>,
+    paused: Vec<ConnectionId>,
+    boundary: Arc<()>,
+}
+
+impl ReplayRead {
+    pub(crate) fn pause(&mut self, connection: &Outbound) {
+        let joining = connection.members();
+        let mut audience = locked(&self.outbound.0);
+        for id in joining.keys() {
+            if let Some(member) = audience.members.get_mut(id) {
+                member.during_replay = Some(DuringReplay {
+                    owner: Arc::clone(&self.boundary),
+                    ..DuringReplay::default()
+                });
+                self.paused.push(*id);
+            }
+        }
+    }
+
+    pub(crate) fn belongs_to(&self, outbound: &Outbound) -> bool {
+        Arc::ptr_eq(&self.outbound.0, &outbound.0)
+    }
+
+    pub(crate) fn read(
+        &self,
+        mut read: impl FnMut() -> Result<Vec<SessionUpdate>, AcpError>,
+    ) -> Result<(Vec<SessionUpdate>, Option<u64>), AcpError> {
+        for _ in 0..REPLAY_READ_ATTEMPTS {
+            let before = self.saved.as_ref().map(SavedRun::snapshot);
+            let updates = read()?;
+            let after = self.saved.as_ref().map(SavedRun::snapshot);
+            if before == after {
+                return Ok((updates, after.and_then(|(_, run)| run)));
+            }
+        }
+        Err(still_replaying())
+    }
+}
+
+impl Drop for ReplayRead {
+    fn drop(&mut self) {
+        let mut audience = locked(&self.outbound.0);
+        for id in &self.paused {
+            if let Some(member) = audience.members.get_mut(id)
+                && member
+                    .during_replay
+                    .as_ref()
+                    .is_some_and(|held| Arc::ptr_eq(&held.owner, &self.boundary))
+            {
+                member.finish_replay(false);
+            }
+        }
+        if self.saved.is_some()
+            && let Some(buffer) = audience.buffer.as_mut()
+        {
+            buffer.readers -= 1;
+            buffer.release_stored();
+        }
+    }
+}
+
 impl Outbound {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     #[cfg(test)]
     pub(crate) fn channel() -> (Self, Receiver<Frame>) {
         let (outbound, frames) = Self::connection(ConnectionId::TEST, usize::MAX, usize::MAX);
@@ -552,6 +693,11 @@ impl Outbound {
     /// Keeps each run's updates until storage holds the run, for connections
     /// that attach meanwhile.
     pub(crate) fn keep_runs(&self, saved: SavedRun) {
+        self.keep_run_output(saved);
+        locked(&self.0).replay_info = true;
+    }
+
+    pub(crate) fn keep_run_output(&self, saved: SavedRun) {
         let audience = Arc::downgrade(&self.0);
         saved.on_saved(move || {
             if let Some(audience) = audience.upgrade()
@@ -621,13 +767,38 @@ impl Outbound {
         locked(&self.0).members.contains_key(&connection)
     }
 
-    /// Whether `opener` opened the session and no other connection ever
-    /// attached to it.
-    pub(crate) fn unclaimed_since(&self, opener: ConnectionId) -> bool {
-        let audience = locked(&self.0);
-        audience.opened_by == Some(opener)
+    /// An admitted load defers expiry until its attachment succeeds or is
+    /// abandoned. The final claim returns that expiry to the dispatcher.
+    pub(crate) fn expire_unclaimed(&self, opener: ConnectionId) -> bool {
+        let mut audience = locked(&self.0);
+        let unclaimed = audience.opened_by == Some(opener)
             && !audience.joined
-            && audience.members.keys().all(|&member| member == opener)
+            && audience.members.keys().all(|&member| member == opener);
+        if unclaimed && audience.attachments > 0 {
+            audience.deferred_expiry = Some(opener);
+            return false;
+        }
+        unclaimed
+    }
+
+    pub(crate) fn claim_attachment(&self) {
+        locked(&self.0).attachments += 1;
+    }
+
+    pub(crate) fn resume_replay(&self, connection: ConnectionId) {
+        if let Some(member) = locked(&self.0).members.get_mut(&connection) {
+            member.finish_replay(false);
+        }
+    }
+
+    pub(crate) fn release_attachment(&self) -> Option<ConnectionId> {
+        let mut audience = locked(&self.0);
+        audience.attachments -= 1;
+        if audience.attachments == 0 {
+            audience.deferred_expiry.take()
+        } else {
+            None
+        }
     }
 
     /// Attaches `connection` without a replay, shown the session's name, the
@@ -651,35 +822,66 @@ impl Outbound {
         unsent
     }
 
-    /// Attaches `connection`: the stored conversation `replay` reads and the
-    /// session's name, then the turn still running, then the updates of the
-    /// runs storage does not hold yet, then the session's subagents as they
-    /// stand, then the questions still open, all ahead of any later update.
-    /// Storage is read under the lock every update takes and, where runs are
-    /// kept, under the one the agent stores a run under, so each run's output
-    /// reaches the connection once: from storage, or as updates.
-    /// One already attached is replayed again, but told of the turn and the
-    /// questions only once, and introduced again to each subagent whose
-    /// question it holds. Names the open requests it could send none, as
-    /// [`admit`] does.
+    pub(crate) fn begin_replay(&self) -> ReplayRead {
+        let mut audience = locked(&self.0);
+        let saved = audience.buffer.as_mut().map(|buffer| {
+            buffer.release_stored();
+            buffer.readers += 1;
+            buffer.saved.clone()
+        });
+        ReplayRead {
+            outbound: self.clone(),
+            saved,
+            paused: Vec::new(),
+            boundary: Arc::new(()),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn attach(
         &self,
         connection: &Outbound,
         sid: &SessionId,
-        replay: impl FnOnce() -> Result<Vec<SessionUpdate>, AcpError>,
+        replay: impl FnMut() -> Result<Vec<SessionUpdate>, AcpError>,
+    ) -> Result<Vec<i64>, AcpError> {
+        let reading = self.begin_replay();
+        let (updates, through) = reading.read(replay)?;
+        self.attach_snapshot(connection, sid, updates, through)
+    }
+
+    /// Attaches `connection`: the stored conversation and the
+    /// session's name, then the turn still running, then the updates of the
+    /// runs storage does not hold yet, then the session's subagents as they
+    /// stand, then the questions still open, all ahead of any later update.
+    /// The caller keeps its `ReplayRead` until attachment, retaining even runs
+    /// saved after the snapshot. Its fence excludes those from `loaded_through`.
+    /// One already attached is replayed again, but told of the turn and the
+    /// questions only once, and introduced again to each subagent whose
+    /// question it holds. Names the open requests it could send none, as
+    /// [`admit`] does.
+    pub(crate) fn attach_snapshot(
+        &self,
+        connection: &Outbound,
+        sid: &SessionId,
+        updates: Vec<SessionUpdate>,
+        loaded_through: Option<u64>,
     ) -> Result<Vec<i64>, AcpError> {
         let joining = connection.members();
         let mut audience = locked(&self.0);
-        let (updates, loaded_through) = match audience.buffer.as_mut() {
-            Some(buffer) => {
-                let saved_run = buffer.saved.clone();
-                let saved = saved_run.lock();
-                let updates = replay()?;
-                buffer.release(*saved);
-                (updates, (*saved).max(buffer.overflowed))
-            }
-            None => (replay()?, None),
-        };
+        if audience
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.overflowed > loaded_through)
+            || joining.keys().any(|id| {
+                audience
+                    .members
+                    .get(id)
+                    .and_then(|member| member.during_replay.as_ref())
+                    .is_some_and(|held| held.overflowed)
+            })
+        {
+            return Err(replay_changed());
+        }
         let stored = replay_lines(sid, updates);
         let kept = audience
             .buffer
@@ -701,6 +903,9 @@ impl Outbound {
             member.loaded_through = loaded_through;
             if attached {
                 audience.reload(id, loaded_through);
+                if let Some(existing) = audience.members.get_mut(&id) {
+                    existing.finish_replay(true);
+                }
             } else {
                 unsent.extend(admit(&mut audience, id, member));
             }
@@ -710,7 +915,7 @@ impl Outbound {
 
     /// Counts a load being admitted, before the conversation it replays is
     /// read, against every connection that is to be sent it, as
-    /// [`Self::attach`] sends it, unless one is already behind on its
+    /// [`Self::attach_snapshot`] sends it, unless one is already behind on its
     /// replays. It counts [`LOAD_ADMITTED_BYTES`], without reading storage.
     pub(crate) fn reserve_load(&self) -> Option<ReservedReplay> {
         locked(&self.0)
@@ -815,7 +1020,7 @@ impl Outbound {
         meta: Option<Meta>,
         except: Option<ConnectionId>,
     ) {
-        self.send_of_run(sid, run, update, meta, |id, member| {
+        self.send_of_run(sid, run, update, meta, None, |id, member| {
             Some(id) != except && run.is_none_or(|run| member.missed(run))
         });
     }
@@ -837,7 +1042,7 @@ impl Outbound {
         };
         let mut audience = locked(&self.0);
         audience.deliver(&line, false, |_, _| true);
-        if audience.buffer.is_some() {
+        if audience.replay_info {
             let mut info = update;
             if info.updated_at.is_undefined()
                 && let Some((_, known)) = audience.info.take()
@@ -854,6 +1059,7 @@ impl Outbound {
         run: Option<u64>,
         update: SessionUpdate,
         meta: Option<Meta>,
+        subagent: Option<&str>,
         wanted: impl Fn(ConnectionId, &Member) -> bool,
     ) {
         let Some(line) = frame(session_notification(sid, update, meta)) else {
@@ -863,7 +1069,8 @@ impl Outbound {
         if let Some(run) = run {
             audience.keep(run, &line);
         }
-        let unshown = audience.deliver(&line, false, wanted);
+        let replayed = run.is_some() && audience.buffer.is_some();
+        let unshown = audience.deliver_transcript(&line, replayed, subagent, wanted);
         audience.tell_unshown(sid, &unshown);
     }
 
@@ -936,7 +1143,8 @@ impl Outbound {
         };
         let mut audience = locked(&self.0);
         let announced = matches!(frame, ChildFrame::Announced);
-        audience.deliver(&line, false, |_, member| {
+        let replayed = audience.buffer.is_some();
+        audience.deliver_transcript(&line, replayed, Some(subagent), |_, member| {
             announced || member.knows(subagent)
         });
         if !matches!(frame, ChildFrame::Progressed) {
@@ -961,7 +1169,9 @@ impl Outbound {
         update: SessionUpdate,
         meta: Option<Meta>,
     ) {
-        self.send_of_run(sid, None, update, meta, |_, member| member.knows(subagent));
+        self.send_of_run(sid, None, update, meta, Some(subagent), |_, member| {
+            member.knows(subagent)
+        });
     }
 
     /// Sends `update`, which changes what the open requests `asks` show, as
@@ -1540,24 +1750,183 @@ mod tests {
         assert_eq!(texts(&frames), [STORED, NEXT]);
     }
 
-    /// A run that outgrows the buffer is left to storage: a connection that
-    /// attaches before storage holds it reads none of it, kept or live, and
-    /// every run after it.
+    #[test]
+    fn runs_saved_after_the_snapshot_stay_until_attachment() {
+        let (_, session, _) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        let first = session.begin_replay();
+        let second = session.begin_replay();
+        let (updates, through) = second.read(|| Ok(vec![chunk(STORED)])).unwrap();
+        session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
+        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        drop(first);
+        let (_, late, frames) = connection(&AskCaps::default());
+        session
+            .attach_snapshot(&late, &sid(), updates, through)
+            .unwrap();
+        drop(second);
+        session.run_update(&sid(), Some(RUN + 1), chunk(NEXT), None, None);
+        assert_eq!(texts(&frames), [STORED, LIVE, NEXT]);
+        assert!(
+            locked(&session.0)
+                .buffer
+                .as_ref()
+                .unwrap()
+                .entries
+                .iter()
+                .all(|entry| entry.run > RUN)
+        );
+    }
+
+    #[test]
+    fn a_paused_replay_keeps_unstored_updates_but_not_control_notifications() {
+        let (connection_id, connection, frames) = connection(&AskCaps::default());
+        let session = connection.session();
+        session.keep_runs(SavedRun::default());
+        let mut reading = session.begin_replay();
+        reading.pause(&connection);
+        session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
+        session.session_update(&sid(), chunk(NEXT));
+        session.notify_ext(CHILD_NOTICE, json!({}));
+        let control: Vec<_> = frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(control.len(), 1);
+        assert_eq!(control[0]["method"], CHILD_NOTICE);
+        let pending = PendingState::default();
+        let request = session
+            .ask(
+                &pending,
+                AskKind::Permission {
+                    request_id: PROMPT_ID.to_owned(),
+                    exact_project_deny: false,
+                    tool_call_id: CALL.to_owned(),
+                },
+                Rendering::Permission,
+                request(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(asked(&frames), [json!(request)]);
+        assert!(matches!(
+            session.answer(&pending, request, connection_id),
+            Answer::First { .. }
+        ));
+        session
+            .attach_snapshot(&connection, &sid(), vec![chunk(STORED)], None)
+            .unwrap();
+        drop(reading);
+        assert_eq!(texts(&frames), [STORED, LIVE, NEXT]);
+    }
+
+    #[test]
+    fn overflow_after_the_snapshot_never_advances_the_loaded_fence() {
+        let (_, session, _) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        let reading = session.begin_replay();
+        let (updates, through) = reading.read(|| Ok(vec![chunk(STORED)])).unwrap();
+        let oversized = "x".repeat(RUN_BUFFER_BYTES);
+        session.run_update(&sid(), Some(RUN), chunk(&oversized), None, None);
+        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        let (_, late, frames) = connection(&AskCaps::default());
+        assert_eq!(
+            session
+                .attach_snapshot(&late, &sid(), updates, through)
+                .unwrap_err(),
+            replay_changed()
+        );
+        assert!(
+            frames.is_empty(),
+            "a stale snapshot missing overflowed runs must be refused"
+        );
+        assert!(!session.attached(late.members().keys().next().copied().unwrap()));
+    }
+
+    #[test]
+    fn a_cancelled_reader_cannot_resume_a_later_replay() {
+        let (id, connection, frames) = connection(&AskCaps::default());
+        let session = connection.session();
+        session.keep_runs(SavedRun::default());
+        let mut first = session.begin_replay();
+        first.pause(&connection);
+        session.resume_replay(id);
+        let mut second = session.begin_replay();
+        second.pause(&connection);
+        session.session_update(&sid(), chunk(LIVE));
+        drop(first);
+        assert!(texts(&frames).is_empty());
+        drop(second);
+        assert_eq!(texts(&frames), [LIVE]);
+    }
+
+    #[test]
+    fn expiry_waits_until_every_pending_attachment_is_released() {
+        let (id, connection, _) = connection(&AskCaps::default());
+        let session = connection.session();
+        session.claim_attachment();
+        session.claim_attachment();
+        assert!(!session.expire_unclaimed(id));
+        assert_eq!(session.release_attachment(), None);
+        assert!(!session.expire_unclaimed(id));
+        assert_eq!(session.release_attachment(), Some(id));
+        assert!(session.expire_unclaimed(id));
+    }
+
+    #[test]
+    fn a_save_racing_the_snapshot_retries_even_for_the_same_run() {
+        let (_, session, _) = opened();
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
+        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        let reading = session.begin_replay();
+        let mut reads = 0;
+        let (updates, through) = reading
+            .read(|| {
+                reads += 1;
+                if reads == 1 {
+                    saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+                    Ok(vec![chunk(LIVE)])
+                } else {
+                    Ok(vec![chunk(STORED)])
+                }
+            })
+            .unwrap();
+        let (_, late, frames) = connection(&AskCaps::default());
+        session
+            .attach_snapshot(&late, &sid(), updates, through)
+            .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(texts(&frames), [STORED]);
+    }
+
+    /// A run that outgrows the buffer must reach storage before a load can
+    /// promise a complete transcript.
     #[test]
     fn a_run_past_the_buffer_cap_is_left_to_storage() {
         let (_, session, _) = opened();
-        session.keep_runs(SavedRun::default());
+        let saved = SavedRun::default();
+        session.keep_runs(saved.clone());
         let large = "x".repeat(RUN_BUFFER_BYTES / OVERFLOWING_CHUNKS);
         for _ in 0..OVERFLOWING_CHUNKS {
             session.run_update(&sid(), Some(RUN), chunk(&large), None, None);
         }
         let (_, late, frames) = connection(&AskCaps::default());
 
-        session.attach(&late, &sid(), || Ok(Vec::new())).unwrap();
+        assert_eq!(
+            session
+                .attach(&late, &sid(), || Ok(Vec::new()))
+                .unwrap_err(),
+            replay_changed()
+        );
+        assert!(frames.is_empty());
+        saved.record(RUN, || Ok::<_, AcpError>(())).unwrap();
+        session
+            .attach(&late, &sid(), || Ok(vec![chunk(STORED)]))
+            .unwrap();
         session.run_update(&sid(), Some(RUN), chunk(LIVE), None, None);
         session.run_update(&sid(), Some(RUN + 1), chunk(NEXT), None, None);
 
-        assert_eq!(texts(&frames), [NEXT]);
+        assert_eq!(texts(&frames), [STORED, NEXT]);
     }
 
     /// Once storage holds a run, the session keeps none of its updates,
@@ -1886,7 +2255,14 @@ mod tests {
         show_working(&session, ChildFrame::Announced, ANNOUNCED);
         let introduced = naming_working(&frames);
 
-        session.attach(&early, &sid(), || Ok(Vec::new())).unwrap();
+        let mut reading = session.begin_replay();
+        reading.pause(&early);
+        session.subagent_update(WORKING, &working_session(), chunk(LIVE), None);
+        let (updates, through) = reading.read(|| Ok(Vec::new())).unwrap();
+        session
+            .attach_snapshot(&early, &sid(), updates, through)
+            .unwrap();
+        drop(reading);
         session.subagent_update(WORKING, &working_session(), chunk(LIVE), None);
         show_working(&session, ChildFrame::Ended, FINISHED);
 

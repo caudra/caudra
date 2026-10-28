@@ -668,6 +668,7 @@ pub(crate) enum StartStep {
     ReadingHistory,
     /// About to launch the agent on the runtime it resolved.
     Launching,
+    RecordedOpen,
 }
 
 /// Runs on the thread of the start, as it reaches a [`StartStep`] of the

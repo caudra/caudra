@@ -310,7 +310,7 @@ impl FollowClient {
         };
         let streaming = self.streaming();
         let observation = match event {
-            AgentEvent::MessageStarted { id } => Observation::Message(*id),
+            AgentEvent::MessageStarted { id, .. } => Observation::Message(*id),
             AgentEvent::TextDelta { text } if streaming => {
                 Observation::Text(head(text, MAX_DELTA_BYTES).to_owned())
             }
@@ -340,6 +340,7 @@ impl FollowClient {
             AgentEvent::CompactionDone { .. } => {
                 return self.observe_prompts(session, history, observed);
             }
+            AgentEvent::SettingsChanged { .. } => return,
             _ => return,
         };
         let (prompts, newest) = if matches!(
@@ -868,6 +869,8 @@ mod tests {
     /// The generation a compaction or a revert carries a fresh session to.
     const COMPACTED: Epoch = Epoch(1);
     const REVERTED: Epoch = Epoch(1);
+    const MODEL: &str = "openai/gpt-6.1-terra";
+    const THINKING: &str = "high";
 
     /// Writes the serve record naming `socket`, as `caudra serve` does.
     fn record(dir: &Path, socket: &Path) -> PathBuf {
@@ -1011,6 +1014,45 @@ mod tests {
         }
     }
 
+    fn message_started(id: CaudraId) -> AgentEvent {
+        AgentEvent::MessageStarted {
+            id,
+            model: MODEL.to_owned(),
+            thinking: Some(THINKING.to_owned()),
+        }
+    }
+
+    #[test]
+    fn model_settings_leave_the_followed_message_and_text_intact() {
+        let (queue, queued) = flume::bounded(QUEUED_EVENTS);
+        let client = FollowClient {
+            queue,
+            shared: Arc::new(Shared::default()),
+        };
+        client.shared.streaming.store(true, Ordering::Release);
+        let session = CaudraId::generate();
+        let message = CaudraId::generate();
+        for event in [
+            message_started(message),
+            AgentEvent::SettingsChanged {
+                model: MODEL.to_owned(),
+                thinking: Some(THINKING.to_owned()),
+            },
+            delta(AFTER),
+        ] {
+            client.observe(session, &event, None, Epoch::default());
+        }
+        assert!(matches!(
+            queued.try_recv().unwrap(),
+            Queued::Observed(_, _, _, Observation::Message(id)) if id == message
+        ));
+        assert!(matches!(
+            queued.try_recv().unwrap(),
+            Queued::Observed(_, _, _, Observation::Text(text)) if text == AFTER
+        ));
+        assert!(queued.is_empty());
+    }
+
     fn compaction_done() -> AgentEvent {
         AgentEvent::CompactionDone {
             rewrite_generation: COMPACTED.0,
@@ -1052,7 +1094,7 @@ mod tests {
         client.began(session, Epoch::default());
         client.observe(
             session,
-            &AgentEvent::MessageStarted { id: message },
+            &message_started(message),
             Some(&mirror),
             Epoch::default(),
         );
@@ -1060,7 +1102,7 @@ mod tests {
         client.began(session, Epoch::default());
         client.observe(
             session,
-            &AgentEvent::MessageStarted { id: message },
+            &message_started(message),
             Some(&mirror),
             Epoch::default(),
         );
@@ -1104,12 +1146,7 @@ mod tests {
         let session = CaudraId::generate();
         let message = CaudraId::generate();
         client.began(session, BEFORE);
-        client.observe(
-            session,
-            &AgentEvent::MessageStarted { id: message },
-            None,
-            BEFORE,
-        );
+        client.observe(session, &message_started(message), None, BEFORE);
         let (epoch, load, event) = loop {
             if let Queued::Observed(id, epoch, load, observation) = worker.queued.recv().unwrap() {
                 break (
@@ -1231,9 +1268,7 @@ mod tests {
         let observer = Arc::clone(&client);
         thread::spawn(move || {
             let began = Instant::now();
-            let message = AgentEvent::MessageStarted {
-                id: CaudraId::generate(),
-            };
+            let message = message_started(CaudraId::generate());
             observer.observe(session, &message, None, Epoch::default());
             let delta = AgentEvent::TextDelta {
                 text: "x".repeat(DELTA_BYTES),
@@ -1274,12 +1309,7 @@ mod tests {
         let (mut first, _) = welcome(&listener);
         until_streaming(&client, true);
         let before = CaudraId::generate();
-        client.observe(
-            session,
-            &AgentEvent::MessageStarted { id: before },
-            None,
-            Epoch::default(),
-        );
+        client.observe(session, &message_started(before), None, Epoch::default());
         client.observe(session, &tool_start(RUNNING_CALL), None, Epoch::default());
         client.observe(session, &tool_start(ENDED_CALL), None, Epoch::default());
         let streamed_before: Vec<TerminalFrame> =
@@ -1303,12 +1333,7 @@ mod tests {
         until_streaming(&client, false);
         let message = CaudraId::generate();
         client.observe(session, &tool_done(ENDED_CALL), None, Epoch::default());
-        client.observe(
-            session,
-            &AgentEvent::MessageStarted { id: message },
-            None,
-            Epoch::default(),
-        );
+        client.observe(session, &message_started(message), None, Epoch::default());
         let restarted = dir.path().join(RESTARTED_SOCKET);
         let listener = UnixListener::bind(&restarted).unwrap();
         record(dir.path(), &restarted);
@@ -1383,7 +1408,7 @@ mod tests {
             (Message::user(QUEUED_TEXT.into()), queued),
         ]);
 
-        let started = |id| AgentEvent::MessageStarted { id };
+        let started = message_started;
         client.observe(session, &started(first), Some(&mirror), Epoch::default());
         client.observe(
             session,
@@ -1438,7 +1463,7 @@ mod tests {
         let (mut history, mirror) =
             history_of(vec![(Message::user(PROMPT_TEXT.into()), cancelled)]);
 
-        let started = |id| AgentEvent::MessageStarted { id };
+        let started = message_started;
         client.observe(session, &started(first), Some(&mirror), Epoch::default());
         history.push_in(
             Message::synthetic(CANCEL_MARKER.into()),
@@ -1627,7 +1652,7 @@ mod tests {
             (calling(ENDED_CALL), CaudraId::generate()),
             (Message::user(PROMPT_TEXT.into()), CaudraId::generate()),
         ]);
-        let started = |id| AgentEvent::MessageStarted { id };
+        let started = message_started;
         client.observe(
             session,
             &started(CaudraId::generate()),
@@ -1696,7 +1721,7 @@ mod tests {
             Message::user(PROMPT_TEXT.into()),
             CaudraId::generate(),
         )]);
-        let started = |id| AgentEvent::MessageStarted { id };
+        let started = message_started;
         client.observe(session, &started(first), Some(&mirror), Epoch::default());
 
         history.truncate(0);
@@ -1738,7 +1763,7 @@ mod tests {
             (calling(ENDED_CALL), CaudraId::generate()),
             (Message::user(PROMPT_TEXT.into()), CaudraId::generate()),
         ]);
-        let started = |id| AgentEvent::MessageStarted { id };
+        let started = message_started;
         compact(&mut history);
 
         client.observe(session, &started(before), Some(&mirror), Epoch::default());
@@ -1781,7 +1806,7 @@ mod tests {
             (calling(ENDED_CALL), CaudraId::generate()),
             (Message::user(PROMPT_TEXT.into()), CaudraId::generate()),
         ]);
-        let started = |id| AgentEvent::MessageStarted { id };
+        let started = message_started;
         client.observe(session, &started(first), Some(&mirror), Epoch::default());
 
         compact(&mut history);
@@ -1820,7 +1845,7 @@ mod tests {
         )]);
         client.observe(
             session,
-            &AgentEvent::MessageStarted { id: message },
+            &message_started(message),
             Some(&mirror),
             Epoch::default(),
         );
@@ -1870,12 +1895,7 @@ mod tests {
         let (mut server, _) = welcome_following(&listener, false);
         until_streaming(&client, true);
         let message = CaudraId::generate();
-        client.observe(
-            session,
-            &AgentEvent::MessageStarted { id: message },
-            None,
-            Epoch::default(),
-        );
+        client.observe(session, &message_started(message), None, Epoch::default());
         let long = "x".repeat(LONG_TEXT_BYTES);
         for part in long.as_bytes().chunks(MAX_DELTA_BYTES) {
             client.observe(
@@ -1909,12 +1929,7 @@ mod tests {
         let (mut server, _) = welcome(&listener);
         until_streaming(&client, true);
         let message = CaudraId::generate();
-        client.observe(
-            session,
-            &AgentEvent::MessageStarted { id: message },
-            None,
-            Epoch::default(),
-        );
+        client.observe(session, &message_started(message), None, Epoch::default());
         let control = CONTROL.repeat(MAX_DELTA_BYTES);
 
         client.observe(session, &delta(&control), None, Epoch::default());
@@ -1960,9 +1975,7 @@ mod tests {
         until_streaming(&client, true);
         client.observe(
             session,
-            &AgentEvent::MessageStarted {
-                id: CaudraId::generate(),
-            },
+            &message_started(CaudraId::generate()),
             None,
             Epoch::default(),
         );

@@ -23,6 +23,7 @@ use crate::id::CaudraId;
 use crate::permission_state::PermissionRuleRecord;
 use crate::thinking::StoredThinking;
 use crate::tool_ledger::{Latency, ToolOutcome};
+use crate::tool_outputs::ToolOutputId;
 use crate::usage_ledger::LedgerPurpose;
 use crate::workspace_binding::StoredWorkspaceBinding;
 use serde::de::DeserializeOwned;
@@ -46,6 +47,8 @@ pub mod sweep;
 #[path = "sessions/types.rs"]
 mod types;
 
+#[cfg(test)]
+pub(crate) use database::MAX_SQLITE_VALUE_BYTES;
 pub(crate) use database::{
     AFTER_SEPARATOR, WriteTiming, compress_payload, decompress_payload, deserialize_json, from_i64,
     from_i64_usize, id_from_row, to_i64,
@@ -53,10 +56,10 @@ pub(crate) use database::{
 pub use database::{
     CheckpointResult, HistoryReadLimits, HistoryReadReport, HistoryRecord,
     HistorySessionReadReport, LedgerEntry, RuntimeRetry, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE,
-    SOURCE_CODE_TOOL_RENAMES, SessionCursor, SessionDatabase, SessionRecreation,
-    SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
-    WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
-    eager_load_limit, persistent_session_titles, set_eager_load_limit,
+    SOURCE_CODE_TOOL_RENAMES, SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry,
+    SessionRecreation, SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport,
+    UsageBucket, WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames,
+    describe_open_sessions, eager_load_limit, persistent_session_titles, set_eager_load_limit,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lease::hold_lease_catalog;
@@ -114,6 +117,24 @@ pub enum SessionError {
     },
     #[error(transparent)]
     Sqlite(#[from] SqliteError),
+    #[error("{operation}: session open cancelled")]
+    SessionOpenCancelled { operation: &'static str },
+    #[error(
+        "{operation}: session database remained busy after {attempts} attempts ({waited:?} waiting): {source}"
+    )]
+    SessionOpenContention {
+        operation: &'static str,
+        attempts: usize,
+        waited: Duration,
+        #[source]
+        source: SqliteError,
+    },
+    #[error("{operation}: SQLite rollback failed; session open retry refused: {source}")]
+    SessionOpenRollback {
+        operation: &'static str,
+        #[source]
+        source: SqliteError,
+    },
     #[error("{operation}: storage operation cancelled")]
     RuntimeCancelled { operation: &'static str },
     #[error("{operation}: storage deadline exceeded")]
@@ -195,8 +216,6 @@ pub enum SessionError {
         logical_bytes: usize,
         maximum: usize,
     },
-    #[error("tool output cleanup failed: {0}")]
-    ToolOutputCleanup(#[source] Box<crate::tool_outputs::ToolOutputError>),
     #[error("a session workspace identity cannot be changed after creation")]
     WorkspaceIdentityImmutable,
     #[error("session workspace identity changed; fork or explicitly rebind the session")]
@@ -231,13 +250,15 @@ pub struct StoredTokenUsage {
     /// What the turns billed, in USD. Prices move (some providers by the hour),
     /// so re-pricing these counters later would be fiction. `None` on unpriced
     /// models, and on entries written before we recorded it until the next load
-    /// settles an estimate into them.
+    /// settles an estimate into them, unless `no_cost_estimate` forbids it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<f64>,
     /// The same figure for turns a subscription covered, kept out of `cost`
     /// because no one is invoiced for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_cost: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_cost_estimate: bool,
 }
 
 /// One tool's calls within a session that ended one way. The session-scoped
@@ -288,6 +309,7 @@ impl std::ops::AddAssign for StoredTokenUsage {
         self.cache_read = self.cache_read.saturating_add(rhs.cache_read);
         add_cost(&mut self.cost, rhs.cost);
         add_cost(&mut self.subscription_cost, rhs.subscription_cost);
+        self.no_cost_estimate = self.no_cost_estimate || rhs.no_cost_estimate;
     }
 }
 
@@ -776,6 +798,16 @@ pub struct Session<M, U, T> {
     /// is not itself the expected version of every existing clone.
     #[serde(skip, default = "new_write_version")]
     write_version: Arc<AtomicI64>,
+    /// What a fork takes of its source's saved outputs. The save that first
+    /// stores the fork copies them in its own transaction.
+    #[serde(skip)]
+    forked_outputs: Option<Arc<ForkedOutputs>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ForkedOutputs {
+    source: CaudraId,
+    ids: Vec<ToolOutputId>,
 }
 
 impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
@@ -807,6 +839,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             rewrites: self.rewrites,
             base_write_version: AtomicI64::new(write_version),
             write_version: Arc::clone(&self.write_version),
+            forked_outputs: self.forked_outputs.clone(),
         }
     }
 }
@@ -939,6 +972,16 @@ impl Default for StoredSubagentTaskSpec {
 }
 
 impl StoredSubagentTaskSpec {
+    /// What the user moved the task to. A field left `None` keeps its own.
+    pub fn retarget(&mut self, model: Option<String>, thinking: Option<StoredThinking>) {
+        if model.is_some() {
+            self.model = model;
+        }
+        if thinking.is_some() {
+            self.thinking = thinking;
+        }
+    }
+
     pub fn generic() -> Self {
         Self {
             kind: StoredSubagentKind::Generic,
@@ -1236,10 +1279,6 @@ fn append_record<R: Serialize>(buf: &mut Vec<u8>, record: &R) -> Result<(), Sess
     Ok(())
 }
 
-pub fn persisted_session_ids(dir: &StateDir) -> Result<Vec<CaudraId>, SessionError> {
-    SessionDatabase::open(dir)?.persisted_session_ids()
-}
-
 impl<M, U, T> Session<M, U, T>
 where
     M: Serialize + DeserializeOwned + TitleSource + Clone + Send,
@@ -1282,6 +1321,7 @@ where
             rewrites: 0,
             base_write_version: AtomicI64::new(-1),
             write_version: new_write_version(),
+            forked_outputs: None,
         }
     }
 
@@ -1489,6 +1529,13 @@ where
         session.set_token_usage(token_usage);
     }
 
+    /// Has the save that first stores this session copy `ids` from `source`'s
+    /// saved outputs in its own transaction, so a fork never exists without
+    /// the outputs its history references.
+    pub fn copy_saved_outputs_from(&mut self, source: CaudraId, ids: Vec<ToolOutputId>) {
+        self.forked_outputs = (!ids.is_empty()).then(|| Arc::new(ForkedOutputs { source, ids }));
+    }
+
     /// A change under an existing id is not expressible as an append, so it
     /// voids the cursors; a new id is a pure append.
     pub fn insert_tool_output(&mut self, id: String, output: T) {
@@ -1686,8 +1733,9 @@ where
         &mut self,
         model: &str,
         purpose: LedgerPurpose,
-        usage: StoredTokenUsage,
+        mut usage: StoredTokenUsage,
     ) {
+        usage.no_cost_estimate |= purpose == LedgerPurpose::Decision;
         *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
         *self
             .usage_by_purpose
@@ -1867,8 +1915,7 @@ mod tests {
         StoredPasteRange, StoredPauseLatch, StoredPauseSource, StoredPeerControls,
         StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
         StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredTurnWindow,
-        StoredUnattendedTurns, generate_title, meta_record, next_epoch, persisted_session_ids,
-        write_full_session,
+        StoredUnattendedTurns, generate_title, meta_record, next_epoch, write_full_session,
     };
     use super::{
         HistorySnapshot, MAX_UNRECORDED_CALLS, PendingConversationRevert, PermissionMode, Session,
@@ -1918,6 +1965,26 @@ mod tests {
 
     const SONNET_COST: f64 = 0.42;
     const HAIKU_COST: f64 = 0.08;
+    const LEGACY_DECISION_MODEL: &str = "decision/gpt-6-luna";
+    const OPENAI_DECISION_MODEL: &str = "openai/gpt-6-luna";
+    const LEGACY_DECISION_USAGE: StoredTokenUsage = StoredTokenUsage {
+        input: 100,
+        output: 20,
+        cache_creation: 5,
+        cache_read: 40,
+        cost: Some(0.25),
+        subscription_cost: None,
+        no_cost_estimate: false,
+    };
+    const RESUMED_DECISION_USAGE: StoredTokenUsage = StoredTokenUsage {
+        input: 30,
+        output: 10,
+        cache_creation: 2,
+        cache_read: 15,
+        cost: Some(0.125),
+        subscription_cost: None,
+        no_cost_estimate: false,
+    };
     const PENDING_DRAFT: &str = "half typed thought";
     /// Two of these already break the byte budget.
     const FAKE_ARCHIVE_BYTES: u64 = ARCHIVE_MAX_BYTES / 2;
@@ -2540,6 +2607,7 @@ mod tests {
                 cache_read: 40,
                 cost: Some(SONNET_COST),
                 subscription_cost: None,
+                no_cost_estimate: false,
             },
         );
         session.add_model_usage(
@@ -2573,6 +2641,165 @@ mod tests {
         assert_eq!(
             loaded.usage_by_purpose()[LedgerPurpose::Goal.storage_name()],
             loaded.usage_by_model()["claude-haiku-4"]
+        );
+    }
+
+    #[test_case(1; "first_resumed_call")]
+    #[test_case(2; "another_call_after_reload")]
+    fn resumed_decision_usage_preserves_legacy_keys_and_combines_purpose(calls: u32) {
+        let (_temp, state_dir) = state_dir();
+        let mut session = TestSession::new("anthropic/claude-sonnet-4", "/project");
+        session
+            .usage_by_model
+            .insert(LEGACY_DECISION_MODEL.to_owned(), LEGACY_DECISION_USAGE);
+        session.usage_by_purpose.insert(
+            LedgerPurpose::Decision.storage_name().to_owned(),
+            LEGACY_DECISION_USAGE,
+        );
+        session.save(&state_dir).unwrap();
+
+        let mut resumed = TestSession::load(session.id, &state_dir).unwrap();
+        assert_eq!(resumed.usage_by_model().len(), 1);
+        assert_eq!(
+            resumed.usage_by_model()[LEGACY_DECISION_MODEL],
+            LEGACY_DECISION_USAGE
+        );
+        assert_eq!(
+            resumed.usage_by_purpose()[LedgerPurpose::Decision.storage_name()],
+            LEGACY_DECISION_USAGE
+        );
+
+        for _ in 0..calls {
+            resumed.add_model_usage(
+                OPENAI_DECISION_MODEL,
+                LedgerPurpose::Decision,
+                RESUMED_DECISION_USAGE,
+            );
+            resumed.save(&state_dir).unwrap();
+            resumed = TestSession::load(session.id, &state_dir).unwrap();
+        }
+
+        assert_eq!(resumed.usage_by_model().len(), 2);
+        assert_eq!(
+            resumed.usage_by_model()[LEGACY_DECISION_MODEL],
+            LEGACY_DECISION_USAGE
+        );
+        assert_eq!(
+            resumed.usage_by_model()[OPENAI_DECISION_MODEL],
+            StoredTokenUsage {
+                input: 30 * calls,
+                output: 10 * calls,
+                cache_creation: 2 * calls,
+                cache_read: 15 * calls,
+                cost: Some(0.125 * f64::from(calls)),
+                subscription_cost: None,
+                no_cost_estimate: true,
+            }
+        );
+        assert_eq!(resumed.usage_by_purpose().len(), 1);
+        assert_eq!(
+            resumed.usage_by_purpose()[LedgerPurpose::Decision.storage_name()],
+            StoredTokenUsage {
+                input: 100 + 30 * calls,
+                output: 20 + 10 * calls,
+                cache_creation: 5 + 2 * calls,
+                cache_read: 40 + 15 * calls,
+                cost: Some(0.25 + 0.125 * f64::from(calls)),
+                subscription_cost: None,
+                no_cost_estimate: true,
+            }
+        );
+    }
+
+    #[test_case("{}", false; "legacy_usage")]
+    #[test_case(r#"{"no_cost_estimate":false}"#, false; "explicit_false")]
+    #[test_case(r#"{"no_cost_estimate":true}"#, true; "protected_usage")]
+    fn usage_cost_estimate_protection_round_trips_without_default_bloat(
+        source: &str,
+        protected: bool,
+    ) {
+        let usage: StoredTokenUsage = serde_json::from_str(source).unwrap();
+        assert_eq!(usage.no_cost_estimate, protected);
+        let serialized = serde_json::to_value(usage).unwrap();
+        assert_eq!(
+            serialized.get("no_cost_estimate").and_then(Value::as_bool),
+            protected.then_some(true)
+        );
+        assert_eq!(
+            serde_json::from_value::<StoredTokenUsage>(serialized).unwrap(),
+            usage
+        );
+    }
+
+    #[test_case(false, false, false; "ordinary_usage")]
+    #[test_case(false, true, true; "incoming_protection")]
+    #[test_case(true, false, true; "existing_protection")]
+    #[test_case(true, true, true; "both_protected")]
+    fn usage_merges_protection_without_losing_known_costs(
+        existing: bool,
+        incoming: bool,
+        expected: bool,
+    ) {
+        let mut total = StoredTokenUsage {
+            no_cost_estimate: existing,
+            subscription_cost: Some(HAIKU_COST),
+            ..usage(100, Some(SONNET_COST))
+        };
+        total += StoredTokenUsage {
+            no_cost_estimate: incoming,
+            ..usage(30, None)
+        };
+        assert_eq!(
+            total,
+            StoredTokenUsage {
+                no_cost_estimate: expected,
+                subscription_cost: Some(HAIKU_COST),
+                ..usage(130, Some(SONNET_COST))
+            }
+        );
+    }
+
+    #[test_case(LedgerPurpose::Chat, false, false; "chat_can_be_estimated")]
+    #[test_case(LedgerPurpose::Chat, true, true; "chat_preserves_explicit_protection")]
+    #[test_case(LedgerPurpose::Decision, false, true; "decisions_disable_estimates")]
+    #[test_case(LedgerPurpose::Decision, true, true; "decisions_keep_protection")]
+    fn unpriced_usage_protection_survives_session_reload(
+        purpose: LedgerPurpose,
+        incoming: bool,
+        protected: bool,
+    ) {
+        let (_temp, state_dir) = state_dir();
+        let mut session = TestSession::new(OPENAI_DECISION_MODEL, "/project");
+        session.add_model_usage(
+            OPENAI_DECISION_MODEL,
+            purpose,
+            StoredTokenUsage {
+                no_cost_estimate: incoming,
+                ..usage(30, None)
+            },
+        );
+        session.save(&state_dir).unwrap();
+        let mut loaded = TestSession::load(session.id, &state_dir).unwrap();
+        let expected = StoredTokenUsage {
+            no_cost_estimate: protected,
+            ..usage(30, None)
+        };
+        assert_eq!(loaded.usage_by_model()[OPENAI_DECISION_MODEL], expected);
+        assert_eq!(loaded.usage_by_purpose()[purpose.storage_name()], expected);
+
+        loaded.add_model_usage(
+            OPENAI_DECISION_MODEL,
+            LedgerPurpose::Chat,
+            usage(10, Some(HAIKU_COST)),
+        );
+        loaded.save(&state_dir).unwrap();
+        let reloaded = TestSession::load(session.id, &state_dir).unwrap();
+        assert_eq!(
+            reloaded.usage_by_model()[OPENAI_DECISION_MODEL],
+            StoredTokenUsage {
+                no_cost_estimate: protected,
+                ..usage(40, Some(HAIKU_COST))
+            }
         );
     }
 
@@ -3170,60 +3397,6 @@ mod tests {
     }
 
     #[test]
-    fn public_delete_succeeds_without_managed_output_directory() {
-        let (_temp, state_dir) = state_dir();
-        let mut session: TestSession = Session::new("m", "/project");
-        session.save(&state_dir).unwrap();
-
-        TestSession::delete(session.id, &state_dir).unwrap();
-
-        assert!(!state_dir.path().join("tool-output").exists());
-    }
-
-    #[test]
-    fn public_delete_retry_cleans_outputs_after_session_is_already_gone() {
-        let (_temp, state_dir) = state_dir();
-        let session_id = CaudraId::generate();
-        let store = ToolOutputStore::new(state_dir.clone());
-        let output = store.put(session_id, "leftover output").unwrap();
-
-        let error = TestSession::delete(session_id, &state_dir).unwrap_err();
-
-        assert!(matches!(
-            error,
-            SessionError::Storage(StorageError::NotFound(_))
-        ));
-        assert!(matches!(
-            store.read(session_id, output.id, 1, 1),
-            Err(ToolOutputError::NotFound { .. })
-        ));
-    }
-
-    #[test]
-    fn public_delete_retry_cleans_outputs_after_database_row_is_gone() {
-        let (_temp, state_dir) = state_dir();
-        let mut session: TestSession = Session::new("m", "/project");
-        session.save(&state_dir).unwrap();
-        SessionDatabase::open(&state_dir)
-            .unwrap()
-            .delete(session.id, None)
-            .unwrap();
-        let store = ToolOutputStore::new(state_dir.clone());
-        let output = store.put(session.id, "leftover output").unwrap();
-
-        let error = TestSession::delete(session.id, &state_dir).unwrap_err();
-
-        assert!(matches!(
-            error,
-            SessionError::Storage(StorageError::NotFound(_))
-        ));
-        assert!(matches!(
-            store.read(session.id, output.id, 1, 1),
-            Err(ToolOutputError::NotFound { .. })
-        ));
-    }
-
-    #[test]
     fn state_dir_session_ids_ignore_jsonl_files() {
         let (_temp, state_dir) = state_dir();
         let sessions_dir = state_dir.ensure_subdir(SESSIONS_DIR).unwrap();
@@ -3232,7 +3405,10 @@ mod tests {
         let stray: TestSession = Session::new("m", "/stray");
         write_legacy_jsonl(&sessions_dir.join(format!("{}.jsonl", stray.id)), &stray);
 
-        let ids = persisted_session_ids(&state_dir).unwrap();
+        let ids = SessionDatabase::open(&state_dir)
+            .unwrap()
+            .persisted_session_ids()
+            .unwrap();
 
         assert_eq!(ids, vec![canonical.id]);
     }

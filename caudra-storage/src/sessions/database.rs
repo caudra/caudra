@@ -78,7 +78,7 @@ use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
 use crate::tool_ledger::{Latency, ToolOutcome};
-use crate::tool_outputs::{TOOL_OUTPUT_DIR, delete_session_outputs};
+use crate::tool_outputs::{copy_saved_outputs, delete_session_outputs};
 use crate::usage_ledger::LedgerPurpose;
 use crate::workflow::{
     SESSION_WORKFLOW_BYTES, WorkflowRunStatus, interrupt_runs, trim_workflow_runs, workflow_totals,
@@ -94,7 +94,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 40;
+const SCHEMA_VERSION: i64 = 43;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -112,6 +112,10 @@ const RECREATE_OPERATION: &str = "session recreate";
 const RUNTIME_CONTENTION_BUDGET: Duration = Duration::from_secs(30);
 const RUNTIME_INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 const RUNTIME_MAX_BACKOFF: Duration = Duration::from_millis(100);
+const SESSION_OPEN_CONNECTION: &str = "opening session database";
+const SESSION_OPEN_READ: &str = "loading session transcript";
+const SESSION_OPEN_MARK: &str = "recording session open";
+const SESSION_OPEN_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_CONNECTION_SETUP: &str = "connection setup";
 const RUNTIME_OWNER_CHECKPOINT: &str = "job owner checkpoint";
 const INITIALIZATION_LOCKED: &str = "session database initialization is locked";
@@ -133,7 +137,7 @@ const MAX_PATH_BYTES: usize = 32 * 1024;
 const MAX_JSON_DEPTH: usize = 64;
 const MAX_IMAGES_PER_ITEM: usize = 16;
 const MAX_DECODED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
-const MAX_SQLITE_VALUE_BYTES: i32 = 40 * 1024 * 1024;
+pub(crate) const MAX_SQLITE_VALUE_BYTES: i32 = 40 * 1024 * 1024;
 /// Ceiling on `logical_bytes` a session may hydrate at. That figure is the sum
 /// of uncompressed payload lengths, so it is a proxy for hydration work rather
 /// than for resident bytes: the rows reach memory compressed and land as typed
@@ -173,12 +177,7 @@ const CHANGE_RECORDS_CLEANUP: &str = "change_records";
 /// Queued before change records. Prune removes the snapshot directories these
 /// named whole, so a pending one is dropped.
 const LEGACY_SNAPSHOT_CLEANUP: &str = "snapshot";
-const ARTIFACT_CLEANUP_KINDS: [&str; 4] = [
-    "tool_output",
-    "archive",
-    CHANGE_RECORDS_CLEANUP,
-    "workflow_scratch",
-];
+const ARTIFACT_CLEANUP_KINDS: [&str; 3] = ["archive", CHANGE_RECORDS_CLEANUP, "workflow_scratch"];
 const NO_CHANGE_STORES: &str =
     "this process cannot reach the change stores; a Caudra session or storage command will";
 /// What a session's file revert relies on, which the transcript tier drops.
@@ -463,6 +462,11 @@ CREATE TABLE session_purpose_usage (
     subscription_cost REAL,
     PRIMARY KEY(session_id, purpose)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+const USAGE_NO_COST_ESTIMATE_COLUMNS: &str = r#"
+ALTER TABLE model_usage ADD COLUMN no_cost_estimate INTEGER NOT NULL DEFAULT 0 CHECK(no_cost_estimate IN (0, 1));
+ALTER TABLE session_purpose_usage ADD COLUMN no_cost_estimate INTEGER NOT NULL DEFAULT 0 CHECK(no_cost_estimate IN (0, 1));
 "#;
 
 /// A per-session usage table, keyed by the column that names its rows, with
@@ -942,6 +946,21 @@ const MIGRATIONS: &[Migration] = &[
         to: 40,
         sql: crate::engine_decisions::SCREENING_COLUMN,
     },
+    Migration {
+        from: 40,
+        to: 41,
+        sql: crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
+    },
+    Migration {
+        from: 41,
+        to: 42,
+        sql: USAGE_NO_COST_ESTIMATE_COLUMNS,
+    },
+    Migration {
+        from: 42,
+        to: 43,
+        sql: crate::shell_runs::HOST_COLUMN,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1220,7 +1239,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1241,7 +1260,9 @@ fn full_schema() -> String {
         crate::learning::TRANSCRIPTS,
         crate::shell_runs::TABLE,
         crate::background::TRANSCRIPTS,
-        crate::engine_decisions::SCREENING_COLUMN
+        crate::engine_decisions::SCREENING_COLUMN,
+        crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
+        crate::shell_runs::HOST_COLUMN
     )
 }
 
@@ -1404,9 +1425,9 @@ pub struct SessionDatabase {
 }
 
 /// What the file itself costs on disk, with none of the surveying `stats`
-/// does. A writer polls this after every commit, and the snapshot and
-/// tool-output trees `stats` walks hold six-figure file counts on a long-lived
-/// state directory, which turns a survey per save into most of a second.
+/// does. A writer polls this after every commit, and the snapshot tree
+/// `stats` walks holds six-figure file counts on a long-lived state
+/// directory, which turns a survey per save into most of a second.
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionFileBytes {
     pub database: u64,
@@ -1439,7 +1460,10 @@ pub struct SessionStorageStats {
     pub automation_bytes: u64,
     pub background_invocation_count: u64,
     pub background_bytes: u64,
-    pub tool_output_file_bytes: u64,
+    /// Saved full tool outputs, with their uncompressed size. The database
+    /// bytes already include what they occupy.
+    pub saved_output_count: u64,
+    pub saved_output_bytes: u64,
     /// What the local change record stores occupy.
     pub snapshot_bytes: u64,
     pub archive_bytes: u64,
@@ -1460,6 +1484,8 @@ pub struct TrimReport {
     pub automation_action_rows: u64,
     pub automation_source_rows: u64,
     pub automation_bytes: u64,
+    pub saved_output_rows: u64,
+    pub saved_output_bytes: u64,
     pub artifact_bytes: u64,
 }
 
@@ -1587,6 +1613,159 @@ impl Drop for WriteTiming {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionOpenEvent {
+    Waiting {
+        operation: &'static str,
+        waited: Duration,
+        budget: Duration,
+    },
+    Recovered,
+    Finished,
+}
+
+pub struct SessionOpenRetry<'a> {
+    id: CaudraId,
+    progress: &'a dyn Fn(SessionOpenEvent),
+    cancelled: &'a dyn Fn() -> bool,
+    waited: Cell<Duration>,
+    attempts: Cell<usize>,
+}
+
+impl<'a> SessionOpenRetry<'a> {
+    pub fn new(
+        id: CaudraId,
+        progress: &'a dyn Fn(SessionOpenEvent),
+        cancelled: &'a dyn Fn() -> bool,
+    ) -> Self {
+        Self {
+            id,
+            progress,
+            cancelled,
+            waited: Cell::new(Duration::ZERO),
+            attempts: Cell::new(0),
+        }
+    }
+
+    fn check(&self, operation: &'static str) -> Result<(), SessionError> {
+        if (self.cancelled)() {
+            return Err(SessionError::SessionOpenCancelled { operation });
+        }
+        Ok(())
+    }
+
+    pub fn run<T>(
+        &self,
+        operation: &'static str,
+        attempt: impl FnMut() -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        self.run_with_clock(operation, attempt, Instant::now, thread::sleep)
+    }
+
+    fn run_with_clock<T>(
+        &self,
+        operation: &'static str,
+        mut attempt: impl FnMut() -> Result<T, SessionError>,
+        now: impl Fn() -> Instant,
+        wait: impl Fn(Duration),
+    ) -> Result<T, SessionError> {
+        let mut backoff = RUNTIME_INITIAL_BACKOFF;
+        let mut next_progress = Duration::ZERO;
+        let mut contended = false;
+        loop {
+            self.check(operation)?;
+            match attempt() {
+                Ok(value) => {
+                    if contended {
+                        tracing::info!(
+                            session_id = %self.id,
+                            operation,
+                            attempts = self.attempts.get(),
+                            waited_ms = self.waited.get().as_millis(),
+                            "session database contention recovered"
+                        );
+                        (self.progress)(SessionOpenEvent::Recovered);
+                    }
+                    return Ok(value);
+                }
+                Err(SessionError::Sqlite(source)) if sqlite_busy(&source) => {
+                    let started = now();
+                    let attempts = self.attempts.get() + 1;
+                    self.attempts.set(attempts);
+                    let waited = self.waited.get();
+                    let remaining = RUNTIME_CONTENTION_BUDGET.saturating_sub(waited);
+                    let extended_code = source.sqlite_error().map(|error| error.extended_code);
+                    if remaining <= backoff {
+                        warn!(
+                            session_id = %self.id,
+                            operation,
+                            attempts,
+                            waited_ms = waited.as_millis(),
+                            primary_code = ffi::SQLITE_BUSY,
+                            extended_code,
+                            "session database remained busy"
+                        );
+                        return Err(SessionError::SessionOpenContention {
+                            operation,
+                            attempts,
+                            waited,
+                            source,
+                        });
+                    }
+                    if !contended || waited >= next_progress {
+                        tracing::debug!(
+                            session_id = %self.id,
+                            operation,
+                            attempts,
+                            waited_ms = waited.as_millis(),
+                            primary_code = ffi::SQLITE_BUSY,
+                            extended_code,
+                            "waiting for session database"
+                        );
+                        (self.progress)(SessionOpenEvent::Waiting {
+                            operation,
+                            waited,
+                            budget: RUNTIME_CONTENTION_BUDGET,
+                        });
+                        next_progress = waited + SESSION_OPEN_PROGRESS_INTERVAL;
+                    }
+                    contended = true;
+                    self.check(operation)?;
+                    let reporting = now().saturating_duration_since(started);
+                    wait(backoff.min(remaining.saturating_sub(reporting)));
+                    self.waited
+                        .set(waited + now().saturating_duration_since(started));
+                    backoff = (backoff * 2).min(RUNTIME_MAX_BACKOFF);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+fn sqlite_busy(error: &SqliteError) -> bool {
+    matches!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy))
+}
+
+enum ConnectionRetry<'a> {
+    Ordinary,
+    Runtime(&'a RuntimeRetry<'a>),
+    Session(&'a SessionOpenRetry<'a>),
+}
+
+impl ConnectionRetry<'_> {
+    fn run<T>(
+        &self,
+        mut attempt: impl FnMut() -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        match self {
+            Self::Ordinary => attempt(),
+            Self::Runtime(retry) => retry.run(RUNTIME_CONNECTION_SETUP, attempt),
+            Self::Session(retry) => retry.run(SESSION_OPEN_CONNECTION, attempt),
+        }
+    }
+}
+
 pub struct RuntimeRetry<'a> {
     started: Instant,
     deadline: Instant,
@@ -1641,9 +1820,7 @@ impl<'a> RuntimeRetry<'a> {
             self.check_at(operation, now())?;
             match attempt() {
                 Ok(value) => return Ok(value),
-                Err(SessionError::Sqlite(source))
-                    if matches!(source.sqlite_error_code(), Some(ErrorCode::DatabaseBusy)) =>
-                {
+                Err(SessionError::Sqlite(source)) if sqlite_busy(&source) => {
                     let attempts = self.retries.get() + 1;
                     self.retries.set(attempts);
                     let current = now();
@@ -1689,14 +1866,55 @@ impl<'a> RuntimeRetry<'a> {
 impl SessionDatabase {
     pub fn open(state_dir: &StateDir) -> Result<Self, SessionError> {
         let mut database = Self::open_state(state_dir)?;
-        database.process_cleanup_jobs()?;
+        database.open_maintenance(false)?;
+        Ok(database)
+    }
+
+    pub fn open_for_session(
+        state_dir: &StateDir,
+        retry: &SessionOpenRetry<'_>,
+    ) -> Result<Self, SessionError> {
+        retry.check(SESSION_OPEN_CONNECTION)?;
+        let migration_lock = shared_state_lock(
+            &state_dir.path().join(SESSIONS_DB_LOCK_FILE),
+            OWNER_FILE_MODE,
+        )?;
+        let connection = open_writable_connection(
+            state_dir,
+            &migration_lock,
+            ConnectionRetry::Session(retry),
+            true,
+        )?;
+        let mut database = Self {
+            connection,
+            state_dir: state_dir.clone(),
+            change_stores: registered_change_stores(),
+            _migration_lock: migration_lock,
+        };
+        database.open_maintenance(true)?;
+        Ok(database)
+    }
+
+    fn open_maintenance(&mut self, defer_busy: bool) -> Result<(), SessionError> {
+        match self.process_cleanup_jobs() {
+            Err(SessionError::Sqlite(source)) if defer_busy && sqlite_busy(&source) => {
+                warn!(%source, "session cleanup deferred while database is busy");
+            }
+            result => {
+                result?;
+            }
+        }
+        let state_dir = &self.state_dir;
+        if let Err(error) = crate::tool_outputs::retire_legacy_outputs(state_dir) {
+            warn!(%error, "legacy tool output removal deferred");
+        }
         // Recovery archives are bounded auxiliary exports. Unsafe or damaged
         // archive paths must never be followed, but they also must not make the
         // canonical database unavailable.
-        if let Err(error) = database.reconcile_pending_archives() {
+        if let Err(error) = self.reconcile_pending_archives() {
             warn!(%error, "session archive reconciliation deferred");
         }
-        Ok(database)
+        Ok(())
     }
 
     /// Opens the repository for `state` table work only. Skips artifact
@@ -1717,7 +1935,8 @@ impl SessionDatabase {
             &state_dir.path().join(SESSIONS_DB_LOCK_FILE),
             OWNER_FILE_MODE,
         )?;
-        let connection = open_writable_connection(state_dir, &migration_lock, None, false)?;
+        let connection =
+            open_writable_connection(state_dir, &migration_lock, ConnectionRetry::Ordinary, false)?;
         Ok(Some(Self {
             connection,
             state_dir: state_dir.clone(),
@@ -1778,7 +1997,12 @@ impl SessionDatabase {
         } else {
             shared_state_lock(&lock_path, OWNER_FILE_MODE)?
         };
-        let connection = open_writable_connection(state_dir, &migration_lock, retry, true)?;
+        let connection = open_writable_connection(
+            state_dir,
+            &migration_lock,
+            retry.map_or(ConnectionRetry::Ordinary, ConnectionRetry::Runtime),
+            true,
+        )?;
         Ok(Self {
             connection,
             state_dir: state_dir.clone(),
@@ -2272,6 +2496,11 @@ impl SessionDatabase {
             [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
+        let (saved_output_count, saved_output_bytes) = self.connection.query_row(
+            "SELECT count(*), coalesce(sum(byte_count), 0) FROM saved_tool_outputs",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
         let state_path = self.state_dir.path();
         Ok(SessionStorageStats {
             database_bytes: files.database,
@@ -2300,7 +2529,8 @@ impl SessionDatabase {
                 "background invocation count",
             )?,
             background_bytes: from_i64(background_bytes, "background bytes")?,
-            tool_output_file_bytes: directory_bytes(&state_path.join(TOOL_OUTPUT_DIR)),
+            saved_output_count: from_i64(saved_output_count, "saved output count")?,
+            saved_output_bytes: from_i64(saved_output_bytes, "saved output bytes")?,
             snapshot_bytes: directory_bytes(&state_path.join(WORKSPACE_CHANGES_DIR)),
             archive_bytes: directory_bytes(
                 &state_path
@@ -2319,6 +2549,15 @@ impl SessionDatabase {
             params![id.as_bytes().as_slice()],
         )?;
         Ok(())
+    }
+
+    pub fn mark_opened_for_session(
+        &self,
+        id: CaudraId,
+        retry: &SessionOpenRetry<'_>,
+    ) -> Result<(), SessionError> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        retry.run(SESSION_OPEN_MARK, || self.mark_opened(id))
     }
 
     pub fn set_pinned(&self, id: CaudraId, pinned: bool) -> Result<(), SessionError> {
@@ -2550,6 +2789,7 @@ impl SessionDatabase {
         )?;
         let workflow = trim_workflow_runs(&transaction, id)?;
         let automation = trim_automations(&transaction, id)?;
+        let (saved_output_rows, saved_output_bytes) = delete_session_outputs(&transaction, id)?;
         let removed_rows = from_i64_usize(rows, "trimmed tool output rows")?;
         let removed_bytes = from_i64_usize(bytes, "trimmed tool output bytes")?;
         let metadata = metadata_without(&root.metadata, [RECORD_COVERAGE_FIELD])?;
@@ -2596,6 +2836,8 @@ impl SessionDatabase {
             automation_action_rows: automation.action_rows,
             automation_source_rows: automation.source_rows,
             automation_bytes: automation.bytes,
+            saved_output_rows,
+            saved_output_bytes,
             artifact_bytes,
         })
     }
@@ -2603,23 +2845,21 @@ impl SessionDatabase {
     /// Bytes under every external artifact directory of one session. Change
     /// records are shared between sessions, so none of them count.
     pub fn artifact_bytes(&self, id: CaudraId) -> u64 {
-        let state_path = self.state_dir.path();
-        let name = id.to_string();
-        let directories: u64 = [
-            state_path.join(TOOL_OUTPUT_DIR).join(&name),
-            state_path
-                .join(super::SESSIONS_DIR)
-                .join(super::ARCHIVE_DIR)
-                .join(&name),
-        ]
-        .iter()
-        .map(|path| directory_bytes(path))
-        .sum();
-        directories + session_scratch_bytes(&self.state_dir, id)
+        let archive = self
+            .state_dir
+            .path()
+            .join(super::SESSIONS_DIR)
+            .join(super::ARCHIVE_DIR)
+            .join(id.to_string());
+        directory_bytes(&archive) + session_scratch_bytes(&self.state_dir, id)
     }
 
     pub(crate) fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    pub(crate) fn state_dir(&self) -> &StateDir {
+        &self.state_dir
     }
 
     pub(crate) fn connection_mut(&mut self) -> &mut Connection {
@@ -3150,6 +3390,47 @@ impl SessionDatabase {
         let loaded = load_on(&transaction, id, eager_load_limit())?;
         transaction.commit()?;
         Ok(loaded)
+    }
+
+    pub fn load_with_cursor_for_session<M, U, T>(
+        &self,
+        id: CaudraId,
+        retry: &SessionOpenRetry<'_>,
+    ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
+    where
+        M: DeserializeOwned + Send,
+        U: DeserializeOwned + Default + Send,
+        T: DeserializeOwned + Send,
+    {
+        self.session_read_transaction(retry, |transaction| {
+            load_on(transaction, id, eager_load_limit())
+        })
+    }
+
+    fn session_read_transaction<T>(
+        &self,
+        retry: &SessionOpenRetry<'_>,
+        mut read: impl FnMut(&Transaction<'_>) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
+        self.connection.busy_timeout(Duration::ZERO)?;
+        retry.run(SESSION_OPEN_READ, || {
+            let transaction = self.connection.unchecked_transaction()?;
+            let result = (|| {
+                let value = read(&transaction)?;
+                retry.check(SESSION_OPEN_READ)?;
+                transaction.commit()?;
+                Ok(value)
+            })();
+            if result.is_err() && !self.connection.is_autocommit() {
+                self.connection
+                    .execute_batch("ROLLBACK")
+                    .map_err(|source| SessionError::SessionOpenRollback {
+                        operation: SESSION_OPEN_READ,
+                        source,
+                    })?;
+            }
+            result
+        })
     }
 
     pub fn list(&self, cwd: &str) -> Result<Vec<SessionSummary>, SessionError> {
@@ -3799,7 +4080,6 @@ impl SessionDatabase {
             return Ok(false);
         }
         let cleanup = match kind {
-            "tool_output" => delete_session_outputs(&self.state_dir, id),
             "archive" => remove_state_directory(
                 &self.state_dir,
                 &[super::SESSIONS_DIR, super::ARCHIVE_DIR],
@@ -3904,6 +4184,9 @@ impl SessionDatabase {
                         return Err(SessionError::AlreadyExists { id: session.id });
                     }
                     Err(error) => return Err(error),
+                }
+                if let Some(forked) = &session.forked_outputs {
+                    copy_saved_outputs(&transaction, forked.source, session.id, &forked.ids)?;
                 }
                 0
             }
@@ -4655,6 +4938,7 @@ where
         rewrites: 0,
         base_write_version: AtomicI64::new(root.write_version),
         write_version,
+        forked_outputs: None,
     };
     let mut cursor = SessionCursor::new(
         &session,
@@ -5053,7 +5337,7 @@ fn validate_existing_database_sidecars(path: &Path) -> Result<(), SessionError> 
 fn open_writable_connection(
     state_dir: &StateDir,
     migration_lock: &File,
-    retry: Option<&RuntimeRetry<'_>>,
+    retry: ConnectionRetry<'_>,
     create: bool,
 ) -> Result<Connection, SessionError> {
     if create {
@@ -5075,23 +5359,15 @@ fn open_writable_connection(
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?)
     };
-    let mut connection = if let Some(retry) = retry {
-        retry.run(RUNTIME_CONNECTION_SETUP, open)?
-    } else {
-        open()?
-    };
-    connection.busy_timeout(if retry.is_some() {
-        Duration::ZERO
-    } else {
+    let mut connection = retry.run(open)?;
+    connection.busy_timeout(if matches!(retry, ConnectionRetry::Ordinary) {
         BUSY_TIMEOUT
+    } else {
+        Duration::ZERO
     })?;
     let read_version =
         || Ok(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?);
-    let version = if let Some(retry) = retry {
-        retry.run(RUNTIME_CONNECTION_SETUP, read_version)?
-    } else {
-        read_version()?
-    };
+    let version = retry.run(read_version)?;
     if !create && version == 0 {
         return Err(SessionError::UnsupportedSchemaVersion {
             found: version,
@@ -5109,7 +5385,7 @@ fn open_writable_connection(
             })?;
     }
     connection.set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_SQLITE_VALUE_BYTES)?;
-    if let Some(retry) = retry {
+    if let ConnectionRetry::Runtime(retry) = &retry {
         retry.run(RUNTIME_CONNECTION_SETUP, || {
             configure_wal_retention(&connection, true)
         })?;
@@ -5121,6 +5397,16 @@ fn open_writable_connection(
             retry.check(RUNTIME_CONNECTION_SETUP)?;
             initialize(&mut connection, state_dir, Some(retry))?;
         }
+    } else if let ConnectionRetry::Session(session_retry) = &retry {
+        retry.run(|| configure_wal_retention(&connection, true))?;
+        if version == SCHEMA_VERSION {
+            retry.run(|| configure_current_schema(&connection))?;
+        } else {
+            session_retry.check(SESSION_OPEN_CONNECTION)?;
+            connection.busy_timeout(BUSY_TIMEOUT)?;
+            initialize(&mut connection, state_dir, None)?;
+            connection.busy_timeout(Duration::ZERO)?;
+        }
     } else {
         configure_wal_retention(&connection, true)?;
         initialize(&mut connection, state_dir, None)?;
@@ -5128,11 +5414,9 @@ fn open_writable_connection(
     if cutover {
         migration_lock.lock_shared().map_err(StorageError::from)?;
     }
-    if let Some(retry) = retry {
-        retry.run(RUNTIME_CONNECTION_SETUP, || configure(&connection))?;
+    retry.run(|| configure(&connection))?;
+    if let ConnectionRetry::Runtime(retry) = retry {
         retry.check(RUNTIME_CONNECTION_SETUP)?;
-    } else {
-        configure(&connection)?;
     }
     Ok(connection)
 }
@@ -5671,6 +5955,9 @@ fn migrate_to_current(
         }
         if step.to == 39 {
             crate::background::move_transcripts(&transaction)?;
+        }
+        if step.to == 41 {
+            crate::tool_outputs::import_legacy_outputs(&transaction, state_dir)?;
         }
         transaction.pragma_update(None, "user_version", step.to)?;
         MIGRATION.report(MigrationEvent::Phase {
@@ -6795,8 +7082,8 @@ fn replace_usage(
     let insert = format!(
         "INSERT INTO {name} (\
              session_id, {key}, input_tokens, output_tokens, cache_creation, cache_read, \
-             cost, subscription_cost\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+             cost, subscription_cost, no_cost_estimate\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
     );
     for (label, usage) in usage {
         transaction.execute(
@@ -6810,6 +7097,7 @@ fn replace_usage(
                 i64::from(usage.cache_read),
                 usage.cost,
                 usage.subscription_cost,
+                usage.no_cost_estimate,
             ],
         )?;
     }
@@ -6825,7 +7113,7 @@ fn query_usage(
     let [input, output, cache_creation, cache_read] = fields;
     let mut statement = connection.prepare(&format!(
         "SELECT {key}, input_tokens, output_tokens, cache_creation, cache_read, cost, \
-                subscription_cost \
+                subscription_cost, no_cost_estimate \
          FROM {name} WHERE session_id = ?1"
     ))?;
     let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
@@ -6840,6 +7128,7 @@ fn query_usage(
                 cache_read: from_i64_u32(row.get(4)?, cache_read)?,
                 cost: row.get(5)?,
                 subscription_cost: row.get(6)?,
+                no_cost_estimate: row.get(7)?,
             },
         );
     }
@@ -7078,7 +7367,7 @@ mod tests {
     #[cfg(unix)]
     use std::process;
     use std::ptr::null_mut;
-    use std::sync::Barrier;
+    use std::sync::{Barrier, mpsc};
 
     use super::*;
     use crate::automation::{
@@ -7098,6 +7387,8 @@ mod tests {
         PermissionMode, RecordCoverage, Session, StoredSubagentOutcome, TitleSource,
     };
     use crate::shell_history::MAX_SHELL_EXECUTIONS;
+    use crate::shell_runs::reading::{Call, encode, read};
+    use crate::shell_runs::{RunOutcome, ShellRun, ShellRuns};
     use crate::state::{WorkspaceTabs, project_scope, read_workspace_tabs, write_workspace_tabs};
     use crate::usage_ledger::BUCKET_SECONDS;
     use crate::workflow::{
@@ -7239,10 +7530,46 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    macro_rules! shell_host_downgrade {
+        () => {
+            "ALTER TABLE shell_runs DROP COLUMN host;"
+        };
+    }
+    const SHELL_HOST_DOWNGRADE: &str = shell_host_downgrade!();
+    const SHELL_HOST_PREVIOUS_SCHEMA: i64 = 42;
+    const SHELL_HOST_COMMAND: &str = "cargo test";
+    const SHELL_HOST_RECORDED_AT: i64 = 100;
+    const SHELL_HOST_ELAPSED_MS: u64 = 500;
+    const SHELL_HOST_PREDICTION: (u8, f64, i64) = (1, 0.75, 600);
+    macro_rules! usage_no_cost_estimate_downgrade {
+        () => {
+            "ALTER TABLE model_usage DROP COLUMN no_cost_estimate; ALTER TABLE session_purpose_usage DROP COLUMN no_cost_estimate;"
+        };
+    }
+    const USAGE_NO_COST_ESTIMATE_DOWNGRADE: &str =
+        concat!(shell_host_downgrade!(), usage_no_cost_estimate_downgrade!());
+    const USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA: i64 = 41;
+    const LEGACY_DECISION_MODEL: &str = "decision/gpt-6-luna";
+    const OPENAI_DECISION_MODEL: &str = "openai/gpt-6-luna";
+    /// Drops what schema 41 added. Every downgrade below 41 runs it first.
+    macro_rules! saved_tool_outputs_downgrade {
+        () => {
+            concat!(
+                shell_host_downgrade!(),
+                usage_no_cost_estimate_downgrade!(),
+                "DROP TABLE saved_tool_outputs;"
+            )
+        };
+    }
+    const SAVED_TOOL_OUTPUTS_DOWNGRADE: &str = saved_tool_outputs_downgrade!();
+    const SAVED_TOOL_OUTPUTS_PREVIOUS_SCHEMA: i64 = 40;
     /// Drops what schema 40 added. Every downgrade below 40 runs it first.
     macro_rules! screening_downgrade {
         () => {
-            "ALTER TABLE engine_decisions DROP COLUMN screening;"
+            concat!(
+                saved_tool_outputs_downgrade!(),
+                "ALTER TABLE engine_decisions DROP COLUMN screening;"
+            )
         };
     }
     const SCREENING_DOWNGRADE: &str = screening_downgrade!();
@@ -7279,6 +7606,7 @@ mod tests {
         cache_read: 400,
         cost: Some(0.25),
         subscription_cost: None,
+        no_cost_estimate: false,
     };
     const ENGINE_DECISIONS_DOWNGRADE: &str =
         "DROP TABLE session_purpose_usage; DROP TABLE engine_decisions;";
@@ -7475,6 +7803,338 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
     fn sqlite_failure(code: c_int) -> SessionError {
         SqliteError::SqliteFailure(SqliteErrorCode::new(code), None).into()
+    }
+
+    #[test_case(ffi::SQLITE_BUSY; "busy")]
+    #[test_case(ffi::SQLITE_BUSY_SNAPSHOT; "snapshot")]
+    #[test_case(ffi::SQLITE_BUSY_RECOVERY; "recovery")]
+    fn session_open_retry_recovers_typed_busy(code: c_int) {
+        let events = RefCell::new(Vec::new());
+        let progress = |event| events.borrow_mut().push(event);
+        let retry = SessionOpenRetry::new(CaudraId::generate(), &progress, &|| false);
+        let started = Instant::now();
+        let clock = Cell::new(started);
+        let recovery = started + RUNTIME_CONTENTION_BUDGET / 2;
+        retry
+            .run_with_clock(
+                SESSION_OPEN_MARK,
+                || {
+                    if clock.get() < recovery {
+                        Err(sqlite_failure(code))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || clock.get(),
+                |wait| clock.set(clock.get() + wait),
+            )
+            .unwrap();
+        assert!(retry.waited.get() > BUSY_TIMEOUT);
+        assert_eq!(
+            events.borrow().first(),
+            Some(&SessionOpenEvent::Waiting {
+                operation: SESSION_OPEN_MARK,
+                waited: Duration::ZERO,
+                budget: RUNTIME_CONTENTION_BUDGET,
+            })
+        );
+        assert_eq!(events.borrow().last(), Some(&SessionOpenEvent::Recovered));
+        assert!(events.borrow().len() < retry.attempts.get());
+    }
+
+    #[test_case(ffi::SQLITE_LOCKED; "locked")]
+    #[test_case(ffi::SQLITE_LOCKED_SHAREDCACHE; "shared_cache")]
+    #[test_case(ffi::SQLITE_IOERR; "io_error")]
+    #[test_case(ffi::SQLITE_CORRUPT; "corrupt")]
+    #[test_case(ffi::SQLITE_READONLY; "read_only")]
+    #[test_case(ffi::SQLITE_CONSTRAINT; "constraint")]
+    fn session_open_retry_rejects_permanent_errors(code: c_int) {
+        let retry = SessionOpenRetry::new(CaudraId::generate(), &|_| unreachable!(), &|| false);
+        let attempts = Cell::new(0);
+        let result: Result<(), _> = retry.run_with_clock(
+            SESSION_OPEN_READ,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(sqlite_failure(code))
+            },
+            Instant::now,
+            |_| unreachable!(),
+        );
+        assert!(matches!(result, Err(SessionError::Sqlite(error))
+            if error.sqlite_error().unwrap().extended_code == code));
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(retry.waited.get(), Duration::ZERO);
+    }
+
+    #[test]
+    fn session_open_retry_budget_is_cumulative_and_excludes_loading() {
+        let events = RefCell::new(Vec::new());
+        let progress = |event| events.borrow_mut().push(event);
+        let retry = SessionOpenRetry::new(CaudraId::generate(), &progress, &|| false);
+        let clock = Cell::new(Instant::now());
+        let recovery = clock.get() + RUNTIME_CONTENTION_BUDGET / 2;
+        retry
+            .run_with_clock(
+                SESSION_OPEN_CONNECTION,
+                || {
+                    if clock.get() < recovery {
+                        Err(sqlite_failure(ffi::SQLITE_BUSY))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || clock.get(),
+                |wait| clock.set(clock.get() + wait),
+            )
+            .unwrap();
+        let setup_wait = retry.waited.get();
+        clock.set(clock.get() + RUNTIME_CONTENTION_BUDGET * 2);
+        retry
+            .run_with_clock(
+                SESSION_OPEN_READ,
+                || {
+                    clock.set(clock.get() + RUNTIME_CONTENTION_BUDGET * 2);
+                    Ok(())
+                },
+                || clock.get(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(retry.waited.get(), setup_wait);
+        let result: Result<(), _> = retry.run_with_clock(
+            SESSION_OPEN_MARK,
+            || Err(sqlite_failure(ffi::SQLITE_BUSY_SNAPSHOT)),
+            || clock.get(),
+            |wait| clock.set(clock.get() + wait),
+        );
+        assert!(matches!(result, Err(SessionError::SessionOpenContention {
+            operation: SESSION_OPEN_MARK, waited, source, ..
+        }) if waited == retry.waited.get()
+            && source.sqlite_error().unwrap().extended_code == ffi::SQLITE_BUSY_SNAPSHOT));
+        assert!(retry.waited.get() > setup_wait);
+        assert!(retry.waited.get() <= RUNTIME_CONTENTION_BUDGET);
+        assert!(RUNTIME_CONTENTION_BUDGET - retry.waited.get() <= RUNTIME_MAX_BACKOFF);
+        assert!(matches!(
+            events.borrow().last(),
+            Some(SessionOpenEvent::Waiting {
+                operation: SESSION_OPEN_MARK,
+                ..
+            })
+        ));
+    }
+
+    #[test_case(true; "before_attempt")]
+    #[test_case(false; "after_busy")]
+    fn session_open_retry_observes_cancellation(initially_cancelled: bool) {
+        let cancelled = Cell::new(initially_cancelled);
+        let is_cancelled = || cancelled.get();
+        let progress = |_| cancelled.set(true);
+        let retry = SessionOpenRetry::new(CaudraId::generate(), &progress, &is_cancelled);
+        let attempts = Cell::new(0);
+        let result: Result<(), _> = retry.run_with_clock(
+            SESSION_OPEN_MARK,
+            || {
+                attempts.set(attempts.get() + 1);
+                Err(sqlite_failure(ffi::SQLITE_BUSY))
+            },
+            Instant::now,
+            |_| unreachable!(),
+        );
+        assert!(matches!(
+            result,
+            Err(SessionError::SessionOpenCancelled {
+                operation: SESSION_OPEN_MARK,
+            })
+        ));
+        assert_eq!(attempts.get(), usize::from(!initially_cancelled));
+    }
+
+    #[test]
+    fn session_open_waits_for_writer_without_reloading_payload_or_cursor() {
+        let (_temp, state) = state_dir();
+        let mut original = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.push_message(TestMessage(ARTIFACT_NAME.into()));
+        let saved = original.save(&session, None).unwrap();
+        original
+            .connection
+            .execute("UPDATE sessions SET last_opened_at = 0", [])
+            .unwrap();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (released_tx, released_rx) = mpsc::channel();
+        thread::scope(|scope| {
+            let writer_state = &state;
+            scope.spawn(move || {
+                let writer = SessionDatabase::open_state(writer_state).unwrap();
+                let transaction =
+                    Transaction::new_unchecked(&writer.connection, TransactionBehavior::Immediate)
+                        .unwrap();
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(RUNTIME_CONTENTION_BUDGET).unwrap();
+                transaction.rollback().unwrap();
+                released_tx.send(()).unwrap();
+            });
+            ready_rx.recv_timeout(RUNTIME_CONTENTION_BUDGET).unwrap();
+            let events = RefCell::new(Vec::new());
+            let loaded = Cell::new(false);
+            let progress = |event| {
+                if matches!(event, SessionOpenEvent::Waiting { .. }) {
+                    assert!(loaded.get());
+                    assert!(matches!(
+                        event,
+                        SessionOpenEvent::Waiting {
+                            operation: SESSION_OPEN_MARK,
+                            ..
+                        }
+                    ));
+                    release_tx.send(()).unwrap();
+                    released_rx.recv_timeout(RUNTIME_CONTENTION_BUDGET).unwrap();
+                }
+                events.borrow_mut().push(event);
+            };
+            let retry = SessionOpenRetry::new(session.id, &progress, &|| false);
+            let database = SessionDatabase::open_for_session(&state, &retry).unwrap();
+            let (restored, cursor): (TestSession, _) = database
+                .load_with_cursor_for_session(session.id, &retry)
+                .unwrap();
+            loaded.set(true);
+            database
+                .mark_opened_for_session(session.id, &retry)
+                .unwrap();
+            assert_eq!(restored.messages(), session.messages());
+            assert_eq!(restored.updated_at, session.updated_at);
+            assert_eq!(cursor.write_version(), saved.write_version());
+            assert!(cursor.shares_lineage(&restored));
+            assert_eq!(events.borrow().len(), 2);
+            assert_eq!(events.borrow().last(), Some(&SessionOpenEvent::Recovered));
+            let opened: i64 = database
+                .connection
+                .query_row("SELECT last_opened_at FROM sessions", [], |row| row.get(0))
+                .unwrap();
+            assert!(opened > 0);
+        });
+    }
+
+    #[test]
+    fn session_open_read_restarts_from_a_fresh_snapshot() {
+        let (_temp, state) = state_dir();
+        let mut writer = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.push_message(TestMessage(ARTIFACT_NAME.into()));
+        writer.save(&session, None).unwrap();
+        let progress = |event| {
+            if matches!(event, SessionOpenEvent::Waiting { .. }) {
+                writer
+                    .connection
+                    .execute(
+                        "UPDATE sessions SET title = ?1, write_version = write_version + 1",
+                        [NEXT_GENERATION],
+                    )
+                    .unwrap();
+            }
+        };
+        let retry = SessionOpenRetry::new(session.id, &progress, &|| false);
+        let database = SessionDatabase::open_for_session(&state, &retry).unwrap();
+        let attempts = Cell::new(0);
+        let (restored, cursor): (TestSession, _) = database
+            .session_read_transaction(&retry, |transaction| {
+                attempts.set(attempts.get() + 1);
+                let loaded = load_on(transaction, session.id, eager_load_limit())?;
+                if attempts.get() == 1 {
+                    Err(sqlite_failure(ffi::SQLITE_BUSY_SNAPSHOT))
+                } else {
+                    Ok(loaded)
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(restored.title, NEXT_GENERATION);
+        assert_eq!(restored.messages(), session.messages());
+        assert_eq!(cursor.write_version(), 1);
+        assert!(cursor.shares_lineage(&restored));
+        assert!(database.connection.is_autocommit());
+    }
+
+    #[test]
+    fn session_open_read_refuses_retry_after_rollback_failure() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(
+            unsafe {
+                ffi::sqlite3_set_authorizer(
+                    database.connection.handle(),
+                    Some(deny_rollback),
+                    null_mut(),
+                )
+            },
+            ffi::SQLITE_OK
+        );
+        let retry = SessionOpenRetry::new(CaudraId::generate(), &|_| unreachable!(), &|| false);
+        let result: Result<(), _> =
+            database.session_read_transaction(&retry, |_| Err(sqlite_failure(ffi::SQLITE_BUSY)));
+        assert!(matches!(
+            result,
+            Err(SessionError::SessionOpenRollback {
+                operation: SESSION_OPEN_READ,
+                ..
+            })
+        ));
+        assert_eq!(retry.attempts.get(), 0);
+        assert_eq!(
+            unsafe { ffi::sqlite3_set_authorizer(database.connection.handle(), None, null_mut()) },
+            ffi::SQLITE_OK
+        );
+        database.connection.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn session_open_cleanup_defers_busy_after_external_effects() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database.delete(session.id, Some(0)).unwrap();
+        database
+            .connection
+            .execute(
+                "DELETE FROM cleanup_jobs WHERE kind != 'workflow_scratch'",
+                [],
+            )
+            .unwrap();
+        let artifact = state
+            .path()
+            .join(WORKFLOW_SCRATCH_DIR)
+            .join(session.id.to_string());
+        fs::create_dir_all(&artifact).unwrap();
+        fs::write(artifact.join(ARTIFACT_NAME), ARTIFACT_NAME).unwrap();
+        let writer = SessionDatabase::open_state(&state).unwrap();
+        let transaction =
+            Transaction::new_unchecked(&writer.connection, TransactionBehavior::Immediate).unwrap();
+        let retry = SessionOpenRetry::new(session.id, &|_| unreachable!(), &|| false);
+        let mut opened = SessionDatabase::open_for_session(&state, &retry).unwrap();
+        assert!(!artifact.exists());
+        assert_eq!(opened.due_cleanup_jobs().unwrap(), 1);
+        assert_eq!(retry.attempts.get(), 0);
+        transaction.rollback().unwrap();
+        assert_eq!(opened.process_cleanup_jobs().unwrap(), 1);
+        assert_eq!(opened.due_cleanup_jobs().unwrap(), 0);
+    }
+
+    #[test]
+    fn session_open_preserves_migration_blockers() {
+        let (_temp, state) = state_dir();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", OWNER_CHECKPOINT_PREVIOUS_SCHEMA)
+            .unwrap();
+        let retry = SessionOpenRetry::new(CaudraId::generate(), &|_| unreachable!(), &|| false);
+        assert!(matches!(
+            SessionDatabase::open_for_session(&state, &retry),
+            Err(SessionError::MigrationBlocked { .. })
+        ));
+        assert_eq!(retry.attempts.get(), 0);
     }
 
     #[test_case(ffi::SQLITE_BUSY; "busy")]
@@ -7885,7 +8545,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let removed = removed_session.id;
         let artifact = state_dir
             .path()
-            .join(TOOL_OUTPUT_DIR)
+            .join(WORKFLOW_SCRATCH_DIR)
             .join(removed.to_string());
         fs::create_dir_all(&artifact).unwrap();
         fs::write(artifact.join(ARTIFACT_NAME), ARTIFACT_NAME).unwrap();
@@ -8657,8 +9317,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    #[test_case(OWNER_CHECKPOINT_PREVIOUS_SCHEMA; "schema_13")]
-    fn owner_checkpoint_migration_preserves_root_history(version: i64) {
+    #[test_case(OWNER_CHECKPOINT_PREVIOUS_SCHEMA, false; "schema_13")]
+    #[test_case(OWNER_CHECKPOINT_PREVIOUS_SCHEMA, true; "session_open_schema_13")]
+    fn owner_checkpoint_migration_preserves_root_history(version: i64, session_open: bool) {
         let (_temp, state) = state_dir();
         let (_fresh_temp, fresh_state) = state_dir();
         let mut database = SessionDatabase::open(&state).unwrap();
@@ -8674,7 +9335,12 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .pragma_update(None, "user_version", version)
             .unwrap();
         drop(database);
-        let database = SessionDatabase::open(&state).unwrap();
+        let retry = SessionOpenRetry::new(session.id, &|_| unreachable!(), &|| false);
+        let database = if session_open {
+            SessionDatabase::open_for_session(&state, &retry).unwrap()
+        } else {
+            SessionDatabase::open(&state).unwrap()
+        };
         let fresh = SessionDatabase::open(&fresh_state).unwrap();
         let backup = Connection::open(
             state
@@ -12115,10 +12781,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(database_file_snapshot(&state_dir), before);
     }
 
-    fn artifact_paths(state_dir: &StateDir, id: CaudraId) -> [PathBuf; 3] {
+    fn artifact_paths(state_dir: &StateDir, id: CaudraId) -> [PathBuf; 2] {
         let name = id.to_string();
         [
-            state_dir.path().join(TOOL_OUTPUT_DIR).join(&name),
             state_dir
                 .path()
                 .join(super::super::SESSIONS_DIR)
@@ -12128,7 +12793,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         ]
     }
 
-    fn seed_artifacts(state_dir: &StateDir, id: CaudraId) -> [PathBuf; 3] {
+    fn seed_artifacts(state_dir: &StateDir, id: CaudraId) -> [PathBuf; 2] {
         let paths = artifact_paths(state_dir, id);
         for path in &paths {
             fs::create_dir_all(path).unwrap();
@@ -12235,7 +12900,15 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(SESSION_PURPOSE_USAGE_TABLE)
             .unwrap();
+        database
+            .connection
+            .execute_batch(USAGE_NO_COST_ESTIMATE_COLUMNS)
+            .unwrap();
         database.save(session, None).unwrap();
+        database
+            .connection
+            .execute_batch(usage_no_cost_estimate_downgrade!())
+            .unwrap();
         database
             .connection
             .execute_batch(PURPOSE_USAGE_DOWNGRADE)
@@ -13145,6 +13818,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(SHELL_RUNS_DOWNGRADE, SHELL_RUNS_PREVIOUS_SCHEMA; "shell_runs_from_thirty_five")]
     #[test_case(BACKGROUND_TRANSCRIPTS_DOWNGRADE, BACKGROUND_TRANSCRIPTS_PREVIOUS_SCHEMA; "background_transcripts_from_thirty_eight")]
     #[test_case(SCREENING_DOWNGRADE, SCREENING_PREVIOUS_SCHEMA; "screening_from_thirty_nine")]
+    #[test_case(SAVED_TOOL_OUTPUTS_DOWNGRADE, SAVED_TOOL_OUTPUTS_PREVIOUS_SCHEMA; "saved_tool_outputs_from_forty")]
+    #[test_case(SHELL_HOST_DOWNGRADE, SHELL_HOST_PREVIOUS_SCHEMA; "shell_host_from_forty_two")]
+    #[test_case(USAGE_NO_COST_ESTIMATE_DOWNGRADE, USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA; "usage_cost_estimates_from_forty_one")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -13158,6 +13834,145 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test_case(0; "completed")]
+    #[test_case(1; "timed_out")]
+    #[test_case(2; "stopped")]
+    fn shell_host_migration_preserves_runs_and_predictions(outcome: i64) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.push_message(TestMessage(ARTIFACT_NAME.into()));
+        let usage = StoredTokenUsage {
+            no_cost_estimate: true,
+            ..PURPOSE_TURN
+        };
+        session.add_model_usage(OPENAI_DECISION_MODEL, LedgerPurpose::Decision, usage);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SHELL_HOST_DOWNGRADE)
+            .unwrap();
+        let reading = read(&Call {
+            command: SHELL_HOST_COMMAND,
+            cwd: Some(CWD),
+            workdir: None,
+            timeout_secs: None,
+        });
+        let encoded = encode(&reading);
+        database.connection.execute(
+            "INSERT INTO shell_runs \
+             (recorded_at, reading, elapsed_ms, outcome, predicted_class, confidence, predicted_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![SHELL_HOST_RECORDED_AT, encoded, SHELL_HOST_ELAPSED_MS as i64,
+                outcome, SHELL_HOST_PREDICTION.0, SHELL_HOST_PREDICTION.1, SHELL_HOST_PREDICTION.2],
+        ).unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SHELL_HOST_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(
+            kept.messages(),
+            session.messages(),
+            "{MIGRATION_KEEPS_TRANSCRIPTS}"
+        );
+        assert_eq!(kept.usage_by_model(), session.usage_by_model());
+        assert_eq!(kept.usage_by_purpose(), session.usage_by_purpose());
+        let stored = migrated
+            .connection
+            .query_row(
+                "SELECT recorded_at, reading, predicted_class, confidence, predicted_ms, host \
+             FROM shell_runs",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        (
+                            row.get::<_, u8>(2)?,
+                            row.get::<_, f64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ),
+                        row.get::<_, Option<String>>(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            (SHELL_HOST_RECORDED_AT, encoded, SHELL_HOST_PREDICTION, None)
+        );
+        let runs = ShellRuns::open(&state).unwrap().newest(2).unwrap();
+        assert_eq!(
+            runs,
+            [ShellRun {
+                reading,
+                host: None,
+                elapsed_ms: SHELL_HOST_ELAPSED_MS,
+                outcome: match outcome {
+                    0 => RunOutcome::Completed,
+                    1 => RunOutcome::TimedOut,
+                    _ => RunOutcome::Stopped,
+                },
+            }]
+        );
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+    }
+
+    #[test_case(LEGACY_DECISION_MODEL, None; "legacy_unpriced_decisions")]
+    #[test_case(LEGACY_DECISION_MODEL, PURPOSE_TURN.cost; "legacy_priced_decisions")]
+    #[test_case(OPENAI_DECISION_MODEL, None; "provider_unpriced_decisions")]
+    #[test_case(OPENAI_DECISION_MODEL, PURPOSE_TURN.cost; "provider_priced_decisions")]
+    fn usage_cost_protection_migration_preserves_existing_values(model: &str, cost: Option<f64>) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.push_message(TestMessage(ARTIFACT_NAME.into()));
+        let usage = StoredTokenUsage {
+            cost,
+            subscription_cost: cost,
+            ..PURPOSE_TURN
+        };
+        session.add_model_usage(model, LedgerPurpose::Decision, usage);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(USAGE_NO_COST_ESTIMATE_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        assert_eq!(
+            kept.messages(),
+            session.messages(),
+            "{MIGRATION_KEEPS_TRANSCRIPTS}"
+        );
+        assert_eq!(
+            kept.usage_by_model(),
+            &HashMap::from([(model.to_owned(), usage)])
+        );
+        assert_eq!(
+            kept.usage_by_purpose(),
+            &HashMap::from([(LedgerPurpose::Decision.storage_name().to_owned(), usage)])
+        );
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
         assert_eq!(
@@ -14093,8 +14908,11 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
+                    .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
+                    .replace(crate::shell_runs::HOST_COLUMN, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -14210,8 +15028,11 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
+                    .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
+                    .replace(crate::shell_runs::HOST_COLUMN, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")

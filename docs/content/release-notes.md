@@ -42,10 +42,58 @@ To install Caudra, follow the [Quick Start](/docs/quick-start/). To update, run 
 
 ### Fixes
 
+- **Loading a running session leaves other sessions responsive.** In `caudra serve` and `caudra acp`, loading a session that is already running no longer holds up other sessions, cancellations, or permission answers while its saved conversation is read.
 - **ACP says when a session's directory is gone.** Opening, loading, resuming, or forking a local session whose working directory does not exist now fails with `the directory <path> does not exist` instead of a message about Workcell tools. The error code stays `-32602`.
 - **`caudra acp` stops without waiting for a session title.** It could take up to 20 seconds to stop while a title was still being written. It now stops at once, and a session stopped before its title arrived keeps no generated title.
 - **Cross-session messaging finds sessions past 32 closed terminals.** Closed terminals no longer fill the peer directory until every send fails with `Peer discovery is partial`. A TUI that does not answer within 2 seconds, such as one suspended with Ctrl-Z, is left out instead of failing every listing and send. See [Cross-session messaging](/docs/messaging/).
 - **Providers are listed in name order.** The provider picker in `/login`, `caudra auth login`, and `caudra auth status` now sorts built-in providers by name, so the order no longer changes between builds.
+
+## Caudra 0.2 Preview 16 {#v0-2-0-preview-16}
+
+[v0.2.0-preview.16 on GitHub](https://github.com/caudra/caudra/releases/tag/v0.2.0-preview.16)
+
+- GPT-6.1 Terra is available in the OpenAI and Copilot model lists.
+- The keybindings list filters as you type after `/`, and shows modifiers as compact symbols.
+- `F2` opens an empty `/btw`, so a side question no longer needs the command typed first.
+- On a terminal at least 30 rows tall, errors and notices get their own footer row, so they no longer push the context and spend meters off a narrow screen.
+- Saved tool outputs move into the session database, compressed, and `caudra -p` runs are saved as sessions you can resume.
+- Switch the model or thinking level of the main agent or of any task while it runs, including a task stuck until a quota resets. The message menu names the model behind each message.
+
+> **Important**
+>
+> Close other Caudra sessions before starting Preview 16. Its first start upgrades the session database for saved tool outputs, decision usage, and optional CPU measurements beside shell runs. Existing shell history is kept, with unavailable measurements left unknown.
+>
+> Updating from Preview 15 saves a copy first at `backups/caudra.db.v40.bak` in the state directory. Older builds cannot open the upgraded database, and `caudra rollback` restores only the previous binary.
+
+### Models
+
+- **GPT-6.1 Terra.** Adds `gpt-6.1-terra` for OpenAI and GitHub Copilot, with vision and configurable reasoning. Existing default models remain unchanged.
+
+### Changes
+
+- **Shell runs record host load.** With shell ETAs enabled, new local shell runs save recent CPU usage, its time-weighted average over up to ten seconds, and host-capacity measurements. Unix hosts also record load average, and Linux records CPU pressure when available. Collection runs in the background without waiting before commands. Short sampling windows keep their actual duration, and older runs keep unknown values. These measurements are collected for evaluating load-aware estimates and do not yet change predictions. Turning off `[agent] shell_eta` stops new collection requests.
+- **Switch models while work runs.** `/model`, `/thinking`, and the footer chips now act on the chat on screen, so a task can move to another model or level on its own, running or finished. In the main chat, a pick made during a turn reaches that turn. The request in flight finishes first, and a request waiting for a retry, a rate limit, or a spent account goes out at once on the new model. The task picker opens the model list for the selected task with `Ctrl+T`, and the spent-account card offers **Use another model…**. A row such as `Model: A → B` or `Thinking: high → low` marks where settings changed, live and after a restore. See [Commands](/docs/commands/#switch-models-while-work-runs).
+- **The message menu names the model.** Under the time and usage, the `⋮` menu shows the model that wrote the message and its thinking level. Replies and tool calls now record both in the session. Messages saved before this release show neither. See [Sessions](/docs/sessions/#message-actions).
+- **Narrower usage totals.** When `/usage` shows both billed and subscription spend, the subscription amount sits below the billed amount, aligned at the decimal point, with its legend on the same row. This applies to session and lifetime totals. A single amount stays on the headline.
+- **Filter the keybindings list.** In the `F1` list, press `/` and type to keep only the keys whose action, key, or section matches every word. `Enter` keeps the filter and `Esc` clears it. The list is wider, every section starts at the same column, and modifiers show as `⌃`, `⇧`, `⌥`, and `⌘`. Typing `ctrl` or `shift` still finds them. See [Keybindings](/docs/keybindings/).
+- **`F2` asks a side question.** Outside a modal, `F2` opens an empty `/btw` that reads the conversation, or the focused task's, when you send. A question you close without sending comes back on the next `F2`. See [Commands](/docs/commands/).
+- **A footer row for messages.** On a terminal at least 30 rows tall, the footer has a third row for errors, retries, notices, `waiting for background work`, and the chips that wait on you, such as `[? 2]` or `[caudra.toml invalid]`. The row stays empty when there is nothing to say, so the composer never moves. A message too long for the row is cut in the middle, and resting the mouse on it shows the whole text. Chips with no room fold into a `[+N]` chip that lists them and opens the first on a click. With two rows or one, messages get only the space left once the meters reach their short form. The account chip now sits beside the spend, and it shortens to its quota before the price gives way. See [Quick start](/docs/quick-start/).
+- **Saved tool outputs live in `caudra.db`.** The full output behind a truncated tool result is stored compressed in the session database rather than as a file under `tool-output/`, which takes about a third of the space. Trimming or deleting a session removes its outputs in the same transaction, and a fork copies them as part of its first save, so a fork that cannot copy one is not saved. Each output is now capped at 32 MiB, down from 100 MiB. The upgrade imports the existing files, skips those it cannot use, such as outputs of deleted or trimmed sessions, and then removes the directory. `/storage` no longer shows a tool output share, and `caudra storage stats` counts saved outputs instead. See [Sessions](/docs/sessions/#managed-tool-outputs).
+- **`caudra -p` runs are saved.** A one-shot print run now saves its session when it ends, so it appears in session lists, its saved tool outputs stay readable, and `caudra --session <ID>` resumes it. See [Headless](/docs/headless/).
+
+### Fixes
+
+- **Shell output scrollbars do not select text.** Clicking or dragging the scrollbar in shell command details now scrolls output without selecting adjacent text.
+- **Shell ETAs respect literal sleeps.** A command such as `sleep 30` now gets its ETA from the requested duration, even without past runs. Consecutive sleeps add up. For a supported chain such as `sleep 30 && make build`, the ETA adds 30 seconds to the model's estimate for `make build` alone. If the remaining work has no reliable numerical estimate, the card shows `at least 30s`. Conditional sleeps and polling loops still use the learned model, and the rule does not change timeouts or background delivery.
+- **Decision usage names its provider.** New decision calls appear under their configured endpoint, such as `openai`, in session and lifetime usage, including when you resume an older session. Their purpose stays `decision`, and an unknown decision price stays unknown rather than borrowing chat rates. Previously recorded usage keeps its old attribution because the original endpoint was not saved with those totals.
+- **Stable colors while patches stream.** Patch previews keep their addition and removal colors without syntax highlighting until the tool finishes, avoiding repeated recoloring as text arrives.
+- **`Scratch` is where temporary files go.** The workbench's `Scratch` folder now lists the temporary directory the agent is told to use, even after `/cd`, in a worktree, or in a session from another project. It used to list that project's own folder, which was often missing. See [Workbench](/docs/workbench/#files-outside-the-project).
+- **Pictures in batches fold and open.** A `view_image` call inside a batch shows its picture, which opening the row used to leave blank. A `view_image` call is now a row in every view, with its picture open under it outside the compact view, and a click on the row folds or opens it like a `file_read`. See [Images](/docs/markdown/#images).
+- **`code` runs in batches answer clicks.** A click on a call row or a printed tree of a `code` run inside a batch now opens and folds it, as it does on the run's own card. It used to highlight the row and change nothing.
+- **Tool cards name empty results.** A search that finds nothing reads `no matches` or `no files` rather than `0 matches in 0 files`, an empty file or folder reads `empty`, and a single result is singular, as in `1 match in 1 file` or `1 entry`.
+- **Opening a large session no longer looks frozen.** Choosing a session from the picker used to leave the closed picker on screen for seconds. It now shows a loading card over the current session, with a spinner, the session's title, the step it is on, and the seconds so far. The card stays up until the transcript is drawn, and recentres if the terminal is resized. Forking a session shows the same card. So does resuming one on startup, after a spinner line while the session is read before the full-screen view starts. A session that opens quickly shows no card. Histories with many tool calls and subagents also restore and draw faster.
+- **Resume waits for a busy database.** Opening a session retries temporary database contention for up to 30 seconds, with a visible waiting status, instead of failing after the old five-second timeout. If the database stays busy, the error names the step that could not finish.
+- **Importing a `code` module no longer stops the agent.** A snippet that imports a module already in scope, as `import history` or `from mcp import decisions`, now runs without the import, and the card lists the repair. An import that still fails, as `from mcp import search`, says to call the module directly rather than to give up on it.
 
 ## Caudra 0.2 Preview 15 {#v0-2-0-preview-15}
 

@@ -29,6 +29,7 @@ use crate::catalog::{MODELS_CHANGED, ModelCatalog};
 use crate::claims::{
     Activity, ClaimedRoot, Claims, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim, asked_activity,
 };
+use crate::dispatch::{Replayed, Replaying};
 use crate::errors::{LINE_TOO_LONG, invalid_request};
 use crate::follow::Following;
 use crate::lifecycle::{
@@ -73,6 +74,12 @@ pub(crate) enum Incoming {
     CommandsChanged(SessionId),
     Authenticated(Box<AuthOutcome>),
     Started(Box<StartOutcome>),
+    Replayed(Box<Replayed>),
+    ReplayReleased {
+        session: SessionId,
+        outbound: Outbound,
+        opener: ConnectionId,
+    },
     Closed(Box<CloseOutcome>),
     /// A closing session did not stop in time, and stops on in the
     /// background until it reports [`Self::Closed`].
@@ -192,6 +199,7 @@ pub(crate) struct Connection {
     /// What reads and writes a host connection, cancelled with it. The stdio
     /// connection's belong to its loop.
     pub(crate) io: Option<Io>,
+    pub(crate) replaying: Option<Replaying>,
 }
 
 pub(crate) struct Io {
@@ -298,6 +306,7 @@ pub(crate) async fn serve_on(
             outbound,
             client: None,
             io: None,
+            replaying: None,
         },
     );
     drop(events);
@@ -658,6 +667,7 @@ impl Server {
         match incoming {
             Incoming::FollowFailed => self.following.forget_failed(),
             Incoming::Started(outcome) => self.settle_start(*outcome),
+            Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
@@ -723,6 +733,17 @@ impl Server {
             }
             Incoming::Authenticated(outcome) => self.settle_authenticate(*outcome),
             Incoming::Started(outcome) => self.settle_start(*outcome),
+            Incoming::Replayed(outcome) => self.settle_replay(*outcome),
+            Incoming::ReplayReleased {
+                session,
+                outbound,
+                opener,
+            } => {
+                if matches!(self.sessions.get(&session), Some(SessionSlot::Active(state)) if state.outbound.same_as(&outbound))
+                {
+                    self.close_unclaimed(session, opener);
+                }
+            }
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Sessions(reply) => self.answer_sessions(&reply),
@@ -774,6 +795,7 @@ impl Server {
                 outbound,
                 client: None,
                 io: Some(Io { reader, writer }),
+                replaying: None,
             },
         );
     }
@@ -935,6 +957,10 @@ impl Server {
             state
                 .outbound
                 .detach(|id| !self.connections.contains_key(&id));
+        } else {
+            state
+                .outbound
+                .keep_run_output(state.handle.saved_run.clone());
         }
         state.announce_commands();
         if let Some(info) = info {
@@ -1082,7 +1108,7 @@ impl Server {
                 false
             }
             Some(SessionSlot::Active(state)) => {
-                !state.busy() && state.outbound.unclaimed_since(opener)
+                state.outbound.expire_unclaimed(opener) && !state.busy()
             }
             _ => false,
         };
@@ -1193,12 +1219,14 @@ mod tests {
     use std::io;
     use std::mem;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
-    use caudra_agent::Envelope;
     use caudra_agent::types::AgentEvent;
+    use caudra_agent::{Envelope, StoredSession};
+    use caudra_providers::Message;
     use caudra_providers::accounts::{Reroute, RerouteReason};
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::{OpenSession, SessionLease};
@@ -1213,20 +1241,22 @@ mod tests {
     use crate::commands::COMPACT_COMMAND;
     use crate::errors::{DATA_DETAILS, SHUTTING_DOWN, START_FAILED, STILL_STOPPING, internal};
     use crate::lifecycle::{
-        CloseOf, CloseOutcome, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, Started,
-        close_session,
+        CloseOf, CloseOutcome, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, StartStep,
+        Started, close_session,
     };
     use crate::outbound::{AskKind, ConnectionId};
     use crate::session::SessionState;
     use crate::test_support::{
         AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, DISCOVERED_SPEC, FRAME_TIMEOUT,
-        GUARD_REFUSED, OFFLINE_SPEC, PROMPT_ID, RefusingGuard, SECOND_PROMPT_ID, SELECTED_SPEC,
-        StopsInto, TestServer, caller, logged, owed, project_dir, state_dir,
+        GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID, RefusingGuard, SECOND_PROMPT_ID,
+        SELECTED_SPEC, StopsInto, TestServer, caller, history_items, logged, owed, project_dir,
+        state_dir,
     };
     use crate::transport::FELL_BEHIND;
     use crate::{AcpRuntimeGuard, locked, methods, translate};
 
     const START_REQUEST_ID: i64 = 3;
+    const REPLAY_RUN: u64 = 1;
     const TITLE: &str = "Rename foo to bar";
     const RESTORED_USED: u32 = 1_200;
     const RESTORED_WINDOW: u32 = 200_000;
@@ -1503,6 +1533,135 @@ mod tests {
 
         assert!(!closed, "{CLOSED_ANOTHER_OPENING}");
         assert!(running(&test, &sid), "{CLOSED_ANOTHER_OPENING}");
+    }
+
+    #[test]
+    fn single_host_reload_fences_a_run_saved_while_its_read_is_paused() {
+        let mut test = TestServer::with_session();
+        assert!(test.server.hosting == Hosting::Single);
+        let sid = test.sid.clone();
+        let id = test.session().handle.session_id.id();
+        let mut stored = StoredSession::new(SELECTED_SPEC, project_dir());
+        stored.id = id;
+        stored.save(&state_dir()).unwrap();
+        let reads = AtomicUsize::new(0);
+        let held = HeldStarts::hold(
+            Arc::get_mut(&mut test.server.params).unwrap(),
+            move |_, step| {
+                step == StartStep::ReadingHistory && reads.fetch_add(1, Ordering::SeqCst) == 0
+            },
+        );
+        let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&sid) else {
+            panic!("active test session")
+        };
+        let (_events, event_rx) = flume::unbounded();
+        let (_runs, run_rx) = flume::unbounded();
+        state.handle.event_rx = event_rx;
+        state.handle.run_rx = run_rx;
+        test.server.activate(
+            &sid,
+            caller(START_REQUEST_ID),
+            Started {
+                state: *state,
+                response: AgentResponse::NewSessionResponse(methods::new_session_response(&sid.0)),
+                initial_cost: None,
+                info: None,
+                updates: Vec::new(),
+            },
+        );
+        test.frames.drain().for_each(drop);
+        load(&mut test, &sid);
+        let reading = held.next();
+        test.session().outbound.run_update(
+            &sid,
+            Some(REPLAY_RUN),
+            translate::user_text(WAITING_TEXT, TITLE),
+            None,
+            None,
+        );
+        test.session()
+            .handle
+            .saved_run
+            .record(REPLAY_RUN, || {
+                stored.replace_messages(history_items(&[Message::user(WAITING_TEXT.to_owned())]));
+                stored.save(&state_dir())
+            })
+            .unwrap();
+        drop(reading);
+        test.settle_next();
+        let carried: Vec<_> = test.frames.drain().map(|frame| frame.message()).collect();
+        assert_eq!(
+            carried
+                .iter()
+                .filter(|frame| frame["params"]["update"]["content"]["text"] == WAITING_TEXT)
+                .count(),
+            1,
+            "{carried:?}"
+        );
+    }
+
+    enum ReloadEnd {
+        Loaded,
+        Failed,
+        Cancelled,
+        Disconnected,
+    }
+
+    #[test_case(ReloadEnd::Loaded ; "attached")]
+    #[test_case(ReloadEnd::Failed ; "failed_read")]
+    #[test_case(ReloadEnd::Cancelled ; "cancelled_request")]
+    #[test_case(ReloadEnd::Disconnected ; "disconnected")]
+    fn a_preload_expiry_waits_for_an_accepted_reload(end: ReloadEnd) {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: CUT_BUDGET };
+        let sid = test.sid.clone();
+        if !matches!(end, ReloadEnd::Failed) {
+            let mut stored = StoredSession::new(SELECTED_SPEC, project_dir());
+            stored.id = test.session().handle.session_id.id();
+            stored.save(&state_dir()).unwrap();
+        }
+        let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
+            step == StartStep::ReadingHistory
+        });
+        let (page, frames) = test.connect();
+        hang_up(&mut test, ConnectionId::TEST);
+        test.server.server.handle_message(page, json!({"jsonrpc":"2.0","id":PROMPT_ID,"method":SESSION_LOAD,"params":{"sessionId":sid,"cwd":project_dir(),"mcpServers":[]}}));
+        let reading = held.next();
+        assert!(
+            !close_unclaimed(&mut test, &sid, ConnectionId::TEST),
+            "accepted replay must claim the preload"
+        );
+        assert!(running(&test, &sid));
+        match end {
+            ReloadEnd::Loaded | ReloadEnd::Failed => {
+                drop(reading);
+                test.settle_next();
+                let answer = frames
+                    .drain()
+                    .map(|frame| frame.message())
+                    .find(|frame| frame["id"] == PROMPT_ID)
+                    .unwrap();
+                assert_eq!(
+                    answer.get("error").is_some(),
+                    matches!(end, ReloadEnd::Failed)
+                );
+                test.settle_next();
+            }
+            ReloadEnd::Cancelled | ReloadEnd::Disconnected => {
+                if matches!(end, ReloadEnd::Cancelled) {
+                    test.server.server.handle_message(page, json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":PROMPT_ID}}));
+                } else {
+                    hang_up(&mut test, page);
+                }
+                test.settle_next();
+                assert!(matches!(
+                    test.server.sessions.get(&sid),
+                    Some(SessionSlot::Closing { .. })
+                ));
+                drop(reading);
+            }
+        }
+        assert_eq!(running(&test, &sid), matches!(end, ReloadEnd::Loaded));
     }
 
     /// A preload whose time is up while it still starts closes once it has

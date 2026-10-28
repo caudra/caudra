@@ -113,7 +113,7 @@ impl HeldStarts {
         );
         params.start_steps = Some(Arc::new(move |id, step| {
             let reached = match step {
-                StartStep::Opening => None,
+                StartStep::Opening | StartStep::RecordedOpen => None,
                 StartStep::SizingStored => Some(&counts.0),
                 StartStep::ReadingHistory => Some(&counts.1),
                 StartStep::Launching => Some(&counts.2),
@@ -483,6 +483,7 @@ impl TestServer {
             outbound: outbound.clone(),
             client: Some(ClientProfile::default()),
             io: None,
+            replaying: None,
         };
         let server = Server {
             connections: HashMap::from([(ConnectionId::TEST, connection)]),
@@ -632,6 +633,7 @@ impl TestServer {
             outbound,
             client: Some(ClientProfile::default()),
             io: None,
+            replaying: None,
         };
         self.server.connections.insert(id, connection);
         (id, frames.queue)

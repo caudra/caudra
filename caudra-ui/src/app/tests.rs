@@ -76,11 +76,12 @@ use caudra_agent::types::{
     QuestionReply, QuestionSource, TodoItem, TodoPriority, TodoStatus,
 };
 use caudra_agent::{
-    BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelToken, DoneReason,
-    EventSender, GoalResult, GoalStatus, GoalVerdict, HistorySnapshot, ImageMediaType,
-    McpConfigErrors, McpPromptInfo, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader,
-    SharedBuf, SubagentActivity, SubagentProgress, TaskProvenance, TextOutput, ToolAccounting,
-    ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+    BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelToken,
+    ConversationControl, DoneReason, EventSender, GoalResult, GoalStatus, GoalVerdict,
+    HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
+    McpServerStatus, McpSnapshot, McpSnapshotReader, SettingsChange, SharedBuf, SubagentActivity,
+    SubagentProgress, TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolOutput,
+    ToolStartEvent, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConfig};
 use caudra_config::sandbox::SandboxName;
@@ -110,10 +111,11 @@ use caudra_storage::permission_patterns::{
 use caudra_storage::plans::PlanFile;
 use caudra_storage::prompt_stash::{PromptStash, StashEntry};
 use caudra_storage::sessions::{
-    PermissionMode, SessionLocation, SessionMeta, StoredActiveGoal, StoredAutomationControls,
-    StoredGoalVerdict, StoredGoalWait, StoredImage, StoredInboundPolicy, StoredMode,
-    StoredPasteRange, StoredPeerControls, StoredPromptAdmission, StoredQueuedDraft,
-    StoredQueuedPrompt, StoredSubagent, StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
+    PermissionMode, SESSIONS_DB_FILE, SessionDatabase, SessionLocation, SessionMeta,
+    StoredActiveGoal, StoredAutomationControls, StoredGoalVerdict, StoredGoalWait, StoredImage,
+    StoredInboundPolicy, StoredMode, StoredPasteRange, StoredPeerControls, StoredPromptAdmission,
+    StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent, StoredSubagentOutcome, StoredTokenUsage,
+    UnrecordedCall,
 };
 use caudra_storage::state::{self as stored_state, SCOPE_GLOBAL, StateKey};
 use caudra_storage::thinking::StoredThinking;
@@ -138,16 +140,20 @@ use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::slice::from_ref;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::{Builder, TempDir};
 use test_case::test_case;
 use unicode_width::UnicodeWidthStr;
 
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const LOAD_BENCH_DB: &str = "CAUDRA_BENCH_DB";
+const LOAD_BENCH_SESSION: &str = "CAUDRA_BENCH_SESSION";
+const LOAD_BENCH_SIZE: (u16, u16) = (120, 34);
 const TODO_MAIN_TEXT: &str = "Review the main implementation";
 const TODO_FIRST_ID: &str = "sticky-todo-research";
 const TODO_FIRST_NAME: &str = "Research task-local state";
@@ -365,6 +371,14 @@ const BACKOFF_SLEPT: &str = "a backgrounded task's countdown has to keep the loo
 /// render.
 const RETRY_COUNTDOWN_PREFIX: &str = "retrying in";
 const COUNTDOWN_DRAWN_FOR_THE_WRONG_CHAT: &str = "the bar draws the backoff of the chat on screen";
+const TASK_RETRY_NOT_NUDGED: &str = "a click on a task's countdown must cut that task's backoff";
+const TASK_PICK_LEAKED: &str = "a pick made in a task must go to the task, not the session";
+const TASK_SWITCH_HELD: &str = "a running task must get the pick at its next request";
+const STOPPED_TASK_NOT_RETARGETED: &str = "a stopped task must keep a pick for its continuation";
+const TASK_FOOTER_STALE: &str = "a task's footer must name what its requests now carry";
+const MAIN_SWITCH_MISROUTED: &str = "only a running main turn on the replaced slot takes a pick";
+const SWITCHED_LEVEL: &str = "high";
+const STOPPED_TASK_PROMPT: &str = "look into it";
 const BAR_CLAIMS_THE_COUNTDOWN: &str = "the bar borrows a countdown to draw, it does not own it";
 const RETRY_CONTROL_MISPLACED: &str = "only the main chat's countdown can be clicked";
 const TASK_THINKING: &str = "xhigh";
@@ -588,6 +602,64 @@ pub(crate) fn tempdir_app() -> (TempDir, StateDir, Arc<StorageWriter>, App) {
     (tmp, dir, writer, app)
 }
 
+#[test]
+#[ignore = "requires CAUDRA_BENCH_DB snapshot and CAUDRA_BENCH_SESSION; copies the database before writing"]
+fn benchmark_stored_session_restore() {
+    let source = std::env::var_os(LOAD_BENCH_DB).expect(LOAD_BENCH_DB);
+    let id = std::env::var(LOAD_BENCH_SESSION)
+        .expect(LOAD_BENCH_SESSION)
+        .parse()
+        .unwrap();
+    let tmp = private_tempdir();
+    fs::copy(source, tmp.path().join(SESSIONS_DB_FILE)).unwrap();
+    let dir = StateDir::from_path(tmp.path().to_owned());
+    let writer = Arc::new(test_writer(dir.clone()));
+    let mut app = build_app(dir.clone(), Arc::clone(&writer));
+    let started = Instant::now();
+    let (mut session, cursor) = SessionDatabase::open(&dir)
+        .unwrap()
+        .load_with_cursor(id)
+        .unwrap();
+    let read_ms = started.elapsed().as_millis();
+    writer.adopt_cursor(cursor);
+    let started = Instant::now();
+    let snapshot = super::permission_editor::attach_session_permissions(
+        &dir,
+        &writer,
+        &mut session,
+        &app.permissions,
+    )
+    .unwrap();
+    app.state.session = Arc::new(session);
+    app.conversation_permissions =
+        super::permission_editor::ConversationPermissions::Published(snapshot);
+    let permissions_ms = started.elapsed().as_millis();
+    let started = Instant::now();
+    app.restore_display();
+    let restore_ms = started.elapsed().as_millis();
+    let mut terminal =
+        Terminal::new(TestBackend::new(LOAD_BENCH_SIZE.0, LOAD_BENCH_SIZE.1)).unwrap();
+    let started = Instant::now();
+    terminal.draw(|frame| app.view(frame)).unwrap();
+    let first_frame_ms = started.elapsed().as_millis();
+    let started = Instant::now();
+    terminal.draw(|frame| app.view(frame)).unwrap();
+    let second_frame_ms = started.elapsed().as_millis();
+    let mut rendered = DefaultHasher::new();
+    buffer_text(terminal.backend().buffer()).hash(&mut rendered);
+    let rendered = rendered.finish();
+    let chats = app.chats.len();
+    eprintln!(
+        "session={id} read_ms={read_ms} permissions_ms={permissions_ms} restore_ms={restore_ms} first_frame_ms={first_frame_ms} second_frame_ms={second_frame_ms} chats={chats} rendered={rendered:x}"
+    );
+    drop(app);
+    Arc::try_unwrap(writer)
+        .ok()
+        .unwrap()
+        .shutdown_checked(WRITER_DRAIN_TIMEOUT)
+        .unwrap();
+}
+
 pub(crate) fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
     Msg::Mouse(MouseEvent {
         kind,
@@ -657,6 +729,7 @@ fn subagent_info_with_tx(
         fast: false,
         answer_tx,
         steer_tx: None,
+        control: None,
     }
 }
 
@@ -2181,6 +2254,7 @@ mod background_runtime {
                     fast: false,
                     answer_tx: None,
                     steer_tx: None,
+                    control: None,
                 }),
                 run_id: fixture.app.run_id,
                 workflow: None,
@@ -3977,6 +4051,8 @@ fn paste_file_path_triggers_image_load() {
 #[test_case(open_docs_modal, IMAGE_PATH_PASTE ; "path_into_docs")]
 #[test_case(open_logs_modal, ""               ; "clipboard_into_logs")]
 #[test_case(open_docs_modal, ""               ; "clipboard_into_docs")]
+#[test_case(open_help_modal, IMAGE_PATH_PASTE ; "path_into_help")]
+#[test_case(open_help_modal, ""               ; "clipboard_into_help")]
 fn an_image_paste_into_a_modal_stays_out_of_the_composer(open: fn(&mut App), text: &str) {
     let mut app = test_app();
     open(&mut app);
@@ -5758,7 +5834,7 @@ const FREE_API_AND_SUBSCRIPTION_ON_BAR: &str = "$0 \u{2248}$0.125";
 const DECISIONS_AND_SUBSCRIPTION_ON_BAR: &str = "$0.01 \u{2248}$0.125";
 const SUBSCRIPTION_IN_USAGE: &str = "\u{2248}$0.125";
 const API_IN_USAGE: &str = "$0.500";
-const DECISIONS_AND_SUBSCRIPTION_IN_USAGE: &str = "$0.010  \u{2248}$0.125";
+const DECISIONS_AND_SUBSCRIPTION_IN_USAGE: &str = "$0.010\n\u{2248}$0.125";
 const SPEND_LOST_ON_RESTART: &str = "reopening a session must keep what it recorded spending";
 const SPEND_NOT_ON_SCREEN: &str = "the restored spend must be drawn where it was before";
 const SPEND_NOT_ADDED_ONCE: &str = "a turn after reopening must add to the restored spend once";
@@ -5884,7 +5960,7 @@ fn restart_keeps_the_recorded_spend(turns: &[Spent], on_bar: &str, in_usage: &st
     );
     let screen = usage_screen(&mut app);
     assert!(
-        screen.contains(in_usage),
+        in_usage.lines().all(|amount| screen.contains(amount)),
         "{SPEND_NOT_ON_SCREEN}: {in_usage}\n{screen}"
     );
 
@@ -6608,7 +6684,7 @@ fn task_composer_executes_an_allowed_command() {
 
 #[test_case("/compact" ; "compact")]
 #[test_case("/continue" ; "resume")]
-#[test_case("/model" ; "model")]
+#[test_case("/model next" ; "model_next")]
 #[test_case("/goal" ; "goal")]
 fn task_composer_blocks_a_main_only_command(command: &str) {
     let (mut app, steer_tx) = focused_task_composer();
@@ -6618,6 +6694,160 @@ fn task_composer_blocks_a_main_only_command(command: &str) {
     assert_eq!(app.status_bar.flash_text(), Some(MAIN_ONLY_CMD_MSG));
     assert!(actions.is_empty(), "{command} must not act on the main run");
     assert!(steer_tx.entries().is_empty(), "{command} must not steer");
+}
+
+/// `/model` and the footer chip on a task open a picker whose choice moves
+/// that task, never the session.
+#[test_case(false ; "command")]
+#[test_case(true ; "footer_chip")]
+fn a_task_model_pick_targets_the_task(from_footer: bool) {
+    let (mut app, _steer_tx) = focused_task_composer();
+    let session_model = app.state.model.spec();
+    if from_footer {
+        click_status(&mut app, StatusBarHitTarget::Model);
+    } else {
+        type_and_submit(&mut app, "/model");
+    }
+    assert!(app.model_picker.is_open());
+
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(
+        matches!(&actions[..], [Action::SwitchTaskModel { task_id, .. }] if task_id == TASK_ID),
+        "{TASK_PICK_LEAKED}"
+    );
+    assert_eq!(app.state.model.spec(), session_model, "{TASK_PICK_LEAKED}");
+}
+
+#[test]
+fn a_level_typed_in_a_running_task_reaches_it() {
+    let (mut app, _steer_tx) = focused_task_composer();
+    let control = ConversationControl::default();
+    app.subagent_controls
+        .insert(TASK_ID.into(), control.clone());
+    let session_level = app.state.thinking.clone();
+
+    type_and_submit(&mut app, &format!("/thinking {SWITCHED_LEVEL}"));
+
+    let change = control.live.take_pending().expect(TASK_SWITCH_HELD);
+    assert_eq!(
+        change.thinking,
+        Some(ThinkingConfig::Effort(SWITCHED_LEVEL.into()))
+    );
+    assert_eq!(app.state.thinking, session_level, "{TASK_PICK_LEAKED}");
+}
+
+#[test]
+fn a_pick_for_a_stopped_task_waits_for_its_continuation() {
+    let mut app = app_with_subagent();
+    finish_subagent(&mut app, TASK_ID, false);
+    app.subagent_history = Some(SubagentHistoryStore::seeded_with_specs(
+        HashMap::from([(
+            TASK_ID.into(),
+            Arc::new(vec![Message::user(STOPPED_TASK_PROMPT.into())]),
+        )]),
+        HashMap::from([(
+            TASK_ID.into(),
+            caudra_storage::sessions::StoredSubagentTaskSpec::default(),
+        )]),
+    ));
+    let mut model = other_model();
+    let provider = caudra_providers::provider::from_model_fallback(
+        &mut model,
+        caudra_providers::Timeouts::default(),
+    );
+
+    app.switch_task(TASK_ID, SettingsChange::model(Arc::from(provider), model));
+
+    let stored = &app.state.session.subagent_task_specs()[TASK_ID];
+    assert_eq!(
+        stored.model.as_deref(),
+        Some(OTHER_MODEL_SPEC),
+        "{STOPPED_TASK_NOT_RETARGETED}"
+    );
+    assert_eq!(app.chats[1].model_id.as_deref(), Some(OTHER_MODEL_SPEC));
+}
+
+#[test]
+fn a_task_footer_follows_the_switch_its_requests_took() {
+    let mut app = priced_subagent_app();
+
+    app.update(subagent_msg(
+        AgentEvent::SettingsChanged {
+            model: OTHER_MODEL_SPEC.into(),
+            thinking: Some(SWITCHED_LEVEL.into()),
+        },
+        TASK_ID,
+        Some(RESEARCH_NAME),
+    ));
+
+    let chat = &app.chats[1];
+    assert_eq!(
+        chat.model_id.as_deref(),
+        Some(OTHER_MODEL_SPEC),
+        "{TASK_FOOTER_STALE}"
+    );
+    assert_eq!(
+        chat.thinking.as_deref(),
+        Some(SWITCHED_LEVEL),
+        "{TASK_FOOTER_STALE}"
+    );
+}
+
+#[test]
+fn a_main_switch_asks_the_runtime_to_adopt_its_slot() {
+    let mut app = test_app();
+    app.status = Status::Streaming;
+    app.run_id = 1;
+
+    let actions = app.update(agent_msg(AgentEvent::SettingsChanged {
+        model: OTHER_MODEL_SPEC.into(),
+        thinking: None,
+    }));
+
+    assert!(matches!(&actions[..], [Action::AdoptLiveSwitch(spec)] if spec == OTHER_MODEL_SPEC));
+}
+
+/// A pick reaches a running main turn only while it runs on the slot the
+/// pick replaces: a Plan job's route keeps its model until the turn ends.
+#[test_case(Status::Streaming, true, true   ; "running_on_the_replaced_slot")]
+#[test_case(Status::Streaming, false, false ; "running_on_another_route")]
+#[test_case(Status::Idle, true, false       ; "idle")]
+fn a_main_model_pick_reaches_only_the_turn_it_replaces(
+    status: Status,
+    on_replaced: bool,
+    forwarded: bool,
+) {
+    let mut app = test_app();
+    let control = ConversationControl::default();
+    app.main_control = Some(control.clone());
+    app.status = status;
+    let mut running = if on_replaced {
+        app.state.model.clone()
+    } else {
+        other_model()
+    };
+    let provider: Arc<dyn caudra_providers::provider::Provider> =
+        Arc::from(caudra_providers::provider::from_model_fallback(
+            &mut running,
+            caudra_providers::Timeouts::default(),
+        ));
+    app.effective_model_slot = Some(Arc::new(ArcSwap::from_pointee(crate::agent::ModelSlot {
+        model: running,
+        provider: Arc::clone(&provider),
+        home: None,
+    })));
+
+    app.forward_main_model(
+        &app.state.model.spec(),
+        SettingsChange::model(provider, other_model()),
+    );
+
+    assert_eq!(
+        control.live.is_pending(),
+        forwarded,
+        "{MAIN_SWITCH_MISROUTED}"
+    );
 }
 
 #[test]
@@ -11241,10 +11471,9 @@ fn priced_subagent_app() -> App {
     app
 }
 
-/// The session's model, reasoning level and goal stay on a task's bar for
-/// reference, but a click on them would move state the task does not own.
+/// The session's mode and goal stay on a task's bar for reference, but a
+/// click on them would move state the task does not own.
 #[test_case(StatusBarHitTarget::Mode  ; "mode")]
-#[test_case(StatusBarHitTarget::Model ; "model")]
 #[test_case(StatusBarHitTarget::Goal  ; "goal")]
 fn session_controls_are_read_only_in_subagent_chat(target: StatusBarHitTarget) {
     let mut app = priced_subagent_app();
@@ -17315,7 +17544,8 @@ fn a_restored_task_names_its_model_on_the_call_that_launched_it(batch: bool) {
 fn fork_copies_only_reachable_managed_outputs_including_nested_subagents() {
     let (_temp, storage, _, mut app) = tempdir_app();
     let source_session_id = app.state.session.id;
-    let store = ToolOutputStore::new(storage);
+    app.state.session_mut().save(&storage).unwrap();
+    let store = ToolOutputStore::new(storage.clone());
     let main_ref = store.put(source_session_id, "main full output").unwrap();
     let subagent_ref = store
         .put(source_session_id, "subagent full output")
@@ -17413,7 +17643,8 @@ fn fork_copies_only_reachable_managed_outputs_including_nested_subagents() {
     session.set_subagent_messages("task-live".into(), subagent.clone());
     session.set_subagent_messages("task-nested".into(), nested_subagent.clone());
 
-    let forked = app.fork_at(DisplaySource::ToolResult(items[2].id)).unwrap();
+    let mut forked = app.fork_at(DisplaySource::ToolResult(items[2].id)).unwrap();
+    forked.session.save(&storage).unwrap();
 
     assert_eq!(forked.session.messages(), &items[..3]);
     assert_eq!(
@@ -17455,6 +17686,7 @@ fn fork_reloads_truncated_task_observation_without_output_retrieval(duplicate: b
     const ACK: &str = "The background task finished.";
     let (_temp, storage, _, mut app) = tempdir_app();
     let source = app.state.session.id;
+    app.state.session_mut().save(&storage).unwrap();
     let store = ToolOutputStore::new(storage.clone());
     let reference = store.put(source, OUTCOME).unwrap();
     let unrelated = store.put(source, UNRELATED).unwrap();
@@ -17635,7 +17867,8 @@ fn a_restored_compacted_session_hands_the_agent_its_todo_list() {
 #[test]
 fn compacted_fork_copies_subagent_artifacts_without_top_level_refs() {
     let (_temp, storage, _, mut app) = tempdir_app();
-    let store = ToolOutputStore::new(storage);
+    app.state.session_mut().save(&storage).unwrap();
+    let store = ToolOutputStore::new(storage.clone());
     let output_ref = store
         .put(app.state.session.id, "nested full output")
         .unwrap();
@@ -17665,9 +17898,10 @@ fn compacted_fork_copies_subagent_artifacts_without_top_level_refs() {
     session.replace_messages(items.clone());
     session.set_subagent_messages("old-task".into(), subagent.clone());
 
-    let forked = app
+    let mut forked = app
         .fork_at(DisplaySource::AssistantText(items[1].id))
         .unwrap();
+    forked.session.save(&storage).unwrap();
 
     assert_eq!(
         forked.session.subagent_messages()["old-task"].as_ref(),
@@ -17683,12 +17917,13 @@ fn compacted_fork_copies_subagent_artifacts_without_top_level_refs() {
 }
 
 #[test]
-fn fork_fails_when_referenced_managed_output_is_missing() {
+fn fork_save_fails_when_referenced_managed_output_is_missing() {
     let (_temp, storage, _, mut app) = tempdir_app();
     let source_session_id = app.state.session.id;
-    let store = ToolOutputStore::new(storage);
+    app.state.session_mut().save(&storage).unwrap();
+    let store = ToolOutputStore::new(storage.clone());
     let missing_ref = store.put(source_session_id, "missing full output").unwrap();
-    store.delete_session(source_session_id).unwrap();
+    store.delete(source_session_id, &missing_ref.id).unwrap();
     let items = crate::history_items(&[
         Message::user("inspect".into()),
         Message {
@@ -17713,13 +17948,12 @@ fn fork_fails_when_referenced_managed_output_is_missing() {
     ]);
     app.state.session_mut().replace_messages(items.clone());
 
-    let Err(error) = app.fork_at(DisplaySource::ToolResult(items[2].id)) else {
-        panic!("fork unexpectedly succeeded with a missing managed output");
-    };
+    let mut forked = app.fork_at(DisplaySource::ToolResult(items[2].id)).unwrap();
+    let error = forked.session.save(&storage).unwrap_err().to_string();
 
-    assert!(error.contains("Failed to copy managed tool outputs for fork"));
     assert!(error.contains(&missing_ref.id.to_string()));
     assert!(error.contains(&source_session_id.to_string()));
+    assert!(AppSession::load(forked.session.id, &storage).is_err());
 }
 
 #[test_case("/sessions move", false, None; "move_picker")]
@@ -17755,6 +17989,7 @@ fn session_picker_relocation_keys_request_runtime_preflight(bind: Bind, bulk: bo
     ));
     assert!(!app.session_picker.is_open());
     assert!(!app.session_relocation_picker.is_open());
+    assert!(!app.stream_modal.is_open(), "the picker keeps its F2");
 }
 
 fn open_relocation_picker(app: &mut App) {
@@ -18456,37 +18691,36 @@ fn retry_preserves_partial_output_only_after_injected_settlement(
     }
 }
 
-/// The countdown is a control, not just a label: clicking it asks the agent to
-/// stop waiting, and the chip goes away so the click visibly landed.
+/// The countdown is a control, not just a label: clicking it asks the chat on
+/// screen to stop waiting, and the chip goes away so the click visibly landed.
+/// A task's countdown cuts that task's backoff and leaves the main one alone.
 #[test]
-fn clicking_the_retry_countdown_only_nudges_the_main_chat() {
+fn clicking_the_retry_countdown_nudges_the_chat_on_screen() {
     let mut app = app_with_retrying_subagent();
     let (cmd_tx, cmd_rx) = flume::unbounded();
     app.cmd_tx = Some(cmd_tx);
+    let control = caudra_agent::ConversationControl::default();
+    app.subagent_controls
+        .insert(TASK_ID.into(), control.clone());
     app.update(agent_msg(retry_event()));
     let main_deadline = app.chats[0].retry().unwrap().deadline;
-    let task_deadline = app.chats[1].retry().unwrap().deadline;
-    let hit = status_hit(&mut app, StatusBarHitTarget::Retry);
 
     app.active_chat = 1;
-    for kind in [
-        MouseEventKind::Down(MouseButton::Left),
-        MouseEventKind::Up(MouseButton::Left),
-    ] {
-        assert!(
-            app.update(mouse_event(kind, hit.area.x, hit.area.y))
-                .is_empty()
-        );
-    }
-    assert!(cmd_rx.try_recv().is_err());
+    let task_wait = control.retry_now.listen();
+    assert!(click_status(&mut app, StatusBarHitTarget::Retry).is_empty());
+
+    assert!(
+        smol::block_on(smol::future::poll_once(task_wait)).is_some(),
+        "{TASK_RETRY_NOT_NUDGED}"
+    );
+    assert!(app.chats[1].retry().is_none());
     assert_eq!(app.chats[0].retry().unwrap().deadline, main_deadline);
-    assert_eq!(app.chats[1].retry().unwrap().deadline, task_deadline);
+    assert!(cmd_rx.try_recv().is_err());
 
     app.active_chat = 0;
     assert!(click_status(&mut app, StatusBarHitTarget::Retry).is_empty());
 
     assert!(app.chats[0].retry().is_none());
-    assert_eq!(app.chats[1].retry().unwrap().deadline, task_deadline);
     assert!(matches!(
         cmd_rx.try_recv(),
         Ok(crate::agent::AgentCommand::RetryNow)
@@ -18676,14 +18910,11 @@ fn a_backgrounded_tasks_backoff_keeps_the_loop_awake() {
 }
 
 /// The bar is drawn for whichever chat is on screen, so it must read that
-/// chat's backoff and no other's. Only the main chat's countdown answers the
-/// pointer: an immediate retry reaches the top-level agent alone, so clicking a
-/// task's chip would cut the main conversation's backoff short and leave the
-/// task on screen waiting out the one the user asked to skip.
+/// chat's backoff and no other's, and its countdown cuts that chat's short.
 #[test_case(0, 0, true, true   ; "the_main_chat_is_waiting_it_out")]
 #[test_case(1, 0, false, false ; "the_main_chat_is_not_the_one_retrying")]
-#[test_case(1, 1, true, false  ; "the_retrying_task_is_on_screen")]
-fn the_focused_chats_countdown_is_drawn_but_only_the_main_chats_is_clickable(
+#[test_case(1, 1, true, true   ; "the_retrying_task_is_on_screen")]
+fn the_focused_chats_countdown_is_drawn_and_clickable(
     retrying: usize,
     focused: usize,
     expect_chip: bool,
@@ -20077,6 +20308,104 @@ fn btw_marks_the_cutoff_and_clears_it_when_the_modal_closes() {
     );
 }
 
+const ASK_DRAFT: &str = "half a question";
+const COMPOSER_DRAFT: &str = "a message for the agent";
+
+fn press_ask_btw(app: &mut App) {
+    assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
+}
+
+/// `F2` reads nothing until the first question goes, so the answer sees the
+/// conversation as it stands then, and the composer keeps its own draft.
+#[test]
+fn f2_opens_an_empty_btw_that_captures_on_the_first_send() {
+    let mut app = btw_ready_app();
+    app.input_box.set_input(COMPOSER_DRAFT.into());
+
+    press_ask_btw(&mut app);
+    assert!(app.stream_modal.is_open());
+    assert!(!app.stream_modal.is_clarification());
+    assert!(app.stream_modal.headers().is_empty());
+    assert!(app.btw_thread.is_none());
+    assert!(notice_texts(&mut app).is_empty(), "no cutoff before a send");
+
+    app.update(Msg::Paste(BTW_QUESTION.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(
+        app.btw_thread.as_ref().unwrap().pending(),
+        Some(BTW_QUESTION)
+    );
+    assert!(app.stream_modal.is_streaming());
+    assert_eq!(app.stream_modal.headers(), [BTW_HEADER]);
+    assert_eq!(notice_texts(&mut app), [super::btw::BTW_CUTOFF_MARKER]);
+    assert_eq!(app.input_box.buffer.value(), COMPOSER_DRAFT);
+}
+
+#[test]
+fn f2_before_the_prompt_is_captured_flashes_instead_of_opening() {
+    let mut app = test_app();
+
+    press_ask_btw(&mut app);
+
+    assert!(!app.stream_modal.is_open());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::btw::PROMPT_INITIALIZING)
+    );
+}
+
+#[test_case(TaskSource::Live ; "open_task")]
+#[test_case(TaskSource::Finished ; "finished_task")]
+fn f2_in_a_task_chat_asks_about_that_task(source: TaskSource) {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, source, true);
+
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_QUESTION.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    let thread = app.btw_thread.as_ref().unwrap();
+    assert_eq!(thread.base_texts(), [TASK_BTW_REQUEST]);
+    assert_eq!(chat_notices(&app, 1), [super::btw::BTW_CUTOFF_MARKER]);
+    assert!(chat_notices(&app, 0).is_empty(), "main keeps no marker");
+}
+
+fn ask_draft_typed() -> App {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(ASK_DRAFT.into()));
+    app
+}
+
+/// Esc throws away the thread, never what was typed and not yet sent.
+#[test_case(ask_draft_typed, ASK_DRAFT ; "first_question")]
+#[test_case(btw_awaiting_follow_up, BTW_FOLLOW_UP ; "follow_up")]
+fn an_unsent_btw_question_comes_back_on_the_next_f2(setup: fn() -> App, unsent: &str) {
+    let mut app = setup();
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+    assert!(!app.stream_modal.is_open());
+    assert!(app.btw_thread.is_none());
+
+    press_ask_btw(&mut app);
+
+    assert_eq!(app.stream_modal.input_text(), unsent);
+    assert!(app.stream_modal.headers().is_empty(), "the thread is gone");
+}
+
+#[test]
+fn a_new_session_forgets_the_unsent_btw_question() {
+    let mut app = ask_draft_typed();
+    app.update(Msg::Key(key(KeyCode::Esc)));
+
+    app.reset_session();
+    press_ask_btw(&mut app);
+
+    assert!(app.stream_modal.is_open());
+    assert!(app.stream_modal.input_text().is_empty());
+}
+
 const CATCHUP_FOCUS: &str = "the migration";
 
 #[test_case("/catchup", "" ; "no_focus")]
@@ -20388,11 +20717,8 @@ fn question_btw_first_composer_owns_keys_and_paste_without_answering(workbench: 
     let history = app.state.session.messages().to_vec();
     let run_id = app.run_id;
 
-    assert_eq!(kb::QUESTION_ASK_BTW.code, KeyCode::F(2));
-    assert!(
-        app.update(Msg::Key(kb::QUESTION_ASK_BTW.to_key_event()))
-            .is_empty()
-    );
+    assert_eq!(kb::ASK_BTW.code, KeyCode::F(2));
+    assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
     assert!(app.stream_modal.is_open());
     assert!(app.stream_modal.is_clarification());
     assert!(!app.stream_modal.is_streaming());
@@ -20409,10 +20735,7 @@ fn question_btw_first_composer_owns_keys_and_paste_without_answering(workbench: 
     assert!(!app.stream_modal.is_open());
     assert!(app.stream_modal.is_clarification());
     assert!(app.btw_thread.is_none());
-    assert!(
-        app.update(Msg::Key(kb::QUESTION_ASK_BTW.to_key_event()))
-            .is_empty()
-    );
+    assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
     assert_eq!(app.stream_modal.input_text(), BTW_QUESTION);
     assert!(app.update(Msg::Key(key(KeyCode::Enter))).is_empty());
     let pending = app.btw_thread.as_ref().unwrap().pending().unwrap();
@@ -20468,7 +20791,7 @@ fn question_btw_back_retains_answer_thread_and_unsent_draft(mouse: bool) {
     assert_eq!(rendered_question(&mut app), before);
     assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
 
-    app.update(Msg::Key(kb::QUESTION_ASK_BTW.to_key_event()));
+    app.update(Msg::Key(kb::ASK_BTW.to_key_event()));
     assert!(app.stream_modal.is_open());
     assert_eq!(app.stream_modal.headers(), headers);
     assert_eq!(app.stream_modal.input_text(), BTW_FOLLOW_UP);
@@ -20639,10 +20962,7 @@ fn question_btw_missing_initialization_preserves_the_form() {
     let (mut app, answers) = question_btw_app();
     app.btw_prompt = None;
     let before = rendered_question(&mut app);
-    assert!(
-        app.update(Msg::Key(kb::QUESTION_ASK_BTW.to_key_event()))
-            .is_empty()
-    );
+    assert!(app.update(Msg::Key(kb::ASK_BTW.to_key_event())).is_empty());
 
     assert!(!app.stream_modal.is_open());
     assert!(app.btw_thread.is_none());
@@ -21514,6 +21834,202 @@ fn dragging_picker_row_keeps_overlay_text_selection() {
         app.selection_state,
         Some(SelectionState::PendingCopy { .. })
     ));
+}
+
+mod shell_details_scrollbar {
+    use super::{App, Msg, TEST_AREA, buffer_text, test_app};
+    use crate::components::shell_modal::{ShellInputs, ShellModalAction};
+    use crate::selection::{SelectionState, SelectionZone};
+    use caudra_agent::ToolOutput;
+    use caudra_agent::background::{ShellOutputView, ShellSnapshot, ShellView};
+    use caudra_storage::shell_history::{
+        ShellExecutionOwner, ShellExecutionRecord, ShellExecutionState,
+    };
+    use caudra_workbench::scroll::SCROLLBAR_THUMB;
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Position;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use test_case::test_case;
+
+    const EXECUTION_ID: &str = "scrollbar-execution";
+    const COMMAND: &str = "cargo test";
+    const WORKDIR: &str = ".";
+    const OUTPUT_PREFIX: &str = "shell-output";
+    const OUTPUT_ROWS: usize = 100;
+    const STARTED_MS: u64 = 1_000;
+    const FINISHED_MS: u64 = 2_000;
+    const DRAG_ROWS: u16 = 2;
+    const SELECTION_COLUMNS: u16 = 5;
+    const MISSING_TEXT: &str = "the shell details fixture must render its text and scrollbar";
+    const NO_SELECTION: &str = "a scrollbar gesture must not start or retain text selection";
+    const BODY_SELECTED: &str = "a body text drag must still schedule an overlay selection copy";
+    const OUTPUT_MOVED: &str = "dragging or clicking below the thumb must advance shell output";
+
+    fn draw(app: &mut App) -> Buffer {
+        let mut terminal =
+            Terminal::new(TestBackend::new(TEST_AREA.width, TEST_AREA.height)).unwrap();
+        terminal.draw(|frame| app.view(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn locate(buffer: &Buffer, text: &str) -> Position {
+        let glyphs: Vec<_> = text.chars().map(String::from).collect();
+        (buffer.area.top()..buffer.area.bottom())
+            .find_map(|row| {
+                let cells: Vec<_> = (buffer.area.left()..buffer.area.right())
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect();
+                cells
+                    .windows(glyphs.len())
+                    .position(|cells| cells == glyphs.as_slice())
+                    .map(|column| Position::new(buffer.area.left() + column as u16, row))
+            })
+            .expect(MISSING_TEXT)
+    }
+
+    fn first_output(buffer: &Buffer) -> usize {
+        buffer_text(buffer)
+            .lines()
+            .find_map(|line| line.split_once(OUTPUT_PREFIX))
+            .and_then(|(_, suffix)| suffix.split_whitespace().next())
+            .expect(MISSING_TEXT)
+            .parse()
+            .unwrap()
+    }
+
+    fn opened() -> (App, Buffer) {
+        let mut app = test_app();
+        let output = (0..OUTPUT_ROWS)
+            .map(|index| format!("{OUTPUT_PREFIX} {index:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.shell_modal.open(ShellInputs {
+            snapshot: Some(Arc::new(ShellSnapshot {
+                executions: vec![Arc::new(ShellView {
+                    record: ShellExecutionRecord {
+                        execution_id: EXECUTION_ID.into(),
+                        owner: ShellExecutionOwner::default(),
+                        call_id: EXECUTION_ID.into(),
+                        command: COMMAND.into(),
+                        command_truncated: false,
+                        workdir: WORKDIR.into(),
+                        remote: Some(false),
+                        timeout_ms: None,
+                        created_at_ms: STARTED_MS,
+                        finished_at_ms: Some(FINISHED_MS),
+                        state: ShellExecutionState::Succeeded,
+                        started: true,
+                        reason: None,
+                        eta: None,
+                    },
+                    output: ShellOutputView::Kept(Arc::new(ToolOutput::Plain(output.into()))),
+                    history_error: None,
+                })],
+                jobs: BTreeMap::new(),
+            })),
+            cards: Vec::new(),
+        });
+        assert!(matches!(
+            app.shell_modal.show(EXECUTION_ID),
+            Some(ShellModalAction::Consumed)
+        ));
+        let buffer = draw(&mut app);
+        (app, buffer)
+    }
+
+    fn event(kind: MouseEventKind, at: Position) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: at.x,
+            row: at.y,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn send(app: &mut App, kind: MouseEventKind, at: Position) {
+        assert!(app.update(Msg::Mouse(event(kind, at))).is_empty());
+    }
+
+    fn select_body(app: &mut App, at: Position) {
+        let end = Position::new(at.x + SELECTION_COLUMNS, at.y);
+        send(app, MouseEventKind::Down(MouseButton::Left), at);
+        send(app, MouseEventKind::Drag(MouseButton::Left), end);
+        assert!(matches!(
+            app.selection_state,
+            Some(SelectionState::Dragging { .. })
+        ));
+        send(app, MouseEventKind::Up(MouseButton::Left), end);
+        let Some(SelectionState::PendingCopy { sel }) = &app.selection_state else {
+            panic!("{BODY_SELECTED}");
+        };
+        assert_eq!(sel.zone, SelectionZone::Overlay);
+    }
+
+    #[test_case(false ; "without_selection")]
+    #[test_case(true ; "clears_pending_selection")]
+    fn track_click_scrolls_without_selecting(preselected: bool) {
+        let (mut app, buffer) = opened();
+        let thumb = locate(&buffer, SCROLLBAR_THUMB);
+        let track = (thumb.y..buffer.area.bottom())
+            .rev()
+            .map(|row| Position::new(thumb.x, row))
+            .find(|at| {
+                app.shell_modal
+                    .bar_claims(&event(MouseEventKind::Down(MouseButton::Left), *at))
+            })
+            .expect(MISSING_TEXT);
+        let before = first_output(&buffer);
+        if preselected {
+            select_body(&mut app, locate(&buffer, OUTPUT_PREFIX));
+        }
+
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), track);
+        assert!(app.selection_state.is_none(), "{NO_SELECTION}");
+        assert!(first_output(&draw(&mut app)) > before, "{OUTPUT_MOVED}");
+        send(&mut app, MouseEventKind::Up(MouseButton::Left), track);
+        assert!(app.selection_state.is_none(), "{NO_SELECTION}");
+        assert!(app.shell_modal.is_open());
+    }
+
+    #[test_case(false ; "release_in_body")]
+    #[test_case(true ; "release_outside_modal")]
+    fn thumb_drag_owns_motion_into_body_until_release(outside_modal: bool) {
+        let (mut app, buffer) = opened();
+        let thumb = locate(&buffer, SCROLLBAR_THUMB);
+        let body = locate(&buffer, OUTPUT_PREFIX);
+        let down = Position::new(thumb.x, thumb.y + DRAG_ROWS);
+        let left = Position::new(body.x, down.y + 1);
+        let before = first_output(&buffer);
+
+        send(&mut app, MouseEventKind::Down(MouseButton::Left), thumb);
+        assert!(app.selection_state.is_none(), "{NO_SELECTION}");
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), down);
+        assert!(app.selection_state.is_none(), "{NO_SELECTION}");
+        let after_down = first_output(&draw(&mut app));
+        assert!(after_down > before, "{OUTPUT_MOVED}");
+        send(&mut app, MouseEventKind::Drag(MouseButton::Left), left);
+        assert!(app.selection_state.is_none(), "{NO_SELECTION}");
+        assert!(first_output(&draw(&mut app)) > after_down, "{OUTPUT_MOVED}");
+
+        let release = if outside_modal {
+            Position::new(TEST_AREA.x, TEST_AREA.y)
+        } else {
+            left
+        };
+        let up = event(MouseEventKind::Up(MouseButton::Left), release);
+        assert!(app.shell_modal.bar_claims(&up));
+        assert!(app.update(Msg::Mouse(up)).is_empty());
+        assert!(app.selection_state.is_none(), "{NO_SELECTION}");
+        assert!(!app.shell_modal.bar_claims(&up));
+        assert!(app.shell_modal.is_open());
+
+        let buffer = draw(&mut app);
+        select_body(&mut app, locate(&buffer, OUTPUT_PREFIX));
+    }
 }
 
 fn streaming_app_with_history() -> App {
@@ -24019,6 +24535,7 @@ fn associated_text_updates_the_owning_filter(open: fn(&mut App)) {
 
 #[test_case(open_docs_modal; "docs_search")]
 #[test_case(open_logs_modal; "logs_search")]
+#[test_case(open_help_modal; "help_search")]
 fn associated_logical_shortcut_opens_a_field_without_inserting_its_text(open: fn(&mut App)) {
     let mut app = test_app();
     open(&mut app);
@@ -24028,8 +24545,13 @@ fn associated_logical_shortcut_opens_a_field_without_inserting_its_text(open: fn
     ));
     assert!(!app.docs_modal.text_input_active());
     assert!(!app.logs_modal.text_input_active());
+    assert!(!app.help_modal.text_input_active());
     app.update(associated_key(key(KeyCode::Char('/')), Some("/")));
-    assert!(app.docs_modal.text_input_active() || app.logs_modal.text_input_active());
+    assert!(
+        app.docs_modal.text_input_active()
+            || app.logs_modal.text_input_active()
+            || app.help_modal.text_input_active()
+    );
     app.update(associated_key(key(KeyCode::Null), Some(KEYBOARD_COMMIT)));
     let screen = rendered_visible_text(&mut app);
     assert!(screen.contains(KEYBOARD_COMMIT));
@@ -25228,13 +25750,15 @@ fn non_below_split_reserves_band_and_keeps_status_aligned(dir: caudra_lua::Split
 
 /// Too short to spare a transcript row for a second footer row.
 const SHORT_TERMINAL_ROWS: u16 = 12;
+const MEDIUM_TERMINAL_ROWS: u16 = 24;
 const FOOTER_EDGE_MSG: &str = "the footer must sit on the terminal's bottom edge";
 
 /// Only the terminal's height picks the footer's rows, so nothing the footer
 /// shows can move the composer above it.
-#[test_case(TEST_AREA.height    => 2 ; "a_tall_terminal_splits_it")]
+#[test_case(TEST_AREA.height    => 3 ; "a_tall_terminal_gives_messages_a_row")]
+#[test_case(MEDIUM_TERMINAL_ROWS => 2 ; "a_medium_terminal_splits_it")]
 #[test_case(SHORT_TERMINAL_ROWS => 1 ; "a_short_terminal_keeps_one_row")]
-fn the_footer_takes_two_rows_unless_the_terminal_is_short(rows: u16) -> u16 {
+fn the_footer_rows_follow_the_terminal_height(rows: u16) -> u16 {
     let area = Rect {
         height: rows,
         ..TEST_AREA
@@ -29407,7 +29931,7 @@ mod autopilot {
     }
 
     #[test_case(key(KeyCode::Down), false ; "a_key")]
-    #[test_case(kb::QUESTION_ASK_BTW.to_key_event(), true ; "f2")]
+    #[test_case(kb::ASK_BTW.to_key_event(), true ; "f2")]
     fn the_first_key_takes_the_question_form_from_autopilot(pressed: KeyEvent, asks_btw: bool) {
         let mut app = running_app();
         app.btw_prompt = btw_ready_app().btw_prompt;
