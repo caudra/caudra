@@ -594,8 +594,47 @@ class ReleaseTests(unittest.TestCase):
                 ):
                     RELEASE.validate_source(repository, ref, sha, self.root)
 
+    def test_persisted_format_changes_stop_validation(self):
+        changed = "session-database changed from 43 to 44"
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr=changed)
+        with (
+            patch.object(RELEASE.subprocess, "run", return_value=failed) as run,
+            self.assertRaisesRegex(ValueError, changed),
+        ):
+            RELEASE.check_persisted_formats()
+        self.assertEqual(
+            run.call_args.args[0][1:], [str(RELEASE.PERSISTED_FORMATS), "check"]
+        )
+        passed = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with patch.object(RELEASE.subprocess, "run", return_value=passed):
+            RELEASE.check_persisted_formats()
+
     def test_checked_in_workspace_packages_inherit_the_release_version(self):
         RELEASE.validate_workspace_versions(Path(__file__).resolve().parent.parent)
+
+    def test_only_the_hakari_package_may_keep_its_generated_version(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(
+            manifest.read_text().replace(
+                '"workcell/crates/tool-contract"]',
+                '"workcell/crates/tool-contract", "workspace-hack"]',
+            )
+        )
+        (self.root / "workspace-hack").mkdir()
+        (self.root / "workspace-hack" / "Cargo.toml").write_text(
+            '[package]\nname = "workspace-hack"\nversion = "0.1.0"\n'
+        )
+        with self.assertRaisesRegex(
+            ValueError,
+            re.escape(
+                f"workspace-hack/Cargo.toml: {RELEASE.VERSION_INHERITANCE_ERROR}"
+            ),
+        ):
+            RELEASE.validate_workspace_versions(self.root)
+        config = self.root / RELEASE.HAKARI_CONFIG
+        config.parent.mkdir()
+        config.write_text('hakari-package = "workspace-hack"\n')
+        self.assertEqual(RELEASE.validate_workspace_versions(self.root), TAG[1:])
 
     def test_source_rejects_independent_package_versions_even_when_labels_match(self):
         for member in (".", "workcell", "workcell/crates/tool-contract"):

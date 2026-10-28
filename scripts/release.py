@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -34,6 +35,7 @@ SEMVER = re.compile(
 )
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION_INHERITANCE_ERROR = "package.version must inherit workspace.package.version"
+HAKARI_CONFIG = Path(".config/hakari.toml")
 NOTES_LIMIT = 64 * 1024
 MANIFEST_LIMIT = 8 * 1024 * 1024
 ATTRIBUTION_LIMIT = 128 * 1024 * 1024
@@ -56,6 +58,7 @@ PAGE_HEADING = re.compile(r"^#{1,2}\s")
 HIGHLIGHTS = re.compile(r"^- ")
 COMPACT_MARKER = b"CAUDRA-ATTRIBUTION compact-v2\n"
 GRAPH_IDENTITY = ("name", "package", "version", "default_features")
+PERSISTED_FORMATS = ROOT / "scripts/persisted-formats.py"
 
 
 def require(condition: bool, message: str) -> None:
@@ -221,13 +224,25 @@ def assert_release_policy(release: dict, layout: str) -> None:
     )
 
 
+def hakari_package(root: Path) -> str | None:
+    """The package `cargo hakari` generates, whose manifest it owns."""
+    config = root / HAKARI_CONFIG
+    if not config.is_file():
+        return None
+    with config.open("rb") as file:
+        return tomllib.load(file).get("hakari-package")
+
+
 def validate_workspace_versions(root: Path) -> str:
     with (root / "Cargo.toml").open("rb") as manifest:
         workspace = tomllib.load(manifest)["workspace"]
+    generated = hakari_package(root)
     for member in (".", *workspace["members"]):
         path = Path(member) / "Cargo.toml"
         with (root / path).open("rb") as manifest:
             package = tomllib.load(manifest)["package"]
+        if package["name"] == generated:
+            continue
         require(
             package.get("version") == {"workspace": True},
             f"{path.as_posix()}: {VERSION_INHERITANCE_ERROR}",
@@ -250,6 +265,20 @@ def validate_source(repository: str, ref: str, sha: str, root: Path) -> str:
     ).strip()
     require(head == sha, "Checkout does not match the release commit")
     return tag
+
+
+def check_persisted_formats() -> None:
+    """A patch release keeps every persisted format of its minor's `vX.Y.0`."""
+    result = subprocess.run(
+        [sys.executable, str(PERSISTED_FORMATS), "check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    require(
+        result.returncode == 0,
+        f"Persisted-format check failed:\n{result.stderr.strip()}",
+    )
 
 
 def gh(*arguments: str) -> str:
@@ -710,6 +739,7 @@ def main() -> None:
     )
     release_notes(tag, layout)
     if arguments.command == "validate":
+        check_persisted_formats()
         release = existing_draft(tag, sha)
         if release is not None:
             assert_release_policy(release, layout)
