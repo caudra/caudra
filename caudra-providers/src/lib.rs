@@ -47,7 +47,6 @@ pub use providers::copilot::auth as copilot_auth;
 pub use providers::dynamic;
 pub use providers::openai::auth as openai_auth;
 pub use providers::openai::images as openai_images;
-pub use providers::user_agent;
 pub use providers::xai::auth as xai_auth;
 pub use tokens::{
     TokenScale, estimate_tokens, estimate_tokens_cached, format_hit_rate, format_tokens_u64,

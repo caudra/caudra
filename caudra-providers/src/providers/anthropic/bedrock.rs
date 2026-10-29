@@ -5,10 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
-use caudra_config::ProxyRoute;
+use caudra_config::{ProxyRoute, user_agent};
 use flume::Sender;
 use hmac::{Hmac, KeyInit, Mac};
 use isahc::config::{Configurable, VersionNegotiation};
+use isahc::http::header::USER_AGENT;
 use isahc::{HttpClient, ReadResponseExt, Request};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -177,6 +178,7 @@ fn fetch_container_credentials(
     // must never reach a proxy.
     let client = ProxyRoute::direct()
         .apply(HttpClient::builder())
+        .default_header(USER_AGENT, user_agent())
         .connect_timeout(CONTAINER_METADATA_TIMEOUT)
         .timeout(CONTAINER_METADATA_TIMEOUT)
         // curl carries http2 for OTLP.
@@ -610,7 +612,7 @@ impl Provider for Bedrock {
             let mut builder = Request::builder()
                 .method(wire.method)
                 .uri(&wire.url)
-                .header("user-agent", super::super::user_agent());
+                .header("user-agent", user_agent());
             for (k, v) in &extra_headers {
                 builder = builder.header(*k, *v);
             }

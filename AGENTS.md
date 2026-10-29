@@ -65,7 +65,7 @@ Rust workspace, key crates in root dir:
 - caudra-interpreter: legacy Lua interpreter API using pydantic/monty
 - caudra-storage: Persistent state across runs (e.g. sessions, auth)
 - caudra-config: User config
-- caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) for Caudra's own HTTP clients
+- caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) and the `user_agent()` string for Caudra's own HTTP clients
 - caudra-lua: Lua plugin system (API mirrored from neovim for plugin compatibility). `lua/caudra/` holds the embedded `require("caudra.*")` modules, `example/view_image.lua` is the example the plugin docs show, and `tests/lua/` holds the Lua specs
 - caudra-acp: ACP ndjson stdio server
 - caudra-workcell: Native Workcell adapter, Caudra authorization integration, and tool-result presentation

@@ -401,7 +401,7 @@ Click the banner's text or run `/update` to install the release. Caudra asks fir
 
 Click the banner's `×` or run `/update dismiss` to hide it in every session until Caudra exits. The dismissal is not saved, so the next start shows the banner again while the release is still newer.
 
-GitHub receives your source IP address and normal request metadata, including a `caudra` user agent. The check sends no session data, machine identifier, or current version.
+GitHub receives your source IP address and normal request metadata. The user agent names Caudra's version, your operating system and architecture, and the commit Caudra was built from, such as `caudra/0.2.0 (linux; x86_64; 1a2b3c4)`. The check sends no session data or machine identifier.
 
 Set `ui.update_check = false` to disable startup checks. `CAUDRA_ENABLE_UPDATE_CHECK=0` disables them for one run. `CAUDRA_ENABLE_UPDATE_CHECK=1` checks even when the config says false, and it asks GitHub instead of reading the cache, so a release published since the last check shows at once. Its answer refreshes the cache for later starts. An empty value leaves the config in effect. A normal run still contacts your model provider, fetches the public [models.dev](https://models.dev/) model catalog when the cached copy is more than a day old, and sends web searches to Exa when the agent uses `websearch`.
 

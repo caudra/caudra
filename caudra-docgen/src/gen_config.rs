@@ -432,9 +432,11 @@ fn write_update_check_section(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "GitHub receives your source IP address and normal request metadata, \
-         including a `caudra` user agent. The check sends no session data, \
-         machine identifier, or current version.\n"
+        "GitHub receives your source IP address and normal request metadata. \
+         The user agent names Caudra's version, your operating system and \
+         architecture, and the commit Caudra was built from, such as \
+         `caudra/0.2.0 (linux; x86_64; 1a2b3c4)`. The check sends no session \
+         data or machine identifier.\n"
     )
     .unwrap();
     writeln!(

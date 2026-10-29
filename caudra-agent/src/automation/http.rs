@@ -17,8 +17,7 @@ use caudra_automation::host::{
     HttpResponse, HttpTarget, MAX_REQUEST_BODY_BYTES, MAX_RESPONSE_BYTES,
 };
 use caudra_automation::meta::{AutomationMeta, private_host};
-use caudra_config::global_env_value;
-use caudra_providers::user_agent;
+use caudra_config::{global_env_value, user_agent};
 use futures_lite::future;
 use serde_json::Value;
 use thiserror::Error;

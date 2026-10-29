@@ -126,7 +126,7 @@ pub mod web;
 pub mod websearch;
 pub mod workcell;
 
-pub use caudra_proxy::{ProxyEnv, ProxyRoute};
+pub use caudra_proxy::{ProxyEnv, ProxyRoute, user_agent};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
 pub use profile_tools::{

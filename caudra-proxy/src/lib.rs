@@ -8,6 +8,10 @@ use isahc::http::Uri;
 use tracing::warn;
 use url::{Host, Url};
 
+mod user_agent;
+
+pub use user_agent::user_agent;
+
 const HTTP_VARS: &[&str] = &["HTTP_PROXY", "http_proxy"];
 const HTTPS_VARS: &[&str] = &["HTTPS_PROXY", "https_proxy"];
 const ALL_VARS: &[&str] = &["ALL_PROXY", "all_proxy"];

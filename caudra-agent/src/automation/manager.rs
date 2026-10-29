@@ -3489,7 +3489,8 @@ mod tests {
     };
     use caudra_automation::state::MAX_STATE_BYTES;
     use caudra_automation::untrusted::{UNTRUSTED_TAG, Untrusted};
-    use caudra_providers::{PeerAudience, user_agent};
+    use caudra_config::user_agent;
+    use caudra_providers::PeerAudience;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;

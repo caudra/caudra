@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use caudra_config::config_file;
+use caudra_config::{config_file, user_agent};
 use caudra_storage::version::{self, Release, UpdateChannel, VersionError};
 use caudra_storage::{StateDir, StorageError};
 use caudra_ui::update::UpdateFlow;
 use isahc::config::{Configurable, RedirectPolicy};
 use isahc::http::Uri;
+use isahc::http::header::USER_AGENT;
 use isahc::{Body, HttpClient, Request, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -234,6 +235,7 @@ fn asset_url(release: &Release, name: &str) -> String {
 fn open_asset(url: &str, deadline: Option<Duration>) -> io::Result<Response<Body>> {
     let client = caudra_config::https_proxy_route()
         .apply(HttpClient::builder())
+        .default_header(USER_AGENT, user_agent())
         .connect_timeout(CONNECT_TIMEOUT)
         .low_speed_timeout(LOW_SPEED_BYTES, LOW_SPEED_WINDOW)
         .redirect_policy(RedirectPolicy::None)
