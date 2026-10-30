@@ -494,16 +494,20 @@ impl SideTranscript {
     /// The composer edits as the session's own does, Up and Down recalling
     /// the questions it sent. Only the page keys move the transcript, once
     /// the draft has no overflow of its own to page, and `Ctrl+C` copies
-    /// what is selected in the draft before it stops anything.
+    /// what is selected, then clears the draft, before it stops anything.
     fn handle_composer_key(&mut self, key_event: KeyEvent) -> SideAction {
         if key::CLEAR_BTW.matches(key_event) && self.footer == SideFooter::FollowUp {
             return SideAction::Clear;
         }
         if key::QUIT.matches(key_event) {
-            return match self.input.selected_text() {
-                Some(text) => SideAction::Copy(text),
-                None => self.copy_or_interrupt(),
-            };
+            if let Some(text) = self.input.selected_text() {
+                return SideAction::Copy(text);
+            }
+            if self.input.is_empty() || self.swept().is_some() {
+                return self.copy_or_interrupt();
+            }
+            self.input.clear_undoably();
+            return SideAction::Consumed;
         }
         let cut = key::CUT
             .matches(key_event)
@@ -1326,6 +1330,20 @@ mod tests {
             side.begin_run();
         }
         assert_eq!(side.handle_key(ctrl('c')), expected);
+    }
+
+    #[test_case(false, SideAction::Close ; "idle_then_closes")]
+    #[test_case(true, SideAction::Interrupt ; "running_then_interrupts")]
+    fn ctrl_c_clears_a_draft_undoably_first(running: bool, then: SideAction) {
+        let mut side = window(SideFooter::FollowUp);
+        if running {
+            side.begin_run();
+        }
+        type_text(&mut side, QUESTION);
+        assert_eq!(side.handle_key(ctrl('c')), SideAction::Consumed);
+        side.handle_key(ctrl('z'));
+        assert_eq!(side.take_draft(), QUESTION);
+        assert_eq!(side.handle_key(ctrl('c')), then);
     }
 
     #[test_case(SideFooter::FollowUp, true ; "follow_up_clears")]
