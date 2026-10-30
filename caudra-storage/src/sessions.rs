@@ -1772,7 +1772,7 @@ where
         purpose: LedgerPurpose,
         mut usage: StoredTokenUsage,
     ) {
-        usage.no_cost_estimate |= purpose == LedgerPurpose::Decision;
+        usage.no_cost_estimate |= purpose.never_estimated();
         *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
         *self
             .usage_by_purpose
@@ -2781,6 +2781,7 @@ mod tests {
     #[test_case(LedgerPurpose::Chat, true, true; "chat_preserves_explicit_protection")]
     #[test_case(LedgerPurpose::Decision, false, true; "decisions_disable_estimates")]
     #[test_case(LedgerPurpose::Decision, true, true; "decisions_keep_protection")]
+    #[test_case(LedgerPurpose::Image, false, true; "images_disable_estimates")]
     fn unpriced_usage_protection_survives_session_reload(
         purpose: LedgerPurpose,
         incoming: bool,

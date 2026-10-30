@@ -26,6 +26,7 @@ const KEEP_EDITING_HINT: &str = "keep editing";
 pub(crate) enum PasteEditorTarget {
     Main,
     Subagent(String),
+    Btw,
 }
 
 pub(crate) enum PasteEditorAction {

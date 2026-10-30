@@ -1,22 +1,34 @@
 //! `image_generate`: produce a raster image and write it to disk.
 //!
-//! Backed today by the ChatGPT subscription path, which is the only backend
-//! Caudra can reach without asking the user for a second credential. The tool
-//! name and schema are deliberately backend-neutral so another provider can be
-//! added without breaking a model-facing contract or existing permission rules.
+//! Runs on the image model picked on the Images page of `/model`, else
+//! `[images] model`, else the first backend signed in. The tool name and
+//! schema are backend-neutral, so a backend can be added or switched without
+//! breaking a model-facing contract or existing permission rules.
 //!
 //! The result is the saved path, not the pixels: a generated image costs vision
 //! tokens on every later turn it stays in history, so the model pays that only
 //! when it explicitly calls `view_image`.
 
 use std::borrow::Cow;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_lock::Mutex;
+use caudra_config::images::ImageSpec;
+use caudra_config::providers::ProvidersConfig;
+use caudra_providers::images::{
+    GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImageRequest, ImageSize, ImageUsage,
+    generate, image_cost, image_entry, resolve_backend, select,
+};
+use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
+use caudra_storage::StateDir;
+use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workspace::{
     Mutation, MutationCondition, MutationKind, MutationRequest, OperationState, ResourceId,
     ResourceRevision, WorkspacePath, WorkspaceSession, WriteContent,
 };
+use image::ImageFormat;
 use serde_json::Value;
 
 use crate::permissions::{PermissionAuthorityProfile, PermissionResourceAccess, PermissionRisk};
@@ -24,6 +36,7 @@ use crate::tools::image_bytes::{
     RemoteImageResource, prepare, read_remote, remote_permission_resource, resolve_remote,
     unresolved_remote_permission_resource,
 };
+use crate::tools::json_repair::ToolSpend;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, PermissionScopes,
     PlanModeAccess, Tool, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
@@ -32,17 +45,15 @@ use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, val
 use crate::tools::{
     BoxFuture, DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path,
 };
-use crate::types::{ToolInput, ToolOutput};
-use caudra_providers::ImageSource;
-use caudra_providers::openai_images::{ImageQuality, ImageRequest, generate};
-use caudra_storage::StateDir;
+use crate::types::{ImageProvenance, ToolInput, ToolOutput};
 
-pub const DESCRIPTION: &str = "Generate a raster image from a text prompt and save it as a PNG. Use for AI-created bitmap visuals: illustrations, textures, sprites, photos, and mockups. Requires a ChatGPT subscription login (`caudra auth login openai`) and bills against that plan, not API credits.
+pub const DESCRIPTION: &str = "Generate a raster image from a text prompt and save it as a PNG. Use for AI-created bitmap visuals: illustrations, textures, sprites, photos, and mockups. Runs on the image model the user picked, and a call can cost money.
 
 - Do not use when the asset is better authored directly as SVG, HTML/CSS, or canvas, or when extending an existing icon or logo system.
 - Returns the saved path only. Call `view_image` on it when you need to see the result.
 - One image per call. For several distinct assets, call once per asset.
 - Reference images are passed with `images` and are described in prompt order; label their roles in `prompt`, e.g. \"Image 1: style reference\".
+- Each model rounds `size` and `aspect_ratio` to what it supports; the result names any setting it ignored.
 - Never overwrites: local outputs are versioned; remote output conflicts require a newly authorized path.";
 
 const MAX_VERSION: u32 = 999;
@@ -52,6 +63,8 @@ const CONFLICT_CODE: &str = "conflict";
 const PNG_EXTENSION: &str = "png";
 const SAVED: &str = "Generated image saved to";
 const VIEW_HINT: &str = "Call view_image on it to see the result.";
+const IGNORED: &str = "Not honoured:";
+const UNROUNDED: u32 = 1;
 /// A prompt is prose, and the model writes it with the emphasis and the
 /// backticks prose is written with.
 const PROMPT_LANGUAGE: &str = "markdown";
@@ -64,13 +77,21 @@ static OUT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "Output file path, relative to the project directory unless absolute. Written as a PNG.",
 };
-static QUALITY_PARAM: ParamSchema = ParamSchema::Enum {
-    variants: &["low", "medium", "high", "xhigh", "max", "auto"],
-    description: "Generation quality. Defaults to auto.",
+static QUALITY_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "One of the model's quality levels, such as low, medium or high. Leave it out for the model's default.",
 };
 static SIZE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Image size, either `auto` or `WIDTHxHEIGHT`. Width and height must be multiples of 16, the long edge at most 3840, the long-to-short ratio at most 3:1, and the total between 655,360 and 8,294,400 pixels.",
+    description: "`auto`, exact `WIDTHxHEIGHT` pixels, or a resolution tier: `1K`, `2K` or `4K`.",
+};
+static ASPECT_RATIO_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "Aspect ratio as `W:H`, such as `16:9`. Combines with a tier in `size`, not with exact pixels.",
+};
+static SEED_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Integer,
+    description: "Seed for a repeatable result, on models that take one.",
 };
 static IMAGE_PATH_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -85,6 +106,8 @@ static PROPERTIES: &[Property] = &[
     ("out", &OUT_PARAM, true, &["path", "file_path"]),
     ("quality", &QUALITY_PARAM, false, &[]),
     ("size", &SIZE_PARAM, false, &[]),
+    ("aspect_ratio", &ASPECT_RATIO_PARAM, false, &[]),
+    ("seed", &SEED_PARAM, false, &[]),
     ("images", &IMAGES_PARAM, false, &["reference_images"]),
 ];
 static SCHEMA: ParamSchema = ParamSchema::Object {
@@ -126,12 +149,15 @@ fn parse_call(input: &Value) -> Result<ImageGenerateCall, ParseError> {
     let prompt = required_str(&input, "prompt")?.to_owned();
     let raw_out = required_str(&input, "out")?.to_owned();
     let out = resolve_path(&raw_out).map_err(ParseError::custom)?;
-
-    let quality = match input.get("quality").and_then(Value::as_str) {
-        Some(raw) => ImageQuality::from_wire(raw)
-            .ok_or_else(|| ParseError::custom(format!("unknown quality '{raw}'")))?,
-        None => ImageQuality::default(),
+    let optional = |key| {
+        input
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     };
+    let size =
+        ImageSize::parse(optional("size"), optional("aspect_ratio")).map_err(ParseError::custom)?;
 
     let raw_references = match input.get("images").and_then(Value::as_array) {
         Some(paths) => paths
@@ -153,11 +179,9 @@ fn parse_call(input: &Value) -> Result<ImageGenerateCall, ParseError> {
         prompt,
         raw_out,
         out,
-        quality,
-        size: input
-            .get("size")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        quality: optional("quality").map(ToOwned::to_owned),
+        size,
+        seed: input.get("seed").and_then(Value::as_u64),
         references,
         raw_references,
         remote: Mutex::new(None),
@@ -176,8 +200,9 @@ struct ImageGenerateCall {
     prompt: String,
     raw_out: String,
     out: String,
-    quality: ImageQuality,
-    size: Option<String>,
+    quality: Option<String>,
+    size: ImageSize,
+    seed: Option<u64>,
     references: Vec<String>,
     raw_references: Vec<String>,
     remote: Mutex<Option<RemoteGeneratePlan>>,
@@ -269,6 +294,26 @@ impl ToolInvocation for ImageGenerateCall {
 
 impl ImageGenerateCall {
     async fn run(self, ctx: &ToolContext) -> Result<(ToolOutput, Option<String>), ToolError> {
+        let configured = ctx.config.images.model.clone();
+        let (spec, endpoint) = smol::unblock(move || {
+            let dir = StateDir::resolve().map_err(|error| error.to_string())?;
+            let selection = select(&dir, configured.as_ref(), &ProvidersConfig::load())
+                .map_err(|error| error.to_string())?;
+            let endpoint =
+                resolve_backend(&dir, &selection.backend).map_err(|error| error.to_string())?;
+            Ok::<_, String>((selection.spec, endpoint))
+        })
+        .await?;
+        if let Some(entry) = image_entry(&spec.backend, &[&spec.model]) {
+            check_request(
+                &entry,
+                &spec,
+                self.references.len(),
+                self.quality.as_deref(),
+            )
+            .map_err(|message| ToolError::new(ToolFailure::InvalidInput, message))?;
+        }
+
         let remote_plan = if let Some(session) = ctx.workspace_session.as_ref() {
             Some(match self.remote.lock().await.clone() {
                 Some(plan) => plan,
@@ -286,30 +331,36 @@ impl ImageGenerateCall {
                 smol::unblock(move || read_references(&paths)).await?
             }
         };
-        let state_dir = StateDir::resolve().map_err(|e| e.to_string())?;
 
-        let bytes = generate(
-            &state_dir,
-            &ImageRequest {
-                prompt: &self.prompt,
-                model: ctx.config.image_model,
-                quality: self.quality,
-                size: self.size.as_deref(),
-                references: &references,
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let request = ImageRequest {
+            prompt: &self.prompt,
+            model: &spec.model,
+            quality: self.quality.as_deref(),
+            size: self.size,
+            references: &references,
+            seed: self.seed,
+        };
+        let mut booking = Booking::new(ctx, &endpoint, &request);
+        let generated = generate(&endpoint, &request, &booking.accepted)
+            .await
+            .map_err(|error| error.to_string())?;
+        let cost = booking.book(&generated.model, &generated.usage);
+        let provenance = ImageProvenance {
+            model: ImageSpec::new(&endpoint.backend, &generated.model).to_string(),
+            cost,
+        };
+        let note = note(&provenance, &generated.warnings);
+        let png = smol::unblock(move || as_png(generated)).await?;
 
         match (ctx.workspace_session.as_ref(), remote_plan) {
             (Some(session), Some(plan)) => {
-                let saved = save_remote(session, &plan.out, bytes).await?;
+                let saved = save_remote(session, &plan.out, png).await?;
                 let path = saved.path.as_str().to_owned();
-                Ok((remote_saved_output(&saved, &plan.out), Some(path)))
+                Ok((remote_saved_output(&saved, &plan.out, &note), Some(path)))
             }
             _ => {
                 let requested = self.out.clone();
-                smol::unblock(move || save(&requested, &bytes))
+                smol::unblock(move || save(&requested, &png, provenance, &note))
                     .await
                     .map(|output| (output, None))
                     .map_err(ToolError::from)
@@ -339,6 +390,127 @@ impl ImageGenerateCall {
         }
         Ok(RemoteGeneratePlan { out, references })
     }
+}
+
+/// Refuses what the model file says the model cannot take, before anything
+/// is sent or billed.
+fn check_request(
+    entry: &ImageModel,
+    spec: &ImageSpec,
+    references: usize,
+    quality: Option<&str>,
+) -> Result<(), String> {
+    let max_references = entry.max_references as usize;
+    if references > max_references {
+        return Err(match max_references {
+            0 => format!("{spec} takes no reference images"),
+            max => format!("{spec} takes at most {max} reference images, not {references}"),
+        });
+    }
+    match quality {
+        Some(quality)
+            if !entry.qualities.is_empty() && !entry.qualities.iter().any(|q| q == quality) =>
+        {
+            Err(format!(
+                "{spec} has no quality `{quality}`; use one of {}",
+                entry.qualities.join(", ")
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Books a generation the backend accepted, once: what it used when it
+/// finished, else an estimate when it failed or was dropped after that.
+struct Booking<'a> {
+    ctx: &'a ToolContext,
+    endpoint: &'a ImageEndpoint,
+    model: &'a str,
+    quality: Option<&'a str>,
+    estimate: ImageUsage,
+    accepted: AtomicBool,
+    booked: bool,
+}
+
+impl<'a> Booking<'a> {
+    fn new(ctx: &'a ToolContext, endpoint: &'a ImageEndpoint, request: &ImageRequest<'a>) -> Self {
+        let output_pixels = request
+            .size
+            .dimensions(UNROUNDED)
+            .map_or(0, |(width, height)| u64::from(width) * u64::from(height));
+        Self {
+            ctx,
+            endpoint,
+            model: request.model,
+            quality: request.quality,
+            estimate: ImageUsage {
+                images: 1,
+                output_pixels,
+                input_images: u32::try_from(request.references.len()).unwrap_or(u32::MAX),
+                ..ImageUsage::default()
+            },
+            accepted: AtomicBool::new(false),
+            booked: false,
+        }
+    }
+
+    fn book(&mut self, answered: &str, usage: &ImageUsage) -> ImageCost {
+        self.booked = true;
+        let cost = image_cost(
+            &self.endpoint.backend,
+            &[answered, self.model],
+            self.quality,
+            usage,
+            self.endpoint.billing,
+        );
+        self.ctx.json_repair.record_spend(ToolSpend {
+            usage: TokenUsage {
+                input: usage
+                    .text_input_tokens
+                    .saturating_add(usage.image_input_tokens),
+                output: usage.output_tokens,
+                ..TokenUsage::default()
+            },
+            cost: cost.usd(),
+            billing: self.endpoint.billing,
+            provider: self.endpoint.backend.clone(),
+            model: answered.to_owned(),
+            purpose: LedgerPurpose::Image,
+        });
+        cost
+    }
+}
+
+impl Drop for Booking<'_> {
+    fn drop(&mut self) {
+        if !self.booked && self.accepted.load(Ordering::Acquire) {
+            let estimate = std::mem::take(&mut self.estimate);
+            self.book(self.model, &estimate);
+        }
+    }
+}
+
+/// The saved note's tail: which model drew it, its cost, and what it ignored.
+fn note(provenance: &ImageProvenance, warnings: &[String]) -> String {
+    let mut note = format!("Drawn by {}.", provenance.header());
+    if !warnings.is_empty() {
+        note.push_str(&format!(" {IGNORED} {}.", warnings.join("; ")));
+    }
+    note
+}
+
+/// The file is always a PNG, whatever the backend returned.
+fn as_png(generated: GeneratedImage) -> Result<Vec<u8>, String> {
+    if generated.media_type == ImageMediaType::Png {
+        return Ok(generated.bytes);
+    }
+    let decoded = image::load_from_memory(&generated.bytes)
+        .map_err(|error| format!("cannot read the generated image: {error}"))?;
+    let mut png = Vec::new();
+    decoded
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .map_err(|error| format!("cannot convert the generated image to PNG: {error}"))?;
+    Ok(png)
 }
 
 fn read_references(paths: &[String]) -> Result<Vec<ImageSource>, ToolError> {
@@ -477,9 +649,13 @@ async fn save_remote(
     }
 }
 
-fn remote_saved_output(saved: &RemoteSavedImage, requested: &WorkspacePath) -> ToolOutput {
+fn remote_saved_output(
+    saved: &RemoteSavedImage,
+    requested: &WorkspacePath,
+    note: &str,
+) -> ToolOutput {
     let mut message = format!(
-        "{SAVED} {} (resource {}, revision {}). {VIEW_HINT}",
+        "{SAVED} {} (resource {}, revision {}). {note} {VIEW_HINT}",
         saved.path,
         saved.resource_id.as_str(),
         saved.revision.as_str()
@@ -492,7 +668,12 @@ fn remote_saved_output(saved: &RemoteSavedImage, requested: &WorkspacePath) -> T
     ToolOutput::Plain(message.into())
 }
 
-fn save(requested: &str, bytes: &[u8]) -> Result<ToolOutput, String> {
+fn save(
+    requested: &str,
+    bytes: &[u8],
+    provenance: ImageProvenance,
+    note: &str,
+) -> Result<ToolOutput, String> {
     if let Some(parent) = Path::new(requested).parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -500,7 +681,7 @@ fn save(requested: &str, bytes: &[u8]) -> Result<ToolOutput, String> {
     let saved = non_overwriting_path(requested)?;
     std::fs::write(&saved, bytes).map_err(|e| format!("cannot write {saved}: {e}"))?;
 
-    let mut message = format!("{SAVED} {}. {VIEW_HINT}", relative_path(&saved));
+    let mut message = format!("{SAVED} {}. {note} {VIEW_HINT}", relative_path(&saved));
     if saved != requested {
         message.push_str(&format!(
             " The requested path {} already existed, so the new image was versioned rather than overwriting it.",
@@ -510,6 +691,7 @@ fn save(requested: &str, bytes: &[u8]) -> Result<ToolOutput, String> {
     Ok(ToolOutput::SavedImage {
         path: saved,
         text: message,
+        generated: Some(provenance),
     })
 }
 
@@ -547,6 +729,8 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
 
     use async_trait::async_trait;
+    use caudra_config::images::ImageWire;
+    use caudra_providers::Billing;
     use caudra_workspace::{
         AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, CancellationResult, CwdHandle,
         ListPage, ListRequest, MutationEntryResult, MutationResult, OperationError,
@@ -560,13 +744,21 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::AgentMode;
     use crate::tools::image_bytes::test_support::{png, write};
-    use caudra_providers::ImageMediaType;
+    use crate::tools::test_support::stub_ctx;
 
     const PROMPT: &str = "a red square";
+    const NOTE: &str = "Drawn by a test model.";
+
+    fn provenance() -> ImageProvenance {
+        ImageProvenance {
+            model: "openai/gpt-image-2.5-flare".to_owned(),
+            cost: ImageCost::Reported(0.04),
+        }
+    }
     /// Schema-layer wording: `validate` rejects these before `parse_call` runs.
     const MSG_MISSING: &str = "required, expected";
-    const MSG_EXPECTED_ONE_OF: &str = "expected one of";
     const BLANK_PROMPT: &str = "prompt is required";
     const EXHAUSTED: &str = "is taken in";
     const REMOTE_OUT: &str = "generated/remote-only-output-canary.png";
@@ -846,7 +1038,7 @@ mod tests {
 
     fn saved_image(output: &ToolOutput) -> (&str, &str) {
         match output {
-            ToolOutput::SavedImage { path, text } => (path, text),
+            ToolOutput::SavedImage { path, text, .. } => (path, text),
             other => panic!("expected a saved image, got {other:?}"),
         }
     }
@@ -901,7 +1093,7 @@ mod tests {
         let nested = dir.path().join("a/b/art.png");
         let requested = nested.to_string_lossy().into_owned();
 
-        let output = save(&requested, &png(2, 2)).unwrap();
+        let output = save(&requested, &png(2, 2), provenance(), NOTE).unwrap();
 
         assert!(nested.exists());
         assert!(saved_image(&output).1.contains(SAVED), "{output:?}");
@@ -912,7 +1104,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = dir.path().join("art.png").to_string_lossy().into_owned();
 
-        let output = save(&requested, &png(2, 2)).unwrap();
+        let output = save(&requested, &png(2, 2), provenance(), NOTE).unwrap();
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, requested);
@@ -925,7 +1117,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = write(&dir, "art.png", &png(1, 1));
 
-        let output = save(&requested, &png(2, 2)).unwrap();
+        let output = save(&requested, &png(2, 2), provenance(), NOTE).unwrap();
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, dir.path().join("art-v2.png").to_string_lossy());
@@ -943,24 +1135,11 @@ mod tests {
     #[test_case(serde_json::json!({"out": "a.png"}), MSG_MISSING ; "missing_prompt")]
     #[test_case(serde_json::json!({"prompt": PROMPT}), MSG_MISSING ; "missing_out")]
     #[test_case(serde_json::json!({"prompt": "  ", "out": "a.png"}), BLANK_PROMPT ; "blank_prompt_survives_the_schema")]
-    #[test_case(serde_json::json!({"prompt": PROMPT, "out": "a.png", "quality": "ultra"}), MSG_EXPECTED_ONE_OF ; "bad_quality")]
+    #[test_case(serde_json::json!({"prompt": PROMPT, "out": "a.png", "size": "huge"}), "must be auto" ; "bad_size")]
+    #[test_case(serde_json::json!({"prompt": PROMPT, "out": "a.png", "size": "1024x1024", "aspect_ratio": "16:9"}), "not both" ; "pixels_and_ratio")]
     fn invalid_input_is_rejected_at_parse_time(input: Value, expected: &str) {
         let error = call(input).err().expect("parse should fail").to_string();
         assert!(error.contains(expected), "{error}");
-    }
-
-    /// The schema enum is what the model is shown; `ImageQuality` is what the
-    /// request carries. If they drift, a quality the model is told to use gets
-    /// rejected at runtime instead of at the schema boundary.
-    #[test]
-    fn the_advertised_qualities_are_exactly_the_ones_the_backend_accepts() {
-        let advertised = match QUALITY_PARAM {
-            ParamSchema::Enum { variants, .. } => variants,
-            _ => panic!("quality must stay an enum so the model sees its options"),
-        };
-        let supported: Vec<&str> = ImageQuality::ALL.iter().map(|q| q.as_str()).collect();
-
-        assert_eq!(advertised, supported.as_slice());
     }
 
     #[test]
@@ -974,10 +1153,151 @@ mod tests {
     }
 
     #[test]
-    fn quality_defaults_to_auto_when_omitted() {
-        let input = serde_json::json!({"prompt": PROMPT, "out": "a.png"});
-        assert!(call(input).is_ok());
-        assert_eq!(ImageQuality::default(), ImageQuality::Auto);
+    fn size_and_ratio_parse_into_one_request_size() {
+        let parsed = parse_call(&serde_json::json!({
+            "prompt": PROMPT,
+            "out": "a.png",
+            "size": "2K",
+            "aspect_ratio": "16:9",
+            "seed": 7,
+        }))
+        .unwrap();
+        assert_eq!(parsed.size.to_string(), "16:9 2K");
+        assert_eq!(parsed.seed, Some(7));
+        assert_eq!(parsed.quality, None);
+    }
+
+    fn entry(max_references: u32, qualities: &[&str]) -> ImageModel {
+        serde_json::from_value(serde_json::json!({
+            "backend": "openai",
+            "id": "gpt-image-2.5-flare",
+            "display_name": "GPT Image",
+            "pricing": {"type": "per_image", "image": 0.04},
+            "max_references": max_references,
+            "qualities": qualities,
+            "source": "test",
+        }))
+        .unwrap()
+    }
+
+    #[test_case(0, &[], 1, None, Some("takes no reference images"); "text_only")]
+    #[test_case(2, &[], 3, None, Some("at most 2 reference images, not 3"); "too_many")]
+    #[test_case(4, &["low", "high"], 1, Some("ultra"), Some("use one of low, high"); "unknown_quality")]
+    #[test_case(4, &[], 1, Some("ultra"), None; "no_quality_list_lets_it_through")]
+    #[test_case(4, &["low", "high"], 4, Some("high"), None; "within_limits")]
+    fn requests_are_checked_against_the_model_file(
+        max_references: u32,
+        qualities: &[&str],
+        references: usize,
+        quality: Option<&str>,
+        refused: Option<&str>,
+    ) {
+        let spec: ImageSpec = "openai/gpt-image-2.5-flare".parse().unwrap();
+        let result = check_request(
+            &entry(max_references, qualities),
+            &spec,
+            references,
+            quality,
+        );
+        match refused {
+            Some(expected) => assert!(result.unwrap_err().contains(expected)),
+            None => result.unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_note_names_the_model_its_cost_and_what_it_ignored() {
+        let note = note(&provenance(), &["this backend ignores seed".to_owned()]);
+        assert_eq!(
+            note,
+            "Drawn by openai/gpt-image-2.5-flare · $0.04. Not honoured: this backend ignores seed."
+        );
+    }
+
+    fn endpoint(billing: Billing) -> ImageEndpoint {
+        ImageEndpoint {
+            backend: "bfl".to_owned(),
+            wire: ImageWire::Bfl,
+            base_url: "https://api.bfl.ai/v1".to_owned(),
+            headers: Vec::new(),
+            billing,
+            account: String::new(),
+        }
+    }
+
+    fn request() -> ImageRequest<'static> {
+        ImageRequest {
+            prompt: PROMPT,
+            model: "flux-2-pro",
+            quality: None,
+            size: ImageSize::pixels(1024, 1024),
+            references: &[],
+            seed: None,
+        }
+    }
+
+    #[test_case(false, 0; "never_accepted_costs_nothing")]
+    #[test_case(true, 1; "accepted_then_dropped_is_booked_once")]
+    fn a_dropped_generation_books_only_what_was_accepted(accepted: bool, booked: usize) {
+        let ctx = stub_ctx(&AgentMode::Build);
+        let endpoint = endpoint(Billing::Api);
+        let request = request();
+        let booking = Booking::new(&ctx, &endpoint, &request);
+        booking.accepted.store(accepted, Ordering::Release);
+        drop(booking);
+        let spent = ctx.json_repair.take_usage();
+        assert_eq!(spent.len(), booked);
+        assert!(
+            spent
+                .iter()
+                .all(|spend| spend.purpose == LedgerPurpose::Image)
+        );
+    }
+
+    #[test]
+    fn a_finished_generation_is_booked_once_with_what_it_used() {
+        let ctx = stub_ctx(&AgentMode::Build);
+        let endpoint = endpoint(Billing::Api);
+        let request = request();
+        let mut booking = Booking::new(&ctx, &endpoint, &request);
+        booking.accepted.store(true, Ordering::Release);
+        let usage = ImageUsage {
+            images: 1,
+            output_tokens: 42,
+            reported_cost: Some(0.05),
+            ..ImageUsage::default()
+        };
+        assert_eq!(
+            booking.book("flux-2-pro-2026", &usage),
+            ImageCost::Reported(0.05)
+        );
+        drop(booking);
+        let spent = ctx.json_repair.take_usage();
+        assert_eq!(spent.len(), 1);
+        assert_eq!(spent[0].cost, Some(0.05));
+        assert_eq!(spent[0].usage.output, 42);
+        assert_eq!(spent[0].model, "flux-2-pro-2026");
+        assert_eq!(spent[0].provider, "bfl");
+    }
+
+    #[test]
+    fn a_jpeg_is_saved_as_a_png() {
+        let jpeg = {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgb8(2, 2)
+                .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Jpeg)
+                .unwrap();
+            bytes
+        };
+        let png = as_png(GeneratedImage {
+            bytes: jpeg,
+            media_type: ImageMediaType::Jpeg,
+            model: "model".to_owned(),
+            usage: ImageUsage::default(),
+            warnings: Vec::new(),
+        })
+        .unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
     }
 
     const PROMPT_IS_THE_BODY: &str = "a generation carries its prompt as the card's body, so the \
@@ -1172,6 +1492,7 @@ mod tests {
         let message = text(&remote_saved_output(
             &saved,
             &WorkspacePath::new(REMOTE_OUT).unwrap(),
+            NOTE,
         ));
 
         assert!(message.contains(REMOTE_OUT), "{message}");

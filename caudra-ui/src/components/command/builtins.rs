@@ -325,6 +325,11 @@ const MODEL_SUBS: &[Subcommand] = &[
         "Check for a newer signed model list now",
         LEAF,
     ),
+    Subcommand::new(
+        words::IMAGES_ARG,
+        "Pick the model image generation runs on",
+        LEAF,
+    ),
 ];
 const DECISIONS_SUBS: &[Subcommand] = &[
     Subcommand::new(
@@ -602,7 +607,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only(),
     BuiltinCommand::new(
         "/model",
-        "Switch the chat's model (a task's own in a task), assign job models, or check for a newer model list",
+        "Switch the chat's model (a task's own in a task), assign job models, pick the image model, or check for a newer model list",
         Node::with(MODEL_SUBS, &[]),
     ),
     BuiltinCommand::new(

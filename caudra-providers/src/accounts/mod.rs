@@ -20,12 +20,12 @@ pub use login::{
 };
 pub use manage::{
     SignedOut, forget_account, move_account, rename_account, set_provider_order, set_strategy,
-    sign_out,
+    set_thresholds, sign_out,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
     AccountKind, AccountOverrideError, AccountStatus, PoolStatus, account_providers,
-    fetch_account_usage, invalidate, oauth_account, parse_account_override,
+    api_key_account, fetch_account_usage, invalidate, oauth_account, parse_account_override,
     parse_account_overrides, pool_status, require_account, select_account, set_process_selection,
 };
 pub use route::{

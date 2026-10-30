@@ -25,6 +25,8 @@ pub struct Payload {
     pub providers: Vec<Provider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_models: Vec<DecisionModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_models: Vec<ImageModel>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub catalog: BTreeMap<String, CatalogProvider>,
 }
@@ -199,6 +201,70 @@ pub struct DecisionModel {
     pub prefixes: Vec<String>,
     pub pricing: Pricing,
     pub source: String,
+}
+
+/// A model behind `image_generate`. Image models are their own class: they
+/// never appear among the chat models of `/model`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ImageModel {
+    /// The image backend that serves it, such as `openai`, `bfl` or `fal`.
+    pub backend: String,
+    /// The id sent to the backend. An answered id that starts with it, such
+    /// as a dated snapshot, is priced by this entry.
+    pub id: String,
+    pub display_name: String,
+    /// The model a backend uses when none is chosen. At most one per backend.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub default: bool,
+    pub pricing: ImagePricing,
+    /// How many reference images one call may carry. 0 means text only.
+    #[serde(default)]
+    pub max_references: u32,
+    /// The `quality` values the backend accepts, cheapest first. Empty when
+    /// it has no quality setting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qualities: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub seed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The provider page that states the prices.
+    pub source: String,
+}
+
+/// What one generated image costs, in US dollars. Token rates are per million
+/// tokens. A cost the backend reports itself always wins over this estimate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ImagePricing {
+    PerImage {
+        image: f64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        by_quality: BTreeMap<String, f64>,
+        #[serde(default)]
+        input_image: f64,
+    },
+    /// The first megapixel at `first`, each further one at `extra`, and every
+    /// reference megapixel at `input`.
+    PerMegapixel {
+        first: f64,
+        extra: f64,
+        #[serde(default)]
+        input: f64,
+    },
+    Tokens {
+        text_input: f64,
+        image_input: f64,
+        image_output: f64,
+    },
+    /// Billed against a subscription plan, with no list price per image.
+    Subscription,
+    /// A pricing type this Caudra does not know: the model stays usable, unpriced.
+    #[serde(other)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -408,12 +474,14 @@ mod schema {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     #[cfg(feature = "schema")]
     use schemars::schema_for;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{Api, Family, ModelEntry, ReasoningOption};
+    use super::{Api, Family, ImagePricing, ModelEntry, ReasoningOption};
     use crate::{parse_bounded, tests::fixture};
 
     const FAMILY_MESSAGE: &str = "family \"future\" needs a newer Caudra";
@@ -480,6 +548,24 @@ mod tests {
             provider.models[0].reasoning_options,
             Some(vec![ReasoningOption::Unknown])
         );
+    }
+
+    #[test_case(json!({"type": "per_image", "image": 0.04}), ImagePricing::PerImage { image: 0.04, by_quality: BTreeMap::new(), input_image: 0.0 }; "per_image")]
+    #[test_case(json!({"type": "per_image", "image": 0.04, "by_quality": {"high": 0.16}, "input_image": 0.01}), ImagePricing::PerImage { image: 0.04, by_quality: BTreeMap::from([("high".to_owned(), 0.16)]), input_image: 0.01 }; "per_image_by_quality")]
+    #[test_case(json!({"type": "per_megapixel", "first": 0.03, "extra": 0.015}), ImagePricing::PerMegapixel { first: 0.03, extra: 0.015, input: 0.0 }; "per_megapixel")]
+    #[test_case(json!({"type": "tokens", "text_input": 5.0, "image_input": 8.0, "image_output": 30.0}), ImagePricing::Tokens { text_input: 5.0, image_input: 8.0, image_output: 30.0 }; "tokens")]
+    #[test_case(json!({"type": "subscription"}), ImagePricing::Subscription; "subscription")]
+    #[test_case(json!({"type": "per_second", "gpu": "h100"}), ImagePricing::Unknown; "unknown")]
+    fn image_pricing_parses_and_tolerates_future_types(value: Value, expected: ImagePricing) {
+        let pricing: ImagePricing = serde_json::from_value(value).unwrap();
+        assert_eq!(pricing, expected);
+        if expected != ImagePricing::Unknown {
+            let round_trip = serde_json::to_value(&pricing).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ImagePricing>(round_trip).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test_case(true; "provider")]

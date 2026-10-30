@@ -26,7 +26,7 @@ Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max
 
 `caudra auth status` lists every provider with its selection and strategy, then each account with its kind, its email or plan, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
 
-Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, and Workcell credentials stay where they are.
+Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, [image backend](/docs/providers/#image-endpoints), and Workcell credentials stay where they are.
 
 ### Keys from the environment
 
@@ -87,9 +87,27 @@ A subagent starts on its parent's account while that account is Healthy, so it r
 
 ### Strategies
 
-`ordered`, the default, uses the first usable account in priority order: the order of the `providers.toml` entries, then accounts that no entry lists, oldest first, then the provider key and the environment key. Once the first account's quota resets, conversations go back to it at their next cold point.
+`drain`, the default, uses the account whose quota resets soonest, so quota that would expire unused goes first. It compares the latest reset among each account's windows, the moment all of them have refilled. For a Claude or ChatGPT subscription, that is the weekly reset. Once that account resets, its next reset is a week away, and conversations move to the account that now resets soonest at their next cold point. An account without a reported reset comes last, and between equal accounts the priority order decides. With the default thresholds, a conversation leaves an account at a cold point once it has less than 20% left and another account has more, so up to 20% of it can go unused. [Drain completely](#drain-completely) uses the rest.
 
-`paced` compares, in each window, how much time has passed with how much quota is used, and picks the account furthest ahead of its schedule. Quota that is about to reset gets used first. At a cold point, a conversation moves only to an account at least 10 points further ahead. Between equal accounts, the earlier reset wins, then the order.
+`ordered` uses the first usable account in priority order: the order of the `providers.toml` entries, then accounts that no entry lists, oldest first, then the provider key and the environment key. Once the first account's quota resets, conversations go back to it at their next cold point.
+
+`paced` compares, in each window, how much time has passed with how much quota is used, and picks the account furthest ahead of its schedule. At a cold point, a conversation moves only to an account at least 10 points further ahead. Between equal accounts, the earlier reset wins, then the order.
+
+### Drain completely
+
+To use each account until the provider refuses it, set `switch_below` to 0 and `prefer_below` to 1, with `t` in `/accounts` or in `providers.toml`:
+
+```toml
+[anthropic.switching]
+strategy = "drain"
+switch_below = 0
+prefer_below = 1
+```
+
+Quota alone then never moves a conversation while its prompt cache is warm. It moves when the provider refuses the account, such as with a rate limit, and Caudra retries the request on another account. This has two costs:
+
+- Each account runs out in the middle of a conversation, so every switch rebuilds the prompt cache on the next account.
+- A Claude account with extra usage turned on may start paid overage at 100% instead of refusing. Caudra does not count the extra-usage window and has not verified what the provider does at that point.
 
 ### Pay-per-token keys
 
@@ -136,7 +154,8 @@ In the TUI, a move changes the model of every session, as choosing a model does,
 | `r` | Rename the account |
 | `d` | Sign out of the account and remove its `providers.toml` entry. Press it twice |
 | `Ctrl+↑` / `Ctrl+↓` | Move the account in the priority order |
-| `s` | Switch between `ordered` and `paced` |
+| `s` | Cycle through `drain`, `ordered`, and `paced` |
+| `t` | Edit `switch_below` and `prefer_below`, typed as two numbers such as `5 20` |
 | `o` | Add the account's provider to the [order across providers](#across-providers), or drop it |
 | `Alt+↑` / `Alt+↓` | Move the account's provider in the order across providers |
 | `Ctrl+R` | Ask each account for a new quota reading |

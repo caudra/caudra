@@ -15830,6 +15830,7 @@ fn copying_a_picture_card_names_the_file_instead_of_its_glyphs() {
         output: ToolOutput::SavedImage {
             path: path.display().to_string(),
             text: SAVED_CARD_TEXT.into(),
+            generated: None,
         },
         ..done(TOOL_ID)
     });

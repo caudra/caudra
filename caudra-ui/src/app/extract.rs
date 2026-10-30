@@ -100,7 +100,7 @@ impl Extract {
 
     pub(crate) fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.open.as_mut().map_or_else(Rect::default, |extraction| {
-            extraction.window.view(frame, area)
+            extraction.window.view(frame, area, None)
         })
     }
 
@@ -303,6 +303,8 @@ impl App {
             SideAction::Ignored
             | SideAction::Consumed
             | SideAction::Submit(_)
+            | SideAction::EditPaste(_)
+            | SideAction::OpenImage(_)
             | SideAction::Clear => {}
         }
     }

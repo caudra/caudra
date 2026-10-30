@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use caudra_agent::{AgentEvent, format_live_duration, format_settled_duration};
 use caudra_grab::grab_scope;
 use caudra_providers::{Billing, TokenUsage, format_tokens};
-use caudra_workbench::text_field::{FieldKind, FieldStyles, TextField, TextKey};
+use caudra_storage::input_history::InputHistory;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -20,15 +20,15 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::animation::{live_elapsed, spinner_str};
 use crate::chat::{Chat, ChatEventResult};
-use crate::components::command::Completion;
-use crate::components::input::control_tip;
+use crate::components::input::{
+    self, InputAction, InputBox, InputHit, InputState, Placeholder, Submission, control_tip,
+};
 use crate::components::keybindings::key;
 use crate::components::modal::{ESC_LABEL, FooterHits, FooterLine, Modal};
 use crate::components::status_bar::short_spend;
 use crate::components::tooltip::{Tip, TipKey};
-use crate::components::{
-    DisplayMessage, DisplayRole, Overlay, counted, field_styles, input_text_style,
-};
+use crate::components::{DisplayMessage, DisplayRole, Overlay, counted};
+use crate::input_document::{InputDraft, PasteId};
 use crate::repaint::{Cadence, Dirty};
 use crate::selection::{Selection, SelectionZone, apply_highlight};
 use crate::theme;
@@ -39,11 +39,12 @@ const LINE_UP: i32 = 1;
 /// The spinner and the clock, kept out of the scroll region so the wait is
 /// always visible.
 const STATUS_ROW: u16 = 1;
-/// The input line, kept out of the scroll region so a long thread never
-/// scrolls the prompt away.
-const INPUT_ROW: u16 = 1;
 const FOOTER_ROW: u16 = 1;
-const INPUT_PREFIX: &str = "> ";
+/// Transcript rows a tall draft leaves standing, so the answer it follows up
+/// stays in view.
+const MIN_TRANSCRIPT_ROWS: u16 = 3;
+/// How many lines a composer grows to in a window that never shows one.
+const UNSHOWN_COMPOSER_LINES: u32 = 1;
 const COPY_LABEL: &str = "y";
 const CTRL_COPY_LABEL: &str = "⌃Y";
 const SEND_LABEL: &str = "Enter";
@@ -72,7 +73,7 @@ const WAITING_PLACEHOLDER: &str = "waiting for the answer…";
 const QUEUED_PREFIX: &str = "queued: ";
 const CLARIFICATION_PLACEHOLDER: &str = "Ask about these choices…";
 const ASK_PLACEHOLDER: &str = "Ask about this conversation…";
-const DRAFT_SEPARATOR: &str = " | ";
+const DRAFT_SEPARATOR: &str = "\n";
 const CONTEXT_SUFFIX: &str = " context";
 pub(crate) const REQUEST_NOUN: &str = "request";
 const TOKENS_OUT: &str = " out";
@@ -211,10 +212,14 @@ pub(crate) enum SideAction {
     Close,
     /// For the clipboard: the whole answer, or what the composer cut.
     Copy(String),
-    /// What a sweep over the transcript covers.
+    /// What a sweep over the transcript or the composer covers.
     CopySelection(String),
-    /// The question the composer held.
-    Submit(String),
+    /// The question the composer held, with what was attached to it.
+    Submit(Submission),
+    /// Open the long paste the composer folded into a chip.
+    EditPaste(PasteId),
+    /// Show the picture attached at this index.
+    OpenImage(usize),
     /// Forget the thread the window shows.
     Clear,
     /// Stop the live run and keep the window.
@@ -269,12 +274,14 @@ pub(crate) struct SideTranscript {
     /// dimmed.
     header: Vec<String>,
     chat: Chat,
-    input: TextField,
-    /// Where the composer was drawn, which is where the slash palette opens.
+    input: InputBox,
+    /// Where the composer was drawn, which is where its popups open.
     composer: Rect,
+    /// A press in the composer is sweeping its text.
+    composing: bool,
     spend: RunSpend,
     /// A question taken while a run was live, held until the owner can send it.
-    queued: Option<String>,
+    queued: Option<Submission>,
     /// When the live run started, which is also what says one is live.
     started: Option<Instant>,
     footer_hits: FooterHits,
@@ -298,8 +305,9 @@ impl SideTranscript {
             footer,
             header: Vec::new(),
             chat,
-            input: TextField::new(FieldKind::Line),
+            input: InputBox::new(InputHistory::default(), UNSHOWN_COMPOSER_LINES),
             composer: Rect::default(),
+            composing: false,
             spend: RunSpend::default(),
             queued: None,
             started: None,
@@ -310,6 +318,11 @@ impl SideTranscript {
             sweep: None,
             sweeping: false,
         }
+    }
+
+    /// Types into `input` rather than an empty composer of its own.
+    pub fn with_composer(self, input: InputBox) -> Self {
+        Self { input, ..self }
     }
 
     pub fn open(&mut self) {
@@ -387,39 +400,34 @@ impl SideTranscript {
 
     /// The question queued behind a live run. Taken once: the owner either
     /// sends it or it is gone.
-    pub fn take_queued(&mut self) -> Option<String> {
+    pub fn take_queued(&mut self) -> Option<Submission> {
         self.queued.take()
     }
 
-    pub fn set_draft(&mut self, draft: &str) {
-        self.input.set_text(draft);
+    /// Puts back a draft, its folded pastes and attached pictures with it.
+    pub fn set_state(&mut self, state: InputState) {
+        self.input.set_state(state);
     }
 
     #[cfg(test)]
     pub fn take_draft(&mut self) -> String {
-        let draft = self.input.text();
-        self.input.clear();
+        let draft = self.input.expanded_text();
+        self.input.discard();
         draft
     }
 
-    /// What the composer holds and where its caret is, in chars, while keys
-    /// type into it.
-    pub fn composer_line(&self) -> Option<(String, usize)> {
-        self.text_input_active()
-            .then(|| (self.input.text(), self.input.cursor_offset()))
+    /// The composer, while keys type into it.
+    pub fn composer(&self) -> Option<&InputBox> {
+        self.text_input_active().then_some(&self.input)
+    }
+
+    pub fn composer_mut(&mut self) -> &mut InputBox {
+        &mut self.input
     }
 
     /// Where the composer was last drawn, while it was.
     pub fn composer_area(&self) -> Option<Rect> {
         (self.text_input_active() && self.composer.width > 0).then_some(self.composer)
-    }
-
-    /// Makes the slash palette's edit to the composer.
-    pub fn complete(&mut self, completion: &Completion) {
-        let text = completion.applied_to(&self.input.text());
-        self.input.set_text(&text);
-        self.input
-            .set_cursor_offset(completion.range.start + completion.caret);
     }
 
     /// The last answer, as its source.
@@ -443,12 +451,16 @@ impl SideTranscript {
         }
     }
 
-    /// A paste or typed text lands in the composer, flattened to its one line.
+    /// A paste or typed text lands in the composer. A long paste folds into
+    /// a chip, as it does in the session's own composer.
     pub fn handle_text(&mut self, text: &str, paste: bool) -> bool {
         if !self.text_input_active() {
             return false;
         }
-        self.input.handle_text(text, paste);
+        match paste {
+            true => self.input.handle_paste(text),
+            false => self.input.handle_keyboard_text(text),
+        };
         true
     }
 
@@ -479,31 +491,43 @@ impl SideTranscript {
         }
     }
 
-    /// The composer owns every key but the ones that move the transcript:
-    /// `y` and Space are text here, and `Ctrl+C` copies what is selected in
-    /// it before it stops anything.
+    /// The composer edits as the session's own does, Up and Down recalling
+    /// the questions it sent. Only the page keys move the transcript, once
+    /// the draft has no overflow of its own to page, and `Ctrl+C` copies
+    /// what is selected, then clears the draft, before it stops anything.
     fn handle_composer_key(&mut self, key_event: KeyEvent) -> SideAction {
         if key::CLEAR_BTW.matches(key_event) && self.footer == SideFooter::FollowUp {
             return SideAction::Clear;
         }
-        match key_event.code {
-            KeyCode::Esc => self.dismiss(),
-            KeyCode::Enter if self.input.text().trim().is_empty() => self.dismiss(),
-            KeyCode::Enter => self.send(),
-            code @ (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) => {
-                self.scroll_key(code);
-                SideAction::Consumed
+        if key::QUIT.matches(key_event) {
+            if let Some(text) = self.input.selected_text() {
+                return SideAction::Copy(text);
             }
-            _ => match self.input.handle_key(key_event) {
-                TextKey::Copy(text) | TextKey::Cut(text) => SideAction::Copy(text),
-                TextKey::Ignored
-                    if key_event.code == KeyCode::Char('c')
-                        && key_event.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    self.copy_or_interrupt()
+            if self.input.is_empty() || self.swept().is_some() {
+                return self.copy_or_interrupt();
+            }
+            self.input.clear_undoably();
+            return SideAction::Consumed;
+        }
+        let cut = key::CUT
+            .matches(key_event)
+            .then(|| self.input.selected_text())
+            .flatten();
+        match key_event.code {
+            KeyCode::Esc => return self.dismiss(),
+            code @ (KeyCode::PageUp | KeyCode::PageDown) => {
+                if !self.input.page(code == KeyCode::PageUp) {
+                    self.scroll_key(code);
                 }
-                _ => SideAction::Consumed,
-            },
+                return SideAction::Consumed;
+            }
+            _ => {}
+        }
+        match self.input.handle_key(key_event) {
+            InputAction::Submit(submission) if submission.is_empty() => self.dismiss(),
+            InputAction::Submit(submission) => self.send(submission),
+            InputAction::EditPaste(id) => SideAction::EditPaste(id),
+            _ => cut.map_or(SideAction::Consumed, SideAction::Copy),
         }
     }
 
@@ -520,16 +544,9 @@ impl SideTranscript {
         }
     }
 
-    /// The typed question, cleared from the composer once taken. One taken
-    /// while a run is live is queued instead of sent, so it cannot cancel the
-    /// answer it follows up. A send with nothing typed does nothing: a control
-    /// that says send must not dismiss.
-    fn send(&mut self) -> SideAction {
-        let question = self.input.text().trim().to_owned();
-        if question.is_empty() {
-            return SideAction::Consumed;
-        }
-        self.input.clear();
+    /// The question the composer gave up. One taken while a run is live is
+    /// queued instead of sent, so it cannot cancel the answer it follows up.
+    fn send(&mut self, question: Submission) -> SideAction {
         if self.is_running() {
             self.queued = Some(question);
             return SideAction::Consumed;
@@ -577,18 +594,24 @@ impl SideTranscript {
         let Some(queued) = self.queued.take() else {
             return;
         };
-        let draft = self.input.text();
-        let unsent = if draft.trim().is_empty() || draft.trim() == queued {
-            queued
+        let (draft, images) = self.input.take_state().into_parts();
+        let typed = draft.text.trim();
+        let unsent = if (typed.is_empty() && images.is_empty()) || typed == queued.text {
+            InputState::new(queued.draft, queued.images)
         } else {
-            format!("{queued}{DRAFT_SEPARATOR}{draft}")
+            let mut held = queued.images;
+            held.extend(images);
+            InputState::new(joined(queued.draft, draft), held)
         };
-        self.input.set_text(&unsent);
+        self.input.set_state(unsent);
     }
 
     /// An armed scroll card under the pointer takes the wheel first, as in
     /// the main transcript, and hands back what it cannot use.
     pub fn scroll_at(&mut self, at: Position, delta: i32) {
+        if self.composer.contains(at) {
+            return self.input.scroll(delta);
+        }
         let delta = self.chat.scroll_card_at(at.x, at.y, delta);
         if delta != 0 {
             self.chat.scroll(delta);
@@ -601,6 +624,9 @@ impl SideTranscript {
     /// when it is let go. A footer control acts as its key does.
     pub fn handle_mouse(&mut self, event: MouseEvent, cwd: &Path) -> SideAction {
         let at = Position::new(event.column, event.row);
+        if let Some(action) = self.composer_mouse(event, at) {
+            return action;
+        }
         if self.sweeping {
             match event.kind {
                 MouseEventKind::Drag(MouseButton::Left) => {
@@ -654,6 +680,7 @@ impl SideTranscript {
                 ));
                 self.sweeping = true;
                 self.input.clear_selection();
+                self.input.clear_hover();
             }
             MouseEventKind::Down(_) => self.sweep = None,
             MouseEventKind::Up(MouseButton::Left)
@@ -673,6 +700,63 @@ impl SideTranscript {
         }
     }
 
+    /// The composer answers the pointer as the session's own does: a press
+    /// places the caret or opens the chip under it, a drag selects, and the
+    /// release copies what it selected. `None` when the event is not the
+    /// composer's.
+    fn composer_mouse(&mut self, event: MouseEvent, at: Position) -> Option<SideAction> {
+        let area = input::content_area(self.composer);
+        let (row, column) = (event.row, event.column);
+        if self.composing {
+            match event.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    self.input.handle_drag(area, row, column, true);
+                    return Some(SideAction::Consumed);
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    self.composing = false;
+                    return Some(
+                        self.input
+                            .selected_text()
+                            .map_or(SideAction::Consumed, SideAction::CopySelection),
+                    );
+                }
+                _ => {}
+            }
+        }
+        if self.composer.width == 0 {
+            return None;
+        }
+        if self.input.handle_scrollbar(&event) {
+            return Some(SideAction::Consumed);
+        }
+        if !self.composer.contains(at) {
+            if event.kind == MouseEventKind::Moved {
+                self.input.clear_hover();
+            }
+            return None;
+        }
+        match event.kind {
+            MouseEventKind::Moved => {
+                self.input.update_hover(area, row, column, true);
+                self.chat.clear_hover();
+                Some(SideAction::Consumed)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.sweep = None;
+                Some(match self.input.handle_click(area, row, column, true) {
+                    Some(InputHit::Paste(id)) => SideAction::EditPaste(id),
+                    Some(InputHit::Image(index)) => SideAction::OpenImage(index),
+                    Some(InputHit::Mention { .. }) | None => {
+                        self.composing = true;
+                        SideAction::Consumed
+                    }
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The pressable control at `index` among the ones the footer drew.
     fn pressable(&self, index: usize) -> Option<(&'static Control, Command)> {
         self.footer
@@ -685,7 +769,10 @@ impl SideTranscript {
     fn press(&mut self, index: usize) -> SideAction {
         match self.pressable(index).map(|(_, command)| command) {
             Some(Command::Copy) => self.copy(),
-            Some(Command::Send) => self.send(),
+            Some(Command::Send) => match self.input.take_submission() {
+                Some(question) => self.send(question),
+                None => SideAction::Consumed,
+            },
             Some(Command::Close) => self.dismiss(),
             Some(Command::Clear) => SideAction::Clear,
             None => SideAction::Consumed,
@@ -759,6 +846,7 @@ impl SideTranscript {
     /// the run has to finish first, or what it is for.
     fn placeholder(&self) -> Option<String> {
         if let Some(question) = &self.queued {
+            let question = question.text.replace('\n', " ");
             return Some(format!("{QUEUED_PREFIX}{question}"));
         }
         if self.is_running() {
@@ -771,24 +859,16 @@ impl SideTranscript {
         }
     }
 
-    fn input_line(&self, width: u16) -> Line<'static> {
-        let theme = theme::current();
-        let styles = FieldStyles {
-            placeholder: theme.tool_dim,
-            ..field_styles(input_text_style())
-        };
-        let width = usize::from(width).saturating_sub(INPUT_PREFIX.width());
-        let placeholder = self.placeholder().unwrap_or_default();
-        let mut line = self.input.paint(width, &styles, true, &placeholder);
-        line.spans
-            .insert(0, Span::styled(INPUT_PREFIX, theme.tool_dim));
-        line
-    }
-
-    fn chrome_rows(&self) -> u16 {
-        u16::from(self.is_running()) * STATUS_ROW
-            + u16::from(self.footer.has_composer()) * INPUT_ROW
-            + FOOTER_ROW
+    /// The composer grows with its draft until the transcript is down to
+    /// [`MIN_TRANSCRIPT_ROWS`].
+    fn composer_rows(&self, width: u16, room: u16) -> u16 {
+        match self.footer.has_composer() {
+            true => self
+                .input
+                .height(width)
+                .min(room.saturating_sub(MIN_TRANSCRIPT_ROWS)),
+            false => 0,
+        }
     }
 
     fn draw_header(&self, frame: &mut Frame, area: Rect) {
@@ -825,7 +905,8 @@ impl SideTranscript {
 
     /// The chrome is claimed from the bottom up, so a short window loses
     /// transcript rows rather than the rows that say what is happening.
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+    /// `ghost` is the rest of the command the palette suggests.
+    pub fn view(&mut self, frame: &mut Frame, area: Rect, ghost: Option<&str>) -> Rect {
         if !self.open {
             return Rect::default();
         }
@@ -839,12 +920,12 @@ impl SideTranscript {
         let header_rows = u16::try_from(self.header.len())
             .unwrap_or(u16::MAX)
             .min(inner.height);
+        let fixed_rows = u16::from(self.is_running()) * STATUS_ROW + FOOTER_ROW;
+        let room = inner.height.saturating_sub(header_rows + fixed_rows);
+        let composer_rows = self.composer_rows(inner.width, room);
         let body = Rect {
             y: inner.y + header_rows,
-            height: inner
-                .height
-                .saturating_sub(header_rows)
-                .saturating_sub(self.chrome_rows()),
+            height: room.saturating_sub(composer_rows),
             ..inner
         };
         let mut row = body.bottom();
@@ -858,7 +939,7 @@ impl SideTranscript {
             taken
         };
         let status = self.started.map(|started| (claim(STATUS_ROW), started));
-        let input = self.footer.has_composer().then(|| claim(INPUT_ROW));
+        let input = self.footer.has_composer().then(|| claim(composer_rows));
         let footer_row = claim(FOOTER_ROW);
 
         self.draw_header(
@@ -880,7 +961,12 @@ impl SideTranscript {
             Self::draw_status(frame, status, started);
         }
         if let Some(input) = input {
-            frame.render_widget(Paragraph::new(self.input_line(input.width)), input);
+            let placeholder = self.placeholder();
+            let hint = placeholder
+                .as_deref()
+                .map_or(Placeholder::Blank, Placeholder::Hint);
+            let rail = theme::current().accent;
+            self.input.view(frame, input, hint, rail, true, None, ghost);
         }
         self.composer = input.unwrap_or_default();
         let footer = self.footer_line(footer_row.width);
@@ -896,7 +982,7 @@ impl SideTranscript {
 
     #[cfg(test)]
     pub(crate) fn input_text(&self) -> String {
-        self.input.text()
+        self.input.expanded_text()
     }
 
     #[cfg(test)]
@@ -921,6 +1007,8 @@ impl Overlay for SideTranscript {
         self.popup = Rect::default();
         self.body = Rect::default();
         self.composer = Rect::default();
+        self.composing = false;
+        self.input.clear_hover();
         self.pressed = false;
         self.sweep = None;
         self.sweeping = false;
@@ -942,7 +1030,27 @@ impl Overlay for SideTranscript {
                 let (control, _) = self.pressable(index)?;
                 Some(control_tip(control.tip, control.label))
             })
+            .or_else(|| self.input.hover_tip())
             .or_else(|| self.chat.hover_tip())
+    }
+}
+
+/// `draft` after `head`, on a line of its own, each keeping its folded pastes.
+fn joined(head: InputDraft, draft: InputDraft) -> InputDraft {
+    let offset = head.text.len() + DRAFT_SEPARATOR.len();
+    let paste_ranges = head
+        .paste_ranges
+        .into_iter()
+        .chain(
+            draft
+                .paste_ranges
+                .into_iter()
+                .map(|range| range.start + offset..range.end + offset),
+        )
+        .collect();
+    InputDraft {
+        text: format!("{}{DRAFT_SEPARATOR}{}", head.text, draft.text),
+        paste_ranges,
     }
 }
 
@@ -979,6 +1087,11 @@ mod tests {
     const NOT_DRAWN: &str = "the window must draw what it was given";
     const STILL_FOLLOWING: &str = "a scroll key must move the transcript off the bottom";
     const ANSWER_ROW_MISSING: &str = "the answer must be drawn to sweep it";
+    const PASTED: &str = "one\ntwo\nthree";
+    const PASTE_CHIP: &str = "[Pasted 3 lines]";
+    const COMPOSER_LINES: u32 = 8;
+    const TALL_DRAFT_LINES: usize = 40;
+    const NOT_SENT_WHOLE: &str = "Enter must send the whole draft";
 
     fn window(footer: SideFooter) -> SideTranscript {
         let chat = Chat::new(
@@ -987,7 +1100,8 @@ mod tests {
             UiConfig::default(),
             EventHandle::disconnected_for_test(),
         );
-        let mut side = SideTranscript::new(TITLE, footer, chat);
+        let composer = InputBox::new(InputHistory::default(), COMPOSER_LINES);
+        let mut side = SideTranscript::new(TITLE, footer, chat).with_composer(composer);
         side.open();
         side
     }
@@ -1005,7 +1119,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, HEIGHT)).expect("terminal");
         terminal
             .draw(|frame| {
-                side.view(frame, frame.area());
+                side.view(frame, frame.area(), None);
             })
             .expect("draw");
         terminal.backend().buffer().clone()
@@ -1014,6 +1128,13 @@ mod tests {
     fn type_text(side: &mut SideTranscript, text: &str) {
         for c in text.chars() {
             side.handle_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn submitted(action: SideAction) -> Option<String> {
+        match action {
+            SideAction::Submit(submission) => Some(submission.text),
+            _ => None,
         }
     }
 
@@ -1083,7 +1204,7 @@ mod tests {
     #[test_case(SideFooter::Observe, KeyCode::Char('k') ; "observe_k")]
     #[test_case(SideFooter::Observe, KeyCode::Home ; "observe_home")]
     #[test_case(SideFooter::Copy, KeyCode::PageUp ; "copy_page_up")]
-    #[test_case(SideFooter::FollowUp, KeyCode::Up ; "follow_up_up")]
+    #[test_case(SideFooter::FollowUp, KeyCode::PageUp ; "follow_up_page_up")]
     fn scroll_keys_leave_the_bottom(footer: SideFooter, code: KeyCode) {
         let mut side = window(footer);
         for row in 0..FILLER_ROWS {
@@ -1134,20 +1255,24 @@ mod tests {
         let mut side = window(footer);
         type_text(&mut side, QUESTION);
         assert_eq!(
-            side.handle_key(key(KeyCode::Enter)),
-            SideAction::Submit(QUESTION.to_owned())
+            submitted(side.handle_key(key(KeyCode::Enter))).as_deref(),
+            Some(QUESTION)
         );
         assert!(side.input_text().is_empty());
         assert!(side.is_open());
     }
 
     #[test]
-    fn a_set_draft_is_what_enter_sends() {
+    fn a_restored_draft_is_what_enter_sends() {
         let mut side = window(SideFooter::Ask);
-        side.set_draft(QUESTION);
+        let draft = InputDraft {
+            text: QUESTION.to_owned(),
+            ..InputDraft::default()
+        };
+        side.set_state(InputState::new(draft, Vec::new()));
         assert_eq!(
-            side.handle_key(key(KeyCode::Enter)),
-            SideAction::Submit(QUESTION.to_owned())
+            submitted(side.handle_key(key(KeyCode::Enter))).as_deref(),
+            Some(QUESTION)
         );
     }
 
@@ -1174,7 +1299,10 @@ mod tests {
         assert_eq!(side.handle_key(key(KeyCode::Enter)), SideAction::Consumed);
         let screen = buffer_text(&draw(&mut side, WIDE));
         assert!(screen.contains(&format!("{QUEUED_PREFIX}{QUESTION}")));
-        assert_eq!(side.take_queued().as_deref(), Some(QUESTION));
+        assert_eq!(
+            side.take_queued().map(|queued| queued.text).as_deref(),
+            Some(QUESTION)
+        );
     }
 
     #[test]
@@ -1202,6 +1330,20 @@ mod tests {
             side.begin_run();
         }
         assert_eq!(side.handle_key(ctrl('c')), expected);
+    }
+
+    #[test_case(false, SideAction::Close ; "idle_then_closes")]
+    #[test_case(true, SideAction::Interrupt ; "running_then_interrupts")]
+    fn ctrl_c_clears_a_draft_undoably_first(running: bool, then: SideAction) {
+        let mut side = window(SideFooter::FollowUp);
+        if running {
+            side.begin_run();
+        }
+        type_text(&mut side, QUESTION);
+        assert_eq!(side.handle_key(ctrl('c')), SideAction::Consumed);
+        side.handle_key(ctrl('z'));
+        assert_eq!(side.take_draft(), QUESTION);
+        assert_eq!(side.handle_key(ctrl('c')), then);
     }
 
     #[test_case(SideFooter::FollowUp, true ; "follow_up_clears")]
@@ -1364,5 +1506,117 @@ mod tests {
             SideAction::CopySelection(text),
             "the sweep stands for the copy chord"
         );
+    }
+
+    fn newline() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
+    }
+
+    #[test]
+    fn a_new_line_goes_out_with_the_line_before_it() {
+        let mut side = window(SideFooter::FollowUp);
+        type_text(&mut side, QUESTION);
+        assert_eq!(side.handle_key(newline()), SideAction::Consumed);
+        type_text(&mut side, LATER);
+        assert_eq!(
+            submitted(side.handle_key(key(KeyCode::Enter))),
+            Some(format!("{QUESTION}\n{LATER}")),
+            "{NOT_SENT_WHOLE}"
+        );
+    }
+
+    #[test]
+    fn a_long_paste_folds_into_a_chip_and_goes_out_whole() {
+        let mut side = window(SideFooter::FollowUp);
+        assert!(side.handle_text(PASTED, true));
+        let screen = buffer_text(&draw(&mut side, WIDE));
+        assert!(screen.contains(PASTE_CHIP), "{NOT_DRAWN}: {PASTE_CHIP}");
+        assert_eq!(
+            submitted(side.handle_key(key(KeyCode::Enter))).as_deref(),
+            Some(PASTED),
+            "{NOT_SENT_WHOLE}"
+        );
+    }
+
+    #[test]
+    fn enter_on_a_chip_opens_it() {
+        let mut side = window(SideFooter::FollowUp);
+        side.handle_text(PASTED, true);
+        for _ in 0..2 {
+            side.handle_key(key(KeyCode::Left));
+        }
+        assert!(matches!(
+            side.handle_key(key(KeyCode::Enter)),
+            SideAction::EditPaste(_)
+        ));
+    }
+
+    #[test_case(key::QUIT.to_key_event(), QUESTION ; "copy_keeps_it")]
+    #[test_case(key::CUT.to_key_event(), "" ; "cut_takes_it")]
+    fn a_selection_in_the_draft_goes_to_the_clipboard(chord: KeyEvent, left: &str) {
+        let mut side = window(SideFooter::FollowUp);
+        type_text(&mut side, QUESTION);
+        side.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert_eq!(
+            side.handle_key(chord),
+            SideAction::Copy(QUESTION.to_owned())
+        );
+        assert_eq!(side.input_text(), left);
+    }
+
+    #[test]
+    fn up_and_down_recall_the_questions_sent() {
+        let mut side = window(SideFooter::FollowUp);
+        type_text(&mut side, QUESTION);
+        side.handle_key(key(KeyCode::Enter));
+        type_text(&mut side, LATER);
+        side.handle_key(key(KeyCode::Up));
+        assert_eq!(side.input_text(), QUESTION);
+        side.handle_key(key(KeyCode::Down));
+        assert_eq!(side.input_text(), LATER);
+    }
+
+    #[test]
+    fn the_composer_grows_but_leaves_the_transcript_rows() {
+        let mut side = window(SideFooter::FollowUp);
+        draw(&mut side, WIDE);
+        let empty = side.composer_area().expect("composer drawn").height;
+        type_text(&mut side, QUESTION);
+        side.handle_key(newline());
+        type_text(&mut side, LATER);
+        draw(&mut side, WIDE);
+        let two_lines = side.composer_area().expect("composer drawn").height;
+        assert!(two_lines > empty, "{two_lines} rows must outgrow {empty}");
+        for _ in 0..TALL_DRAFT_LINES {
+            side.handle_key(newline());
+        }
+        draw(&mut side, WIDE);
+        assert!(side.body.height >= MIN_TRANSCRIPT_ROWS, "{:?}", side.body);
+    }
+
+    #[test]
+    fn a_drag_over_the_draft_is_copied_on_release() {
+        let mut side = window(SideFooter::FollowUp);
+        type_text(&mut side, LATER);
+        let buffer = draw(&mut side, WIDE);
+        let start = find(&buffer, LATER).expect("draft drawn");
+        let end = Position::new(start.x + LATER.len() as u16, start.y);
+        mouse(&mut side, MouseEventKind::Down(MouseButton::Left), start);
+        mouse(&mut side, MouseEventKind::Drag(MouseButton::Left), end);
+        assert_eq!(
+            mouse(&mut side, MouseEventKind::Up(MouseButton::Left), end),
+            SideAction::CopySelection(LATER.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_question_put_back_keeps_its_chip() {
+        let mut side = window(SideFooter::FollowUp);
+        side.begin_run();
+        side.handle_text(PASTED, true);
+        assert_eq!(side.handle_key(key(KeyCode::Enter)), SideAction::Consumed);
+        side.unqueue();
+        assert!(side.composer_mut().has_pastes());
+        assert_eq!(side.input_text().trim_end(), PASTED);
     }
 }

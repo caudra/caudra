@@ -13,6 +13,7 @@ use caudra_providers::accounts::{
     Reroute, RerouteReason, RoutedAccount, SelectionMode, SwitchReason, WindowKind,
     account_providers, fetch_account_usage, forget_account, move_account, pool_status,
     rename_account, select_account, set_process_selection, set_provider_order, set_strategy,
+    set_thresholds,
 };
 use caudra_providers::{AgentError, Billing, Timeouts};
 use caudra_storage::account_switches::StoredAccountSwitch;
@@ -131,6 +132,10 @@ impl App {
                 move_account(&provider, &name, offset).map(drop)
             }
             AccountsAction::Strategy(strategy) => set_strategy(&provider, strategy),
+            AccountsAction::Thresholds {
+                switch_below,
+                prefer_below,
+            } => set_thresholds(&provider, switch_below, prefer_below),
             AccountsAction::ProviderOrder(order) => set_provider_order(&order),
             AccountsAction::Browse => Ok(()),
         };

@@ -53,6 +53,7 @@ use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
 use async_lock::Mutex as AsyncMutex;
+use caudra_agent::agent::aside::AsideQuestion;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::context::{
@@ -3724,6 +3725,7 @@ fn activity_counts_admission_and_each_chat_response_not_done(deferred: bool) {
 #[test_case(LedgerPurpose::Autopilot; "autopilot")]
 #[test_case(LedgerPurpose::CacheWarm; "cache_warm")]
 #[test_case(LedgerPurpose::Learning; "learning")]
+#[test_case(LedgerPurpose::Image; "image")]
 fn activity_excludes_auxiliary_model_responses(purpose: LedgerPurpose) {
     let mut app = test_app();
     app.run_id = 1;
@@ -21556,6 +21558,13 @@ const BTW_CUSTOM_NAME: &str = "audit";
 const BTW_CUSTOM_TEXT: &str = "check the retry path";
 const BTW_SESSION_COMMAND: &str = "/model";
 const BTW_PATH_QUESTION: &str = "/etc/hosts is read when?";
+const BTW_LONG_PASTE_FIRST_LINE: &str = "fn first() {}";
+const BTW_LONG_PASTE: &str = "fn first() {}\nfn second() {}\nfn third() {}";
+const BTW_COMPOSER_GONE: &str = "the /btw composer must still take text";
+const BTW_CHIP_LOST: &str = "a refused draft must come back with its folded paste";
+const BTW_REACHED_MAIN: &str = "what /btw was given must stay out of the main composer";
+const BTW_PASTE_NOT_OPENED: &str = "the folded paste must open in the paste editor";
+const BTW_IMAGE_LEFT_BEHIND: &str = "the picture attached in /btw must go out with the question";
 
 fn type_into_btw(app: &mut App, line: &str) {
     for c in line.chars() {
@@ -21664,6 +21673,135 @@ fn a_session_command_in_btw_says_it_does_not_run_there() {
         Some(format!("{BTW_SESSION_COMMAND}{}", super::btw::NOT_IN_BTW).as_str())
     );
     assert_eq!(btw_input(&app), BTW_SESSION_COMMAND);
+}
+
+#[test]
+fn a_refused_btw_command_keeps_its_folded_paste() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, &format!("{BTW_SESSION_COMMAND} "));
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(!app.btw.is_running());
+    let composer = app.btw.composer().expect(BTW_COMPOSER_GONE);
+    assert!(composer.has_pastes(), "{BTW_CHIP_LOST}");
+    assert_eq!(
+        composer.expanded_text().trim_end(),
+        format!("{BTW_SESSION_COMMAND} {BTW_LONG_PASTE}")
+    );
+}
+
+#[test]
+fn an_at_in_btw_completes_into_its_own_composer() {
+    let dir = TempDir::new().expect("a temporary directory");
+    std::fs::write(dir.path().join("target.rs"), "body\n").expect("a file");
+    let mut app = btw_ready_app();
+    change_directory(&mut app, dir.path());
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "see @targ");
+    app.mention_popup.settle();
+    assert!(app.mention_popup.is_open(), "{MENTION_POPUP_CLOSED}");
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(btw_input(&app), "see @target.rs");
+    assert!(!app.mention_popup.is_open(), "{MENTION_POPUP_LINGERED}");
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+    assert_eq!(app.btw.composer().unwrap().mentions().len(), 1);
+}
+
+#[test]
+fn a_hash_in_btw_completes_into_its_own_composer() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "landed in #a1b2");
+    app.commit_reload = CommitReload::Idle;
+    app.set_commit_index(commit_index());
+    app.sync_btw_dropdowns();
+    app.commit_popup.settle();
+    assert!(app.commit_popup.is_open(), "{COMMIT_POPUP_CLOSED}");
+    app.update(Msg::Key(key(KeyCode::Tab)));
+
+    assert_eq!(btw_input(&app), format!("landed in #{COMMIT_SHORT_ID}"));
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+    assert_eq!(app.btw.composer().unwrap().commits().len(), 1);
+}
+
+#[test]
+fn the_paste_editor_saves_back_into_btw() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    for code in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+        app.update(Msg::Key(key(code)));
+    }
+    assert!(app.paste_editor.is_open(), "{BTW_PASTE_NOT_OPENED}");
+
+    app.update(Msg::Key(key(KeyCode::Home)));
+    app.update(Msg::Key(key(KeyCode::Char('!'))));
+    app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+
+    assert!(!app.paste_editor.is_open());
+    assert_eq!(btw_input(&app).trim_end(), format!("!{BTW_LONG_PASTE}"));
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+}
+
+#[test]
+fn a_click_over_the_btw_paste_editor_stays_with_the_editor() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    for code in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+        app.update(Msg::Key(key(code)));
+    }
+    let (row, column) = screen_hit(&mut app, BTW_LONG_PASTE_FIRST_LINE);
+
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+    ));
+
+    assert!(app.paste_editor.is_open(), "{BTW_PASTE_NOT_OPENED}");
+    assert!(app.btw.is_open());
+}
+
+#[test]
+fn a_picture_pasted_into_btw_goes_out_with_the_question() {
+    let (mut app, script) = btw_scripted_app();
+    press_ask_btw(&mut app);
+    let dir = private_tempdir();
+    let path = dir.path().join(PASTED_IMAGE_FILE);
+    fs::write(&path, crate::inline_image::tests::png_bytes(4, 4)).unwrap();
+
+    app.update(Msg::Paste(path.display().to_string()));
+    app.settle_btw_images();
+    assert!(app.image_paste_rx.is_empty(), "{BTW_REACHED_MAIN}");
+    assert!(
+        app.input_box.pending_images().is_empty(),
+        "{BTW_REACHED_MAIN}"
+    );
+    type_into_btw(&mut app, BTW_QUESTION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    let request = script
+        .requests
+        .recv_timeout(BTW_RUN_DEADLINE)
+        .expect(BTW_NOT_SENT);
+    assert!(
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Image { .. })),
+        "{BTW_IMAGE_LEFT_BEHIND}"
+    );
 }
 
 #[test]
@@ -22139,7 +22277,7 @@ fn rendered_question(app: &mut App) -> String {
 
 fn question_btw_streaming(app: &mut App) {
     app.open_question_btw();
-    app.continue_btw(BTW_QUESTION.into(), BTW_QUESTION.into());
+    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION));
     assert!(app.btw.is_clarifying());
     assert!(app.btw.is_running());
 }

@@ -41,6 +41,7 @@ pub enum LedgerPurpose {
     Extract,
     ToolJsonRepair,
     Decision,
+    Image,
     Memory,
     Autopilot,
     CacheWarm,
@@ -58,6 +59,7 @@ impl LedgerPurpose {
             Self::Extract => "extract",
             Self::ToolJsonRepair => "tool_json_repair",
             Self::Decision => "decision",
+            Self::Image => "image",
             Self::Memory => "memory",
             Self::Autopilot => "autopilot",
             Self::CacheWarm => "cache_warm",
@@ -75,6 +77,7 @@ impl LedgerPurpose {
             "extract" => Some(Self::Extract),
             "tool_json_repair" => Some(Self::ToolJsonRepair),
             "decision" => Some(Self::Decision),
+            "image" => Some(Self::Image),
             "memory" => Some(Self::Memory),
             "autopilot" => Some(Self::Autopilot),
             "cache_warm" => Some(Self::CacheWarm),
@@ -87,6 +90,12 @@ impl LedgerPurpose {
     /// sees the spend as an event must not write another.
     pub const fn ledgered_at_source(self) -> bool {
         matches!(self, Self::Decision)
+    }
+
+    /// Whether a missing cost must stay missing. Its tokens are not chat
+    /// tokens, so pricing them at the session model's rates would invent one.
+    pub const fn never_estimated(self) -> bool {
+        matches!(self, Self::Decision | Self::Image)
     }
 }
 
@@ -130,7 +139,7 @@ impl TurnUsage {
                 cache_read: self.cache_read,
                 cost: self.cost,
                 subscription_cost: None,
-                no_cost_estimate: self.purpose == LedgerPurpose::Decision,
+                no_cost_estimate: self.purpose.never_estimated(),
             },
             cost: self.cost,
         }
@@ -566,6 +575,7 @@ mod tests {
     #[test_case(LedgerPurpose::Extract ; "extract")]
     #[test_case(LedgerPurpose::ToolJsonRepair ; "tool_json_repair")]
     #[test_case(LedgerPurpose::Decision ; "decision")]
+    #[test_case(LedgerPurpose::Image ; "image")]
     #[test_case(LedgerPurpose::Memory ; "memory")]
     #[test_case(LedgerPurpose::Autopilot ; "autopilot")]
     #[test_case(LedgerPurpose::CacheWarm ; "cache_warm")]

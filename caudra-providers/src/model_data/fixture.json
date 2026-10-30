@@ -2,7 +2,7 @@
   "$schema": "schema.json",
   "format": 1,
   "updated_at": "2026-10-29T17:32:35.211466379Z",
-  "content_sha256": "88db35136db2617fcaa770571c57e30db5685acdd06aa86abb955118f8a6a719",
+  "content_sha256": "a8440d7526cebd10db529b65be9c7079a08aeb233efc33c00fc913b3722e0953",
   "providers": [
     {
       "slug": "anthropic",
@@ -4290,6 +4290,53 @@
         "cache_read": 0.0
       },
       "source": "https://docs.typesafe.ai/models"
+    }
+  ],
+  "image_models": [
+    {
+      "backend": "fixture",
+      "id": "image-a",
+      "display_name": "Image A",
+      "default": true,
+      "pricing": {
+        "type": "per_image",
+        "image": 0.04,
+        "by_quality": {
+          "high": 0.16
+        },
+        "input_image": 0.01
+      },
+      "max_references": 4,
+      "qualities": [
+        "low",
+        "high"
+      ],
+      "seed": true,
+      "source": "fixture"
+    },
+    {
+      "backend": "fixture",
+      "id": "image-b",
+      "display_name": "Image B",
+      "pricing": {
+        "type": "per_megapixel",
+        "first": 0.03,
+        "extra": 0.015,
+        "input": 0.015
+      },
+      "source": "fixture"
+    },
+    {
+      "backend": "fixture",
+      "id": "image-c",
+      "display_name": "Image C",
+      "pricing": {
+        "type": "tokens",
+        "text_input": 5.0,
+        "image_input": 8.0,
+        "image_output": 30.0
+      },
+      "source": "fixture"
     }
   ],
   "catalog": {

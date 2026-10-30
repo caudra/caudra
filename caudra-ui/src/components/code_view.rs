@@ -22,7 +22,7 @@ use super::tool_display::{
     append_annotation, batch_sigil_style, call_header, compact_args_for, header_spans,
     header_timeout, header_workdir, inflected_header, keeps_clock, label_spans, names_job,
     names_tool, progress_lines, raw_toggle_label, repeats_tool, report_markdown, report_message,
-    returned_result, scroll_footer_text, subagent_annotation, title,
+    returned_result, returned_result_size, scroll_footer_text, subagent_annotation, title,
 };
 use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
@@ -1601,9 +1601,13 @@ fn child_annotation(
     model: Option<&SubagentModel>,
     scale: TokenScale,
 ) -> Option<String> {
-    let own = match entry.output.as_ref() {
-        Some(ToolOutput::Peers(output)) => Some(output.annotation()),
-        _ => entry.annotation.clone(),
+    let own = match (
+        returned_result(&entry.tool, entry.raw_input.as_ref()),
+        entry.output.as_ref(),
+    ) {
+        (Some(result), _) => returned_result_size(result, scale),
+        (None, Some(ToolOutput::Peers(output))) => Some(output.annotation()),
+        (None, _) => entry.annotation.clone(),
     }
     .or_else(|| match entry.status {
         BatchToolStatus::Pending => Some(QUEUED_ANNOTATION.to_owned()),
@@ -1687,20 +1691,30 @@ fn child_body(
         };
     }
     if let Some(result) = returned_result(&entry.tool, entry.raw_input.as_ref()) {
-        let mut body = ChildBody::from(render_tree_content(result, &folds, limits));
-        if let Some(output) = output.filter(|_| entry.status == BatchToolStatus::Error) {
-            let (lines, source) = plain_body(&output.as_text(), limits.width);
-            let mut trace = SourceTrace::default();
-            if let Some(tree) = body.source.take() {
-                trace.record(0, tree);
-            }
-            trace.record(body.lines.len(), source);
-            body.rows.resize(body.lines.len() + lines.len(), None);
-            body.links.rows.extend(LinkMap::none_for(&lines).rows);
-            body.lines.extend(lines);
-            body.source = trace.finish(&body.lines);
+        let tree = ChildBody::from(render_tree_content(result, &folds, limits));
+        let Some(output) = output else {
+            return tree;
+        };
+        let (mut lines, source) = plain_body(&output.as_text(), limits.width);
+        let mut trace = SourceTrace::default();
+        trace.record(0, source);
+        match tree.source {
+            Some(source) => trace.record(lines.len(), source),
+            None => trace.abandon(),
         }
-        return body;
+        let mut rows = vec![None; lines.len()];
+        rows.extend(tree.rows);
+        let mut links = LinkMap::none_for(&lines);
+        links.rows.extend(tree.links.rows);
+        lines.extend(tree.lines);
+        let source = trace.finish(&lines);
+        return ChildBody {
+            rows,
+            links,
+            source,
+            lines,
+            ..tree
+        };
     }
     if entry.status != BatchToolStatus::Error
         && let Some(picture) = output.and_then(|output| picture_body(output, limits.width))
@@ -6447,27 +6461,32 @@ mod tests {
     const RESULT_ACK: &str = "Output recorded.";
     const RESULT_REJECTED: &str = "Input does not match the required schema.";
 
-    #[test_case(BatchToolStatus::Success, RESULT_ACK, false; "accepted")]
-    #[test_case(BatchToolStatus::Error, RESULT_REJECTED, true; "rejected")]
-    fn a_returned_result_child_rests_open_as_its_tree(
-        status: BatchToolStatus,
-        answer: &str,
-        shows_answer: bool,
-    ) {
+    #[test_case(BatchToolStatus::Success, RESULT_ACK; "accepted")]
+    #[test_case(BatchToolStatus::Error, RESULT_REJECTED; "rejected")]
+    fn a_returned_result_child_rests_open_as_its_tree(status: BatchToolStatus, reply: &str) {
+        let result = serde_json::json!({ "summary": RESULT_SUMMARY });
+        let output = ToolOutput::Plain(reply.into());
+        let reply_size = output.annotation(TokenScale::UNIT).unwrap();
         let entry = BatchToolEntry {
             summary: STRUCTURED_OUTPUT_TOOL.into(),
             status,
-            raw_input: Some(serde_json::json!({ "summary": RESULT_SUMMARY })),
-            output: Some(ToolOutput::Plain(answer.into())),
+            annotation: Some(reply_size.clone()),
+            output: Some(output),
+            raw_input: Some(result.clone()),
             ..batch_entry(STRUCTURED_OUTPUT_TOOL, 0)
         };
         let limits = limits(BatchViews::default()).with_width(200);
         assert!(rests_open(&limits.policy, &entry));
         let card = render_batch(from_ref(&entry), false, &limits);
+        let header = line_text(&card.lines[0]);
         let text: String = card.lines.iter().map(line_text).collect();
-        assert!(text.contains(RESULT_SUMMARY), "{text}");
+        let result_size = returned_result_size(&result, TokenScale::UNIT).unwrap();
+        assert!(header.contains(&result_size), "{header}");
+        assert!(!header.contains(&reply_size), "{header}");
         assert!(!text.contains(STRUCTURED_OUTPUT_TOOL), "{text}");
-        assert_eq!(text.contains(answer), shows_answer, "{text}");
+        let reply = text.find(reply);
+        let tree = text.find(RESULT_SUMMARY);
+        assert!(reply.is_some() && tree > reply, "{text}");
         assert!(card.rows.contains(&Some(RowTarget::Node {
             child: 0,
             tree: 0,

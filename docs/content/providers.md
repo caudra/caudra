@@ -13,7 +13,9 @@ Caudra routes work through eleven jobs: **Chat**, **Plan**, **Subagent**, **Comp
 
 Press `Ctrl+F` on a model to mark it as a favorite, and again to unmark it. The list shows your favorites first, newest first, then the last 10 models you switched to under Recent. With favorites, `/model` opens on the current model's favorite row, or on the first favorite, instead of on the Chat job. Each model also stays in its provider's section, where a `★` marks a favorite and a `↺` a recent model. `/model next` or `Ctrl+X c` switches Chat to the favorite after the current model, and to the first favorite when the current model is not one. Favorites are saved globally, like bindings, and a favorite that `allowed_models` or `excluded_models` rules out is not shown. A task model name such as `sonnet` runs on the favorite it matches, and the main agent is told your favorites. See [Models and reasoning](/docs/commands/#models-and-reasoning).
 
-The last row of the Jobs section, **Decisions**, names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decisions model` opens that page directly, and `/decisions next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
+After the jobs, the **Decisions** row names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decisions model` opens that page directly, and `/decisions next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
+
+Below it, **Images** names the image model you picked, or `default`. Select it, or run `/model images`, to pick the model behind `image_generate`. See [Image endpoints](#image-endpoints).
 
 Bindings are saved globally in the `model.purposes` row of Caudra's SQLite state database and apply across sessions. Unbound jobs use these rules:
 
@@ -638,7 +640,7 @@ A `[SLUG.switching]` table takes these keys:
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
-| `strategy` | string | `ordered` | - | - | How Auto picks an account. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule, so capacity that is about to reset gets used first |
+| `strategy` | string | `drain` | - | - | How Auto picks an account. `drain` takes the account whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule |
 | `switch_below` | integer | `5` | 0 | 99 | The quota left in a watched window, in percent, below which a session moves to another account at its next request, even when that loses a warm prompt cache. It has to be lower than `prefer_below` |
 | `prefer_below` | integer | `20` | 1 | 100 | The quota left in a watched window, in percent, below which a session moves to another account once its prompt cache is cold anyway, such as in a new session or after compaction |
 | `windows` | string[] | every window the provider reports for the model | - | - | The quota windows the thresholds watch: `5h`, `weekly`, and `monthly` |
@@ -725,6 +727,75 @@ Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token
 |----------|--------|-------|------------|-------------|--------|--------------------------|
 | `openai` | `gpt-6-luna` | $0.10 | $0.01 | $0.125 | free | past 272K tokens: $0.20 input, $0.02 cache read, $0.25 cache write |
 | `typesafe` | `jev-1.14`, `jev-1.13`, `jev-latest`, `jev-preview` | $0.042 | free | free | free | same rates |
+
+### Image endpoints
+
+`image_generate`, which the model calls as `image.generate()` in [`code`](/docs/code/#image-generation), draws with one image model at a time. Image models are separate from chat models and jobs, and each is named `<backend>/<model>`, such as `bfl/flux-2-pro`. Caudra knows these backends without configuration:
+
+| Backend | Service | Signs in with |
+|---------|---------|---------------|
+| `chatgpt` | ChatGPT subscription | the `openai` subscription login |
+| `openai` | OpenAI API | an API key of the `openai` provider |
+| `google` | Google Gemini | an API key of the `google` provider |
+| `openrouter` | OpenRouter | an API key of the `openrouter` provider |
+| `xai` | xAI | an API key of the `xai` provider |
+| `bfl` | Black Forest Labs | `caudra auth login --image bfl`, or `BFL_API_KEY` |
+| `fal` | fal | `caudra auth login --image fal`, or `FAL_KEY` |
+
+A backend that signs in with a chat provider's API key also takes a key of its own. `caudra auth login --image <backend>` saves one in `auth/images/<backend>.json` under the state directory, and that key wins over the provider's key. `caudra auth logout --image <backend>` deletes it. `caudra auth status` lists every image backend and whether it can sign in.
+
+The model comes from the Images page of `/model` (`/model images`), else from [`[images] model`](/docs/configuration/#images) in the global `caudra.toml`, else from the default model of the first backend in the table above that can sign in. The page lists every model of every backend with its price, signed-in backends first, and **Default** clears the pick. The pick is saved globally, and the next image call in every session uses it.
+
+An image endpoint of your own is an `[images.<name>]` table in this file. Its models show on the Images page as `<name>/<model>`:
+
+```toml
+[images.together]
+wire = "openai"
+base_url = "https://api.together.xyz/v1"
+api_key_env = "TOGETHER_API_KEY"
+models = ["black-forest-labs/FLUX.1-schnell"]
+
+[images.local]
+wire = "openai"
+base_url = "http://127.0.0.1:8080/v1"
+models = ["sd-turbo"]
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `wire` | string | required | The API the endpoint speaks. `openai` covers any server with OpenAI's `/images/generations` and `/images/edits`, such as Together, DeepInfra, Z.AI, Alibaba Model Studio's compatible mode, LocalAI or stable-diffusion.cpp. |
+| `base_url` | string | required | API base URL, such as `https://api.together.xyz/v1`. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. |
+| `api_key_env` | string | unset | Environment variable holding the key when none is saved for this endpoint, never the key itself. A keyless endpoint, such as a local server, leaves it unset. |
+| `allow_http` | boolean | `false` | Opt-in for plain HTTP to a non-loopback host. |
+| `models` | string[] | unset | Model ids the Images page of `/model` offers for this endpoint, its default first. |
+
+A key saved with `caudra auth login --image <name>` wins over `api_key_env`. An endpoint with no `api_key_env` and no saved key sends no key, which suits a local server. Requests go through the [network proxy](/docs/cli/#network-proxies).
+
+#### Image prices
+
+The image card shows what each call cost: `$0.04` when the backend reported its charge, `≈$0.04` when Caudra priced it from the table below, `plan` when a subscription paid, and nothing for a model outside the table. Each call counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose, and toward the session's spend and run budgets. A call that the backend accepted counts, priced from the table, even when you cancel it before the image arrives. Prices are in US dollars and come from the signed model list, so they can change without a new Caudra release. A per-megapixel price charges the first megapixel of each image at one rate and each further megapixel, rounded up, at another.
+
+| Model | Price | Notes |
+|-------|-------|-------|
+| `chatgpt/gpt-image-2.5-sunburst` | the subscription plan | The most capable GPT Image model and the better editor |
+| `chatgpt/gpt-image-2.5-flare` | the subscription plan | Faster than Sunburst at the same price |
+| `openai/gpt-image-2.5-sunburst` | per 1M tokens: $5 text input, $8 image input, $30 image output |  |
+| `openai/gpt-image-2.5-flare` | per 1M tokens: $5 text input, $8 image input, $30 image output |  |
+| `google/gemini-nano-banana-2.1` | per 1M tokens: $1.5 text input, $1.5 image input, $30 image output |  |
+| `google/gemini-3-pro-image` | per 1M tokens: $2 text input, $2 image input, $120 image output |  |
+| `openrouter/openai/gpt-image-2.5-sunburst` | per 1M tokens: $5 text input, $8 image input, $30 image output |  |
+| `openrouter/openai/gpt-image-2.5-flare` | per 1M tokens: $5 text input, $8 image input, $30 image output |  |
+| `openrouter/google/gemini-nano-banana-2.1` | per 1M tokens: $1.5 text input, $1.5 image input, $30 image output |  |
+| `openrouter/google/gemini-3-pro-image` | per 1M tokens: $2 text input, $2 image input, $120 image output |  |
+| `openrouter/black-forest-labs/flux.2-pro` | $0.03 for the first megapixel, $0.03 for each further one |  |
+| `openrouter/black-forest-labs/flux-3-image` | $0.048 per image | Priced at 1K: 768 px costs $0.041, 2K $0.10 and 4K $0.607 |
+| `openrouter/bytedance-seed/seedream-5-0-pro` | $0.045 per image, $0.003 per reference image | High resolution costs $0.09 |
+| `openrouter/x-ai/grok-imagine-image-2.0` | $0.04 per image, $0.06 at `medium`, $0.01 per reference image | Priced at 1K: 2K costs $0.02 more |
+| `openrouter/qwen/qwen-image-3-pro` | $0.04 per image, $0.003 per reference image | Priced at 1K: 2K costs $0.075 |
+| `openrouter/recraft/recraft-v4.1-pro` | $0.21 per image |  |
+| `xai/grok-imagine-image-2.0` | $0.04 per image, $0.01 per reference image |  |
+| `bfl/flux-2-pro` | $0.03 for the first megapixel, $0.015 for each further one, $0.015 per reference megapixel |  |
+| `fal/fal-ai/flux-2-pro` | $0.03 for the first megapixel, $0.015 for each further one, $0.015 per reference megapixel |  |
 
 ### Plans
 

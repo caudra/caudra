@@ -24,6 +24,8 @@ const OUT_PARAM: &str = "out";
 const QUALITY_PARAM: &str = "quality";
 const SIZE_PARAM: &str = "size";
 const IMAGES_PARAM: &str = "images";
+const ASPECT_RATIO_PARAM: &str = "aspect_ratio";
+const SEED_PARAM: &str = "seed";
 const NAME_PARAM: &str = "name";
 const ARGS_PARAM: &str = "args";
 const AGENT_BUDGET_PARAM: &str = "agent_budget";
@@ -56,7 +58,9 @@ const AUTOMATION_ARGS: Param = Param::optional(
 );
 const PATH_FIELD: &str = "path";
 const TEXT_FIELD: &str = "text";
-const IMAGE_UNAVAILABLE: &str = "image is unavailable: it needs a ChatGPT subscription login (`caudra auth login openai`) and the `images` tool group, which the profile or `disabled_tools` may turn off";
+const MODEL_FIELD: &str = "model";
+const COST_FIELD: &str = "cost";
+const IMAGE_UNAVAILABLE: &str = "image is unavailable: no image backend is signed in (see the Images page of `/model`), or the profile or `disabled_tools` turns off the `images` tool group";
 const HOST_UNAVAILABLE: &str = "host is unavailable: the profile or `disabled_tools` turns off the `execution` tool group, or this session's Workcell does not offer it";
 const WORKFLOW_DISABLED: &str = "workflow is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 const AUTOMATION_DISABLED: &str = "automation is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
@@ -132,9 +136,9 @@ static AUTOMATION: ToolBacking = ToolBacking {
 
 pub static IMAGE_DOC: ModuleDoc = ModuleDoc {
     namespace: IMAGE_MODULE,
-    summary: "`image`: generate a raster image with a ChatGPT subscription; `image.generate`.",
-    page: "image: raster images generated through the ChatGPT subscription login (`caudra auth login openai`), billed against that plan. Prefer SVG, HTML/CSS or canvas when the asset can be written directly.\n\
-Example: `saved = await image.generate(\"a pixel-art fox, transparent background\", \"assets/fox.png\", size=\"1024x1024\")`, then `view_image` on `saved[\"path\"]` to see it.",
+    summary: "`image`: generate a raster image with the image model picked in `/model`; `image.generate`.",
+    page: "image: raster images from the image model picked on the Images page of `/model`, or set by `[images] model`. A call billed to an API key costs money. Prefer SVG, HTML/CSS or canvas when the asset can be written directly.\n\
+Example: `saved = await image.generate(\"a pixel-art fox, transparent background\", \"assets/fox.png\", aspect_ratio=\"1:1\")`, then `view_image` on `saved[\"path\"]` to see it.",
     members: &[MemberDoc {
         name: "generate",
         params: &[
@@ -146,15 +150,15 @@ Example: `saved = await image.generate(\"a pixel-art fox, transparent background
             ),
             Param::optional(
                 QUALITY_PARAM,
-                Type::OneOf(&["low", "medium", "high", "xhigh", "max", "auto"]),
+                Type::Str,
                 Fallback::Null,
-                "",
+                "One of the model's quality levels, such as `low`, `medium` or `high`.",
             ),
             Param::optional(
                 SIZE_PARAM,
                 Type::Str,
                 Fallback::Null,
-                "`auto` or `WIDTHxHEIGHT`, both multiples of 16.",
+                "`auto`, exact `WIDTHxHEIGHT` pixels, or a resolution tier: `1K`, `2K` or `4K`.",
             ),
             Param::optional(
                 IMAGES_PARAM,
@@ -162,14 +166,27 @@ Example: `saved = await image.generate(\"a pixel-art fox, transparent background
                 Fallback::Null,
                 "Reference images, in the order the prompt describes them.",
             ),
+            Param::optional(
+                ASPECT_RATIO_PARAM,
+                Type::Str,
+                Fallback::Null,
+                "`W:H`, such as `16:9`. Combines with a tier in `size`, not with exact pixels.",
+            ),
+            Param::optional(
+                SEED_PARAM,
+                Type::Int,
+                Fallback::Null,
+                "Seed for a repeatable result, on models that take one.",
+            ),
         ],
         returns: Type::Dict,
         awaited: true,
         replay_safe: false,
         read_first: true,
-        page: "Saves one PNG and returns `{\"path\", \"text\"}`: where it was saved and the tool's note. It never overwrites: a local file that exists gets a versioned name, so read `path`.\n\
+        page: "Saves one PNG and returns `path`, where it was saved, and `text`, the tool's note, which lists any setting the model ignored. A local save also returns `model`, the `<backend>/<model>` that drew it, and `cost` in US dollars, `None` when unknown. It never overwrites: a local file that exists gets a versioned name, so read `path`.\n\
 - `out` is relative to the project directory unless absolute.\n\
-- `size` is `auto` or `WIDTHxHEIGHT`, both multiples of 16, the long edge at most 3840, at most 3:1, between 655,360 and 8,294,400 pixels.\n\
+- `size` is `auto`, `WIDTHxHEIGHT`, or a resolution tier `1K`, `2K` or `4K`; `aspect_ratio` is `W:H`, such as `16:9`. Give exact pixels or a ratio, not both. Each model rounds to what it supports.\n\
+- `quality` is one of the model's levels, such as `low`, `medium` or `high`; leave it out for the model's default.\n\
 - `images` are reference images, described in prompt order; name their roles in `prompt` (\"Image 1: style reference\").\n\
 - Asks under `image_generate`'s own permission rules. One image per call; `asyncio.gather` several calls for several assets.",
     }],
@@ -493,7 +510,18 @@ impl HostModule for ToolModule {
 /// card's own fields for the outputs that have them.
 pub fn output_value(output: &ToolOutput) -> Option<Value> {
     match output {
-        ToolOutput::SavedImage { path, text } => Some(json!({PATH_FIELD: path, TEXT_FIELD: text})),
+        ToolOutput::SavedImage {
+            path,
+            text,
+            generated,
+        } => {
+            let mut value = json!({PATH_FIELD: path, TEXT_FIELD: text});
+            if let Some(generated) = generated {
+                value[MODEL_FIELD] = json!(generated.model);
+                value[COST_FIELD] = json!(generated.cost.usd());
+            }
+            Some(value)
+        }
         ToolOutput::Environment {
             headline,
             summary,
@@ -516,9 +544,12 @@ pub fn output_value(output: &ToolOutput) -> Option<Value> {
 mod tests {
     use test_case::test_case;
 
+    use caudra_providers::images::ImageCost;
+
     use super::*;
     use crate::AgentMode;
     use crate::tools::test_support::stub_ctx;
+    use crate::types::ImageProvenance;
 
     /// Every member a module documents is a call it makes, and each tool it makes calls of is
     /// one of the tools only modules reach.
@@ -565,10 +596,26 @@ mod tests {
         let output = ToolOutput::SavedImage {
             path: "a.png".to_owned(),
             text: "saved".to_owned(),
+            generated: None,
         };
         assert_eq!(
             output_value(&output),
             Some(json!({"path": "a.png", "text": "saved"}))
         );
+    }
+
+    #[test]
+    fn a_generated_image_also_reads_as_its_model_and_cost() {
+        let output = ToolOutput::SavedImage {
+            path: "a.png".to_owned(),
+            text: "saved".to_owned(),
+            generated: Some(ImageProvenance {
+                model: "openai/gpt-image-2.5-flare".to_owned(),
+                cost: ImageCost::Reported(0.04),
+            }),
+        };
+        let value = output_value(&output).unwrap();
+        assert_eq!(value[MODEL_FIELD], "openai/gpt-image-2.5-flare");
+        assert_eq!(value[COST_FIELD], 0.04);
     }
 }

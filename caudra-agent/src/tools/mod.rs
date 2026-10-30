@@ -63,13 +63,14 @@ use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
+use caudra_config::providers::ProvidersConfig;
 use caudra_config::{Feature, FeatureFlags, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
+use caudra_providers::images::images_available;
 use caudra_providers::provider::Provider;
 use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
-use caudra_storage::accounts::{StoredSecret, list_accounts};
 use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -311,27 +312,19 @@ pub fn feature_exclusions(features: FeatureFlags) -> impl Iterator<Item = &'stat
 }
 
 /// Same gate for tools that need a credential the user may not have. Offering
-/// `image_generate` to someone with no ChatGPT subscription only buys a tool
-/// call that always fails. Read every time rather than cached: logging in
-/// mid-session is the expected recovery from that tool's own error message.
+/// `image_generate` to someone with no image backend signed in only buys a
+/// tool call that always fails. Read every time rather than cached: signing
+/// in mid-session is the expected recovery from that tool's own error.
 pub fn credential_exclusions() -> &'static [&'static str] {
-    exclusions_without(openai_subscription_available())
-}
-
-fn openai_subscription_available() -> bool {
-    StateDir::resolve().is_ok_and(|dir| {
-        list_accounts(&dir, OPENAI_PROVIDER_SLUG).is_ok_and(|accounts| {
-            accounts
-                .iter()
-                .any(|(_, account)| matches!(account.secret, StoredSecret::OAuth(_)))
-        })
-    })
+    exclusions_without(
+        StateDir::resolve().is_ok_and(|dir| images_available(&dir, &ProvidersConfig::load())),
+    )
 }
 
 /// Split from the lookup so the policy is testable without depending on
 /// whether the machine running the tests happens to be logged in.
-fn exclusions_without(openai_subscription: bool) -> &'static [&'static str] {
-    if openai_subscription {
+fn exclusions_without(images_available: bool) -> &'static [&'static str] {
+    if images_available {
         &[]
     } else {
         &[IMAGE_GENERATE_TOOL_NAME]
@@ -352,8 +345,6 @@ pub const FILE_INDEX_TOOL_NAME: &str = "file_index";
 pub const FILE_READ_TOOL_NAME: &str = "file_read";
 pub const FILE_WRITE_TOOL_NAME: &str = "file_write";
 pub const IMAGE_GENERATE_TOOL_NAME: &str = "image_generate";
-/// The only backend `image_generate` can reach today.
-const OPENAI_PROVIDER_SLUG: &str = "openai";
 pub const MEMORY_TOOL_NAME: &str = "memory";
 pub const QUESTION_TOOL_NAME: &str = "question";
 pub const REQUEST_SECRET_TOOL_NAME: &str = "request_secret";
@@ -1229,13 +1220,13 @@ mod tests {
         );
     }
 
-    #[test_case(true  ; "subscribed_user_is_offered_image_generate")]
-    #[test_case(false ; "unsubscribed_user_never_learns_it_exists")]
-    fn image_generate_is_gated_on_an_openai_subscription(subscribed: bool) {
-        let excluded = exclusions_without(subscribed);
+    #[test_case(true  ; "signed_in_user_is_offered_image_generate")]
+    #[test_case(false ; "signed_out_user_never_learns_it_exists")]
+    fn image_generate_is_gated_on_an_image_backend(available: bool) {
+        let excluded = exclusions_without(available);
         assert_eq!(
             excluded.contains(&IMAGE_GENERATE_TOOL_NAME),
-            !subscribed,
+            !available,
             "a tool that can only fail must not be advertised"
         );
     }

@@ -4,14 +4,16 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudra_agent::agent::aside::run_aside;
+use caudra_agent::agent::aside::{AsideQuestion, run_aside};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
 use caudra_agent::{
     AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, History,
     HistorySnapshot,
 };
-use caudra_providers::{CacheKey, ContentBlock, Message, Role, format_tokens, project_messages};
+use caudra_providers::{
+    CacheKey, ContentBlock, ImageSource, Message, Role, format_tokens, project_messages,
+};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::media::MediaStore;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
@@ -21,13 +23,19 @@ use ratatui::layout::{Position, Rect};
 
 use crate::chat::Chat;
 use crate::components::command::{ASIDE_CATCHUP, ASIDE_NEW, CommandAction};
+use crate::components::input::{InputBox, InputState, Submission, image_chip_label};
 use crate::components::keybindings::key;
+use crate::components::paste_editor::PasteEditorTarget;
 use crate::components::side_transcript::{MOVED_ON_NOTE, SideAction, SideFooter, SideTranscript};
 use crate::components::status_bar::context_share;
 use crate::components::tooltip::Tip;
 use crate::components::{DisplayMessage, DisplayRole, Overlay};
+use crate::image::try_parse_image_path;
+use crate::inline_image::ImageRef;
+use crate::input_document::{InputDraft, PasteId};
 use crate::repaint::{Cadence, Dirty};
 
+use super::image_paste::ImageLoad;
 use super::{App, COPIED_SELECTION, HISTORY_UNREADABLE, PermissionRouting};
 
 const TITLE: &str = " /btw · Side conversation ";
@@ -235,7 +243,7 @@ pub(crate) struct BtwThread {
     /// The questions answered over the current base, with the answer each
     /// ended on: what a rebase quotes once their tool turns are dropped.
     answered: Vec<(String, String)>,
-    pending: Option<String>,
+    pending: Option<AsideQuestion>,
     clarification_context: Option<String>,
     /// The transcript already says the conversation moved on past it.
     moved_on: bool,
@@ -305,19 +313,17 @@ impl BtwThread {
 
     /// A question that never settled is replaced rather than kept: the run
     /// that carried it failed, so the model never answered it.
-    fn ask(&mut self, question: String) {
+    fn ask(&mut self, question: AsideQuestion) {
         self.pending = Some(question);
     }
 
-    fn ask_clarification(&mut self, question: String, context: String) {
+    fn ask_clarification(&mut self, mut question: AsideQuestion, context: String) {
         let changed = self.clarification_context.as_ref() != Some(&context)
             || self.pending.is_some()
             || self.answered.is_empty();
-        let question = if changed {
-            format!("{CLARIFICATION_REMINDER}\n\n{context}\n\n{question}")
-        } else {
-            question
-        };
+        if changed {
+            question.text = format!("{CLARIFICATION_REMINDER}\n\n{context}\n\n{}", question.text);
+        }
         self.clarification_context = Some(context);
         self.ask(question);
     }
@@ -326,10 +332,22 @@ impl BtwThread {
     /// earlier exchanges ride the first question only: a later copy would
     /// say nothing new and move the cache boundary for every follow-up.
     fn question(&self) -> String {
-        let question = self.pending.clone().unwrap_or_default();
+        let question = self
+            .pending
+            .as_ref()
+            .map_or_else(String::new, |pending| pending.text.clone());
         match self.digest().filter(|_| self.answered.is_empty()) {
             Some(digest) => format!("{digest}{ROUND_SEPARATOR}{question}"),
             None => question,
+        }
+    }
+
+    /// The pending question as it goes out: [`Self::question`]'s text with
+    /// what the composer attached to it.
+    fn asked(&self) -> AsideQuestion {
+        AsideQuestion {
+            text: self.question(),
+            ..self.pending.clone().unwrap_or_default()
         }
     }
 
@@ -342,7 +360,7 @@ impl BtwThread {
         };
         match answered {
             Some(messages) => {
-                self.answered.push((question, final_answer(&messages)));
+                self.answered.push((question.text, final_answer(&messages)));
                 self.messages = messages;
             }
             None => self.clarification_context = None,
@@ -361,7 +379,7 @@ impl BtwThread {
 
     #[cfg(test)]
     pub(super) fn pending(&self) -> Option<&str> {
-        self.pending.as_deref()
+        self.pending.as_ref().map(|pending| pending.text.as_str())
     }
 
     #[cfg(test)]
@@ -472,6 +490,8 @@ pub(crate) struct Btw {
     sender: Sender<Envelope>,
     events: Receiver<Envelope>,
     runs: u64,
+    /// Pictures still loading, each for the side question it was pasted into.
+    images: Vec<(RunOwner, ImageLoad)>,
 }
 
 impl Default for Btw {
@@ -484,6 +504,7 @@ impl Default for Btw {
             sender,
             events,
             runs: 0,
+            images: Vec::new(),
         }
     }
 }
@@ -557,10 +578,37 @@ impl Btw {
         }
     }
 
-    pub(crate) fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+    pub(crate) fn view(&mut self, frame: &mut Frame, area: Rect, ghost: Option<&str>) -> Rect {
         self.side
             .as_mut()
-            .map_or_else(Rect::default, |side| side.window.view(frame, area))
+            .map_or_else(Rect::default, |side| side.window.view(frame, area, ghost))
+    }
+
+    /// The composer keys type into: the shown window's while it takes text,
+    /// `fallback` otherwise.
+    pub(super) fn composer_or<'a>(&'a mut self, fallback: &'a mut InputBox) -> &'a mut InputBox {
+        match self
+            .side
+            .as_mut()
+            .filter(|side| side.window.text_input_active())
+        {
+            Some(side) => side.window.composer_mut(),
+            None => fallback,
+        }
+    }
+
+    /// The shown window's composer, while it takes text.
+    pub(super) fn composer(&self) -> Option<&InputBox> {
+        self.window()?.composer()
+    }
+
+    /// Every composer a thread keeps, shown or closed, so each resolves
+    /// mentions and commits as the session's own does.
+    pub(super) fn composers_mut(&mut self) -> impl Iterator<Item = &mut InputBox> {
+        self.side
+            .iter_mut()
+            .chain(self.parked.values_mut())
+            .map(|side| side.window.composer_mut())
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> SideAction {
@@ -635,6 +683,35 @@ impl Overlay for Btw {
     }
 }
 
+/// `text`, asked with what `submission` attached.
+fn aside_question(submission: &Submission, text: String) -> AsideQuestion {
+    AsideQuestion {
+        text,
+        images: submission.images.clone(),
+        mentions: submission.mentions.clone(),
+        commits: submission.commits.clone(),
+    }
+}
+
+/// The label `/catchup` shows for the question it asks, narrowed to `focus`.
+fn catchup_question(focus: &str) -> (String, String) {
+    match focus.is_empty() {
+        true => (CATCHUP_HEADER.to_owned(), CATCHUP_PROMPT.to_owned()),
+        false => (
+            format!("{CATCHUP_HEADER}: {focus}"),
+            format!("{CATCHUP_PROMPT}{CATCHUP_FOCUS_PREFIX}{focus}"),
+        ),
+    }
+}
+
+/// Whether the thread reads a conversation with a prompt in it to catch up on.
+fn reads_a_prompt(thread: &BtwThread) -> bool {
+    thread
+        .messages
+        .iter()
+        .any(|message| matches!(message.role, Role::User))
+}
+
 /// What the status bar says when a run ends behind a closed window.
 pub(super) fn background_flash(outcome: &str) -> String {
     format!(
@@ -656,7 +733,7 @@ async fn ask_aside(
     store: MediaStore,
     events: EventSender,
     cancel: CancelToken,
-    question: String,
+    question: AsideQuestion,
 ) -> AsideReply {
     caudra_agent::load_stored_media(&mut messages, &store).await;
     let mut history = History::new(messages);
@@ -676,7 +753,7 @@ impl App {
             self.ui_config.clone(),
             self.lua_event_handle.clone(),
         );
-        SideTranscript::new(title, footer, chat)
+        SideTranscript::new(title, footer, chat).with_composer(self.input_box.aside())
     }
 
     pub(super) fn open_question_btw(&mut self) {
@@ -750,7 +827,7 @@ impl App {
         if self.btw.runs_shown() && (self.btw.is_clarifying() || self.btw.awaits_approval()) {
             self.stop_btw_run();
         }
-        self.btw_palette.close();
+        self.close_btw_dropdowns();
         let Some(mut side) = self.btw.side.take() else {
             return;
         };
@@ -771,41 +848,120 @@ impl App {
         }
     }
 
-    /// The palette takes the keys it has a use for while the line names a
-    /// command; the window takes the rest.
+    /// The popups over the composer take the keys they have a use for, as
+    /// they do over the session's own composer: the `@` and `#` popups, then
+    /// the slash palette. The window takes the rest. The paste chord attaches
+    /// the picture on the clipboard.
     pub(super) fn handle_btw_key(&mut self, key: KeyEvent) {
+        if key::PASTE.matches(key) && self.btw.text_input_active() {
+            return self.paste_btw_clipboard_image();
+        }
+        let mention = self.mention_popup.handle_key(key);
+        if self.handle_mention_action(mention).is_some() {
+            return;
+        }
+        let commit = self.commit_popup.handle_key(key);
+        if self.handle_commit_action(commit).is_some() {
+            return;
+        }
         match self.btw_palette.handle_key(key) {
             CommandAction::Passthrough => {
                 let action = self.btw.handle_key(key);
                 self.handle_btw_action(action);
-                self.sync_btw_palette();
+                self.sync_btw_dropdowns();
             }
             action => self.handle_btw_palette_action(action),
         }
     }
 
-    /// Typed or pasted text, which the palette then follows.
+    /// Typed or pasted text, which the popups then follow.
     pub(super) fn handle_btw_text(&mut self, text: &str, paste: bool) -> bool {
         let taken = self.btw.handle_text(text, paste);
-        self.sync_btw_palette();
+        self.sync_btw_dropdowns();
         taken
     }
 
-    /// Follows the composer's line with the slash palette. A clarification
-    /// has none: its line is about the form.
-    fn sync_btw_palette(&mut self) {
+    /// A paste into `/btw`, which attaches the pictures it names, or the one
+    /// on the clipboard when it is empty, as the session's composer does.
+    pub(super) fn paste_into_btw(&mut self, text: &str) {
+        if text.is_empty() {
+            return self.paste_btw_clipboard_image();
+        }
+        let pictures: Vec<_> = text.lines().filter_map(try_parse_image_path).collect();
+        if pictures.is_empty() {
+            self.handle_btw_text(text, true);
+            return;
+        }
+        for (path, media_type) in pictures {
+            if let Some(load) = self.load_file_image(path, media_type) {
+                self.queue_btw_image(load);
+            }
+        }
+    }
+
+    fn paste_btw_clipboard_image(&mut self) {
+        if self.btw.images.is_empty()
+            && let Some(load) = self.load_clipboard_image()
+        {
+            self.queue_btw_image(load);
+        }
+    }
+
+    fn queue_btw_image(&mut self, load: ImageLoad) {
+        if let Some(side) = &self.btw.side {
+            self.btw.images.push((RunOwner::of(side), load));
+        }
+    }
+
+    /// Attaches each picture that finished loading to the side question it
+    /// was pasted into, shown or kept. One whose thread is gone is dropped.
+    fn poll_btw_images(&mut self) -> Dirty {
+        let mut dirty = Dirty::NO;
+        let mut index = 0;
+        while index < self.btw.images.len() {
+            let Ok(result) = self.btw.images[index].1.try_recv() else {
+                index += 1;
+                continue;
+            };
+            let (owner, _) = self.btw.images.swap_remove(index);
+            dirty = Dirty::YES;
+            if let Some(image) = self.landed_image(result)
+                && let Some(side) = self.btw.owner_mut(&owner)
+            {
+                side.window.composer_mut().attach_image(image);
+            }
+        }
+        dirty
+    }
+
+    /// Follows the composer's line with the slash palette, and its caret
+    /// with the `@` and `#` popups. A clarification has no palette: its line
+    /// is about the form.
+    pub(super) fn sync_btw_dropdowns(&mut self) {
+        self.sync_btw_palette();
+        self.sync_mention_popups();
+    }
+
+    pub(super) fn sync_btw_palette(&mut self) {
         let line = self
             .btw
             .side
             .as_ref()
             .filter(|side| side.context.is_none())
-            .and_then(|side| side.window.composer_line());
+            .and_then(|side| side.window.composer())
+            .map(|composer| (composer.palette_text(), composer.buffer.palette_caret()));
         match line {
             Some((line, caret)) => {
                 let _ = self.btw_palette.sync(&line, caret, false);
             }
             None => self.btw_palette.close(),
         }
+    }
+
+    fn close_btw_dropdowns(&mut self) {
+        self.btw_palette.close();
+        self.mention_popup.close();
+        self.commit_popup.close();
     }
 
     /// A command the palette ran goes in as the window's Enter would send
@@ -816,54 +972,104 @@ impl App {
         };
         match action {
             CommandAction::Consumed | CommandAction::Passthrough => return,
-            CommandAction::Complete(completion) => window.complete(&completion),
+            CommandAction::Complete(completion) => window.composer_mut().complete(&completion),
             CommandAction::Run(completion) => {
-                window.complete(&completion);
+                window.composer_mut().complete(&completion);
                 let action = window.handle_key(KeyEvent::from(KeyCode::Enter));
                 self.handle_btw_action(action);
             }
             CommandAction::Usage(usage) => return self.flash(usage),
         }
-        self.sync_btw_palette();
+        self.sync_btw_dropdowns();
     }
 
-    /// The window, and the palette over its composer.
+    /// The window, and the popups over its composer.
     pub(super) fn view_btw(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        let rect = self.btw.view(frame, area);
-        if let Some(composer) = self.btw.window().and_then(SideTranscript::composer_area)
-            && self.btw_palette.is_active()
-        {
-            self.btw_palette.view(frame, composer);
+        let ghost = self.btw_palette.ghost();
+        let rect = self.btw.view(frame, area, ghost.as_deref());
+        if let Some(composer) = self.btw.window().and_then(SideTranscript::composer_area) {
+            if self.btw_palette.is_active() {
+                self.btw_palette.view(frame, composer);
+            }
+            self.mention_popup.view(frame, composer);
+            self.commit_popup.view(frame, composer);
         }
         rect
     }
 
     /// Runs a command typed in the `/btw` composer, or asks the line. A
-    /// command that acts on the session says it does not run here.
-    fn submit_btw(&mut self, line: String) {
-        if self.btw.is_clarifying() || !line.starts_with('/') {
-            return self.continue_btw(line.clone(), line);
-        }
-        let command = self.btw_palette.parse(&line);
-        match command.name.as_str() {
-            ASIDE_NEW => self.clear_btw_thread(),
-            ASIDE_CATCHUP => self.start_catchup(command.args.trim()),
-            name => {
-                if let Some(custom) = self.btw_palette.find_custom_command(name) {
-                    let question = custom.render(&command.args);
-                    self.continue_btw(line, question);
-                } else if self.command_palette.resolve(name).is_some() {
-                    self.flash(format!("{name}{NOT_IN_BTW}"));
-                    self.restore_btw_draft(&line);
-                } else {
-                    self.continue_btw(line.clone(), line);
+    /// command that acts on the session says it does not run here. What the
+    /// composer attached goes with whatever is asked, and back into it with
+    /// the line when nothing is.
+    fn submit_btw(&mut self, submission: Submission) {
+        let line = submission.text.clone();
+        let asked = if self.btw.is_clarifying() || !line.starts_with('/') {
+            let question = aside_question(&submission, line.clone());
+            self.continue_btw(line, question)
+        } else {
+            let command = self.btw_palette.parse(&line);
+            match command.name.as_str() {
+                ASIDE_NEW => {
+                    self.clear_btw_thread();
+                    true
+                }
+                ASIDE_CATCHUP => {
+                    let (header, text) = catchup_question(command.args.trim());
+                    let question = aside_question(&submission, text);
+                    self.open_btw(header, question, reads_a_prompt)
+                }
+                name => {
+                    if let Some(custom) = self.btw_palette.find_custom_command(name) {
+                        let question = aside_question(&submission, custom.render(&command.args));
+                        self.continue_btw(line, question)
+                    } else if self.command_palette.resolve(name).is_some() {
+                        self.flash(format!("{name}{NOT_IN_BTW}"));
+                        false
+                    } else {
+                        let question = aside_question(&submission, line.clone());
+                        self.continue_btw(line, question)
+                    }
                 }
             }
+        };
+        if !asked {
+            self.restore_btw_draft(InputState::new(submission.draft, submission.images));
         }
     }
 
-    /// Whether the pointer was the window's or its palette's.
+    /// Opens the long paste the composer folded, to edit it in place.
+    fn open_btw_paste_editor(&mut self, id: PasteId) {
+        if let Some(text) = self
+            .btw
+            .composer()
+            .and_then(|composer| composer.paste_text(id))
+        {
+            let text = text.to_owned();
+            self.paste_editor.open(PasteEditorTarget::Btw, id, text);
+        }
+    }
+
+    fn open_btw_image(&mut self, index: usize) {
+        let image = self
+            .btw
+            .composer()
+            .and_then(|composer| composer.pending_images().get(index))
+            .and_then(|source| ImageRef::from_source(source, &image_chip_label(index)));
+        if let Some(image) = image {
+            self.open_image_viewer(image);
+        }
+    }
+
+    /// Whether the pointer was the window's or the popups' over its composer.
     pub(super) fn handle_btw_mouse(&mut self, event: MouseEvent) -> bool {
+        let mention = self.mention_popup.handle_mouse(event);
+        if self.handle_mention_action(mention).is_some() {
+            return true;
+        }
+        let commit = self.commit_popup.handle_mouse(event);
+        if self.handle_commit_action(commit).is_some() {
+            return true;
+        }
         match self.btw_palette.handle_mouse(event) {
             CommandAction::Passthrough => {}
             action => {
@@ -890,7 +1096,9 @@ impl App {
             SideAction::Close => self.btw_closed(),
             SideAction::Copy(text) => self.copy_to_clipboard(&text),
             SideAction::CopySelection(text) => self.copy_labelled(&text, COPIED_SELECTION),
-            SideAction::Submit(line) => self.submit_btw(line),
+            SideAction::Submit(submission) => self.submit_btw(submission),
+            SideAction::EditPaste(id) => self.open_btw_paste_editor(id),
+            SideAction::OpenImage(index) => self.open_btw_image(index),
             SideAction::Clear => self.clear_btw_thread(),
             SideAction::Interrupt => self.stop_btw_run(),
         }
@@ -915,7 +1123,7 @@ impl App {
         {
             self.stop_btw_run();
         }
-        self.btw_palette.close();
+        self.close_btw_dropdowns();
         if let Some(side) = self.btw.side.take() {
             self.unmark_btw_cutoff(side.task.as_deref());
         }
@@ -1184,28 +1392,24 @@ impl App {
     /// Asks `question`, which waits in an open window's composer when it
     /// cannot be asked yet.
     pub(crate) fn start_btw(&mut self, question: String) {
-        if !self.open_btw(question.clone(), question.clone(), |_| true) {
-            self.restore_btw_draft(&question);
+        if !self.open_btw(
+            question.clone(),
+            AsideQuestion::text(question.clone()),
+            |_| true,
+        ) {
+            let draft = InputDraft {
+                text: question,
+                ..InputDraft::default()
+            };
+            self.restore_btw_draft(InputState::new(draft, Vec::new()));
         }
     }
 
     /// A `/btw` with a canned question, headed by a short label rather than
     /// the prompt, so the transcript does not repeat the whole prompt.
     pub(crate) fn start_catchup(&mut self, focus: &str) {
-        let (header, question) = if focus.is_empty() {
-            (CATCHUP_HEADER.to_owned(), CATCHUP_PROMPT.to_owned())
-        } else {
-            (
-                format!("{CATCHUP_HEADER}: {focus}"),
-                format!("{CATCHUP_PROMPT}{CATCHUP_FOCUS_PREFIX}{focus}"),
-            )
-        };
-        self.open_btw(header, question, |thread| {
-            thread
-                .messages
-                .iter()
-                .any(|message| matches!(message.role, Role::User))
-        });
+        let (header, question) = catchup_question(focus);
+        self.open_btw(header, AsideQuestion::text(question), reads_a_prompt);
     }
 
     /// Asks `question` in the thread the focused conversation kept, caught
@@ -1215,7 +1419,7 @@ impl App {
     fn open_btw(
         &mut self,
         header: String,
-        question: String,
+        question: AsideQuestion,
         answerable: fn(&BtwThread) -> bool,
     ) -> bool {
         let task = self.active_subagent_id().map(str::to_owned);
@@ -1264,40 +1468,41 @@ impl App {
 
     /// Asks the next question over the same thread, so it stays one cached
     /// lineage, unless the conversation moved on since, when the thread
-    /// catches up with it first.
-    pub(crate) fn continue_btw(&mut self, header: String, question: String) {
+    /// catches up with it first. False, with the reason flashed, when it was
+    /// not asked.
+    pub(crate) fn continue_btw(&mut self, header: String, question: AsideQuestion) -> bool {
         let _ = self.poll_btw_run();
         let Some(side) = &self.btw.side else {
-            return;
+            return false;
         };
         let clarifying = side.context.is_some();
         if side.thread.is_none() {
             let task = side.task.clone();
             let Some(thread) = self.capture_btw_thread(task.as_deref()) else {
-                self.restore_btw_draft(&question);
-                return;
+                return false;
             };
             self.install_btw_thread(thread);
         } else if !clarifying && !self.catch_up_btw_thread() {
-            self.restore_btw_draft(&question);
-            return;
+            return false;
         }
         let context = clarifying.then(|| self.question_form.clarification_context());
         let Some(thread) = self.btw.thread_mut() else {
-            return;
+            return false;
         };
         match context {
             Some(context) => thread.ask_clarification(question, context),
             None => thread.ask(question),
         }
         self.stream_btw_answer(header);
+        true
     }
 
-    fn restore_btw_draft(&mut self, question: &str) {
+    /// Puts back what was not asked, in the window that shows the thread.
+    fn restore_btw_draft(&mut self, draft: InputState) {
         if let Some(side) = self.btw.side.as_mut() {
-            side.window.set_draft(question);
+            side.window.set_state(draft);
         }
-        self.sync_btw_palette();
+        self.sync_btw_dropdowns();
     }
 
     /// Shows `header` as the question and starts the run that answers the
@@ -1330,7 +1535,7 @@ impl App {
             store,
             EventSender::new(btw.sender.clone(), btw.runs),
             cancel,
-            thread.question(),
+            thread.asked(),
         );
         smol::spawn(async move {
             let _ = reply_tx.send(asked.await);
@@ -1346,7 +1551,11 @@ impl App {
         if side.context.is_none() {
             side.window.set_footer(SideFooter::FollowUp);
         }
-        side.window.chat_mut().show_user_message(header);
+        let images: Arc<[ImageSource]> = thread
+            .pending
+            .as_ref()
+            .map_or_else(Arc::default, |pending| pending.images.clone().into());
+        side.window.chat_mut().show_user_prompt(header, images);
         side.window.begin_run();
         let _ = self.refresh_btw_header();
     }
@@ -1359,7 +1568,7 @@ impl App {
             self.discard_question_btw();
             return Dirty::YES;
         }
-        let dirty = self.poll_btw_run();
+        let dirty = self.poll_btw_run() | self.poll_btw_images();
         if self
             .btw
             .side
@@ -1496,8 +1705,8 @@ impl App {
             thread.settle(answered);
         }
         side.window.finish_run();
-        if let Some(line) = side.window.take_queued().filter(|_| shown) {
-            self.submit_btw(line);
+        if let Some(question) = side.window.take_queued().filter(|_| shown) {
+            self.submit_btw(question);
         }
     }
 
@@ -1555,6 +1764,8 @@ const RUN_HUNG: &str = "the side question never finished";
 const NEVER_ASKED: &str = "the side question never asked for an approval";
 #[cfg(test)]
 const NEVER_SETTLED: &str = "the side question never let go of its approval";
+#[cfg(test)]
+const IMAGE_NEVER_LOADED: &str = "a picture pasted into /btw never loaded";
 
 #[cfg(test)]
 impl App {
@@ -1562,6 +1773,18 @@ impl App {
     pub(super) fn await_btw_run(&mut self) {
         self.await_btw_reply();
         let _ = self.poll_btw_run();
+    }
+
+    /// Waits for every picture pasted into a side question to load, then
+    /// attaches it as the tick would.
+    pub(super) fn settle_btw_images(&mut self) {
+        for (_, load) in &mut self.btw.images {
+            let (sender, landed) = flume::bounded(1);
+            let loaded = load.recv_timeout(RUN_DEADLINE).expect(IMAGE_NEVER_LOADED);
+            sender.send(loaded).unwrap();
+            *load = landed;
+        }
+        let _ = self.poll_btw_images();
     }
 
     /// Shows what the runs report until the prompt holds an approval.
@@ -1743,7 +1966,7 @@ mod tests {
     #[test_case(true ; "different_question")]
     fn clarification_context_follows_focus_without_repeating_unchanged_questions(changed: bool) {
         let mut thread = thread();
-        thread.ask_clarification(Q.into(), CLARIFY_STORAGE.into());
+        thread.ask_clarification(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
         let initial = thread.question();
         assert!(initial.contains(CLARIFICATION_REMINDER));
         assert!(initial.contains(CLARIFY_STORAGE));
@@ -1755,7 +1978,7 @@ mod tests {
         } else {
             CLARIFY_STORAGE
         };
-        thread.ask_clarification(FOLLOW_UP.into(), context.into());
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), context.into());
         let follow_up = thread.question();
         if changed {
             assert!(follow_up.contains(CLARIFY_DEPLOYMENT));
@@ -1768,13 +1991,13 @@ mod tests {
     #[test_case(true ; "failed")]
     fn clarification_retry_keeps_context_that_never_settled(failed: bool) {
         let mut thread = thread();
-        thread.ask_clarification(Q.into(), CLARIFY_STORAGE.into());
+        thread.ask_clarification(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
         settle_answered(&mut thread);
-        thread.ask_clarification(FOLLOW_UP.into(), CLARIFY_DEPLOYMENT.into());
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_DEPLOYMENT.into());
         if failed {
             thread.settle(None);
         }
-        thread.ask_clarification(FOLLOW_UP.into(), CLARIFY_DEPLOYMENT.into());
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_DEPLOYMENT.into());
         assert!(thread.question().contains(CLARIFY_DEPLOYMENT));
         assert_eq!(thread.exchange_count(), 1);
     }
@@ -1784,10 +2007,10 @@ mod tests {
     #[test]
     fn an_answer_files_the_whole_run_and_the_follow_up_extends_it() {
         let mut thread = thread();
-        thread.ask(Q.into());
+        thread.ask(AsideQuestion::text(Q));
         let run = answered(&thread, Q);
         thread.settle(Some(run.clone()));
-        thread.ask(FOLLOW_UP.into());
+        thread.ask(AsideQuestion::text(FOLLOW_UP));
 
         assert_eq!(
             serde_json::to_value(thread.messages()).unwrap(),
@@ -1800,7 +2023,7 @@ mod tests {
     #[test]
     fn an_unanswered_question_leaves_the_thread() {
         let mut thread = thread();
-        thread.ask(Q.into());
+        thread.ask(AsideQuestion::text(Q));
         thread.settle(None);
         assert_eq!(thread.exchange_count(), 0);
         assert!(thread.pending().is_none());
@@ -1810,8 +2033,8 @@ mod tests {
     #[test]
     fn a_question_asked_over_a_failed_one_replaces_it() {
         let mut thread = thread();
-        thread.ask(Q.into());
-        thread.ask(FOLLOW_UP.into());
+        thread.ask(AsideQuestion::text(Q));
+        thread.ask(AsideQuestion::text(FOLLOW_UP));
         assert_eq!(thread.pending(), Some(FOLLOW_UP));
         assert_eq!(thread.question(), FOLLOW_UP);
     }
@@ -1819,7 +2042,7 @@ mod tests {
     fn rebased(exchanges: usize) -> BtwThread {
         let mut thread = thread();
         for _ in 0..exchanges {
-            thread.ask(Q.into());
+            thread.ask(AsideQuestion::text(Q));
             settle_answered(&mut thread);
         }
         thread.rebase(
@@ -1831,7 +2054,7 @@ mod tests {
             },
             fork(None),
         );
-        thread.ask(FOLLOW_UP.into());
+        thread.ask(AsideQuestion::text(FOLLOW_UP));
         thread
     }
 
@@ -1855,7 +2078,7 @@ mod tests {
     fn the_quote_rides_only_the_first_question_after_a_rebase() {
         let mut thread = rebased(1);
         settle_answered(&mut thread);
-        thread.ask(Q.into());
+        thread.ask(AsideQuestion::text(Q));
         assert_eq!(thread.question(), Q);
         assert_eq!(thread.quoted_count(), 1);
     }
@@ -1957,7 +2180,7 @@ mod tests {
             store,
             EventSender::new(events, 0),
             cancel,
-            Q.into(),
+            AsideQuestion::text(Q),
         ));
 
         assert_eq!(done, Ok(DoneReason::EndTurn));
