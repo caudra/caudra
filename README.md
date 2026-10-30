@@ -226,14 +226,14 @@ The rest of a modern coding agent ships in the same binary, designed and release
 [Every feature, page by page](https://caudra.ai/features/)
 
 <!-- BEGIN caudra.ai capabilities: generated from caudra.ai. Do not edit by hand. -->
-## 114 capabilities, designed together.
+## 119 capabilities, designed together.
 
 *Everything in the box*
 
 Each one links to its documentation. Experimental items are marked and stay off until you switch them on.
 
 <details>
-<summary><b>Agents</b> (27)</summary>
+<summary><b>Agents</b> (28)</summary>
 
 - [Steerable subagents](https://caudra.ai/docs/commands/#tasks)
 - [Background tasks and shell jobs](https://caudra.ai/docs/sessions/#background-tasks)
@@ -246,12 +246,13 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Goals that wait for CI and stop when stuck](https://caudra.ai/docs/commands/#completion-goals)
 - [Autopilot toward a goal](https://caudra.ai/docs/autopilot/)
 - [Replace a subagent turn from its chat](https://caudra.ai/docs/queue/#task-chats)
-- [Side questions with `/btw` and `F2`](https://caudra.ai/docs/commands/#modes-and-toggles)
+- [Side questions with read-only tools, from `/btw` and `F2`](https://caudra.ai/docs/commands/#modes-and-toggles)
 - [A summary of the session with `/catchup`](https://caudra.ai/docs/commands/#modes-and-toggles)
 - [Questions you can answer later](https://caudra.ai/docs/sessions/#deferred-questions)
 - [Notes on your answers to the agent](https://caudra.ai/docs/keybindings/#form)
 - [Task cards that list every subagent step](https://caudra.ai/docs/code/#in-the-transcript)
 - [A model for each job](https://caudra.ai/docs/providers/#model-jobs)
+- [New models and prices from a signed list, without an update](https://caudra.ai/docs/providers/#model-list)
 - [Several accounts per provider, switched by quota](https://caudra.ai/docs/accounts/)
 - [Another provider when every subscription runs out](https://caudra.ai/docs/accounts/#across-providers)
 - [Tasks on the model you name](https://caudra.ai/docs/commands/#models-and-reasoning)
@@ -287,10 +288,11 @@ Each one links to its documentation. Experimental items are marked and stay off 
 
 </details>
 <details>
-<summary><b>Context</b> (13)</summary>
+<summary><b>Context</b> (15)</summary>
 
 - [Instruction files with `AGENTS.md`](https://caudra.ai/docs/context/#instruction-files)
 - [Project memory with summaries](https://caudra.ai/docs/memory/)
+- [Reminders to save the first notes in a project](https://caudra.ai/docs/memory/#reminders-to-save-notes)
 - [Skills from `.claude` and `.agents` folders](https://caudra.ai/docs/skills/#where-skills-live)
 - [pstack engineering skills, off by default](https://caudra.ai/docs/skills/#pstack)
 - [Matt Pocock's skills, off by default](https://caudra.ai/docs/skills/#mattpocock)
@@ -306,7 +308,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 
 </details>
 <details>
-<summary><b>Sessions</b> (18)</summary>
+<summary><b>Sessions</b> (19)</summary>
 
 - [Revert conversation, files, or both](https://caudra.ai/docs/sessions/#message-actions)
 - [File changes recorded per call](https://caudra.ai/docs/sessions/#recording)
@@ -315,6 +317,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Tabs named after the session](https://caudra.ai/docs/sessions/#tab-names)
 - [Git worktrees you open and close](https://caudra.ai/docs/worktrees/#closing-a-worktree)
 - [Retention policies and `/storage`](https://caudra.ai/docs/sessions/#retention)
+- [Images and PDFs stored once across sessions](https://caudra.ai/docs/configuration/#directory-layout)
 - [Move sessions between directories](https://caudra.ai/docs/sessions/#moving-sessions-to-another-directory)
 - [Search this chat or past sessions with `/search`](https://caudra.ai/docs/sessions/#search-past-sessions)
 - [The model and thinking level behind each message](https://caudra.ai/docs/sessions/#message-actions)
@@ -348,7 +351,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 
 </details>
 <details>
-<summary><b>Safety</b> (10)</summary>
+<summary><b>Safety</b> (11)</summary>
 
 - [Parsed shell permissions](https://caudra.ai/docs/permissions/#shell-parsing)
 - [Scoped approvals, down to a folder](https://caudra.ai/docs/permissions/#per-command-scopes)
@@ -359,6 +362,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Auto mode with decision screening](https://caudra.ai/docs/permissions/#auto-mode)
 - [Content screening that can withhold a result](https://caudra.ai/docs/permissions/#decision-engine-advice)
 - [Every request through your proxy](https://caudra.ai/docs/cli/#network-proxies)
+- [Secrets for shell commands on a private card](https://caudra.ai/docs/secrets/)
 - [JEV decision engine](https://caudra.ai/docs/providers/#decision-endpoints)
 
 </details>
@@ -418,7 +422,7 @@ Caudra builds on ideas from these projects, with thanks:
 
 *Bring your models and your setup*
 
-First-class support for Anthropic and OpenAI, 17 built-in providers, local models through Ollama or llama.cpp, and custom endpoints that speak a supported API.
+First-class support for Anthropic and OpenAI, 17 built-in providers, local models through Ollama or llama.cpp, and custom endpoints that speak a supported API. New models and prices arrive in a signed model list, without a Caudra update.
 
 Anthropic · OpenAI · Google · GitHub Copilot · xAI · Mistral · DeepSeek · OpenRouter · Z.AI · Ollama · llama.cpp
 
@@ -439,7 +443,7 @@ The instruction files, skills, and MCP servers you already have, and a model for
 
 **Which models can I use?** Sign in with ChatGPT, GitHub Copilot, or xAI. Or use an API key with one of the 17 built-in providers, or a local model through Ollama or llama.cpp. [Providers](https://caudra.ai/docs/providers/) lists them all.
 
-**What leaves my machine?** Your prompts go to the model provider you choose. Telemetry is off unless you send it to a collector you run. A normal run also refreshes the public models.dev catalog and asks GitHub for a newer release, each at most once a day. It reaches Exa when the agent searches the web. [Privacy](https://caudra.ai/features/privacy/) has the details.
+**What leaves my machine?** Your prompts go to the model provider you choose. Telemetry is off unless you send it to a collector you run. A normal run also checks models.caudra.ai for a signed model list and asks GitHub for a newer release, each at most once a day. It reaches Exa when the agent searches the web. [Privacy](https://caudra.ai/features/privacy/) has the details.
 
 **Can it break my repository?** Caudra opens in Plan mode, where it writes only its plan until you approve. In Build mode, file edits inside the repository run freely, shell and web tools [ask first](https://caudra.ai/docs/permissions/), and deny rules always win. Caudra keeps a record of the file changes its tool calls make, so you can [revert](https://caudra.ai/docs/sessions/#file-revert) them from any message.
 
