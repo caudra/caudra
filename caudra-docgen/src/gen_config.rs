@@ -13,6 +13,7 @@ use caudra_config::example::Entry;
 use caudra_config::files::{self, CONFIG_FILES, Scope};
 use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::{ConfigFormat, Stamp, migrate};
+use caudra_config::models::ModelsConfig;
 use caudra_config::providers::PROVIDERS_FORMAT;
 use caudra_config::sandbox::SANDBOX_FORMAT;
 use caudra_config::shell_env::ShellEnvConfig;
@@ -445,10 +446,11 @@ fn write_update_check_section(out: &mut String) {
          and it asks GitHub instead of reading the cache, so a release published \
          since the last check shows at once. Its answer refreshes the cache for \
          later starts. An empty value leaves the config in effect. A normal run \
-         still contacts your model provider, fetches the public \
-         [models.dev](https://models.dev/) model catalog when the cached copy \
-         is more than a day old, and sends web searches to Exa when the agent \
-         uses `websearch`.\n"
+         still contacts your model provider and sends web searches to Exa when \
+         the agent uses `websearch`. Long-running sessions also check \
+         `models.caudra.ai` daily for a newer \
+         [model list](/docs/providers/#model-list) unless `models.refresh` is \
+         false.\n"
     )
     .unwrap();
     writeln!(out, "### `ui.update_channel`\n").unwrap();
@@ -1020,7 +1022,7 @@ While the terminal UI runs, Caudra watches its config files, skill and command d
 
 | What changed | When it applies |
 |--------------|-----------------|
-| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), and [`plugins.skill.mattpocock`](/docs/skills/#mattpocock) at once, in every open session. `[agent]` settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
+| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
 | `permissions.toml` | Before the next tool call. |
 | `mcp.toml` | At once. New servers start, even when Caudra started with none. Removed and disabled servers stop, and changed servers restart. The other servers keep running. |
 | `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. |
@@ -1402,6 +1404,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_shell_env_section(&mut out);
     write_steering_section(&mut out);
     write_section(&mut out, "provider", ProviderConfig::FIELDS);
+    write_section(&mut out, "models", ModelsConfig::FIELDS);
     write_section(&mut out, "storage", StorageConfig::FIELDS);
     write_retention_section(&mut out);
     write_snapshots_section(&mut out);
@@ -1429,9 +1432,7 @@ For every setting in one file, with its type, default, and description, see [Ref
          `file_apply_patch`. To name a tool directly, use \
          `agent.disabled_tools`, described in \
          [Disabling tools](/docs/tools/#disabling-tools).\n\n\
-         The edit plugin's extra tools are options too: \
-         `plugins.edit = {{ multiedit = false, insert_lines = true }}`.\n\n\
-         This table is for bundled plugins only, and it works without Lua. Your own plugins go \
+         This table is for built-in tools only, and it works without Lua. Your own plugins go \
          in `~/.config/caudra/lua/` and need `lua_plugins` turned on. See \
          [Plugins](/docs/plugins/).\n"
     )
@@ -1475,7 +1476,7 @@ Caudra follows platform directory conventions. On Linux and macOS that is XDG. O
 | Cache | `~/.cache/caudra/` | `%LOCALAPPDATA%\\caudra\\` |
 | Scratch | `$TMPDIR/caudra/` | `%TEMP%\\caudra\\` |
 
-Config holds {config_files}. State holds sessions, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\\caudra` on Windows; that is separate from these runtime dirs.
+Config holds {config_files}. State holds sessions, the images and PDFs they refer to in `media/`, auth tokens, memories, plans, model-job bindings, sandbox lifecycle records, transfer recovery journals, and the [backups](#backups) Caudra saves before it upgrades a file. The install script puts the binary under `%LOCALAPPDATA%\\caudra` on Windows; that is separate from these runtime dirs.
 
 Scratch holds work that belongs outside your project, such as a file the model writes while thinking or a temporary a command leaves behind. Each project gets its own subdirectory, named by the project directory plus a three-word phrase derived from its path, as in `caudra-heroic-easy-grouse`. Two checkouts sharing a name get different phrases, so they cannot overwrite each other. The phrase is derived rather than drawn at random, so a project returns to the same directory on every run. Caudra creates it at startup and points `TMPDIR`, `TMP`, and `TEMP` at it, so every command Caudra runs puts its own temporary files there instead of the shared temp root. The model is told the path, and writing anywhere under the scratch root needs no approval. Paths beside the root still ask.
 
@@ -1530,6 +1531,8 @@ Before Caudra rewrites a file, it copies the original byte for byte into `backup
 | `caudra.db` before `caudra permissions repair-review --apply` | `caudra.db.permission-review-<ID>.bak` |
 
 `<from>` is the version the file had, and `<project-id>` is the same id as in the project's state directory. Database backups that earlier releases made stay beside `caudra.db`.
+
+A database backup from schema 44 on refers to its images and PDFs in `media/` rather than holding them. Prune never removes a media file that a backup refers to, so backups keep their media, and `caudra storage prune` reports the space that only backups keep. To restore such a backup, copy it over `caudra.db` in a state directory that still has the `media/` directory the backup was made with. Prune caches the hashes each backup refers to in `<backup>.media`, and deletes that file once you delete its backup.
 
 ### Rolling back
 

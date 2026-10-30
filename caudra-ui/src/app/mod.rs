@@ -142,7 +142,6 @@ use crate::components::status_bar::{
     PendingTrust, StatusBar, StatusBarHit, StatusBarHitTarget, context_share, model_leaf,
 };
 use crate::components::storage_modal::{StorageFetchState, StorageModal};
-use crate::components::stream_modal::{StreamAction, StreamModal};
 use crate::components::system_prompt_modal::{SystemPromptAction, SystemPromptModal};
 use crate::components::task_picker::TaskPicker;
 use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
@@ -215,6 +214,7 @@ use caudra_storage::background::JobKind;
 use caudra_storage::cache_warming::{CacheWarmLedger, WarmingSummary};
 use caudra_storage::id::SessionRef;
 use caudra_storage::input_history::InputHistory;
+use caudra_storage::media::MediaStore;
 use caudra_storage::model::persist_model;
 use caudra_storage::tool_ledger::{ToolCall, ToolLedger, ToolStats};
 use caudra_storage::usage_ledger::{LedgerPurpose, LifetimeUsage, TurnUsage, UsageLedger};
@@ -448,6 +448,26 @@ pub(super) enum PendingInput {
     },
 }
 
+/// What the chat that raised a permission event shows once the prompt has it.
+pub(super) enum ApprovalMark {
+    Awaiting(String),
+    Settled(String),
+}
+
+impl ApprovalMark {
+    pub(super) fn apply(&self, chat: &mut Chat) {
+        match self {
+            Self::Awaiting(call_id) => chat.await_approval(call_id),
+            Self::Settled(request_id) => chat.approval_settled(request_id),
+        }
+    }
+}
+
+pub(super) enum PermissionRouting {
+    Taken(Option<ApprovalMark>),
+    Other(ChatEventResult),
+}
+
 pub enum Msg {
     Key(KeyEvent),
     KeyWithText { key: KeyEvent, text: Option<String> },
@@ -569,7 +589,7 @@ pub struct App {
     pub(super) tool_stats: Option<ToolStats>,
     pub(super) goal_panel: GoalPanel,
     pub(super) autopilot_panel: AutopilotPanel,
-    pub(super) stream_modal: StreamModal,
+    pub(super) extract: extract::Extract,
     pub(super) float_mgr: FloatManager,
     pub(super) search_modal: SearchModal,
     history_search: search::HistorySearchRun,
@@ -783,9 +803,7 @@ pub struct App {
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
     pub(crate) subagent_history: Option<SubagentHistoryStore>,
-    /// The `/btw` thread behind the stream modal, alive exactly as long as it
-    /// is; `/extract` shares the modal and never has one.
-    pub(super) btw_thread: Option<btw::BtwThread>,
+    pub(super) btw: btw::Btw,
     pub(crate) context_store: Option<ContextStore>,
     pub(crate) effective_model_slot: Option<Arc<ArcSwap<ModelSlot>>>,
     /// The main run's picks and backoff wake, while an agent loop serves it.
@@ -877,6 +895,7 @@ impl App {
         features: FeatureFlags,
     ) -> Self {
         scrollbar::set_enabled(ui_config.scrollbar);
+        inline_image::set_media_store(MediaStore::new(&storage));
         let state = SessionState::from_session(
             session,
             model,
@@ -885,7 +904,6 @@ impl App {
             ui_config.default_mode.into(),
         );
         let view = caudra_storage::view::read(&storage).unwrap_or_default();
-        let typewriter = ui_config.typewriter_ms_per_char;
         let flash = ui_config.flash_duration();
         let status_bar = StatusBar::new(flash, &state.session.cwd, workspace_session.is_some());
         let mut input_box = InputBox::new(
@@ -967,7 +985,7 @@ impl App {
             tool_stats: None,
             goal_panel: GoalPanel::default(),
             autopilot_panel: AutopilotPanel::default(),
-            stream_modal: StreamModal::new(typewriter),
+            extract: extract::Extract::default(),
             float_mgr: FloatManager::new(),
             search_modal: SearchModal::new(),
             history_search: search::HistorySearchRun::default(),
@@ -1113,7 +1131,7 @@ impl App {
             agent_first_run_id: 0,
             btw_prompt: None,
             subagent_history: None,
-            btw_thread: None,
+            btw: btw::Btw::default(),
             context_store: None,
             effective_model_slot: None,
             main_control: None,
@@ -1355,13 +1373,9 @@ impl App {
     pub(super) fn route_model(&self, mode: Mode) -> Option<Cow<'_, Model>> {
         match mode {
             Mode::Build => Some(Cow::Borrowed(&self.state.model)),
-            Mode::Plan => Model::resolve_if_available(
-                ModelPurpose::Plan,
-                &self.state.model,
-                &self.model_policy,
-            )
-            .ok()
-            .map(Cow::Owned),
+            Mode::Plan => Model::resolve(ModelPurpose::Plan, &self.state.model, &self.model_policy)
+                .ok()
+                .map(Cow::Owned),
         }
     }
 
@@ -1638,11 +1652,15 @@ impl App {
         self.is_main_chat() && self.plan_form_active()
     }
 
-    /// The form stays up while the plan is open in the workbench, but the
-    /// workbench is what the reader is looking at. A form that kept the keys
-    /// from behind it would implement the plan on the Enter meant for the text.
+    /// The form stays up while the plan is open in the workbench or a `/btw`
+    /// is asked over it, but that is what the reader is looking at. A form
+    /// that kept the keys from behind it would implement the plan on the Enter
+    /// meant for the text.
     fn plan_form_takes_input(&self) -> bool {
-        self.plan_form_in_view() && !self.workbench.is_open()
+        self.plan_form_in_view()
+            && !self.workbench.is_open()
+            && !self.extract.is_open()
+            && !self.btw.is_open()
     }
 
     /// Reconciles the session to a model it was handed. Every live session is
@@ -1943,8 +1961,11 @@ impl App {
                     self.peer_manager.handle_paste(&text);
                     return vec![];
                 }
-                if self.stream_modal.is_open() {
-                    self.stream_modal.handle_paste(&text);
+                if self.extract.is_open() {
+                    return vec![];
+                }
+                if self.btw.is_open() {
+                    self.btw.handle_text(&text, true);
                     return vec![];
                 }
                 if self.session_relocation_picker.is_open()
@@ -2007,8 +2028,11 @@ impl App {
             Msg::Scroll { column, row, delta } => {
                 self.autoscroll = None;
                 if self.permission_prompt_holds_input() {
-                    if self.permission_prompt.contains(Position::new(column, row)) {
+                    let at = Position::new(column, row);
+                    if self.permission_prompt.contains(at) {
                         self.permission_prompt.scroll(delta);
+                    } else if self.btw.contains(at) {
+                        self.btw.scroll_at(at, delta);
                     } else {
                         self.active_chat().scroll(delta);
                     }
@@ -2033,6 +2057,7 @@ impl App {
             QuestionFormAction::Submit(_)
                 | QuestionFormAction::Accept
                 | QuestionFormAction::Decline
+                | QuestionFormAction::Secret(_)
                 | QuestionFormAction::Dismiss
                 | QuestionFormAction::Cancel
         );
@@ -2093,6 +2118,7 @@ impl App {
             }
             QuestionFormAction::Decline => QUESTION_DECLINED_REPLY.to_owned(),
             QuestionFormAction::Accept => QUESTION_ACCEPTED_REPLY.to_owned(),
+            QuestionFormAction::Secret(reply) => reply.encode(),
             QuestionFormAction::Submit(answers) => self.question_form.reply(Some(answers)),
         };
         let subagent = self.question_subagent.take();
@@ -2149,8 +2175,47 @@ impl App {
         }
     }
 
+    /// Puts a permission event a chat raised on the prompt, as asked by
+    /// whoever `requester` names, and says what that chat should mark. Any
+    /// other result is handed back.
+    pub(super) fn route_permission(
+        &mut self,
+        result: ChatEventResult,
+        requester: impl FnOnce() -> Option<String>,
+    ) -> PermissionRouting {
+        let mark = match result {
+            ChatEventResult::PermissionRequest(request) => {
+                if request.presentation.autopilot != Some(AutopilotNote::Deciding) {
+                    self.make_way_for_permission_prompt();
+                }
+                let call_id = request.id.clone();
+                self.permission_prompt
+                    .enqueue(request, requester())
+                    .then_some(ApprovalMark::Awaiting(call_id))
+            }
+            ChatEventResult::PermissionRequestUpdated(request) => {
+                let escalated = matches!(
+                    request.presentation.autopilot,
+                    Some(AutopilotNote::Escalated { .. })
+                );
+                if self.permission_prompt.update(request) && escalated {
+                    self.make_way_for_permission_prompt();
+                }
+                None
+            }
+            ChatEventResult::PermissionRequestResolved { request_id } => {
+                self.task_interactions.permissions.remove(&request_id);
+                self.permission_prompt.resolve_pending(&request_id);
+                Some(ApprovalMark::Settled(request_id))
+            }
+            result => return PermissionRouting::Other(result),
+        };
+        PermissionRouting::Taken(mark)
+    }
+
     /// A card the user has to answer takes the screen from the views it
-    /// would otherwise sit behind.
+    /// would otherwise sit behind. An open `/btw` stays: the card draws over
+    /// it, and its run may be the one asking.
     fn make_way_for_permission_prompt(&mut self) {
         self.context_modal.close();
         self.tools_modal.close();
@@ -2197,8 +2262,12 @@ impl App {
             }
             return None;
         }
-        if self.stream_modal.is_open() {
-            self.stream_modal.scroll(delta);
+        if self.extract.is_open() {
+            self.extract.scroll_at(pos, delta);
+            return None;
+        }
+        if self.btw.contains(pos) {
+            self.btw.scroll_at(pos, delta);
             return None;
         }
         if self.question_form.is_open() && self.question_form.contains(pos) {
@@ -2698,7 +2767,8 @@ impl App {
         }
 
         if self.learn_transcripts.is_open() {
-            self.learn_transcripts.handle_key(key);
+            let action = self.learn_transcripts.handle_key(key);
+            self.handle_learn_transcript_action(action);
             return Some(vec![]);
         }
 
@@ -2742,15 +2812,16 @@ impl App {
             );
         }
 
-        if self.stream_modal.is_open() {
-            keyboard_text!(stream_modal, self.stream_modal.text_input_active());
-            guard_repeat!(self.stream_modal.text_input_active());
-            match self.stream_modal.handle_key(key) {
-                StreamAction::Ignored | StreamAction::Consumed => {}
-                StreamAction::Copy(text) => self.copy_to_clipboard(&text),
-                StreamAction::CopySelection(text) => self.copy_labelled(&text, COPIED_SELECTION),
-                StreamAction::Submit(question) => self.continue_btw(question),
-            }
+        if self.extract.is_open() {
+            guard_repeat!(false);
+            self.handle_extract_key(key);
+            return Some(vec![]);
+        }
+
+        if self.btw.is_open() {
+            keyboard_text!(btw, self.btw.text_input_active());
+            guard_repeat!(self.btw.text_input_active());
+            self.handle_btw_key(key);
             return Some(vec![]);
         }
 
@@ -6095,37 +6166,17 @@ impl App {
             return vec![];
         }
 
-        if let ChatEventResult::PermissionRequest(request) = result {
-            if request.presentation.autopilot != Some(AutopilotNote::Deciding) {
-                self.make_way_for_permission_prompt();
+        let result = match self.route_permission(result, || {
+            subagent_id.as_ref().map(|id| format!("subtask {id}"))
+        }) {
+            PermissionRouting::Taken(mark) => {
+                if let Some(mark) = mark {
+                    mark.apply(&mut self.chats[chat_idx]);
+                }
+                return vec![];
             }
-            let call_id = request.id.clone();
-            if self
-                .permission_prompt
-                .enqueue(request, subagent_id.map(|id| format!("subtask {id}")))
-            {
-                self.chats[chat_idx].await_approval(&call_id);
-            }
-            return vec![];
-        }
-
-        if let ChatEventResult::PermissionRequestUpdated(request) = result {
-            let escalated = matches!(
-                request.presentation.autopilot,
-                Some(AutopilotNote::Escalated { .. })
-            );
-            if self.permission_prompt.update(request) && escalated {
-                self.make_way_for_permission_prompt();
-            }
-            return vec![];
-        }
-
-        if let ChatEventResult::PermissionRequestResolved { request_id } = result {
-            self.task_interactions.permissions.remove(&request_id);
-            self.permission_prompt.resolve_pending(&request_id);
-            self.chats[chat_idx].approval_settled(&request_id);
-            return vec![];
-        }
+            PermissionRouting::Other(result) => result,
+        };
 
         // A subagent's question routes back through that subagent's own
         // answer channel, so the form remembers which chat asked.
@@ -6604,6 +6655,7 @@ impl App {
                 vec![]
             }
             "/env" => self.open_env(),
+            "/secrets" => self.open_secrets(),
             "/settings" => self.open_settings(),
             "/permissions" => {
                 let discover = match subcommand(&cmd.args) {
@@ -7036,7 +7088,7 @@ impl App {
         inline_image::set_local_root(local.then(|| Path::new(&self.state.session.cwd)));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 54] {
+    fn overlays(&self) -> [&dyn Overlay; 55] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7055,7 +7107,8 @@ impl App {
             &self.projection_modal,
             &self.goal_panel,
             &self.autopilot_panel,
-            &self.stream_modal,
+            &self.extract,
+            &self.btw,
             &self.float_mgr,
             &self.search_modal,
             &self.file_picker,
@@ -7095,7 +7148,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 54] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7114,7 +7167,8 @@ impl App {
             &mut self.projection_modal,
             &mut self.goal_panel,
             &mut self.autopilot_panel,
-            &mut self.stream_modal,
+            &mut self.extract,
+            &mut self.btw,
             &mut self.float_mgr,
             &mut self.search_modal,
             &mut self.file_picker,
@@ -7309,7 +7363,8 @@ impl App {
         self.status == Status::Streaming
             || self.chats.iter().any(|chat| chat.retry().is_some())
             || self.restoring.load(Ordering::Relaxed)
-            || self.stream_modal.is_streaming()
+            || self.extract.is_running()
+            || self.btw.is_running()
     }
 
     /// True while `recoverable_queue` holds user text captured at an agent
@@ -7389,7 +7444,8 @@ impl App {
         self.shelve_deferred_question();
         self.pending_plan_submission = None;
         self.suspend_permission_editor();
-        self.close_stream_modal();
+        self.close_extract();
+        self.close_btw();
         self.overlays_mut().iter_mut().for_each(|o| o.close());
         self.settings.parked = None;
     }
@@ -7461,7 +7517,8 @@ impl App {
             | self.tick_autoscroll()
             | self.tick_error_expiry()
             | self.poll_image_paste()
-            | self.tick_stream_modal()
+            | self.tick_extract()
+            | self.tick_btw()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
             | self.refresh_mcp_picker()
@@ -7579,8 +7636,7 @@ impl App {
         }
         let mode = self.agent_mode();
         let mut model = if self.state.mode == Mode::Plan {
-            Model::resolve_if_available(ModelPurpose::Plan, &self.state.model, &self.model_policy)
-                .ok()?
+            Model::resolve(ModelPurpose::Plan, &self.state.model, &self.model_policy).ok()?
         } else {
             self.state.model.clone()
         };
@@ -7928,49 +7984,22 @@ impl App {
     /// turn, so it settles into the same ledger as compaction and the goal
     /// evaluator. It deliberately leaves `context_size` alone: the request
     /// never enters history.
-    fn tick_stream_modal(&mut self) -> Dirty {
-        if self.stream_modal.is_clarification() && !self.question_form.is_open() {
-            self.discard_question_btw();
-            return Dirty::YES;
-        }
-        let dirty = self.stream_modal.poll();
-        if self.settle_stream_modal()
-            && self.stream_modal.is_open()
-            && let Some(question) = self.stream_modal.take_queued()
-            && self.btw_thread.is_some()
-        {
-            self.continue_btw(question);
-        }
-        if self.btw_thread.is_some()
-            && !self.stream_modal.is_open()
-            && !self.stream_modal.is_clarification()
-        {
-            self.end_btw_thread();
-            return Dirty::YES;
-        }
-        dirty
-    }
-
-    fn settle_stream_modal(&mut self) -> bool {
-        let Some(done) = self.stream_modal.take_done() else {
-            return false;
-        };
-        let spend = done.usage;
-        self.state.token_usage += spend.usage;
-        self.add_session_spend(spend.cost, spend.billing);
-        add_chat_spend(self.main_chat(), spend.cost, spend.billing);
-        self.record_model_usage(
-            &spend.provider,
-            None,
-            &spend.model,
-            spend.purpose,
-            spend.usage,
-            spend.cost,
-            spend.billing,
-        );
-        self.record_external_spend(spend.usage, spend.cost, spend.billing, spend.purpose);
-        self.settle_btw(done.answer);
-        true
+    #[expect(clippy::too_many_arguments)]
+    pub(super) fn settle_side_spend(
+        &mut self,
+        provider: &str,
+        account: Option<&str>,
+        model: &str,
+        purpose: LedgerPurpose,
+        usage: TokenUsage,
+        cost: Option<f64>,
+        billing: Billing,
+    ) {
+        self.state.token_usage += usage;
+        self.add_session_spend(cost, billing);
+        add_chat_spend(self.main_chat(), cost, billing);
+        self.record_model_usage(provider, account, model, purpose, usage, cost, billing);
+        self.record_external_spend(usage, cost, billing, purpose);
     }
 
     /// What moves with the clock alone; changes that come from arriving data
@@ -8087,7 +8116,7 @@ impl App {
         if self.float_mgr.handle_paste(text) {
             return;
         }
-        if self.stream_modal.handle_paste(text) {
+        if self.btw.handle_text(text, true) {
             return;
         }
         if self.logs_modal.is_open() {
@@ -8227,6 +8256,10 @@ impl App {
             }
             PlanFormAction::OpenEditor => {
                 self.open_plan();
+                vec![]
+            }
+            PlanFormAction::AskBtw => {
+                self.open_btw_prompt();
                 vec![]
             }
             PlanFormAction::Implement => self.implement_plan(false),

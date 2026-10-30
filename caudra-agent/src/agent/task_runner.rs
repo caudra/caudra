@@ -45,6 +45,7 @@ use crate::mcp::McpSession;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
+use crate::secrets::SessionSecrets;
 use crate::subagent_history::{
     SubagentHistoryLease, SubagentHistoryStore, SubagentTaskMode, SubagentTaskSpecCandidate,
 };
@@ -344,14 +345,13 @@ impl PreparedTask {
     ) -> TaskOutcome {
         let started = self.started;
         let session = &mut self.session;
-        let ran_as = RanAs::of(&session.0);
         let permit = cancel.race(permits.acquire_arc()).await;
         let mut verdict = if let Ok(_permit) = permit {
             if let Some(reporter) = &self.reporter
                 && let Err(error) = reporter.running().await
             {
                 session.0.close();
-                return finish(started, Some(ran_as), 0, Err(error.into()));
+                return finish(started, Some(RanAs::of(&session.0)), 0, Err(error.into()));
             }
             converse(
                 &mut session.0,
@@ -370,7 +370,7 @@ impl PreparedTask {
             verdict = Err(error.into());
         }
         session.0.close();
-        finish(started, Some(ran_as), tokens_used, verdict)
+        finish(started, Some(RanAs::of(&session.0)), tokens_used, verdict)
     }
 }
 
@@ -639,6 +639,7 @@ pub struct WorkflowHostContext {
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub tool_output_lines: ToolOutputLines,
     pub session_id: Option<SessionRef>,
+    pub secrets: Option<SessionSecrets>,
     pub workspace_session: Option<WorkspaceSession>,
     pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
     /// The directory Caudra itself runs in. Set only in a sandbox session,
@@ -701,6 +702,7 @@ impl WorkflowHostContext {
             tool_output_store: params.tool_output_store.clone(),
             tool_output_lines: params.tool_output_lines,
             session_id: params.session_id.clone(),
+            secrets: params.secrets.clone(),
             workspace_session: params.workspace_session.clone(),
             remote_project_context: params.remote_project_context.clone(),
             host_cwd: params.host_cwd.clone(),
@@ -744,6 +746,7 @@ impl WorkflowHostContext {
             tool_output_store: ctx.tool_output_store.clone(),
             tool_output_lines: ctx.tool_output_lines,
             session_id: ctx.session_id.clone(),
+            secrets: ctx.secrets.clone(),
             workspace_session: ctx.workspace_session.clone(),
             remote_project_context: ctx.remote_project_context.clone(),
             host_cwd: ctx.host_cwd.clone(),
@@ -771,17 +774,16 @@ impl WorkflowHostContext {
         events: EventSender,
         call_id: &str,
     ) -> Result<ToolContext, String> {
-        let mode = (self.mode)();
-        let (chat_provider, chat_model) = (self.model)();
-        let (provider, model) = if mode.is_planning() {
-            crate::agent::resolve_model_for_purpose(
+        let mut ctx = self.chat_context(cancel, events, call_id);
+        if ctx.mode.is_planning() {
+            let (provider, model) = crate::agent::resolve_model_for_purpose(
                 crate::agent::ModelRoute {
-                    provider: &chat_provider,
-                    model: &chat_model,
+                    provider: &ctx.chat_provider,
+                    model: &ctx.chat_model,
                 },
                 crate::agent::ModelRoute {
-                    provider: &chat_provider,
-                    model: &chat_model,
+                    provider: &ctx.chat_provider,
+                    model: &ctx.chat_model,
                 },
                 ModelPurpose::Plan,
                 None,
@@ -789,19 +791,33 @@ impl WorkflowHostContext {
                 &self.model_policy,
             )
             .await
-            .map_err(|error| error.user_message())?
-        } else {
-            (Arc::clone(&chat_provider), Model::clone(&chat_model))
-        };
-        Ok(ToolContext {
-            provider,
-            model: Arc::new(model),
+            .map_err(|error| error.user_message())?;
+            ctx.provider = provider;
+            ctx.model = Arc::new(model);
+        }
+        Ok(ctx)
+    }
+
+    /// [`Self::tool_context`] on the chat model in every mode, for a run
+    /// whose request already names its provider and model.
+    pub fn chat_context(
+        &self,
+        cancel: CancelToken,
+        events: EventSender,
+        call_id: &str,
+    ) -> ToolContext {
+        let mode = (self.mode)();
+        let (chat_provider, chat_model) = (self.model)();
+        ToolContext {
+            provider: Arc::clone(&chat_provider),
+            model: Arc::clone(&chat_model),
             chat_provider,
             chat_model,
             event_tx: events,
             mode,
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
+            secrets: self.secrets.clone(),
             workspace_session: self.workspace_session.clone(),
             remote_project_context: self.remote_project_context.clone(),
             host_cwd: self.host_cwd.clone(),
@@ -850,7 +866,7 @@ impl WorkflowHostContext {
             steering_order: Vec::new(),
             speculative: None,
             decision_focus: None,
-        })
+        }
     }
 }
 
@@ -986,7 +1002,8 @@ mod tests {
     use crate::tools::test_support::{MOCK_TOOL_OUTPUT, NamedMock, stub_ctx_with};
     use crate::workflow::{RuntimeDeps, WorkflowRuntime, WorkspaceRebind};
     use crate::{
-        AgentEvent, AgentInput, StoredSession, SubagentEnd, ThinkingConfig, ToolDoneEvent,
+        AgentEvent, AgentInput, SettingsChange, StoredSession, SubagentEnd, ThinkingConfig,
+        ToolDoneEvent,
     };
     use caudra_storage::{StateDir, id::CaudraId};
     use caudra_workflow::{
@@ -1021,6 +1038,8 @@ mod tests {
     const COMPACTION_CONTEXT_WINDOW: u32 = 200_000;
     const COMPACTION_INPUT_TOKENS: u32 = 190_000;
     const CURRENT_CHAT_ID: &str = "current-chat";
+    const SWITCHED_SPEC: &str = "anthropic/claude-haiku-4-5";
+    const STALE_RAN_ON: &str = "the outcome must name the model the task ended on";
     const PLAN_PATH: &str = ".caudra/plans/current.md";
     const BOUND_PLAN: &str = ".caudra/plans/bound.md";
     const CURSOR_PROBE: &str = "resume_cursor_probe";
@@ -1563,6 +1582,37 @@ mod tests {
         });
     }
 
+    /// The parent reads which model answered off the outcome, so a model the
+    /// user moved the task to mid-run is the one it names.
+    #[test]
+    fn an_outcome_reports_the_model_a_live_switch_moved_to() {
+        smol::block_on(async {
+            let ctx = ctx_with(
+                AgentMode::Build,
+                ScriptedProvider::new(vec![text_response(SUMMARY, FIRST_TURN)]),
+            );
+            let task = PreparedTask::prepare(&ctx, request(TaskIdentity::Derive, None), None)
+                .await
+                .unwrap();
+            task.session.0.control().live.request(SettingsChange {
+                route: Some((
+                    Arc::clone(&ctx.provider),
+                    Model::from_spec(SWITCHED_SPEC).unwrap(),
+                )),
+                thinking: None,
+            });
+
+            let outcome = task.run(&ctx.cancel).await;
+
+            assert_eq!(outcome.error, None);
+            assert_eq!(
+                outcome.model.as_deref(),
+                Some(SWITCHED_SPEC),
+                "{STALE_RAN_ON}"
+            );
+        });
+    }
+
     #[test_case(TaskIdentity::Derive, Some(SubagentTaskMode::Build), AgentMode::ReadOnly, Some(SubagentTaskMode::Plan); "build_under_read_only_becomes_plan")]
     #[test_case(TaskIdentity::Derive, Some(SubagentTaskMode::Build), AgentMode::Plan("plan.md".into()), Some(SubagentTaskMode::Plan); "build_under_plan_becomes_plan")]
     #[test_case(TaskIdentity::Derive, Some(SubagentTaskMode::Build), AgentMode::Build, Some(SubagentTaskMode::Build); "build_under_build_stays")]
@@ -1618,6 +1668,35 @@ mod tests {
             assert_eq!(ctx.chat_model.id, CURRENT_CHAT_ID);
             assert!(Arc::ptr_eq(&ctx.provider, &ctx.chat_provider));
         });
+    }
+
+    /// A run whose request names its own model, such as a side question,
+    /// keeps the mode's tool rules without a model for the mode.
+    #[test]
+    fn a_chat_context_keeps_the_plan_mode_on_the_chat_model() {
+        let planning = AgentMode::Plan(PLAN_PATH.into());
+        let base = stub_ctx_with(&planning, None, Some(CALL_ID));
+        let model: ModelResolver = Arc::new({
+            let provider = Arc::clone(&base.provider);
+            let model = Arc::clone(&base.model);
+            move || (Arc::clone(&provider), Arc::clone(&model))
+        });
+        let host = WorkflowHostContext::from_tool_context(
+            &base,
+            model,
+            Arc::new(move || planning.clone()),
+            Arc::new(CancelMap::new()),
+        );
+
+        let ctx = host.chat_context(
+            CancelToken::none(),
+            EventSender::new(flume::unbounded().0, 0),
+            CALL_ID,
+        );
+
+        assert!(matches!(ctx.mode, AgentMode::Plan(_)));
+        assert_eq!(ctx.model.id, base.model.id);
+        assert_eq!(ctx.root_tool_use_id.as_deref(), Some(CALL_ID));
     }
 
     /// What a caller launches reads the plan the caller works on, captured

@@ -1509,10 +1509,7 @@ mod tests {
         let (mut server, _) = welcome(&listener);
         until_streaming(&client, true);
         let (prompt, call) = (CaudraId::generate(), CaudraId::generate());
-        let image = ImageSource {
-            media_type: ImageMediaType::Png,
-            data: Arc::from(IMAGE_DATA),
-        };
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
         let (_history, mirror) = history_of(vec![
             (
                 Message::user_with_images(String::new(), vec![image]),

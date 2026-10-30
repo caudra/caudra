@@ -45,6 +45,9 @@ pub enum AutomationRequest {
     Disarm {
         name: String,
     },
+    Delete {
+        name: String,
+    },
     Trust {
         name: String,
         digest: String,
@@ -159,6 +162,8 @@ pub enum AutomationError {
     },
     #[error("automation {name:?} is invalid: {reason}")]
     Invalid { name: String, reason: String },
+    #[error("cannot delete automation {name:?}: {reason}")]
+    DeleteRefused { name: String, reason: String },
     #[error("automation {name:?} rejected its args: {reason}")]
     Args { name: String, reason: String },
     #[error("automation {name:?} state is at revision {current}; {CONFLICT_HINT}")]
@@ -260,6 +265,9 @@ pub struct OutboxClaim {
     /// The item's `attach` value, already framed as an untrusted block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attach: Option<String>,
+    /// The reason of the `done()` request applied when this firing finalized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_reason: Option<String>,
     /// The goal a `set_goal` item sets before its kickoff turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalClaim>,

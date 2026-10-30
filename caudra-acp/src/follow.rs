@@ -23,6 +23,7 @@ use caudra_agent::peers::RELEASE_SUPPORTED;
 use caudra_agent::tools::ToolRegistry;
 use caudra_providers::ContentBlock as MsgBlock;
 use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::media::MediaStore;
 use caudra_storage::sessions::{SessionDatabase, session_holder};
 use caudra_storage::{StateDir, paths};
 use flume::{Receiver, Sender, WeakSender};
@@ -561,6 +562,7 @@ impl Follower {
             &view.history,
             &view.cwd,
             self.home.as_deref(),
+            Some(&MediaStore::new(&self.storage)),
         ));
         reserved.hold(&self.sid, updates);
         reserved.send();
@@ -890,6 +892,7 @@ impl Follower {
                     &view.history,
                     &view.cwd,
                     self.home.as_deref(),
+                    Some(&MediaStore::new(&self.storage)),
                     from,
                 );
                 (
@@ -898,8 +901,13 @@ impl Follower {
                 )
             }
             _ => {
-                let updates =
-                    replay_history(&self.tools, &view.history, &view.cwd, self.home.as_deref());
+                let updates = replay_history(
+                    &self.tools,
+                    &view.history,
+                    &view.cwd,
+                    self.home.as_deref(),
+                    Some(&MediaStore::new(&self.storage)),
+                );
                 (
                     json!({ META_RESET: true, META_MARK_ID: CaudraId::generate().to_string() }),
                     updates,
@@ -1940,10 +1948,7 @@ mod tests {
         let prompt_key = key(USER_KEY, prompt);
         let streamed = page.from(&prompt_key);
 
-        let image = ImageSource {
-            media_type: ImageMediaType::Png,
-            data: Arc::from(IMAGE_DATA),
-        };
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
         followed.stored.add(
             &Message::user_with_images(String::new(), vec![image]),
             prompt,

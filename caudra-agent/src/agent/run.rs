@@ -41,6 +41,7 @@ use super::history::{
 use super::instructions::LoadedInstructions;
 use super::live_switch::LiveSwitch;
 use super::measured::{MeasuredContext, SentRequest};
+use super::memory_nudge::{self, Trigger};
 use super::mention_preamble;
 use super::provider_projection;
 use super::refresh::{ActiveContext, ContextRefresh, StandingState, favorite_models};
@@ -69,16 +70,19 @@ use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
 use crate::decisions::{
     DecisionContext, DecisionFeature, DecisionOutcome, DecisionReceipt, Decisions, NoteAnchor,
-    NoteDraft, NoteOutcome, NoteSink, PendingNote, push_fitting, question_tool_nudge,
-    redact_decision_text, redacted_excerpt,
+    NoteDraft, NoteOutcome, NoteSink, PendingNote, memory_nudge as memory_nudge_decision,
+    push_fitting, question_tool_nudge, redact_decision_text, redacted_excerpt,
 };
 use crate::mcp::McpSession;
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
-use crate::memory::store::MemoryStore;
+use crate::memory::store::{MemoryStore, now_ms};
 use crate::nudge::Nudge;
 use crate::peers::{PeerClaim, PeerSession};
 use crate::permissions::PermissionManager;
+use crate::prompt::AUTOMATIONS_MARKER;
+use crate::restart::is_resume_nudge;
+use crate::secrets::SessionSecrets;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
 use crate::tools::native::peers::WORK_NAME;
@@ -107,6 +111,9 @@ use caudra_storage::decision_log::{DecisionEffect, DecisionLabel};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::local_documents::LocalDocumentStore;
+use caudra_storage::media::MediaStore;
+use caudra_storage::memory_journal::MemoryJournalError;
+use caudra_storage::memory_nudges::NudgeEvent;
 use caudra_storage::now_epoch;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -142,6 +149,9 @@ const MAX_GOAL_PRESCREEN_SKIPS: u32 = 2;
 /// Provider requests a recall the agent starts on its own waits after the
 /// last one, so a burst of todo updates asks the engine once.
 const RECALL_SPACING_REQUESTS: usize = 5;
+const MEMORY_CORRECTED: &str = "reminded the agent to save the correction";
+const MEMORY_CORRECTION_FALLBACK: &str = "left the turn without a memory reminder";
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const STEP_STARTED_CAUSE: &str = "step started";
 const GOAL_UNMET_CAUSE: &str = "goal unmet";
 const COMPACTED_CAUSE: &str = "after compaction";
@@ -221,26 +231,6 @@ pub fn resolve_purpose_model(
         default_model,
         chat_model,
         model_policy,
-        Model::resolve_binding,
-    )
-}
-
-pub(crate) fn resolve_purpose_model_for_inspection(
-    purpose: ModelPurpose,
-    binding_override: Option<&Binding>,
-    default_model: &Model,
-    chat_model: &Model,
-    model_policy: &ModelPolicy,
-) -> Result<Model, ModelError> {
-    let binding = model_registry::binding(purpose);
-    resolve_captured_purpose_model(
-        purpose,
-        binding_override,
-        binding.as_ref(),
-        default_model,
-        chat_model,
-        model_policy,
-        Model::resolve_binding_if_available,
     )
 }
 
@@ -251,17 +241,11 @@ fn resolve_captured_purpose_model(
     default_model: &Model,
     chat_model: &Model,
     model_policy: &ModelPolicy,
-    resolve: impl FnOnce(
-        ModelPurpose,
-        Option<&Binding>,
-        &Model,
-        &ModelPolicy,
-    ) -> Result<Model, ModelError>,
 ) -> Result<Model, ModelError> {
     let binding = binding_override.or(purpose_binding);
     match binding {
-        Some(binding) => resolve(purpose, Some(binding), chat_model, model_policy),
-        None => resolve(purpose, None, default_model, model_policy),
+        Some(binding) => Model::resolve_binding(purpose, Some(binding), chat_model, model_policy),
+        None => Model::resolve_binding(purpose, None, default_model, model_policy),
     }
 }
 
@@ -280,20 +264,13 @@ pub async fn resolve_model_for_purpose(
     timeouts: Timeouts,
     model_policy: &ModelPolicy,
 ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
-    let default_anchor = default.model.clone();
-    let chat_anchor = chat.model.clone();
-    let policy = model_policy.clone();
-    let binding = binding_override.cloned();
-    let mut model = smol::unblock(move || {
-        resolve_purpose_model(
-            purpose,
-            binding.as_ref(),
-            &default_anchor,
-            &chat_anchor,
-            &policy,
-        )
-    })
-    .await
+    let mut model = resolve_purpose_model(
+        purpose,
+        binding_override,
+        default.model,
+        chat.model,
+        model_policy,
+    )
     .map_err(|error| AgentError::Config {
         message: format!("cannot resolve the {purpose} model: {error}"),
     })?;
@@ -382,6 +359,8 @@ pub struct AgentParams {
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
+    /// The session tree's secrets: the root session's vault, which subagents share.
+    pub secrets: Option<SessionSecrets>,
     /// What the provider routes this conversation's prompt cache by. The
     /// session for the main agent, session-plus-task for a subagent.
     pub cache_key: Option<CacheKey>,
@@ -413,6 +392,108 @@ pub struct AgentParams {
     pub model_policy: Arc<ModelPolicy>,
     /// The session's workflow runtime, reachable through the `workflow` tool.
     pub workflow: Option<WorkflowHandle>,
+}
+
+impl AgentParams {
+    /// A child run of the session `ctx` serves, on `provider` and `model`,
+    /// rooted at `root_tool_use_id`. It shares the session's stores, policy,
+    /// workspace, and file locks, but tracks its own reads and holds nothing
+    /// that reaches back into the parent run: no mailbox, context publisher,
+    /// change recorder, jobs, workflow, prompt profile, or task history. A
+    /// caller that shares one of those sets it over this.
+    pub fn from_context(
+        ctx: &ToolContext,
+        provider: Arc<dyn Provider>,
+        model: Model,
+        root_tool_use_id: String,
+    ) -> Self {
+        Self {
+            provider,
+            model,
+            chat_provider: Arc::clone(&ctx.chat_provider),
+            chat_model: Model::clone(&ctx.chat_model),
+            config: ctx.config.clone(),
+            tool_output_lines: ToolOutputLines::default(),
+            tool_output_store: ctx.tool_output_store.clone(),
+            permissions: Arc::clone(&ctx.permissions),
+            session_id: ctx.session_id.clone(),
+            secrets: ctx.secrets.clone(),
+            cache_key: None,
+            workspace_session: ctx.workspace_session.clone(),
+            remote_project_context: ctx.remote_project_context.clone(),
+            host_cwd: ctx.host_cwd.clone(),
+            local_documents: ctx.local_documents.clone(),
+            task_environment: ctx.task_environment.clone(),
+            root_tool_use_id: Some(root_tool_use_id),
+            mailbox: None,
+            context_publisher: None,
+            timeouts: ctx.timeouts,
+            file_tracker: FileReadTracker::fresh(),
+            path_locks: Arc::clone(&ctx.path_locks),
+            changes: None,
+            prompt_slots: Arc::clone(&ctx.prompt_slots),
+            prompt_profiles: Arc::clone(&ctx.prompt_profiles),
+            default_task_prompt_profile_name: Arc::clone(&ctx.default_task_prompt_profile_name),
+            active_prompt_profile_name: None,
+            subagent_cancels: Arc::new(CancelMap::new()),
+            subagent_history: SubagentHistoryStore::default(),
+            registry: Arc::clone(&ctx.registry),
+            audience: ctx.audience,
+            tool_filter: ctx.tool_filter.clone(),
+            tool_ceiling: ctx.tool_ceiling.clone(),
+            profile_tool_policy: Arc::clone(&ctx.profile_tool_policy),
+            model_policy: Arc::clone(&ctx.model_policy),
+            workflow: None,
+            background: None,
+            jobs: None,
+            task_id: None,
+        }
+    }
+
+    /// `tools` as a run on these parameters sends them: without the peer
+    /// tools when it has no peers to reach, and with execution guidance for
+    /// the background work it has. A side question continuing this run's
+    /// cached prefix must send exactly this.
+    pub fn request_tools(&self, tools: &mut Value) {
+        self.declare(tools, self.peer_session().is_some());
+    }
+
+    fn declare(&self, tools: &mut Value, peers: bool) {
+        if !peers && let Some(declared) = tools.as_array_mut() {
+            let names = crate::tools::native::peers::TOOL_NAMES;
+            declared.retain(|tool| {
+                !tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| names.contains(&name))
+            });
+        }
+        crate::tools::execution::configure_declared(
+            tools,
+            &self.config,
+            self.background.is_some(),
+            self.job_scope().is_some(),
+        );
+    }
+
+    /// Only a local main run reaches the session's peers, and only while the
+    /// session is open to messaging.
+    fn peer_session(&self) -> Option<PeerSession> {
+        let local_main = self.config.features.enabled(Feature::CrossSessionMessaging)
+            && self.audience == ToolAudience::MAIN
+            && self.root_tool_use_id.is_none()
+            && self.workspace_session.is_none()
+            && self.host_cwd.is_none();
+        local_main
+            .then(|| PeerSession::lookup(self.session_id.as_ref()?.id()))
+            .flatten()
+    }
+
+    fn job_scope(&self) -> Option<JobScope> {
+        self.jobs
+            .clone()
+            .or_else(|| self.background.as_ref().map(|tasks| tasks.main_scope()))
+    }
 }
 
 /// See [`Agent::conversation_route`].
@@ -457,6 +538,7 @@ pub struct AgentRunParams<'h> {
 pub struct Agent<'h> {
     provider: Arc<dyn Provider>,
     model: Arc<Model>,
+    model_revision: u64,
     chat_provider: Arc<dyn Provider>,
     chat_model: Arc<Model>,
     history: &'h mut History,
@@ -517,6 +599,7 @@ pub struct Agent<'h> {
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
+    secrets: Option<SessionSecrets>,
     cache_key: Option<CacheKey>,
     workspace_session: Option<WorkspaceSession>,
     remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
@@ -579,49 +662,41 @@ pub struct Agent<'h> {
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
+    /// Whether this run books the decision spend its permission manager
+    /// queues. One continuing another conversation's prefix leaves it to that
+    /// conversation, so its usage holds only its own requests.
+    books_decision_spend: bool,
+    /// The engine judged the user's newest message a correction, which the
+    /// next memory nudge reports.
+    memory_correction: bool,
 }
 
 impl<'h> Agent<'h> {
-    pub fn new(mut params: AgentParams, mut run: AgentRunParams<'h>) -> Self {
-        let peers = if params
-            .config
-            .features
-            .enabled(Feature::CrossSessionMessaging)
-            && params.audience == ToolAudience::MAIN
-            && params.root_tool_use_id.is_none()
-            && params.workspace_session.is_none()
-            && params.host_cwd.is_none()
-        {
-            params
-                .session_id
-                .as_ref()
-                .and_then(|id| PeerSession::lookup(id.id()))
-        } else {
-            None
-        };
+    pub fn new(params: AgentParams, run: AgentRunParams<'h>) -> Self {
+        Self::build(params, run, false)
+    }
+
+    /// Sends `run.tools` byte for byte, for a run that continues another
+    /// conversation's cached prefix, whose tools are fixed. Nothing is
+    /// stripped or reconfigured for this run, so a declared tool it may not
+    /// use is refused at dispatch. The run goes on beside that conversation,
+    /// which books the decision spend they share.
+    pub fn new_verbatim(params: AgentParams, run: AgentRunParams<'h>) -> Self {
+        Self::build(params, run, true)
+    }
+
+    fn build(mut params: AgentParams, mut run: AgentRunParams<'h>, verbatim: bool) -> Self {
+        let peers = params.peer_session();
+        if !verbatim {
+            params.declare(&mut run.tools, peers.is_some());
+        }
         if peers.is_none() {
-            let names = crate::tools::native::peers::TOOL_NAMES;
-            params.tool_filter = params.tool_filter.excluding(names);
-            if let Some(tools) = run.tools.as_array_mut() {
-                tools.retain(|tool| {
-                    !tool
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| names.contains(&name))
-                });
-            }
+            params.tool_filter = params
+                .tool_filter
+                .excluding(crate::tools::native::peers::TOOL_NAMES);
         }
         let automation = main_run_automation(&params);
-        let jobs = params
-            .jobs
-            .clone()
-            .or_else(|| params.background.as_ref().map(|tasks| tasks.main_scope()));
-        crate::tools::execution::configure_declared(
-            &mut run.tools,
-            &params.config,
-            params.background.is_some(),
-            jobs.is_some(),
-        );
+        let jobs = params.job_scope();
         let shared_route = Arc::ptr_eq(&params.provider, &params.chat_provider)
             && params.model.provider == params.chat_model.provider
             && params.model.id == params.chat_model.id;
@@ -645,6 +720,7 @@ impl<'h> Agent<'h> {
         let code = CodeSession::new(run.history.as_slice());
         Self {
             provider: params.provider,
+            model_revision: model.model_revision,
             model,
             chat_provider: params.chat_provider,
             chat_model,
@@ -694,6 +770,7 @@ impl<'h> Agent<'h> {
             home_model: None,
             opts: RequestOptions::default(),
             session_id: params.session_id,
+            secrets: params.secrets,
             tool_output_store: params.tool_output_store,
             cache_key: params.cache_key,
             workspace_session: params.workspace_session,
@@ -744,6 +821,8 @@ impl<'h> Agent<'h> {
             work_reminded: None,
             memory_store: run.memory_store,
             requests_since_recall: 0,
+            books_decision_spend: !verbatim,
+            memory_correction: false,
         }
     }
 
@@ -754,6 +833,11 @@ impl<'h> Agent<'h> {
 
     pub fn with_compaction_refresh(mut self, refresh: &'h mut dyn ContextRefresh) -> Self {
         self.compaction_refresh = Some(refresh);
+        self
+    }
+
+    pub fn with_auto_compact(mut self, enabled: bool) -> Self {
+        self.auto_compact = enabled;
         self
     }
 
@@ -1015,7 +1099,11 @@ impl<'h> Agent<'h> {
         }
         if inputs.last().is_some_and(|input| input.resume) {
             let prompted = inputs.iter().any(|input| !input.preamble.is_empty());
-            self.prepare_resume(prompted);
+            let reminded = inputs
+                .iter()
+                .flat_map(|input| &input.preamble)
+                .any(|message| message.first_text_content().is_some_and(is_resume_nudge));
+            self.prepare_resume(prompted, reminded);
         }
         self.rollback_len = self.history.len();
         let message = self.push_user_inputs(inputs, queued).await;
@@ -1025,14 +1113,26 @@ impl<'h> Agent<'h> {
         let recall = (!peer_wake)
             .then(|| self.memory_recall(RecallTrigger::Request(&message)))
             .flatten();
-        let (skill_suggestion, recalled) = future::zip(self.suggest_skill(&message), async {
-            match recall {
-                Some(recall) => recall.run().await,
-                None => None,
-            }
-        })
+        let nudge_start = (!peer_wake)
+            .then(|| self.memory_nudge_start(&message).map(Box::pin))
+            .flatten();
+        let ((skill_suggestion, recalled), corrected) = future::zip(
+            future::zip(self.suggest_skill(&message), async {
+                match recall {
+                    Some(recall) => recall.run().await,
+                    None => None,
+                }
+            }),
+            async {
+                match nudge_start {
+                    Some(start) => start.await,
+                    None => false,
+                }
+            },
+        )
         .await;
         self.push_recalled(recalled);
+        self.memory_correction = corrected;
 
         info!(
             model = %self.model.id,
@@ -1217,9 +1317,11 @@ impl<'h> Agent<'h> {
     /// back on the tool result the loop stopped at; when the reply itself was
     /// cut there is no such seam, and an assistant tail would go out as a
     /// prefill, which providers reject once reasoning is on. A `prompted`
-    /// resume brings its own message to answer, so it needs no seam.
-    fn prepare_resume(&mut self, prompted: bool) {
-        self.history.drop_run_marker();
+    /// resume brings its own message to answer, so it needs no seam. One
+    /// `reminded` of the interruption keeps a shutdown marker ahead of that
+    /// reminder, as the record of where the shutdown cut the turn off.
+    fn prepare_resume(&mut self, prompted: bool, reminded: bool) {
+        self.history.drop_run_marker(reminded);
         if !prompted
             && self
                 .history
@@ -1291,12 +1393,19 @@ impl<'h> Agent<'h> {
             standing.append(&mut self.mention_preamble(&input.mentions, &mut budget).await);
             standing.append(&mut self.commit_preamble(&input.commits, &mut budget).await);
         }
+        let media = self.media_store();
+        if let Some(store) = &media {
+            arrivals = crate::media::stored_message_images(arrivals, store.clone()).await;
+        }
         self.push_arrivals(arrivals);
 
         let mut telemetry = Vec::with_capacity(inputs.len());
-        for input in inputs {
+        for mut input in inputs {
             if input.message.trim().is_empty() && input.images.is_empty() {
                 continue;
+            }
+            if let Some(store) = &media {
+                input.images = crate::media::stored_images(input.images, store.clone()).await;
             }
             telemetry.push(input.message.clone());
             let message = if queued {
@@ -1318,6 +1427,9 @@ impl<'h> Agent<'h> {
             && let Some(autopilot) = self.main_autopilot()
         {
             autopilot.human_input();
+        }
+        if let Some(store) = media {
+            standing = crate::media::stored_message_images(standing, store).await;
         }
         for message in standing {
             self.push_injected(message);
@@ -1555,7 +1667,7 @@ impl<'h> Agent<'h> {
         if !autopilot.is_engaged() {
             return Err(error);
         }
-        self.prepare_resume(false);
+        self.prepare_resume(false, false);
         let wake = autopilot.sleep(delay);
         let nudged = self.retry_now.listen();
         let delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
@@ -2328,6 +2440,18 @@ impl<'h> Agent<'h> {
         self.tools = definitions.declared;
     }
 
+    fn media_store(&self) -> Option<MediaStore> {
+        crate::media::store_for(self.tool_output_store.as_deref())
+    }
+
+    /// Loads what a restored session holds only references to, once, so the
+    /// request about to go out carries the bytes.
+    async fn load_history_media(&mut self) {
+        if let Some(store) = self.media_store() {
+            self.history.load_media(&store).await;
+        }
+    }
+
     fn projected_history<'a>(&'a self, tools: &Value) -> Cow<'a, [Message]> {
         provider_projection::project_request(
             self.history.as_slice(),
@@ -2422,18 +2546,21 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.apply_live_switch().await?;
+        self.refresh_model_revision().await;
         self.hold_cache_warmer();
         self.drain_decision_spend();
         // Whatever the previous turn started and nobody took is reported
         // before this request, not after the one that abandoned it: the model
         // must learn what already ran before it decides what to run next.
         self.report_speculative();
+        self.load_history_media().await;
         let main_session = self.is_main_session();
         let preflight_compacted = if main_session || self.child_jobs().is_some() {
             BackgroundReminderContext {
                 background: self.background.as_ref().filter(|_| main_session),
                 jobs: self.jobs.as_ref(),
                 workflow: self.workflow.as_ref().filter(|_| main_session),
+                automation: self.automation.as_ref().filter(|_| main_session),
             }
             .refresh(
                 self.history,
@@ -2443,6 +2570,9 @@ impl<'h> Agent<'h> {
             );
             self.history.as_slice().iter().any(|message| {
                 message.standing_reminder == Some(StandingReminderKind::BackgroundWork)
+                    || message
+                        .user_text()
+                        .is_some_and(|text| text.contains(AUTOMATIONS_MARKER))
             }) && self.preflight_context().await?
         } else {
             false
@@ -2922,12 +3052,15 @@ impl<'h> Agent<'h> {
         // one by reopening a normal final answer.
         if matches!(outcome, TurnOutcome::Continue) && !compacted {
             self.inject_advisory();
+            let head = self.history.item_head();
             if self
                 .step_in_progress()
                 .is_some_and(|step| step_before.as_ref() != Some(&step))
             {
                 self.recall_while_working(RecallTrigger::StepStarted).await;
             }
+            let recalled = self.history.item_head() != head;
+            Box::pin(self.nudge_memory(recalled)).await;
         }
         self.publish_prepared_context();
         Ok(outcome)
@@ -3491,6 +3624,205 @@ impl<'h> Agent<'h> {
         ))
     }
 
+    /// The project's memory and this session, when this agent may be nudged
+    /// to save notes: the main session building, with the `memory` tool.
+    fn memory_nudge_target(&self) -> Option<(Arc<MemoryStore>, String)> {
+        if !self.config.memory_nudges
+            || !self.is_main_session()
+            || self.mode != AgentMode::Build
+            || !self.tool_filter.matches(MEMORY_TOOL_NAME)
+        {
+            return None;
+        }
+        let store = Arc::clone(self.memory_store.as_ref()?);
+        Some((store, self.session_id.as_ref()?.as_str().to_owned()))
+    }
+
+    /// At a new user message: records the session in the project's nudge
+    /// history, then asks the engine whether the message corrects the agent,
+    /// when a nudge for that could go in at all. Built from owned parts, so
+    /// it runs beside the recall and the skill suggestion.
+    fn memory_nudge_start(&self, message: &str) -> Option<impl Future<Output = bool> + use<>> {
+        let (store, session) = self.memory_nudge_target()?;
+        let responses =
+            memory_nudge::read(self.history, self.tool_name_aliases.as_ref()).responses_since_nudge;
+        let feature = DecisionFeature::MemoryNudge;
+        let check = self
+            .permissions
+            .decisions()
+            .filter(|decisions| decisions.enabled(&feature))
+            .zip(
+                memory_nudge::previous_reply(self.history)
+                    .and_then(|reply| memory_nudge_decision::state(message, reply)),
+            )
+            .zip(decision_questions::MEMORY_NUDGE.as_ref())
+            .map(|((decisions, state), questions)| {
+                (
+                    decisions,
+                    state,
+                    questions,
+                    self.decision_context(),
+                    self.decision_rows(),
+                    Arc::clone(&self.permissions),
+                    self.cancel.clone(),
+                )
+            });
+        Some(async move {
+            let now = now_ms();
+            let standing = smol::unblock(move || {
+                let journal = store.journal();
+                journal.record_nudge_event(store.scope(), &session, NudgeEvent::Session, now)?;
+                journal.nudge_standing(store.scope(), &session, now - DAY_MS, now)
+            })
+            .await;
+            let standing = match standing {
+                Ok(standing) => standing,
+                Err(error) => {
+                    warn!(%error, "memory nudge history could not be read");
+                    return false;
+                }
+            };
+            let Some((decisions, state, questions, context, rows, permissions, cancel)) = check
+            else {
+                return false;
+            };
+            if !memory_nudge::allowed(Trigger::Correction, &standing, responses) {
+                return false;
+            }
+            let pending = rows.begin(&decisions, feature.clone());
+            let Some(outcome) = cancel
+                .race(permissions.run_passive_decision(decisions.evaluate(
+                    feature.clone(),
+                    state.value(),
+                    questions,
+                    &context,
+                )))
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+            else {
+                return false;
+            };
+            let threshold = decisions.config().thresholds.routing_confidence;
+            let probability = memory_nudge_decision::probability(&outcome);
+            match (decisions.mode(&feature), probability) {
+                (FeatureMode::Advise, Some(probability)) if probability >= threshold => {
+                    pending.emit(memory_nudge_note(
+                        &decisions,
+                        NoteOutcome::Acted,
+                        probability,
+                        threshold,
+                    ));
+                    if let Some(receipt) = &outcome.receipt {
+                        decisions.record_effect_detached(receipt, DecisionEffect::Advised);
+                    }
+                    true
+                }
+                (FeatureMode::Shadow, Some(probability)) if probability >= threshold => {
+                    pending.emit(memory_nudge_note(
+                        &decisions,
+                        NoteOutcome::Shadow,
+                        probability,
+                        threshold,
+                    ));
+                    false
+                }
+                (FeatureMode::Advise, None) => {
+                    if let Some(failure) = outcome.fresh_failure() {
+                        pending.emit(NoteDraft::fell_back(
+                            &decisions,
+                            feature,
+                            &failure,
+                            MEMORY_CORRECTION_FALLBACK,
+                        ));
+                    }
+                    false
+                }
+                _ => false,
+            }
+        })
+    }
+
+    /// After a response the agent continues from: reminds it to save a note
+    /// when that response, or the user's message before it, showed something
+    /// worth keeping, and records a note it saved without being asked. A
+    /// request that carries a recall holds the nudge back, so one request
+    /// never names memory twice.
+    async fn nudge_memory(&mut self, recalled: bool) {
+        let Some((store, session)) = self.memory_nudge_target() else {
+            return;
+        };
+        let reading = memory_nudge::read(self.history, self.tool_name_aliases.as_ref());
+        let now = now_ms();
+        if reading.wrote {
+            self.memory_correction = false;
+            if reading.responses_since_nudge > memory_nudge::ATTRIBUTION_RESPONSES {
+                let recorded = smol::unblock(move || {
+                    store.journal().record_nudge_event(
+                        store.scope(),
+                        &session,
+                        NudgeEvent::Unprompted,
+                        now,
+                    )
+                })
+                .await;
+                if let Err(error) = recorded {
+                    warn!(%error, "an unprompted memory note could not be recorded");
+                }
+            }
+            return;
+        }
+        if recalled || reading.nudged_this_turn {
+            return;
+        }
+        let trigger = if mem::take(&mut self.memory_correction) {
+            Trigger::Correction
+        } else if let Some(trigger) = reading.trigger {
+            trigger
+        } else if self.nears_compaction() {
+            Trigger::NearCompaction
+        } else {
+            return;
+        };
+        let responses = reading.responses_since_nudge;
+        let sent = smol::unblock(move || {
+            let journal = store.journal();
+            let standing = journal.nudge_standing(store.scope(), &session, now - DAY_MS, now)?;
+            if !memory_nudge::allowed(trigger, &standing, responses) {
+                return Ok(None);
+            }
+            journal.record_nudge_event(store.scope(), &session, NudgeEvent::Nudge, now)?;
+            Ok::<_, MemoryJournalError>(Some(standing.live_notes))
+        })
+        .await;
+        match sent {
+            Ok(Some(live_notes)) => {
+                info!(
+                    trigger = trigger.as_str(),
+                    live_notes, responses, "memory nudge sent"
+                );
+                self.push_injected(memory_nudge::reminder(trigger, live_notes));
+            }
+            Ok(None) => {}
+            Err(error) => warn!(%error, "memory nudge history could not be read"),
+        }
+    }
+
+    fn nears_compaction(&self) -> bool {
+        self.auto_compact
+            && self.context_size().is_some_and(|input| {
+                compaction::nears_overflow(
+                    &TokenUsage {
+                        input,
+                        ..Default::default()
+                    },
+                    &self.model,
+                    self.config.compaction_buffer,
+                )
+            })
+    }
+
     /// The todo the agent is working on.
     fn step_in_progress(&self) -> Option<String> {
         self.history
@@ -3833,6 +4165,7 @@ impl<'h> Agent<'h> {
     fn move_to(&mut self, model: Model, provider: Arc<dyn Provider>) {
         let chat_follows_model = Arc::ptr_eq(&self.model, &self.chat_model);
         let chat_follows_provider = Arc::ptr_eq(&self.provider, &self.chat_provider);
+        self.model_revision = model.model_revision;
         self.model = Arc::new(model);
         self.provider = provider;
         if chat_follows_model {
@@ -3886,6 +4219,73 @@ impl<'h> Agent<'h> {
             thinking,
         })?;
         Ok(())
+    }
+
+    async fn refresh_model_revision(&mut self) {
+        let data = caudra_providers::model_data::current();
+        let revision = data.revision;
+        if revision == self.model_revision {
+            return;
+        }
+        self.model_revision = revision;
+        if !Arc::ptr_eq(&self.chat_model, &self.model)
+            && let Ok(mut model) = self.chat_model.refreshed(&self.model_policy)
+        {
+            self.chat_provider.adjust_model(&mut model);
+            if (!self.chat_model.same_configuration(&model)
+                || !self.chat_provider.same_model_route(&model, &data))
+                && let Ok(provider) = provider::from_model_async(&mut model, self.timeouts).await
+            {
+                self.chat_model = Arc::new(model);
+                self.chat_provider = Arc::from(provider);
+            }
+        }
+        if let Some(home) = &self.home_model
+            && let Ok(mut model) = home.refreshed(&self.model_policy)
+        {
+            if model.provider == self.model.provider {
+                self.provider.adjust_model(&mut model);
+            } else if model.provider == self.chat_model.provider {
+                self.chat_provider.adjust_model(&mut model);
+            } else {
+                provider::adjust_model_for_inspection(&mut model);
+                model.billing = home.billing;
+            }
+            if !home.same_configuration(&model) {
+                self.home_model = Some(Arc::new(model));
+            }
+        }
+        match self.model.refreshed(&self.model_policy) {
+            Ok(mut model) => {
+                self.provider.adjust_model(&mut model);
+                if self.model.same_configuration(&model)
+                    && self.provider.same_model_route(&model, &data)
+                {
+                    return;
+                }
+                let provider =
+                    if model.manifest.is_none() || !self.provider.same_model_route(&model, &data) {
+                        match provider::from_model_async(&mut model, self.timeouts).await {
+                            Ok(provider) => Arc::from(provider),
+                            Err(error) => {
+                                warn!(model = %self.model.spec(), revision, %error,
+                                "updated catalog route is unavailable; keeping the previous model");
+                                return;
+                            }
+                        }
+                    } else {
+                        Arc::clone(&self.provider)
+                    };
+                self.move_to(model, provider);
+                self.opts.cross =
+                    accounts::cross_route(&self.model, &self.model_policy).map(Arc::new);
+                if let Some(warmer) = &self.cache_warmer {
+                    warmer.stop(WarmStop::PrefixChanged);
+                }
+            }
+            Err(error) => warn!(model = %self.model.spec(), revision, %error,
+                "updated model file cannot resolve the active model; keeping its previous settings"),
+        }
     }
 
     fn emit_turn_complete(
@@ -4078,7 +4478,11 @@ impl<'h> Agent<'h> {
     /// the queue it shares with its parent, and the runtime books its report as the
     /// subagent's.
     fn drain_decision_spend(&self) {
-        let Some(decisions) = self.permissions.decisions() else {
+        let Some(decisions) = self
+            .permissions
+            .decisions()
+            .filter(|_| self.books_decision_spend)
+        else {
             return;
         };
         for ((provider, model), spent) in decisions.take_spend() {
@@ -4133,6 +4537,7 @@ impl<'h> Agent<'h> {
             mode: self.mode.clone(),
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
+            secrets: self.secrets.clone(),
             workspace_session: self.workspace_session.clone(),
             remote_project_context: self.remote_project_context.clone(),
             host_cwd: self.host_cwd.clone(),
@@ -4407,6 +4812,7 @@ impl<'h> Agent<'h> {
                 background: self.background.as_ref().filter(|_| main_session),
                 jobs: self.jobs.as_ref(),
                 workflow: self.workflow.as_ref().filter(|_| main_session),
+                automation: self.automation.as_ref().filter(|_| main_session),
             },
         )?;
         self.measured = None;
@@ -4516,6 +4922,24 @@ impl SkillSuggestion {
 }
 
 /// The nudge with the probability that crossed the threshold, then both.
+fn memory_nudge_note(
+    decisions: &Decisions,
+    outcome: NoteOutcome,
+    probability: f64,
+    threshold: f64,
+) -> NoteDraft {
+    NoteDraft::new(
+        decisions,
+        DecisionFeature::MemoryNudge,
+        outcome,
+        &format!("{MEMORY_CORRECTED} ({probability:.2})"),
+        vec![
+            format!("{probability:.2}  {}", memory_nudge_decision::QUESTION),
+            format!("{threshold:.2}  {THRESHOLD_LABEL}"),
+        ],
+    )
+}
+
 fn question_nudge_note(
     decisions: &Decisions,
     outcome: NoteOutcome,
@@ -5104,12 +5528,13 @@ pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
     })
 }
 
-/// A PDF's text and page images, priced per page. Only a document that still
-/// holds its bytes can be sent, so one without them costs nothing.
+/// A PDF's text and page images, priced per page. One a restored session holds
+/// only a reference to is loaded before it is sent, so it costs the same; one
+/// with neither bytes nor a reference is never sent and costs nothing.
 fn document_tokens(message: &Message) -> u32 {
     let tokens: usize = message
         .result_documents()
-        .filter(|document| document.data.is_some())
+        .filter(|document| document.data.is_some() || document.stored.is_some())
         .map(|document| document.page_count.saturating_mul(DOCUMENT_TOKENS_PER_PAGE))
         .sum();
     u32::try_from(tokens).unwrap_or(u32::MAX)
@@ -5227,14 +5652,15 @@ mod tests {
     };
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock,
-        InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions, Role,
-        StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
+        AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock, ImageMediaType,
+        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
+        Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
         TokenUsage, WorkflowEventOrigin, invalid_tool_input,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
     use caudra_storage::goal_log::GoalLogWrite;
+    use caudra_storage::sessions::SessionLease;
     use caudra_workspace::{
         AuthenticatedPrincipalId, AuthorityIdentity, PlanRef, ProjectIdentity, ProjectKey,
         ResourceId, ResourceRevision, SourceTrustAnchor, WorkspacePath,
@@ -5258,16 +5684,19 @@ mod tests {
     };
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::remote_project_context::{RemoteAssetIdentity, RemoteSkill};
+    use crate::restart::{StopCause, nudge};
     use crate::tools::native::batch::BatchTool;
+    use crate::tools::native::peers;
     use crate::tools::native::tests::tempdir;
     use crate::tools::native::todo_write::TodoWrite;
     use crate::tools::registry::ToolSource;
     use crate::tools::test_support::NamedMock;
     use crate::tools::{
-        CODE_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect, audited_local_tool, local_tool,
+        CODE_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect,
+        audited_local_tool, local_tool,
     };
     use crate::types::{TodoPriority, TodoStatus};
-    use crate::{Envelope, QueueItemId};
+    use crate::{Envelope, QueueItemId, StoredSession};
 
     const AUTH_ERROR_STATUS: u16 = 401;
     const REFRESHED_SYSTEM: &str = "fresh system prefix";
@@ -6181,6 +6610,184 @@ mod tests {
         });
     }
 
+    use crate::tools::{FILE_EDIT_TOOL_NAME, FILE_READ_TOOL_NAME};
+
+    const NUDGE_HEADING: &str = "# Save what you learned";
+    /// Reads before the edit, so the edit is the tenth response: a discovery
+    /// as soon as a project with no notes may be nudged.
+    const NUDGE_READS: usize = 9;
+    const NUDGE_REPLY: &str = "I ran the whole suite.";
+    const NUDGE_CORRECTION: &str = "No, run make test-fast in this project.";
+
+    fn memory_nudges(request: &[Message]) -> usize {
+        request
+            .iter()
+            .filter_map(Message::first_text_content)
+            .filter(|text| text.contains(NUDGE_HEADING))
+            .count()
+    }
+
+    /// A main session on an empty project, with reads and edits that succeed.
+    fn nudged_agent<'h>(
+        history: &'h mut History,
+        state: &Path,
+        provider: MockProvider,
+    ) -> (Agent<'h>, flume::Receiver<Envelope>) {
+        let (mut agent, events) = make_agent(provider, history);
+        agent.config.generate_titles = false;
+        agent.memory_store = Some(note_store(state, &[]));
+        agent.session_id = Some(SessionRef::generate());
+        agent.tools = json!(
+            [FILE_READ_TOOL_NAME, FILE_EDIT_TOOL_NAME]
+                .map(|name| json!({"name": name, "input_schema": {"type": "object"}}))
+        );
+        agent.local_tools = Arc::new(HashMap::from(
+            [FILE_READ_TOOL_NAME, FILE_EDIT_TOOL_NAME].map(|name| {
+                (
+                    name.to_owned(),
+                    audited_local_tool(ToolEffect::Isolated, |_, _| {
+                        Box::pin(async { Ok(TEST_TOOL_RESULT.into()) })
+                    }),
+                )
+            }),
+        ));
+        (agent, events)
+    }
+
+    fn discovery_script() -> Vec<StreamResponse> {
+        (0..NUDGE_READS)
+            .map(|read| tool_use_response(FILE_READ_TOOL_NAME, json!({"path": read.to_string()})))
+            .chain([
+                tool_use_response(FILE_EDIT_TOOL_NAME, json!({})),
+                answer(FIRST_ANSWER),
+            ])
+            .collect()
+    }
+
+    #[test_case(|_| {}, AgentMode::Build, 1 ; "main_session")]
+    #[test_case(|agent| agent.config.memory_nudges = false, AgentMode::Build, 0 ; "turned_off")]
+    #[test_case(|agent| agent.root_tool_use_id = Some(RECALL_ROOT.into()), AgentMode::Build, 0 ; "subagent_run")]
+    #[test_case(|_| {}, AgentMode::ReadOnly, 0 ; "read_only")]
+    #[test_case(|agent| agent.session_id = None, AgentMode::Build, 0 ; "no_session")]
+    #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[MEMORY_TOOL_NAME]), AgentMode::Build, 0 ; "memory_tool_filtered_out")]
+    fn a_long_search_ending_in_an_edit_nudges_the_main_session(
+        adjust: fn(&mut Agent<'_>),
+        mode: AgentMode,
+        nudges: usize,
+    ) {
+        smol::block_on(async {
+            let state = tempdir();
+            let provider = MockProvider::new(discovery_script());
+            let captured = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) = nudged_agent(&mut history, state.path(), provider);
+            adjust(&mut agent);
+
+            agent
+                .run(AgentInput {
+                    mode,
+                    ..default_input()
+                })
+                .await
+                .unwrap();
+
+            let requests = captured.lock().unwrap();
+            let (last, earlier) = requests.split_last().unwrap();
+            assert_eq!(
+                earlier
+                    .iter()
+                    .map(|request| memory_nudges(request))
+                    .sum::<usize>(),
+                0
+            );
+            assert_eq!(memory_nudges(last), nudges);
+        });
+    }
+
+    #[test]
+    fn a_project_that_keeps_notes_unprompted_is_never_nudged() {
+        smol::block_on(async {
+            let state = tempdir();
+            let provider = MockProvider::new(discovery_script());
+            let captured = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) = nudged_agent(&mut history, state.path(), provider);
+            let store = agent.memory_store.clone().unwrap();
+            for session in ["earlier", "later"] {
+                for event in [NudgeEvent::Session, NudgeEvent::Unprompted] {
+                    store
+                        .journal()
+                        .record_nudge_event(store.scope(), session, event, now_ms())
+                        .unwrap();
+                }
+            }
+
+            agent.run(default_input()).await.unwrap();
+
+            let requests = captured.lock().unwrap();
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| memory_nudges(request))
+                    .sum::<usize>(),
+                0
+            );
+        });
+    }
+
+    #[test_case(FeatureMode::Advise, 1 ; "advise_nudges")]
+    #[test_case(FeatureMode::Shadow, 0 ; "shadow_only_asks")]
+    fn a_correction_nudges_the_response_after_it(mode: FeatureMode, nudges: usize) {
+        smol::block_on(async {
+            let state = tempdir();
+            let provider = MockProvider::new(vec![
+                tool_use_response(FILE_READ_TOOL_NAME, json!({})),
+                answer(FIRST_ANSWER),
+            ]);
+            let captured = Arc::clone(&provider.captured_messages);
+            let earlier = (0..NUDGE_READS + 1).flat_map(|_| {
+                [
+                    Message::user(UNRELATED_REQUEST.into()),
+                    Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: NUDGE_REPLY.into(),
+                        }],
+                        ..Default::default()
+                    },
+                ]
+            });
+            let mut history = History::new(earlier.collect());
+            let (mut agent, _events) = nudged_agent(&mut history, state.path(), provider);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut config = qn_config(FeatureMode::Off);
+            config.features.memory_nudge = mode;
+            agent.permissions.set_decisions(Some(qn_service(
+                &state,
+                config,
+                FeatureEngine {
+                    probability: 1.0,
+                    confidence: 1.0,
+                    fail: false,
+                    calls: Arc::clone(&calls),
+                },
+            )));
+
+            agent
+                .run(AgentInput {
+                    message: NUDGE_CORRECTION.into(),
+                    ..default_input()
+                })
+                .await
+                .unwrap();
+
+            let requests = captured.lock().unwrap();
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(memory_nudges(&requests[0]), 0);
+            assert_eq!(memory_nudges(&requests[1]), nudges);
+        });
+    }
+
     #[test]
     fn memory_recall_names_a_note_once_per_conversation() {
         smol::block_on(async {
@@ -6491,6 +7098,8 @@ mod tests {
     const GO: &str = "go";
     const RESUME_TOOL_ID: &str = "t1";
     const RESUME_DROPPED_ONLY_MARKER: &str = "a resume drops the cancel marker and nothing else";
+    const RESUMED_SUMMARY: &str = "main turn";
+    const MARKER_SENT_AS_SAVED: &str = "the request and the saved history must agree on the marker";
     const TITLE_PROMPT: &str = "add refresh token support";
     const MODEL_TITLE: &str = "Refresh token support";
     const TITLE_MUST_SURVIVE: &str = "a title is asked for at the start of a turn and answers after it, so the turn ending must not cancel it";
@@ -6517,6 +7126,7 @@ mod tests {
     const NO_PREFILL: &str = "an arrival must never leave the request ending on the assistant";
     const SHELL_RESULT: &str = "I ran: $ ls\n\nOutput:\na.rs";
     const PROMPT_SEED: &str = "Here is how I review code.";
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     const INSTRUCTIONS_CHANGED: &str =
         "<system-reminder>\n# Instructions changed\n\n+ be brief\n</system-reminder>";
     const MEMORY_UPDATED: &str =
@@ -7627,7 +8237,6 @@ mod tests {
             &plan,
             &chat,
             &ModelPolicy::default(),
-            Model::resolve_binding,
         )
         .unwrap();
 
@@ -7768,6 +8377,40 @@ mod tests {
         make_agent_with_output_store(provider, history, None)
     }
 
+    #[test_case(false; "chat_follows_main")]
+    #[test_case(true; "independent_chat_and_home")]
+    fn unchanged_model_revision_preserves_context_and_instances(independent: bool) {
+        smol::block_on(async {
+            let mut history = History::new(vec![Message::user(GO.into())]);
+            let (mut agent, _) = make_agent(MockProvider::new(vec![]), &mut history);
+            if independent {
+                agent.chat_model = Arc::new((*agent.model).clone());
+                agent.home_model = Some(Arc::new((*agent.model).clone()));
+            }
+            let model = Arc::clone(&agent.model);
+            let provider = Arc::clone(&agent.provider);
+            let chat = Arc::clone(&agent.chat_model);
+            let home = agent.home_model.clone();
+            agent.measured = Some(MeasuredContext {
+                reported: MAIN_REQUEST_USAGE.total_input(),
+                history_len: agent.history.len(),
+                sent: None,
+            });
+            agent.model_revision = u64::MAX;
+            agent.refresh_model_revision().await;
+            assert!(Arc::ptr_eq(&model, &agent.model));
+            assert!(Arc::ptr_eq(&provider, &agent.provider));
+            assert!(Arc::ptr_eq(&chat, &agent.chat_model));
+            if let Some(home) = home {
+                assert!(Arc::ptr_eq(&home, agent.home_model.as_ref().unwrap()));
+            }
+            assert_eq!(
+                agent.measured.as_ref().unwrap().reported,
+                MAIN_REQUEST_USAGE.total_input()
+            );
+        });
+    }
+
     fn make_agent_with_output_store(
         provider: impl Provider + 'static,
         history: &mut History,
@@ -7811,6 +8454,7 @@ mod tests {
                 Arc::default(),
             )),
             session_id: None,
+            secrets: None,
             cache_key: None,
             workspace_session: None,
             remote_project_context: None,
@@ -7871,6 +8515,78 @@ mod tests {
             },
             event_rx,
         )
+    }
+
+    const DECLARING_SESSION_MODEL: &str = "test-model";
+
+    fn declared_with_peers() -> Value {
+        Value::Array(
+            [SHELL_TOOL_NAME, TASK_TOOL_NAME, peers::TOOL_NAMES[0]]
+                .iter()
+                .map(|name| {
+                    json!({
+                        "name": name,
+                        "description": name,
+                        "input_schema": {"type": "object", "properties": {}},
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// A side question continuing a run's cached prefix sends what
+    /// `request_tools` gives, so that must be what the run sends itself: no
+    /// peer tools without peers, and guidance for the background work it has.
+    #[test]
+    fn request_tools_are_the_tools_the_run_sends() {
+        smol::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = StateDir::from_path(temp.path().to_owned());
+            let mut session =
+                StoredSession::new(DECLARING_SESSION_MODEL, temp.path().to_str().unwrap());
+            session.save(&dir).unwrap();
+            let _lease = SessionLease::acquire(&dir, session.id).unwrap();
+            let tasks = BackgroundTasks::spawn(dir, session.id).await.unwrap();
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let sent = Arc::clone(&provider.captured_tools);
+            let mut params = None;
+            let mut unused = History::new(Vec::new());
+            drop(make_agent_configured(provider, &mut unused, |configured| {
+                configured.background = Some(tasks.clone());
+                params = Some(configured.clone());
+            }));
+            let params = params.unwrap();
+            let mut expected = declared_with_peers();
+            params.request_tools(&mut expected);
+            assert_ne!(expected, declared_with_peers());
+
+            let mut history = History::new(Vec::new());
+            let (raw_tx, _events) = flume::unbounded();
+            let mut agent = Agent::new(
+                params,
+                AgentRunParams {
+                    history: &mut history,
+                    system: String::new(),
+                    environment: None,
+                    instructions: None,
+                    memory: None,
+                    configuration: None,
+                    mode_notice: None,
+                    event_tx: EventSender::new(raw_tx, 0),
+                    tools: declared_with_peers(),
+                    tools_fixed: true,
+                    memory_store: None,
+                },
+            );
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+
+            assert_eq!(sent.lock().unwrap().as_slice(), [expected]);
+            tasks.shutdown().await.unwrap();
+        });
     }
 
     fn default_input() -> AgentInput {
@@ -10048,6 +10764,45 @@ mod tests {
         });
     }
 
+    /// An MCP prompt's image enters history as a reference, as a typed one
+    /// does, so the saved session never carries its base64 inline.
+    #[test]
+    fn an_arrival_image_is_stored_before_it_enters_history() {
+        smol::block_on(async {
+            let directory = tempdir();
+            let mut input = default_input();
+            input.preamble = vec![Message::user_with_images(
+                String::new(),
+                vec![ImageSource::new(ImageMediaType::Png, Arc::from(PIXEL_PNG))],
+            )];
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent(MockProvider::new(Vec::new()), &mut history);
+            agent.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
+                directory.path().into(),
+            ))));
+            let source = MockInterruptSource::new(vec![ExtractedCommand::Interrupt(
+                Box::new(input),
+                0,
+                QueueItemId::new(),
+            )]);
+            let mut agent = agent.with_interrupt_source(source);
+
+            assert!(agent.handle_queued_command().await.unwrap());
+            drop(agent);
+
+            let image = history
+                .as_slice()
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::Image { source } => Some(source),
+                    _ => None,
+                })
+                .expect("the arrival's image reaches history");
+            assert!(image.stored().is_some());
+        });
+    }
+
     #[test]
     fn queued_batch_emits_one_event_and_preserves_separate_history_messages() {
         smol::block_on(async {
@@ -10055,10 +10810,9 @@ mod tests {
             let second_id = QueueItemId::new();
             let mut first = default_input();
             first.message = "first".into();
-            first.images.push(caudra_providers::ImageSource::new(
-                caudra_providers::ImageMediaType::Png,
-                Arc::from("aGVsbG8="),
-            ));
+            first
+                .images
+                .push(ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8=")));
             let mut second = default_input();
             second.message = "second".into();
             let source = MockInterruptSource::new(vec![ExtractedCommand::InterruptBatch(vec![
@@ -10202,6 +10956,66 @@ mod tests {
                     .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
             );
         });
+    }
+
+    #[test_case(SHUTDOWN_MARKER, Some(true) => true; "a_reminded_resume_keeps_the_shutdown")]
+    #[test_case(SHUTDOWN_MARKER, Some(false) => false; "another_preamble_drops_the_shutdown")]
+    #[test_case(SHUTDOWN_MARKER, None => false; "an_unprompted_resume_drops_the_shutdown")]
+    #[test_case(CANCEL_MARKER, Some(true) => false; "a_reminded_resume_drops_a_cancel")]
+    fn a_resume_keeps_the_shutdown_marker_only_beside_its_reminder(
+        marker: &str,
+        reminded: Option<bool>,
+    ) -> bool {
+        smol::block_on(async {
+            let captured: Arc<Mutex<Vec<Message>>> = Arc::default();
+            let mut history = History::new(vec![
+                Message::user(GO.into()),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(
+                        RESUME_TOOL_ID,
+                        "read",
+                        serde_json::json!({}),
+                    )],
+                    ..Default::default()
+                },
+            ]);
+            if marker == SHUTDOWN_MARKER {
+                sanitize_shutdown_history(&mut history, 0);
+            } else {
+                sanitize_cancelled_history(&mut history, 0);
+            }
+            let (mut agent, _event_rx) = make_agent(
+                RequestCapturingProvider {
+                    captured: Arc::clone(&captured),
+                },
+                &mut history,
+            );
+            let mut input = resume_input();
+            input.preamble.extend(reminded.map(|reminded| {
+                let text = match reminded {
+                    true => nudge(StopCause::Shutdown, true, &[], Some(RESUMED_SUMMARY)).unwrap(),
+                    false => GO.to_owned(),
+                };
+                Message::synthetic(text)
+            }));
+
+            agent.run(input).await.unwrap();
+            drop(agent);
+
+            let carries_marker = |messages: &[Message]| {
+                messages
+                    .iter()
+                    .any(|message| message.first_text_content() == Some(marker))
+            };
+            let sent = carries_marker(&captured.lock().unwrap());
+            assert_eq!(
+                sent,
+                carries_marker(history.as_slice()),
+                "{MARKER_SENT_AS_SAVED}"
+            );
+            sent
+        })
     }
 
     /// An assistant tail has no seam to resume from, and a prefill breaks once
@@ -11573,6 +12387,38 @@ mod tests {
             assert_eq!(
                 thinking.lock().unwrap().as_slice(),
                 [ThinkingConfig::Effort(PICKED_LEVEL.into())]
+            );
+        });
+    }
+
+    #[test_case(false; "refreshes_at_turn_start")]
+    #[test_case(true; "keeps_unresolvable_model")]
+    fn next_turn_refreshes_stale_model_revision(unresolvable: bool) {
+        const MISSING_PROVIDER: &str = "removed-model-provider";
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent(provider, &mut history);
+            let expected = agent.model.context_window;
+            let mut old = (*agent.model).clone();
+            old.context_window += 1;
+            if unresolvable {
+                old.provider = Arc::from(MISSING_PROVIDER);
+            }
+            agent.model = Arc::new(old);
+            let in_flight = Arc::clone(&agent.model);
+            agent.model_revision = u64::MAX;
+            assert_eq!(agent.model.context_window, expected + 1);
+            agent.run(default_input()).await.unwrap();
+            assert_eq!(
+                agent.model.context_window,
+                expected + u32::from(unresolvable)
+            );
+            assert_eq!(in_flight.context_window, expected + 1);
+            assert_eq!(agent.reroutes, 0);
+            assert_eq!(
+                agent.model_revision,
+                caudra_providers::model_data::current().revision
             );
         });
     }

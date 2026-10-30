@@ -14,6 +14,32 @@ use strum::IntoEnumIterator;
 use crate::gen_regions::{footer, keys_table, reference};
 use crate::page_header;
 
+const MODEL_LIST: &str = r#"## Model list
+
+Model prices, limits, defaults, and availability come from a signed model list. Every Caudra binary bundles a copy, so the list works offline, and the model tables on this page show that copy. At startup Caudra also reads the signed cache in `models/v1/` under its cache directory. The newer `updated_at` wins as a whole file. The bundled copy wins a tie. Cached files do not expire.
+
+The list also carries a reviewed import of the [models.dev](https://models.dev) catalog. It describes models that have no curated entry, and the providers Caudra reaches only through it, such as NVIDIA and Groq. Caudra sends Groq requests to `https://api.groq.com/openai/v1` with `GROQ_API_KEY`, whatever the model list says. Caudra does not contact models.dev itself.
+
+Long-running sessions check `https://models.caudra.ai/v1/models.json` in the background when the last check is more than 24 hours old, and check daily after that. A missing or invalid cache, or a check timestamp in the future, triggers a new check. Startup does not wait for a request. `--print` uses the cache without starting a refresh. A running session applies new model settings at its next turn, not during a response. If its model no longer resolves, it keeps the previous settings and logs a warning.
+
+`caudra models refresh` checks now, even with automatic refresh disabled. It prints the previous and current publication times and whether the file changed. If another process is refreshing, it reports that and exits with an error. A failed check keeps the current list. A verified update takes effect even if saving the cache fails.
+
+```toml
+[models]
+refresh = true
+url = "https://models.caudra.ai/v1/models.json"
+```
+
+Set `refresh = false` or `CAUDRA_MODELS_REFRESH=0` to stop automatic requests. `CAUDRA_MODELS_REFRESH=1` enables them unless the project disables refresh. The environment override also accepts `false` or `true`, `no` or `yes`, and `off` or `on`, without regard to case. Invalid values warn and leave the configured setting unchanged. The override comes from the process or global `.env`, never a project `.env`. Cached files still load when refresh is disabled.
+
+`url` is global-only and can point to a mirror over HTTPS, or HTTP on localhost, 127.0.0.1 or [::1]. A project can only disable refresh. Its URL and attempts to enable refresh are ignored. Caudra fetches the signature from `<url>.sig`. Changing the URL does not change which signing keys Caudra trusts. Restart after changing these settings.
+
+Downloaded and cached files must pass Ed25519 verification with a public key shipped in Caudra, size checks and format validation. An unknown signing key or incompatible format rejects the whole file. Caudra keeps its bundled endpoint, credential names, and protocol for protected catalog providers. It drops new rows that claim protected endpoints or credentials and logs a warning, without rejecting the rest of the file. Entries that need newer Caudra features stay hidden and cannot be selected. An unsupported built-in provider keeps its previous manifest.
+
+An interrupted cache write leaves the previous list in use.
+
+The list is maintained in [github.com/caudra/models](https://github.com/caudra/models). To report a wrong price or limit, or a missing model, open an issue or a pull request there."#;
+
 const MODEL_JOBS_NOTE: &str = r#"## Model jobs
 
 Caudra routes work through eleven jobs: **Chat**, **Plan**, **Subagent**, **Compact**, **Title**, **Goal**, **Extract**, **Memory**, **Autopilot**, **Fast**, and **Best**. A global binding can pin a job to an exact `provider/model-id` or make it follow Chat, Plan, Fast, or Best. Explicit bindings report an error when their model is unavailable or disallowed.
@@ -135,7 +161,7 @@ const COPILOT_ENTERPRISE_NOTE: &str = r#"Copilot Enterprise is a separate provid
 
 Caudra sends requests to `https://copilot-api.<host>` and never falls back to public GitHub. This follows the endpoint scheme OpenCode uses for GitHub Enterprise Cloud with data residency. Other deployments may not serve Copilot there. For CI, set `GH_COPILOT_ENTERPRISE_TOKEN` and `GH_COPILOT_ENTERPRISE_HOST` together. The token variable alone is an error, never a public GitHub token.
 
-The models are the ones Copilot lists above, under `copilot-enterprise/`, such as `copilot-enterprise/gpt-5.6-terra`. Your organization's policy decides which of them your account can use."#;
+The models are the ones Copilot lists above, under `copilot-enterprise/`, such as `copilot-enterprise/gpt-6.1-terra`. Your organization's policy decides which of them your account can use."#;
 
 const OPENCODE_FREE_MODELS_NOTE: &str = r#"By default Caudra hides free models from the Opencode catalog. To list free models (they use a public fallback, no API key needed), add this to `~/.config/caudra/providers.toml`:
 
@@ -150,7 +176,7 @@ const OPENCODE_GO_SECTION: &str = r#"### Opencode Go
 
 - **Env var**: `OPENCODE_API_KEY`
 - **API**: `https://opencode.ai/zen/go/v1`
-- **Features**: Dynamically discovered models via [models.dev](https://models.dev/) + all the models provided by Opencode Go API
+- **Features**: Models from the bundled catalog, including Opencode Go
 
 No hardcoded model catalog. Use any model ID supported by this provider. An API key is required.
 "#;
@@ -287,7 +313,7 @@ The file starts with `version = 1`. A file without it counts as version 1, and C
 ### Provider fields
 
 {provider_fields}
-A built-in slug keeps its compiled protocol, model catalog, and auth setup, so it ignores {builtin_ignored}. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only {builtin_model}, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
+A built-in slug keeps its compiled protocol and auth setup, and its models from the [model list](#model-list), so it ignores {builtin_ignored}. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only {builtin_model}, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
 
 A `[SLUG.purposes]` table takes these keys:
 
@@ -332,9 +358,9 @@ id = "claude-sonnet-4-6"
 context_window = 200000
 ```
 
-A `models` entry wins over `model_defaults`, and both win over the limits the provider lists, the built-in model table, and models.dev, in that order. A declared window is the total the prompt and the reply share, as on a custom provider, so compaction leaves room in it for the reply. The OpenAI Coding Plan still caps a declared window at the plan's own. On `aperture`, a declared window also wins over [Aperture overrides](#aperture-overrides).
+A `models` entry wins over `model_defaults`, and both win over the limits the provider lists, the model's curated entry in the [model list](#model-list), and the model list's catalog, in that order. A declared window is the total the prompt and the reply share, as on a custom provider, so compaction leaves room in it for the reply. The OpenAI Coding Plan still caps a declared window at the plan's own. On `aperture`, a declared window also wins over [Aperture overrides](#aperture-overrides).
 
-An entry adds no model to the model list, and its `id` has to match the id in the model spec exactly. Every other model key on a built-in slug, such as `supports_vision` or a price, is ignored with a warning. Caudra reads an edit the next time it resolves the model, such as in a new session or after you pick the model again, see [Hot reload](/docs/configuration/#hot-reload).
+An entry adds no model, and its `id` has to match the id in the model spec exactly. Every other model key on a built-in slug, such as `supports_vision` or a price, is ignored with a warning. Caudra reads an edit the next time it resolves the model, such as in a new session or after you pick the model again, see [Hot reload](/docs/configuration/#hot-reload).
 
 ### Aperture overrides
 
@@ -572,19 +598,36 @@ fn format_rate(rate: f64) -> String {
     format!("${trimmed}")
 }
 
-/// Today's rates, then any announced change with its date. Reads no clock, so
-/// the page renders the same whenever it is generated.
+/// The table's rates with any price period around them, in date order. Reads
+/// no clock, so the page renders the same whenever it is generated.
 fn format_pricing(entry: &ModelEntry, manifest: &ProviderManifest) -> String {
     let rates = |pricing: &ModelPricing| format!("${:.2} / ${:.2}", pricing.input, pricing.output);
-    match manifest.price_change(entry) {
-        Some(change) => format!(
-            "{}, then {} from {}",
-            rates(&entry.pricing),
-            rates(&change.pricing),
-            change.from
-        ),
-        None => rates(&entry.pricing),
+    let table = rates(&entry.pricing);
+    let Some(period) = manifest.price_period(entry) else {
+        return table;
+    };
+    let dated = rates(&period.pricing);
+    match (period.during.from, period.during.until) {
+        (Some(from), None) => format!("{table}, then {dated} from {from}"),
+        (None, Some(until)) => format!("{dated} until {until}, then {table}"),
+        (Some(from), Some(until)) => {
+            format!("{table}, then {dated} from {from} until {until}, then {table}")
+        }
+        (None, None) => dated,
     }
+}
+
+/// When a dated entry is offered, such as `retires 2026-11-16`.
+fn format_availability(entry: &ModelEntry, manifest: &ProviderManifest) -> Option<String> {
+    let during = manifest.availability(entry)?.during;
+    let dates: Vec<String> = [
+        during.from.map(|from| format!("available from {from}")),
+        during.until.map(|until| format!("retires {until}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!dates.is_empty()).then(|| dates.join(", "))
 }
 
 fn format_context(entry: &ModelEntry) -> String {
@@ -745,6 +788,22 @@ fn write_model_table(out: &mut String, manifest: &ProviderManifest) {
 
     for entry in by_lane() {
         let names = entry.prefixes.join(", ");
+        let tags: Vec<String> = [
+            match (entry.default, line_of(entry)) {
+                (false, _) => None,
+                (true, None) => Some("default".to_owned()),
+                (true, Some(line)) => Some(format!("{line} default")),
+            },
+            format_availability(entry, manifest),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let names = if entry.default {
+            format!("**{names}**")
+        } else {
+            names
+        };
         let _ = writeln!(
             out,
             "| {} | {} | {} | {} |",
@@ -753,10 +812,10 @@ fn write_model_table(out: &mut String, manifest: &ProviderManifest) {
                 .marker()
                 .map(ModelMarker::label)
                 .unwrap_or_default(),
-            match (entry.default, line_of(entry)) {
-                (false, _) => names,
-                (true, None) => format!("**{names}** (default)"),
-                (true, Some(line)) => format!("**{names}** ({line} default)"),
+            if tags.is_empty() {
+                names
+            } else {
+                format!("{names} ({})", tags.join(", "))
             },
             format_pricing(entry, manifest),
             format_context(entry),
@@ -766,14 +825,25 @@ fn write_model_table(out: &mut String, manifest: &ProviderManifest) {
     // The first default per lane in table order, which is the answer
     // `find_default_for_purpose` gives a session with no model to read a line
     // from. Tables are ordered newest line first, so that is the newest line.
+    // A default that retires hands the lane to the next one on its day.
     let wide: Vec<String> = [true, false]
         .into_iter()
         .filter_map(|small| {
-            entries
+            let mut defaults = entries
                 .iter()
-                .find(|entry| entry.small == small && entry.default)
+                .filter(move |entry| entry.small == small && entry.default);
+            let mut current = defaults.next()?;
+            let mut answer = label(current)?;
+            while let Some(until) = manifest
+                .availability(current)
+                .and_then(|row| row.during.until)
+                && let Some(next) = defaults.next()
+            {
+                let _ = write!(answer, " until {until}, then {}", label(next)?);
+                current = next;
+            }
+            Some(answer)
         })
-        .filter_map(label)
         .collect();
 
     if !wide.is_empty() {
@@ -914,6 +984,7 @@ pub fn generate() -> String {
          which configured or discovered model serves each kind of work.\n"
     );
     let _ = writeln!(out, "{MODEL_JOBS_NOTE}\n");
+    let _ = writeln!(out, "{MODEL_LIST}\n");
     let _ = writeln!(out, "{AUTH_RELOADING}\n");
     let _ = writeln!(out, "{BASE_URL_OVERRIDES}\n");
     let _ = writeln!(out, "## Built-in Providers\n");
@@ -940,27 +1011,123 @@ mod tests {
     use caudra_config::interpolation::{self, Lookup};
     use caudra_config::migration;
     use caudra_config::providers::{PROVIDERS_FORMAT, ProvidersConfig};
-    use caudra_providers::manifest::ManifestRegistry;
-    use caudra_providers::model::ModelEntry;
+    use caudra_providers::manifest::{Availability, ProviderManifest};
+    use caudra_providers::model::{ModelEntry, ModelFamily, ModelPricing};
+    use caudra_providers::pricing::{Period, PricePeriod};
+    use jiff::civil::{Date, date};
     use test_case::test_case;
 
-    use super::{format_pricing, providers_toml_section};
+    use super::{format_availability, format_pricing, providers_toml_section, write_model_table};
     use crate::gen_regions::reference;
 
     const TOML_FENCE: &str = "```toml\n";
     const FENCE_END: &str = "```";
     const DECISION_HEADER: &str = "[decisions.";
+    const HANDOVER: &str = "retiring (Best) until 2026-12-01, then successor (Best)";
+    const RETIRING: &str = "retiring";
+    const SUCCESSOR: &str = "successor";
+    const PERIOD_RATES: ModelPricing = ModelPricing {
+        input: 4.00,
+        output: 20.00,
+        ..ModelPricing::ZERO
+    };
+    const DECEMBER: Date = date(2026, 12, 1);
+    const JANUARY: Date = date(2027, 1, 1);
+    const ENTRY: ModelEntry = ModelEntry {
+        prefixes: &[RETIRING],
+        small: false,
+        default: true,
+        vision: false,
+        family: ModelFamily::Generic,
+        pricing: ModelPricing {
+            input: 0.30,
+            output: 2.50,
+            ..ModelPricing::ZERO
+        },
+        max_output_tokens: Some(8_000),
+        context_window: 32_000,
+        window_excludes_output: false,
+        unsupported: None,
+        reasoning_options: None,
+        api: None,
+        plan_context_window: None,
+        supports_thinking: None,
+    };
+    const MANIFEST: ProviderManifest = ProviderManifest {
+        slug: "test",
+        display_name: "Test",
+        family: ModelFamily::Generic,
+        supports_thinking: false,
+        accepts_arbitrary_models: false,
+        fallback_max_output: ENTRY.max_output_tokens,
+        fallback_context_window: ENTRY.context_window,
+        models: &[],
+        generations: &[],
+        serves_fast_mode: false,
+        pricing_schedule: None,
+        price_periods: &[],
+        availability: &[],
+        catalog_slug: None,
+    };
 
-    #[test_case("gemini-4-argon", "$2.00 / $10.00, then $4.00 / $20.00 from 2026-12-01" ; "an_announced_change_follows_todays_price")]
-    #[test_case("gemini-3.5-flash-lite", "$0.30 / $2.50"                               ; "a_steady_price_stands_alone")]
-    fn pricing_shows_an_announced_change_with_its_date(prefix: &str, expected: &str) {
-        let google = ManifestRegistry::get("google").unwrap();
-        let entry: &ModelEntry = google
-            .models
-            .iter()
-            .find(|entry| entry.prefixes.contains(&prefix))
-            .unwrap();
-        assert_eq!(format_pricing(entry, google), expected);
+    #[test]
+    fn a_steady_price_stands_alone() {
+        const EXPECTED: &str = "$0.30 / $2.50";
+        assert_eq!(format_pricing(&ENTRY, &MANIFEST), EXPECTED);
+    }
+
+    #[test_case(Period::from(DECEMBER), "$0.30 / $2.50, then $4.00 / $20.00 from 2026-12-01" ; "from_follows_the_table")]
+    #[test_case(Period::until(DECEMBER), "$4.00 / $20.00 until 2026-12-01, then $0.30 / $2.50" ; "until_leads_the_table")]
+    #[test_case(Period::between(DECEMBER, JANUARY), "$0.30 / $2.50, then $4.00 / $20.00 from 2026-12-01 until 2027-01-01, then $0.30 / $2.50" ; "between_returns_to_the_table")]
+    fn pricing_reads_a_period_in_date_order(during: Period, expected: &str) {
+        let periods: &'static [PricePeriod] = Box::leak(Box::new([PricePeriod {
+            prefix: RETIRING,
+            during,
+            pricing: PERIOD_RATES,
+        }]));
+        let manifest = ProviderManifest {
+            price_periods: periods,
+            ..MANIFEST
+        };
+        assert_eq!(format_pricing(&ENTRY, &manifest), expected);
+    }
+
+    #[test_case(Period::until(DECEMBER), Some("retires 2026-12-01")                                   ; "a_shutdown")]
+    #[test_case(Period::from(DECEMBER), Some("available from 2026-12-01")                             ; "an_opening")]
+    #[test_case(Period::between(DECEMBER, JANUARY), Some("available from 2026-12-01, retires 2027-01-01") ; "both")]
+    fn availability_reads_its_dates(during: Period, expected: Option<&str>) {
+        let rows: &'static [Availability] = Box::leak(Box::new([Availability {
+            prefix: RETIRING,
+            during,
+        }]));
+        let manifest = ProviderManifest {
+            availability: rows,
+            ..MANIFEST
+        };
+        assert_eq!(format_availability(&ENTRY, &manifest).as_deref(), expected);
+    }
+
+    #[test]
+    fn a_retiring_default_hands_its_lane_over_in_the_routing_line() {
+        let models = Box::leak(Box::new([
+            ENTRY,
+            ModelEntry {
+                prefixes: &[SUCCESSOR],
+                ..ENTRY
+            },
+        ]));
+        let availability = Box::leak(Box::new([Availability {
+            prefix: RETIRING,
+            during: Period::until(DECEMBER),
+        }]));
+        let manifest = ProviderManifest {
+            models,
+            availability,
+            ..MANIFEST
+        };
+        let mut out = String::new();
+        write_model_table(&mut out, &manifest);
+        assert!(out.contains(HANDOVER), "{HANDOVER} missing from:\n{out}");
     }
 
     #[test]

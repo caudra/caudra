@@ -4,8 +4,8 @@
 //! before it, and stores it before it resolves. It never waits on a firing, so neither does a
 //! claim.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as SyncMutex, MutexGuard};
 
 use arc_swap::ArcSwap;
 use async_lock::Mutex;
@@ -30,6 +30,7 @@ use super::clock::Clock;
 use super::messaging::{Messaging, Observed, Observer, ReleaseError, Watching};
 use super::outbox::Outbox;
 use super::registry;
+use super::reminder::Reminder;
 use super::store::{AutomationStore, Mirrored};
 use super::work_finished::WorkChecked;
 use super::workflows::Settled;
@@ -46,7 +47,12 @@ pub(super) type Reply<T> = flume::Sender<Result<T, AutomationError>>;
 /// to answer them through, the workflow runs that settled, and the ends of what runs off the
 /// actor.
 pub(super) enum Command {
-    Request(AutomationRequest, Reply<AutomationResponse>),
+    Review(AutomationRequest, Reply<AutomationSnapshot>),
+    Request {
+        request: AutomationRequest,
+        reviewed: Option<Box<AutomationSnapshot>>,
+        reply: Reply<AutomationResponse>,
+    },
     Signal(SessionSignal),
     Claim {
         gate: DeliveryGate,
@@ -109,8 +115,9 @@ pub(super) struct Shared {
     /// under this lock.
     pub(super) outbox: Mutex<Outbox>,
     pub(super) clock: Arc<dyn Clock>,
-    directories: AutomationDirs,
+    pub(super) directories: AutomationDirs,
     state: ArcSwap<AutomationState>,
+    pub(super) reminder: SyncMutex<Reminder>,
     events: flume::Sender<AutomationEvent>,
     receiver: flume::Receiver<AutomationEvent>,
     /// What the message observers match against; only the actor replaces it.
@@ -151,6 +158,7 @@ impl Shared {
             clock,
             directories,
             state: ArcSwap::from_pointee(state),
+            reminder: SyncMutex::new(Reminder::default()),
             events,
             receiver,
             watching: Arc::new(ArcSwap::from_pointee(Watching::default())),
@@ -159,6 +167,12 @@ impl Shared {
 
     pub(super) fn state(&self) -> Arc<AutomationState> {
         self.state.load_full()
+    }
+
+    pub(super) fn reminder(&self) -> MutexGuard<'_, Reminder> {
+        self.reminder
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Announces a change the mirror already holds. A full channel drops its oldest event: the
@@ -354,7 +368,32 @@ impl AutomationHandle {
         &self,
         request: AutomationRequest,
     ) -> Result<AutomationResponse, AutomationError> {
-        self.ask(|reply| Command::Request(request, reply)).await
+        self.ask(|reply| Command::Request {
+            request,
+            reviewed: None,
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn request_reviewed(
+        &self,
+        request: AutomationRequest,
+        reviewed: AutomationSnapshot,
+    ) -> Result<AutomationResponse, AutomationError> {
+        self.ask(|reply| Command::Request {
+            request,
+            reviewed: Some(Box::new(reviewed)),
+            reply,
+        })
+        .await
+    }
+
+    pub(crate) async fn review(
+        &self,
+        request: AutomationRequest,
+    ) -> Result<AutomationSnapshot, AutomationError> {
+        self.ask(|reply| Command::Review(request, reply)).await
     }
 
     /// Never waits; a runtime that stopped ignores it.

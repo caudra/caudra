@@ -75,12 +75,12 @@ pub(crate) mod session_picker;
 pub(crate) mod session_relocation;
 pub(crate) mod settings_modal;
 pub(crate) mod shell_modal;
+pub(crate) mod side_transcript;
 pub(crate) mod skills_modal;
 pub(crate) mod split_layout;
 pub(crate) mod stash_picker;
 pub mod status_bar;
 pub(crate) mod storage_modal;
-pub(crate) mod stream_modal;
 pub(crate) mod streaming_content;
 pub(crate) mod sweep;
 pub(crate) mod system_prompt_modal;
@@ -490,6 +490,16 @@ impl HintBar {
         self.hits.tip(tooltip::TipKey::FooterHint, |index| {
             self.hints.get(index)?.tip_text()
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hit(&self, index: usize) -> Rect {
+        self.hits.hit(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drawn(&self) -> &[Hint] {
+        &self.hints
     }
 }
 
@@ -1801,6 +1811,9 @@ pub(crate) fn register_native_tools() {
 #[cfg(test)]
 pub(crate) fn test_model() -> caudra_providers::Model {
     caudra_providers::Model {
+        model_revision: caudra_providers::model_data::current().revision,
+        manifest: caudra_providers::manifest::ManifestRegistry::get("anthropic"),
+        entry: None,
         id: "test-model".into(),
         provider: std::sync::Arc::<str>::from("anthropic"),
         family: caudra_providers::ModelFamily::Claude,
@@ -1810,8 +1823,9 @@ pub(crate) fn test_model() -> caudra_providers::Model {
         supports_cache_breakpoints_override: None,
         supports_pdf: false,
         pricing: test_pricing(),
-        price_change: None,
+        dated_rates: None,
         discovered_free: false,
+        catalog_free: false,
         max_output_tokens: Some(8192),
         context_window: TEST_CONTEXT_WINDOW,
         window_excludes_output: false,

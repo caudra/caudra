@@ -81,8 +81,6 @@ inventory::submit!(caudra_config::providers::BuiltInProvider {
     needs_url: false,
 });
 
-pub(crate) use shared::models;
-
 /// Returns whether the fast-mode beta header must be attached. We re-check
 /// `supports_fast()` here rather than trusting `opts.fast` alone, so a stale UI
 /// flag can never bill an ineligible model at the premium fast-mode rate.

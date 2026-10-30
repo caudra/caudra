@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,10 +13,8 @@ use super::anthropic::{self, shared};
 use super::openai::responses;
 use super::openai_compat;
 use crate::accounts::AccountCredential;
-use crate::model::{
-    Billing, Model, ModelEntry, ModelFamily, ModelInfo, ModelPricing, StaticReasoningOption,
-    lookup_entry,
-};
+use crate::manifest::ManifestRegistry;
+use crate::model::{Billing, Model, ModelInfo, ModelPricing, lookup_entry};
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ReasoningOption, ReasoningOptions,
@@ -42,7 +39,7 @@ inventory::submit!(caudra_config::providers::BuiltInProvider {
     protocol: caudra_config::providers::Protocol::Openai,
     default_base_url: DEFAULT_API_ENDPOINT,
     default_api_key_env: PUBLIC_TOKEN_ENV,
-    default_model: "copilot/gpt-5.6-terra",
+    default_model: "copilot/gpt-6.1-terra",
     plans: None,
     login_url: Some("https://github.com/settings/copilot"),
     needs_url: false,
@@ -53,7 +50,7 @@ inventory::submit!(caudra_config::providers::BuiltInProvider {
     protocol: caudra_config::providers::Protocol::Openai,
     default_base_url: "",
     default_api_key_env: ENTERPRISE_TOKEN_ENV,
-    default_model: "copilot-enterprise/gpt-5.6-terra",
+    default_model: "copilot-enterprise/gpt-6.1-terra",
     plans: None,
     login_url: None,
     needs_url: false,
@@ -75,519 +72,6 @@ const RESPONSES_FAMILIES: &[&str] = &["gpt-5", "gpt-6", "codex", "mai-code"];
 
 /// Scales `/models` AI-credit prices (1 credit = $0.01) to USD per 1M tokens.
 const AIC_TO_USD_PER_MILLION: f64 = 10_000.0;
-
-/// Fallback pricing used until `/models` reports `billing.token_prices` (or
-/// for offline runs). The API wins via discovered metadata; these mirror
-/// GitHub's published rates (usage-based billing since June 2026,
-/// docs.github.com/copilot/reference/copilot-billing/models-and-pricing), at
-/// the default context tier. A long-prompt tier is stated only where it starts
-/// inside Copilot's window, as Haiku 5.5's does; `/models` reports base rates
-/// alone, so the tier comes from here even once discovery has landed.
-/// Levels these models declare, matching the models.dev catalog. Copilot's
-/// `/models` response overrides these the moment it lands; the table only has
-/// to survive a cold start.
-const EFFORT_WITH_MAX: &[StaticReasoningOption] = &[StaticReasoningOption::Effort(&[
-    "none", "low", "medium", "high", "xhigh", "max",
-])];
-const EFFORT_TO_XHIGH: &[StaticReasoningOption] = &[StaticReasoningOption::Effort(&[
-    "none", "low", "medium", "high", "xhigh",
-])];
-const EFFORT_TO_XHIGH_NO_NONE: &[StaticReasoningOption] = &[StaticReasoningOption::Effort(&[
-    "low", "medium", "high", "xhigh",
-])];
-const EFFORT_TO_HIGH_NO_NONE: &[StaticReasoningOption] =
-    &[StaticReasoningOption::Effort(&["low", "medium", "high"])];
-const KIMI_EFFORT: &[StaticReasoningOption] =
-    &[StaticReasoningOption::Effort(&["low", "high", "max"])];
-/// Claude on Copilot and gpt-6.1-sol reason unconditionally: no `none`, no
-/// toggle.
-const EFFORT_TO_MAX_NO_NONE: &[StaticReasoningOption] = &[StaticReasoningOption::Effort(&[
-    "low", "medium", "high", "xhigh", "max",
-])];
-const CLAUDE_BUDGET: &[StaticReasoningOption] = &[StaticReasoningOption::BudgetTokens {
-    min: Some(1_024),
-    max: Some(32_000),
-}];
-const GEMINI_MAX_OUTPUT: u32 = 65_536;
-const GEMINI_FLASH_PROMO: ModelPricing = ModelPricing {
-    input: 0.75,
-    output: 3.75,
-    cache_write: 0.00,
-    cache_read: 0.075,
-    fast: None,
-    tiers: ModelPricing::UNTIERED,
-};
-
-pub(crate) const fn models() -> &'static [ModelEntry] {
-    const MODELS: &[ModelEntry] = &[
-        ModelEntry {
-            prefixes: &["gpt-5.4-nano"],
-            small: true,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 0.20,
-                output: 1.25,
-                cache_write: 0.00,
-                cache_read: 0.02,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_XHIGH),
-        },
-        ModelEntry {
-            prefixes: &["claude-haiku-4.5"],
-            small: true,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 1.00,
-                output: 5.00,
-                cache_write: 1.25,
-                cache_read: 0.10,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(64_000),
-            context_window: 200_000,
-            reasoning_options: Some(CLAUDE_BUDGET),
-        },
-        ModelEntry {
-            prefixes: &["claude-haiku-5.5"],
-            small: true,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 0.10,
-                output: 0.50,
-                cache_write: 0.125,
-                cache_read: 0.01,
-                fast: None,
-                tiers: Cow::Borrowed(&[shared::HAIKU_5_5_LONG_PROMPT]),
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["mai-code-1.1-flash"],
-            small: true,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 0.20,
-                output: 1.20,
-                cache_write: 0.25,
-                cache_read: 0.02,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_HIGH_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["gemini-3.8-flash"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            // GitHub's promotional rate through 2026-12-31. `/models` reports
-            // the live rate.
-            pricing: GEMINI_FLASH_PROMO,
-            max_output_tokens: Some(GEMINI_MAX_OUTPUT),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_HIGH_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["claude-sonnet-4.6"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 3.00,
-                output: 15.00,
-                cache_write: 3.75,
-                cache_read: 0.30,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(64_000),
-            context_window: 200_000,
-            reasoning_options: Some(CLAUDE_BUDGET),
-        },
-        ModelEntry {
-            prefixes: &["claude-sonnet-5.5"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 10.00,
-                cache_write: 2.50,
-                cache_read: 0.10,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["claude-sonnet-5"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 10.00,
-                cache_write: 2.50,
-                cache_read: 0.20,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["kimi-k3"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 3.00,
-                output: 15.00,
-                cache_write: 0.00,
-                cache_read: 0.30,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(KIMI_EFFORT),
-        },
-        ModelEntry {
-            prefixes: &["gemini-4-argon"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            // GitHub's promotional rate until 2026-12-01. `/models` reports
-            // the live rate.
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 10.00,
-                cache_write: 0.00,
-                cache_read: 0.10,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(GEMINI_MAX_OUTPUT),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_HIGH_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["gpt-6-luna"],
-            small: true,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 0.10,
-                output: 0.50,
-                cache_write: 0.125,
-                cache_read: 0.01,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_WITH_MAX),
-        },
-        ModelEntry {
-            prefixes: &["gpt-6.1-sol"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 10.00,
-                cache_write: 2.50,
-                cache_read: 0.10,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["gpt-6.1-terra"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 1.00,
-                output: 5.00,
-                cache_write: 1.25,
-                cache_read: 0.05,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_WITH_MAX),
-        },
-        ModelEntry {
-            prefixes: &["gpt-6-sol"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 10.00,
-                cache_write: 2.50,
-                cache_read: 0.20,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_WITH_MAX),
-        },
-        ModelEntry {
-            prefixes: &["gpt-5.6-luna"],
-            small: true,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: true,
-            pricing: ModelPricing {
-                input: 0.20,
-                output: 1.20,
-                cache_write: 0.25,
-                cache_read: 0.02,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_WITH_MAX),
-        },
-        ModelEntry {
-            prefixes: &["gpt-5.6-sol"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 4.00,
-                output: 20.00,
-                cache_write: 5.00,
-                cache_read: 0.40,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_WITH_MAX),
-        },
-        ModelEntry {
-            prefixes: &["gpt-5.6-terra"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 12.00,
-                cache_write: 2.50,
-                cache_read: 0.20,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_WITH_MAX),
-        },
-        ModelEntry {
-            prefixes: &["gpt-5.3-codex"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 1.75,
-                output: 14.00,
-                cache_write: 0.00,
-                cache_read: 0.175,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_XHIGH_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["claude-opus-5.5"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 4.00,
-                output: 20.00,
-                cache_write: 5.00,
-                cache_read: 0.20,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(128_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["claude-opus-5", "claude-opus-4.8"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: true,
-            pricing: ModelPricing {
-                input: 5.00,
-                output: 25.00,
-                cache_write: 6.25,
-                cache_read: 0.50,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(64_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["claude-opus-4.8-fast", "claude-fable-5"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 10.00,
-                output: 50.00,
-                cache_write: 12.50,
-                cache_read: 1.00,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["claude-fable-5.1"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 10.00,
-                output: 50.00,
-                cache_write: 12.50,
-                cache_read: 0.25,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["gpt-6-astra"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 10.00,
-                output: 50.00,
-                cache_write: 12.50,
-                cache_read: 1.00,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_MAX_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["grok-4.5"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 6.00,
-                cache_write: 0.00,
-                cache_read: 0.50,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_HIGH_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["grok-4.6"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 6.00,
-                cache_write: 0.00,
-                cache_read: 0.50,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_XHIGH_NO_NONE),
-        },
-        ModelEntry {
-            prefixes: &["grok-4.7"],
-            small: false,
-            family: ModelFamily::Generic,
-            vision: true,
-            default: false,
-            pricing: ModelPricing {
-                input: 2.00,
-                output: 6.00,
-                cache_write: 0.00,
-                cache_read: 0.50,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            },
-            max_output_tokens: Some(100_000),
-            context_window: 200_000,
-            reasoning_options: Some(EFFORT_TO_XHIGH_NO_NONE),
-        },
-    ];
-    MODELS
-}
 
 /// Where a Copilot instance gets its token: the account it signs in as, or
 /// the Bearer and base URL a dynamic provider script resolved.
@@ -966,8 +450,9 @@ impl CopilotModel {
             return None;
         }
         let usd_per_million = AIC_TO_USD_PER_MILLION / batch_size;
-        let manifest_cache_write =
-            lookup_entry(models(), &self.id).map_or(0.0, |entry| entry.pricing.cache_write);
+        let manifest_cache_write = ManifestRegistry::get(PUBLIC_SLUG)
+            .and_then(|manifest| lookup_entry(manifest.models, &self.id).ok())
+            .map_or(0.0, |entry| entry.pricing.cache_write);
         Some(ModelPricing {
             input: default.input_price * usd_per_million,
             output: default.output_price * usd_per_million,
@@ -1330,11 +815,16 @@ mod tests {
 
     use super::*;
     use crate::TokenUsage;
+    use crate::manifest::ManifestRegistry;
+    use crate::model::ModelPurpose;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
     use crate::providers::{ResolvedAuth, Timeouts};
     use test_case::test_case;
 
+    const OPUS_5: &str = "claude-opus-5";
     const OPUS_CACHE_WRITE: f64 = 6.25;
+    const LAST_DAY_OF_OPUS_5: &str = "2026-11-15T23:59:59Z";
+    const OPUS_5_RETIRED: &str = "2026-11-16T00:00:00Z";
     const TEST_TOKEN: &str = "copilot-test-token";
     const TEST_SPEC: &str = "copilot/gpt-5.4-nano";
     const OTHER_MODEL_ID: &str = "grok-4.6";
@@ -1345,7 +835,7 @@ mod tests {
     #[test_case("gpt-5.5")]
     #[test_case("gpt-5.4")]
     fn retired_models_have_no_static_entry(model_id: &str) {
-        assert!(lookup_entry(models(), model_id).is_err());
+        assert!(lookup_entry(ManifestRegistry::get("copilot").unwrap().models, model_id).is_err());
     }
 
     #[test]
@@ -1584,15 +1074,19 @@ mod tests {
         assert_eq!(model.model_info().supports_thinking, Some(expected));
     }
 
-    #[test_case(true, "gpt-5.6-luna"; "small defaults to luna")]
-    #[test_case(false, "claude-opus-5"; "non_small_defaults_to_opus")]
-    fn manifest_has_exactly_one_default_per_lane(small: bool, expected_prefix: &str) {
-        let defaults: Vec<_> = models()
-            .iter()
-            .filter(|entry| entry.default && entry.small == small)
-            .collect();
-        assert_eq!(defaults.len(), 1);
-        assert_eq!(defaults[0].prefixes[0], expected_prefix);
+    #[test_case(ModelPurpose::Fast, LAST_DAY_OF_OPUS_5, "gpt-5.6-luna"    ; "small_defaults_to_luna")]
+    #[test_case(ModelPurpose::Best, LAST_DAY_OF_OPUS_5, OPUS_5            ; "non_small_defaults_to_opus_5")]
+    #[test_case(ModelPurpose::Best, OPUS_5_RETIRED, "claude-opus-5.5"     ; "opus_5_5_takes_over_when_opus_5_retires")]
+    fn the_lane_default_hands_over_on_the_shutdown_day(
+        purpose: ModelPurpose,
+        at: &str,
+        expected_prefix: &str,
+    ) {
+        let manifest = ManifestRegistry::get(PUBLIC_SLUG).unwrap();
+        let default =
+            ManifestRegistry::default_from_manifest(manifest, purpose, at.parse().unwrap())
+                .unwrap();
+        assert_eq!(default.prefixes[0], expected_prefix);
     }
 
     #[test_case("copilot/gpt-5.6-luna", 1_000_000, 1_000_000, 0.20 + 1.20; "luna default rates")]

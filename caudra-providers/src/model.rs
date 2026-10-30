@@ -11,6 +11,7 @@ use std::sync::Arc;
 use caudra_config::ModelPolicy;
 pub use caudra_config::providers::ModelPurpose;
 use caudra_config::providers::{ModelFields, UnknownPurpose};
+use caudra_models::Api;
 use caudra_storage::sessions::{StoredTokenUsage, cache_hit_rate};
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
 use jiff::Timestamp;
@@ -20,7 +21,7 @@ use crate::manifest::{
     ManifestRegistry, ProviderManifest, catalog_pricing, catalog_reasoning_options,
 };
 use crate::model_registry::{self, Binding};
-use crate::pricing::{PriceChange, rates_in_force};
+use crate::pricing::DatedRates;
 use crate::providers::{anthropic, custom, dynamic};
 use crate::types::{DOCUMENT_TOKENS_PER_PAGE, ThinkingFields};
 
@@ -34,7 +35,6 @@ const PER_MILLION: f64 = 1_000_000.0;
 const TOKEN_THOUSAND: u64 = 1_000;
 const TOKEN_MILLION: u64 = 1_000_000;
 const TOKEN_TENTHS: u128 = 10;
-pub(crate) const ANTHROPIC_SLUG: &str = "anthropic";
 const GPT_PREFIX: &str = "gpt-";
 const GPT_4_PREFIX: &str = "gpt-4";
 const OPEN_WEIGHTS_PREFIX: &str = "gpt-oss";
@@ -67,6 +67,8 @@ pub enum ModelError {
     UnsupportedProvider(String),
     #[error("unknown model '{0}'")]
     UnknownModel(String),
+    #[error("model '{model}' needs a newer Caudra ({reason}). Upgrade Caudra to use this model.")]
+    NeedsNewerCaudra { model: String, reason: &'static str },
     #[error(transparent)]
     InvalidPurpose(#[from] UnknownPurpose),
     #[error("model '{0}' is not allowed by provider model policy")]
@@ -98,7 +100,7 @@ pub struct PricingTier {
     pub fast: Option<FastPricing>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ModelPricing {
     pub input: f64,
     pub output: f64,
@@ -316,7 +318,7 @@ pub(crate) fn reasoning_options_from_static(options: &[StaticReasoningOption]) -
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct ModelEntry {
     pub prefixes: &'static [&'static str],
     /// Whether this is a deliberately small model. False means known non-small,
@@ -330,9 +332,14 @@ pub struct ModelEntry {
     pub pricing: ModelPricing,
     pub max_output_tokens: Option<u32>,
     pub context_window: u32,
+    pub window_excludes_output: bool,
+    pub unsupported: Option<&'static str>,
     /// Corrects the catalog where it describes the model rather than the
-    /// request caudra sends. `None` defers to discovery and models.dev.
+    /// request caudra sends. `None` defers to discovery and the catalog.
     pub reasoning_options: Option<&'static [StaticReasoningOption]>,
+    pub api: Option<Api>,
+    pub plan_context_window: Option<u32>,
+    pub supports_thinking: Option<bool>,
 }
 
 /// A release line, so a routing lane can answer inside the line the user is
@@ -342,6 +349,7 @@ pub struct ModelEntry {
 /// `members` are id prefixes. The longest match wins, so a line can be spelled
 /// as broadly as `gpt-6-` without capturing a narrower line declared beside it.
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ModelGeneration {
     pub label: &'static str,
     pub members: &'static [&'static str],
@@ -445,6 +453,9 @@ impl Billing {
 
 #[derive(Debug, Clone)]
 pub struct Model {
+    pub model_revision: u64,
+    pub manifest: Option<&'static ProviderManifest>,
+    pub entry: Option<&'static ModelEntry>,
     pub id: String,
     pub provider: Arc<str>,
     pub family: ModelFamily,
@@ -463,12 +474,14 @@ pub struct Model {
     /// Caudra can encode documents in.
     pub supports_pdf: bool,
     pub pricing: ModelPricing,
-    /// A change to `pricing` that is still ahead, carried only while the rates
-    /// came from the static table. Turns billed from its date on pay its rates.
-    pub price_change: Option<&'static PriceChange>,
+    /// The table's rates on both sides of a price period with an edge still
+    /// ahead, carried only while the rates came from the static table. Each
+    /// turn bills the side it ends on.
+    pub dated_rates: Option<DatedRates>,
     /// Discovery reported an explicit all-zero price. Distinct from a zero
     /// `pricing`, which also covers "no price is known".
     pub discovered_free: bool,
+    pub catalog_free: bool,
     /// `None` when unknown, see [`ProviderKind::fallback_max_output`].
     pub max_output_tokens: Option<u32>,
     pub context_window: u32,
@@ -486,12 +499,6 @@ pub struct Model {
     /// API key and a subscription set it from their auth in `adjust_model`, so
     /// a model built from a spec alone is `Api` until a provider says otherwise.
     pub billing: Billing,
-}
-
-#[derive(Clone, Copy)]
-enum CatalogAccess {
-    Warm,
-    IfAvailable,
 }
 
 /// `ManifestRegistry::for_slug` resolves a custom slug to its base provider's
@@ -516,10 +523,48 @@ fn inherited_lineage(
 }
 
 impl Model {
+    pub fn same_configuration(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.provider == other.provider
+            && self.family == other.family
+            && self.entry == other.entry
+            && self.pricing == other.pricing
+            && self.dated_rates == other.dated_rates
+            && self.max_output_tokens == other.max_output_tokens
+            && self.context_window == other.context_window
+            && self.window_excludes_output == other.window_excludes_output
+            && self.thinking_fields == other.thinking_fields
+            && self.reasoning_options == other.reasoning_options
+            && self.billing == other.billing
+            && self.discovered_free == other.discovered_free
+            && self.catalog_free == other.catalog_free
+            && self.supports_tool_examples_override == other.supports_tool_examples_override
+            && self.thinking_override == other.thinking_override
+            && self.supports_vision_override == other.supports_vision_override
+            && self.supports_cache_breakpoints_override == other.supports_cache_breakpoints_override
+            && self.supports_pdf == other.supports_pdf
+            && self
+                .manifest
+                .map(|m| (m.supports_thinking, m.serves_fast_mode, m.pricing_schedule))
+                == other
+                    .manifest
+                    .map(|m| (m.supports_thinking, m.serves_fast_mode, m.pricing_schedule))
+    }
+
     /// When no static entry matches (a freshly released model the table has not
     /// caught up to yet), fall back to the provider defaults so it still resolves.
-    fn from_base(manifest: &ProviderManifest, slug: &str, model_id: &str) -> Self {
+    fn from_base(
+        manifest: &'static ProviderManifest,
+        slug: &str,
+        model_id: &str,
+    ) -> Result<Self, ModelError> {
         let static_entry = lookup_entry(manifest.models, model_id).ok();
+        if let Some(reason) = static_entry.and_then(|entry| entry.unsupported) {
+            return Err(ModelError::NeedsNewerCaudra {
+                model: format!("{slug}/{model_id}"),
+                reason,
+            });
+        }
         // A wrapper's own listing wins. Before it has listed, metadata already
         // discovered through the builtin remains a useful fallback.
         let discovered = model_registry::discovered(slug, model_id).or_else(|| {
@@ -534,28 +579,25 @@ impl Model {
         let catalog = catalog.as_ref();
         let discovered_pricing = discovered.and_then(|info| info.pricing.as_ref());
         let catalog_pricing = catalog_pricing(catalog);
-        let static_rates = static_entry.map(|entry| {
-            rates_in_force(
-                &entry.pricing,
-                manifest.price_change(entry),
-                Timestamp::now(),
-            )
+        let now = Timestamp::now();
+        let dated_rates = static_entry.and_then(|entry| {
+            Some(DatedRates {
+                period: manifest.price_period(entry)?,
+                otherwise: &entry.pricing,
+            })
         });
+        let static_rates =
+            static_entry.map(|entry| dated_rates.map_or(&entry.pricing, |dated| dated.at(now)));
         // Base rates come from the first source that has any: what the provider
         // just reported, then the static table, then the catalog. Tiers resolve
         // on their own, from the first source that states any, because a
         // listing that reports base rates alone (xAI's) says nothing about what
         // a long prompt costs.
-        let sources = [
-            discovered_pricing,
-            static_rates.map(|(pricing, _)| pricing),
-            catalog_pricing.as_ref(),
-        ];
-        // An announced change belongs to the table's rates, so it only rides
-        // along while those are the ones billed.
-        let price_change = static_rates
-            .filter(|_| discovered_pricing.is_none())
-            .and_then(|(_, pending)| pending);
+        let sources = [discovered_pricing, static_rates, catalog_pricing.as_ref()];
+        // Dated rates belong to the table's, so they only ride along while
+        // those are the ones billed and an edge can still move them.
+        let dated_rates = dated_rates
+            .filter(|dated| discovered_pricing.is_none() && dated.period.during.moves_after(now));
         let tiers = sources
             .into_iter()
             .flatten()
@@ -587,12 +629,7 @@ impl Model {
             })
             .or_else(|| anthropic::shared::long_context_window(model_id).map(|w| (w, false)))
             .or_else(|| {
-                static_entry.map(|entry| {
-                    (
-                        entry.context_window,
-                        anthropic::shared::declares_input_budget(manifest.slug, entry),
-                    )
-                })
+                static_entry.map(|entry| (entry.context_window, entry.window_excludes_output))
             })
             .or_else(|| catalog.map(|meta| (meta.context, meta.context_excludes_output)))
             .unwrap_or((manifest.fallback_context_window, false));
@@ -616,6 +653,9 @@ impl Model {
             .or_else(|| catalog_reasoning_options(catalog))
             .unwrap_or_default();
         let mut model = Self {
+            model_revision: crate::model_data::current().revision,
+            manifest: Some(manifest),
+            entry: static_entry,
             id: model_id.to_string(),
             provider: Arc::from(slug),
             family,
@@ -625,8 +665,9 @@ impl Model {
             supports_cache_breakpoints_override: None,
             supports_pdf: false,
             pricing,
-            price_change,
+            dated_rates,
             discovered_free: discovered_pricing.is_some_and(ModelPricing::is_zero),
+            catalog_free: crate::providers::catalog::free_model(slug, model_id),
             max_output_tokens,
             context_window,
             window_excludes_output,
@@ -635,7 +676,7 @@ impl Model {
             billing: Billing::default(),
         };
         model.apply_declared_limits();
-        model
+        Ok(model)
     }
 
     /// Lay the limits `providers.toml` declares for this model over every other
@@ -656,17 +697,19 @@ impl Model {
         self.max_output_tokens = declared.max_output_tokens.or(self.max_output_tokens);
     }
 
-    /// Build a `Model` from a models.dev catalogue sub-provider (nvidia,
-    /// fireworks, groq, ...). The slug is the catalogue sub-provider key, not a
-    /// builtin; metadata is read once from the models.dev catalog and cached on
-    /// the `Model` so `supports_thinking`/`supports_vision` do not need a live
-    /// catalog lookup.
+    /// Build a `Model` from a catalog sub-provider such as nvidia. The slug is
+    /// the catalog's provider key, not a builtin; metadata is read once from the
+    /// catalog and cached on the `Model` so `supports_thinking`/`supports_vision`
+    /// do not need a live catalog lookup.
     fn from_catalog(
         slug: &str,
         model_id: &str,
         meta: crate::providers::catalog::CatalogMetaView,
     ) -> Self {
         Self {
+            model_revision: crate::model_data::current().revision,
+            manifest: None,
+            entry: None,
             id: model_id.to_string(),
             provider: Arc::from(slug),
             family: ModelFamily::Generic,
@@ -683,8 +726,11 @@ impl Model {
                 fast: None,
                 tiers: Cow::Owned(meta.pricing_tiers),
             },
-            price_change: None,
+            dated_rates: None,
             discovered_free: false,
+            catalog_free: crate::providers::catalog::OPENCODE_FAMILY_SLUGS.contains(&slug)
+                && meta.input_price == 0.0
+                && meta.output_price == 0.0,
             max_output_tokens: Some(meta.output),
             context_window: meta.context,
             window_excludes_output: meta.context_excludes_output,
@@ -704,13 +750,18 @@ impl Model {
         }
     }
 
+    pub(crate) fn exact_entry(&self) -> Option<&'static ModelEntry> {
+        self.entry
+            .filter(|entry| entry.prefixes.contains(&self.id.as_str()))
+    }
+
     pub fn supports_thinking(&self) -> bool {
         if let Some(thinking) = self.thinking_override {
             return thinking != ThinkingSupport::No;
         }
         // Discovery keys `known_models` by the builtin slug; resolve dynamic
         // and custom slugs through their base manifest before looking up.
-        let Some(manifest) = ManifestRegistry::for_slug(&self.provider) else {
+        let Some(manifest) = self.manifest else {
             return false;
         };
         model_registry::discovered(manifest.slug, &self.id)
@@ -730,7 +781,7 @@ impl Model {
         if let Some(vision) = self.supports_vision_override {
             return vision;
         }
-        let manifest = ManifestRegistry::for_slug(&self.provider);
+        let manifest = self.manifest;
         manifest
             .and_then(|m| {
                 model_registry::discovered(m.slug, &self.id).and_then(|d| d.supports_vision)
@@ -791,8 +842,7 @@ impl Model {
     /// how an oauth script keeps fast mode. Bedrock separately ignores
     /// `opts.fast` at request time.
     pub fn supports_fast(&self) -> bool {
-        self.pricing.fast.is_some()
-            && ManifestRegistry::for_slug(&self.provider).is_some_and(|m| m.serves_fast_mode)
+        self.pricing.fast.is_some() && self.manifest.is_some_and(|m| m.serves_fast_mode)
     }
 
     pub fn spec(&self) -> String {
@@ -801,8 +851,8 @@ impl Model {
 
     /// What the provider charges right now, so it is only ever correct for a
     /// turn that just finished: under a
-    /// [`PricingSchedule`](crate::pricing::PricingSchedule) or a pending
-    /// [`PriceChange`] the answer moves with the clock. Anything historical
+    /// [`PricingSchedule`](crate::pricing::PricingSchedule) or
+    /// [`DatedRates`] the answer moves with the clock. Anything historical
     /// wants [`Self::list_cost`].
     ///
     /// `None` on an unpriced model (oauth, local), so callers can hide the cost
@@ -811,17 +861,17 @@ impl Model {
         self.billed_cost_at(usage, fast, Timestamp::now())
     }
 
-    /// [`Self::billed_cost`] for a turn that finished at `at`, under the
-    /// announced price change once its date has come.
+    /// [`Self::billed_cost`] for a turn that finished at `at`, at the side of
+    /// any price period it ended on.
     pub(crate) fn billed_cost_at(
         &self,
         usage: &TokenUsage,
         fast: bool,
         at: Timestamp,
     ) -> Option<f64> {
-        let (pricing, _) = rates_in_force(&self.pricing, self.price_change, at);
+        let pricing = self.dated_rates.map_or(&self.pricing, |dated| dated.at(at));
         let cost = (!pricing.is_zero()).then(|| usage.cost(pricing, fast))?;
-        let schedule = ManifestRegistry::for_slug(&self.provider).and_then(|m| m.pricing_schedule);
+        let schedule = self.manifest.and_then(|m| m.pricing_schedule);
         Some(schedule.map_or(cost, |s| cost * s.multiplier_at(at)))
     }
 
@@ -839,7 +889,7 @@ impl Model {
     }
 
     pub fn provider_display_name(&self) -> &'static str {
-        ManifestRegistry::for_slug(&self.provider).map_or("Unknown", |m| m.display_name)
+        self.manifest.map_or("Unknown", |m| m.display_name)
     }
 
     /// Which model serves `purpose` while `anchor` is the caller's current model.
@@ -852,30 +902,7 @@ impl Model {
         anchor: &Self,
         policy: &ModelPolicy,
     ) -> Result<Self, ModelError> {
-        Self::resolve_seen(
-            purpose,
-            anchor,
-            policy,
-            &mut Vec::new(),
-            CatalogAccess::Warm,
-        )
-    }
-
-    /// Non-warming variant of [`Self::resolve`] for latency-sensitive callers.
-    /// An exact binding whose catalog provider is not already available returns
-    /// [`ModelError::UnsupportedProvider`] without loading the catalog.
-    pub fn resolve_if_available(
-        purpose: ModelPurpose,
-        anchor: &Self,
-        policy: &ModelPolicy,
-    ) -> Result<Self, ModelError> {
-        Self::resolve_seen(
-            purpose,
-            anchor,
-            policy,
-            &mut Vec::new(),
-            CatalogAccess::IfAvailable,
-        )
+        Self::resolve_seen(purpose, anchor, policy, &mut Vec::new())
     }
 
     /// [`Self::resolve`] against a binding the caller already read, so a caller
@@ -886,31 +913,12 @@ impl Model {
         anchor: &Self,
         policy: &ModelPolicy,
     ) -> Result<Self, ModelError> {
-        Self::resolve_captured_binding(purpose, binding, anchor, policy, CatalogAccess::Warm)
-    }
-
-    /// Non-warming variant of [`Self::resolve_binding`].
-    pub fn resolve_binding_if_available(
-        purpose: ModelPurpose,
-        binding: Option<&Binding>,
-        anchor: &Self,
-        policy: &ModelPolicy,
-    ) -> Result<Self, ModelError> {
-        Self::resolve_captured_binding(purpose, binding, anchor, policy, CatalogAccess::IfAvailable)
-    }
-
-    fn resolve_captured_binding(
-        purpose: ModelPurpose,
-        binding: Option<&Binding>,
-        anchor: &Self,
-        policy: &ModelPolicy,
-        catalog_access: CatalogAccess,
-    ) -> Result<Self, ModelError> {
         let seen = &mut vec![purpose];
         match binding {
-            Some(binding) => Self::follow(binding, anchor, policy, seen, catalog_access),
-            None => Ok(Self::auto(purpose, anchor, policy, seen, catalog_access)?
-                .unwrap_or_else(|| anchor.clone())),
+            Some(binding) => Self::follow(binding, anchor, policy, seen),
+            None => {
+                Ok(Self::auto(purpose, anchor, policy, seen)?.unwrap_or_else(|| anchor.clone()))
+            }
         }
     }
 
@@ -919,12 +927,8 @@ impl Model {
         anchor: &Self,
         policy: &ModelPolicy,
         seen: &mut Vec<ModelPurpose>,
-        catalog_access: CatalogAccess,
     ) -> Result<Self, ModelError> {
-        Ok(
-            Self::resolve_chosen(purpose, anchor, policy, seen, catalog_access)?
-                .unwrap_or_else(|| anchor.clone()),
-        )
+        Ok(Self::resolve_chosen(purpose, anchor, policy, seen)?.unwrap_or_else(|| anchor.clone()))
     }
 
     /// What a binding or the purpose's own rule chooses; `None` when neither
@@ -934,15 +938,14 @@ impl Model {
         anchor: &Self,
         policy: &ModelPolicy,
         seen: &mut Vec<ModelPurpose>,
-        catalog_access: CatalogAccess,
     ) -> Result<Option<Self>, ModelError> {
         if seen.contains(&purpose) {
             return Err(ModelError::PurposeCycle(purpose));
         }
         seen.push(purpose);
         match model_registry::binding(purpose) {
-            Some(binding) => Self::follow(&binding, anchor, policy, seen, catalog_access).map(Some),
-            None => Self::auto(purpose, anchor, policy, seen, catalog_access),
+            Some(binding) => Self::follow(&binding, anchor, policy, seen).map(Some),
+            None => Self::auto(purpose, anchor, policy, seen),
         }
     }
 
@@ -951,21 +954,10 @@ impl Model {
         anchor: &Self,
         policy: &ModelPolicy,
         seen: &mut Vec<ModelPurpose>,
-        catalog_access: CatalogAccess,
     ) -> Result<Self, ModelError> {
         match binding {
-            Binding::Exact(spec) => {
-                match (catalog_access, Self::from_spec_with_policy(spec, policy)) {
-                    (CatalogAccess::Warm, Err(ModelError::UnsupportedProvider(_))) => {
-                        crate::warm_catalog();
-                        Self::from_spec_with_policy(spec, policy)
-                    }
-                    (_, result) => result,
-                }
-            }
-            Binding::Same(other) => {
-                Self::resolve_seen(*other, anchor, policy, seen, catalog_access)
-            }
+            Binding::Exact(spec) => Self::from_spec_with_policy(spec, policy),
+            Binding::Same(other) => Self::resolve_seen(*other, anchor, policy, seen),
         }
     }
 
@@ -974,7 +966,6 @@ impl Model {
         anchor: &Self,
         policy: &ModelPolicy,
         seen: &mut Vec<ModelPurpose>,
-        catalog_access: CatalogAccess,
     ) -> Result<Option<Self>, ModelError> {
         match purpose {
             // A memory line stands in for its notes for months, and a learned
@@ -987,10 +978,10 @@ impl Model {
             | ModelPurpose::Memory
             | ModelPurpose::Learn => Ok(Some(anchor.clone())),
             ModelPurpose::Title | ModelPurpose::Goal | ModelPurpose::Extract => {
-                Self::resolve_chosen(ModelPurpose::Fast, anchor, policy, seen, catalog_access)
+                Self::resolve_chosen(ModelPurpose::Fast, anchor, policy, seen)
             }
             ModelPurpose::Autopilot => {
-                Self::resolve_chosen(ModelPurpose::Best, anchor, policy, seen, catalog_access)
+                Self::resolve_chosen(ModelPurpose::Best, anchor, policy, seen)
             }
             ModelPurpose::Fast | ModelPurpose::Best => {
                 Ok(Self::provider_default(purpose, anchor, policy))
@@ -1080,31 +1071,78 @@ impl Model {
     }
 
     pub fn from_spec(spec: &str) -> Result<Self, ModelError> {
+        loop {
+            let revision = crate::model_data::current().revision;
+            let resolved = Self::resolve_spec(spec);
+            if revision == crate::model_data::current().revision {
+                let mut model = resolved?;
+                model.model_revision = revision;
+                return Ok(model);
+            }
+        }
+    }
+
+    pub fn refreshed(&self, policy: &ModelPolicy) -> Result<Self, ModelError> {
+        let model = Self::from_spec_with_policy(&self.spec(), policy)?;
+        if self
+            .manifest
+            .is_some_and(|manifest| manifest.slug == "opencode")
+        {
+            let (slug, id) = self.id.split_once('/').unwrap_or(("opencode", &self.id));
+            if crate::providers::catalog::model_meta(slug, id).is_none() {
+                return Err(ModelError::UnknownModel(self.spec()));
+            }
+        }
+        let was_curated = self
+            .manifest
+            .is_some_and(|manifest| lookup_entry(manifest.models, &self.id).is_ok());
+        let still_curated = model
+            .manifest
+            .is_some_and(|manifest| lookup_entry(manifest.models, &model.id).is_ok());
+        if was_curated && !still_curated {
+            return Err(ModelError::UnknownModel(self.spec()));
+        }
+        Ok(model)
+    }
+
+    fn resolve_spec(spec: &str) -> Result<Self, ModelError> {
         let (slug, model_id) = spec.split_once('/').ok_or(ModelError::InvalidFormat)?;
+        if let Some(&reason) = crate::model_data::current().unsupported_providers.get(slug) {
+            return Err(ModelError::NeedsNewerCaudra {
+                model: spec.to_owned(),
+                reason,
+            });
+        }
 
         // Precedence: builtin, then dynamic script, then providers.toml custom,
-        // then models.dev catalogue sub-provider.
+        // then catalog sub-provider.
         // Discovery drops any script slug a builtin or custom entry already owns,
         // so a script and a custom provider can never share a slug here.
         if let Some(manifest) = ManifestRegistry::get(slug) {
-            return Ok(Self::from_base(manifest, slug, model_id));
+            return Self::from_base(manifest, slug, model_id);
         }
 
         if let Some(model) = dynamic::lookup_model(slug, model_id) {
+            if let Some(reason) = model.entry.and_then(|entry| entry.unsupported) {
+                return Err(ModelError::NeedsNewerCaudra {
+                    model: spec.to_owned(),
+                    reason,
+                });
+            }
             return Ok(model);
         }
 
         if let Some(base) = dynamic::base_for_slug(slug)
             && let Some(manifest) = ManifestRegistry::get(&base.to_string())
         {
-            return Ok(Self::from_base(manifest, slug, model_id));
+            return Self::from_base(manifest, slug, model_id);
         }
 
         if let Some(model) = custom::lookup_model(slug, model_id) {
             return Ok(model);
         }
 
-        if let Some(meta) = crate::providers::catalog::model_meta_if_available(slug, model_id) {
+        if let Some(meta) = crate::providers::catalog::model_meta(slug, model_id) {
             return Ok(Self::from_catalog(slug, model_id, meta));
         }
 
@@ -1115,13 +1153,8 @@ impl Model {
     /// using the catalog's definition of free (zero input and output price),
     /// the same one that gates `enable_free_models`, plus models a provider's
     /// `/models` call reported at an explicit zero price.
-    ///
-    /// Queries the live catalog rather than `self.pricing`, which may not yet
-    /// reflect catalog prices when discovery hasn't seeded the registry, and
-    /// which reads zero for "price unknown" too.
     pub fn is_free(&self) -> bool {
-        self.discovered_free
-            || crate::providers::catalog::free_model_if_available(&self.provider, &self.id)
+        self.discovered_free || self.catalog_free
     }
 }
 
@@ -1269,6 +1302,7 @@ impl AddAssign for TokenUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pricing::{Period, PricePeriod};
     use crate::providers::copilot;
     use caudra_storage::StateDir;
     use jiff::civil;
@@ -1295,8 +1329,8 @@ mod tests {
     const AGGREGATOR: &str = "tensorx";
     const ALIASED_VENDOR_MODEL: &str = "z-ai/glm-4.5-air";
     const UNCLASSIFIABLE: &str = "ollama";
-    const UNKNOWN_CATALOG_PROVIDER: &str = "caudra-cold-catalog-test-provider";
-    const UNKNOWN_CATALOG_SPEC: &str = "caudra-cold-catalog-test-provider/model";
+    const UNKNOWN_CATALOG_PROVIDER: &str = "caudra-unknown-catalog-test-provider";
+    const UNKNOWN_CATALOG_SPEC: &str = "caudra-unknown-catalog-test-provider/model";
 
     const OPENAI_CHAT_SPEC: &str = "openai/gpt-5.6-sol";
 
@@ -1506,12 +1540,12 @@ mod tests {
 
     #[test]
     fn resolve_takes_an_allowed_curated_alternative() {
-        let policy = policy(&["openai/gpt-5.4-nano"], &[]);
+        let policy = policy(&["openai/gpt-5.4-mini"], &[]);
         let chat = Model::from_spec(OPENAI_CHAT_SPEC).unwrap();
 
         let model = Model::resolve(ModelPurpose::Fast, &chat, &policy).unwrap();
 
-        assert_eq!(model.spec(), "openai/gpt-5.4-nano");
+        assert_eq!(model.spec(), "openai/gpt-5.4-mini");
     }
 
     /// Every rule ends at the conversation model, which the user already chose,
@@ -1542,10 +1576,8 @@ mod tests {
         let anchor = Model::from_spec(OPENAI_CHAT_SPEC).unwrap();
 
         let model = Model::resolve(purpose, &anchor, &policy(&[], &[])).unwrap();
-        let non_warming = Model::resolve_if_available(purpose, &anchor, &policy(&[], &[])).unwrap();
 
         assert_eq!(model.spec(), expected);
-        assert_eq!(non_warming.spec(), model.spec());
     }
 
     /// A lane answers inside the anchor's own release line. Anthropic declares
@@ -1568,19 +1600,14 @@ mod tests {
     }
 
     #[test]
-    fn non_warming_resolution_leaves_an_unknown_exact_provider_cold() {
-        assert!(crate::catalog_providers_if_available().is_none());
+    fn resolution_rejects_an_unknown_exact_provider() {
         let anchor = Model::from_spec(OPENAI_CHAT_SPEC).unwrap();
         let binding = Binding::Exact(UNKNOWN_CATALOG_SPEC.to_string());
         let model_policy = policy(&[], &[]);
 
-        let captured_error = Model::resolve_binding_if_available(
-            ModelPurpose::Plan,
-            Some(&binding),
-            &anchor,
-            &model_policy,
-        )
-        .unwrap_err();
+        let captured_error =
+            Model::resolve_binding(ModelPurpose::Plan, Some(&binding), &anchor, &model_policy)
+                .unwrap_err();
         assert!(matches!(
             captured_error,
             ModelError::UnsupportedProvider(provider)
@@ -1590,35 +1617,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         model_registry::set_binding_and_persist(ModelPurpose::Plan, binding, &state_dir).unwrap();
-        let purpose_error =
-            Model::resolve_if_available(ModelPurpose::Plan, &anchor, &model_policy).unwrap_err();
+        let purpose_error = Model::resolve(ModelPurpose::Plan, &anchor, &model_policy).unwrap_err();
         assert!(matches!(
             purpose_error,
             ModelError::UnsupportedProvider(provider)
                 if provider == UNKNOWN_CATALOG_PROVIDER
         ));
-        assert!(crate::catalog_providers_if_available().is_none());
         model_registry::clear_binding_and_persist(ModelPurpose::Plan, &state_dir).unwrap();
-    }
-
-    #[test]
-    fn captured_non_warming_resolution_matches_resolution_for_an_available_model() {
-        let anchor = Model::from_spec(OPENAI_CHAT_SPEC).unwrap();
-        let binding = Binding::Exact("anthropic/claude-haiku-4-5".to_string());
-        let model_policy = policy(&[], &[]);
-
-        let resolved =
-            Model::resolve_binding(ModelPurpose::Fast, Some(&binding), &anchor, &model_policy)
-                .unwrap();
-        let non_warming = Model::resolve_binding_if_available(
-            ModelPurpose::Fast,
-            Some(&binding),
-            &anchor,
-            &model_policy,
-        )
-        .unwrap();
-
-        assert_eq!(non_warming.spec(), resolved.spec());
     }
 
     /// No anchor to read a line from, so these are the provider-wide answers:
@@ -1639,10 +1644,6 @@ mod tests {
 
     #[test]
     fn from_spec_unknown_catalogue_subprovider_is_unsupported() {
-        // The on-disk models.dev cache may populate the catalog in a
-        // developer's environment, so pick a slug that is likely not in any
-        // catalog and confirm it falls through to the generic
-        // unsupported-provider branch.
         let err = Model::from_spec("definitely-not-a-catalog-slug/any-model").unwrap_err();
         assert!(matches!(err, ModelError::UnsupportedProvider(_)));
     }
@@ -1852,7 +1853,7 @@ mod tests {
         cache_read: 300_000,
     };
 
-    /// An `openai/` session never warms the catalog, so the table alone has to
+    /// The curated table owns these rates, independently of catalog metadata,
     /// know what a prompt past 272K costs.
     #[test_case(false, 0.325 ; "standard")]
     #[test_case(true, 0.650  ; "fast")]
@@ -1937,6 +1938,15 @@ mod tests {
         }
     }
 
+    /// A default its provider retires hands the lane to the next one, so only
+    /// the defaults that last count towards a lane's single answer.
+    fn lasting_default(manifest: &ProviderManifest, entry: &ModelEntry) -> bool {
+        entry.default
+            && manifest
+                .availability(entry)
+                .is_none_or(|row| row.during.until.is_none())
+    }
+
     /// Provider-wide, a lane still needs exactly one answer: the first default
     /// in table order, which is what `curated_default` takes on a cold start.
     #[test]
@@ -1952,7 +1962,7 @@ mod tests {
                 let count = manifest
                     .models
                     .iter()
-                    .filter(|entry| entry.class() == purpose && entry.default)
+                    .filter(|entry| entry.class() == purpose && lasting_default(manifest, entry))
                     .count();
                 let lines = manifest.generations.len().max(1);
                 assert_eq!(
@@ -1980,7 +1990,10 @@ mod tests {
                     if members.is_empty() {
                         continue;
                     }
-                    let count = members.iter().filter(|entry| entry.default).count();
+                    let count = members
+                        .iter()
+                        .filter(|entry| lasting_default(manifest, entry))
+                        .count();
                     assert_eq!(
                         count, 1,
                         "{}/{}/{purpose}: expected exactly 1 default, found {count}",
@@ -2035,7 +2048,8 @@ mod tests {
             ManifestRegistry::get("anthropic").unwrap(),
             "anthropic",
             "claude-nonexistent-99",
-        );
+        )
+        .unwrap();
         assert_eq!(model.provider, Arc::<str>::from("anthropic"));
         assert_eq!(model.id, "claude-nonexistent-99");
         assert_eq!(model.spec(), "anthropic/claude-nonexistent-99");
@@ -2054,7 +2068,9 @@ mod tests {
     #[test_case("xai/grok-4.6",                     true  ; "grok")]
     #[test_case("google/gemini-4-argon",            true  ; "gemini")]
     #[test_case("copilot/claude-opus-4.8",          true  ; "copilot_entry_beats_generic_family")]
-    #[test_case("zai/glm-5-code",                   false ; "glm_code_text_only")]
+    #[test_case("zai/glm-5.3",                      false ; "glm_text_only")]
+    #[test_case("zai/glm-4.6v",                     true  ; "glm_vision_entry_beats_text_sibling")]
+    #[test_case("mistral/mistral-large-latest",     true  ; "mistral_large_3")]
     #[test_case("deepseek/deepseek-v4-pro",         false ; "deepseek_text_only")]
     #[test_case("mistral/mistral-medium-latest",    true  ; "mistral_medium")]
     #[test_case("mistral/ministral-14b-latest",     false ; "ministral_text_only")]
@@ -2077,7 +2093,8 @@ mod tests {
             ManifestRegistry::get("anthropic").unwrap(),
             "anthropic",
             model_id,
-        );
+        )
+        .unwrap();
         assert_eq!(model.supports_fast(), expected);
     }
 
@@ -2100,6 +2117,7 @@ mod tests {
             "anthropic",
             model_id,
         )
+        .unwrap()
         .pricing;
         assert_eq!(
             (
@@ -2121,7 +2139,8 @@ mod tests {
             ManifestRegistry::get("anthropic").unwrap(),
             "anthropic",
             "claude-opus-5-5",
-        );
+        )
+        .unwrap();
         let usage = TokenUsage {
             cache_read: 1_000_000,
             ..Default::default()
@@ -2137,7 +2156,8 @@ mod tests {
             ManifestRegistry::get("google").unwrap(),
             "google",
             "gemini-4-argon",
-        );
+        )
+        .unwrap();
         model.pricing.fast = Some(FastPricing::derived(30.0, 150.0));
         assert!(!model.supports_fast());
     }
@@ -2247,7 +2267,8 @@ mod tests {
             }],
         );
 
-        let model = Model::from_base(ManifestRegistry::get("ollama").unwrap(), "ollama", model_id);
+        let model =
+            Model::from_base(ManifestRegistry::get("ollama").unwrap(), "ollama", model_id).unwrap();
         assert_eq!(model.context_window, expected_window);
 
         // A dynamic/custom slug shares its base provider's discovery.
@@ -2255,7 +2276,8 @@ mod tests {
             ManifestRegistry::get("ollama").unwrap(),
             "my-ollama-wrap",
             model_id,
-        );
+        )
+        .unwrap();
         assert_eq!(wrapped.spec(), format!("my-ollama-wrap/{model_id}"));
         assert_eq!(wrapped.context_window, expected_window);
     }
@@ -2285,7 +2307,8 @@ mod tests {
             ManifestRegistry::get("openai").unwrap(),
             wrapper_slug,
             model_id,
-        );
+        )
+        .unwrap();
 
         assert_eq!(model.spec(), format!("{wrapper_slug}/{model_id}"));
         assert_eq!(model.context_window, wrapper_window);
@@ -2306,13 +2329,14 @@ mod tests {
             }],
         );
 
-        let model = Model::from_base(ManifestRegistry::get("ollama").unwrap(), "ollama", model_id);
+        let model =
+            Model::from_base(ManifestRegistry::get("ollama").unwrap(), "ollama", model_id).unwrap();
         assert_eq!(model.is_free(), expected, "{FREE_MEANS_A_KNOWN_ZERO}");
     }
 
-    const PRICE_CHANGE_MODEL: &str = "test-price-change-model";
+    const PRICE_PERIOD_MODEL: &str = "test-price-period-model";
     const TABLE_INPUT_RATE: f64 = 1.0;
-    const CHANGED_INPUT_RATE: f64 = 2.0;
+    const PERIOD_INPUT_RATE: f64 = 2.0;
     const DISCOVERED_INPUT_RATE: f64 = 5.0;
     const fn input_only(input: f64) -> ModelPricing {
         ModelPricing {
@@ -2324,8 +2348,8 @@ mod tests {
             tiers: ModelPricing::UNTIERED,
         }
     }
-    const PRICE_CHANGE_ENTRIES: &[ModelEntry] = &[ModelEntry {
-        prefixes: &[PRICE_CHANGE_MODEL],
+    const PRICE_PERIOD_ENTRIES: &[ModelEntry] = &[ModelEntry {
+        prefixes: &[PRICE_PERIOD_MODEL],
         small: false,
         family: ModelFamily::Generic,
         vision: false,
@@ -2333,103 +2357,179 @@ mod tests {
         pricing: input_only(TABLE_INPUT_RATE),
         max_output_tokens: None,
         context_window: 1_000,
+        window_excludes_output: false,
+        unsupported: None,
         reasoning_options: None,
+        api: None,
+        plan_context_window: None,
+        supports_thinking: None,
     }];
     /// One date the suite never reaches and one long gone, so the real clock
     /// that `from_base` reads cannot move the answer.
-    const AHEAD: &[PriceChange] = &[PriceChange {
-        prefix: PRICE_CHANGE_MODEL,
-        from: civil::date(9999, 1, 1),
-        pricing: input_only(CHANGED_INPUT_RATE),
-    }];
-    const PASSED: &[PriceChange] = &[PriceChange {
-        prefix: PRICE_CHANGE_MODEL,
-        from: civil::date(2000, 1, 1),
-        pricing: input_only(CHANGED_INPUT_RATE),
-    }];
-    const CHANGE_RIDES_ON_THE_TABLE: &str =
-        "an announced price belongs to the table's rates and to nothing a provider reported";
+    const NEVER_REACHED: civil::Date = civil::date(9999, 1, 1);
+    const LONG_GONE: civil::Date = civil::date(2000, 1, 1);
+    const fn period_rates(during: Period) -> [PricePeriod; 1] {
+        [PricePeriod {
+            prefix: PRICE_PERIOD_MODEL,
+            during,
+            pricing: input_only(PERIOD_INPUT_RATE),
+        }]
+    }
+    const RAISE_AHEAD: &[PricePeriod] = &period_rates(Period::from(NEVER_REACHED));
+    const RAISE_PASSED: &[PricePeriod] = &period_rates(Period::from(LONG_GONE));
+    const PROMO_RUNNING: &[PricePeriod] = &period_rates(Period::until(NEVER_REACHED));
+    const PROMO_ENDED: &[PricePeriod] = &period_rates(Period::until(LONG_GONE));
+    const PERIOD_RIDES_ON_THE_TABLE: &str =
+        "dated rates belong to the table's rates and to nothing a provider reported";
 
-    /// A change still ahead travels with the table's rates, one that has come
-    /// replaces them, and rates a provider reported owe the table nothing.
-    #[test_case("test-price-change-ahead", AHEAD, None, TABLE_INPUT_RATE, true       ; "ahead_rides_along")]
-    #[test_case("test-price-change-passed", PASSED, None, CHANGED_INPUT_RATE, false  ; "passed_replaces_the_table")]
-    #[test_case("test-price-change-listed", AHEAD, Some(DISCOVERED_INPUT_RATE), DISCOVERED_INPUT_RATE, false ; "discovery_drops_it")]
-    fn a_price_change_follows_the_table_rates(
+    /// Rates are whichever side of the period today sits on. They ride along
+    /// while an edge is ahead, and rates a provider reported owe the table
+    /// nothing.
+    #[test_case("test-price-period-ahead", RAISE_AHEAD, None, TABLE_INPUT_RATE, true        ; "a_raise_ahead_rides_along")]
+    #[test_case("test-price-period-passed", RAISE_PASSED, None, PERIOD_INPUT_RATE, false    ; "a_raise_passed_replaces_the_table")]
+    #[test_case("test-price-period-promo", PROMO_RUNNING, None, PERIOD_INPUT_RATE, true     ; "a_running_promotion_rides_along")]
+    #[test_case("test-price-period-ended", PROMO_ENDED, None, TABLE_INPUT_RATE, false       ; "an_ended_promotion_leaves_the_table")]
+    #[test_case("test-price-period-listed", RAISE_AHEAD, Some(DISCOVERED_INPUT_RATE), DISCOVERED_INPUT_RATE, false ; "discovery_drops_it")]
+    fn a_price_period_follows_the_table_rates(
         slug: &'static str,
-        changes: &'static [PriceChange],
+        periods: &'static [PricePeriod],
         discovered_rate: Option<f64>,
         expected_rate: f64,
-        expected_pending: bool,
+        expected_carried: bool,
     ) {
         model_registry::set_known_models(
             slug,
             vec![ModelInfo {
                 pricing: discovered_rate.map(input_only),
-                ..ModelInfo::id_only(PRICE_CHANGE_MODEL.to_string())
+                ..ModelInfo::id_only(PRICE_PERIOD_MODEL.to_string())
             }],
         );
         let manifest = ProviderManifest {
             slug,
-            models: PRICE_CHANGE_ENTRIES,
-            price_changes: changes,
+            models: PRICE_PERIOD_ENTRIES,
+            price_periods: periods,
             pricing_schedule: None,
             catalog_slug: None,
             ..*ManifestRegistry::get("google").unwrap()
         };
 
-        let model = Model::from_base(&manifest, slug, PRICE_CHANGE_MODEL);
+        let model =
+            Model::from_base(Box::leak(Box::new(manifest)), slug, PRICE_PERIOD_MODEL).unwrap();
 
         assert_eq!(
             model.pricing.input, expected_rate,
-            "{CHANGE_RIDES_ON_THE_TABLE}"
+            "{PERIOD_RIDES_ON_THE_TABLE}"
         );
         assert_eq!(
-            model.price_change.is_some(),
-            expected_pending,
-            "{CHANGE_RIDES_ON_THE_TABLE}"
+            model.dated_rates.is_some(),
+            expected_carried,
+            "{PERIOD_RIDES_ON_THE_TABLE}"
         );
     }
 
-    /// A change in the wrong table, on the wrong prefix, or one that repeats
-    /// the rates it replaces bills nothing different and only looks handled.
+    /// Every entry `prefix` names in `manifest`.
+    fn entries_named<'a>(manifest: &'a ProviderManifest, prefix: &str) -> Vec<&'a ModelEntry> {
+        manifest
+            .models
+            .iter()
+            .filter(|entry| entry.prefixes.contains(&prefix))
+            .collect()
+    }
+
+    fn assert_dated_once(manifest: &ProviderManifest, prefixes: &[&str], period: Period) {
+        for prefix in prefixes {
+            let named = entries_named(manifest, prefix);
+            let [entry] = named[..] else {
+                panic!(
+                    "{} names {} entries for {prefix}",
+                    manifest.slug,
+                    named.len()
+                );
+            };
+            let rows = prefixes
+                .iter()
+                .filter(|other| entry.prefixes.contains(other))
+                .count();
+            assert_eq!(rows, 1, "{} dates {prefix}'s entry twice", manifest.slug);
+        }
+        if let (Some(from), Some(until)) = (period.from, period.until) {
+            assert!(
+                from < until,
+                "{}: {from} is not before {until}",
+                manifest.slug
+            );
+        }
+    }
+
+    /// A row in the wrong table, on the wrong prefix, twice for one entry, or
+    /// one that repeats the rates it replaces changes nothing and only looks
+    /// handled.
     #[test]
-    fn every_price_change_names_one_entry_and_moves_its_rates() {
+    fn every_dated_row_names_one_entry_and_changes_it() {
         let rates = |p: &ModelPricing| (p.input, p.output, p.cache_write, p.cache_read);
         for manifest in ManifestRegistry::builtins() {
-            for change in manifest.price_changes {
-                let named: Vec<&ModelEntry> = manifest
-                    .models
-                    .iter()
-                    .filter(|entry| entry.prefixes.contains(&change.prefix))
-                    .collect();
-                let [entry] = named[..] else {
-                    panic!(
-                        "{} names {} entries for {}",
-                        manifest.slug,
-                        named.len(),
-                        change.prefix
-                    );
-                };
-                let repeats = manifest
-                    .price_changes
-                    .iter()
-                    .filter(|other| other.prefix == change.prefix)
-                    .count();
-                assert_eq!(
-                    repeats, 1,
-                    "{} changes {} twice",
-                    manifest.slug, change.prefix
-                );
+            let priced: Vec<&str> = manifest.price_periods.iter().map(|p| p.prefix).collect();
+            for period in manifest.price_periods {
+                assert_dated_once(manifest, &priced, period.during);
+                let entry = entries_named(manifest, period.prefix)[0];
                 assert_ne!(
                     rates(&entry.pricing),
-                    rates(&change.pricing),
-                    "{}/{} changes to the rates it has",
+                    rates(&period.pricing),
+                    "{}/{} sets the rates it has",
                     manifest.slug,
-                    change.prefix
+                    period.prefix
+                );
+            }
+            let dated: Vec<&str> = manifest.availability.iter().map(|a| a.prefix).collect();
+            for row in manifest.availability {
+                assert_dated_once(manifest, &dated, row.during);
+                assert_ne!(
+                    row.during,
+                    Period {
+                        from: None,
+                        until: None
+                    },
+                    "{}/{} is dated with no date",
+                    manifest.slug,
+                    row.prefix
                 );
             }
         }
+    }
+
+    const RETIRED_PROVIDER: &str = "copilot";
+    const RETIRED_ID: &str = "claude-opus-5";
+    const RETIRED_ON: &str = "2026-11-16T00:00:00Z";
+    /// Copilot's Opus 5 rates for [`ONE_MILLION_TOKENS`] input and output.
+    const RETIRED_LIST_PRICE: f64 = 5.00 + 25.00;
+    const ONE_MILLION_TOKENS: u32 = 1_000_000;
+    const RETIRED_STILL_RESOLVES: &str =
+        "a retired model leaves lists only: an explicit id keeps its entry and its price";
+
+    #[test]
+    fn a_retired_model_still_resolves_with_its_price() {
+        let manifest = ManifestRegistry::get(RETIRED_PROVIDER).unwrap();
+        let entry = lookup_entry(manifest.models, RETIRED_ID).unwrap();
+        let retired: Timestamp = RETIRED_ON.parse().unwrap();
+        assert!(!manifest.is_listed_at(entry, retired));
+
+        let model = Model::from_spec(&format!("{RETIRED_PROVIDER}/{RETIRED_ID}"))
+            .expect(RETIRED_STILL_RESOLVES);
+        let usage = TokenUsage {
+            input: ONE_MILLION_TOKENS,
+            output: ONE_MILLION_TOKENS,
+            ..Default::default()
+        };
+        assert_eq!(
+            model.list_cost(&usage, false),
+            Some(RETIRED_LIST_PRICE),
+            "{RETIRED_STILL_RESOLVES}"
+        );
+        assert_eq!(
+            Model::class_of(RETIRED_PROVIDER, RETIRED_ID),
+            Some(ModelPurpose::Best),
+            "{RETIRED_STILL_RESOLVES}"
+        );
     }
 
     /// A schedule hung on the wrong manifest silently doubles every turn of a

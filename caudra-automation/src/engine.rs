@@ -73,10 +73,12 @@ const FN_PUBLISH: &str = "publish";
 const FN_BROADCAST: &str = "broadcast";
 const FN_START_WORKFLOW: &str = "start_workflow";
 const FN_PAUSE: &str = "pause_automations";
+const FN_DONE: &str = "done";
 const FN_NOW: &str = "now";
+const FN_GIT_COMPARE: &str = "git_compare";
 const FN_LOG: &str = "log";
 /// Every function the host gives scripts, so an inspector can list the ones a script calls.
-pub const HOST_FUNCTIONS: [&str; 14] = [
+pub const HOST_FUNCTIONS: [&str; 16] = [
     FN_MESSAGE,
     FN_SET_GOAL,
     FN_SKIP,
@@ -89,7 +91,9 @@ pub const HOST_FUNCTIONS: [&str; 14] = [
     FN_BROADCAST,
     FN_START_WORKFLOW,
     FN_PAUSE,
+    FN_DONE,
     FN_NOW,
+    FN_GIT_COMPARE,
     FN_LOG,
 ];
 
@@ -151,6 +155,14 @@ const KEY_WEEKDAY: &str = "weekday";
 const KEY_HOUR: &str = "hour";
 const KEY_MINUTE: &str = "minute";
 const KEY_TZ: &str = "tz";
+const KEY_BRANCH: &str = "branch";
+const KEY_HEAD: &str = "head";
+const KEY_BASE_HEAD: &str = "base_head";
+const KEY_AHEAD: &str = "ahead";
+const KEY_BEHIND: &str = "behind";
+const KEY_OPERATION: &str = "operation";
+const MAX_GIT_QUERIES: u32 = 4;
+const GIT_QUERIES_EXCEEDED: &str = "the firing reached its limit of git_compare queries";
 
 const UNTRUSTED_INSTRUCTIONS: &str = "text that becomes this session's instructions must be \
     trusted: build it from literals, args and trusted event fields, and show untrusted values to \
@@ -326,9 +338,11 @@ struct Session {
     latched: RefCell<Option<Terminal>>,
     operations: Cell<u64>,
     charged: Cell<bool>,
+    done_requested: Cell<bool>,
     actions: Cell<u32>,
     logs: Cell<u32>,
     deliveries: Cell<u32>,
+    git_queries: Cell<u32>,
 }
 
 /// An options map whose keys the call accepts, read one key at a time. `()` counts as absent.
@@ -595,9 +609,11 @@ impl Session {
             latched: RefCell::default(),
             operations: Cell::default(),
             charged: Cell::default(),
+            done_requested: Cell::default(),
             actions: Cell::default(),
             logs: Cell::default(),
             deliveries: Cell::default(),
+            git_queries: Cell::default(),
         }
     }
 
@@ -915,6 +931,16 @@ impl Session {
         self.done(ctx, ActionRequest::Log { text })
     }
 
+    fn request_done(&self, ctx: &NativeCallContext, reason: &Dynamic) -> ScriptResult<()> {
+        self.enter(ctx)?;
+        let reason = self.text(ctx, reason, FN_DONE)?;
+        if !self.done_requested.get() {
+            self.done(ctx, ActionRequest::Done { reason })?;
+            self.done_requested.set(true);
+        }
+        Ok(())
+    }
+
     fn http(&self, ctx: &NativeCallContext, request: Dynamic) -> ScriptResult<ScriptMap> {
         self.enter(ctx)?;
         let mut options = Options::read(FN_HTTP, Some(request), &HTTP_OPTIONS)?;
@@ -1055,6 +1081,38 @@ impl Session {
         }
     }
 
+    fn git_compare(&self, ctx: &NativeCallContext, base: &Dynamic) -> ScriptResult<Dynamic> {
+        self.enter(ctx)?;
+        if self.git_queries.get() >= MAX_GIT_QUERIES {
+            return Err(self.stop(ctx, StopKind::FiringLimit, GIT_QUERIES_EXCEEDED));
+        }
+        self.git_queries.set(self.git_queries.get() + 1);
+        let base = self.text(ctx, base, FN_GIT_COMPARE)?;
+        let comparison = self
+            .host
+            .call(move |host| host.git_compare(&base))
+            .map_err(|BridgeClosed| self.stop(ctx, StopKind::Internal, HOST_GONE))?
+            .map_err(|failure| failure_error(failure.kind, failure.message))?;
+        let Some(comparison) = comparison else {
+            return Ok(Dynamic::UNIT);
+        };
+        Ok(script_map([
+            (
+                KEY_BRANCH,
+                comparison.branch.map_or(Dynamic::UNIT, Dynamic::from),
+            ),
+            (KEY_HEAD, comparison.head.into()),
+            (KEY_BASE_HEAD, comparison.base_head.into()),
+            (KEY_AHEAD, Dynamic::from_int(comparison.ahead.into())),
+            (KEY_BEHIND, Dynamic::from_int(comparison.behind.into())),
+            (
+                KEY_OPERATION,
+                comparison.operation.map_or(Dynamic::UNIT, label),
+            ),
+        ])
+        .into())
+    }
+
     fn now(&self, ctx: &NativeCallContext) -> ScriptResult<ScriptMap> {
         self.enter(ctx)?;
         let now_ms = self
@@ -1163,6 +1221,7 @@ impl Session {
             | ActionRequest::SetGoal(_)
             | ActionRequest::Notify { .. }
             | ActionRequest::Pause { .. }
+            | ActionRequest::Done { .. }
             | ActionRequest::Log { .. } => None,
         };
         refusal.map_or(Ok(()), |message| {
@@ -1324,7 +1383,16 @@ fn register_host_api(engine: &mut Engine, session: &Rc<Session>) {
         s.pause(&ctx, &reason)
     });
     let s = Rc::clone(session);
+    engine.register_fn(FN_DONE, move |ctx: NativeCallContext, reason: Dynamic| {
+        s.request_done(&ctx, &reason)
+    });
+    let s = Rc::clone(session);
     engine.register_fn(FN_NOW, move |ctx: NativeCallContext| s.now(&ctx));
+    let s = Rc::clone(session);
+    engine.register_fn(
+        FN_GIT_COMPARE,
+        move |ctx: NativeCallContext, base: Dynamic| s.git_compare(&ctx, &base),
+    );
     let s = Rc::clone(session);
     engine.register_fn(FN_LOG, move |ctx: NativeCallContext, text: Dynamic| {
         s.log(&ctx, &text)
@@ -1513,7 +1581,7 @@ mod tests {
         Admission, ArmedReason, Audience, Delivery, MessageDetail, SenderKind, SessionStatus,
         SessionView, WorkView,
     };
-    use crate::host::{Failure, HostResult, SendStatus};
+    use crate::host::{Failure, GitCompare, HostResult, SendStatus};
     use crate::limits::LimitReason;
     use crate::meta::parse_meta;
     use crate::state::MAX_STATE_BYTES;
@@ -1576,6 +1644,8 @@ mod tests {
     const MUST_COMMIT: &str = "the firing commits a change";
     const EXPECTED_STOP: &str = "expected a stopped firing";
     const EXPECTED_FAILURE: &str = "expected a failed firing";
+    const GIT_HEAD: &str = "1111111111111111111111111111111111111111";
+    const GIT_BASE_HEAD: &str = "2222222222222222222222222222222222222222";
 
     type Responder = Box<dyn Fn(&ActionRequest) -> HostResult<ActionReply>>;
 
@@ -1593,6 +1663,7 @@ mod tests {
     /// Records every request, answers with `respond`, and admits the first charging one with
     /// `admission`.
     struct Probe {
+        comparison: Result<Option<GitCompare>, Failure>,
         admission: Result<(), LimitRefusal>,
         interruption: Option<Interruption>,
         respond: Responder,
@@ -1601,6 +1672,10 @@ mod tests {
     }
 
     impl AutomationHost for Probe {
+        fn git_compare(&self, _base: &str) -> Result<Option<GitCompare>, Failure> {
+            self.comparison.clone()
+        }
+
         fn now_ms(&self) -> i64 {
             NOW_MS
         }
@@ -1641,6 +1716,7 @@ mod tests {
 
     fn answering(respond: impl Fn(&ActionRequest) -> HostResult<ActionReply> + 'static) -> Probe {
         Probe {
+            comparison: Ok(None),
             admission: Ok(()),
             interruption: None,
             respond: Box::new(respond),
@@ -1690,6 +1766,7 @@ mod tests {
             ActionRequest::Message(_)
             | ActionRequest::Notify { .. }
             | ActionRequest::Pause { .. }
+            | ActionRequest::Done { .. }
             | ActionRequest::Log { .. } => ActionReply::Done,
         }
     }
@@ -2126,6 +2203,7 @@ mod tests {
     #[test_case("log(p);"; "log")]
     #[test_case("skip(p);"; "skip")]
     #[test_case("pause_automations(p);"; "pause")]
+    #[test_case("done(p);"; "done")]
     #[test_case(r#"send("@peer-1", p);"#; "send")]
     #[test_case(r#"publish("swarm.status", p);"#; "publish")]
     #[test_case("broadcast(p);"; "broadcast")]
@@ -2326,6 +2404,8 @@ mod tests {
     }
 
     #[test_case(FiringLimits { max_actions: 2, ..FiringLimits::default() }, r#"notify("one"); notify("two"); notify("three");"# => (ACTIONS_EXCEEDED.to_owned(), 2); "actions")]
+    #[test_case(FiringLimits { max_actions: 1, ..FiringLimits::default() }, r#"done("quiet"); notify("one");"# => (ACTIONS_EXCEEDED.to_owned(), 1); "done_counts_as_an_action")]
+    #[test_case(FiringLimits { max_actions: 1, ..FiringLimits::default() }, r#"notify("one"); done("quiet");"# => (ACTIONS_EXCEEDED.to_owned(), 1); "done_obeys_action_ceiling")]
     #[test_case(FiringLimits { max_logs: 1, ..FiringLimits::default() }, r#"log("one"); log("two");"# => (LOGS_EXCEEDED.to_owned(), 1); "log_lines")]
     #[test_case(FiringLimits { max_deliveries: 1, ..FiringLimits::default() }, r#"message("one"); set_goal("two");"# => (DELIVERIES_EXCEEDED.to_owned(), 1); "deliveries")]
     #[test_case(FiringLimits { wall_time: Duration::ZERO, ..FiringLimits::default() }, r#"notify("one");"# => (WALL_TIME_EXCEEDED.to_owned(), 0); "wall_time")]
@@ -2341,11 +2421,70 @@ mod tests {
 
     #[test_case(r#"log("note"); let today = now(); skip("quiet");"# => (false, 0); "logging_and_skipping")]
     #[test_case(r#"pause_automations("spent too much");"# => (false, 0); "pausing")]
+    #[test_case(r#"done("quiet");"# => (false, 0); "finishing")]
     #[test_case(r#"log("note"); notify("one"); notify("two");"# => (true, 1); "acting_twice")]
     fn only_acting_firings_are_charged(body: &str) -> (bool, u32) {
         let probe = probe();
         let outcome = run(&probe, body);
         (outcome.charged, probe.admitted.get())
+    }
+
+    #[test_case(LimitReason::Cooldown; "cooldown")]
+    #[test_case(LimitReason::MaxPerHour; "max_per_hour")]
+    fn done_bypasses_automation_limits(reason: LimitReason) {
+        let probe = Probe {
+            admission: Err(LimitRefusal {
+                reason,
+                until: LIMITED_UNTIL,
+            }),
+            ..probe()
+        };
+        let outcome = run(&probe, r#"done("quiet");"#);
+        assert_eq!(outcome.end, FiringEnd::Completed);
+        assert_eq!(
+            (outcome.charged, outcome.actions, probe.admitted.get()),
+            (false, 1, 0)
+        );
+        assert_eq!(
+            probe.requests(),
+            vec![ActionRequest::Done {
+                reason: QUIET.to_owned()
+            }]
+        );
+    }
+
+    #[test_case("done(event.session.title);", TITLE; "untrusted_reason")]
+    #[test_case(r#"let result = done("quiet"); if result != () { throw "not unit"; } done("ignored");"#, QUIET; "repeated_call_is_a_no_op")]
+    fn done_records_one_reason(body: &str, reason: &str) {
+        let probe = probe();
+        let outcome = fire(
+            &probe,
+            HEADER,
+            body,
+            &armed(),
+            &json!({}),
+            &FiringLimits {
+                max_actions: 1,
+                ..FiringLimits::default()
+            },
+        );
+        assert_eq!(outcome.end, FiringEnd::Completed);
+        assert_eq!(outcome.actions, 1);
+        assert_eq!(
+            probe.requests(),
+            vec![ActionRequest::Done {
+                reason: reason.to_owned()
+            }]
+        );
+    }
+
+    #[test_case("done();"; "missing_reason")]
+    #[test_case("done(42);"; "numeric_reason")]
+    #[test_case("done(());"; "unit_reason")]
+    fn done_requires_text(body: &str) {
+        let probe = probe();
+        assert!(matches!(run(&probe, body).end, FiringEnd::Failed(_)));
+        assert!(probe.requests().is_empty());
     }
 
     #[test]
@@ -2408,6 +2547,79 @@ mod tests {
                 "tz": BERLIN,
             } })
         );
+    }
+
+    #[test_case(r#"message(git_compare("main").branch);"#; "direct")]
+    #[test_case(r#"message("branch: " + git_compare("main").branch);"#; "joined")]
+    fn git_compare_branch_cannot_become_instructions(body: &str) {
+        let probe = Probe {
+            comparison: Ok(Some(GitCompare {
+                branch: Some(Untrusted::text(TITLE)),
+                head: GIT_HEAD.to_owned(),
+                base_head: GIT_BASE_HEAD.to_owned(),
+                ahead: 0,
+                behind: 1,
+                operation: None,
+            })),
+            ..probe()
+        };
+        let outcome = run(&probe, body);
+        assert_eq!(
+            stop_of(&outcome),
+            (StopKind::Untrusted, UNTRUSTED_INSTRUCTIONS)
+        );
+        assert!(probe.requests().is_empty());
+    }
+
+    #[test_case(FailureKind::Timeout; "timeout")]
+    #[test_case(FailureKind::Unavailable; "unavailable")]
+    #[test_case(FailureKind::InvalidArgument; "invalid_argument")]
+    fn git_compare_failures_are_catchable(kind: FailureKind) {
+        let probe = Probe {
+            comparison: Err(Failure::new(kind, FAILURE_MESSAGE)),
+            ..probe()
+        };
+        let outcome = run(
+            &probe,
+            r#"try { git_compare("main"); } catch (err) { state.caught = err.kind; }"#,
+        );
+        assert_eq!(outcome.end, FiringEnd::Completed);
+        assert_eq!(committed(outcome), json!({ "caught": kind.as_str() }));
+    }
+
+    #[test_case(1; "one")]
+    #[test_case(MAX_GIT_QUERIES; "four")]
+    fn git_compare_costs_no_action_even_when_rate_limited(calls: u32) {
+        let probe = Probe {
+            admission: Err(refusal()),
+            ..probe()
+        };
+        let outcome = run(
+            &probe,
+            &format!(r#"for n in 0..{calls} {{ git_compare("main"); }}"#),
+        );
+        assert_eq!(outcome.end, FiringEnd::Completed);
+        assert_eq!(
+            (outcome.actions, outcome.charged, probe.admitted.get()),
+            (0, false, 0)
+        );
+        assert!(probe.requests().is_empty());
+    }
+
+    #[test]
+    fn git_compare_query_limit_cannot_be_caught() {
+        let outcome = run(
+            &probe(),
+            &format!(
+                r#"try {{ for n in 0..{} {{ git_compare("main"); }} }} catch {{ state.caught = true; }}"#,
+                MAX_GIT_QUERIES + 1
+            ),
+        );
+        assert_eq!(
+            stop_of(&outcome),
+            (StopKind::FiringLimit, GIT_QUERIES_EXCEEDED)
+        );
+        assert!(outcome.state.is_none());
     }
 
     #[test]

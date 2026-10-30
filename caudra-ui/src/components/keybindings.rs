@@ -12,6 +12,12 @@ use crate::components::{
 
 /// Spelled once because three tables quote it.
 const SHIFT_TAB_LABEL: &str = "Shift+Tab";
+const SIDE_SCROLL_KEYS: &[&str] = &[
+    "\u{2191}",
+    "\u{2193}",
+    key::PAGE_UP.label,
+    key::PAGE_DOWN.label,
+];
 
 macro_rules! mod_key {
     ($suffix:expr) => {
@@ -358,6 +364,8 @@ pub mod key {
     pub const SANDBOX_CLEAR_RULE: Bind = ctrl_bind!('u');
     pub const SANDBOX_FIRST_FIELD: Bind = SCROLL_TOP;
     pub const SANDBOX_LAST_FIELD: Bind = ctrl_bind!('l');
+    /// Forgets a kept `/btw` thread. Free in every text field.
+    pub const CLEAR_BTW: Bind = ctrl_bind!('l');
     pub const SELECT_ALL: Bind = Bind::from_workbench(wb::SELECT_ALL);
     pub const UNDO: Bind = Bind::from_workbench(wb::UNDO);
     /// The workbench's find keys, which `/docs` steps through its search
@@ -1242,7 +1250,7 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single(key::ASK_BTW.label),
-        description: "Ask /btw about a pending question without answering it",
+        description: "Ask /btw about a pending question or plan without answering it",
         context: KeybindContext::FormInput,
     },
     Keybind {
@@ -1431,38 +1439,59 @@ pub const KEYBINDS: &[Keybind] = &[
         context: KeybindContext::Changelog,
     },
     Keybind {
-        label: KeyLabel::Single("y"),
-        description: "Copy the requirements list, even while it is still streaming",
+        label: KeyLabel::Alt("y", "Ctrl+Y"),
+        description: "Copy the selection, or the whole list, even while it is still streaming",
         context: KeybindContext::Extract,
     },
     Keybind {
         label: KeyLabel::Single("Ctrl+C"),
-        description: "Stop the extraction and keep what has streamed",
+        description: "Copy the selection, stop the extraction and keep what has streamed, or close",
         context: KeybindContext::Extract,
     },
     Keybind {
-        label: KeyLabel::Single("Esc"),
+        label: KeyLabel::Multi(SIDE_SCROLL_KEYS),
+        description: "Scroll",
+        context: KeybindContext::Extract,
+    },
+    Keybind {
+        label: KeyLabel::Alt("Home", "End"),
+        description: "Top or bottom",
+        context: KeybindContext::Extract,
+    },
+    Keybind {
+        label: KeyLabel::Multi(&["Enter", "Space", "Esc"]),
         description: "Close",
         context: KeybindContext::Extract,
     },
     Keybind {
         label: KeyLabel::Single("Enter"),
-        description: "Send what you typed as a follow-up, or queue it while the answer streams",
+        description: "Send what you typed as a follow-up, or queue it while the answer streams. \
+            With nothing typed, close",
         context: KeybindContext::Btw,
     },
     Keybind {
         label: KeyLabel::Single("Ctrl+Y"),
-        description: "Copy the answer, even while it is still streaming",
+        description: "Copy the selection, or the whole answer, even while it is still streaming",
         context: KeybindContext::Btw,
     },
     Keybind {
         label: KeyLabel::Single("Ctrl+C"),
-        description: "Stop the answer and keep the thread",
+        description: "Copy the selection, stop a streaming answer and keep the thread, or close",
+        context: KeybindContext::Btw,
+    },
+    Keybind {
+        label: KeyLabel::Multi(SIDE_SCROLL_KEYS),
+        description: "Scroll the thread",
+        context: KeybindContext::Btw,
+    },
+    Keybind {
+        label: KeyLabel::Single(key::CLEAR_BTW.label),
+        description: "Forget the thread and start an empty one",
         context: KeybindContext::Btw,
     },
     Keybind {
         label: KeyLabel::Single("Esc"),
-        description: "Close and forget the thread",
+        description: "Close and keep the thread for the next /btw",
         context: KeybindContext::Btw,
     },
     Keybind {

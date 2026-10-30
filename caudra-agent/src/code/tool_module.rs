@@ -24,6 +24,8 @@ const IMAGE_UNAVAILABLE: &str = "image is unavailable: it needs a ChatGPT subscr
 const HOST_UNAVAILABLE: &str = "host is unavailable: the profile or `disabled_tools` turns off the `execution` tool group, or this session's Workcell does not offer it";
 const WORKFLOW_DISABLED: &str = "workflow is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
 const AUTOMATION_DISABLED: &str = "automation is unavailable: the profile or `disabled_tools` turns off the `delegation` tool group";
+pub(crate) const READ_ONLY_UNAVAILABLE: &str =
+    "is unavailable in read-only mode, because each of its calls changes something";
 
 /// One member of a tool-backed module: the tool's `action` it stands for, if the tool has several,
 /// and its parameters in positional order, each passed as the tool's field of the same name.
@@ -90,6 +92,9 @@ static AUTOMATION: ToolBacking = ToolBacking {
         action("list", &[]),
         action("validate", &["name"]),
         action("history", &["name", "fire_id", "limit"]),
+        action("arm", &["name", "args"]),
+        action("disarm", &["name"]),
+        action("delete", &["name"]),
     ],
 };
 
@@ -207,8 +212,8 @@ run[\"status\"], run.get(\"result\")\n\
 
 pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
     namespace: AUTOMATION_MODULE,
-    summary: "`automation`: read this session's automations (Rhai scripts reacting to session events); `automation.list`, `.validate`, `.history`.",
-    page: "automation: this session's automations, short Rhai scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. Nothing here changes the runtime: trusting, arming and choosing args belong to the user (`/automations arm NAME {json}`).\n\
+    summary: "`automation`: inspect and manage this session's automations (Rhai scripts reacting to session events); `automation.list`, `.validate`, `.history`, `.arm`, `.disarm`, `.delete`.",
+    page: "automation: this session's automations, short Rhai scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. If `session_dir` is absent, report that instead of writing elsewhere. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
 Answers are the runtime's own records as dicts.",
     members: &[
         MemberDoc {
@@ -216,7 +221,7 @@ Answers are the runtime's own records as dicts.",
             signature: "list() -> dict[str, Any]",
             awaited: true,
             read_first: false,
-            page: "Returns `{\"automations\", \"project_dir\", \"user_dir\"}`: every automation this session can arm, with its scope (`project`, `user`, or `bundled`: shipped with Caudra by an enabled provider such as pstack), availability, status, triggers, args and warnings, and files that cannot load with the reason, then the directories scripts go in.",
+            page: "Returns `{\"automations\", \"session_dir\", \"project_dir\", \"user_dir\"}`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. `session_dir` is absent when tools run remotely. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
         },
         MemberDoc {
             name: "validate",
@@ -232,13 +237,34 @@ Answers are the runtime's own records as dicts.",
             read_first: false,
             page: "This session's newest firings with their status, only `name`'s when given, at most `limit` (20 by default, at most 50). With `fire_id`, one firing's event and actions, log lines included, with its error and state patch.",
         },
+        MemberDoc {
+            name: "arm",
+            signature: "arm(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]",
+            awaited: true,
+            read_first: false,
+            page: "Arms or re-arms a validated script in this session. Omit args to reuse stored args or defaults. The permission prompt shows its scope, path, digest, triggers, args and capabilities. Approval also trusts an untrusted project script's reviewed digest. A changed script is refused. Returns its automation snapshot.",
+        },
+        MemberDoc {
+            name: "disarm",
+            signature: "disarm(name: str) -> dict[str, Any]",
+            awaited: true,
+            read_first: false,
+            page: "Disarms the automation in this session and drops queued firings and deliveries. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Returns its automation snapshot.",
+        },
+        MemberDoc {
+            name: "delete",
+            signature: "delete(name: str) -> Any",
+            awaited: true,
+            read_first: false,
+            page: "Disarms the automation in this session, removes its session, project or user script file, and rescans. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Refuses bundled scripts and symlinks. Other open sessions keep their bindings.",
+        },
     ],
 };
 
 /// A tool-backed module as one run sees it: the tool's availability is taken when the run starts.
 pub struct ToolModule {
     backing: &'static ToolBacking,
-    unavailable: Option<&'static str>,
+    unavailable: Option<String>,
 }
 
 impl ToolModule {
@@ -275,9 +301,17 @@ impl ToolModule {
         runtime: bool,
     ) -> Self {
         let available = runtime && ctx.tool_available(backing.tool);
+        let hidden_by_read_only = ctx.policy().is_read_only()
+            && ctx
+                .registry
+                .get(backing.tool)
+                .is_some_and(|entry| !entry.is_visible_in_read_only());
         Self {
             backing,
-            unavailable: (!available).then_some(reason),
+            unavailable: (!available).then(|| match hidden_by_read_only {
+                true => format!("{} {READ_ONLY_UNAVAILABLE}", backing.doc.namespace),
+                false => reason.to_owned(),
+            }),
         }
     }
 }
@@ -288,7 +322,7 @@ impl HostModule for ToolModule {
     }
 
     fn unavailable(&self) -> Option<String> {
-        self.unavailable.map(str::to_owned)
+        self.unavailable.clone()
     }
 
     fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {

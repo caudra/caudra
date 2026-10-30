@@ -610,6 +610,11 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         LEAF,
     ),
     BuiltinCommand::new(
+        "/secrets",
+        "Save, replace, move and delete the secrets shell commands receive",
+        LEAF,
+    ),
+    BuiltinCommand::new(
         "/settings",
         "Choose web search backends and pstack's model roles, and change plain settings in the global caudra.toml",
         LEAF,
@@ -629,7 +634,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only(),
     BuiltinCommand::new(
         "/btw",
-        "Ask a side question, with follow-ups (no tools, nothing enters history)",
+        "Ask a side question, with follow-ups (read-only tools, nothing enters history)",
         Node::args(&[Arg::text("question", "Your side question", None).required()]),
     ),
     BuiltinCommand::new(

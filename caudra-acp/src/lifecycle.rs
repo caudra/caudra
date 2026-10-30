@@ -878,6 +878,7 @@ impl Starter<'_> {
                         &runtime.registry,
                         &history,
                         restored.cwd.as_deref().unwrap_or(&cwd),
+                        &ctx.storage,
                     );
                     replayed.hold(&SessionId::from(session.to_string()), updates);
                     (Some(replayed), emit::START_RESUME, load_response)

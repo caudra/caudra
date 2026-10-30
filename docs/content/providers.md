@@ -58,6 +58,32 @@ fast = "qwen3.8-27b"   # covers qwen3.8-27b, qwen3.8-27b-canary, qwen3.8-27b-mat
 
 The first entry also names the model that wins automatic resolution, so it has to name a model the endpoint actually serves. A prefix that matches nothing live would send requests to an id that does not exist.
 
+## Model list
+
+Model prices, limits, defaults, and availability come from a signed model list. Every Caudra binary bundles a copy, so the list works offline, and the model tables on this page show that copy. At startup Caudra also reads the signed cache in `models/v1/` under its cache directory. The newer `updated_at` wins as a whole file. The bundled copy wins a tie. Cached files do not expire.
+
+The list also carries a reviewed import of the [models.dev](https://models.dev) catalog. It describes models that have no curated entry, and the providers Caudra reaches only through it, such as NVIDIA and Groq. Caudra sends Groq requests to `https://api.groq.com/openai/v1` with `GROQ_API_KEY`, whatever the model list says. Caudra does not contact models.dev itself.
+
+Long-running sessions check `https://models.caudra.ai/v1/models.json` in the background when the last check is more than 24 hours old, and check daily after that. A missing or invalid cache, or a check timestamp in the future, triggers a new check. Startup does not wait for a request. `--print` uses the cache without starting a refresh. A running session applies new model settings at its next turn, not during a response. If its model no longer resolves, it keeps the previous settings and logs a warning.
+
+`caudra models refresh` checks now, even with automatic refresh disabled. It prints the previous and current publication times and whether the file changed. If another process is refreshing, it reports that and exits with an error. A failed check keeps the current list. A verified update takes effect even if saving the cache fails.
+
+```toml
+[models]
+refresh = true
+url = "https://models.caudra.ai/v1/models.json"
+```
+
+Set `refresh = false` or `CAUDRA_MODELS_REFRESH=0` to stop automatic requests. `CAUDRA_MODELS_REFRESH=1` enables them unless the project disables refresh. The environment override also accepts `false` or `true`, `no` or `yes`, and `off` or `on`, without regard to case. Invalid values warn and leave the configured setting unchanged. The override comes from the process or global `.env`, never a project `.env`. Cached files still load when refresh is disabled.
+
+`url` is global-only and can point to a mirror over HTTPS, or HTTP on localhost, 127.0.0.1 or [::1]. A project can only disable refresh. Its URL and attempts to enable refresh are ignored. Caudra fetches the signature from `<url>.sig`. Changing the URL does not change which signing keys Caudra trusts. Restart after changing these settings.
+
+Downloaded and cached files must pass Ed25519 verification with a public key shipped in Caudra, size checks and format validation. An unknown signing key or incompatible format rejects the whole file. Caudra keeps its bundled endpoint, credential names, and protocol for protected catalog providers. It drops new rows that claim protected endpoints or credentials and logs a warning, without rejecting the rest of the file. Entries that need newer Caudra features stay hidden and cannot be selected. An unsupported built-in provider keeps its previous manifest.
+
+An interrupted cache write leaves the previous list in use.
+
+The list is maintained in [github.com/caudra/models](https://github.com/caudra/models). To report a wrong price or limit, or a missing model, open an issue or a pull request there.
+
 ## Auth Reloading
 
 Caudra re-reads auth from storage and environment variables each time a new agent spawns (`/new`, retry, session load). If you run `caudra auth login` in another terminal or change an env var, the next session picks it up without a restart.
@@ -97,7 +123,7 @@ Ollama reads `OLLAMA_HOST` and llama.cpp reads `LLAMA_CPP_HOST`. Neither reads `
 |---------|--------|-------------------------------|---------|
 | Fast | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 372K ctx / 128K out |
 | Small | claude-haiku-4-5 | $1.00 / $5.00 | 200K ctx / 64K out |
-|  | claude-sonnet-4-5 | $3.00 / $15.00 | 200K ctx / 64K out |
+|  | claude-sonnet-4-5 (retires 2026-11-30) | $3.00 / $15.00 | 200K ctx / 64K out |
 |  | claude-sonnet-4-6 | $3.00 / $15.00 | 372K ctx / 128K out |
 |  | claude-sonnet-5-5 | $2.00 / $10.00 | 372K ctx / 128K out |
 |  | claude-sonnet-5 | $2.00 / $10.00 | 372K ctx / 128K out |
@@ -142,7 +168,7 @@ You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROP
 |---------|--------|-------------------------------|---------|
 | Fast | **gpt-6-luna** (gpt-6 default) | $0.10 / $0.50 | 372K ctx / 128K out |
 | Fast | **gpt-5.6-luna** (gpt-5.6 default) | $0.20 / $1.20 | 372K ctx / 128K out |
-| Small | gpt-5.4-nano | $0.20 / $1.25 | 400K ctx / 128K out |
+| Small | gpt-5.4-nano (retires 2027-04-01) | $0.20 / $1.25 | 400K ctx / 128K out |
 | Small | gpt-5.4-mini | $0.75 / $4.50 | 400K ctx / 128K out |
 | Best | **gpt-6-astra** (gpt-6 default) | $10.00 / $50.00 | 372K ctx / 128K out |
 |  | gpt-6.1-sol | $2.00 / $10.00 | 372K ctx / 128K out |
@@ -152,10 +178,14 @@ You can override the model with `ANTHROPIC_MODEL` and the endpoint with `ANTHROP
 | Best | **gpt-5.6-sol, gpt-5.6** (gpt-5.6 default) | $4.00 / $20.00 | 372K ctx / 128K out |
 |  | gpt-4.1-mini | $0.40 / $1.60 | 1047K ctx / 32K out |
 |  | gpt-4.1 | $2.00 / $8.00 | 1047K ctx / 32K out |
+|  | gpt-5.5-pro | $30.00 / $180.00 | 1050K ctx / 128K out |
 |  | gpt-5.5 | $5.00 / $30.00 | 1050K ctx / 128K out |
+|  | gpt-5.4-pro | $30.00 / $180.00 | 1050K ctx / 128K out |
 |  | gpt-5.4 | $2.50 / $15.00 | 1050K ctx / 128K out |
-|  | o3 | $2.00 / $8.00 | 200K ctx / 100K out |
-|  | gpt-5.3-codex | $1.75 / $14.00 | 400K ctx / 128K out |
+|  | o3-pro (retires 2026-12-11) | $20.00 / $80.00 | 200K ctx / 100K out |
+|  | o3 (retires 2026-12-11) | $2.00 / $8.00 | 200K ctx / 100K out |
+|  | gpt-5.3-codex (retires 2027-04-01) | $1.75 / $14.00 | 400K ctx / 128K out |
+|  | gpt-5.2-pro | $21.00 / $168.00 | 400K ctx / 128K out |
 |  | gpt-5.2 | $1.75 / $14.00 | 400K ctx / 128K out |
 
 Routing defaults: gpt-6-luna (Fast), gpt-6-astra (Best)
@@ -205,10 +235,11 @@ A Google AI Pro or Ultra plan covers AI Studio in the browser. Google bills API 
 |  | gpt-6.1-terra | $1.00 / $5.00 | 200K ctx / 100K out |
 |  | gpt-6-sol | $2.00 / $10.00 | 200K ctx / 100K out |
 |  | gpt-5.6-sol | $4.00 / $20.00 | 200K ctx / 100K out |
-|  | gpt-5.6-terra | $2.00 / $12.00 | 200K ctx / 100K out |
+|  | gpt-5.6-terra (retires 2026-11-16) | $2.00 / $12.00 | 200K ctx / 100K out |
 |  | gpt-5.3-codex | $1.75 / $14.00 | 200K ctx / 100K out |
-|  | claude-opus-5.5 | $4.00 / $20.00 | 200K ctx / 128K out |
-| Best | **claude-opus-5, claude-opus-4.8** (default) | $5.00 / $25.00 | 200K ctx / 64K out |
+| Best | **claude-opus-5** (default, retires 2026-11-16) | $5.00 / $25.00 | 200K ctx / 64K out |
+| Best | **claude-opus-5.5** (default) | $4.00 / $20.00 | 200K ctx / 128K out |
+|  | claude-opus-4.8 | $5.00 / $25.00 | 200K ctx / 64K out |
 |  | claude-opus-4.8-fast, claude-fable-5 | $10.00 / $50.00 | 200K ctx / 100K out |
 |  | claude-fable-5.1 | $10.00 / $50.00 | 200K ctx / 100K out |
 |  | gpt-6-astra | $10.00 / $50.00 | 200K ctx / 100K out |
@@ -216,7 +247,7 @@ A Google AI Pro or Ultra plan covers AI Studio in the browser. Google bills API 
 |  | grok-4.6 | $2.00 / $6.00 | 200K ctx / 100K out |
 |  | grok-4.7 | $2.00 / $6.00 | 200K ctx / 100K out |
 
-Routing defaults: gpt-5.6-luna (Fast), claude-opus-5 (Best)
+Routing defaults: gpt-5.6-luna (Fast), claude-opus-5 (Best) until 2026-11-16, then claude-opus-5.5 (Best)
 
 Run `caudra auth login copilot` to sign in with GitHub. Caudra prints a URL and a one-time code, opens the browser when it can, and waits until you approve the code on GitHub. The login uses the same public GitHub OAuth app as OpenCode and asks only for the `read:user` scope. GitHub issues a token that does not expire, so there is no refresh. When GitHub revokes it, run the login again.
 
@@ -234,7 +265,7 @@ Copilot Enterprise is a separate provider, so a GitHub Enterprise account and a 
 
 Caudra sends requests to `https://copilot-api.<host>` and never falls back to public GitHub. This follows the endpoint scheme OpenCode uses for GitHub Enterprise Cloud with data residency. Other deployments may not serve Copilot there. For CI, set `GH_COPILOT_ENTERPRISE_TOKEN` and `GH_COPILOT_ENTERPRISE_HOST` together. The token variable alone is an error, never a public GitHub token.
 
-The models are the ones Copilot lists above, under `copilot-enterprise/`, such as `copilot-enterprise/gpt-5.6-terra`. Your organization's policy decides which of them your account can use.
+The models are the ones Copilot lists above, under `copilot-enterprise/`, such as `copilot-enterprise/gpt-6.1-terra`. Your organization's policy decides which of them your account can use.
 
 ### Ollama
 
@@ -261,10 +292,12 @@ Connects to any OpenAI-compatible `/v1` endpoint. Set `LLAMA_CPP_HOST` to your s
 |---------|--------|-------------------------------|---------|
 | Small | zai-glm-5-3-flash | $0.15 / $0.50 | 1000K ctx |
 | Fast | **ministral-14b-latest, ministral-14b-2512** (default) | $0.20 / $0.20 | 262K ctx |
-| Best | **mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604** (default) | $1.50 / $7.50 | 262K ctx |
+| Best | **mistral-medium-latest, mistral-medium-3.5, mistral-medium-3-5, mistral-medium-2604, mistral-medium-3** (default) | $1.50 / $7.50 | 262K ctx |
 |  | mistral-large-4 | $0.68 / $2.09, then $1.36 / $4.18 from 2026-10-20 | 1000K ctx |
-|  | glm-5-3, zai-glm-5-3 | $1.40 / $4.40 | 1000K ctx |
-|  | glm-5-2, zai-glm-5-2 | $1.40 / $4.40 | 1000K ctx |
+|  | mistral-large-latest, mistral-large-2512 | $0.50 / $1.50 | 262K ctx |
+|  | glm-5-3, zai-glm-5-3, zai-glm-5, zai-glm-latest | $1.40 / $4.40 | 1000K ctx |
+|  | glm-5-2, zai-glm-5-2 (retires 2026-10-31) | $1.40 / $4.40 | 1000K ctx |
+|  | deepseek-v4-1-flash-1017 | $0.30 / $1.20 | 1000K ctx |
 |  | mistral-small-latest, mistral-small-2603 | $0.15 / $0.60 | 262K ctx |
 
 Routing defaults: ministral-14b-latest (Fast), mistral-medium-latest (Best)
@@ -282,14 +315,18 @@ Routing defaults: ministral-14b-latest (Fast), mistral-medium-latest (Best)
 | Small | glm-5.3-flash | $0.15 / $0.50 | 1000K ctx / 131K out |
 | Small | glm-4.7-flashx | $0.07 / $0.40 | 200K ctx / 131K out |
 | Fast | **glm-4.7-flash** (default) | $0.00 / $0.00 | 200K ctx / 131K out |
+| Small | glm-4.6v-flashx | $0.04 / $0.40 | 128K ctx |
+| Small | glm-4.6v-flash | $0.00 / $0.00 | 128K ctx |
 | Small | glm-4.5-flash | $0.00 / $0.00 | 131K ctx / 98K out |
 | Small | glm-4.5-air | $0.20 / $1.10 | 131K ctx / 98K out |
+| Small | glm-4.5-airx | $1.10 / $4.50 | 131K ctx / 98K out |
 | Best | **glm-5.3** (default) | $1.40 / $4.40 | 1000K ctx / 131K out |
-|  | glm-5-code | $1.20 / $5.00 | 200K ctx / 131K out |
 |  | glm-5.2 | $1.40 / $4.40 | 1000K ctx / 131K out |
 |  | glm-5.1 | $1.40 / $4.40 | 200K ctx / 131K out |
 |  | glm-5 | $1.00 / $3.20 | 200K ctx / 131K out |
 |  | glm-4.7, glm-4.6 | $0.60 / $2.20 | 200K ctx / 131K out |
+|  | glm-4.6v | $0.30 / $0.90 | 128K ctx |
+|  | glm-4.5-x | $2.20 / $8.90 | 131K ctx / 98K out |
 |  | glm-4.5 | $0.60 / $2.20 | 131K ctx / 98K out |
 
 Routing defaults: glm-4.7-flash (Fast), glm-5.3 (Best)
@@ -324,11 +361,17 @@ OpenRouter aggregates models from many providers behind a single API key. Browse
 
 | Marker | Models | Pricing (in/out per 1M tokens) | Context |
 |---------|--------|-------------------------------|---------|
-| Fast | **hf:zai-org/GLM-4.7-Flash** (default) | $0.10 / $0.50 | 200K ctx / 131K out |
-| Best | **hf:moonshotai/Kimi-K2.5** (default) | $0.45 / $3.40 | 200K ctx / 131K out |
-|  | hf:deepseek-ai/DeepSeek-V3.2 | $0.56 / $1.68 | 200K ctx / 131K out |
+| Fast | **hf:zai-org/GLM-4.7-Flash** (default) | $0.10 / $0.50 | 196K ctx / 65K out |
+| Small | hf:zai-org/GLM-5.3-Flash | $0.15 / $0.50 | 524K ctx / 65K out |
+| Small | hf:Qwen/Qwen3.8-27B | $0.45 / $2.20 | 262K ctx / 65K out |
+| Best | **hf:moonshotai/Kimi-K3** (default) | $3.00 / $15.00 | 524K ctx / 65K out |
+|  | hf:zai-org/GLM-5.3 | $1.40 / $4.40 | 524K ctx / 65K out |
+|  | hf:deepseek-ai/DeepSeek-V4.1-Flash-1017 | $0.60 / $1.20 | 524K ctx / 65K out |
+|  | hf:deepseek-ai/DeepSeek-V4.1-Flash | $0.60 / $1.20 | 524K ctx / 65K out |
+|  | hf:nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 | $0.30 / $1.00 | 262K ctx / 65K out |
+|  | hf:openai/gpt-oss-120b | $0.10 / $0.10 | 131K ctx / 65K out |
 
-Routing defaults: hf:zai-org/GLM-4.7-Flash (Fast), hf:moonshotai/Kimi-K2.5 (Best)
+Routing defaults: hf:zai-org/GLM-4.7-Flash (Fast), hf:moonshotai/Kimi-K3 (Best)
 
 ### TensorX
 
@@ -342,7 +385,7 @@ No hardcoded model catalog. Use any model ID supported by this provider.
 
 - **Env var**: `OPENCODE_API_KEY`
 - **API**: `https://opencode.ai/zen/v1`
-- **Features**: Dynamically discovered models via [models.dev](https://models.dev/) + all the models provided by Opencode Zen API
+- **Features**: Models from the bundled catalog, including Opencode Zen
 
 No hardcoded model catalog. Use any model ID supported by this provider.
 
@@ -390,7 +433,7 @@ Aperture discovers models from your gateway. Set `APERTURE_HOST` to your Tailsca
 
 - **Env var**: `OPENCODE_API_KEY`
 - **API**: `https://opencode.ai/zen/go/v1`
-- **Features**: Dynamically discovered models via [models.dev](https://models.dev/) + all the models provided by Opencode Go API
+- **Features**: Models from the bundled catalog, including Opencode Go
 
 No hardcoded model catalog. Use any model ID supported by this provider. An API key is required.
 
@@ -472,7 +515,7 @@ The file starts with `version = 1`. A file without it counts as version 1, and C
 | `switching` | table | unset | - | When Auto moves a session to another of the provider's accounts |
 | `accounts` | table[] | unset | - | The accounts to sign in with, highest priority first |
 
-A built-in slug keeps its compiled protocol, model catalog, and auth setup, so it ignores `protocol`, `api_key_env`, `discover_models` and `enable_free_models`. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only `context_window` and `max_output_tokens`, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
+A built-in slug keeps its compiled protocol and auth setup, and its models from the [model list](#model-list), so it ignores `protocol`, `api_key_env`, `discover_models` and `enable_free_models`. Opencode still reads `enable_free_models`. From `model_defaults` and `models`, a built-in reads only `context_window` and `max_output_tokens`, see [Model limits on a built-in provider](#model-limits-on-a-built-in-provider).
 
 A `[SLUG.purposes]` table takes these keys:
 
@@ -539,9 +582,9 @@ id = "claude-sonnet-4-6"
 context_window = 200000
 ```
 
-A `models` entry wins over `model_defaults`, and both win over the limits the provider lists, the built-in model table, and models.dev, in that order. A declared window is the total the prompt and the reply share, as on a custom provider, so compaction leaves room in it for the reply. The OpenAI Coding Plan still caps a declared window at the plan's own. On `aperture`, a declared window also wins over [Aperture overrides](#aperture-overrides).
+A `models` entry wins over `model_defaults`, and both win over the limits the provider lists, the model's curated entry in the [model list](#model-list), and the model list's catalog, in that order. A declared window is the total the prompt and the reply share, as on a custom provider, so compaction leaves room in it for the reply. The OpenAI Coding Plan still caps a declared window at the plan's own. On `aperture`, a declared window also wins over [Aperture overrides](#aperture-overrides).
 
-An entry adds no model to the model list, and its `id` has to match the id in the model spec exactly. Every other model key on a built-in slug, such as `supports_vision` or a price, is ignored with a warning. Caudra reads an edit the next time it resolves the model, such as in a new session or after you pick the model again, see [Hot reload](/docs/configuration/#hot-reload).
+An entry adds no model, and its `id` has to match the id in the model spec exactly. Every other model key on a built-in slug, such as `supports_vision` or a price, is ignored with a warning. Caudra reads an edit the next time it resolves the model, such as in a new session or after you pick the model again, see [Hot reload](/docs/configuration/#hot-reload).
 
 ### Aperture overrides
 
@@ -700,7 +743,7 @@ Current plans:
 | Mistral | `standard` | Standard at `https://api.mistral.ai/v1`, default `mistral/mistral-medium-latest` |
 | Mistral | `coding` | Vibe / Coding at `https://api.mistral.ai/v1`, default `mistral/mistral-vibe-cli-latest` |
 | Z.AI | `standard` | Pay-as-you-go at `https://api.z.ai/api/paas/v4`, default `zai/glm-5.3` |
-| Z.AI | `coding` | Coding plan at `https://api.z.ai/api/coding/paas/v4`, default `zai/glm-5-code` |
+| Z.AI | `coding` | Coding plan at `https://api.z.ai/api/coding/paas/v4`, default `zai/glm-5.3` |
 
 Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this file.
 

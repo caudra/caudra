@@ -108,7 +108,7 @@ To work on one test, start the servers once with `eval "$(python3 scripts/mcp-se
 | `docs/navigation.json` | Shared docs navigation groups and ordering |
 | `docs/examples/` | Generated config examples, published at `/docs/*.example.toml` |
 | `workcell/` | Workcell tools and supporting crates, built as local workspace members |
-| `plugins/` | Lua plugin sources, kept as examples and as coverage for the Lua API |
+| `models/` | The model list bundled into every binary, pinned from [github.com/caudra/models](https://github.com/caudra/models) |
 | `scripts/` | Build and maintenance scripts |
 | `vendor/crossterm/` | A patched crossterm, kept until a release includes the fix that `Cargo.toml` describes |
 | `tests/` | Integration tests for the binary |
@@ -132,7 +132,7 @@ Put unit tests in a `#[cfg(test)]` module in the same file. Use `#[test_case]` f
 
 - Work on an experimental feature stays behind its `[experimental]` switch. With the switch off, the feature shows no tools, commands, shortcuts, help entries, or status chips, and it does no work at startup.
 - Do not add default key bindings that use Alt. By default, many macOS terminals do not send Option as Alt, so those keys would never arrive.
-- Lua plugins are experimental too. When you change the Lua API, keep names close to Neovim's where that makes plugin code familiar. `make fmt` formats the plugins with stylua.
+- Lua plugins are experimental too. When you change the Lua API, keep names close to Neovim's where that makes plugin code familiar. `make fmt` formats the Lua sources in `caudra-lua` with stylua.
 
 ## Docs
 
@@ -146,25 +146,60 @@ The website is maintained separately and consumes these canonical sources. Its d
 
 ## Keeping the model list current
 
-The built-in model tables in `caudra-providers/src/providers/` hold each provider's ids, prices, limits, and defaults. `make model-watch` compares them with the [models.dev](https://models.dev) catalog and prints a Markdown report: models that no table names (those released in the last 90 days as new, older ones in a section of their own until each is added or accepted), deprecations, changed prices and limits, table models the catalog does not list, and stale acceptances. Pass `ARGS='-- --since 2026-07-01'` to choose the start date, or `--catalog FILE` to read a saved copy of `api.json`. The prices of decision models, such as TypeSafe Jev and OpenAI's Decisions API, live in `caudra-providers/src/decision_pricing.rs`. models.dev does not list them, so every report restates that table with each entry's source page, to be checked by hand.
+Model prices, limits, defaults, and availability are data, kept in [github.com/caudra/models](https://github.com/caudra/models) rather than in this repository. Its [README](https://github.com/caudra/models#readme) explains how to change a model, refresh the models.dev import, audit the data, and run the daily `model-watch` automation. The data repository publishes a signed file to `https://models.caudra.ai/v1/models.json`, which running Caudra sessions check daily. The [Model list](https://caudra.ai/docs/providers/#model-list) docs describe what users see.
 
-models.dev is a lead, not a source. Confirm every change on the provider's own model, pricing, or deprecation page. A divergence that is deliberate goes into `ACCEPTED` in `caudra-providers/src/model_watch.rs`, and a limit a table caps on purpose goes into `CAPS`, each with its reason. The `model-updates` skill in `.caudra/skills/` lists the sources, the rules for applying a change, and what each table needs.
+`caudra-models/` in this repository holds the file format, its validation and signing, and the `caudra-models` maintainer tool that the data repository builds from a pinned Caudra commit.
 
-The `model-watch` automation in `.caudra/automations/` runs that routine once a day. It merges `main` into its own branch, surveys, applies confirmed changes with the skill, validates, and then fast-forwards your local `main`. It waits while the main checkout is busy, and it never pushes. To set it up:
+### Pin the bundled copy
 
-1. In your global `caudra.toml`, set `[autopilot] max_continuations = 0`.
-2. Create its worktree: `git worktree add ../caudra-model-watch -b model-watch main`.
-3. In that worktree, start `caudra --autopilot` in Build mode, trust the project's automations in `/automations`, and arm it with the path of your main checkout: `/automations arm model-watch {"main_worktree": "/path/to/caudra"}`.
+Every Caudra binary bundles the model list from `models/bundled.json.zst`, and `models/bundled.json.zst.toml` records its `updated_at` and hashes. Before you prepare a release, pin the newest published file so new installs start from current data:
 
-Each run writes its report to `target/model-watch/<date>.md` in the worktree and notifies you when it lands, or when something needs a person.
+```sh
+curl -fsSL --create-dirs -o target/models.json https://models.caudra.ai/v1/models.json
+curl -fsSL -o target/models.json.sig https://models.caudra.ai/v1/models.json.sig
+cargo run --locked -p caudra-models --features cli -- pin target/models.json models/bundled.json.zst --sig target/models.json.sig
+```
+
+`pin` checks the signature against the keys built into Caudra, validates the file, and writes both files. Pin only a file whose `updated_at` is newer than the one in `models/bundled.json.zst.toml`, and commit both files together. The build of `caudra-providers` fails if the two files disagree, if the file does not validate, or if it uses a `requires` token this build does not support. To pin a file you built locally in the data repository, pass `--unsigned` instead of `--sig`.
+
+Unit tests in `caudra-providers` read their own frozen copy, `caudra-providers/src/model_data/fixture.json.zst`, so a new pin does not change their expectations.
+
+### Add a `requires` token
+
+A provider or model entry that needs new Caudra code lists a token in its `requires`. A build that does not know the token hides the entry, and an explicit request for it fails with "needs a newer Caudra". A data change needs a token whenever an older build would misread the entry or send a different request. The format rules in the data repository's README give the details.
+
+1. Add the support for the new data to Caudra.
+2. In the same change, add the token to `SUPPORTED_REQUIREMENTS` in `caudra-models/src/lib.rs`.
+3. Ship a Caudra release with it.
+4. Use the token in the data repository.
+
+A token that only a newer Caudra knows keeps the entry hidden from every older release, so do not use it before step 3.
 
 ## Keeping the skill packs current
 
-Caudra bundles two skill packs: pstack in `caudra-pstack/`, from [cursor/plugins](https://github.com/cursor/plugins), and mattpocock in `caudra-mattpocock/`, from [mattpocock/skills](https://github.com/mattpocock/skills). Each crate's `upstream/` is a verbatim copy of the files Caudra bundles, chosen by its `pack.json`. Never edit it by hand: `make sync-pstack ARGS='--source <cursor/plugins checkout>'` and `make sync-mattpocock ARGS='--source <mattpocock/skills checkout>'` rewrite it, both through `scripts/sync-skillpack.py`. The packs are written for Cursor and Claude Code, so every file that names another agent's tool, path, model, command, or feature has a Caudra translation in the crate's `translated/`, which replaces the upstream page. The agent reads the translated pages as written and never maps names itself.
+Caudra bundles three skill packs: pstack in `caudra-pstack/`, from [cursor/plugins](https://github.com/cursor/plugins), mattpocock in `caudra-mattpocock/`, from [mattpocock/skills](https://github.com/mattpocock/skills), and emil in `caudra-emil/`, from [emilkowalski/skills](https://github.com/emilkowalski/skills). Each crate's `upstream/` is a verbatim copy of the files Caudra bundles, chosen by its `pack.json`. Never edit it by hand: `make sync-pstack ARGS='--source <cursor/plugins checkout>'`, `make sync-mattpocock ARGS='--source <mattpocock/skills checkout>'`, and `make sync-emil ARGS='--source <emilkowalski/skills checkout>'` rewrite it, all through `scripts/sync-skillpack.py`. The packs are written for Cursor, Claude Code, and other agents, so every file that names another agent's tool, path, model, command, or feature has a Caudra translation in the crate's `translated/`, which replaces the upstream page. The agent reads the translated pages as written and never maps names itself.
 
-`translated/translations.json` records the upstream hash each translation was made from. After a sync, the script prints a line for each file that needs work: `TRANSLATE` when upstream changed a translated file, `NEW` when it added or changed one with no translation, `ORPHAN` when a translated file went away, and, for pstack, `PORT` when a script with a Rust port in `caudra-pstack/src/scripts/` changed. `cargo test -p caudra-pstack` and `cargo test -p caudra-mattpocock` fail while any page still names a foreign term or any translation is stale. The `skillpack-translate` skill in `.caudra/skills/` holds the rules for translating, with a reference page per pack, and `make sync-<pack> ARGS='--mark <path>...'` records a finished translation.
+`translated/translations.json` records the upstream hash each translation was made from. After a sync, the script prints a line for each file that needs work: `TRANSLATE` when upstream changed a translated file, `NEW` when it added or changed one with no translation, `ORPHAN` when a translated file went away, and, for pstack, `PORT` when a script with a Rust port in `caudra-pstack/src/scripts/` changed. `cargo test -p caudra-pstack`, `cargo test -p caudra-mattpocock`, and `cargo test -p caudra-emil` fail while any page still names a foreign term or any translation is stale. The `skillpack-translate` skill in `.caudra/skills/` holds the rules for translating, with a reference page per pack, and `make sync-<pack> ARGS='--mark <path>...'` records a finished translation.
 
-The `pstack-sync` automation in `.caudra/automations/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. Set it up as `model-watch` above, in its own worktree on a `pstack-sync` branch, and arm it with both paths: `/automations arm pstack-sync {"main_worktree": "/path/to/caudra", "plugins_checkout": "/path/to/cursor-plugins"}`. Each run writes its report to `target/pstack-sync/<date>.md` in the worktree.
+The `pstack-sync` automation in `.caudra/automations/` runs that routine once a day: it merges `main` into its own branch, pulls your cursor/plugins clone, syncs, retranslates with the skill, validates, and fast-forwards your local `main`. To set it up:
+
+1. In your global `caudra.toml`, set `[experimental] automations = true` and `[autopilot] max_continuations = 0`.
+2. Create its worktree: `git worktree add ../caudra-pstack-sync -b pstack-sync main`.
+3. In that worktree, start `caudra --autopilot` in Build mode and trust the project's automations in `/automations`.
+4. Arm it with the path of your main checkout and of your cursor/plugins clone: `/automations arm pstack-sync {"main_worktree": "/path/to/caudra", "plugins_checkout": "/path/to/cursor-plugins"}`.
+
+Each run writes its report to `target/pstack-sync/<date>.md` in the worktree and notifies you when it lands, or when something needs a person.
+
+## Keeping a worktree current
+
+The experimental `sync-main` automation in `.caudra/automations/` checks local `main` every 15 minutes, when armed, and when the session becomes idle. It spends no model turn while the worktree is current. When `main` moves, it asks an idle session to sync or sends a working session one request to add `Sync with main` after its current todo. The sync policy reads what arrived, adopts work that `main` already implements, merges at a safe point, and runs `make check`. It never pushes or changes the main checkout.
+
+1. Enable `[experimental] automations = true` in your global `caudra.toml` and restart Caudra.
+2. If this worktree branched before the script landed, run one manual `git merge main` to get it.
+3. Trust `sync-main` once in `/automations`. That grant carries to sibling worktrees with the same script.
+4. In each worktree session, run `/automations arm sync-main`.
+
+The optional args are `base` (default `"main"`), `check` (`"make check"`), `brief_over` (`5` commits), and `notice_hours` (`12` hours). A blocked sync notifies once per base SHA and waits until the base moves or you arm it again manually. Editing the script, including receiving an edit through a merge, revokes its trust until you approve the new digest.
 
 ## Working on Workcell
 
@@ -198,6 +233,8 @@ A release tag must match the workspace version exactly. Pushing it to the canoni
 
 A tag needs reviewed notes in `release-notes/<version>.md`, written as described in [Release notes](#release-notes).
 
+Before you prepare a release, pin the newest published model list, as [Pin the bundled copy](#pin-the-bundled-copy) describes.
+
 Set the GitHub Actions repository variable `CAUDRA_RUNNER_PROFILE` to select a reviewed runner mapping. An unset value defaults to `github`, using standard GitHub-hosted runners. `blacksmith` selects accelerated runners where supported. `ubicloud-blacksmith` selects Ubicloud for Linux and Blacksmith for Apple Silicon macOS and Windows. Intel macOS and lightweight control jobs remain on GitHub. The mappings live in `scripts/ci-runners.py`. Unknown profiles stop validation.
 
 The hybrid profile requires the Ubicloud integration and account-level Premium Runners setting. Premium applies to x64. Ubicloud ARM runners use Ampere hardware, and workflow labels still use `ubicloud-standard-*`. Selecting a profile does not configure provider accounts or guarantee a particular delivered CPU. Changing the variable does not migrate running jobs.
@@ -229,7 +266,7 @@ The check only sees version constants. A patch must also not write anything a `v
 
 ### Release notes
 
-Each release's notes live in `release-notes/<version>.md`. The same file is the GitHub release body, what Caudra shows after an update and in `/changelog`, and a section of the generated [Release notes](https://caudra.ai/docs/release-notes/) docs page, so it holds only what changed.
+Each release's notes live in `release-notes/<version>.md`. The same file is the GitHub release body, what Caudra shows after an update and in `/changelog`, and a section of the [Release notes](https://caudra.ai/docs/release-notes/) docs page, so it holds only what changed. The page is never checked in: Caudra builds it from the files for `/docs` and the `caudra-docs` skill, and the website builds its own, so branches that each add notes only conflict in the files they share.
 
 Notes are written as changes land, not at release time. The draft is the newest file in `release-notes/` whose version has no tag yet. After a release, the first user-visible change starts the next file, such as `0.2.0-preview.7.md` after `v0.2.0-preview.6`. The workspace version is bumped only when the release is prepared, so the draft is usually ahead of it, and builds leave it out of `/changelog` until then. The Rust tests allow at most one file ahead of the workspace version.
 
@@ -243,7 +280,7 @@ When you draft:
 - Leave out how it was built and what a user does not notice: internal names, algorithms, every edge case, and the reasoning behind a fix. The docs link carries the details.
 - Write in the voice of [`docs/AGENTS.md`](docs/AGENTS.md): no em dashes, semicolons, or contractions outside code.
 
-Every file follows the same format. Run `make gen-docs` after editing one, because CI fails while the docs page is out of date:
+Every file follows the same format:
 
 1. Start with a bullet list of the release's highlights: one plain line per headline change, no bold lead-in, about three to eight items. Nothing comes before it.
 2. Put anything a user must do in a `> [!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`, `[!NOTE]` or `[!TIP]` alert, and say when it applies, such as "Before you update" or "After you update, restart". A release that upgrades the session database says so in an alert like the one in `0.2.0-preview.6.md`.
@@ -254,6 +291,13 @@ Every file follows the same format. Run `make gen-docs` after editing one, becau
 The Rust tests also hold every file to these limits: at most 8 highlights of up to 35 words each, bullets of up to 180 words, and 3,000 words for the whole release. The test names each bullet over a limit.
 
 The pipeline reads the file from the tagged commit and adds a status line. GitHub shows the title, tag and commit beside the notes, so the notes do not repeat them. Missing notes, unresolved placeholders, and notes that break these rules stop validation, and the Rust tests check every file in `release-notes/` the same way. The same content is used for draft creation and publication, so manual draft edits are not the authoring workflow.
+
+The website reads `release-notes/*.md` from the commit it pins, alongside `docs/content/`, and relies on this contract:
+
+- One file per release, named `<version>.md` with a SemVer version and no `v` prefix. Order releases by SemVer precedence, newest first.
+- A file holds the body only, with no title. The title comes from the version, as `Caudra 0.2 Preview 4` for `0.2.0-preview.4`, and the tag is `v<version>`.
+- Alerts use GitHub's `> [!KIND]` syntax, and links into the docs are absolute `https://caudra.ai/docs/` URLs. The Rust tests check that every docs link resolves.
+- The newest file may be a draft for a release that has no tag yet. There is at most one.
 
 ## Commits and pull requests
 

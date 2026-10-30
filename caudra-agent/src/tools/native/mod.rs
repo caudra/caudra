@@ -18,6 +18,7 @@ pub mod peers;
 pub mod plan;
 pub mod question;
 pub(crate) mod report_to_parent;
+pub mod secret;
 pub mod skill;
 pub mod task;
 pub mod task_control;
@@ -108,6 +109,11 @@ fn entries(
             ToolEffect::Isolated,
             question::DESCRIPTION,
         ),
+        entry(
+            secret::RequestSecretTool,
+            ToolEffect::Isolated,
+            secret::DESCRIPTION,
+        ),
         entry(skill, ToolEffect::ReadOnly, skill::DESCRIPTION),
         entry(task::TaskTool, ToolEffect::Orchestrator, task::DESCRIPTION),
         entry(
@@ -136,7 +142,7 @@ fn entries(
     if features.enabled(Feature::Automations) {
         entries.push(entry(
             automation::AutomationTool,
-            ToolEffect::ReadOnly,
+            ToolEffect::Mutating,
             automation::DESCRIPTION,
         ));
     }

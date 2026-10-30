@@ -87,10 +87,10 @@ pub(super) const PROJECT_READ_TOOLS: &[&str] = &[
 /// Tools whose reach is fixed by their own construction rather than by an
 /// argument, so a scope would describe nothing a caller can steer.
 pub(super) const TRUSTED_UNSCOPED_TOOLS: &[&str] = &[
-    "automation",
     "batch",
     "code",
     "question",
+    "request_secret",
     "skill",
     "task",
     "todo_write",
@@ -161,6 +161,9 @@ pub(super) fn builtin_rules(cwd: &Path, state_dir: Option<&StateDir>) -> Vec<Per
         rules.extend(PROJECT_READ_TOOLS.iter().map(|tool| allow(tool, &root)));
     }
     rules.extend(TRUSTED_UNSCOPED_TOOLS.iter().map(|tool| allow(tool, "*")));
+    rules.push(allow("automation", "read"));
+    rules.push(allow("automation", "delete-session:*"));
+    rules.push(allow("automation", "disarm-session:*"));
     rules
 }
 
@@ -2287,6 +2290,54 @@ mod tests {
             mgr.default_effect(&request.tool),
             DefaultEffect::Prompt
         ));
+    }
+
+    #[test_case("read", true; "reads_are_allowed")]
+    #[test_case("delete-session:x", true; "session_delete_is_allowed")]
+    #[test_case("disarm-session:x", true; "session_disarm_is_allowed")]
+    #[test_case("arm-session:x", false; "session_arm_is_not_allowed")]
+    #[test_case("arm:x", false; "arm_asks")]
+    #[test_case("disarm:x", false; "disarm_asks")]
+    #[test_case("delete:x", false; "delete_asks")]
+    fn automation_builtin_allows_reads_and_session_cleanup(scope: &str, allowed: bool) {
+        let manager = mgr_with(PermissionsConfig::default(), PathBuf::from(SHELL_WORKDIR));
+        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
+        assert_eq!(allows_without_prompt(&manager, &request), allowed);
+        assert!(!denied_by_rule(&manager, &request));
+        assert_eq!(manager.default_effect(&request.tool), DefaultEffect::Prompt);
+    }
+
+    #[test_case("arm:x", true; "matching_arm")]
+    #[test_case("disarm:x", false; "other_action")]
+    fn automation_scopes_support_action_rules(scope: &str, allowed: bool) {
+        let manager = mgr_with(
+            make_config(vec![PermissionRule {
+                tool: ToolKey::native("automation"),
+                scope: Some("arm:*".into()),
+                effect: Effect::Allow,
+            }]),
+            PathBuf::from(SHELL_WORKDIR),
+        );
+        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
+        assert_eq!(allows_without_prompt(&manager, &request), allowed);
+    }
+
+    #[test_case("delete-session:x", Effect::Deny; "delete_deny")]
+    #[test_case("delete-session:x", Effect::Ask; "delete_ask")]
+    #[test_case("disarm-session:x", Effect::Deny; "disarm_deny")]
+    #[test_case("disarm-session:x", Effect::Ask; "disarm_ask")]
+    fn configured_rules_override_session_automation_cleanup(scope: &str, effect: Effect) {
+        let manager = mgr_with(
+            make_config(vec![PermissionRule {
+                tool: ToolKey::native("automation"),
+                scope: Some(scope.into()),
+                effect,
+            }]),
+            PathBuf::from(SHELL_WORKDIR),
+        );
+        let request = legacy_request(&manager, ToolKey::native("automation"), &[scope]);
+        assert!(!allows_without_prompt(&manager, &request));
+        assert_eq!(denied_by_rule(&manager, &request), effect == Effect::Deny);
     }
 
     #[test]

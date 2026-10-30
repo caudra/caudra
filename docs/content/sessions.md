@@ -152,7 +152,7 @@ Shell commands, questions, and workflow runs are not run again. A command that w
 
 Each resumed agent first reads a reminder titled "Resumed after interruption". It lists what was cut off and asks the agent to check what the interrupted work changed, such as files, git status, and detached processes, before it carries on. A task's reminder lists its own interrupted jobs, which the task continues itself. When the main chat had already ended its turn and was waiting on tasks, it reads the reminder with the first report a resumed task sends.
 
-The transcript shows a "Resumed after interruption" row naming what resumed, for example `main turn, 2 tasks`. Press `Esc` to stop it like any other turn.
+The main chat's reminder shows as one row naming what resumed, for example `Resumed after interruption: main turn, 2 tasks`. Click it to read the full reminder the agent got. The row shows even when `[ui] show_reminders` is off. With that setting on, the default, an `[Interrupted: Caudra shut down]` row above it marks where the shutdown cut the turn off. Both rows stay after you reopen the session. Press `Esc` to stop the resumed turn like any other turn.
 
 `[agent] resume_interrupted` in `caudra.toml` sets the behavior:
 
@@ -272,7 +272,7 @@ Earlier versions kept outputs as files under `tool-output/` in the state directo
 
 ## Fetched PDFs
 
-A PDF that [`webfetch`](/docs/tools/#webfetch) attaches for a model that reads PDFs stays in memory for the live session only. The saved session keeps its URL, file name, and page count, and never its bytes. A resumed or forked session therefore has no file to send, so the model receives a note with those details in its place and can fetch the PDF again to read it.
+A PDF that [`webfetch`](/docs/tools/#webfetch) attaches for a model that reads PDFs goes into the media store under `media/` in the state directory, as an image does. The saved session keeps its URL, file name, page count, and a reference to the stored file, so a resumed or forked session attaches it again. A PDF saved before the media store existed, or one whose file is gone, reaches the model as a note with those details, and the model can fetch the PDF again to read it.
 
 ## Size ceiling
 
@@ -315,11 +315,13 @@ forget = {}
 
 To keep the twenty most recently active sessions of every directory in full and strip the artifacts of anything older than ninety days, set `trim = { keep_last = 20, keep_within = "90d" }`. To delete sessions after two years, set `forget = { keep_within = "2y" }`. Set `sweep_interval_hours = 0` to run retention only through the CLI.
 
-The sweep runs on a background thread once per interval while the TUI is open. It trims, forgets, and then prunes: due cleanup jobs run, orphaned artifact directories and unreferenced tool outputs older than seven days are removed, the file change records of deleted sessions older than seven days are released, each change store is trimmed to its size budget, the write-ahead log is checkpointed, and free pages are returned to the filesystem. With the policies left empty the sweep only prunes, which reclaims space and leaves session data alone. Every step is transactional or idempotent, so an interrupted sweep leaves nothing inconsistent.
+The sweep runs on a background thread once per interval while the TUI is open. It trims, forgets, and then prunes: due cleanup jobs run, orphaned artifact directories, unreferenced tool outputs, and image and PDF files no saved session, archive, or backup refers to are removed once seven days old, the file change records of deleted sessions older than seven days are released, each change store is trimmed to its size budget, the write-ahead log is checkpointed, and free pages are returned to the filesystem. With the policies left empty the sweep only prunes, which reclaims space and leaves session data alone. Every step is transactional or idempotent, so an interrupted sweep leaves nothing inconsistent.
 
 A schema migration prunes as its last step. Rewriting rows puts the pages they occupied on the free list, so an upgrade that skipped this could leave the file larger than the data it holds until the next sweep came due.
 
 `caudra storage trim --dry-run` and `caudra storage forget --dry-run` print the plan with the reason each session is kept. `caudra storage sessions` lists sessions with their tier. `caudra storage pin <ID>` keeps a session regardless of policy. See [CLI](/docs/cli/#caudra-storage) for every flag.
+
+Images and PDFs are stored once in the media store, however many sessions refer to them. The Rows and Artifacts sizes that `caudra storage sessions` and the plans show leave them out, and `caudra storage stats` counts them as `media_files` and `media_bytes`. Trimming keeps the files the conversation refers to. After a trim or a forget, prune removes each file the session no longer refers to once no other session, archive, or database [backup](/docs/configuration/#backups) refers to it and the file is seven days old. Caudra never deletes backups, so `caudra storage prune` reports the media that only backups keep.
 
 Retention never removes spending records. What a session cost is written to a separate ledger that no session owns, so `caudra storage usage` still answers after the sessions are gone. See [Lifetime spend](/docs/token-economy/#lifetime-spend).
 
@@ -354,7 +356,7 @@ The index fills lazily. While the TUI is open, a background thread indexes saved
 
 ## What the state directory holds
 
-`/storage` shows where the disk went. A proportional bar splits the state directory between the session database, which holds retained tool outputs too, file change records, and archives, and a legend gives each one its exact size. Below it, the database section reports file and write-ahead log sizes, free pages that a prune would reclaim, and the session and item counts behind them.
+`/storage` shows where the disk went. A proportional bar splits the state directory between the session database, which holds retained tool outputs too, file change records, archives, and the images and PDFs in the media store, and a legend gives each one its exact size. Below it, the database section reports file and write-ahead log sizes, free pages that a prune would reclaim, and the session and item counts behind them.
 
 The change record section lists the stores largest first, one per workspace directory, with their size, object count, records, holding sessions, open records, and pending reverts. A store whose directory is gone, or that no session works in any more, shows its key instead. A store that no existing session holds is marked as orphaned rather than hidden. `/storage all` lists every store instead of the largest few, and the footer command toggles between them. When file revert is unavailable for the current session, the modal says why.
 

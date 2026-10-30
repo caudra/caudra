@@ -857,10 +857,7 @@ mod tests {
     }
 
     fn image() -> ImageSource {
-        ImageSource {
-            media_type: ImageMediaType::Png,
-            data: Arc::from(IMAGE_DATA),
-        }
+        ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))
     }
 
     /// R4-X1: a prompt shows its images as a stored one does, so a prompt

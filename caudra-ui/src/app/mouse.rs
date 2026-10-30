@@ -2,7 +2,6 @@ use std::time::{Duration, Instant};
 
 use crate::components::audit_log::PanelTab;
 use crate::components::command::ChatScope;
-use crate::components::document_view::COPIED_SELECTION;
 use crate::components::help_modal::HelpMouse;
 use crate::components::input::{ChordHint, InputHit, image_chip_label};
 use crate::components::paste_editor::PasteEditorAction;
@@ -10,7 +9,6 @@ use crate::components::permission_prompt::PromptMouse;
 use crate::components::queue_panel::{QueueAction, QueueHit, QueueHitTarget};
 use crate::components::settings_modal::SettingsAction;
 use crate::components::status_bar::{StatusBarHit, StatusBarHitTarget};
-use crate::components::stream_modal::StreamAction;
 use crate::components::usage_modal::UsageMouse;
 use crate::components::workflow_card::CardHit;
 use crate::components::{Action, Overlay};
@@ -215,27 +213,21 @@ impl App {
         {
             return actions;
         }
-        if self.stream_modal.is_open() && !self.permission_prompt_holds_input() {
+        if self.extract.is_open() && !self.permission_prompt_holds_input() {
             self.clear_control_hovers();
-            match self.stream_modal.handle_mouse(&event) {
-                StreamAction::Ignored => {}
-                StreamAction::Consumed => return Vec::new(),
-                StreamAction::Copy(text) => {
-                    self.copy_to_clipboard(&text);
-                    return Vec::new();
-                }
-                StreamAction::CopySelection(text) => {
-                    self.copy_labelled(&text, COPIED_SELECTION);
-                    return Vec::new();
-                }
-                StreamAction::Submit(question) => {
-                    self.continue_btw(question);
-                    return Vec::new();
-                }
+            if self.handle_extract_mouse(event) {
+                return Vec::new();
+            }
+        }
+        if self.btw.is_open() && !self.permission_prompt_holds_input() {
+            self.clear_control_hovers();
+            if self.handle_btw_mouse(event) {
+                return Vec::new();
             }
         }
         if self.workbench.is_open()
-            && !self.stream_modal.is_open()
+            && !self.extract.is_open()
+            && !self.btw.is_open()
             && !self.permission_prompt_holds_input()
         {
             self.clear_control_hovers();
@@ -309,7 +301,8 @@ impl App {
         if self.learn_transcripts.is_open() && !self.permission_prompt_holds_input() {
             self.clear_control_hovers();
             let cwd = PathBuf::from(&self.state.session.cwd);
-            self.learn_transcripts.handle_mouse(event, &cwd);
+            let action = self.learn_transcripts.handle_mouse(event, &cwd);
+            self.handle_learn_transcript_action(action);
             return Vec::new();
         }
         if self.learn_inspector.is_open() && !self.permission_prompt_holds_input() {
@@ -594,7 +587,7 @@ impl App {
             ) {
                 return actions;
             }
-        } else if self.plan_form_in_view() {
+        } else if self.plan_form_takes_input() {
             let action = self.plan_form.handle_mouse(event);
             if action != crate::components::plan_form::PlanFormAction::Passthrough {
                 self.clear_control_hovers();
@@ -626,7 +619,8 @@ impl App {
         // drew: a drag that selected text releases as a selection rather than
         // pressing whatever it ended over.
         if self.question_form.is_open()
-            && !self.stream_modal.is_open()
+            && !self.extract.is_open()
+            && !self.btw.is_open()
             && !self.permission_prompt_holds_input()
             && !(event.kind == MouseEventKind::Up(MouseButton::Left) && self.dragging_selection())
             && let Some(action) = self.question_form.handle_mouse(event)
@@ -1124,7 +1118,7 @@ impl App {
         // The wheel is aggregated into `Msg::Scroll` before `handle_mouse` ever
         // runs, so the workbench has to be offered it here as well or its panes
         // never see a wheel at all. Its rows count downwards.
-        if self.stream_modal.is_open() || self.permission_prompt_holds_input() {
+        if self.extract.is_open() || self.btw.is_open() || self.permission_prompt_holds_input() {
             self.scroll_at(column, row, delta);
             self.clear_selection_unless_pending_copy();
             return;
@@ -1596,8 +1590,12 @@ impl App {
             return Some(Vec::new());
         }
 
-        dismiss!(self.stream_modal, {
-            self.stream_modal.dismiss();
+        dismiss!(self.extract, {
+            self.close_extract();
+            Vec::new()
+        });
+        dismiss!(self.btw, {
+            self.dismiss_btw();
             Vec::new()
         });
         dismiss!(self.help_modal);

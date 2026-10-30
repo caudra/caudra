@@ -48,6 +48,7 @@
         "code",
         "providers",
         "permissions",
+        "secrets",
         "notifications",
         "mcp",
         "commands",
