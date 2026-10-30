@@ -1,6 +1,7 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner as script_runner;
 use caudra_agent::mcp::config::{http_endpoints, load_global_config};
 use caudra_agent::tools::{RegistryError, ToolRegistry};
@@ -340,6 +341,7 @@ impl WorkcellRuntime {
             features,
         )
         .map_err(WorkcellRuntimeError::Registry)?;
+        install_javascript_runner();
         script_runner::install(Arc::new(WorkcellScriptRunner::standalone(
             std::env::var_os(WORKCELL_CODE_WORKER_ENV).map(PathBuf::from),
         )));
@@ -368,6 +370,7 @@ impl WorkcellRuntime {
             .map_err(WorkcellRuntimeError::Registry)?;
         caudra_agent::tools::native::register(registry, features)
             .map_err(WorkcellRuntimeError::Registry)?;
+        install_javascript_runner();
         script_runner::install(Arc::new(host.script_runner()));
         for warning in host.warnings() {
             eprintln!("warning: {warning}");
@@ -690,6 +693,14 @@ pub fn connect_control(
         workspace,
         _lifecycle: lifecycle,
     })
+}
+
+/// Installs the JavaScript runner when its switch asks for it, before the Monty one: the first
+/// installation wins.
+fn install_javascript_runner() {
+    if JsRunner::enabled() {
+        script_runner::install(Arc::new(JsRunner::default()));
+    }
 }
 
 #[cfg(test)]

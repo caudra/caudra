@@ -1,0 +1,200 @@
+//! What `store()` and `load()` reach, and where a durable run journals its calls.
+//!
+//! `load` reads the store the run started from and `store` writes the one it ends on, so both
+//! answer the same on every attempt of a run and need no journal of their own. Only a run that
+//! returns keeps what it stored; any other ending hands on the store it started from.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use caudra_storage::sessions::SessionError;
+use workcell_js_runtime::{CallId, Ending, Entry, JournalSink, Settlement};
+
+use super::Status;
+use super::capture::Capture;
+use crate::script_journal::StoredJournal;
+
+/// Keys one conversation's store may hold.
+pub(super) const MAX_STORE_KEYS: usize = 256;
+/// Bytes of keys and JSON values one conversation's store may hold.
+pub(super) const MAX_STORE_BYTES: usize = 1024 * 1024;
+
+/// Keys and the JSON text of their values. The text is kept as written, so nothing is lost or
+/// reordered between runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Store(BTreeMap<String, String>);
+
+impl Store {
+    pub(super) fn parse(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text).map(Self)
+    }
+
+    pub(super) fn to_json(&self) -> String {
+        serde_json::to_string(&self.0).unwrap_or_default()
+    }
+
+    fn bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|(key, value)| key.len() + value.len())
+            .sum()
+    }
+}
+
+/// The run's side of the guest's synchronous calls: its stores and what it printed.
+pub(super) struct Shared {
+    start: Store,
+    pending: Store,
+    pub(super) stdout: Capture,
+    pub(super) stderr: Capture,
+}
+
+pub(super) type SharedState = Arc<Mutex<Shared>>;
+
+impl Shared {
+    pub(super) fn new(start: Store) -> SharedState {
+        Arc::new(Mutex::new(Self {
+            pending: start.clone(),
+            start,
+            stdout: Capture::default(),
+            stderr: Capture::default(),
+        }))
+    }
+
+    pub(super) fn load(&self, key: &str) -> Option<&str> {
+        self.start.0.get(key).map(String::as_str)
+    }
+
+    /// Sets `key` to the JSON `value`, or removes it for `None`, within the store's bounds.
+    pub(super) fn store(&mut self, key: &str, value: Option<String>) -> Result<(), String> {
+        let Some(value) = value else {
+            self.pending.0.remove(key);
+            return Ok(());
+        };
+        let replaced = self.pending.0.get(key);
+        if replaced.is_none() && self.pending.0.len() >= MAX_STORE_KEYS {
+            return Err(format!(
+                "store() holds at most {MAX_STORE_KEYS} keys; remove one first by storing undefined"
+            ));
+        }
+        let bytes = self.pending.bytes() - replaced.map_or(0, |old| key.len() + old.len())
+            + key.len()
+            + value.len();
+        if bytes > MAX_STORE_BYTES {
+            return Err(format!(
+                "store() holds at most {MAX_STORE_BYTES} bytes and \"{key}\" would make it {bytes}; store less"
+            ));
+        }
+        self.pending.0.insert(key.to_owned(), value);
+        Ok(())
+    }
+
+    /// The store a run hands on: what it stored when it returned, else what it started from.
+    pub(super) fn end(&self, returned: bool) -> &Store {
+        match returned {
+            true => &self.pending,
+            false => &self.start,
+        }
+    }
+}
+
+pub(super) fn lock(shared: &SharedState) -> MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Journals a run in caudra.db when it has a record, keeping the store it ends on beside it.
+pub(super) struct CodeSink {
+    pub(super) journal: Option<StoredJournal>,
+    pub(super) shared: SharedState,
+    pub(super) status: Arc<Status>,
+}
+
+impl JournalSink for CodeSink {
+    type Error = SessionError;
+
+    fn issued(&mut self, calls: &[(CallId, Entry)]) -> Result<(), SessionError> {
+        self.journal
+            .as_mut()
+            .map_or(Ok(()), |journal| journal.issued(calls))
+    }
+
+    fn settled(&mut self, call: CallId, settlement: &Settlement) -> Result<(), SessionError> {
+        self.journal
+            .as_mut()
+            .map_or(Ok(()), |journal| journal.settled(call, settlement))
+    }
+
+    fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {
+        let Some(journal) = self.journal.as_mut() else {
+            return Ok(());
+        };
+        let end = lock(&self.shared)
+            .end(matches!(ending, Ending::Fulfilled(_)))
+            .to_json();
+        journal.finish_with_store(ending, Some(&end))
+    }
+
+    fn replaying(&mut self, delivered: usize, total: usize) {
+        self.status
+            .set(&format!("replaying {} of {total}", delivered + 1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+
+    const KEY: &str = "key";
+    const VALUE: &str = "[1,2]";
+    const OTHER_VALUE: &str = "\"other\"";
+
+    fn started() -> Shared {
+        let start = Store(BTreeMap::from([(KEY.to_owned(), VALUE.to_owned())]));
+        Arc::into_inner(Shared::new(start))
+            .unwrap()
+            .into_inner()
+            .unwrap()
+    }
+
+    #[test_case(true, OTHER_VALUE ; "a_returned_run_keeps_what_it_stored")]
+    #[test_case(false, VALUE ; "any_other_run_hands_on_its_start")]
+    fn a_run_reads_its_start_and_hands_on_what_its_ending_keeps(returned: bool, expected: &str) {
+        let mut shared = started();
+        shared.store(KEY, Some(OTHER_VALUE.to_owned())).unwrap();
+        assert_eq!(shared.load(KEY), Some(VALUE));
+        assert_eq!(shared.end(returned).0[KEY], expected);
+    }
+
+    #[test]
+    fn storing_nothing_removes_the_key() {
+        let mut shared = started();
+        shared.store(KEY, None).unwrap();
+        assert_eq!(shared.end(true), &Store::default());
+    }
+
+    #[test]
+    fn the_store_refuses_more_keys_than_it_holds() {
+        let mut shared = started();
+        let refused = (0..MAX_STORE_KEYS)
+            .map(|index| shared.store(&index.to_string(), Some(VALUE.to_owned())))
+            .find_map(Result::err);
+        assert!(refused.is_some_and(|message| message.contains(&MAX_STORE_KEYS.to_string())));
+    }
+
+    #[test]
+    fn the_store_refuses_more_bytes_than_it_holds() {
+        let mut shared = started();
+        let large = "x".repeat(MAX_STORE_BYTES);
+        let refused = shared.store(KEY, Some(large)).unwrap_err();
+        assert!(refused.contains(&MAX_STORE_BYTES.to_string()), "{refused}");
+        assert_eq!(shared.end(true).0[KEY], VALUE);
+    }
+
+    #[test]
+    fn a_store_survives_its_json_text() {
+        let store = started().end(true).clone();
+        assert_eq!(Store::parse(&store.to_json()).unwrap(), store);
+    }
+}

@@ -116,7 +116,7 @@ return issues.total_count;
             description: "Does one thing */ to a repository.".to_owned(),
             input_schema,
             output_schema: None,
-            read_only_hint: false,
+            read_only: false,
         }
     }
 
@@ -140,7 +140,7 @@ return issues.total_count;
                     "items": {"type": "array", "items": {"type": "object", "properties": {"title": {"type": "string"}}}},
                 },
             })),
-            read_only_hint: true,
+            read_only: true,
             ..tool(
                 LIST_ISSUES,
                 json!({

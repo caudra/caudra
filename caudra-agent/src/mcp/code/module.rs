@@ -498,7 +498,7 @@ impl HostModule for McpModule {
         declarations
     }
 
-    /// A server's tool is made again only when its server annotated it `readOnlyHint`.
+    /// A server's tool is made again only when a recognised server annotated it `readOnlyHint`.
     fn replay_safe(&self, namespace: &str, name: &str) -> bool {
         if namespace == MCP_MODULE {
             return DOC.member(name).is_some_and(|member| member.replay_safe);
@@ -513,7 +513,7 @@ impl HostModule for McpModule {
         self.names
             .raw_tool(namespace, name)
             .and_then(|raw| view.tools.iter().find(|tool| tool.name == raw))
-            .is_some_and(|tool| tool.read_only_hint)
+            .is_some_and(|tool| tool.read_only)
     }
 
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {

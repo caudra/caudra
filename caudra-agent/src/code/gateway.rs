@@ -14,12 +14,14 @@ use std::time::{Duration, Instant};
 use async_io::Timer;
 use async_lock::Mutex as AsyncMutex;
 use caudra_config::ToolKey;
+use caudra_storage::StateDir;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use futures_lite::future;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::args::{bind, text};
 use super::decide::DecisionsModule;
+use super::declarations::declarations;
 use super::history::HistoryModule;
 use super::hosted::HostedCall;
 use super::module::{
@@ -34,8 +36,9 @@ use super::output::{
 use super::pstack::PstackModule;
 use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
-    ReplLease, ReplNote, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost, ScriptInvocation,
-    ScriptName, ScriptOutput, ScriptReply, ScriptRun, ScriptStatus, WaitFuture, installed,
+    ReplLease, ReplNote, RunRecord, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost,
+    ScriptInvocation, ScriptName, ScriptOutput, ScriptReply, ScriptRun, ScriptStatus, WaitFuture,
+    installed,
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
@@ -123,6 +126,9 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         host,
         state: lease,
         cancel: gateway.cancel(),
+        reset,
+        timeout: Some(timeout),
+        record: run_record(ctx),
     });
     let timed_out = AtomicBool::new(false);
     let outcome = future::or(running, async {
@@ -201,6 +207,21 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         modules.push(Arc::new(PstackModule::for_session(ctx)));
     }
     Some(modules)
+}
+
+/// Where a run of a stored conversation is kept; `None` for an ephemeral or unsaved one.
+fn run_record(ctx: &ToolContext) -> Option<RunRecord> {
+    let session = ctx.session_id.as_ref()?;
+    let tool_use_id = ctx.tool_use_id.clone()?;
+    let state_dir = StateDir::resolve()
+        .ok()
+        .filter(|state| !state.is_ephemeral())?;
+    Some(RunRecord {
+        state_dir,
+        session_id: session.id(),
+        conversation: ctx.code.conversation_with(&tool_use_id),
+        tool_use_id,
+    })
 }
 
 fn note_text(note: ReplNote) -> String {
@@ -998,6 +1019,76 @@ impl ScriptHost for Gateway {
             stubs.push_str(&module.stubs());
         }
         stubs
+    }
+
+    fn declarations(&self) -> String {
+        declarations(&self.0.modules)
+    }
+
+    fn namespaces(&self) -> Vec<String> {
+        let mut namespaces: Vec<String> = self
+            .0
+            .modules
+            .iter()
+            .flat_map(|module| module.declarations())
+            .map(|declaration| declaration.namespace)
+            .collect();
+        namespaces.sort();
+        namespaces.dedup();
+        namespaces
+    }
+
+    /// Positional parameters come first, as the member's page lists them; a further object is its
+    /// options, and trailing `null`s past the positional ones are arguments left out. A member
+    /// without a page, such as an MCP tool, takes only the options object.
+    fn javascript_call(
+        &self,
+        namespace: Option<&str>,
+        name: &str,
+        mut args: Vec<Value>,
+    ) -> ScriptCall {
+        let member = match namespace {
+            None if name == HELP => Some(&HELP_DOC),
+            None => None,
+            Some(namespace) => self
+                .defining(namespace, &ScriptName::Namespace)
+                .filter(|module| module.doc().namespace == namespace)
+                .and_then(|module| module.doc().member(name)),
+        };
+        let positional = member.map_or(0, |member| {
+            member
+                .params
+                .iter()
+                .filter(|param| !param.in_options())
+                .count()
+        });
+        while args.len() > positional && args.last() == Some(&Value::Null) {
+            args.pop();
+        }
+        let takes_options = args.len() > positional && args.last().is_some_and(Value::is_object);
+        let kwargs = match takes_options.then(|| args.pop()).flatten() {
+            Some(Value::Object(options)) => options,
+            _ => Map::new(),
+        };
+        ScriptCall {
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+            args,
+            kwargs,
+        }
+    }
+
+    fn replay_safe(&self, call: &ScriptCall) -> bool {
+        match &call.namespace {
+            None => call.name == HELP && HELP_DOC.replay_safe,
+            Some(namespace) => self
+                .defining(namespace, &ScriptName::Namespace)
+                .is_some_and(|module| module.replay_safe(namespace, &call.name)),
+        }
+    }
+
+    fn status(&self, status: &str) {
+        self.annotate(status.to_owned());
     }
 }
 

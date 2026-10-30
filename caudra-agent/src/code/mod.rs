@@ -11,6 +11,7 @@ pub mod declarations;
 pub mod gateway;
 pub mod history;
 pub mod hosted;
+pub mod js;
 pub mod module;
 pub mod names;
 pub mod output;
@@ -50,23 +51,42 @@ pub struct CodeSession {
     /// The read-first calls, as `image.generate`, whose reference this agent has been shown since
     /// its context last lost it.
     references: Arc<Mutex<HashSet<String>>>,
+    /// The ids of the `code` calls in this agent's conversation, oldest first.
+    calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl CodeSession {
     /// `history` says whether the conversation ran `code` before: if it did, the variables those
     /// runs kept died with the agent that ran them, and the next run says so.
     pub fn new(history: &[Message]) -> Self {
-        let ran_before = history.iter().flat_map(|message| &message.content).any(
-            |block| matches!(block, ContentBlock::ToolUse { name, .. } if name == CODE_TOOL_NAME),
-        );
+        let calls: Vec<String> = history
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, .. } if name == CODE_TOOL_NAME => {
+                    Some(id.clone())
+                }
+                _ => None,
+            })
+            .collect();
         Self {
-            repl: ReplSlot::shared(ran_before),
+            repl: ReplSlot::shared(!calls.is_empty()),
             references: Arc::default(),
+            calls: Arc::new(Mutex::new(calls)),
         }
     }
 
     pub fn repl(&self) -> &SharedRepl {
         &self.repl
+    }
+
+    /// Adds the `code` call `id` to the conversation and returns every one in it.
+    pub fn conversation_with(&self, id: &str) -> Vec<String> {
+        let mut calls = self.calls.lock().unwrap_or_else(PoisonError::into_inner);
+        if !calls.iter().any(|call| call == id) {
+            calls.push(id.to_owned());
+        }
+        calls.clone()
     }
 
     pub fn has_read(&self, call: &str) -> bool {

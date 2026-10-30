@@ -138,6 +138,7 @@ impl ScriptRunner for WorkcellScriptRunner {
                 host,
                 mut state,
                 cancel,
+                ..
             } = run;
             let handle = match backend.handle() {
                 Ok(handle) => handle,
@@ -411,6 +412,9 @@ mod tests {
             host,
             state: ReplLease::acquire(repl).await,
             cancel: CancelToken::none(),
+            reset: false,
+            timeout: None,
+            record: None,
         })
     }
 

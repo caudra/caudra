@@ -90,6 +90,9 @@ pub fn production_host_runs_mcp_snippets_with_the_embedded_worker() {
                 host: Arc::new(Echo),
                 state: ReplLease::acquire(&repl).await,
                 cancel: CancelToken::none(),
+                reset: false,
+                timeout: None,
+                record: None,
             })
             .await
     });
@@ -152,6 +155,9 @@ pub fn production_host_prints_an_answer_as_its_repr() {
                 host: Arc::new(Fixed(answer.clone())),
                 state: ReplLease::acquire(&repl).await,
                 cancel: CancelToken::none(),
+                reset: false,
+                timeout: None,
+                record: None,
             })
             .await
     });

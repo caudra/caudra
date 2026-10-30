@@ -1596,6 +1596,9 @@ async fn remote_sessions_compute_through_code(client: &RemoteWorkcellClient) {
             host: Arc::new(NoModules),
             state: ReplLease::acquire(&repl).await,
             cancel: CancelToken::none(),
+            reset: false,
+            timeout: None,
+            record: None,
         })
         .await;
     let output = outcome.output.expect("the snippet ran");

@@ -8935,6 +8935,9 @@ mod tests {
                     host: Arc::new(NoModules),
                     state: ReplLease::acquire(&repl).await,
                     cancel: CancelToken::none(),
+                    reset: false,
+                    timeout: None,
+                    record: None,
                 })
                 .await
         });
