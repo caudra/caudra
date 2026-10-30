@@ -65,6 +65,12 @@ pub struct Location {
     pub column: u32,
 }
 
+impl Display for Location {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}:{}", self.line, self.column)
+    }
+}
+
 /// One tsc diagnostic. Snippet locations are relative to the snippet as the caller passed it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Diagnostic {
@@ -76,8 +82,8 @@ pub struct Diagnostic {
 
 impl Display for Diagnostic {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        if let Some(Location { line, column }) = &self.location {
-            write!(formatter, "{line}:{column}: ")?;
+        if let Some(location) = &self.location {
+            write!(formatter, "{location}: ")?;
         }
         write!(formatter, "TS{}: {}", self.code, self.message)
     }

@@ -3,6 +3,7 @@ mod abi;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::ffi::CStr;
 
 use rquickjs::context::intrinsic::{
     Date, Eval, Json, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp, RegExpCompiler,
@@ -10,7 +11,7 @@ use rquickjs::context::intrinsic::{
 };
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Context, Ctx, Error, Exception, Function, Object, Persistent, Promise, Runtime, Value,
+    Context, Ctx, Error, Exception, Function, Module, Object, Persistent, Promise, Runtime, Value,
 };
 
 const STATUS_OK: i32 = 0;
@@ -33,6 +34,10 @@ const PRELUDE_NOT_FUNCTION: &str = "the prelude must evaluate to a result decode
 const RANDOM: &str = "random";
 const FREEZE_RANDOM: &str =
     r#"Object.defineProperty(Math, "random", { writable: false, configurable: false });"#;
+const SOURCE_NAME: &CStr = c"source";
+const BODY_LINE_OFFSET: u32 = 1;
+const MODULE_LINE_OFFSET: u32 = 0;
+const UNKNOWN_POSITION: u32 = 0;
 const RANDOM_BITS: u32 = 53;
 const RANDOM_SHIFT: u32 = u64::BITS - RANDOM_BITS;
 
@@ -212,7 +217,7 @@ fn run(body: Option<&str>) -> i32 {
     let Some(body) = body else {
         return fail(NOT_UTF8);
     };
-    let source = format!("(async () => {{\n{body}\n}})()");
+    let source = wrap_body(body);
     with_guest(|guest| {
         let main = guest.context.with(|ctx| -> rquickjs::Result<_> {
             let promise = match ctx.eval::<Promise, _>(source) {
@@ -235,6 +240,70 @@ fn run(body: Option<&str>) -> i32 {
             Ok(None) => STATUS_TERMINATED,
             Err(error) => fail(&error.to_string()),
         }
+    })
+}
+
+/// Line 1 of the body is line `1 + BODY_LINE_OFFSET` of the wrapped source.
+fn wrap_body(body: &str) -> String {
+    format!("(async () => {{\n{body}\n}})()")
+}
+
+fn source_location(stack: &str) -> Option<(u32, u32)> {
+    let prefix = format!("at {}:", String::from_utf8_lossy(SOURCE_NAME.to_bytes()));
+    let position = stack
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(prefix.as_str()))?;
+    let (line, column) = position.split_once(':')?;
+    Some((line.parse().ok()?, column.parse().ok()?))
+}
+
+/// The pending syntax error as `line\ncolumn\nmessage`, with `0` for an unknown position.
+fn syntax_error(ctx: &Ctx<'_>, line_offset: u32) -> String {
+    let error = ctx.catch();
+    let Some(exception) = error.as_exception() else {
+        return format!(
+            "{UNKNOWN_POSITION}\n{UNKNOWN_POSITION}\n{}",
+            describe(ctx, error)
+        );
+    };
+    let name: String = exception.get("name").unwrap_or_default();
+    let message = exception.message().unwrap_or_default();
+    let (line, column) = exception
+        .stack()
+        .as_deref()
+        .and_then(source_location)
+        .map_or((UNKNOWN_POSITION, UNKNOWN_POSITION), |(line, column)| {
+            (line.saturating_sub(line_offset), column)
+        });
+    format!("{line}\n{column}\n{name}: {message}")
+}
+
+/// Compiles `source` without running it: a module, or an async function body as [`run`] wraps it.
+fn compile(source: Option<&str>, module: bool) -> i32 {
+    let Some(source) = source else {
+        return fail(NOT_UTF8);
+    };
+    with_guest(|guest| {
+        guest.context.with(|ctx| {
+            let (compiled, line_offset) = if module {
+                let declared = Module::declare(ctx.clone(), SOURCE_NAME.to_bytes(), source);
+                (declared.map(drop), MODULE_LINE_OFFSET)
+            } else {
+                let compiled = abi::compile_script(&ctx, &wrap_body(source), SOURCE_NAME);
+                (
+                    compiled.then_some(()).ok_or(Error::Exception),
+                    BODY_LINE_OFFSET,
+                )
+            };
+            match compiled {
+                Ok(()) => STATUS_OK,
+                Err(Error::Exception) => {
+                    set_output(&syntax_error(&ctx, line_offset));
+                    STATUS_REJECTED
+                }
+                Err(error) => fail(&error.to_string()),
+            }
+        })
     })
 }
 

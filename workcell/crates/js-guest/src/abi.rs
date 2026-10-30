@@ -1,4 +1,9 @@
+use std::ffi::CStr;
+
 use rquickjs::{Ctx, Value, qjs};
+
+const COMPILE_SCRIPT: u32 =
+    qjs::JS_EVAL_TYPE_GLOBAL | qjs::JS_EVAL_FLAG_STRICT | qjs::JS_EVAL_FLAG_COMPILE_ONLY;
 
 #[link(wasm_import_module = "caudra")]
 unsafe extern "C" {
@@ -41,6 +46,34 @@ pub(crate) fn set_uncatchable(ctx: &Ctx<'_>, value: &Value<'_>) {
     // SAFETY: `ctx` is a live context and `value` belongs to it; QuickJS only flips a flag on the
     // error object and takes no ownership.
     unsafe { qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), value.as_raw()) };
+}
+
+/// Compiles `source` as strict global code without running it. On `false` the syntax error is the
+/// pending exception of `ctx`.
+pub(crate) fn compile_script(ctx: &Ctx<'_>, source: &str, name: &CStr) -> bool {
+    let mut input = Vec::with_capacity(source.len() + 1);
+    input.extend_from_slice(source.as_bytes());
+    input.push(0);
+    let raw = ctx.as_raw().as_ptr();
+    // SAFETY: `raw` is the live context `ctx` holds, `input` is NUL-terminated after `source.len()`
+    // bytes as JS_Eval requires, and both strings outlive the call.
+    let compiled = unsafe {
+        qjs::JS_Eval(
+            raw,
+            input.as_ptr().cast(),
+            source.len() as qjs::size_t,
+            name.as_ptr(),
+            COMPILE_SCRIPT as i32,
+        )
+    };
+    // SAFETY: `compiled` is a value JS_Eval just returned; reading its tag touches no memory.
+    if unsafe { qjs::JS_IsException(compiled) } {
+        return false;
+    }
+    // SAFETY: a compile-only global eval returns function bytecode that the caller owns and frees
+    // once; it is never used afterwards.
+    unsafe { qjs::JS_FreeValue(raw, compiled) };
+    true
 }
 
 /// # Safety
@@ -103,6 +136,16 @@ pub unsafe extern "C" fn guest_settle(call_id: u32, ok: u32, ptr: *const u8, len
     // SAFETY: the host wrote the payload into this buffer and keeps it until the call returns.
     let payload = unsafe { text(ptr, len) };
     crate::settle(call_id, ok != 0, payload)
+}
+
+/// # Safety
+/// `ptr..ptr+len` is the source the host wrote into a `guest_alloc` buffer: a module when
+/// `module != 0`, otherwise an async function body.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn guest_compile(ptr: *const u8, len: usize, module: u32) -> i32 {
+    // SAFETY: the host wrote the source into this buffer and keeps it until the call returns.
+    let source = unsafe { text(ptr, len) };
+    crate::compile(source, module != 0)
 }
 
 #[unsafe(no_mangle)]

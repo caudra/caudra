@@ -11281,6 +11281,8 @@ dependencies = [
  "smol",
  "test-case",
  "thiserror 2.0.21",
+ "tree-sitter",
+ "tree-sitter-typescript",
  "wasmtime",
  "workspace-hack",
 ]

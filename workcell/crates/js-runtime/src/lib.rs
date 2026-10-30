@@ -5,20 +5,26 @@
 //! (interrupt polls, guest wall time, linear memory, host calls) end a run uncatchably.
 
 mod checker;
+mod delivery;
 mod engine;
 mod fingerprint;
+mod header;
 mod host;
 mod run;
+mod syntax;
 #[cfg(test)]
 mod tests;
 
 use std::time::Duration;
 
 pub use checker::{Category, Checked, Checker, Diagnostic, Location};
+pub use delivery::{Delivery, Divergence};
 pub use engine::{Runtime, warm};
 pub use fingerprint::Fingerprint;
+pub use header::{HeaderError, ScalarKind, parse_header};
 pub use host::{Stop, StopHandle, SyncHost};
 pub use run::{Image, Run};
+pub use syntax::{SourceKind, SyntaxError};
 
 const DEFAULT_POLLS: u64 = 100_000;
 const DEFAULT_WALL_TIME: Duration = Duration::from_secs(30);
@@ -62,6 +68,14 @@ pub enum Error {
     Checker(String),
     #[error("could not start the type checker thread: {0}")]
     CheckerThread(std::io::Error),
+    #[error("the script does not compile: {0}")]
+    Syntax(SyntaxError),
+    #[error("the syntax check was stopped: {0:?}")]
+    SyntaxCheckStopped(Termination),
+    #[error("the replay diverged from its recording: {0}")]
+    Divergence(Divergence),
+    #[error("recorded delivery {index} has seq {seq}; seqs must run densely from 0")]
+    InvalidRecording { index: usize, seq: u32 },
 }
 
 /// What a check is doing, for a live status line.

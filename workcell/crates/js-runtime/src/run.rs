@@ -3,9 +3,11 @@ use std::time::{Duration, Instant};
 
 use wasmtime::{Memory, ResourceLimiter, Store, Trap, TypedFunc, UpdateDeadline};
 
+use crate::delivery::{Deliveries, Delivery, Divergence};
 use crate::engine::Runtime;
 use crate::fingerprint::{Fingerprint, sha256_hex};
 use crate::host::{HostConfig, HostState, Stop, StopHandle, SyncHost};
+use crate::syntax::{SourceKind, SyntaxError};
 use crate::{CallId, Error, Limits, Progress, RunOptions, State, Termination};
 
 const STATUS_OK: i32 = 0;
@@ -22,6 +24,7 @@ const MEMORY_EXPORT: &str = "memory";
 const PREPARE_SEED: u64 = 0;
 const PREPARE_CLOCK_MICROS: u64 = 0;
 const PREPARE_HOST_CALLS: u32 = 0;
+const COMPILE_POLLS: u64 = 0;
 
 struct Exports {
     alloc: TypedFunc<u32, u32>,
@@ -29,6 +32,7 @@ struct Exports {
     init: TypedFunc<(u32, u32, u32), i32>,
     run: TypedFunc<(u32, u32), i32>,
     settle: TypedFunc<(u32, u32, u32, u32), i32>,
+    compile: TypedFunc<(u32, u32, u32), i32>,
     drain: TypedFunc<(), i32>,
     state: TypedFunc<(), i32>,
     output_ptr: TypedFunc<(), u32>,
@@ -84,7 +88,8 @@ impl Guest {
             func("guest_run")?,
             func("guest_settle")?,
         );
-        let (drain, state, output_ptr, output_len, pending_calls) = (
+        let (compile, drain, state, output_ptr, output_len, pending_calls) = (
+            func("guest_compile")?,
             func("guest_drain")?,
             func("guest_state")?,
             func("guest_output_ptr")?,
@@ -98,6 +103,7 @@ impl Guest {
             init: init.typed(&store).map_err(typed)?,
             run: run.typed(&store).map_err(typed)?,
             settle: settle.typed(&store).map_err(typed)?,
+            compile: compile.typed(&store).map_err(typed)?,
             drain: drain.typed(&store).map_err(typed)?,
             state: state.typed(&store).map_err(typed)?,
             output_ptr: output_ptr.typed(&store).map_err(typed)?,
@@ -207,14 +213,9 @@ impl Image {
             seed: PREPARE_SEED,
             clock_micros: PREPARE_CLOCK_MICROS,
         };
-        let refuse = |name: &str, _: &str| -> Result<String, Stop> {
-            Err(Stop {
-                reason: format!("the prelude called {name} while initializing"),
-            })
-        };
         let mut guest = Guest::instantiate(
             runtime,
-            HostState::new(config, Box::new(refuse)),
+            HostState::new(config, Box::new(refuse_sync)),
             limits.wall_time,
         )?;
         let stack_bytes = u32::try_from(limits.stack_bytes)
@@ -265,13 +266,59 @@ impl Image {
         options: RunOptions,
         sync: impl SyncHost + 'static,
     ) -> Result<Run, Error> {
+        self.run(options, Box::new(sync), Deliveries::default())
+    }
+
+    /// Like [`Image::instantiate`], but the run applies settlements in the order `recorded` gives
+    /// (as [`Run::deliveries`] logged it), holding early ones until their turn. Once the recording
+    /// is exhausted, held and later settlements apply in arrival order, as in a live run.
+    pub fn replay(
+        &self,
+        options: RunOptions,
+        sync: impl SyncHost + 'static,
+        recorded: Vec<Delivery>,
+    ) -> Result<Run, Error> {
+        self.run(options, Box::new(sync), Deliveries::replay(recorded)?)
+    }
+
+    /// Compiles `source` in a fresh instance without running it, so no host import is called.
+    /// An early error comes back as [`Error::Syntax`].
+    pub fn check_syntax(&self, source: &str, kind: SourceKind) -> Result<(), Error> {
         let limits = &self.fingerprint.limits;
-        if self.memory.len() > limits.memory_bytes {
-            return Err(Error::SnapshotTooLarge {
-                snapshot: self.memory.len(),
-                limit: limits.memory_bytes,
-            });
+        let config = HostConfig {
+            memory_bytes: limits.memory_bytes,
+            poll_budget: COMPILE_POLLS,
+            host_call_cap: PREPARE_HOST_CALLS,
+            seed: PREPARE_SEED,
+            clock_micros: PREPARE_CLOCK_MICROS,
+        };
+        let mut guest = self.restored(config, Box::new(refuse_sync))?;
+        let status = guest.call_with_text(source, |store, exports, ptr, len| {
+            exports.compile.call(store, (ptr, len, kind.guest_flag()))
+        })?;
+        match status {
+            Some(STATUS_OK) => Ok(()),
+            Some(STATUS_REJECTED) => Err(Error::Syntax(SyntaxError::from_guest(
+                &guest.output()?,
+                source,
+            ))),
+            Some(_) => Err(Error::Guest(guest.output()?)),
+            None => Err(guest
+                .store
+                .data()
+                .termination
+                .clone()
+                .map_or(Error::UnexplainedTermination, Error::SyntaxCheckStopped)),
         }
+    }
+
+    fn run(
+        &self,
+        options: RunOptions,
+        sync: Box<dyn SyncHost>,
+        deliveries: Deliveries,
+    ) -> Result<Run, Error> {
+        let limits = &self.fingerprint.limits;
         let config = HostConfig {
             memory_bytes: limits.memory_bytes,
             poll_budget: limits.polls,
@@ -279,23 +326,42 @@ impl Image {
             seed: options.seed,
             clock_micros: options.start_unix_ms.saturating_mul(MICROS_PER_MILLI),
         };
+        Ok(Run {
+            guest: self.restored(config, sync)?,
+            started: false,
+            deliveries,
+        })
+    }
+
+    fn restored(&self, config: HostConfig, sync: Box<dyn SyncHost>) -> Result<Guest, Error> {
+        let limits = &self.fingerprint.limits;
+        if self.memory.len() > limits.memory_bytes {
+            return Err(Error::SnapshotTooLarge {
+                snapshot: self.memory.len(),
+                limit: limits.memory_bytes,
+            });
+        }
         let mut guest = Guest::instantiate(
             &self.runtime,
-            HostState::new(config, Box::new(sync)),
+            HostState::new(config, sync),
             limits.wall_time,
         )?;
         guest.restore(&self.memory)?;
-        Ok(Run {
-            guest,
-            started: false,
-        })
+        Ok(guest)
     }
+}
+
+fn refuse_sync(name: &str, _: &str) -> Result<String, Stop> {
+    Err(Stop {
+        reason: format!("{name} was called outside a running script"),
+    })
 }
 
 /// One script run. Drop it to abandon the run; a terminated run accepts no more settlements.
 pub struct Run {
     guest: Guest,
     started: bool,
+    deliveries: Deliveries,
 }
 
 impl Run {
@@ -311,11 +377,14 @@ impl Run {
             .call_with_text(source, |store, exports, ptr, len| {
                 exports.run.call(store, (ptr, len))
             })?;
-        self.step(status)
+        let progress = self.step(status)?;
+        self.check_next_delivery()?;
+        Ok(progress)
     }
 
     /// Settles host call `id` with its JSON result (`Ok`) or an error message (`Err`), then runs
-    /// the script until it waits again.
+    /// the script until it waits again. A replayed run holds a settlement until the recording
+    /// reaches it, then applies every held settlement that has become due.
     pub fn settle(&mut self, id: CallId, outcome: Result<&str, &str>) -> Result<Progress, Error> {
         if self.guest.ended || !self.started {
             return Err(Error::Ended);
@@ -323,6 +392,40 @@ impl Run {
         if !self.guest.store.data_mut().outstanding.remove(&id.0) {
             return Err(Error::UnknownCall(id.0));
         }
+        let consistent = self.deliveries.check_outcome(id, outcome.is_ok());
+        self.diverged(consistent)?;
+        let mut calls = Vec::new();
+        let mut state = None;
+        if self.deliveries.is_due(id) {
+            let progress = self.deliver(id, outcome)?;
+            calls.extend(progress.calls);
+            state = Some(progress.state);
+        } else {
+            self.deliveries.hold(id, outcome);
+        }
+        while !self.guest.ended
+            && let Some((call, outcome)) = self.deliveries.take_due()
+        {
+            let outcome = outcome.as_ref().map(String::as_str).map_err(String::as_str);
+            let progress = self.deliver(call, outcome)?;
+            calls.extend(progress.calls);
+            state = Some(progress.state);
+        }
+        let state = match state {
+            Some(state) => state,
+            None => self.step(Some(STATUS_OK))?.state,
+        };
+        self.check_next_delivery()?;
+        Ok(Progress { calls, state })
+    }
+
+    /// Settlements in the order the run applied them, with dense seqs from 0. Pass them to
+    /// [`Image::replay`] to apply settlements in the same order again.
+    pub fn deliveries(&self) -> &[Delivery] {
+        self.deliveries.applied()
+    }
+
+    fn deliver(&mut self, id: CallId, outcome: Result<&str, &str>) -> Result<Progress, Error> {
         let (ok, payload) = match outcome {
             Ok(json) => (SETTLE_FULFILLED, json),
             Err(message) => (SETTLE_REJECTED, message),
@@ -332,7 +435,27 @@ impl Run {
             .call_with_text(payload, |store, exports, ptr, len| {
                 exports.settle.call(store, (id.0, ok, ptr, len))
             })?;
+        self.deliveries.record(id, outcome.is_ok());
         self.step(status)
+    }
+
+    fn check_next_delivery(&mut self) -> Result<(), Error> {
+        if self.guest.ended {
+            return Ok(());
+        }
+        let outstanding = &self.guest.store.data().outstanding;
+        let available = self
+            .deliveries
+            .check_next(|call| outstanding.contains(&call.0));
+        self.diverged(available)
+    }
+
+    /// A diverged run is discarded: it accepts no more settlements.
+    fn diverged(&mut self, check: Result<(), Divergence>) -> Result<(), Error> {
+        check.map_err(|divergence| {
+            self.guest.ended = true;
+            Error::Divergence(divergence)
+        })
     }
 
     /// Moves the virtual clock that `Date` reads forward.

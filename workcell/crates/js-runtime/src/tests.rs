@@ -10,6 +10,9 @@ use crate::{
     SyncHost, Termination, warm,
 };
 
+mod delivery;
+mod syntax;
+
 const PRELUDE: &str = include_str!("test_prelude.js");
 const START_UNIX_MS: u64 = 1_767_225_600_000;
 const START_ISO: &str = "2026-01-01T00:00:00.000Z";
