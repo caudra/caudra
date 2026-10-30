@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_lock::Mutex as AsyncMutex;
 use caudra_config::CODE_TOOL_NAME;
-use caudra_providers::Model;
+use caudra_providers::{ImageSource, Model};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use thiserror::Error;
@@ -16,7 +16,9 @@ use thiserror::Error;
 use super::budget::{Overrun, RunBudget, Spend};
 use super::{Agent, AgentParams, AgentRunParams, History};
 use crate::cancel::CancelTrigger;
+use crate::commits::CommitRef;
 use crate::context::RequestPrefix;
+use crate::mentions::Mention;
 use crate::tools::{
     AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME,
     FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME,
@@ -66,6 +68,25 @@ things up, but you cannot change files or any other state.\n\
 const ASIDE_BUDGET: RunBudget =
     RunBudget::counting_host_calls(MAX_ASIDE_TOOL_CALLS, MAX_ASIDE_TOKENS);
 
+/// What a side question asks: its text, and what the composer attached to
+/// it, sent as the conversation's own prompts send them.
+#[derive(Clone, Debug, Default)]
+pub struct AsideQuestion {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub mentions: Vec<Mention>,
+    pub commits: Vec<CommitRef>,
+}
+
+impl AsideQuestion {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AsideError {
     #[error(transparent)]
@@ -98,7 +119,7 @@ pub async fn run_aside(
     root: String,
     prefix: &RequestPrefix,
     history: &mut History,
-    question: String,
+    question: AsideQuestion,
 ) -> Result<DoneReason, AsideError> {
     let (agent_tx, agent_rx) = flume::unbounded();
     let (stop, cancel) = ctx.cancel.child();
@@ -134,12 +155,12 @@ pub async fn run_aside(
     .with_auto_compact(false)
     .with_user_response_rx(Arc::new(AsyncMutex::new(unanswered)));
     let input = AgentInput {
-        message: question,
+        message: question.text,
         mode: AgentMode::ReadOnly,
         plan: None,
-        images: Vec::new(),
-        mentions: Vec::new(),
-        commits: Vec::new(),
+        images: question.images,
+        mentions: question.mentions,
+        commits: question.commits,
         preamble: Vec::new(),
         thinking: prefix.opts.thinking.clone(),
         fast: prefix.opts.fast,
@@ -222,14 +243,15 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::{HashSet, VecDeque};
     use std::path::PathBuf;
+    use std::slice;
     use std::sync::Mutex;
 
     use caudra_config::decisions::DecisionsConfig;
     use caudra_config::{AgentConfig, DefaultEffect, FeatureFlags, PermissionsConfig};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
-        CacheKey, ContentBlock, Message, ModelInfo, ProviderEvent, RequestOptions, Role,
-        StopReason, StreamResponse, TokenUsage,
+        CacheKey, ContentBlock, ImageMediaType, Message, ModelInfo, ProviderEvent, RequestOptions,
+        Role, StopReason, StreamResponse, TokenUsage,
     };
     use caudra_storage::StateDir;
     use serde_json::{Map, Value, json};
@@ -300,6 +322,7 @@ mod tests {
     const DECISION_MODEL: &str = "decider-1";
     const DECISION_TOKENS: u32 = 12;
     const ONE_TURN: u32 = 1;
+    const IMAGE_DATA: &str = "aGVsbG8=";
     const MOCKS: &[(&str, ToolEffect, bool)] = &[
         (FILE_READ_TOOL_NAME, ToolEffect::ReadOnly, false),
         (EXECUTION_ENVIRONMENT_TOOL_NAME, ToolEffect::Mutating, false),
@@ -534,13 +557,15 @@ mod tests {
         }
 
         fn ask(&self, history: &mut History, question: &str) -> Result<DoneReason, AsideError> {
-            let asked = run_aside(
-                &self.ctx,
-                ROOT.to_owned(),
-                &self.prefix,
-                history,
-                question.to_owned(),
-            );
+            self.ask_with(history, AsideQuestion::text(question))
+        }
+
+        fn ask_with(
+            &self,
+            history: &mut History,
+            question: AsideQuestion,
+        ) -> Result<DoneReason, AsideError> {
+            let asked = run_aside(&self.ctx, ROOT.to_owned(), &self.prefix, history, question);
             assert_send(&asked);
             smol::block_on(asked)
         }
@@ -713,6 +738,45 @@ mod tests {
             .count();
         assert_eq!(reminders, 1);
         assert_eq!(texts(history.as_slice()).last().unwrap(), ANSWER);
+    }
+
+    #[test]
+    fn what_the_composer_attached_goes_out_with_the_question() {
+        let fixture = Fixture::new(vec![answer()], PermissionMode::Ask);
+        let mut history = forked();
+        let question = AsideQuestion {
+            images: vec![ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA))],
+            mentions: vec![Mention::new(format!("{PROJECT}/{PROJECT_FILE}"), None)],
+            ..AsideQuestion::text(QUESTION)
+        };
+        fixture.ask_with(&mut history, question).unwrap();
+
+        let requests = fixture.requests.lock().unwrap();
+        let [request] = requests.as_slice() else {
+            panic!("one request");
+        };
+        let asked = request
+            .messages
+            .iter()
+            .find(|message| {
+                texts(slice::from_ref(message))
+                    .iter()
+                    .any(|text| text == QUESTION)
+            })
+            .expect("the question went out");
+        assert!(
+            asked
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. })),
+            "{asked:?}"
+        );
+        let sent = texts(&request.messages);
+        assert!(
+            sent.iter()
+                .any(|text| text.contains(PROJECT_FILE) && text.contains(RAN)),
+            "{sent:?}"
+        );
     }
 
     #[test_case(FILE_READ_TOOL_NAME, json!({}), RAN ; "file_read")]

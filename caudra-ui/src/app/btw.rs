@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudra_agent::agent::aside::run_aside;
+use caudra_agent::agent::aside::{AsideQuestion, run_aside};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
 use caudra_agent::{
@@ -235,7 +235,7 @@ pub(crate) struct BtwThread {
     /// The questions answered over the current base, with the answer each
     /// ended on: what a rebase quotes once their tool turns are dropped.
     answered: Vec<(String, String)>,
-    pending: Option<String>,
+    pending: Option<AsideQuestion>,
     clarification_context: Option<String>,
     /// The transcript already says the conversation moved on past it.
     moved_on: bool,
@@ -305,19 +305,17 @@ impl BtwThread {
 
     /// A question that never settled is replaced rather than kept: the run
     /// that carried it failed, so the model never answered it.
-    fn ask(&mut self, question: String) {
+    fn ask(&mut self, question: AsideQuestion) {
         self.pending = Some(question);
     }
 
-    fn ask_clarification(&mut self, question: String, context: String) {
+    fn ask_clarification(&mut self, mut question: AsideQuestion, context: String) {
         let changed = self.clarification_context.as_ref() != Some(&context)
             || self.pending.is_some()
             || self.answered.is_empty();
-        let question = if changed {
-            format!("{CLARIFICATION_REMINDER}\n\n{context}\n\n{question}")
-        } else {
-            question
-        };
+        if changed {
+            question.text = format!("{CLARIFICATION_REMINDER}\n\n{context}\n\n{}", question.text);
+        }
         self.clarification_context = Some(context);
         self.ask(question);
     }
@@ -326,10 +324,22 @@ impl BtwThread {
     /// earlier exchanges ride the first question only: a later copy would
     /// say nothing new and move the cache boundary for every follow-up.
     fn question(&self) -> String {
-        let question = self.pending.clone().unwrap_or_default();
+        let question = self
+            .pending
+            .as_ref()
+            .map_or_else(String::new, |pending| pending.text.clone());
         match self.digest().filter(|_| self.answered.is_empty()) {
             Some(digest) => format!("{digest}{ROUND_SEPARATOR}{question}"),
             None => question,
+        }
+    }
+
+    /// The pending question as it goes out: [`Self::question`]'s text with
+    /// what the composer attached to it.
+    fn asked(&self) -> AsideQuestion {
+        AsideQuestion {
+            text: self.question(),
+            ..self.pending.clone().unwrap_or_default()
         }
     }
 
@@ -342,7 +352,7 @@ impl BtwThread {
         };
         match answered {
             Some(messages) => {
-                self.answered.push((question, final_answer(&messages)));
+                self.answered.push((question.text, final_answer(&messages)));
                 self.messages = messages;
             }
             None => self.clarification_context = None,
@@ -361,7 +371,7 @@ impl BtwThread {
 
     #[cfg(test)]
     pub(super) fn pending(&self) -> Option<&str> {
-        self.pending.as_deref()
+        self.pending.as_ref().map(|pending| pending.text.as_str())
     }
 
     #[cfg(test)]
@@ -656,7 +666,7 @@ async fn ask_aside(
     store: MediaStore,
     events: EventSender,
     cancel: CancelToken,
-    question: String,
+    question: AsideQuestion,
 ) -> AsideReply {
     caudra_agent::load_stored_media(&mut messages, &store).await;
     let mut history = History::new(messages);
@@ -1257,7 +1267,7 @@ impl App {
             }
             return false;
         }
-        thread.ask(question);
+        thread.ask(AsideQuestion::text(question));
         self.stream_btw_answer(header);
         true
     }
@@ -1287,8 +1297,8 @@ impl App {
             return;
         };
         match context {
-            Some(context) => thread.ask_clarification(question, context),
-            None => thread.ask(question),
+            Some(context) => thread.ask_clarification(AsideQuestion::text(question), context),
+            None => thread.ask(AsideQuestion::text(question)),
         }
         self.stream_btw_answer(header);
     }
@@ -1330,7 +1340,7 @@ impl App {
             store,
             EventSender::new(btw.sender.clone(), btw.runs),
             cancel,
-            thread.question(),
+            thread.asked(),
         );
         smol::spawn(async move {
             let _ = reply_tx.send(asked.await);
@@ -1743,7 +1753,7 @@ mod tests {
     #[test_case(true ; "different_question")]
     fn clarification_context_follows_focus_without_repeating_unchanged_questions(changed: bool) {
         let mut thread = thread();
-        thread.ask_clarification(Q.into(), CLARIFY_STORAGE.into());
+        thread.ask_clarification(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
         let initial = thread.question();
         assert!(initial.contains(CLARIFICATION_REMINDER));
         assert!(initial.contains(CLARIFY_STORAGE));
@@ -1755,7 +1765,7 @@ mod tests {
         } else {
             CLARIFY_STORAGE
         };
-        thread.ask_clarification(FOLLOW_UP.into(), context.into());
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), context.into());
         let follow_up = thread.question();
         if changed {
             assert!(follow_up.contains(CLARIFY_DEPLOYMENT));
@@ -1768,13 +1778,13 @@ mod tests {
     #[test_case(true ; "failed")]
     fn clarification_retry_keeps_context_that_never_settled(failed: bool) {
         let mut thread = thread();
-        thread.ask_clarification(Q.into(), CLARIFY_STORAGE.into());
+        thread.ask_clarification(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
         settle_answered(&mut thread);
-        thread.ask_clarification(FOLLOW_UP.into(), CLARIFY_DEPLOYMENT.into());
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_DEPLOYMENT.into());
         if failed {
             thread.settle(None);
         }
-        thread.ask_clarification(FOLLOW_UP.into(), CLARIFY_DEPLOYMENT.into());
+        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_DEPLOYMENT.into());
         assert!(thread.question().contains(CLARIFY_DEPLOYMENT));
         assert_eq!(thread.exchange_count(), 1);
     }
@@ -1784,10 +1794,10 @@ mod tests {
     #[test]
     fn an_answer_files_the_whole_run_and_the_follow_up_extends_it() {
         let mut thread = thread();
-        thread.ask(Q.into());
+        thread.ask(AsideQuestion::text(Q));
         let run = answered(&thread, Q);
         thread.settle(Some(run.clone()));
-        thread.ask(FOLLOW_UP.into());
+        thread.ask(AsideQuestion::text(FOLLOW_UP));
 
         assert_eq!(
             serde_json::to_value(thread.messages()).unwrap(),
@@ -1800,7 +1810,7 @@ mod tests {
     #[test]
     fn an_unanswered_question_leaves_the_thread() {
         let mut thread = thread();
-        thread.ask(Q.into());
+        thread.ask(AsideQuestion::text(Q));
         thread.settle(None);
         assert_eq!(thread.exchange_count(), 0);
         assert!(thread.pending().is_none());
@@ -1810,8 +1820,8 @@ mod tests {
     #[test]
     fn a_question_asked_over_a_failed_one_replaces_it() {
         let mut thread = thread();
-        thread.ask(Q.into());
-        thread.ask(FOLLOW_UP.into());
+        thread.ask(AsideQuestion::text(Q));
+        thread.ask(AsideQuestion::text(FOLLOW_UP));
         assert_eq!(thread.pending(), Some(FOLLOW_UP));
         assert_eq!(thread.question(), FOLLOW_UP);
     }
@@ -1819,7 +1829,7 @@ mod tests {
     fn rebased(exchanges: usize) -> BtwThread {
         let mut thread = thread();
         for _ in 0..exchanges {
-            thread.ask(Q.into());
+            thread.ask(AsideQuestion::text(Q));
             settle_answered(&mut thread);
         }
         thread.rebase(
@@ -1831,7 +1841,7 @@ mod tests {
             },
             fork(None),
         );
-        thread.ask(FOLLOW_UP.into());
+        thread.ask(AsideQuestion::text(FOLLOW_UP));
         thread
     }
 
@@ -1855,7 +1865,7 @@ mod tests {
     fn the_quote_rides_only_the_first_question_after_a_rebase() {
         let mut thread = rebased(1);
         settle_answered(&mut thread);
-        thread.ask(Q.into());
+        thread.ask(AsideQuestion::text(Q));
         assert_eq!(thread.question(), Q);
         assert_eq!(thread.quoted_count(), 1);
     }
@@ -1957,7 +1967,7 @@ mod tests {
             store,
             EventSender::new(events, 0),
             cancel,
-            Q.into(),
+            AsideQuestion::text(Q),
         ));
 
         assert_eq!(done, Ok(DoneReason::EndTurn));
