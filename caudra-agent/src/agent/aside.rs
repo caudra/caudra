@@ -1088,9 +1088,12 @@ mod tests {
         })
     }
 
+    /// The relay stops the run, so the request after the call may already be
+    /// out when the cap lands, and may take an answer of its own.
     fn over_the_cap_calling() -> Fixture {
         let mut responses = calling(FILE_READ_TOOL_NAME, json!({}), 0);
         responses[0].usage.output = OVER_BUDGET;
+        responses.push(answer());
         Fixture::new(responses, PermissionMode::Ask)
     }
 
