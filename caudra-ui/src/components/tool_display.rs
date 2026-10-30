@@ -1151,6 +1151,12 @@ pub(super) fn returned_result<'a>(tool: &str, raw_input: Option<&'a Value>) -> O
     raw_input.filter(|input| names_tool(STRUCTURED_OUTPUT_TOOL, tool) && input.is_object())
 }
 
+/// A returned result's size as its tree draws it, the value the parent receives.
+pub(super) fn returned_result_size(result: &Value, scale: TokenScale) -> Option<String> {
+    let pretty = serde_json::to_string_pretty(result).ok()?;
+    ToolOutput::Plain(pretty.into()).annotation(scale)
+}
+
 fn bounded_title(line: &str) -> String {
     let mut title = escape_terminal_controls(line);
     if let Some((cut, _)) = title.char_indices().nth(REPORT_TITLE_MAX_CHARS) {
@@ -3169,11 +3175,19 @@ fn header_annotation(
     receipt_state: Option<&str>,
     open: bool,
     model: Option<&SubagentModel>,
+    scale: TokenScale,
 ) -> Option<String> {
     let tally = msg
         .progress
         .as_ref()
         .map(|progress| SubagentProgress::tally(progress.report.tools, progress.elapsed()));
+    let result = msg
+        .role
+        .tool_name()
+        .and_then(|tool| returned_result(tool, msg.tool_raw_input.as_deref()));
+    if let Some(result) = result {
+        return subagent_annotation(tally, model, returned_result_size(result, scale));
+    }
     let own = match msg.tool_output.as_deref() {
         Some(ToolOutput::Peers(output)) => Some(output.annotation()),
         Some(ToolOutput::Tasks(tasks)) => match (tasks.as_slice(), msg.annotation.as_deref()) {
@@ -3312,7 +3326,13 @@ pub fn build_tool_lines(
     b.stage = msg.tool_stage;
     b.apply_output_format(msg.tool_output.as_deref());
     let model = rctx.subagent_models.cards.get(call_id);
-    let mut report = header_annotation(msg, receipt_state, expansion.is_some(), model);
+    let mut report = header_annotation(
+        msg,
+        receipt_state,
+        expansion.is_some(),
+        model,
+        rctx.token_scale,
+    );
     if let Some(timeout) = header_timeout(tool_name, msg.tool_raw_input.as_deref()) {
         append_annotation(&mut report, &timeout_annotation(timeout));
     }
@@ -3427,29 +3447,26 @@ pub fn build_tool_lines(
         b.push_resolved_output(&resolved);
         return b.finish(None, None);
     }
-    // A returned result is the value the call was given, so the tree is the
-    // whole card. Its acknowledgement says nothing, but a rejection names what
-    // the schema refused.
+    // A returned result is the value the call was given, drawn as a tree under
+    // the tool's reply: an acknowledgement, or what the schema refused.
     if let Some(result) = returned_result(tool_name, msg.tool_raw_input.as_deref()) {
+        let resolved = resolve_output(
+            msg.tool_output.as_deref(),
+            body,
+            None,
+            msg.truncated_lines,
+            RenderLimits {
+                budget: usize::MAX,
+                scroll: None,
+                ..b.limits.clone()
+            },
+            false,
+        );
+        b.push_resolved_output(&resolved);
         let folds = b.limits.views.tree_folds(STANDALONE_CHILD);
         b.push_content(code_view::render_tree_content(result, &folds, &b.limits));
         if let Ok(text) = serde_json::to_string_pretty(result) {
             b.push_search_text(&text);
-        }
-        if status == ToolStatus::Error {
-            let resolved = resolve_output(
-                msg.tool_output.as_deref(),
-                body,
-                None,
-                msg.truncated_lines,
-                RenderLimits {
-                    budget: usize::MAX,
-                    scroll: None,
-                    ..b.limits.clone()
-                },
-                false,
-            );
-            b.push_resolved_output(&resolved);
         }
         return b.finish(None, None);
     }
@@ -4518,8 +4535,14 @@ mod tests {
     #[test_case(false; "normal")]
     #[test_case(true; "compact")]
     fn returned_results_draw_their_value_as_an_open_tree(compact: bool) {
+        let ack_size = ToolOutput::Plain(RESULT_ACK.into())
+            .annotation(TokenScale::UNIT)
+            .unwrap();
+        let result_size = returned_result_size(&result_input(), TokenScale::UNIT).unwrap();
+        let mut msg = result_msg(ToolStatus::Success);
+        msg.annotation = Some(ack_size.clone());
         let card = build_tool_lines(
-            &result_msg(ToolStatus::Success),
+            &msg,
             ToolStatus::Success,
             &RenderCtx {
                 compact,
@@ -4530,10 +4553,11 @@ mod tests {
         let header = line_text(&card.lines[0]);
         let text = lines_text(&card);
         assert!(header.contains(RESULT_FIELDS), "{header}");
+        assert!(header.contains(&result_size), "{header}");
+        assert!(!header.contains(&ack_size), "{header}");
         assert!(!header.contains('['), "{header}");
         assert!(text.contains(RESULT_SUMMARY), "{text}");
         assert!(text.contains(RESULT_FINDING), "{text}");
-        assert!(!text.contains(RESULT_ACK), "{text}");
         assert!(!text.contains(STRUCTURED_OUTPUT_TOOL), "{text}");
         assert!(card.search_text.contains(RESULT_FINDING));
         assert!(card.rows.contains(&Some(RowTarget::Node {
@@ -4543,17 +4567,18 @@ mod tests {
         })));
     }
 
-    #[test]
-    fn a_rejected_result_shows_the_schema_errors_under_its_tree() {
+    #[test_case(ToolStatus::Success, RESULT_ACK; "accepted")]
+    #[test_case(ToolStatus::Error, RESULT_REJECTED; "rejected")]
+    fn a_returned_result_shows_its_reply_above_its_tree(status: ToolStatus, reply: &str) {
         let text = lines_text(&build_tool_lines(
-            &result_msg(ToolStatus::Error),
-            ToolStatus::Error,
+            &result_msg(status),
+            status,
             &test_rctx(UNBROKEN),
             Some(exp(false)),
         ));
+        let reply = text.find(reply);
         let tree = text.find(RESULT_SUMMARY);
-        let errors = text.find(RESULT_REJECTED);
-        assert!(tree.is_some() && errors > tree, "{text}");
+        assert!(reply.is_some() && tree > reply, "{text}");
     }
 
     #[test]
