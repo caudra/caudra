@@ -364,6 +364,36 @@ version = 1
 # Type: boolean.
 # allow_http = false
 
+# [images.my-images]
+# One image endpoint, named my-images here. Its models show on the Images page
+# of `/model` as `my-images/MODEL`.
+
+# The API the endpoint speaks. `openai` covers any server with OpenAI's
+# `/images/generations` and `/images/edits`, such as Together, DeepInfra, Z.AI,
+# Alibaba Model Studio's compatible mode, LocalAI or stable-diffusion.cpp.
+# Type: string. Required.
+# wire = "openai"
+
+# API base URL, such as `https://api.together.xyz/v1`. HTTPS is required,
+# except for numeric loopback HTTP or with `allow_http`.
+# Type: string. Required.
+# base_url = "https://api.together.xyz/v1"
+
+# Environment variable holding the key when none is saved for this endpoint,
+# never the key itself. A keyless endpoint, such as a local server, leaves it
+# unset.
+# Type: string. Default: unset.
+# api_key_env = <string>
+
+# Opt-in for plain HTTP to a non-loopback host.
+# Type: boolean.
+# allow_http = false
+
+# Model ids the Images page of `/model` offers for this endpoint, its default
+# first.
+# Type: string[]. Default: unset.
+# models = <string[]>
+
 # [switching]
 # Lets Auto move a conversation to another provider's subscription when its own
 # provider's subscriptions run low. It applies only to a provider whose

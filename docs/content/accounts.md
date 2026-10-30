@@ -26,7 +26,7 @@ Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max
 
 `caudra auth status` lists every provider with its selection and strategy, then each account with its kind, its email or plan, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
 
-Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, and Workcell credentials stay where they are.
+Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, [image backend](/docs/providers/#image-endpoints), and Workcell credentials stay where they are.
 
 ### Keys from the environment
 

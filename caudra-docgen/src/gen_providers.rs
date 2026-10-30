@@ -2,11 +2,14 @@ use std::fmt::Write;
 
 use caudra_config::example;
 use caudra_config::files;
+use caudra_config::images::{IMAGE_BACKENDS, ImageCredential};
 use caudra_config::providers::{BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS};
 use caudra_providers::copilot_auth::ENTERPRISE_HOST_ENV;
 use caudra_providers::decision_pricing;
+use caudra_providers::images::ImagePricing;
 use caudra_providers::manifest::{ManifestRegistry, ProviderManifest};
 use caudra_providers::model::{ModelEntry, ModelPricing};
+use caudra_providers::model_data;
 use caudra_providers::provider::ProviderKind;
 use caudra_providers::{EFFORT_LEVELS, ModelMarker};
 use strum::IntoEnumIterator;
@@ -50,7 +53,9 @@ Caudra routes work through eleven jobs: **Chat**, **Plan**, **Subagent**, **Comp
 
 Press `Ctrl+F` on a model to mark it as a favorite, and again to unmark it. The list shows your favorites first, newest first, then the last 10 models you switched to under Recent. With favorites, `/model` opens on the current model's favorite row, or on the first favorite, instead of on the Chat job. Each model also stays in its provider's section, where a `★` marks a favorite and a `↺` a recent model. `/model next` or `Ctrl+X c` switches Chat to the favorite after the current model, and to the first favorite when the current model is not one. Favorites are saved globally, like bindings, and a favorite that `allowed_models` or `excluded_models` rules out is not shown. A task model name such as `sonnet` runs on the favorite it matches, and the main agent is told your favorites. See [Models and reasoning](/docs/commands/#models-and-reasoning).
 
-The last row of the Jobs section, **Decisions**, names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decisions model` opens that page directly, and `/decisions next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
+After the jobs, the **Decisions** row names the active decision endpoint, or `off`. Select it to switch endpoints, turn decisions off, or add an endpoint through `/login`. An endpoint whose table does not validate stays listed with its error. `/decisions model` opens that page directly, and `/decisions next` or `Ctrl+X d` switches to the next valid endpoint in name order. Decision endpoints never appear under Favorites or Recent.
+
+Below it, **Images** names the image model you picked, or `default`. Select it, or run `/model images`, to pick the model behind `image_generate`. See [Image endpoints](#image-endpoints).
 
 Bindings are saved globally in the `model.purposes` row of Caudra's SQLite state database and apply across sessions. Unbound jobs use these rules:
 
@@ -262,6 +267,9 @@ Env `<SLUG>_BASE_URL` still wins over both the plan and a `base_url` in this fil
     let account_fields = keys_table(&document, &[example::providers::ACCOUNTS]);
     let decision_fields = keys_table(&document, &[example::providers::DECISION_ENDPOINT]);
     let decision_prices = decision_prices_table();
+    let image_fields = keys_table(&document, &[example::providers::IMAGE_ENDPOINT]);
+    let image_backends = image_backends_table();
+    let image_prices = image_prices_table();
     let provider_order_fields = keys_table(&document, &[example::providers::PROVIDER_ORDER]);
     let builtin_ignored = join_and(&BUILTIN_IGNORED_FIELDS.map(|name| format!("`{name}`")));
     let builtin_model = join_and(&BUILTIN_MODEL_FIELDS.map(|name| format!("`{name}`")));
@@ -468,6 +476,38 @@ Switch the active endpoint with the **Decisions** row of `/model`, `/decisions m
 Each decision call that reaches an endpoint counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `decision` purpose, priced from the table below by the model id the endpoint answered with, then by the configured `model`. Prices are per 1M tokens, and a prompt past a threshold bills in full at that row's long rates. Answers Caudra reuses from its own cache cost nothing. A model outside the table, such as a local `decision-1`, adds its tokens without a cost, and Caudra counts it as an unpriced turn.
 
 {decision_prices}
+### Image endpoints
+
+`image_generate`, which the model calls as `image.generate()` in [`code`](/docs/code/#image-generation), draws with one image model at a time. Image models are separate from chat models and jobs, and each is named `<backend>/<model>`, such as `bfl/flux-2-pro`. Caudra knows these backends without configuration:
+
+{image_backends}
+A backend that signs in with a chat provider's API key also takes a key of its own. `caudra auth login --image <backend>` saves one in `auth/images/<backend>.json` under the state directory, and that key wins over the provider's key. `caudra auth logout --image <backend>` deletes it. `caudra auth status` lists every image backend and whether it can sign in.
+
+The model comes from the Images page of `/model` (`/model images`), else from [`[images] model`](/docs/configuration/#images) in the global `caudra.toml`, else from the default model of the first backend in the table above that can sign in. The page lists every model of every backend with its price, signed-in backends first, and **Default** clears the pick. The pick is saved globally, and the next image call in every session uses it.
+
+An image endpoint of your own is an `[images.<name>]` table in this file. Its models show on the Images page as `<name>/<model>`:
+
+```toml
+[images.together]
+wire = "openai"
+base_url = "https://api.together.xyz/v1"
+api_key_env = "TOGETHER_API_KEY"
+models = ["black-forest-labs/FLUX.1-schnell"]
+
+[images.local]
+wire = "openai"
+base_url = "http://127.0.0.1:8080/v1"
+models = ["sd-turbo"]
+```
+
+{image_fields}
+A key saved with `caudra auth login --image <name>` wins over `api_key_env`. An endpoint with no `api_key_env` and no saved key sends no key, which suits a local server. Requests go through the [network proxy](/docs/cli/#network-proxies).
+
+#### Image prices
+
+The image card shows what each call cost: `$0.04` when the backend reported its charge, `≈$0.04` when Caudra priced it from the table below, `plan` when a subscription paid, and nothing for a model outside the table. Each call counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose, and toward the session's spend and run budgets. A call that the backend accepted counts, priced from the table, even when you cancel it before the image arrives. Prices are in US dollars and come from the signed model list, so they can change without a new Caudra release. A per-megapixel price charges the first megapixel of each image at one rate and each further megapixel, rounded up, at another.
+
+{image_prices}
 ### Plans
 
 {plans_body}"#
@@ -588,6 +628,100 @@ fn decision_prices_table() -> String {
         );
     }
     out
+}
+
+fn image_backends_table() -> String {
+    let mut out = String::from(
+        "| Backend | Service | Signs in with |\n|---------|---------|---------------|\n",
+    );
+    for preset in &IMAGE_BACKENDS {
+        let credential = match preset.credential {
+            ImageCredential::Subscription { provider } => {
+                format!("the `{provider}` subscription login")
+            }
+            ImageCredential::ProviderKey { provider } => {
+                format!("an API key of the `{provider}` provider")
+            }
+            ImageCredential::OwnKey { env } => {
+                format!("`caudra auth login --image {}`, or `{env}`", preset.name)
+            }
+        };
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {credential} |",
+            preset.name, preset.display_name
+        );
+    }
+    out
+}
+
+fn image_prices_table() -> String {
+    let mut out = String::from("| Model | Price | Notes |\n|-------|-------|-------|\n");
+    for entry in &model_data::current().image_models {
+        let _ = writeln!(
+            out,
+            "| `{}/{}` | {} | {} |",
+            entry.backend,
+            entry.id,
+            image_price(&entry.pricing),
+            entry.note.as_deref().unwrap_or_default()
+        );
+    }
+    out
+}
+
+/// Every rate of an image price, unlike the picker's one-line summary.
+fn image_price(pricing: &ImagePricing) -> String {
+    match pricing {
+        ImagePricing::PerImage {
+            image,
+            by_quality,
+            input_image,
+        } => {
+            let mut parts = vec![format!("{} per image", format_usd(*image))];
+            parts.extend(
+                by_quality
+                    .iter()
+                    .map(|(quality, usd)| format!("{} at `{quality}`", format_usd(*usd))),
+            );
+            if *input_image > 0.0 {
+                parts.push(format!("{} per reference image", format_usd(*input_image)));
+            }
+            parts.join(", ")
+        }
+        ImagePricing::PerMegapixel {
+            first,
+            extra,
+            input,
+        } => {
+            let mut parts = vec![
+                format!("{} for the first megapixel", format_usd(*first)),
+                format!("{} for each further one", format_usd(*extra)),
+            ];
+            if *input > 0.0 {
+                parts.push(format!("{} per reference megapixel", format_usd(*input)));
+            }
+            parts.join(", ")
+        }
+        ImagePricing::Tokens {
+            text_input,
+            image_input,
+            image_output,
+        } => format!(
+            "per 1M tokens: {} text input, {} image input, {} image output",
+            format_usd(*text_input),
+            format_usd(*image_input),
+            format_usd(*image_output)
+        ),
+        ImagePricing::Subscription => "the subscription plan".into(),
+        ImagePricing::Unknown => "unpriced".into(),
+    }
+}
+
+fn format_usd(usd: f64) -> String {
+    let rounded = format!("{usd:.3}");
+    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
+    format!("${trimmed}")
 }
 
 /// A per-million rate with two decimals, or three when the third is not zero.

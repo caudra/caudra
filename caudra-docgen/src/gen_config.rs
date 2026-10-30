@@ -11,6 +11,7 @@ use caudra_config::config_file::{CONFIG_FORMAT, CONFIG_VERSION};
 use caudra_config::decisions::{DecisionFeatures, DecisionThresholds, FeatureMode};
 use caudra_config::example::Entry;
 use caudra_config::files::{self, CONFIG_FILES, Scope};
+use caudra_config::images::ImagesConfig;
 use caudra_config::mcp::MCP_FORMAT;
 use caudra_config::migration::{ConfigFormat, Stamp, migrate};
 use caudra_config::models::ModelsConfig;
@@ -537,6 +538,20 @@ fn write_worktrees_section(out: &mut String) {
     .unwrap();
 }
 
+fn write_images_section(out: &mut String) {
+    write_section(out, "[images]", ImagesConfig::FIELDS);
+    writeln!(
+        out,
+        "`image_generate` runs on the model picked on the Images page of `/model`, else on `model`, \
+         else on the default model of the first backend you are signed in to. See \
+         [Image endpoints](/docs/providers/#image-endpoints) for the backends, their prices, and \
+         endpoints of your own.\n\n\
+         Global-only: a project `caudra.toml` that sets `[images]`, even an empty table, fails to \
+         load, because the model decides what image calls cost and whose key pays.\n"
+    )
+    .unwrap();
+}
+
 fn write_websearch_section(out: &mut String) {
     write_section(out, "[websearch]", WebsearchConfig::FIELDS);
     writeln!(
@@ -1002,7 +1017,7 @@ While the terminal UI runs, Caudra watches its config files, skill and command d
 
 | What changed | When it applies |
 |--------------|-----------------|
-| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
+| `caudra.toml` | [`[decisions]`](#decisions), [`[web]`](#web), [`[websearch]`](/docs/web-search/), `ui.show_decisions`, [`plugins.skill.pstack`](/docs/skills/#pstack), [`plugins.skill.mattpocock`](/docs/skills/#mattpocock), and [`plugins.skill.emil`](/docs/skills/#emil) at once, in every open session. `[agent]` and [`[images]`](#images) settings and [`[autopilot]`](/docs/autopilot/#budgets) limits from the next turn. Other tables after `/reload`. `[experimental]` after a restart. |
 | `permissions.toml` | Before the next tool call. |
 | `mcp.toml` | At once. New servers start, even when Caudra started with none. Removed and disabled servers stop, and changed servers restart. The other servers keep running. |
 | `providers.toml` | The next time Caudra reads it, such as when a model list opens. An edit to the active [decision endpoint](/docs/providers/#decision-endpoints) applies at once, and removing its table turns decisions off. |
@@ -1390,6 +1405,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_snapshots_section(&mut out);
     write_telemetry_section(&mut out);
     write_worktrees_section(&mut out);
+    write_images_section(&mut out);
     write_websearch_section(&mut out);
     write_decisions_section(&mut out);
     write_automations_section(&mut out);

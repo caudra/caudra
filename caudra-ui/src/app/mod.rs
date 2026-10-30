@@ -21,6 +21,7 @@ mod grab;
 #[cfg(test)]
 mod grammar_agreement;
 mod image_paste;
+mod images;
 mod learning;
 mod live_switch;
 mod memory;
@@ -80,8 +81,9 @@ use crate::components::changelog_modal::{
     self, ChangelogAction, ChangelogModal, View as ChangelogView,
 };
 use crate::components::command::words::{
-    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, LIST_ARG, LOG_ARG,
-    MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, POP_ARG, PROJECT_ARG, REFRESH_ARG, SUGGESTED_ARG,
+    ALL_ARG, CHAT_ARG, CLEAR_ARG, DISCOVER_ARG, DISMISS_ARG, GOAL_CLEAR_ALIASES, IMAGES_ARG,
+    LIST_ARG, LOG_ARG, MIGRATE_ARG, MODEL_ARG, MOVE_ARG, NEXT_ARG, POP_ARG, PROJECT_ARG,
+    REFRESH_ARG, SUGGESTED_ARG,
 };
 use crate::components::command::{
     CommandAction, CommandPalette, ParsedCommand, SEARCH_COMMAND, disabled_feature,
@@ -204,6 +206,7 @@ use caudra_lua::{
 };
 use caudra_providers::accounts::{AccountStatus, RoutedAccount};
 use caudra_providers::calibration;
+use caudra_providers::images::choices as image_choices;
 use caudra_providers::model_data::RefreshOutcome;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{adjust_model_for_inspection, seed_setup_thinking};
@@ -267,7 +270,7 @@ const SKILLS_USAGE: &str = "Usage: /skills";
 const DECISIONS_USAGE: &str = "Usage: /decisions [model|next]";
 const STASH_USAGE: &str = "Usage: /stash [pop|list]";
 const UPDATE_USAGE: &str = "Usage: /update [dismiss]";
-const MODEL_USAGE: &str = "Usage: /model [next|refresh]";
+const MODEL_USAGE: &str = "Usage: /model [next|refresh|images]";
 const SESSIONS_USAGE: &str = "Usage: /sessions [move|migrate [directory]]";
 const PERMISSIONS_USAGE: &str = "Usage: /permissions [discover]";
 const AUTH_EXPIRED_MSG: &str = "Authentication failed. Run `caudra auth login` in another terminal; Caudra will resume automatically, or press Enter to retry now.";
@@ -943,10 +946,21 @@ impl App {
             accounts_refresh: Arc::new(ArcSwapOption::empty()),
             usage_accounts: Vec::new(),
             prompt_profile_picker: PromptProfilePicker::new(Arc::clone(&prompt_profiles)),
-            model_picker: ModelPicker::new(available_models).with_decision_source({
-                let storage = storage.clone();
-                move || decision_choices(&ProvidersConfig::load(), &storage)
-            }),
+            model_picker: ModelPicker::new(available_models)
+                .with_decision_source({
+                    let storage = storage.clone();
+                    move || decision_choices(&ProvidersConfig::load(), &storage)
+                })
+                .with_image_source(
+                    {
+                        let storage = storage.clone();
+                        move || image_choices(&storage, &ProvidersConfig::load())
+                    },
+                    {
+                        let storage = storage.clone();
+                        move || images::picked_image_model(&storage)
+                    },
+                ),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             env_modal: EnvModal::new(),
@@ -3267,6 +3281,10 @@ impl App {
                 vec![]
             }
             ModelPickerAction::SelectDecision(name) => vec![Action::SetDecisionEndpoint(name)],
+            ModelPickerAction::SelectImage(spec) => {
+                self.select_image_model(spec);
+                vec![]
+            }
             ModelPickerAction::AddDecisionEndpoint => {
                 self.model_picker.close();
                 self.login_picker.open_decisions(self.storage.clone());
@@ -6650,6 +6668,7 @@ impl App {
                     self.refresh_model_list();
                     vec![]
                 }
+                (word, "") if word == IMAGES_ARG => self.open_image_model_picker(),
                 _ => self.flash_usage(MODEL_USAGE),
             },
             "/accounts" => {

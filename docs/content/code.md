@@ -234,7 +234,7 @@ Four built-in tools are not offered to the model on their own. The model calls t
 
 | Call | Runs the tool |
 |---|---|
-| `await image.generate(prompt, out, quality=None, size=None, images=None)` | `image_generate` |
+| `await image.generate(prompt, out, quality=None, size=None, images=None, aspect_ratio=None, seed=None)` | `image_generate` |
 | `await host.environment()` | `execution_environment` |
 | `await workflow.<action>(...)` | `workflow` |
 | `await automation.<action>(...)` | `automation` |
@@ -245,7 +245,9 @@ A direct call of one of these tools, on its own or inside `batch`, fails with th
 
 ### Image generation
 
-`image.generate()` needs a ChatGPT subscription login (`caudra auth login openai`) and bills against that plan. It saves one PNG per call and never overwrites a local file, so read the returned `path`. `help("image.generate")` lists the size rules and how to pass reference images.
+`image.generate()` draws with the image model picked on the Images page of `/model`. With no pick and no [`[images] model`](/docs/configuration/#images), it uses the first backend you are signed in to. [Image endpoints](/docs/providers/#image-endpoints) lists the backends, how each signs in, and their prices.
+
+Each call saves one PNG and never overwrites a local file, so read the returned `path`. The dict also holds `model`, the `<backend>/<model>` that drew the image, and `cost` in US dollars. `cost` is `None` when a subscription paid or the price is unknown. The card header shows both, and the cost counts toward [`/usage`](/docs/token-economy/#lifetime-spend) under the `image` purpose and toward run budgets. `help("image.generate")` lists the size rules, the quality levels, and how to pass reference images.
 
 ## pstack scripts
 

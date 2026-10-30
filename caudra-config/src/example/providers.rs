@@ -1,5 +1,6 @@
 use crate::decisions::DecisionEndpoint;
 use crate::files;
+use crate::images::ImageEndpoint;
 use crate::providers::{
     AccountDef, BUILTIN_IGNORED_FIELDS, BUILTIN_MODEL_FIELDS, GlobalSwitchingDef, ModelDef,
     ModelFields, OverrideFields, PROVIDERS_VERSION, PURPOSE_FIELDS, ProviderDef, ProviderOverride,
@@ -16,6 +17,7 @@ pub const SWITCHING: &str = "my-provider.switching";
 pub const ACCOUNTS: &str = "my-provider.accounts";
 pub const UPSTREAM: &str = "aperture.overrides.llmserver";
 pub const DECISION_ENDPOINT: &str = "decisions.my-endpoint";
+pub const IMAGE_ENDPOINT: &str = "images.my-images";
 pub const PROVIDER_ORDER: &str = SWITCHING_KEY;
 const REWRITES: &str = "`caudra auth login` and `caudra auth logout` replace only the table they \
      change, and keep the rest of the file and its comments.";
@@ -38,6 +40,8 @@ const UPSTREAM_ABOUT: &str = "Aperture routes the models of upstream providers a
 const DECISION_ENDPOINT_ABOUT: &str = "One decision endpoint, named my-endpoint here. Configuring \
      it is the consent to send decision context to it, and `/decisions model` or `caudra decisions \
      use` makes it the active one.";
+const IMAGE_ENDPOINT_ABOUT: &str = "One image endpoint, named my-images here. Its models show on \
+     the Images page of `/model` as `my-images/MODEL`.";
 const PROVIDER_ORDER_ABOUT: &str = "Lets Auto move a conversation to another provider's \
      subscription when its own provider's subscriptions run low. It applies only to a provider \
      whose selection is Auto, and every move loses the prompt cache.";
@@ -82,6 +86,8 @@ pub fn document() -> Document {
                 DecisionEndpoint::FIELDS,
             )
             .about(DECISION_ENDPOINT_ABOUT),
+            Table::of(Header::Record(IMAGE_ENDPOINT.into()), ImageEndpoint::FIELDS)
+                .about(IMAGE_ENDPOINT_ABOUT),
             Table::of(
                 Header::Record(PROVIDER_ORDER.into()),
                 GlobalSwitchingDef::FIELDS,
@@ -113,11 +119,12 @@ mod tests {
     use serde::Serialize;
 
     use super::{
-        ACCOUNTS, DECISION_ENDPOINT, MODEL_DEFAULTS, MODELS, PROVIDER, PROVIDER_ORDER, PURPOSES,
-        SWITCHING, UPSTREAM, document,
+        ACCOUNTS, DECISION_ENDPOINT, IMAGE_ENDPOINT, MODEL_DEFAULTS, MODELS, PROVIDER,
+        PROVIDER_ORDER, PURPOSES, SWITCHING, UPSTREAM, document,
     };
     use crate::decisions::{DecisionEndpoint, DecisionEndpointDef, DecisionProtocol};
     use crate::example::Render;
+    use crate::images::{ImageEndpoint, ImageEndpointDef, ImageWire};
     use crate::providers::{
         AccountDef, GlobalSwitchingDef, ModelDef, ModelFields, ModelPurpose, OverrideFields,
         Protocol, ProviderDef, ProviderOverride, ProvidersConfig, PurposeModels, QuotaWindowName,
@@ -135,15 +142,19 @@ mod tests {
         toml::from_str(&document().render(render)).unwrap()
     }
 
-    /// Decision endpoints compare once resolved, since an unset `allow_http`
-    /// and a stated `false` are the same endpoint.
-    fn resolved(render: Render) -> (serde_json::Value, Vec<DecisionEndpoint>) {
+    /// Endpoints compare once resolved, since an unset `allow_http` and a
+    /// stated `false` are the same endpoint.
+    fn resolved(render: Render) -> (serde_json::Value, Vec<DecisionEndpoint>, Vec<ImageEndpoint>) {
         let mut config = parse(render);
-        let endpoints = mem::take(&mut config.decisions)
+        let decisions = mem::take(&mut config.decisions)
             .iter()
             .map(|(name, def)| def.resolve(name).unwrap())
             .collect();
-        (serde_json::to_value(config).unwrap(), endpoints)
+        let images = mem::take(&mut config.images)
+            .iter()
+            .map(|(name, def)| def.resolve(name).unwrap())
+            .collect();
+        (serde_json::to_value(config).unwrap(), decisions, images)
     }
 
     fn names(path: &str) -> BTreeSet<String> {
@@ -197,6 +208,7 @@ mod tests {
         let reference = parse(Render::Reference);
         assert!(reference.providers.is_empty());
         assert!(reference.decisions.is_empty());
+        assert!(reference.images.is_empty());
         assert!(reference.switching.is_none());
     }
 
@@ -254,6 +266,13 @@ mod tests {
             api_key_env: Some(TEXT.into()),
             allow_http: Some(true),
         };
+        let image_endpoint = ImageEndpointDef {
+            wire: ImageWire::Openai,
+            base_url: TEXT.into(),
+            api_key_env: Some(TEXT.into()),
+            allow_http: Some(true),
+            models: vec![TEXT.into()],
+        };
         let classes = ModelPurpose::CLASSES.map(|purpose| purpose.to_string());
         assert_eq!(names(PROVIDER), keys(provider));
         assert_eq!(names(PURPOSES), BTreeSet::from(classes));
@@ -263,6 +282,7 @@ mod tests {
         assert_eq!(names(ACCOUNTS), keys(account));
         assert_eq!(names(UPSTREAM), keys(upstream));
         assert_eq!(names(DECISION_ENDPOINT), keys(endpoint));
+        assert_eq!(names(IMAGE_ENDPOINT), keys(image_endpoint));
         assert_eq!(
             names(PROVIDER_ORDER),
             keys(GlobalSwitchingDef {

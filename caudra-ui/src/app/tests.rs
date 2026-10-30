@@ -3724,6 +3724,7 @@ fn activity_counts_admission_and_each_chat_response_not_done(deferred: bool) {
 #[test_case(LedgerPurpose::Autopilot; "autopilot")]
 #[test_case(LedgerPurpose::CacheWarm; "cache_warm")]
 #[test_case(LedgerPurpose::Learning; "learning")]
+#[test_case(LedgerPurpose::Image; "image")]
 fn activity_excludes_auxiliary_model_responses(purpose: LedgerPurpose) {
     let mut app = test_app();
     app.run_id = 1;

@@ -10025,6 +10025,7 @@ mod tests {
             Shown::SavedFile | Shown::MissingFile => ToolOutput::SavedImage {
                 path: path.display().to_string(),
                 text: SAVED_TEXT.into(),
+                generated: None,
             },
         };
         let msg = bash_msg(SAVED_TEXT, status, None, Some(output));
