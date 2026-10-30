@@ -25,7 +25,9 @@ const TYPESCRIPT_GZ: &[u8] = include_bytes!(env!("WORKCELL_TYPESCRIPT_JS_GZ"));
 const CHECKER_JS: &str = include_str!("checker.js");
 const LIB: &str = include_str!("lib.es2022.d.ts");
 /// Declaration snapshots kept in memory, least recently used evicted first. Each holds the whole
-/// checker heap.
+/// checker heap (70 MiB, as much as the TypeScript snapshot beside them). One agent's
+/// declarations stay the same across its runs, and a miss stalls only the checks against the
+/// missing set, so two cover an agent and its subagent without more memory.
 const MAX_PREPARED: usize = 2;
 /// tsc recurses deeply through QuickJS's native frames: 1 MiB overflows at about 100 nested
 /// array literals.
@@ -114,18 +116,16 @@ pub struct Checked {
 pub struct Checker {
     runtime: Runtime,
     digest: String,
-    cache: Mutex<Cache>,
+    typescript: Mutex<Option<Image>>,
+    /// Held only to find or add a slot, never while a snapshot is built.
+    prepared: Mutex<VecDeque<Prepared>>,
 }
 
-#[derive(Default)]
-struct Cache {
-    typescript: Option<Image>,
-    prepared: VecDeque<Prepared>,
-}
-
+/// One declarations snapshot. Its own lock is held while it is built, so checks against the
+/// same declarations wait for that build and checks against any other do not.
 struct Prepared {
     fingerprint: String,
-    image: Image,
+    image: Arc<Mutex<Option<Image>>>,
 }
 
 impl Checker {
@@ -146,7 +146,8 @@ impl Checker {
         Ok(Self {
             runtime,
             digest,
-            cache: Mutex::default(),
+            typescript: Mutex::default(),
+            prepared: Mutex::default(),
         })
     }
 
@@ -188,13 +189,7 @@ impl Checker {
     /// Removes the types from `snippet`. Only syntax errors stop it.
     pub fn strip(&self, snippet: &str, progress: &Arc<dyn PhaseSink>) -> Result<Checked, Error> {
         on_checker_thread(|| {
-            let image = {
-                let mut cache = self.lock();
-                if cache.typescript.is_none() {
-                    progress.publish(Phase::LoadingChecker);
-                }
-                self.typescript(&mut cache)?
-            };
+            let image = self.typescript(Some(progress))?;
             progress.publish(Phase::StrippingTypes);
             self.call(&image, "strip", snippet, progress)
         })
@@ -215,53 +210,62 @@ impl Checker {
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, Cache> {
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn typescript(&self, cache: &mut Cache) -> Result<Image, Error> {
-        if let Some(image) = &cache.typescript {
+    /// The TypeScript snapshot, loaded on first use while every other caller waits for it.
+    /// `loading` hears that it has to be loaded, unless the caller already said so.
+    fn typescript(&self, loading: Option<&Arc<dyn PhaseSink>>) -> Result<Image, Error> {
+        let mut typescript = lock(&self.typescript);
+        if let Some(image) = typescript.as_ref() {
             return Ok(image.clone());
         }
-        let mut typescript = String::new();
+        if let Some(progress) = loading {
+            progress.publish(Phase::LoadingChecker);
+        }
+        let mut source = String::new();
         GzDecoder::new(TYPESCRIPT_GZ)
-            .read_to_string(&mut typescript)
+            .read_to_string(&mut source)
             .map_err(|error| {
                 Error::Checker(format!("the bundled TypeScript is corrupt: {error}"))
             })?;
         let lib = serde_json::to_string(LIB).map_err(|error| Error::Checker(error.to_string()))?;
-        let prelude = format!("{typescript}\n;\n({CHECKER_JS})({lib})");
+        let prelude = format!("{source}\n;\n({CHECKER_JS})({lib})");
         let image = Image::prepare(&self.runtime, &prelude, LIMITS)?;
-        cache.typescript = Some(image.clone());
+        *typescript = Some(image.clone());
         Ok(image)
     }
 
-    fn prepared(&self, declarations: &str, progress: &Arc<dyn PhaseSink>) -> Result<Image, Error> {
-        let fingerprint = self.fingerprint(declarations);
-        let mut cache = self.lock();
-        let hit = cache
-            .prepared
+    /// The slot for `fingerprint`, most recently used first. Evicting a slot only drops the
+    /// cache's hold on it: a build under way finishes for the callers already waiting on it.
+    fn slot(&self, fingerprint: String) -> Arc<Mutex<Option<Image>>> {
+        let mut prepared = lock(&self.prepared);
+        let slot = prepared
             .iter()
-            .position(|prepared| prepared.fingerprint == fingerprint)
-            .and_then(|index| cache.prepared.remove(index));
-        if let Some(prepared) = hit {
-            let image = prepared.image.clone();
-            cache.prepared.push_front(prepared);
-            return Ok(image);
+            .position(|slot| slot.fingerprint == fingerprint)
+            .and_then(|index| prepared.remove(index))
+            .unwrap_or_else(|| Prepared {
+                fingerprint,
+                image: Arc::default(),
+            });
+        let image = Arc::clone(&slot.image);
+        prepared.push_front(slot);
+        prepared.truncate(MAX_PREPARED);
+        image
+    }
+
+    fn prepared(&self, declarations: &str, progress: &Arc<dyn PhaseSink>) -> Result<Image, Error> {
+        let slot = self.slot(self.fingerprint(declarations));
+        let mut prepared = lock(&slot);
+        if let Some(image) = prepared.as_ref() {
+            return Ok(image.clone());
         }
         progress.publish(Phase::LoadingChecker);
-        let typescript = self.typescript(&mut cache)?;
+        let typescript = self.typescript(None)?;
         let (errors, run): (Vec<Diagnostic>, Run) =
             self.start(&typescript, "prepare", declarations, progress)?;
         if !errors.is_empty() {
             return Err(Error::Declarations(errors));
         }
         let image = typescript.snapshot(&run);
-        cache.prepared.push_front(Prepared {
-            fingerprint,
-            image: image.clone(),
-        });
-        cache.prepared.truncate(MAX_PREPARED);
+        *prepared = Some(image.clone());
         Ok(image)
     }
 
@@ -310,6 +314,10 @@ impl Checker {
             .map_err(|error| Error::Checker(format!("unexpected checker output: {error}")))?;
         Ok((value, run))
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Runs `work` on a thread with room for [`WASM_STACK_BYTES`] of guest stack.

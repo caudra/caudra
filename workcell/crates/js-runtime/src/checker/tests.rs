@@ -1,4 +1,7 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use async_lock::OnceCell;
@@ -22,6 +25,9 @@ const EXCESSIVELY_DEEP: u32 = 2589;
 const STACK_EXHAUSTED: &str = "RangeError: Maximum call stack size exceeded";
 const NESTING: usize = 400;
 const TIMING_SAMPLES: usize = 5;
+/// Far longer than a warm check, so only a check held up behind the cold prepare reaches it.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(60);
+const OTHER_DECLARATIONS: &str = "declare const other: number;";
 
 const CLEAN: &str = r#"
 const page = await history.search("replay", { limit: 3 });
@@ -210,6 +216,46 @@ fn a_restored_or_rebuilt_snapshot_gives_identical_diagnostics() {
     assert_eq!(runs[0], runs[1]);
     assert_eq!(runs[0], runs[2]);
     assert_eq!(runs[0].len(), 2);
+}
+
+#[test]
+fn a_cold_prepare_never_holds_up_a_check_against_other_declarations() {
+    let checker = Checker::new().expect("compile the checker");
+    checker
+        .check(API, CLEAN, &quiet())
+        .expect("warm the first set");
+    let (loading, loading_seen) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let in_time = Arc::new(AtomicBool::new(false));
+    let held = Arc::clone(&in_time);
+    let blocking: Arc<dyn PhaseSink> = Arc::new(move |phase: Phase| {
+        if phase == Phase::LoadingChecker {
+            loading.send(()).expect("the test waits for the prepare");
+            let signal = released
+                .lock()
+                .expect("release lock")
+                .recv_timeout(RELEASE_TIMEOUT);
+            held.store(signal.is_ok(), Ordering::SeqCst);
+        }
+    });
+    thread::scope(|scope| {
+        let cold = scope.spawn(|| checker.check(OTHER_DECLARATIONS, "return other;", &blocking));
+        loading_seen.recv().expect("the cold prepare starts");
+        assert_eq!(check_with(&checker, API, CLEAN), []);
+        release.send(()).expect("release the cold prepare");
+        assert_eq!(cold.join().expect("cold check").expect("check"), []);
+    });
+    assert!(
+        in_time.load(Ordering::SeqCst),
+        "the warm check finished while the cold prepare was under way"
+    );
+}
+
+fn check_with(checker: &Checker, declarations: &str, snippet: &str) -> Vec<Diagnostic> {
+    checker
+        .check(declarations, snippet, &quiet())
+        .expect("check the snippet")
 }
 
 #[test]

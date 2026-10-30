@@ -7,7 +7,7 @@ use super::{Recorder, SEED, START_UNIX_MS, fulfilled, image};
 use crate::{
     CallId, CallState, DurableError, DurableRun, Ending, Entry, HostCall, INTERRUPTED, Image,
     Journal, JournalDivergence, JournalError, JournalSink, Limits, MAX_JOURNAL_BYTES, Settlement,
-    StartRecord, State, Step, Stop, Surface, SyncHost, source_digest,
+    StartRecord, State, Step, Stop, Surface, SyncHost, Termination, source_digest,
 };
 
 const MICROS_PER_MILLI: u64 = 1_000;
@@ -51,6 +51,7 @@ struct Recorded {
     journal: Option<Journal>,
     ending: Option<Ending>,
     refuse_issued: bool,
+    replayed: Vec<(usize, usize)>,
 }
 
 /// A sink that mirrors the journal in memory, as storage would persist it.
@@ -106,6 +107,10 @@ impl JournalSink for Memory {
     fn finish(&mut self, ending: &Ending) -> Result<(), JournalError> {
         self.recorded().ending = Some(ending.clone());
         Ok(())
+    }
+
+    fn replaying(&mut self, delivered: usize, total: usize) {
+        self.recorded().replayed.push((delivered, total));
     }
 }
 
@@ -498,4 +503,28 @@ fn settling_a_call_that_is_not_waiting_is_refused_without_ending_the_run() {
         attempt.sink.ending(),
         Some(Ending::Fulfilled(Some(_)))
     ));
+}
+
+#[test]
+fn a_resume_reports_each_journaled_delivery_it_feeds_back() {
+    let image = image(Limits::default());
+    let mut crashed = Attempt::fresh(&image, SEQUENTIAL);
+    crashed.settle(&[0, 1], 0);
+    let journal = crashed.sink.journal();
+    drop(crashed);
+    let resumed = Attempt::open(&image, SEQUENTIAL, journal, true);
+    assert_eq!(resumed.sink.recorded().replayed, [(0, 2), (1, 2)]);
+    assert_eq!(names(&resumed.dispatched), ["c"]);
+}
+
+#[test_case(&[], Some(Ending::Terminated(Termination::Cancelled)); "a_waiting_run_is_recorded_as_cancelled")]
+#[test_case(&[0, 1, 2], None; "a_finished_run_keeps_its_ending")]
+fn cancelling_a_run_records_its_end_once(order: &[u32], expected: Option<Ending>) {
+    let image = image(Limits::default());
+    let mut attempt = Attempt::fresh(&image, SEQUENTIAL);
+    attempt.settle(order, 0);
+    let before = attempt.sink.ending();
+    let sink = attempt.sink.clone();
+    attempt.durable.cancel().expect("cancel");
+    assert_eq!(sink.ending(), expected.or(before));
 }

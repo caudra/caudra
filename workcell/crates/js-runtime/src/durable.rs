@@ -33,6 +33,10 @@ pub trait JournalSink {
 
     /// How the run ended. Called once, when the script settles or the run cannot go on.
     fn finish(&mut self, ending: &Ending) -> Result<(), Self::Error>;
+
+    /// A resume is about to feed journaled delivery `delivered` (from 0) of `total` back in, for
+    /// a status line. Nothing is written.
+    fn replaying(&mut self, _delivered: usize, _total: usize) {}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +170,18 @@ impl<S: JournalSink> DurableRun<S> {
         self.run.stop_handle()
     }
 
+    /// Ends a run its caller stopped, such as one the user cancelled while it waited on host
+    /// calls, so it is recorded as cancelled rather than left for a resume. A run that already
+    /// ended keeps its ending.
+    pub fn cancel(mut self) -> Result<(), DurableError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.sink
+            .finish(&Ending::Terminated(Termination::Cancelled))
+            .map_err(|error| DurableError::Sink(Box::new(error)))
+    }
+
     fn replay(&mut self, source: &str, now_unix_micros: u64) -> Result<Step, DurableError> {
         let mut deliveries: Vec<(CallId, Settlement)> = self
             .journal
@@ -177,6 +193,7 @@ impl<S: JournalSink> DurableRun<S> {
         let mut admitted = self.admit(progress.calls, !deliveries.is_empty())?;
         let mut state = progress.state;
         for (index, (call, settlement)) in deliveries.iter().enumerate() {
+            self.sink.replaying(index, deliveries.len());
             self.advance_clock_to(settlement.at_unix_micros);
             let outcome = outcome(settlement);
             let progress = match self.run.settle(*call, outcome) {
