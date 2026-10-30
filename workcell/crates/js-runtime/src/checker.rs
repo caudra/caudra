@@ -1,0 +1,327 @@
+//! Type checks and strips TypeScript snippets with tsc running inside the guest.
+//!
+//! A checker instance never runs a snippet: it only parses and checks it, in a guest of its own.
+//! TypeScript loads once per [`Checker`] into a base snapshot; each declarations string gets its
+//! own snapshot taken after tsc validated it, and every check restores one into a fresh instance.
+
+use std::collections::VecDeque;
+use std::fmt::{self, Display, Formatter};
+use std::io::Read;
+use std::panic;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use async_lock::OnceCell;
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::engine::{GUEST_WASM, initialized};
+use crate::fingerprint::sha256_hex;
+use crate::{Error, Image, Limits, Phase, PhaseSink, Run, RunOptions, Runtime, State, Stop};
+
+const TYPESCRIPT_GZ: &[u8] = include_bytes!(env!("WORKCELL_TYPESCRIPT_JS_GZ"));
+const CHECKER_JS: &str = include_str!("checker.js");
+const LIB: &str = include_str!("lib.es2022.d.ts");
+/// Declaration snapshots kept in memory, least recently used evicted first. Each holds the whole
+/// checker heap.
+const MAX_PREPARED: usize = 2;
+/// tsc recurses deeply through QuickJS's native frames: 1 MiB overflows at about 100 nested
+/// array literals.
+const WASM_STACK_BYTES: usize = 8 << 20;
+const THREAD_STACK_BYTES: usize = WASM_STACK_BYTES + (2 << 20);
+const THREAD_NAME: &str = "js-runtime-checker";
+const LIMITS: Limits = Limits {
+    polls: 5_000,
+    wall_time: Duration::from_secs(30),
+    memory_bytes: 256 << 20,
+    host_calls: 0,
+    stack_bytes: 768 << 10,
+};
+const RUN_OPTIONS: RunOptions = RunOptions {
+    seed: 0,
+    start_unix_ms: 0,
+};
+const PHASE_CALL: &str = "phase";
+const FIELD_SEPARATOR: &str = "\0";
+const NO_RESULT: &str = "the checker returned no result";
+
+static SHARED: OnceCell<Checker> = OnceCell::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Error,
+    Warning,
+    Suggestion,
+    Message,
+}
+
+/// A 1-based position. Columns count Unicode code points.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Location {
+    pub line: u32,
+    pub column: u32,
+}
+
+/// One tsc diagnostic. Snippet locations are relative to the snippet as the caller passed it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Diagnostic {
+    pub code: u32,
+    pub category: Category,
+    pub message: String,
+    pub location: Option<Location>,
+}
+
+impl Display for Diagnostic {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        if let Some(Location { line, column }) = &self.location {
+            write!(formatter, "{line}:{column}: ")?;
+        }
+        write!(formatter, "TS{}: {}", self.code, self.message)
+    }
+}
+
+pub(crate) fn render(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(Diagnostic::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The diagnostics for a snippet and, when none of them is an error, the snippet as plain
+/// JavaScript that [`crate::Run::start`] accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Checked {
+    pub diagnostics: Vec<Diagnostic>,
+    pub javascript: Option<String>,
+}
+
+/// Checks snippets, which are async function bodies (top-level `await` and `return` allowed),
+/// against caller-supplied declarations and a bundled ES2022 lib with no DOM or Node types.
+///
+/// Holds one TypeScript snapshot and up to [`MAX_PREPARED`] declaration snapshots, so keep one
+/// per process (see [`Self::shared`]). It has a guest runtime of its own, apart from the one that
+/// runs scripts. Every call blocks; make it from a blocking thread.
+pub struct Checker {
+    runtime: Runtime,
+    digest: String,
+    cache: Mutex<Cache>,
+}
+
+#[derive(Default)]
+struct Cache {
+    typescript: Option<Image>,
+    prepared: VecDeque<Prepared>,
+}
+
+struct Prepared {
+    fingerprint: String,
+    image: Image,
+}
+
+impl Checker {
+    /// Compiles the checker's own guest runtime, which takes about a second of one core; prefer
+    /// [`Self::shared`].
+    pub fn new() -> Result<Self, Error> {
+        let runtime = Runtime::from_wasm(GUEST_WASM, WASM_STACK_BYTES)?;
+        let digest = sha256_hex(
+            [
+                runtime.engine_sha256(),
+                runtime.wasm_sha256(),
+                &sha256_hex(TYPESCRIPT_GZ),
+                &sha256_hex(CHECKER_JS.as_bytes()),
+                &sha256_hex(LIB.as_bytes()),
+                &format!("{LIMITS:?}"),
+            ]
+            .join(FIELD_SEPARATOR)
+            .as_bytes(),
+        );
+        Ok(Self {
+            runtime,
+            digest,
+            cache: Mutex::default(),
+        })
+    }
+
+    /// The process-wide checker, compiled on a blocking thread the first time it is needed.
+    pub async fn shared(progress: &dyn PhaseSink) -> Result<&'static Self, Error> {
+        initialized(&SHARED, progress, Self::new).await
+    }
+
+    /// Starts compiling the shared checker in the background.
+    pub fn warm() {
+        if SHARED.get().is_none() {
+            smol::spawn(async { Self::shared(&|_: Phase| {}).await.map(drop) }).detach();
+        }
+    }
+
+    /// Identifies the snapshot for `declarations`: the engine, the guest, TypeScript, the lib,
+    /// the compiler options, the limits and the declarations themselves.
+    pub fn fingerprint(&self, declarations: &str) -> String {
+        sha256_hex(
+            [self.digest.as_str(), declarations]
+                .join(FIELD_SEPARATOR)
+                .as_bytes(),
+        )
+    }
+
+    /// Type checks `snippet` against `declarations`. Declarations that do not compile fail with
+    /// [`Error::Declarations`].
+    pub fn check(
+        &self,
+        declarations: &str,
+        snippet: &str,
+        progress: &Arc<dyn PhaseSink>,
+    ) -> Result<Vec<Diagnostic>, Error> {
+        on_checker_thread(|| {
+            let image = self.prepared(declarations, progress)?;
+            progress.publish(Phase::TypeChecking);
+            self.call(&image, "check", snippet, progress)
+        })
+    }
+
+    /// Removes the types from `snippet`. Only syntax errors stop it.
+    pub fn strip(&self, snippet: &str, progress: &Arc<dyn PhaseSink>) -> Result<Checked, Error> {
+        on_checker_thread(|| {
+            let image = {
+                let mut cache = self.lock();
+                if cache.typescript.is_none() {
+                    progress.publish(Phase::LoadingChecker);
+                }
+                self.typescript(&mut cache)?
+            };
+            progress.publish(Phase::StrippingTypes);
+            self.call(&image, "strip", snippet, progress)
+        })
+    }
+
+    /// [`Self::check`] then, only when no diagnostic is an error, [`Self::strip`], in one guest
+    /// instance.
+    pub fn check_and_strip(
+        &self,
+        declarations: &str,
+        snippet: &str,
+        progress: &Arc<dyn PhaseSink>,
+    ) -> Result<Checked, Error> {
+        on_checker_thread(|| {
+            let image = self.prepared(declarations, progress)?;
+            progress.publish(Phase::TypeChecking);
+            self.call(&image, "checkAndStrip", snippet, progress)
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Cache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn typescript(&self, cache: &mut Cache) -> Result<Image, Error> {
+        if let Some(image) = &cache.typescript {
+            return Ok(image.clone());
+        }
+        let mut typescript = String::new();
+        GzDecoder::new(TYPESCRIPT_GZ)
+            .read_to_string(&mut typescript)
+            .map_err(|error| {
+                Error::Checker(format!("the bundled TypeScript is corrupt: {error}"))
+            })?;
+        let lib = serde_json::to_string(LIB).map_err(|error| Error::Checker(error.to_string()))?;
+        let prelude = format!("{typescript}\n;\n({CHECKER_JS})({lib})");
+        let image = Image::prepare(&self.runtime, &prelude, LIMITS)?;
+        cache.typescript = Some(image.clone());
+        Ok(image)
+    }
+
+    fn prepared(&self, declarations: &str, progress: &Arc<dyn PhaseSink>) -> Result<Image, Error> {
+        let fingerprint = self.fingerprint(declarations);
+        let mut cache = self.lock();
+        let hit = cache
+            .prepared
+            .iter()
+            .position(|prepared| prepared.fingerprint == fingerprint)
+            .and_then(|index| cache.prepared.remove(index));
+        if let Some(prepared) = hit {
+            let image = prepared.image.clone();
+            cache.prepared.push_front(prepared);
+            return Ok(image);
+        }
+        progress.publish(Phase::LoadingChecker);
+        let typescript = self.typescript(&mut cache)?;
+        let (errors, run): (Vec<Diagnostic>, Run) =
+            self.start(&typescript, "prepare", declarations, progress)?;
+        if !errors.is_empty() {
+            return Err(Error::Declarations(errors));
+        }
+        let image = typescript.snapshot(&run);
+        cache.prepared.push_front(Prepared {
+            fingerprint,
+            image: image.clone(),
+        });
+        cache.prepared.truncate(MAX_PREPARED);
+        Ok(image)
+    }
+
+    fn call<T: DeserializeOwned>(
+        &self,
+        image: &Image,
+        method: &str,
+        argument: &str,
+        progress: &Arc<dyn PhaseSink>,
+    ) -> Result<T, Error> {
+        self.start(image, method, argument, progress)
+            .map(|(value, _)| value)
+    }
+
+    fn start<T: DeserializeOwned>(
+        &self,
+        image: &Image,
+        method: &str,
+        argument: &str,
+        progress: &Arc<dyn PhaseSink>,
+    ) -> Result<(T, Run), Error> {
+        let sink = Arc::clone(progress);
+        let mut run = image.instantiate(RUN_OPTIONS, move |name: &str, _: &str| {
+            if name != PHASE_CALL {
+                return Err(Stop {
+                    reason: format!("the checker called {name}"),
+                });
+            }
+            sink.publish(Phase::StrippingTypes);
+            Ok(String::new())
+        })?;
+        let argument =
+            serde_json::to_string(argument).map_err(|error| Error::Checker(error.to_string()))?;
+        let state = run
+            .start(&format!("return __checker.{method}({argument});"))?
+            .state;
+        let json = match state {
+            State::Fulfilled(Some(json)) => json,
+            State::Terminated(termination) => return Err(Error::CheckerStopped(termination)),
+            State::Rejected(message) => return Err(Error::Checker(message)),
+            State::Fulfilled(None) | State::Pending => {
+                return Err(Error::Checker(NO_RESULT.to_owned()));
+            }
+        };
+        let value = serde_json::from_str(&json)
+            .map_err(|error| Error::Checker(format!("unexpected checker output: {error}")))?;
+        Ok((value, run))
+    }
+}
+
+/// Runs `work` on a thread with room for [`WASM_STACK_BYTES`] of guest stack.
+fn on_checker_thread<T: Send>(work: impl FnOnce() -> Result<T, Error> + Send) -> Result<T, Error> {
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .name(THREAD_NAME.to_owned())
+            .stack_size(THREAD_STACK_BYTES)
+            .spawn_scoped(scope, work)
+            .map_err(Error::CheckerThread)?
+            .join()
+            .unwrap_or_else(|payload| panic::resume_unwind(payload))
+    })
+}
+
+#[cfg(test)]
+mod tests;

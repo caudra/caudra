@@ -7,9 +7,9 @@ use async_lock::OnceCell;
 use wasmtime::wasmparser::{Parser, Payload};
 use wasmtime::{Config, Engine, ExternType, InstancePre, Module};
 
-use crate::Error;
 use crate::fingerprint::{engine_digest, sha256_hex};
 use crate::host::{self, HostState};
+use crate::{Error, Phase, PhaseSink};
 
 pub(crate) const GUEST_WASM: &[u8] = include_bytes!(env!("WORKCELL_JS_GUEST_WASM"));
 const EPOCH_TICK: Duration = Duration::from_millis(10);
@@ -44,24 +44,30 @@ struct Inner {
 impl Runtime {
     /// The process-wide runtime, compiled once on a blocking thread the first time it is needed.
     pub async fn shared() -> Result<Self, Error> {
-        SHARED
-            .get_or_try_init(|| smol::unblock(Self::new))
-            .await
-            .cloned()
+        Self::shared_with(&|_: Phase| {}).await
+    }
+
+    /// [`Self::shared`], publishing [`Phase::InitializingRuntime`] when it has to wait.
+    pub async fn shared_with(progress: &dyn PhaseSink) -> Result<Self, Error> {
+        initialized(&SHARED, progress, Self::new).await.cloned()
     }
 
     /// Compiles the embedded guest. This takes about a second of one core; prefer [`Self::shared`].
     pub fn new() -> Result<Self, Error> {
-        Self::from_wasm(GUEST_WASM)
+        Self::from_wasm(GUEST_WASM, MAX_WASM_STACK_BYTES)
     }
 
-    pub(crate) fn from_wasm(wasm: &[u8]) -> Result<Self, Error> {
+    /// `max_wasm_stack` is native stack the guest may use on the calling thread, which must have
+    /// that much to spare.
+    pub(crate) fn from_wasm(wasm: &[u8], max_wasm_stack: usize) -> Result<Self, Error> {
         check_globals(wasm)?;
         let mut config = Config::new();
         config
             .consume_fuel(false)
             .epoch_interruption(true)
-            .max_wasm_stack(MAX_WASM_STACK_BYTES);
+            .max_wasm_stack(max_wasm_stack)
+            // Unused without async support, but Engine::new still refuses a wasm stack above it.
+            .async_stack_size(max_wasm_stack);
         let engine = Engine::new(&config).map_err(Error::Compile)?;
         let module = Module::new(&engine, wasm).map_err(Error::Compile)?;
         if module
@@ -104,6 +110,19 @@ impl Runtime {
     pub(crate) fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+}
+
+/// Initializes `cell` on a blocking thread, publishing [`Phase::InitializingRuntime`] when the
+/// caller has to wait for it.
+pub(crate) async fn initialized<'cell, T: Send + 'static>(
+    cell: &'cell OnceCell<T>,
+    progress: &dyn PhaseSink,
+    initialize: fn() -> Result<T, Error>,
+) -> Result<&'cell T, Error> {
+    if cell.get().is_none() {
+        progress.publish(Phase::InitializingRuntime);
+    }
+    cell.get_or_try_init(|| smol::unblock(initialize)).await
 }
 
 /// A snapshot restore copies only linear memory, so the only mutable global may be the stack

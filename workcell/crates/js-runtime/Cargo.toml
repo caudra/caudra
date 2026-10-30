@@ -9,6 +9,9 @@ version.workspace = true
 
 [dependencies]
 async-lock.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2 = { workspace = true, default-features = true }
 smol.workspace = true
 thiserror.workspace = true
@@ -16,7 +19,6 @@ wasmtime.workspace = true
 workspace-hack.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 test-case.workspace = true
 
 [lints]

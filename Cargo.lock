@@ -11274,6 +11274,8 @@ name = "workcell-js-runtime"
 version = "0.2.0-preview.16"
 dependencies = [
  "async-lock",
+ "flate2",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "smol",

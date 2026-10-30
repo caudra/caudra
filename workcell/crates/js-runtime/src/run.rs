@@ -249,6 +249,16 @@ impl Image {
         &self.fingerprint
     }
 
+    /// The memory of `run`, taken after its script settled, as an image with the same runtime and
+    /// limits as this one.
+    pub(crate) fn snapshot(&self, run: &Run) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            memory: run.guest.memory.data(&run.guest.store).into(),
+            fingerprint: self.fingerprint.clone(),
+        }
+    }
+
     /// Restores the snapshot into a fresh instance. Call [`Run::start`] to run a script in it.
     pub fn instantiate(
         &self,

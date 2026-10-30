@@ -4,6 +4,7 @@
 //! source and UTC. Host calls become promises that the caller settles by id in any order. Limits
 //! (interrupt polls, guest wall time, linear memory, host calls) end a run uncatchably.
 
+mod checker;
 mod engine;
 mod fingerprint;
 mod host;
@@ -13,6 +14,7 @@ mod tests;
 
 use std::time::Duration;
 
+pub use checker::{Category, Checked, Checker, Diagnostic, Location};
 pub use engine::{Runtime, warm};
 pub use fingerprint::Fingerprint;
 pub use host::{Stop, StopHandle, SyncHost};
@@ -52,6 +54,48 @@ pub enum Error {
     AlreadyStarted,
     #[error("the run has not started or has already ended")]
     Ended,
+    #[error("the TypeScript declarations do not compile:\n{}", checker::render(.0))]
+    Declarations(Vec<Diagnostic>),
+    #[error("the type checker was stopped: {0:?}")]
+    CheckerStopped(Termination),
+    #[error("the type checker failed: {0}")]
+    Checker(String),
+    #[error("could not start the type checker thread: {0}")]
+    CheckerThread(std::io::Error),
+}
+
+/// What a check is doing, for a live status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Waiting for the guest module to compile.
+    InitializingRuntime,
+    /// Loading TypeScript and the declarations into a checker snapshot; first use only.
+    LoadingChecker,
+    TypeChecking,
+    StrippingTypes,
+}
+
+impl Phase {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::InitializingRuntime => "initializing runtime",
+            Self::LoadingChecker => "loading checker",
+            Self::TypeChecking => "type-checking",
+            Self::StrippingTypes => "stripping types",
+        }
+    }
+}
+
+/// Receives [`Phase`] changes. Publishing must not block: a missed phase only costs a frame of
+/// the status line.
+pub trait PhaseSink: Send + Sync {
+    fn publish(&self, phase: Phase);
+}
+
+impl<F: Fn(Phase) + Send + Sync> PhaseSink for F {
+    fn publish(&self, phase: Phase) {
+        self(phase);
+    }
 }
 
 /// Bounds for one run. All of them are part of the [`Fingerprint`].
