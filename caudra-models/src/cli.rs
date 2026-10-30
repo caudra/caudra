@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::{
     CatalogProvider, Provider, Snapshot, TRUSTED_KEYS, audit, import_models_dev, parse_bounded,
     replay,
-    repo::{self, DecisionFile},
+    repo::{self, DecisionFile, ImageFile},
     routing, sign, to_pretty_bytes, validate, validate_successor,
 };
 
@@ -25,6 +25,7 @@ const HASH_MESSAGE: &str = "content hash does not match payload";
 const PROVIDER_SCHEMA: &str = "provider.v1.json";
 const MODELS_SCHEMA: &str = "models.v1.json";
 const DECISIONS_SCHEMA: &str = "decision-models.v1.json";
+const IMAGES_SCHEMA: &str = "image-models.v1.json";
 const DEFAULT_LOOKBACK_DAYS: i64 = 90;
 const MAX_CLOCK_SKEW_MINUTES: i64 = 5;
 const FUTURE_MESSAGE: &str = "minutes ahead of this machine's clock";
@@ -286,6 +287,7 @@ fn schemas() -> Result<Vec<(&'static str, Vec<u8>)>> {
         (PROVIDER_SCHEMA, pretty(&schema_for!(Provider))?),
         (MODELS_SCHEMA, pretty(&schema_for!(Snapshot))?),
         (DECISIONS_SCHEMA, pretty(&schema_for!(DecisionFile))?),
+        (IMAGES_SCHEMA, pretty(&schema_for!(ImageFile))?),
     ])
 }
 

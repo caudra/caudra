@@ -4,8 +4,8 @@ use thiserror::Error;
 use url::{Host, Url};
 
 use crate::{
-    CatalogProvider, FORMAT, FastPricing, MAX_CATALOG_MODELS, MAX_PROVIDERS, MAX_TOKENS, Payload,
-    Period, Pricing, Provider, Snapshot,
+    CatalogProvider, FORMAT, FastPricing, ImageModel, ImagePricing, MAX_CATALOG_MODELS,
+    MAX_PROVIDERS, MAX_TOKENS, Payload, Period, Pricing, Provider, Snapshot,
 };
 
 const FORMAT_MESSAGE: &str = "unsupported model-file format; expected 1";
@@ -26,6 +26,10 @@ const PROVIDER_COUNT_MESSAGE: &str = "provider count must not exceed 1000";
 const CATALOG_COUNT_MESSAGE: &str = "catalog model count must not exceed 50000";
 const MODELS_FROM_MESSAGE: &str = "models_from must be expanded before publishing";
 pub(crate) const PROVIDER_REQUIRES_MESSAGE: &str = "a published provider must not gain provider-level requires, because a Caudra without the token drops the whole provider; put requires on its model entries";
+const IMAGE_BACKEND_MESSAGE: &str = "image model backend must not be empty";
+const IMAGE_ID_MESSAGE: &str = "image model id must not be empty";
+const IMAGE_DUPLICATE_MESSAGE: &str = "image model id must be unique within its backend";
+const IMAGE_DEFAULT_MESSAGE: &str = "at most one default image model is allowed per backend";
 const FAMILY_CHANGE_MESSAGE: &str = "a published provider must keep its family, because a Caudra that does not know the new family drops the whole provider";
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -58,6 +62,7 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), Vec<Issue>> {
             &mut issues,
         );
     }
+    validate_image_models(&snapshot.payload.image_models, &mut issues);
     let count: usize = snapshot
         .payload
         .catalog
@@ -280,6 +285,55 @@ fn validate_pricing(pricing: &Pricing, path: &str, issues: &mut Vec<Issue>) {
     }
 }
 
+fn validate_image_models(models: &[ImageModel], issues: &mut Vec<Issue>) {
+    let mut ids = HashSet::new();
+    let mut defaults = HashSet::new();
+    for (index, model) in models.iter().enumerate() {
+        let path = format!("/image_models/{index}");
+        if model.backend.is_empty() {
+            issue(issues, &format!("{path}/backend"), IMAGE_BACKEND_MESSAGE);
+        }
+        if model.id.is_empty() {
+            issue(issues, &format!("{path}/id"), IMAGE_ID_MESSAGE);
+        }
+        if !ids.insert((&model.backend, &model.id)) {
+            issue(issues, &format!("{path}/id"), IMAGE_DUPLICATE_MESSAGE);
+        }
+        if model.default && !defaults.insert(&model.backend) {
+            issue(issues, &format!("{path}/default"), IMAGE_DEFAULT_MESSAGE);
+        }
+        let pricing_path = format!("{path}/pricing");
+        let named: Vec<(&str, f64)> = match &model.pricing {
+            ImagePricing::PerImage {
+                image,
+                by_quality,
+                input_image,
+            } => [("image", *image), ("input_image", *input_image)]
+                .into_iter()
+                .chain(by_quality.values().map(|value| ("by_quality", *value)))
+                .collect(),
+            ImagePricing::PerMegapixel {
+                first,
+                extra,
+                input,
+            } => vec![("first", *first), ("extra", *extra), ("input", *input)],
+            ImagePricing::Tokens {
+                text_input,
+                image_input,
+                image_output,
+            } => vec![
+                ("text_input", *text_input),
+                ("image_input", *image_input),
+                ("image_output", *image_output),
+            ],
+            ImagePricing::Subscription | ImagePricing::Unknown => Vec::new(),
+        };
+        for (name, value) in named {
+            price(value, &format!("{pricing_path}/{name}"), issues);
+        }
+    }
+}
+
 fn validate_fast(pricing: &FastPricing, path: &str, issues: &mut Vec<Issue>) {
     prices(
         [
@@ -407,6 +461,9 @@ mod tests {
         SLUG_MESSAGE, TIER_MESSAGE, TOKEN_MESSAGE, URL_MESSAGE, validate,
     };
     use super::{FAMILY_CHANGE_MESSAGE, PROVIDER_REQUIRES_MESSAGE, validate_successor};
+    use super::{
+        IMAGE_BACKEND_MESSAGE, IMAGE_DEFAULT_MESSAGE, IMAGE_DUPLICATE_MESSAGE, IMAGE_ID_MESSAGE,
+    };
     use crate::{
         Availability, CatalogModel, Family, MAX_CATALOG_MODELS, MAX_PROVIDERS, MAX_TOKENS, Period,
         Snapshot, tests::fixture,
@@ -478,6 +535,10 @@ mod tests {
     #[test_case("/providers/0/pricing_schedule/multiplier"; "multiplier")]
     #[test_case("/providers/0/price_periods/0/pricing/input"; "period")]
     #[test_case("/decision_models/0/pricing/input"; "decision")]
+    #[test_case("/image_models/0/pricing/image"; "image_per_image")]
+    #[test_case("/image_models/0/pricing/input_image"; "image_input")]
+    #[test_case("/image_models/1/pricing/extra"; "image_per_megapixel")]
+    #[test_case("/image_models/2/pricing/image_output"; "image_tokens")]
     #[test_case("/catalog/catalog/models/model/cost/input"; "catalog")]
     #[test_case("/catalog/catalog/models/model/cost/tiers/0/input"; "catalog_tier")]
     fn negative_prices_are_rejected(pointer: &str) {
@@ -487,6 +548,20 @@ mod tests {
             &serde_json::from_value(snapshot).unwrap(),
             pointer,
             PRICE_MESSAGE,
+        );
+    }
+
+    #[test_case(1, "id", json!("image-a"), IMAGE_DUPLICATE_MESSAGE; "duplicate_id")]
+    #[test_case(1, "default", json!(true), IMAGE_DEFAULT_MESSAGE; "second_default")]
+    #[test_case(0, "id", json!(""), IMAGE_ID_MESSAGE; "empty_id")]
+    #[test_case(0, "backend", json!(""), IMAGE_BACKEND_MESSAGE; "empty_backend")]
+    fn image_models_are_checked(index: usize, field: &str, value: Value, message: &str) {
+        let mut snapshot = serde_json::to_value(fixture()).unwrap();
+        snapshot["image_models"][index][field] = value;
+        assert_issue(
+            &serde_json::from_value(snapshot).unwrap(),
+            &format!("/image_models/{index}/{field}"),
+            message,
         );
     }
 

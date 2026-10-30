@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
-use caudra_models::Snapshot;
+use caudra_models::{ImageModel, Snapshot};
 use jiff::Timestamp;
 
 use crate::decision_pricing::DecisionModelEntry;
@@ -38,6 +38,7 @@ pub struct Current {
     pub content_sha256: String,
     pub manifests: &'static [ProviderManifest],
     pub decision_models: &'static [DecisionModelEntry],
+    pub image_models: Vec<ImageModel>,
     pub(crate) catalog: CatalogData,
     pub(crate) unsupported_providers: HashMap<String, &'static str>,
 }
@@ -56,6 +57,7 @@ impl Current {
             content_sha256: snapshot.content_sha256,
             manifests,
             decision_models: convert::decisions(snapshot.payload.decision_models),
+            image_models: snapshot.payload.image_models,
             catalog: convert::catalog(snapshot.payload.catalog),
             unsupported_providers,
         }
