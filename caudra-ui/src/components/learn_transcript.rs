@@ -140,7 +140,7 @@ impl LearnTranscripts {
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.shown_side()
-            .map_or_else(Rect::default, |side| side.view(frame, area))
+            .map_or_else(Rect::default, |side| side.view(frame, area, None))
     }
 }
 

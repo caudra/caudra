@@ -17,6 +17,7 @@ use crate::inline_image::tests::{PIXEL_SYMBOL, decode_queued, png_bytes, png_sou
 use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
+use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::code::output::{CodeCallStatus, CodeOutput};
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::tools::native::plan;
@@ -2624,10 +2625,12 @@ fn wrapped_line_count_cases(input: &[&str], width: u16, expected: u16) {
 }
 
 const SUBAGENT_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+const SUBAGENT_THINKING: &str = "xhigh";
 const LIVE_USAGE: &str = "1.2k↑ 345↓ $0.010";
 const MODEL_WIDTH: u16 = 200;
 const MODEL_NAMED_ONCE: &str =
     "a task's card names its subagent's model exactly once, however its annotation changes";
+const THINKING_SHOWN: &str = "a task's card names its subagent's thinking level after its model";
 const USAGE_SHOWN: &str = "the live usage still reaches the card beside the model";
 
 /// The model used to ride in the annotation, which a foreground task's live
@@ -2655,9 +2658,13 @@ fn a_task_keeps_its_model_through_usage_and_settling(batched: bool) {
         seg_text(panel, TOOL_ID).matches(SUBAGENT_MODEL).count()
     };
 
-    panel.set_tool_model(call, SUBAGENT_MODEL);
+    panel.set_tool_model(call, SUBAGENT_MODEL, Some(SUBAGENT_THINKING));
     panel.tool_annotation(call, SUBAGENT_MODEL.into());
     assert_eq!(models(&mut panel), 1, "{MODEL_NAMED_ONCE}");
+    assert!(
+        seg_text(&panel, TOOL_ID).contains(&format!("{SUBAGENT_MODEL} · {SUBAGENT_THINKING}")),
+        "{THINKING_SHOWN}"
+    );
 
     panel.tool_annotation(call, LIVE_USAGE.into());
     assert_eq!(models(&mut panel), 1, "{MODEL_NAMED_ONCE}");
@@ -2681,7 +2688,7 @@ fn a_task_keeps_its_model_through_usage_and_settling(batched: bool) {
 #[test]
 fn set_tool_turn_usage_updates_exact_tool_and_keeps_model() {
     let mut panel = panel_with_tools(&[("t1", "task"), ("t2", "task")]);
-    panel.set_tool_model("t1", SUBAGENT_MODEL);
+    panel.set_tool_model("t1", SUBAGENT_MODEL, None);
 
     panel.set_tool_turn_usage("t1", LIVE_USAGE.into());
 
@@ -9282,6 +9289,40 @@ fn an_mcp_card_rests_whole(view: ViewMode, whole: bool) {
     );
 }
 
+const RESULT_FIELDS: usize = 12;
+const RESULT_LAST_VALUE: &str = "value 12";
+const RESULT_WHOLE_MSG: &str = "a returned result rests open as its whole tree, latest or not";
+
+#[test_case(ViewMode::Auto, true ; "auto")]
+#[test_case(ViewMode::Expanded, true ; "expanded")]
+#[test_case(ViewMode::Compact, false ; "compact")]
+fn a_returned_result_rests_whole(view: ViewMode, whole: bool) {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.set_view(view);
+    let result: serde_json::Map<_, _> = (1..=RESULT_FIELDS)
+        .map(|n| (format!("field_{n}"), format!("value {n}").into()))
+        .collect();
+    panel.tool_start(ToolStartEvent {
+        effect: ToolEffect::ReadOnly,
+        raw_input: Some(serde_json::Value::Object(result)),
+        ..start(TOOL_ID, STRUCTURED_OUTPUT_TOOL)
+    });
+    panel.tool_done(ToolDoneEvent {
+        tool: STRUCTURED_OUTPUT_TOOL.into(),
+        ..done(TOOL_ID)
+    });
+    panel.tool_start(start(LATER_TOOL_ID, UNLISTED_READ_TOOL));
+    panel.tool_done(done(LATER_TOOL_ID));
+    rebuild(&mut panel);
+
+    let text = seg_text(&panel, TOOL_ID);
+    assert_eq!(
+        text.contains(RESULT_LAST_VALUE),
+        whole,
+        "{RESULT_WHOLE_MSG}: {text:?}"
+    );
+}
+
 #[test]
 fn a_click_closes_a_whole_mcp_card_and_the_next_opens_it_whole() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
@@ -15789,6 +15830,7 @@ fn copying_a_picture_card_names_the_file_instead_of_its_glyphs() {
         output: ToolOutput::SavedImage {
             path: path.display().to_string(),
             text: SAVED_CARD_TEXT.into(),
+            generated: None,
         },
         ..done(TOOL_ID)
     });

@@ -2,6 +2,7 @@ mod accounts;
 mod acp;
 mod config;
 mod decisions;
+mod images;
 mod logs;
 mod message;
 mod permissions;
@@ -573,10 +574,16 @@ pub fn dispatch(
                 AuthAction::Sandbox { action } => sandbox::auth(action, &storage)?,
                 AuthAction::Login {
                     provider,
+                    image: true,
+                    ..
+                } => images::login(provider.as_deref(), &storage)?,
+                AuthAction::Login {
+                    provider,
                     method,
                     hostname,
                     name,
                     decision,
+                    image: false,
                 } => subcmd::auth_login(
                     provider.as_deref(),
                     decision,
@@ -587,6 +594,11 @@ pub fn dispatch(
                 )?,
                 AuthAction::Logout {
                     provider,
+                    image: true,
+                    ..
+                } => images::logout(&provider, &storage)?,
+                AuthAction::Logout {
+                    provider,
                     decision: true,
                     ..
                 } => subcmd::decision_logout(&provider, &storage)?,
@@ -594,7 +606,7 @@ pub fn dispatch(
                     provider,
                     name,
                     all,
-                    decision: false,
+                    ..
                 } => subcmd::auth_logout(&provider, name, all, &storage)?,
                 AuthAction::Status { refresh } => subcmd::auth_status(&storage, refresh)?,
                 AuthAction::Use { provider, account } => {

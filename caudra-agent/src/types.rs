@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use caudra_providers::accounts::{AccountExhaustion, AccountSwitch, Reroute, RoutedAccount};
+use caudra_providers::images::ImageCost;
 use caudra_providers::{
     AgentError, AutomationEventOrigin, AutopilotOrigin, Billing, ContentBlock, DocumentSource,
     ImageSource, Message, PEER_SCRIPT_SENDER, PEER_SESSION_SENDER, PeerMessageOrigin, Role,
@@ -2231,6 +2232,10 @@ pub enum ToolOutput {
     SavedImage {
         path: String,
         text: String,
+        /// The model that drew it and what that cost, absent from saves
+        /// before image models had a class of their own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generated: Option<ImageProvenance>,
     },
     /// A workflow run the transcript follows live and restores settled.
     WorkflowRun(Box<WorkflowRunCard>),
@@ -2240,6 +2245,25 @@ pub enum ToolOutput {
     Mcp(McpOutput),
     /// An `code` snippet: its code, every server call it made, and how it ended.
     Code(CodeOutput),
+}
+
+/// Which image model drew a generated image, as `<backend>/<model>`, and
+/// what it cost, for the card's header.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageProvenance {
+    pub model: String,
+    pub cost: ImageCost,
+}
+
+impl ImageProvenance {
+    /// `openai/gpt-image-2.5-flare · $0.04`, or the model alone when the cost
+    /// is unknown.
+    pub fn header(&self) -> String {
+        match self.cost.label() {
+            Some(cost) => format!("{} · {cost}", self.model),
+            None => self.model.clone(),
+        }
+    }
 }
 
 /// How far a search reached before a bound stopped it. Both counts are lower
@@ -2343,6 +2367,10 @@ impl ToolOutput {
             Self::WriteCode {
                 byte_count, lines, ..
             } => Some(written_size(*byte_count, lines)),
+            Self::SavedImage {
+                generated: Some(generated),
+                ..
+            } => Some(generated.header()),
             Self::Diff { before, after, .. } => Some(crate::diff::stat(before, after)),
             Self::Patch { files } => Some(crate::diff::format_stat(
                 files.iter().map(|f| f.additions).sum(),
@@ -6283,6 +6311,7 @@ mod tests {
         ToolOutput::SavedImage {
             path: SAVED_IMAGE_PATH.into(),
             text: SAVED_IMAGE_TEXT.into(),
+            generated: None,
         }
     }
 
@@ -6291,11 +6320,48 @@ mod tests {
         let stored = serde_json::to_string(&saved_image()).unwrap();
         let restored: ToolOutput = serde_json::from_str(&stored).unwrap();
 
-        let ToolOutput::SavedImage { path, text } = restored else {
+        let ToolOutput::SavedImage { path, text, .. } = restored else {
             panic!("expected a saved image, got {restored:?}");
         };
         assert_eq!(path, SAVED_IMAGE_PATH);
         assert_eq!(text, SAVED_IMAGE_TEXT);
+    }
+
+    const IMAGE_MODEL: &str = "openai/gpt-image-2.5-flare";
+
+    #[test_case(ImageCost::Reported(0.04), "openai/gpt-image-2.5-flare · $0.04"; "reported")]
+    #[test_case(ImageCost::Estimated(0.04), "openai/gpt-image-2.5-flare · ≈$0.04"; "estimated")]
+    #[test_case(ImageCost::Subscription, "openai/gpt-image-2.5-flare · plan"; "plan")]
+    #[test_case(ImageCost::Unpriced, IMAGE_MODEL; "unpriced")]
+    fn a_generated_image_is_annotated_with_its_model_and_cost(cost: ImageCost, expected: &str) {
+        let output = ToolOutput::SavedImage {
+            path: SAVED_IMAGE_PATH.into(),
+            text: SAVED_IMAGE_TEXT.into(),
+            generated: Some(ImageProvenance {
+                model: IMAGE_MODEL.into(),
+                cost,
+            }),
+        };
+        let restored: ToolOutput =
+            serde_json::from_str(&serde_json::to_string(&output).unwrap()).unwrap();
+        assert_eq!(
+            restored.annotation(TokenScale::default()).as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn a_save_from_before_image_models_loads_without_provenance() {
+        let stored =
+            json!({ "SavedImage": { "path": SAVED_IMAGE_PATH, "text": SAVED_IMAGE_TEXT } });
+        let restored: ToolOutput = serde_json::from_value(stored).unwrap();
+        assert!(matches!(
+            restored,
+            ToolOutput::SavedImage {
+                generated: None,
+                ..
+            }
+        ));
     }
 
     #[test]

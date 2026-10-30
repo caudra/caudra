@@ -27,9 +27,9 @@ pub use catalog::{
 };
 pub use validate::{Issue, validate, validate_successor};
 pub use wire::{
-    Api, Availability, DecisionModel, Family, FastPricing, Generation, ModelEntry, Payload, Period,
-    PricePeriod, Pricing, PricingSchedule, PricingWindow, Provider, ReasoningOption, Snapshot,
-    Tier,
+    Api, Availability, DecisionModel, Family, FastPricing, Generation, ImageModel, ImagePricing,
+    ModelEntry, Payload, Period, PricePeriod, Pricing, PricingSchedule, PricingWindow, Provider,
+    ReasoningOption, Snapshot, Tier,
 };
 
 pub const FORMAT: u32 = 1;
@@ -202,6 +202,17 @@ pub(crate) mod tests {
         }],
         "decision_models": [{"protocol": "example", "prefixes": ["decision"], "source": "fixture",
             "pricing": {"input": 0.1, "output": 0.2, "cache_write": 0.0, "cache_read": 0.0}}],
+        "image_models": [
+            {"backend": "example", "id": "image-a", "display_name": "Image A", "default": true,
+                "pricing": {"type": "per_image", "image": 0.04, "by_quality": {"high": 0.16}, "input_image": 0.01},
+                "max_references": 4, "qualities": ["low", "high"], "seed": true, "source": "fixture"},
+            {"backend": "example", "id": "image-b", "display_name": "Image B",
+                "pricing": {"type": "per_megapixel", "first": 0.03, "extra": 0.015, "input": 0.015},
+                "source": "fixture"},
+            {"backend": "example", "id": "image-c", "display_name": "Image C",
+                "pricing": {"type": "tokens", "text_input": 5.0, "image_input": 8.0, "image_output": 30.0},
+                "source": "fixture"}
+        ],
         "catalog": {"catalog": {
             "name": "Example", "env": ["EXAMPLE_API_KEY"], "npm": "@ai-sdk/openai-compatible",
             "api": "https://example.com/v1", "models": {"model": {

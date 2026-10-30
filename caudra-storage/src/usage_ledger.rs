@@ -41,6 +41,7 @@ pub enum LedgerPurpose {
     Extract,
     ToolJsonRepair,
     Decision,
+    Image,
     Memory,
     Autopilot,
     CacheWarm,
@@ -58,6 +59,7 @@ impl LedgerPurpose {
             Self::Extract => "extract",
             Self::ToolJsonRepair => "tool_json_repair",
             Self::Decision => "decision",
+            Self::Image => "image",
             Self::Memory => "memory",
             Self::Autopilot => "autopilot",
             Self::CacheWarm => "cache_warm",
@@ -75,6 +77,7 @@ impl LedgerPurpose {
             "extract" => Some(Self::Extract),
             "tool_json_repair" => Some(Self::ToolJsonRepair),
             "decision" => Some(Self::Decision),
+            "image" => Some(Self::Image),
             "memory" => Some(Self::Memory),
             "autopilot" => Some(Self::Autopilot),
             "cache_warm" => Some(Self::CacheWarm),
@@ -87,6 +90,12 @@ impl LedgerPurpose {
     /// sees the spend as an event must not write another.
     pub const fn ledgered_at_source(self) -> bool {
         matches!(self, Self::Decision)
+    }
+
+    /// Whether a missing cost must stay missing. Its tokens are not chat
+    /// tokens, so pricing them at the session model's rates would invent one.
+    pub const fn never_estimated(self) -> bool {
+        matches!(self, Self::Decision | Self::Image)
     }
 }
 
@@ -109,6 +118,32 @@ pub struct TurnUsage {
     /// True when a subscription already covers this turn, so `cost` is the API
     /// list price for its tokens rather than money anyone owes.
     pub subscription: bool,
+}
+
+impl TurnUsage {
+    /// The ledger row this turn adds to, in the bucket `now` falls in.
+    pub fn entry(&self, now: u64, ephemeral: bool) -> LedgerEntry<'_> {
+        LedgerEntry {
+            bucket_start: bucket_for(now),
+            provider: &self.provider,
+            account: &self.account,
+            model: &self.model,
+            cwd: &self.cwd,
+            purpose: self.purpose,
+            ephemeral,
+            subscription: self.subscription,
+            usage: StoredTokenUsage {
+                input: self.input,
+                output: self.output,
+                cache_creation: self.cache_creation,
+                cache_read: self.cache_read,
+                cost: self.cost,
+                subscription_cost: None,
+                no_cost_estimate: self.purpose.never_estimated(),
+            },
+            cost: self.cost,
+        }
+    }
 }
 
 pub fn bucket_for(epoch_seconds: u64) -> i64 {
@@ -138,26 +173,7 @@ impl UsageLedger {
     }
 
     pub fn record_at(&self, turn: &TurnUsage, now: u64) -> Result<(), SessionError> {
-        self.database.record_usage(&LedgerEntry {
-            bucket_start: bucket_for(now),
-            provider: &turn.provider,
-            account: &turn.account,
-            model: &turn.model,
-            cwd: &turn.cwd,
-            purpose: turn.purpose,
-            ephemeral: self.ephemeral,
-            subscription: turn.subscription,
-            usage: StoredTokenUsage {
-                input: turn.input,
-                output: turn.output,
-                cache_creation: turn.cache_creation,
-                cache_read: turn.cache_read,
-                cost: turn.cost,
-                subscription_cost: None,
-                no_cost_estimate: turn.purpose == LedgerPurpose::Decision,
-            },
-            cost: turn.cost,
-        })
+        self.database.record_usage(&turn.entry(now, self.ephemeral))
     }
 
     pub fn buckets(&self, since: Option<i64>) -> Result<Vec<UsageBucket>, SessionError> {
@@ -559,6 +575,7 @@ mod tests {
     #[test_case(LedgerPurpose::Extract ; "extract")]
     #[test_case(LedgerPurpose::ToolJsonRepair ; "tool_json_repair")]
     #[test_case(LedgerPurpose::Decision ; "decision")]
+    #[test_case(LedgerPurpose::Image ; "image")]
     #[test_case(LedgerPurpose::Memory ; "memory")]
     #[test_case(LedgerPurpose::Autopilot ; "autopilot")]
     #[test_case(LedgerPurpose::CacheWarm ; "cache_warm")]

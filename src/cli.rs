@@ -1438,6 +1438,7 @@ pub enum AuthAction {
     Login {
         /// Provider slug (e.g. zai, openai, xai). Omit for interactive selection. With
         /// --decision: a preset (typesafe, openai), custom, or a configured endpoint name.
+        /// With --image: an image backend (e.g. bfl, fal, openai) or an [images.<name>] endpoint.
         provider: Option<String>,
         /// Authentication method: oauth or api-key for Anthropic, OpenAI, and xAI, oauth or import
         /// for copilot and copilot-enterprise
@@ -1453,20 +1454,27 @@ pub enum AuthAction {
         /// Set up a decision model endpoint instead of a chat provider
         #[arg(long, conflicts_with_all = ["method", "hostname", "name"])]
         decision: bool,
+        /// Save the API key of an image generation backend instead
+        #[arg(long, conflicts_with_all = ["method", "hostname", "name", "decision"])]
+        image: bool,
     },
-    /// Sign out of a provider account, or remove a decision endpoint
+    /// Sign out of a provider account, or remove a decision endpoint or image key
     Logout {
-        /// Provider slug (e.g. openai, xai), or with --decision a decision endpoint name
+        /// Provider slug (e.g. openai, xai), with --decision a decision endpoint name, or with
+        /// --image an image backend
         provider: String,
         /// Account to sign out of. May be left out when the provider has one.
-        #[arg(conflicts_with = "decision")]
+        #[arg(conflicts_with_all = ["decision", "image"])]
         name: Option<AccountName>,
         /// Sign out of every account of the provider
-        #[arg(long, conflicts_with_all = ["name", "decision"])]
+        #[arg(long, conflicts_with_all = ["name", "decision", "image"])]
         all: bool,
         /// Remove a decision endpoint: its stored key and its providers.toml table
         #[arg(long)]
         decision: bool,
+        /// Remove the saved key of an image backend
+        #[arg(long, conflicts_with = "decision")]
+        image: bool,
     },
     /// Show every provider's accounts, the one in use, and their quota
     Status {
@@ -2709,6 +2717,7 @@ mod tests {
                     hostname: None,
                     name: None,
                     decision: false,
+                    image: false,
                 }
             }) if provider == "openai"
         ));
@@ -2743,8 +2752,31 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Command::Auth {
-                action: AuthAction::Logout { provider, name: None, all: false, decision: true }
+                action: AuthAction::Logout { provider, name: None, all: false, decision: true, image: false }
             }) if provider == "tunnel"
+        ));
+    }
+
+    #[test_case(&["caudra", "auth", "login", "--image"], None; "menu")]
+    #[test_case(&["caudra", "auth", "login", "--image", "bfl"], Some("bfl"); "named")]
+    fn image_login_parses(args: &[&str], expected: Option<&str>) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthAction::Login { provider, image: true, decision: false, .. }
+            }) if provider.as_deref() == expected
+        ));
+    }
+
+    #[test]
+    fn image_logout_parses() {
+        let cli = Cli::try_parse_from(["caudra", "auth", "logout", "--image", "fal"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Auth {
+                action: AuthAction::Logout { provider, name: None, all: false, decision: false, image: true }
+            }) if provider == "fal"
         ));
     }
 
@@ -2760,6 +2792,7 @@ mod tests {
                     name: parsed,
                     all,
                     decision: false,
+                    image: false,
                 },
         }) = cli.command
         else {
@@ -2773,6 +2806,9 @@ mod tests {
     #[test_case(&["caudra", "auth", "logout", "anthropic", "work", "--all"]; "name_and_all")]
     #[test_case(&["caudra", "auth", "logout", "tunnel", "work", "--decision"]; "name_and_decision")]
     #[test_case(&["caudra", "auth", "login", "--decision", "openai", "--name", "work"]; "login_name_and_decision")]
+    #[test_case(&["caudra", "auth", "login", "--image", "--decision"]; "login_image_and_decision")]
+    #[test_case(&["caudra", "auth", "login", "--image", "openai", "--method", "api-key"]; "login_image_and_method")]
+    #[test_case(&["caudra", "auth", "logout", "fal", "work", "--image"]; "logout_name_and_image")]
     fn account_flags_conflict(args: &[&str]) {
         assert_eq!(
             Cli::try_parse_from(args).err().map(|error| error.kind()),

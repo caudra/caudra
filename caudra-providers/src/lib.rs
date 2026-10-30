@@ -4,6 +4,7 @@ mod cassette;
 pub mod decision_pricing;
 pub(crate) mod error;
 pub mod history;
+pub mod images;
 pub mod manifest;
 pub mod model;
 pub mod model_data;
@@ -43,7 +44,6 @@ pub use providers::catalog::{catalog_provider, catalog_providers, model_ids, mod
 pub use providers::copilot::auth as copilot_auth;
 pub use providers::dynamic;
 pub use providers::openai::auth as openai_auth;
-pub use providers::openai::images as openai_images;
 pub use providers::user_agent;
 pub use providers::xai::auth as xai_auth;
 pub use tokens::{

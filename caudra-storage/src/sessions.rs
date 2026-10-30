@@ -50,14 +50,14 @@ mod types;
 pub use crate::media::StoredImage;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_SQLITE_VALUE_BYTES, WriteTiming, compress_payload, decompress_payload,
-    deserialize_json, from_i64, from_i64_usize, id_from_row, to_i64,
+    deserialize_json, from_i64, from_i64_usize, id_from_row, merge_tool_bucket, to_i64,
 };
 pub use database::{
     CheckpointResult, HistoryReadLimits, HistoryReadReport, HistoryRecord,
-    HistorySessionReadReport, LedgerEntry, RuntimeRetry, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE,
-    SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES, SessionCursor, SessionDatabase,
-    SessionOpenEvent, SessionOpenRetry, SessionRecreation, SessionStorageStats, StoredCwd,
-    ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES,
+    HistorySessionReadReport, LedgerEntry, RuntimeDatabase, RuntimeRetry, SESSIONS_DB_FILE,
+    SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES, SessionCursor,
+    SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation, SessionStorageStats,
+    StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES,
     WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions, eager_load_limit,
     persistent_session_titles, set_eager_load_limit,
 };
@@ -1814,7 +1814,7 @@ where
         purpose: LedgerPurpose,
         mut usage: StoredTokenUsage,
     ) {
-        usage.no_cost_estimate |= purpose == LedgerPurpose::Decision;
+        usage.no_cost_estimate |= purpose.never_estimated();
         *self.usage_by_model.entry(model.to_owned()).or_default() += usage;
         *self
             .usage_by_purpose
@@ -2902,6 +2902,7 @@ mod tests {
     #[test_case(LedgerPurpose::Chat, true, true; "chat_preserves_explicit_protection")]
     #[test_case(LedgerPurpose::Decision, false, true; "decisions_disable_estimates")]
     #[test_case(LedgerPurpose::Decision, true, true; "decisions_keep_protection")]
+    #[test_case(LedgerPurpose::Image, false, true; "images_disable_estimates")]
     fn unpriced_usage_protection_survives_session_reload(
         purpose: LedgerPurpose,
         incoming: bool,

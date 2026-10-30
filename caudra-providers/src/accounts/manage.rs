@@ -12,7 +12,7 @@ use caudra_storage::accounts::{
     persist_account_selection, read_account_selection, rename_account_health,
 };
 
-use super::registry::{AccountKind, AccountStatus, invalidate, pool_status};
+use super::registry::{AccountKind, AccountStatus, follow_rename, invalidate, pool_status};
 use crate::AgentError;
 
 /// What signing out of an account undid besides its credential.
@@ -25,7 +25,8 @@ pub struct SignedOut {
 }
 
 /// Renames the stored credential, its quota readings, its `providers.toml`
-/// entry, and the pin on it, whichever of them exist.
+/// entry, and the pin on it, whichever of them exist. Conversations on it
+/// stay on it.
 pub fn rename_account(
     dir: &StateDir,
     provider: &str,
@@ -55,6 +56,7 @@ pub fn rename_account(
     if read_account_selection(dir, provider) == AccountSelection::Pinned(from.clone()) {
         persist_account_selection(dir, provider, &AccountSelection::Pinned(to.clone()))?;
     }
+    follow_rename(provider, from, to);
     invalidate(Some(provider));
     Ok(())
 }
@@ -135,14 +137,28 @@ pub fn move_account(provider: &str, name: &AccountName, offset: isize) -> Result
 
 /// Keeps the thresholds and windows `[SLUG.switching]` already sets.
 pub fn set_strategy(provider: &str, strategy: SwitchStrategy) -> Result<(), AgentError> {
+    edit_switching(provider, |switching| switching.strategy = strategy)
+}
+
+/// Keeps the strategy and windows `[SLUG.switching]` already sets.
+pub fn set_thresholds(
+    provider: &str,
+    switch_below: u8,
+    prefer_below: u8,
+) -> Result<(), AgentError> {
+    edit_switching(provider, |switching| {
+        switching.switch_below = switch_below;
+        switching.prefer_below = prefer_below;
+    })
+}
+
+fn edit_switching(provider: &str, edit: impl FnOnce(&mut SwitchingDef)) -> Result<(), AgentError> {
     let mut file = ProvidersFile::load().map_err(config_error)?;
-    let switching = SwitchingDef {
-        strategy,
-        ..file
-            .get(provider)
-            .and_then(|definition| definition.switching.clone())
-            .unwrap_or_default()
-    };
+    let mut switching = file
+        .get(provider)
+        .and_then(|definition| definition.switching.clone())
+        .unwrap_or_default();
+    edit(&mut switching);
     file.set_switching(provider, &switching)
         .and_then(|()| file.save())
         .map_err(config_error)?;

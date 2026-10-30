@@ -147,8 +147,10 @@ impl AccountDef {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchStrategy {
-    /// The first usable account in priority order.
+    /// The account whose quota resets soonest.
     #[default]
+    Drain,
+    /// The first usable account in priority order.
     Ordered,
     /// The account furthest ahead of its quota schedule.
     Paced,
@@ -157,6 +159,7 @@ pub enum SwitchStrategy {
 impl SwitchStrategy {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Drain => "drain",
             Self::Ordered => "ordered",
             Self::Paced => "paced",
         }
@@ -239,12 +242,12 @@ impl SwitchingDef {
         ConfigField {
             name: "strategy",
             ty: "string",
-            default: ConfigValue::Str(SwitchStrategy::Ordered.as_str()),
+            default: ConfigValue::Str(SwitchStrategy::Drain.as_str()),
             min: None,
             max: None,
             env: None,
             choices: &[],
-            description: "How Auto picks an account. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule, so capacity that is about to reset gets used first",
+            description: "How Auto picks an account. `drain` takes the account whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule",
         },
         ConfigField {
             name: "switch_below",
@@ -278,7 +281,7 @@ impl SwitchingDef {
         },
     ];
 
-    fn validate(&self, provider: &str) -> Result<(), AccountsConfigError> {
+    pub fn validate(&self, provider: &str) -> Result<(), AccountsConfigError> {
         if self.switch_below >= self.prefer_below || self.prefer_below > MAX_PERCENT {
             return Err(AccountsConfigError::Thresholds {
                 provider: provider.into(),
@@ -789,8 +792,30 @@ base_url = "https://openai.example/v1"
 
         assert_eq!(switching.switch_below, DEFAULT_SWITCH_BELOW);
         assert_eq!(switching.prefer_below, DEFAULT_PREFER_BELOW);
-        assert_eq!(switching.strategy, SwitchStrategy::Ordered);
+        assert_eq!(switching.strategy, SwitchStrategy::Drain);
         assert_eq!(switching.windows, None);
+    }
+
+    #[test_case(SwitchStrategy::Drain ; "drain")]
+    #[test_case(SwitchStrategy::Ordered ; "ordered")]
+    #[test_case(SwitchStrategy::Paced ; "paced")]
+    fn strategies_parse_by_name(strategy: SwitchStrategy) {
+        let text = format!(
+            "[anthropic.switching]\nstrategy = \"{}\"\n",
+            strategy.as_str()
+        );
+        let config: ProvidersConfig = parse_config(&text).unwrap();
+
+        assert_eq!(
+            config
+                .get(PROVIDER)
+                .unwrap()
+                .switching
+                .as_ref()
+                .unwrap()
+                .strategy,
+            strategy
+        );
     }
 
     #[test_case("[[anthropic.accounts]]\nname = \"personal\"\n", true ; "accounts_only")]
@@ -1056,6 +1081,30 @@ base_url = "https://openai.example/v1"
         let reparsed = reparsed(&file);
         assert_eq!(reparsed.get(UNLISTED).unwrap().switching, Some(switching));
         assert!(!reparsed.config.defines_provider(UNLISTED));
+    }
+
+    #[test]
+    fn full_drain_thresholds_keep_the_strategy() {
+        let mut file = edited();
+        let switching = SwitchingDef {
+            strategy: SwitchStrategy::Paced,
+            switch_below: 0,
+            prefer_below: 1,
+            ..SwitchingDef::default()
+        };
+
+        file.set_switching(PROVIDER, &switching).unwrap();
+        let rendered = file.render();
+
+        assert_survives(&rendered, &KEPT);
+        assert!(
+            rendered.contains("switch_below = 0\nprefer_below = 1"),
+            "{rendered}"
+        );
+        assert_eq!(
+            reparsed(&file).get(PROVIDER).unwrap().switching,
+            Some(switching)
+        );
     }
 
     #[test]

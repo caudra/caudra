@@ -19,10 +19,10 @@ use super::card_decisions::{self, ChildDecisions};
 use super::mcp_card::McpCall;
 use super::tool_display::{
     ACTIVITY_BODY_PAD, ScrollTail, TREE_BRANCH, TREE_GAP, TREE_LAST, TREE_TRUNK, annotation_spans,
-    append_annotation, batch_sigil_style, compact_args_for, header_spans, header_timeout,
-    header_workdir, inflected_header, keeps_clock, label_spans, names_tool, progress_lines,
-    raw_toggle_label, repeats_tool, report_header, report_markdown, report_message,
-    scroll_footer_text, subagent_annotation, title,
+    append_annotation, batch_sigil_style, call_header, compact_args_for, header_spans,
+    header_timeout, header_workdir, inflected_header, keeps_clock, label_spans, names_job,
+    names_tool, progress_lines, raw_toggle_label, repeats_tool, report_markdown, report_message,
+    returned_result, returned_result_size, scroll_footer_text, subagent_annotation, title,
 };
 use super::{
     ToolProgress, code_card, environment_card, is_collapsible, json_text, json_tree, mcp_card,
@@ -1172,13 +1172,13 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
         };
         let body_indent = format!("{continuation}{body_pad}");
         let (sigil, label, tense) = title(&entry.tool, entry.status.into(), entry.status.stage());
-        let report_title = report_header(&entry.tool, &entry.summary, entry.raw_input.as_ref());
-        let inflected = inflected_header(&entry.tool, &report_title, tense);
+        let call_title = call_header(&entry.tool, &entry.summary, entry.raw_input.as_ref());
+        let inflected = inflected_header(&entry.tool, &call_title, tense);
         // Once the body carries the script, the row keeps only what the body
         // does not say. The same trade a card's header makes, and for the same
         // reason: the body's copy is the numbered, highlighted one.
         let summary = match has_output
-            && (body_repeats_summary(entry) || matches!(entry.output, Some(ToolOutput::Tasks(_))))
+            && (body_repeats_summary(entry) || names_job(&entry.tool, entry.output.as_ref()))
         {
             true => "",
             false => &inflected,
@@ -1224,7 +1224,7 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
             child_annotation(
                 entry,
                 limits.progress.get(&index),
-                limits.models.get(&index).map(String::as_str),
+                limits.models.get(&index),
                 limits.token_scale,
             )
             .as_deref(),
@@ -1571,6 +1571,7 @@ pub struct ChildChips {
 fn holds_a_body(entry: &BatchToolEntry) -> bool {
     entry.input.is_some()
         || report_message(&entry.tool, entry.raw_input.as_ref()).is_some()
+        || returned_result(&entry.tool, entry.raw_input.as_ref()).is_some()
         || entry
             .output
             .as_ref()
@@ -1588,21 +1589,25 @@ fn holds_a_body(entry: &BatchToolEntry) -> bool {
 /// otherwise: both are drawn in the plain tense, so with nothing to separate
 /// them a batch cut short looks like a batch that went wrong.
 ///
-/// A dispatching child's tally leads, so a row reads the way its own card's
-/// header does: what the run did, then what the call has to say about it. It
-/// rides the row running as well as settled, because hung off the child as a
-/// node it would be a branch of the tree holding nothing but a clock, with the
-/// child's own body drawn to the left of it. A subagent child's model follows
-/// the tally, as on a standalone card.
+/// A subagent child's model and thinking level lead, then its tally, so a row
+/// reads the way its own card's header does: what the run is on, what it did,
+/// then what the call has to say about it. The tally rides the row running as
+/// well as settled, because hung off the child as a node it would be a branch
+/// of the tree holding nothing but a clock, with the child's own body drawn to
+/// the left of it.
 fn child_annotation(
     entry: &BatchToolEntry,
     progress: Option<&ToolProgress>,
-    model: Option<&str>,
+    model: Option<&SubagentModel>,
     scale: TokenScale,
 ) -> Option<String> {
-    let own = match entry.output.as_ref() {
-        Some(ToolOutput::Peers(output)) => Some(output.annotation()),
-        _ => entry.annotation.clone(),
+    let own = match (
+        returned_result(&entry.tool, entry.raw_input.as_ref()),
+        entry.output.as_ref(),
+    ) {
+        (Some(result), _) => returned_result_size(result, scale),
+        (None, Some(ToolOutput::Peers(output))) => Some(output.annotation()),
+        (None, _) => entry.annotation.clone(),
     }
     .or_else(|| match entry.status {
         BatchToolStatus::Pending => Some(QUEUED_ANNOTATION.to_owned()),
@@ -1683,6 +1688,32 @@ fn child_body(
             truncation: false,
             span: None,
             images: Vec::new(),
+        };
+    }
+    if let Some(result) = returned_result(&entry.tool, entry.raw_input.as_ref()) {
+        let tree = ChildBody::from(render_tree_content(result, &folds, limits));
+        let Some(output) = output else {
+            return tree;
+        };
+        let (mut lines, source) = plain_body(&output.as_text(), limits.width);
+        let mut trace = SourceTrace::default();
+        trace.record(0, source);
+        match tree.source {
+            Some(source) => trace.record(lines.len(), source),
+            None => trace.abandon(),
+        }
+        let mut rows = vec![None; lines.len()];
+        rows.extend(tree.rows);
+        let mut links = LinkMap::none_for(&lines);
+        links.rows.extend(tree.links.rows);
+        lines.extend(tree.lines);
+        let source = trace.finish(&lines);
+        return ChildBody {
+            rows,
+            links,
+            source,
+            lines,
+            ..tree
         };
     }
     if entry.status != BatchToolStatus::Error
@@ -3536,14 +3567,16 @@ pub(crate) fn nested_child_rests_open(
 }
 
 /// Whether a child rests whole: a recognised server's answer, which Caudra
-/// draws to be read and three rows of which say next to nothing, or a picture,
-/// which is what the call was for. Unlike [`always_whole`] a click still folds
-/// it, and compact and the always-collapsed list fold it the way they fold its
-/// own card.
+/// draws to be read and three rows of which say next to nothing, a picture,
+/// which is what the call was for, or a returned result, whose tree is all the
+/// call said. Unlike [`always_whole`] a click still folds it, and compact and
+/// the always-collapsed list fold it the way they fold its own card.
 pub(crate) fn rests_open(policy: &CardPolicy, entry: &BatchToolEntry) -> bool {
-    !policy.compact
-        && !policy.stays_collapsed(&entry.tool, entry.effect)
-        && match &entry.output {
+    if policy.compact || policy.stays_collapsed(&entry.tool, entry.effect) {
+        return false;
+    }
+    returned_result(&entry.tool, entry.raw_input.as_ref()).is_some()
+        || match &entry.output {
             Some(ToolOutput::Mcp(McpOutput { kind: Some(_), .. })) => true,
             Some(ToolOutput::Image { .. } | ToolOutput::SavedImage { .. }) => {
                 entry.status == BatchToolStatus::Success
@@ -3590,16 +3623,23 @@ pub type ChildLive = Arc<HashMap<usize, String>>;
 /// only those draw a clock worth counting up.
 pub type ChildStarted = Arc<HashMap<usize, Instant>>;
 
+/// The model a subagent runs on, and its thinking level when it set one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubagentModel {
+    pub model: String,
+    pub thinking: Option<String>,
+}
+
 /// The model each subagent child of one batch runs on, by index in the
 /// roster.
-pub type ChildModels = Arc<HashMap<usize, String>>;
+pub type ChildModels = Arc<HashMap<usize, SubagentModel>>;
 
 /// The model the subagent behind each call runs on. Kept apart from the
 /// annotation, which live usage and the call's answer both rewrite.
 #[derive(Default)]
 pub struct SubagentModels {
     /// A call drawn as its own card, by its id.
-    pub cards: HashMap<String, String>,
+    pub cards: HashMap<String, SubagentModel>,
     /// A batch child, on its batch's roster, by the batch's id.
     pub children: HashMap<String, ChildModels>,
 }
@@ -4600,6 +4640,40 @@ pub(crate) fn render_mcp_content(
     (content, card.has_raw_view)
 }
 
+/// `value` as one tree that rests whole, each row the node a click on it folds or opens.
+pub(crate) fn render_tree_content(
+    value: &Value,
+    folds: &TreeFolds,
+    limits: &RenderLimits,
+) -> ToolContent {
+    let (lines, source, nodes) =
+        tree_body(value, &folds.folded(0, false), limits.width).unwrap_or_default();
+    let rows = nodes
+        .into_iter()
+        .map(|node| {
+            node.map(|node| RowTarget::Node {
+                child: STANDALONE_CHILD,
+                tree: 0,
+                node,
+            })
+        })
+        .collect();
+    wrapped_content(
+        ToolContent {
+            highlights: Vec::new(),
+            links: LinkMap::none_for(&lines),
+            rows,
+            truncation: false,
+            scroll_spans: Vec::new(),
+            source: Some(source),
+            chips: Vec::new(),
+            images: Vec::new(),
+            lines,
+        },
+        limits.width,
+    )
+}
+
 /// Rows that all stand for `text` as a whole, so a selection touching any of them copies all of it,
 /// once.
 fn whole_source(text: String, lines: &[Line<'static>]) -> BodySource {
@@ -4728,6 +4802,7 @@ mod tests {
     use crate::components::tool_display::{AWAITING_APPROVAL, WRITING_COMMAND};
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
+    use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, HostedResult};
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
@@ -4753,7 +4828,7 @@ mod tests {
         }
     }
 
-    use ratatui::style::Color;
+    use ratatui::style::{Color, Modifier};
 
     const READ_MAX_LINES: usize = 5;
     const TASK_CONTROL_TOOL: &str = "task_control";
@@ -6382,6 +6457,45 @@ mod tests {
         RenderLimits::new(false, PARENT_BUDGET, views, TOOL_LINES)
     }
 
+    const RESULT_SUMMARY: &str = "Writer lock found";
+    const RESULT_ACK: &str = "Output recorded.";
+    const RESULT_REJECTED: &str = "Input does not match the required schema.";
+
+    #[test_case(BatchToolStatus::Success, RESULT_ACK; "accepted")]
+    #[test_case(BatchToolStatus::Error, RESULT_REJECTED; "rejected")]
+    fn a_returned_result_child_rests_open_as_its_tree(status: BatchToolStatus, reply: &str) {
+        let result = serde_json::json!({ "summary": RESULT_SUMMARY });
+        let output = ToolOutput::Plain(reply.into());
+        let reply_size = output.annotation(TokenScale::UNIT).unwrap();
+        let entry = BatchToolEntry {
+            summary: STRUCTURED_OUTPUT_TOOL.into(),
+            status,
+            annotation: Some(reply_size.clone()),
+            output: Some(output),
+            raw_input: Some(result.clone()),
+            ..batch_entry(STRUCTURED_OUTPUT_TOOL, 0)
+        };
+        let limits = limits(BatchViews::default()).with_width(200);
+        assert!(rests_open(&limits.policy, &entry));
+        let card = render_batch(from_ref(&entry), false, &limits);
+        let header = line_text(&card.lines[0]);
+        let text: String = card.lines.iter().map(line_text).collect();
+        let result_size = returned_result_size(&result, TokenScale::UNIT).unwrap();
+        assert!(header.contains(&result_size), "{header}");
+        assert!(!header.contains(&reply_size), "{header}");
+        assert!(!text.contains(STRUCTURED_OUTPUT_TOOL), "{text}");
+        let reply = text.find(reply);
+        let tree = text.find(RESULT_SUMMARY);
+        assert!(reply.is_some() && tree > reply, "{text}");
+        assert!(card.rows.contains(&Some(RowTarget::Node {
+            child: 0,
+            tree: 0,
+            node: json_tree::ROOT,
+        })));
+        assert_eq!(card.rows.len(), card.lines.len());
+        assert_eq!(card.links.rows.len(), card.lines.len());
+    }
+
     const REPORT_TOOL: &str = "report_to_parent";
     const REPORT_TITLE: &str = "Validation finding";
     const REPORT_ACK: &str = "Report durably recorded; no reply is expected.";
@@ -7996,6 +8110,58 @@ mod tests {
             assert_eq!(row.spans[0], SpanSource::Chrome, "{ADMITTED_METADATA_MSG}");
             assert_eq!(links[0], None, "{ADMITTED_METADATA_MSG}");
         }
+    }
+
+    const TASK_ROW_MODEL: &str = "anthropic/claude-opus-5-5";
+    const TASK_ROW_THINKING: &str = "xhigh";
+    const TASK_ROW_MSG: &str = "a batched task's row names its job in italics, then its model, \
+                                thinking level and tally, while it runs and once it settles";
+
+    #[test_case(BatchToolStatus::Running, NESTED_RUNNING ; "running")]
+    #[test_case(BatchToolStatus::Success, NESTED_SETTLED ; "settled")]
+    fn a_batched_task_row_names_its_job_and_what_it_runs_on(status: BatchToolStatus, verb: &str) {
+        let _clock = FrozenClock::at(Duration::ZERO);
+        let mut entries = admitted_task_entries(false, ADMITTED_RUNNING);
+        entries[ADMITTED_CHILD].status = status;
+        let title = entries[ADMITTED_CHILD].summary.clone();
+        let progress = retained_progress();
+        let tally = SubagentProgress::tally(progress.report.tools, progress.elapsed());
+        let limits = limits(BatchViews::default())
+            .with_width(ADMITTED_WIDE_WIDTH)
+            .with_progress(
+                Arc::new(HashMap::from([(ADMITTED_CHILD, progress)])),
+                Arc::default(),
+                Arc::default(),
+            )
+            .with_models(Arc::new(HashMap::from([(
+                ADMITTED_CHILD,
+                SubagentModel {
+                    model: TASK_ROW_MODEL.to_owned(),
+                    thinking: Some(TASK_ROW_THINKING.to_owned()),
+                },
+            )])));
+
+        let card = render_batch(&entries, false, &limits);
+
+        let row = card
+            .lines
+            .iter()
+            .find(|line| line_text(line).contains(verb))
+            .expect(TASK_ROW_MSG);
+        assert!(
+            line_text(row).contains(&format!(
+                "{verb} {title} ({TASK_ROW_MODEL} · {TASK_ROW_THINKING} · {tally}"
+            )),
+            "{TASK_ROW_MSG}: {}",
+            line_text(row)
+        );
+        assert!(
+            row.spans
+                .iter()
+                .any(|span| span.content == title
+                    && span.style.add_modifier.contains(Modifier::ITALIC)),
+            "{TASK_ROW_MSG}"
+        );
     }
 
     #[test]

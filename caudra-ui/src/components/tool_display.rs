@@ -13,8 +13,8 @@ use caudra_storage::background::JobKind;
 use code_view::{
     BatchLiveMap, BatchProgressMap, BatchStartedMap, BatchViewMap, BatchViews, BodySource,
     CardPolicy, ChildChips, CodeRole, Disclosure, HighlightRegion, RenderLimits, RowTarget,
-    STANDALONE_CHILD, ScrollSpan, ScrollWindow, SourceTrace, SubagentModels, ToolContent,
-    UNCONSTRAINED_WIDTH, WrappedRows,
+    STANDALONE_CHILD, ScrollSpan, ScrollWindow, SourceTrace, SubagentModel, SubagentModels,
+    ToolContent, UNCONSTRAINED_WIDTH, WrappedRows,
 };
 
 use std::borrow::Cow;
@@ -37,6 +37,7 @@ use caudra_providers::{TokenScale, token_label};
 
 use crate::inline_image::ImageSpan;
 use crate::markdown::{LinkMap, expand_notice, should_truncate, text_to_painted};
+use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::decisions::NoteOutcome;
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
 use caudra_agent::tools::native::peers::{
@@ -67,6 +68,7 @@ const REPORT_TOOL_NAME: &str = "report_to_parent";
 const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 const REPORT_BLOCKED: &str = "Blocked";
 const REPORT_TITLE_MAX_CHARS: usize = 80;
+const FIELD_LIST_SEPARATOR: &str = ", ";
 
 pub(crate) fn task_details(task: &TaskCard) -> String {
     let mut lines = Vec::new();
@@ -529,6 +531,7 @@ const UPDATE: Inflection = ("Update", "Updating", "Updated");
 const LOAD_SKILL: Inflection = ("Load skill", "Loading skill", "Skill loaded");
 const ASK: Inflection = ("Ask", "Asking", "Asked");
 const REPORT: Inflection = ("Report", "Reporting", "Reported");
+const RETURN_RESULT: Inflection = ("Return result", "Returning result", "Returned result");
 const VIEW: Inflection = ("View", "Viewing", "Viewed");
 const DRAW: Inflection = ("Generate image", "Generating image", "Generated image");
 /// A store reached by sub-command. The verb is the `command` argument, which
@@ -656,6 +659,7 @@ const COMPACT_TOOLS: &[(&str, CompactTool)] = &[
         REPORT,
         &["title", "message", "blocked"],
     ),
+    tool_row(STRUCTURED_OUTPUT_TOOL, '↵', RETURN_RESULT, &[]),
     // `command` is folded by name rather than left to the containment check,
     // because the header spells the verb in a tense the argument never had.
     tool_row(
@@ -1097,14 +1101,7 @@ pub(super) fn report_header<'a>(
         text.lines()
             .map(str::trim)
             .find(|line| !line.is_empty())
-            .map(|line| {
-                let mut title = escape_terminal_controls(line);
-                if let Some((cut, _)) = title.char_indices().nth(REPORT_TITLE_MAX_CHARS) {
-                    title.truncate(cut);
-                    title.push(ELLIPSIS);
-                }
-                title
-            })
+            .map(bounded_title)
     };
     let title = raw_input
         .and_then(|input| input.get("title"))
@@ -1127,6 +1124,46 @@ pub(super) fn report_header<'a>(
         Some(true) => format!("{REPORT_BLOCKED}{ACTIVITY_SEPARATOR}{title}"),
         _ => title,
     })
+}
+
+/// What a card's header says after its label. A report is named by its
+/// title and a returned result by the fields it holds, since the tool's own
+/// name is all the dispatcher gives either of them.
+pub(super) fn call_header<'a>(
+    tool: &str,
+    header: &'a str,
+    raw_input: Option<&Value>,
+) -> Cow<'a, str> {
+    if names_tool(STRUCTURED_OUTPUT_TOOL, tool) {
+        return Cow::Owned(result_fields(raw_input).unwrap_or_default());
+    }
+    report_header(tool, header, raw_input)
+}
+
+fn result_fields(raw_input: Option<&Value>) -> Option<String> {
+    let fields = raw_input?.as_object().filter(|fields| !fields.is_empty())?;
+    let names: Vec<&str> = fields.keys().map(String::as_str).collect();
+    Some(bounded_title(&names.join(FIELD_LIST_SEPARATOR)))
+}
+
+/// The value a returned result's card draws as a tree.
+pub(super) fn returned_result<'a>(tool: &str, raw_input: Option<&'a Value>) -> Option<&'a Value> {
+    raw_input.filter(|input| names_tool(STRUCTURED_OUTPUT_TOOL, tool) && input.is_object())
+}
+
+/// A returned result's size as its tree draws it, the value the parent receives.
+pub(super) fn returned_result_size(result: &Value, scale: TokenScale) -> Option<String> {
+    let pretty = serde_json::to_string_pretty(result).ok()?;
+    ToolOutput::Plain(pretty.into()).annotation(scale)
+}
+
+fn bounded_title(line: &str) -> String {
+    let mut title = escape_terminal_controls(line);
+    if let Some((cut, _)) = title.char_indices().nth(REPORT_TITLE_MAX_CHARS) {
+        title.truncate(cut);
+        title.push(ELLIPSIS);
+    }
+    title
 }
 
 pub(super) fn report_message<'a>(tool: &str, raw_input: Option<&'a Value>) -> Option<&'a str> {
@@ -1239,6 +1276,12 @@ pub(super) fn header_spans(
     .any(|peer_tool| names_tool(peer_tool, tool))
     {
         return vec![Span::styled(escape_terminal_controls(header), base)];
+    }
+    if names_tool(TASK_TOOL_NAME, tool) {
+        return vec![Span::styled(
+            escape_terminal_controls(header),
+            base.add_modifier(Modifier::ITALIC),
+        )];
     }
     if is_shell_command(tool, header, raw_input) {
         return overlay(command_spans(header), base);
@@ -1360,6 +1403,10 @@ fn compact_args(
     header_keys: &[&str],
     output: Option<&ToolOutput>,
 ) -> Option<String> {
+    // A returned result's header names its fields and its tree shows them.
+    if tool == Some(STRUCTURED_OUTPUT_TOOL) {
+        return None;
+    }
     let fields = raw_input?.as_object()?;
     let result_keys = match (tool, output) {
         (Some(FILE_READ_TOOL_NAME), Some(ToolOutput::ReadCode { .. })) => READ_RESULT_KEYS,
@@ -3111,8 +3158,8 @@ pub(super) fn shell_job(output: Option<&ToolOutput>) -> Option<&TaskCard> {
     }
 }
 
-/// What the header says in parentheses: how much work the call has done, then
-/// what it spent doing it.
+/// What the header says in parentheses: what a subagent runs on, how much work
+/// the call has done, then what it spent doing it.
 ///
 /// Composed here rather than stored, because a running subagent's clock keeps
 /// counting past its last report and a stored string would show it stopped.
@@ -3121,18 +3168,26 @@ pub(super) fn shell_job(output: Option<&ToolOutput>) -> Option<&TaskCard> {
 /// A task card's annotation was written when its receipt landed, so the state
 /// it names is `receipt_state`, which the job has since moved on from. A
 /// folded row says the state the job is in now; an open card names it in its
-/// body, so its header leaves it out. `model` is the subagent's, which follows
+/// body, so its header leaves it out. `model` is the subagent's, which leads
 /// the tally on a running and a settled card alike.
 fn header_annotation(
     msg: &DisplayMessage,
     receipt_state: Option<&str>,
     open: bool,
-    model: Option<&str>,
+    model: Option<&SubagentModel>,
+    scale: TokenScale,
 ) -> Option<String> {
     let tally = msg
         .progress
         .as_ref()
         .map(|progress| SubagentProgress::tally(progress.report.tools, progress.elapsed()));
+    let result = msg
+        .role
+        .tool_name()
+        .and_then(|tool| returned_result(tool, msg.tool_raw_input.as_deref()));
+    if let Some(result) = result {
+        return subagent_annotation(tally, model, returned_result_size(result, scale));
+    }
     let own = match msg.tool_output.as_deref() {
         Some(ToolOutput::Peers(output)) => Some(output.annotation()),
         Some(ToolOutput::Tasks(tasks)) => match (tasks.as_slice(), msg.annotation.as_deref()) {
@@ -3148,19 +3203,25 @@ fn header_annotation(
     subagent_annotation(tally, model, own)
 }
 
-/// A subagent's tally, then its model, then what the call has to say. The run
-/// also announces its model live to whoever dispatched it, which a Lua plugin
-/// reads, so an annotation that is only that model is not said twice.
+/// A subagent's model and thinking level, then its tally, then what the call
+/// has to say. The run also announces its model live to whoever dispatched it,
+/// which a Lua plugin reads, so an annotation that is only that model is not
+/// said twice.
 pub(super) fn subagent_annotation(
     tally: Option<String>,
-    model: Option<&str>,
+    model: Option<&SubagentModel>,
     own: Option<String>,
 ) -> Option<String> {
-    let own = own.filter(|own| Some(own.as_str()) != model);
-    [tally, model.map(str::to_owned), own]
-        .into_iter()
-        .flatten()
-        .reduce(|joined, part| format!("{joined}{ACTIVITY_SEPARATOR}{part}"))
+    let own = own.filter(|own| model.is_none_or(|model| *own != model.model));
+    [
+        model.map(|model| model.model.clone()),
+        model.and_then(|model| model.thinking.clone()),
+        tally,
+        own,
+    ]
+    .into_iter()
+    .flatten()
+    .reduce(|joined, part| format!("{joined}{ACTIVITY_SEPARATOR}{part}"))
 }
 
 /// The annotation with its part that names `stale` replaced by `current`, or
@@ -3232,13 +3293,13 @@ pub fn build_tool_lines(
     // follows the subagent's activity and scrolls that heading away, so the
     // header keeps the title.
     if expansion.is_some()
-        && matches!(msg.tool_output.as_deref(), Some(ToolOutput::Tasks(_)))
+        && names_job(tool_name, msg.tool_output.as_deref())
         && msg.progress.as_ref().filter(follows).is_none()
     {
         header = "";
     }
-    let report_title = report_header(tool_name, header, msg.tool_raw_input.as_deref());
-    let header = report_title.as_ref();
+    let call_title = call_header(tool_name, header, msg.tool_raw_input.as_deref());
+    let header = call_title.as_ref();
     let is_report = names_tool(REPORT_TOOL_NAME, tool_name);
     let expanded = expansion.unwrap_or_default();
     // The card's own record of what is running, until a snapshot supersedes
@@ -3264,8 +3325,14 @@ pub fn build_tool_lines(
     let mut b = ToolLineBuilder::new(rctx.width, indicator, limits);
     b.stage = msg.tool_stage;
     b.apply_output_format(msg.tool_output.as_deref());
-    let model = rctx.subagent_models.cards.get(call_id).map(String::as_str);
-    let mut report = header_annotation(msg, receipt_state, expansion.is_some(), model);
+    let model = rctx.subagent_models.cards.get(call_id);
+    let mut report = header_annotation(
+        msg,
+        receipt_state,
+        expansion.is_some(),
+        model,
+        rctx.token_scale,
+    );
     if let Some(timeout) = header_timeout(tool_name, msg.tool_raw_input.as_deref()) {
         append_annotation(&mut report, &timeout_annotation(timeout));
     }
@@ -3378,6 +3445,29 @@ pub fn build_tool_lines(
             false,
         );
         b.push_resolved_output(&resolved);
+        return b.finish(None, None);
+    }
+    // A returned result is the value the call was given, drawn as a tree under
+    // the tool's reply: an acknowledgement, or what the schema refused.
+    if let Some(result) = returned_result(tool_name, msg.tool_raw_input.as_deref()) {
+        let resolved = resolve_output(
+            msg.tool_output.as_deref(),
+            body,
+            None,
+            msg.truncated_lines,
+            RenderLimits {
+                budget: usize::MAX,
+                scroll: None,
+                ..b.limits.clone()
+            },
+            false,
+        );
+        b.push_resolved_output(&resolved);
+        let folds = b.limits.views.tree_folds(STANDALONE_CHILD);
+        b.push_content(code_view::render_tree_content(result, &folds, &b.limits));
+        if let Ok(text) = serde_json::to_string_pretty(result) {
+            b.push_search_text(&text);
+        }
         return b.finish(None, None);
     }
     let mcp_call = is_mcp_call(tool_name, header, msg.tool_output.as_deref());
@@ -3500,6 +3590,13 @@ fn follows_progress(
     open: bool,
 ) -> bool {
     (indicator == Indicator::InProgress || progress.is_live()) && (!compact || open)
+}
+
+/// Whether the job receipt a call answered with names it below its header, so
+/// the header can leave the title to it. A task's title is what tells its rows
+/// apart, so the task keeps it on its own row.
+pub(super) fn names_job(tool: &str, output: Option<&ToolOutput>) -> bool {
+    matches!(output, Some(ToolOutput::Tasks(_))) && !names_tool(TASK_TOOL_NAME, tool)
 }
 
 fn project_task_output(
@@ -3781,6 +3878,7 @@ mod tests {
     use crate::components::command_text::tests::{
         NOT_TOLD_APART, assert_command_coloured, coloured,
     };
+    use crate::components::json_tree;
     use crate::components::{DisplayRole, ToolRole};
     use crate::inline_image::tests::{png_bytes, png_source};
     use crate::markdown::{TRUNCATION_PREFIX, truncate_output};
@@ -4374,6 +4472,131 @@ mod tests {
             report_header(REPORT_TOOL_NAME, header, raw.as_ref()),
             expected
         );
+    }
+
+    const RESULT_ACK: &str = "Output recorded.";
+    const RESULT_REJECTED: &str = "Input does not match the required schema.";
+    const RESULT_SUMMARY: &str = "Writer lock found";
+    const RESULT_FINDING: &str = "pool.rs:42";
+    const RESULT_FIELDS: &str = "Returned result summary, findings, confidence";
+
+    fn result_input() -> Value {
+        serde_json::json!({
+            "summary": RESULT_SUMMARY,
+            "findings": [RESULT_FINDING],
+            "confidence": 0.9,
+        })
+    }
+
+    fn result_msg(status: ToolStatus) -> DisplayMessage {
+        DisplayMessage {
+            role: DisplayRole::Tool(Box::new(ToolRole {
+                id: "t1".into(),
+                effect: ToolEffect::ReadOnly,
+                status,
+                name: STRUCTURED_OUTPUT_TOOL.into(),
+            })),
+            tool_raw_input: Some(Arc::new(result_input())),
+            ..bash_msg(
+                STRUCTURED_OUTPUT_TOOL,
+                status,
+                None,
+                match status {
+                    ToolStatus::Success => Some(ToolOutput::Plain(RESULT_ACK.into())),
+                    ToolStatus::Error => Some(ToolOutput::Plain(RESULT_REJECTED.into())),
+                    ToolStatus::InProgress => None,
+                },
+            )
+        }
+    }
+
+    #[test_case(Some(result_input()), "summary, findings, confidence"; "fields_in_order")]
+    #[test_case(Some(serde_json::json!({"a\u{1b}[31m": 1})), "a\\u{1b}[31m"; "escapes_controls")]
+    #[test_case(Some(serde_json::json!([1])), ""; "array")]
+    #[test_case(Some(serde_json::json!("text")), ""; "scalar")]
+    #[test_case(Some(serde_json::json!({})), ""; "empty_object")]
+    #[test_case(None, ""; "missing_input")]
+    fn returned_results_are_named_by_their_fields(raw: Option<Value>, expected: &str) {
+        assert_eq!(
+            call_header(STRUCTURED_OUTPUT_TOOL, STRUCTURED_OUTPUT_TOOL, raw.as_ref()),
+            expected
+        );
+    }
+
+    #[test]
+    fn returned_result_fields_are_bounded() {
+        let raw = serde_json::json!({"界".repeat(REPORT_TITLE_MAX_CHARS + 1): 1});
+        assert_eq!(
+            call_header(STRUCTURED_OUTPUT_TOOL, STRUCTURED_OUTPUT_TOOL, Some(&raw)),
+            format!("{}{ELLIPSIS}", "界".repeat(REPORT_TITLE_MAX_CHARS))
+        );
+    }
+
+    #[test_case(false; "normal")]
+    #[test_case(true; "compact")]
+    fn returned_results_draw_their_value_as_an_open_tree(compact: bool) {
+        let ack_size = ToolOutput::Plain(RESULT_ACK.into())
+            .annotation(TokenScale::UNIT)
+            .unwrap();
+        let result_size = returned_result_size(&result_input(), TokenScale::UNIT).unwrap();
+        let mut msg = result_msg(ToolStatus::Success);
+        msg.annotation = Some(ack_size.clone());
+        let card = build_tool_lines(
+            &msg,
+            ToolStatus::Success,
+            &RenderCtx {
+                compact,
+                ..test_rctx(UNBROKEN)
+            },
+            Some(exp(false)),
+        );
+        let header = line_text(&card.lines[0]);
+        let text = lines_text(&card);
+        assert!(header.contains(RESULT_FIELDS), "{header}");
+        assert!(header.contains(&result_size), "{header}");
+        assert!(!header.contains(&ack_size), "{header}");
+        assert!(!header.contains('['), "{header}");
+        assert!(text.contains(RESULT_SUMMARY), "{text}");
+        assert!(text.contains(RESULT_FINDING), "{text}");
+        assert!(!text.contains(STRUCTURED_OUTPUT_TOOL), "{text}");
+        assert!(card.search_text.contains(RESULT_FINDING));
+        assert!(card.rows.contains(&Some(RowTarget::Node {
+            child: STANDALONE_CHILD,
+            tree: 0,
+            node: json_tree::ROOT,
+        })));
+    }
+
+    #[test_case(ToolStatus::Success, RESULT_ACK; "accepted")]
+    #[test_case(ToolStatus::Error, RESULT_REJECTED; "rejected")]
+    fn a_returned_result_shows_its_reply_above_its_tree(status: ToolStatus, reply: &str) {
+        let text = lines_text(&build_tool_lines(
+            &result_msg(status),
+            status,
+            &test_rctx(UNBROKEN),
+            Some(exp(false)),
+        ));
+        let reply = text.find(reply);
+        let tree = text.find(RESULT_SUMMARY);
+        assert!(reply.is_some() && tree > reply, "{text}");
+    }
+
+    #[test]
+    fn a_click_on_its_root_folds_a_returned_result() {
+        let views = HashMap::from([(
+            "t1".into(),
+            BatchViews::default().node_toggled(STANDALONE_CHILD, 0, json_tree::ROOT),
+        )]);
+        let text = lines_text(&build_tool_lines(
+            &result_msg(ToolStatus::Success),
+            ToolStatus::Success,
+            &RenderCtx {
+                batch_views: &views,
+                ..test_rctx(UNBROKEN)
+            },
+            Some(exp(false)),
+        ));
+        assert!(!text.contains(RESULT_SUMMARY), "{text}");
     }
 
     #[test_case(false, ToolStatus::Success, "Reported", REPORT_ACK; "normal_success")]
@@ -7407,13 +7630,12 @@ mod tests {
     }
 
     const TASK_TITLE: &str = "Find the auth middleware";
-    const TITLE_IN_HEADER_MSG: &str = "an open task card names its job in the header while the \
-                                       body follows the subagent, and in the body's heading once \
-                                       it settles";
+    const TITLE_IN_HEADER_MSG: &str =
+        "an open task card names its job in italics in the header, running or settled";
 
     #[test_case(true; "running")]
     #[test_case(false; "settled")]
-    fn an_open_running_task_keeps_its_title_in_the_header(running: bool) {
+    fn an_open_task_keeps_its_title_in_the_header(running: bool) {
         let task: TaskCard = serde_json::from_value(serde_json::json!({
             "task_id": "titled-task", "invocation_id": "invocation", "call_id": "t1",
             "root_call_id": "t1", "label": TASK_TITLE,
@@ -7446,24 +7668,18 @@ mod tests {
             Some(Disclosure::default()),
         );
         let header = line_text(&tl.lines[0]);
-        assert_eq!(
-            header.contains(TASK_TITLE),
-            running,
+        assert!(
+            tl.lines[0]
+                .spans
+                .iter()
+                .any(|span| span.content == TASK_TITLE
+                    && span.style.add_modifier.contains(Modifier::ITALIC)),
             "{TITLE_IN_HEADER_MSG}: {header}"
         );
         assert!(
             header.contains(HISTORY_HEADER_TALLY),
             "{TITLE_IN_HEADER_MSG}: {header}"
         );
-        if !running {
-            assert!(
-                tl.lines[1..]
-                    .iter()
-                    .any(|line| line_text(line).contains(TASK_TITLE)),
-                "{TITLE_IN_HEADER_MSG}: {}",
-                lines_text(&tl)
-            );
-        }
     }
 
     fn history_msg() -> DisplayMessage {
@@ -8289,21 +8505,33 @@ mod tests {
     }
 
     const SUBAGENT_MODEL: &str = "openai/gpt-6.1-sol";
-    const SUBAGENT_ORDER_MSG: &str =
-        "a subagent's header reads its tally, then its model once, then what the call says";
+    const SUBAGENT_THINKING: &str = "xhigh";
+    const SUBAGENT_ORDER_MSG: &str = "a subagent's header reads its model once and its thinking \
+                                      level, then its tally, then what the call says";
 
-    #[test_case(Some("2 tools · 3s"), Some(SUBAGENT_MODEL), Some("1.2k↑"), Some("2 tools · 3s · openai/gpt-6.1-sol · 1.2k↑") ; "all_three_in_order")]
-    #[test_case(None, Some(SUBAGENT_MODEL), Some(SUBAGENT_MODEL), Some(SUBAGENT_MODEL) ; "the_announced_model_is_not_repeated")]
-    #[test_case(None, None, Some("1.2k↑"), Some("1.2k↑") ; "no_model_leaves_the_annotation")]
-    #[test_case(None, None, None, None ; "nothing_says_nothing")]
+    #[test_case(Some("2 tools · 3s"), Some(SUBAGENT_MODEL), None, Some("1.2k↑"), Some("openai/gpt-6.1-sol · 2 tools · 3s · 1.2k↑") ; "all_three_in_order")]
+    #[test_case(Some("2 tools · 3s"), Some(SUBAGENT_MODEL), Some(SUBAGENT_THINKING), None, Some("openai/gpt-6.1-sol · xhigh · 2 tools · 3s") ; "thinking_follows_the_model")]
+    #[test_case(None, Some(SUBAGENT_MODEL), None, Some(SUBAGENT_MODEL), Some(SUBAGENT_MODEL) ; "the_announced_model_is_not_repeated")]
+    #[test_case(None, None, None, Some("1.2k↑"), Some("1.2k↑") ; "no_model_leaves_the_annotation")]
+    #[test_case(None, None, None, None, None ; "nothing_says_nothing")]
     fn a_subagent_annotation_names_its_model_once(
         tally: Option<&str>,
         model: Option<&str>,
+        thinking: Option<&str>,
         own: Option<&str>,
         expected: Option<&str>,
     ) {
+        let model = model.map(|model| SubagentModel {
+            model: model.to_owned(),
+            thinking: thinking.map(str::to_owned),
+        });
         assert_eq!(
-            subagent_annotation(tally.map(str::to_owned), model, own.map(str::to_owned)).as_deref(),
+            subagent_annotation(
+                tally.map(str::to_owned),
+                model.as_ref(),
+                own.map(str::to_owned)
+            )
+            .as_deref(),
             expected,
             "{SUBAGENT_ORDER_MSG}"
         );
@@ -9822,6 +10050,7 @@ mod tests {
             Shown::SavedFile | Shown::MissingFile => ToolOutput::SavedImage {
                 path: path.display().to_string(),
                 text: SAVED_TEXT.into(),
+                generated: None,
             },
         };
         let msg = bash_msg(SAVED_TEXT, status, None, Some(output));

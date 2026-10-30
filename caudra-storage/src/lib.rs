@@ -18,6 +18,7 @@ pub mod changelog;
 pub mod checkout;
 pub mod decision_log;
 pub mod decisions;
+pub mod deferred;
 pub mod digest_trust;
 #[path = "sessions/engine_decisions.rs"]
 pub mod engine_decisions;
@@ -25,6 +26,7 @@ pub mod engine_decisions;
 pub mod goal_log;
 pub mod history_search;
 pub mod id;
+pub mod images;
 pub mod input_history;
 #[path = "sessions/learning.rs"]
 pub mod learning;
@@ -129,7 +131,7 @@ const STATE_LOCK_POLL: Duration = Duration::from_millis(20);
 /// Where state lives. Normally one directory. An ephemeral run splits it:
 /// session data goes to a volatile root removed at exit, while credentials,
 /// preferences, and trust keep using the persistent root.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateDir {
     root: PathBuf,
     persistent: Option<PathBuf>,

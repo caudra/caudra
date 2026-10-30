@@ -8,6 +8,8 @@ use super::grammar::{Arg, Choice, Node, Source, Subcommand};
 use super::words;
 
 pub(crate) const SEARCH_COMMAND: &str = "/search";
+pub(crate) const ASIDE_NEW: &str = "/new";
+pub(crate) const ASIDE_CATCHUP: &str = "/catchup";
 const LEAF: Node = Node::args(&[]);
 
 pub struct BuiltinCommand {
@@ -316,8 +318,19 @@ const SESSIONS_SUBS: &[Subcommand] = &[
     .main_only(),
 ];
 
-const MODEL_SUBS: &[Subcommand] =
-    &[Subcommand::new(words::NEXT_ARG, "Switch to the next favorite model", LEAF).main_only()];
+const MODEL_SUBS: &[Subcommand] = &[
+    Subcommand::new(words::NEXT_ARG, "Switch to the next favorite model", LEAF).main_only(),
+    Subcommand::new(
+        words::REFRESH_ARG,
+        "Check for a newer signed model list now",
+        LEAF,
+    ),
+    Subcommand::new(
+        words::IMAGES_ARG,
+        "Pick the model image generation runs on",
+        LEAF,
+    ),
+];
 const DECISIONS_SUBS: &[Subcommand] = &[
     Subcommand::new(
         words::MODEL_ARG,
@@ -422,6 +435,21 @@ const SANDBOX_SUBS: &[Subcommand] = &[
         words::RECONCILE_NETWORK_ARG,
         "Inspect durable outcomes, then reconcile saved networks",
         LEAF,
+    ),
+];
+
+/// What the `/btw` composer runs. Custom commands join these, since their
+/// text can be sent as a side question.
+pub(crate) const ASIDE_COMMANDS: &[BuiltinCommand] = &[
+    BuiltinCommand::new(
+        ASIDE_NEW,
+        "Forget this side conversation and start a new one",
+        LEAF,
+    ),
+    BuiltinCommand::new(
+        ASIDE_CATCHUP,
+        "Ask for a summary of the conversation /btw reads",
+        Node::args(&[Arg::text("focus", "What to narrow the summary to", None)]),
     ),
 ];
 
@@ -579,7 +607,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only(),
     BuiltinCommand::new(
         "/model",
-        "Switch the chat's model (a task's own in a task) or assign job models",
+        "Switch the chat's model (a task's own in a task), assign job models, pick the image model, or check for a newer model list",
         Node::with(MODEL_SUBS, &[]),
     ),
     BuiltinCommand::new(

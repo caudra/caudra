@@ -25,6 +25,7 @@ use url::Url;
 
 use crate::config_file::SOURCE_CODE_WHY;
 use crate::config_version::ConfigVersion;
+use crate::images::ImagesConfig;
 use crate::interpolation::Lookup;
 use crate::migration::{ConfigFormat, MigrationError, Step, Upgrade};
 use crate::shell_env::{ShellEnvConfig, ShellEnvError, ShellEnvFileConfig};
@@ -110,6 +111,7 @@ pub mod example;
 pub mod experimental;
 pub mod files;
 pub mod global_file;
+pub mod images;
 pub mod interpolation;
 pub mod mcp;
 pub mod migration;
@@ -704,6 +706,10 @@ pub enum ConfigError {
     #[error("invalid project config: [serve] is global-only; move it to the global caudra.toml")]
     ProjectServe,
     #[error(
+        "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
+    )]
+    ProjectImages,
+    #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
     ProjectShellEnv,
@@ -871,6 +877,9 @@ pub struct RawConfig {
     pub project_serve_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_images_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -887,6 +896,9 @@ pub struct RawConfig {
     pub storage: StorageFileConfig,
     pub telemetry: TelemetryConfig,
     pub worktrees: WorktreesConfig,
+    /// `Some` for any `[images]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub images: Option<ImagesConfig>,
     /// `Some` for any `[automations]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub automations: Option<AutomationsFileConfig>,
@@ -920,6 +932,8 @@ impl RawConfig {
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
         self.project_serve_override |= overlay.project_serve_override || overlay.serve.is_some();
+        self.project_images_override |=
+            overlay.project_images_override || overlay.images.take().is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -984,6 +998,7 @@ impl RawConfig {
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
         self.project_serve_override |= overlay.project_serve_override;
+        self.project_images_override |= overlay.project_images_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -1002,6 +1017,9 @@ impl RawConfig {
         }
         if let Some(serve) = overlay.serve.take() {
             self.serve.get_or_insert_default().merge(serve);
+        }
+        if let Some(images) = overlay.images.take() {
+            self.images.get_or_insert_default().merge(images);
         }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
@@ -1044,6 +1062,9 @@ impl RawConfig {
         if self.project_serve_override {
             return Err(ConfigError::ProjectServe);
         }
+        if self.project_images_override {
+            return Err(ConfigError::ProjectImages);
+        }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
         }
@@ -1072,15 +1093,18 @@ impl RawConfig {
                 .map(AlwaysThinking::resolve)
                 .transpose()?,
             ui: UiConfig::from_file(self.ui),
-            agent: AgentConfig::from_file(
-                self.agent,
-                no_rtk,
-                disabled_tools,
-                index_max_file_size_mb,
-                task_max_concurrent,
-                builtin_skills,
-                shell_env,
-            ),
+            agent: AgentConfig {
+                images: self.images.take().unwrap_or_default(),
+                ..AgentConfig::from_file(
+                    self.agent,
+                    no_rtk,
+                    disabled_tools,
+                    index_max_file_size_mb,
+                    task_max_concurrent,
+                    builtin_skills,
+                    shell_env,
+                )
+            },
             provider: ProviderConfig::from_file(self.provider)?,
             storage: StorageConfig::from_file(self.storage),
             telemetry: self.telemetry,
@@ -1525,30 +1549,6 @@ fn resolve_background(
     }
 }
 
-/// Which GPT Image 2.5 model the hosted `image_generation` tool runs.
-///
-/// `Sunburst` is the more capable of the two and is built for editing
-/// precision, which is what `image_generate` does whenever it is handed
-/// reference images. `Flare` trades that for lower latency at the same price.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ImageModel {
-    #[default]
-    Sunburst,
-    Flare,
-}
-
-impl ImageModel {
-    /// Distinct from an `as_str` because the configured name and the wire id
-    /// differ: users write `sunburst`, the backend wants the full model id.
-    pub const fn model_id(self) -> &'static str {
-        match self {
-            Self::Sunburst => "gpt-image-2.5-sunburst",
-            Self::Flare => "gpt-image-2.5-flare",
-        }
-    }
-}
-
 #[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct ToolOutputLinesFile {
@@ -1669,7 +1669,6 @@ pub struct AgentFileConfig {
     pub shell_output_filter: Option<bool>,
     pub shell_workdir_redirect: Option<bool>,
     pub shell_native_redirect: Option<ShellNativeRedirect>,
-    pub image_model: Option<ImageModel>,
     pub cache_warming: Option<CacheWarmingMode>,
     pub resume_interrupted: Option<ResumeInterrupted>,
     pub resume_max_age_hours: Option<u64>,
@@ -1718,7 +1717,6 @@ impl AgentFileConfig {
             shell_output_filter,
             shell_workdir_redirect,
             shell_native_redirect,
-            image_model,
             cache_warming,
             resume_interrupted,
             resume_max_age_hours
@@ -3054,14 +3052,9 @@ pub struct AgentConfig {
     )]
     pub shell_native_redirect: ShellNativeRedirect,
 
-    #[config(
-        default = ImageModel::Sunburst,
-        ty = "string",
-        default_doc = "sunburst",
-        desc = "GPT Image 2.5 model behind `image_generate`: `sunburst` is the most capable and the better editor, `flare` is faster at the same price",
-        choices = ["sunburst", "flare"],
-    )]
-    pub image_model: ImageModel,
+    /// `[images]`, which tools read through the agent config they are handed.
+    #[config(skip, default = "ImagesConfig::default()")]
+    pub images: ImagesConfig,
 
     #[config(
         default = CacheWarmingMode::Off,
@@ -3206,7 +3199,7 @@ impl AgentConfig {
             shell_output_filter: !no_rtk && file.shell_output_filter.unwrap_or(true),
             shell_workdir_redirect: file.shell_workdir_redirect.unwrap_or(true),
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
-            image_model: file.image_model.unwrap_or_default(),
+            images: ImagesConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -4934,6 +4927,8 @@ mod tests {
     const CUSTOM_UNATTENDED_TURNS: u32 = 50;
     const AUTOPILOT_TABLE: &str = "[autopilot]";
     const WEB_TABLE: &str = "[web]";
+    const IMAGES_TABLE: &str = "[images]";
+    const GLOBAL_IMAGE_MODEL: &str = "[images]\nmodel = \"chatgpt/gpt-image-2.5-sunburst\"\n";
     const PRIVATE_HOSTS_ENTRY: &str = "allow_private_hosts = ['localhost:3000']";
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
@@ -5830,21 +5825,34 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test_case("sunburst", ImageModel::Sunburst ; "sunburst")]
-    #[test_case("flare", ImageModel::Flare ; "flare")]
-    fn image_model_deserialize(value: &str, expected: ImageModel) {
-        let raw: RawConfig =
-            toml::from_str(&format!("[agent]\nimage_model = \"{value}\"\n")).unwrap();
-        assert_eq!(raw.into_config(false).unwrap().agent.image_model, expected);
+    #[test_case(GLOBAL_IMAGE_MODEL ; "a_model")]
+    #[test_case(IMAGES_TABLE ; "an_empty_table")]
+    fn a_project_images_table_is_refused(project: &str) {
+        let mut global: RawConfig = toml::from_str(GLOBAL_IMAGE_MODEL).unwrap();
+        global.merge(toml::from_str(project).unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectImages), "{error}");
     }
 
     #[test]
-    fn image_model_defaults_to_sunburst() {
-        let raw: RawConfig = toml::from_str("").unwrap();
+    fn a_global_layer_overrides_the_image_model() {
+        let mut global: RawConfig = toml::from_str(GLOBAL_IMAGE_MODEL).unwrap();
+        global.merge_global(toml::from_str("[images]\nmodel = \"bfl/flux-2-pro\"\n").unwrap());
         assert_eq!(
-            raw.into_config(false).unwrap().agent.image_model,
-            ImageModel::Sunburst
+            global.into_config(false).unwrap().agent.images.model,
+            Some(images::ImageSpec::new("bfl", "flux-2-pro"))
         );
+    }
+
+    #[test]
+    fn an_image_model_without_a_backend_is_refused() {
+        assert!(toml::from_str::<RawConfig>("[images]\nmodel = \"sunburst\"\n").is_err());
+    }
+
+    #[test]
+    fn the_image_model_is_unset_by_default() {
+        let raw: RawConfig = toml::from_str("").unwrap();
+        assert_eq!(raw.into_config(false).unwrap().agent.images.model, None);
     }
 
     #[test_case("trace", LogLevel::Trace ; "trace")]

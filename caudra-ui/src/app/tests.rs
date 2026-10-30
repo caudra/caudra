@@ -10,7 +10,9 @@ use crate::app::tooltip::ChordTopic;
 use crate::chat::{CANCELLED_TEXT, DONE_TEXT, ERROR_TEXT};
 use crate::components::audit_log::PanelTab;
 use crate::components::changelog_modal::fixture as changelog_fixture;
-use crate::components::command::{BUILTIN_COMMANDS, CommandPalette, ParsedCommand};
+use crate::components::command::{
+    ASIDE_CATCHUP, ASIDE_COMMANDS, ASIDE_NEW, BUILTIN_COMMANDS, CommandPalette, ParsedCommand,
+};
 use crate::components::context_modal::{
     EXPANDED_TITLE as CONTEXT_EXPANDED_TITLE, TITLE as CONTEXT_TITLE,
 };
@@ -51,6 +53,7 @@ use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
 use async_lock::Mutex as AsyncMutex;
+use caudra_agent::agent::aside::AsideQuestion;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::context::{
@@ -3723,6 +3726,7 @@ fn activity_counts_admission_and_each_chat_response_not_done(deferred: bool) {
 #[test_case(LedgerPurpose::Autopilot; "autopilot")]
 #[test_case(LedgerPurpose::CacheWarm; "cache_warm")]
 #[test_case(LedgerPurpose::Learning; "learning")]
+#[test_case(LedgerPurpose::Image; "image")]
 fn activity_excludes_auxiliary_model_responses(purpose: LedgerPurpose) {
     let mut app = test_app();
     app.run_id = 1;
@@ -5330,6 +5334,31 @@ fn tab_in_palette_completes_command() {
     app.update(Msg::Key(key(KeyCode::Tab)));
     let val = app.input_box.buffer.value();
     assert!(val.starts_with('/'));
+}
+
+#[test]
+fn palette_tab_cycles_until_enter_keeps_the_row() {
+    let mut app = test_app();
+    type_slash(&mut app);
+    app.update(Msg::Key(key(KeyCode::Char('s'))));
+    let thinking = app.state.thinking.clone();
+    app.update(Msg::Key(key(KeyCode::Tab)));
+    let first = app.input_box.buffer.value();
+    app.update(Msg::Key(key(KeyCode::Tab)));
+    assert_ne!(app.input_box.buffer.value(), first);
+
+    app.update(Msg::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(
+        (app.input_box.buffer.value(), &app.state.thinking),
+        (first.clone(), &thinking)
+    );
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(app.input_box.buffer.value(), first);
+    assert!(!app.command_palette.is_cycling());
 }
 
 #[test]
@@ -7612,22 +7641,17 @@ fn slash_noncommand_still_steers_a_task() {
 }
 
 fn with_custom_command(app: &mut App, name: &str, content: &str) {
-    app.command_palette = CommandPalette::new(
-        Arc::from([CustomCommand {
-            name: name.to_string(),
-            description: String::new(),
-            content: content.to_string(),
-            scope: caudra_agent::command::CommandScope::Project,
-            accepts_args: false,
-            argument_hint: None,
-            source: caudra_agent::command::CommandSource::Local(PathBuf::from(
-                "/project/.caudra/commands/custom.md",
-            )),
-        }]),
-        McpSnapshotReader::empty(),
-        LuaCommandReader::empty(),
-        FeatureFlags::all(),
-    );
+    app.set_custom_commands(Arc::from([CustomCommand {
+        name: name.to_string(),
+        description: String::new(),
+        content: content.to_string(),
+        scope: caudra_agent::command::CommandScope::Project,
+        accepts_args: false,
+        argument_hint: None,
+        source: caudra_agent::command::CommandSource::Local(PathBuf::from(
+            "/project/.caudra/commands/custom.md",
+        )),
+    }]));
 }
 
 #[test]
@@ -20715,8 +20739,11 @@ fn btw_modal_key_routing_and_animation() {
     assert!(actions.is_empty());
     let _ = app.tick();
     assert!(!app.btw.is_open());
-    assert!(!app.btw.is_running(), "{BTW_RUN_LEFT}");
-    assert_eq!(app.btw.cadence(), Cadence::IDLE);
+    assert!(app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert_eq!(
+        app.btw.cadence(),
+        Cadence::polling(super::btw::BACKGROUND_POLL)
+    );
 }
 
 /// A held `Backspace` keeps deleting in the follow-up, as it does in the
@@ -21274,7 +21301,7 @@ fn interrupting_a_btw_answer_unqueues_the_question_behind_it() {
 }
 
 #[test]
-fn closing_mid_answer_keeps_the_thread_without_the_stopped_question() {
+fn reopening_mid_answer_shows_the_question_still_running() {
     let mut app = btw_ready_app();
     app.start_btw(BTW_QUESTION.into());
     app.update(Msg::Key(key(KeyCode::Esc)));
@@ -21283,22 +21310,19 @@ fn closing_mid_answer_keeps_the_thread_without_the_stopped_question() {
     press_ask_btw(&mut app);
 
     assert_eq!(btw_questions(&app), [BTW_QUESTION], "{BTW_THREAD_KEPT}");
-    let thread = app.btw.thread().unwrap();
-    assert_eq!(thread.exchange_count(), 0);
-    assert!(thread.pending().is_none());
+    assert!(app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert!(app.btw.window().is_some_and(SideTranscript::is_running));
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_QUESTION));
 }
 
-/// Closing the window or interrupting the answer drops the request the
-/// provider was answering, rather than leaving it to run unseen.
-#[test_case(key(KeyCode::Esc), false ; "escape_closes")]
-#[test_case(kb::QUIT.to_key_event(), true ; "ctrl_c_interrupts")]
-fn leaving_a_btw_answer_stops_its_run(pressed: KeyEvent, stays_open: bool) {
+#[test]
+fn interrupting_a_btw_answer_stops_its_run() {
     let (held, requests) = flume::unbounded();
     let mut app = btw_app_over(Arc::new(HeldProvider(held)));
     app.start_btw(BTW_QUESTION.into());
     let request = requests.recv_timeout(BTW_RUN_DEADLINE).expect(BTW_NOT_SENT);
 
-    app.update(Msg::Key(pressed));
+    app.update(Msg::Key(kb::QUIT.to_key_event()));
     let _ = app.tick();
 
     assert!(!app.btw.is_running(), "{BTW_RUN_LEFT}");
@@ -21307,7 +21331,76 @@ fn leaving_a_btw_answer_stops_its_run(pressed: KeyEvent, stays_open: bool) {
         Err(flume::RecvTimeoutError::Disconnected),
         "{BTW_RUN_LEFT}"
     );
-    assert_eq!(app.btw.is_open(), stays_open);
+    assert!(app.btw.is_open());
+}
+
+#[test]
+fn closing_a_btw_answer_leaves_its_request_running() {
+    let (held, requests) = flume::unbounded();
+    let mut app = btw_app_over(Arc::new(HeldProvider(held)));
+    app.start_btw(BTW_QUESTION.into());
+    let request = requests.recv_timeout(BTW_RUN_DEADLINE).expect(BTW_NOT_SENT);
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    assert!(!app.btw.is_open());
+    assert!(app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert_eq!(
+        request.try_recv(),
+        Err(flume::TryRecvError::Empty),
+        "{BTW_RUN_KEPT}"
+    );
+}
+
+#[test_case(true, super::btw::BACKGROUND_ANSWERED ; "answered")]
+#[test_case(false, super::btw::BACKGROUND_FAILED ; "failed")]
+fn a_closed_btw_settles_into_its_thread_and_says_so(answers: bool, flash: &str) {
+    let (mut app, script) = btw_scripted_app();
+    app.start_btw(BTW_QUESTION.into());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    match answers {
+        true => script.responses.send(btw_reply(BTW_ANSWER)).unwrap(),
+        false => drop(script),
+    }
+    app.await_btw_run();
+
+    assert!(!app.btw.is_open() && !app.btw.is_running());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::btw::background_flash(flash).as_str())
+    );
+    press_ask_btw(&mut app);
+    let thread = app.btw.thread().unwrap();
+    assert_eq!(thread.exchange_count(), usize::from(answers));
+    assert!(thread.pending().is_none());
+    assert_eq!(
+        app.btw
+            .window()
+            .and_then(SideTranscript::text)
+            .is_some_and(|text| text == BTW_ANSWER),
+        answers
+    );
+}
+
+#[test]
+fn asking_again_while_a_closed_btw_still_answers_keeps_the_question_unsent() {
+    let mut app = btw_ready_app();
+    app.start_btw(BTW_QUESTION.into());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    app.start_btw(BTW_FOLLOW_UP.into());
+
+    assert!(app.btw.is_open() && app.btw.is_running(), "{BTW_RUN_KEPT}");
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(super::btw::STILL_ANSWERING)
+    );
+    assert_eq!(btw_input(&app), BTW_FOLLOW_UP);
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_QUESTION));
 }
 
 #[test]
@@ -21503,6 +21596,355 @@ fn chat_notices(app: &App, index: usize) -> Vec<String> {
         .collect()
 }
 
+const BTW_CUSTOM_NAME: &str = "audit";
+const BTW_CUSTOM_TEXT: &str = "check the retry path";
+const BTW_SESSION_COMMAND: &str = "/model";
+const BTW_PATH_QUESTION: &str = "/etc/hosts is read when?";
+const BTW_LONG_PASTE_FIRST_LINE: &str = "fn first() {}";
+const BTW_LONG_PASTE: &str = "fn first() {}\nfn second() {}\nfn third() {}";
+const BTW_COMPOSER_GONE: &str = "the /btw composer must still take text";
+const BTW_CHIP_LOST: &str = "a refused draft must come back with its folded paste";
+const BTW_REACHED_MAIN: &str = "what /btw was given must stay out of the main composer";
+const BTW_PASTE_NOT_OPENED: &str = "the folded paste must open in the paste editor";
+const BTW_IMAGE_LEFT_BEHIND: &str = "the picture attached in /btw must go out with the question";
+
+fn type_into_btw(app: &mut App, line: &str) {
+    for c in line.chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+}
+
+#[test]
+fn a_slash_in_btw_offers_only_what_runs_there() {
+    let mut app = btw_ready_app();
+    with_custom_command(&mut app, BTW_CUSTOM_NAME, BTW_CUSTOM_TEXT);
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "/");
+
+    assert!(app.btw_palette.is_active());
+    let mut offered: Vec<String> = app
+        .btw_palette
+        .rows(false)
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    offered.sort();
+    let mut expected: Vec<String> = ASIDE_COMMANDS
+        .iter()
+        .map(|command| command.name.to_owned())
+        .chain([format!("/project:{BTW_CUSTOM_NAME}")])
+        .collect();
+    expected.sort();
+    assert_eq!(offered, expected);
+    let mut terminal = Terminal::new(TestBackend::new(TEST_AREA.width, TEST_AREA.height)).unwrap();
+    terminal.draw(|frame| app.view(frame)).unwrap();
+    assert!(
+        buffer_text(terminal.backend().buffer()).contains(&format!("/project:{BTW_CUSTOM_NAME}")),
+        "the palette draws over the /btw composer"
+    );
+
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert!(app.btw.is_open() && !app.btw_palette.is_active());
+    assert_eq!(btw_input(&app), "/");
+}
+
+#[test]
+fn slash_new_in_btw_starts_a_new_side_conversation() {
+    let (mut app, _script) = btw_awaiting_follow_up();
+    while !btw_input(&app).is_empty() {
+        app.update(Msg::Key(key(KeyCode::Backspace)));
+    }
+
+    type_into_btw(&mut app, ASIDE_NEW);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_open());
+    assert!(app.btw.thread().is_none() && btw_questions(&app).is_empty());
+    assert_eq!(btw_input(&app), "");
+}
+
+#[test]
+fn slash_catchup_in_btw_asks_for_a_summary_in_the_thread() {
+    let (mut app, _script) = btw_awaiting_follow_up();
+    while !btw_input(&app).is_empty() {
+        app.update(Msg::Key(key(KeyCode::Backspace)));
+    }
+
+    type_into_btw(&mut app, ASIDE_CATCHUP);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(
+        btw_questions(&app),
+        [BTW_QUESTION, super::btw::CATCHUP_HEADER]
+    );
+    assert_eq!(
+        app.btw.thread().unwrap().exchange_count(),
+        1,
+        "{BTW_THREAD_KEPT}"
+    );
+}
+
+#[test]
+fn a_custom_command_in_btw_asks_its_text_under_the_line_typed() {
+    let mut app = btw_ready_app();
+    with_custom_command(&mut app, BTW_CUSTOM_NAME, BTW_CUSTOM_TEXT);
+    press_ask_btw(&mut app);
+    let line = format!("/project:{BTW_CUSTOM_NAME}");
+
+    type_into_btw(&mut app, &line);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(btw_questions(&app), [line]);
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_CUSTOM_TEXT));
+}
+
+#[test]
+fn a_session_command_in_btw_says_it_does_not_run_there() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, BTW_SESSION_COMMAND);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(!app.btw.is_running());
+    assert_eq!(
+        app.status_bar.flash_text(),
+        Some(format!("{BTW_SESSION_COMMAND}{}", super::btw::NOT_IN_BTW).as_str())
+    );
+    assert_eq!(btw_input(&app), BTW_SESSION_COMMAND);
+}
+
+#[test]
+fn a_refused_btw_command_keeps_its_folded_paste() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, &format!("{BTW_SESSION_COMMAND} "));
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(!app.btw.is_running());
+    let composer = app.btw.composer().expect(BTW_COMPOSER_GONE);
+    assert!(composer.has_pastes(), "{BTW_CHIP_LOST}");
+    assert_eq!(
+        composer.expanded_text().trim_end(),
+        format!("{BTW_SESSION_COMMAND} {BTW_LONG_PASTE}")
+    );
+}
+
+#[test]
+fn an_at_in_btw_completes_into_its_own_composer() {
+    let dir = TempDir::new().expect("a temporary directory");
+    std::fs::write(dir.path().join("target.rs"), "body\n").expect("a file");
+    let mut app = btw_ready_app();
+    change_directory(&mut app, dir.path());
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "see @targ");
+    app.mention_popup.settle();
+    assert!(app.mention_popup.is_open(), "{MENTION_POPUP_CLOSED}");
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert_eq!(btw_input(&app), "see @target.rs");
+    assert!(!app.mention_popup.is_open(), "{MENTION_POPUP_LINGERED}");
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+    assert_eq!(app.btw.composer().unwrap().mentions().len(), 1);
+}
+
+#[test]
+fn a_hash_in_btw_completes_into_its_own_composer() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, "landed in #a1b2");
+    app.commit_reload = CommitReload::Idle;
+    app.set_commit_index(commit_index());
+    app.sync_btw_dropdowns();
+    app.commit_popup.settle();
+    assert!(app.commit_popup.is_open(), "{COMMIT_POPUP_CLOSED}");
+    app.update(Msg::Key(key(KeyCode::Tab)));
+
+    assert_eq!(btw_input(&app), format!("landed in #{COMMIT_SHORT_ID}"));
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+    assert_eq!(app.btw.composer().unwrap().commits().len(), 1);
+}
+
+#[test]
+fn the_paste_editor_saves_back_into_btw() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    for code in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+        app.update(Msg::Key(key(code)));
+    }
+    assert!(app.paste_editor.is_open(), "{BTW_PASTE_NOT_OPENED}");
+
+    app.update(Msg::Key(key(KeyCode::Home)));
+    app.update(Msg::Key(key(KeyCode::Char('!'))));
+    app.update(Msg::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    )));
+
+    assert!(!app.paste_editor.is_open());
+    assert_eq!(btw_input(&app).trim_end(), format!("!{BTW_LONG_PASTE}"));
+    assert!(app.input_box.is_empty(), "{BTW_REACHED_MAIN}");
+}
+
+#[test]
+fn a_click_over_the_btw_paste_editor_stays_with_the_editor() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+    app.update(Msg::Paste(BTW_LONG_PASTE.into()));
+    for code in [KeyCode::Left, KeyCode::Left, KeyCode::Enter] {
+        app.update(Msg::Key(key(code)));
+    }
+    let (row, column) = screen_hit(&mut app, BTW_LONG_PASTE_FIRST_LINE);
+
+    app.update(mouse_event(
+        MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+    ));
+
+    assert!(app.paste_editor.is_open(), "{BTW_PASTE_NOT_OPENED}");
+    assert!(app.btw.is_open());
+}
+
+#[test]
+fn a_picture_pasted_into_btw_goes_out_with_the_question() {
+    let (mut app, script) = btw_scripted_app();
+    press_ask_btw(&mut app);
+    let dir = private_tempdir();
+    let path = dir.path().join(PASTED_IMAGE_FILE);
+    fs::write(&path, crate::inline_image::tests::png_bytes(4, 4)).unwrap();
+
+    app.update(Msg::Paste(path.display().to_string()));
+    app.settle_btw_images();
+    assert!(app.image_paste_rx.is_empty(), "{BTW_REACHED_MAIN}");
+    assert!(
+        app.input_box.pending_images().is_empty(),
+        "{BTW_REACHED_MAIN}"
+    );
+    type_into_btw(&mut app, BTW_QUESTION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    let request = script
+        .requests
+        .recv_timeout(BTW_RUN_DEADLINE)
+        .expect(BTW_NOT_SENT);
+    assert!(
+        request
+            .messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::Image { .. })),
+        "{BTW_IMAGE_LEFT_BEHIND}"
+    );
+}
+
+#[test]
+fn a_slash_line_naming_no_command_is_asked_as_written() {
+    let mut app = btw_ready_app();
+    press_ask_btw(&mut app);
+
+    type_into_btw(&mut app, BTW_PATH_QUESTION);
+    app.update(Msg::Key(key(KeyCode::Enter)));
+
+    assert!(app.btw.is_running());
+    assert_eq!(app.btw.thread().unwrap().pending(), Some(BTW_PATH_QUESTION));
+}
+
+/// The header row under the window's intro, which says where it forks.
+fn btw_fork_row(app: &App) -> String {
+    let header = app
+        .btw
+        .window()
+        .map(SideTranscript::header)
+        .unwrap_or_default();
+    assert_eq!(
+        header.first().map(String::as_str),
+        Some(super::btw::HEADER_INTRO)
+    );
+    header.get(1).cloned().unwrap_or_default()
+}
+
+#[test]
+fn the_btw_header_follows_the_thread_from_fork_to_moved_on() {
+    use super::btw::{FORKED_PREFIX, MAIN_SOURCE, MOVED_ON_SUFFIX, PENDING_PREFIX, PENDING_SUFFIX};
+    let (mut app, script) = btw_scripted_app();
+
+    press_ask_btw(&mut app);
+    assert!(
+        btw_fork_row(&app).starts_with(&format!("{PENDING_PREFIX}{MAIN_SOURCE}{PENDING_SUFFIX}")),
+        "{}",
+        btw_fork_row(&app)
+    );
+
+    app.update(Msg::Paste(BTW_QUESTION.into()));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(btw_fork_row(&app).starts_with(&format!("{FORKED_PREFIX}{MAIN_SOURCE}")));
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+
+    advance_main_history(&mut app, false);
+    let _ = app.tick();
+    assert!(
+        btw_fork_row(&app).ends_with(&format!("{MAIN_SOURCE}{MOVED_ON_SUFFIX}")),
+        "{}",
+        btw_fork_row(&app)
+    );
+}
+
+#[test]
+fn a_task_btw_header_names_the_task() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+
+    ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
+
+    let task = format!(
+        "{}{}{}",
+        super::btw::FORKED_PREFIX,
+        super::btw::TASK_SOURCE_PREFIX,
+        app.chats[1].name
+    );
+    assert!(
+        btw_fork_row(&app).starts_with(&task),
+        "{}",
+        btw_fork_row(&app)
+    );
+}
+
+#[test]
+fn a_btw_asked_in_another_chat_stops_the_closed_one() {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+    ask_aside(&mut app, &format!("/btw {BTW_QUESTION}"));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+
+    app.active_chat = 0;
+    app.sync_subagent_input_target();
+    app.start_btw(BTW_FOLLOW_UP.into());
+    assert!(app.btw.is_running());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    let _ = app.tick();
+    app.active_chat = 1;
+    app.sync_subagent_input_target();
+    press_ask_btw(&mut app);
+
+    let thread = app.btw.thread().unwrap();
+    assert!(
+        thread.pending().is_none(),
+        "only one side question runs at a time"
+    );
+    assert_eq!(thread.exchange_count(), 0);
+}
+
 #[test_case(TaskSource::Live, true ; "open_task_continues_its_own_prefix")]
 #[test_case(TaskSource::Live, false ; "open_task_without_a_prefix_borrows_mains")]
 #[test_case(TaskSource::Finished, true ; "finished_task_reads_the_kept_transcript")]
@@ -21576,6 +22018,7 @@ const BTW_READ_SCOPE: &str = "/tmp/btw.rs";
 const BTW_RUN_DEADLINE: Duration = Duration::from_secs(30);
 const BTW_NOT_SENT: &str = "the side question never reached the provider";
 const BTW_RUN_LEFT: &str = "leaving /btw must stop the run it was showing";
+const BTW_RUN_KEPT: &str = "closing /btw must leave its answer running";
 const BTW_TOOL_TURNS_KEPT: &str = "a follow-up must carry the tool turns of the answer before it";
 
 /// A btw whose first answer has landed, with the follow-up typed but not yet
@@ -21719,6 +22162,27 @@ fn the_btw_run_goes_on_after_its_approval_is_answered(answer: PermissionAnswer, 
     assert_eq!(content == MOCK_TOOL_OUTPUT, !refused, "{content}");
 }
 
+#[test]
+fn the_line_under_a_btw_answer_counts_every_request_it_made() {
+    let (mut app, script, request_id) = btw_awaiting_approval();
+    app.apply_permission_decision(PermissionDecision {
+        request_id,
+        answer: PermissionAnswer::AllowOnce,
+    });
+    app.finish_permission_jobs();
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    app.await_btw_run();
+
+    let chat = app.btw.window().unwrap().chat();
+    let summary = (0..chat.message_count())
+        .filter_map(|i| chat.message_at(i))
+        .rfind(|message| message.role == DisplayRole::Notice)
+        .map(|message| message.text.clone())
+        .unwrap_or_default();
+    let requests = crate::components::counted(2, crate::components::side_transcript::REQUEST_NOUN);
+    assert!(summary.contains(&requests), "{summary}");
+}
+
 #[test_case(App::close_btw ; "close")]
 #[test_case(App::close_all_overlays ; "close_all")]
 fn leaving_btw_withdraws_its_approval(leave: fn(&mut App)) {
@@ -21855,7 +22319,7 @@ fn rendered_question(app: &mut App) -> String {
 
 fn question_btw_streaming(app: &mut App) {
     app.open_question_btw();
-    app.continue_btw(BTW_QUESTION.into());
+    app.continue_btw(BTW_QUESTION.into(), AsideQuestion::text(BTW_QUESTION));
     assert!(app.btw.is_clarifying());
     assert!(app.btw.is_running());
 }
@@ -23029,10 +23493,7 @@ fn a_press_leaves_the_plan_form_standing() {
     assert!(app.plan_form.is_visible(), "{FORM_STANDING}");
 }
 
-/// It holds edits nothing else has a copy of, so a stray press must not be able
-/// to throw them away.
-#[test]
-fn a_press_leaves_the_paste_editor_standing() {
+fn app_with_paste_editor_open() -> App {
     let mut app = test_app();
     app.update(Msg::Paste("a\nb\nc".into()));
     app.update(Msg::Key(key(KeyCode::Left)));
@@ -23040,15 +23501,41 @@ fn a_press_leaves_the_paste_editor_standing() {
     app.update(Msg::Key(key(KeyCode::Enter)));
     let _ = rendered(&mut app);
     assert!(app.paste_editor.is_open());
+    app
+}
 
+fn press_outside_modal(app: &mut App) {
     let (column, row) = OUTSIDE_MODAL;
     app.update(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
         column,
         row,
     ));
+}
 
-    assert!(app.paste_editor.is_open(), "{FORM_STANDING}");
+#[test]
+fn a_press_outside_an_unedited_paste_editor_closes_it() {
+    let mut app = app_with_paste_editor_open();
+
+    press_outside_modal(&mut app);
+
+    assert!(!app.paste_editor.is_open(), "{LEFT_STANDING}");
+}
+
+/// It holds edits nothing else has a copy of, so a stray press asks before
+/// throwing them away.
+#[test]
+fn a_press_outside_an_edited_paste_editor_asks_before_discarding() {
+    let mut app = app_with_paste_editor_open();
+    app.update(Msg::Key(key(KeyCode::Char('!'))));
+
+    press_outside_modal(&mut app);
+    let _ = rendered(&mut app);
+    assert!(app.paste_editor.is_open());
+
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert!(!app.paste_editor.is_open());
+    assert_eq!(app.input_box.buffer.expanded_text(), "a\nb\nc ");
 }
 
 #[test]

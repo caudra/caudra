@@ -6,10 +6,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_path_to_error::Segment;
 use thiserror::Error;
 
-use crate::{DecisionModel, MAX_BYTES, Payload, Provider};
+use crate::{DecisionModel, ImageModel, MAX_BYTES, Payload, Provider};
 
 pub const INDEX: &str = "providers/index.json";
 pub const DECISIONS: &str = "decision-models.json";
+pub const IMAGES: &str = "image-models.json";
 pub const IMPORT: &str = "import/models-dev.json";
 pub const DIST: &str = "dist/v1/models.json";
 const SLUG_MESSAGE: &str =
@@ -29,6 +30,14 @@ pub struct DecisionFile {
     #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
     pub decision_models: Vec<DecisionModel>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ImageFile {
+    #[serde(rename = "$schema", default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    pub image_models: Vec<ImageModel>,
 }
 
 impl RepoError {
@@ -174,8 +183,18 @@ pub fn load(dir: &Path) -> Result<Payload, RepoError> {
     Ok(Payload {
         providers,
         decision_models: read_json::<DecisionFile>(&dir.join(DECISIONS))?.decision_models,
+        image_models: load_image_models(dir)?,
         catalog: read_json(&dir.join(IMPORT))?,
     })
+}
+
+/// A repository from before image models has no file for them.
+fn load_image_models(dir: &Path) -> Result<Vec<ImageModel>, RepoError> {
+    let path = dir.join(IMAGES);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(read_json::<ImageFile>(&path)?.image_models)
 }
 
 #[cfg(test)]
@@ -185,7 +204,7 @@ pub(crate) mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{DECISIONS, DecisionFile, IMPORT, INDEX, load, read_json};
+    use super::{DECISIONS, DecisionFile, IMAGES, IMPORT, INDEX, ImageFile, load, read_json};
     use crate::{Provider, tests::fixture};
 
     pub(crate) fn repo_fixture() -> TempDir {
@@ -209,6 +228,15 @@ pub(crate) mod tests {
         )
         .unwrap();
         fs::write(
+            dir.path().join(IMAGES),
+            serde_json::to_vec(&ImageFile {
+                schema: None,
+                image_models: payload.image_models,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
             dir.path().join(IMPORT),
             serde_json::to_vec(&payload.catalog).unwrap(),
         )
@@ -220,6 +248,13 @@ pub(crate) mod tests {
     fn loads_authoring_repo_without_changing_payload() {
         let dir = repo_fixture();
         assert_eq!(load(dir.path()).unwrap(), fixture().payload);
+    }
+
+    #[test]
+    fn a_repo_without_image_models_loads_none() {
+        let dir = repo_fixture();
+        fs::remove_file(dir.path().join(IMAGES)).unwrap();
+        assert!(load(dir.path()).unwrap().image_models.is_empty());
     }
 
     #[test]
