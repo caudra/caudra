@@ -21,6 +21,7 @@ CODE_WORKER ?= $(CODE_WORKER_ROOT)/bin/monty
 BUNDLED_CODE_WORKER_ENV := WORKCELL_BUNDLED_MONTY_WORKER
 JS_GUEST_ROOT ?= $(CARGO_TARGET_DIR)/js-guest
 export WORKCELL_JS_GUEST_WASM ?= $(JS_GUEST_ROOT)/js-guest.wasm
+export WORKCELL_TYPESCRIPT_JS_GZ ?= $(JS_GUEST_ROOT)/typescript.js.gz
 
 .PHONY: help code-worker js-guest fmt fmt-check check check-native clippy test test-optional-features build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
 
@@ -91,7 +92,8 @@ code-worker:
 	done
 	@printf '%s\n' 'copied $(CODE_WORKER) beside the debug, release, and release-fast binaries'
 
-# workcell-js-runtime embeds the guest at compile time through WORKCELL_JS_GUEST_WASM.
+# workcell-js-runtime embeds the guest and TypeScript at compile time through
+# WORKCELL_JS_GUEST_WASM and WORKCELL_TYPESCRIPT_JS_GZ.
 js-guest:
 	$(PYTHON) "$(REPO_ROOT)/scripts/build-js-guest.py" \
 		--root "$(JS_GUEST_ROOT)" --target-dir "$(CARGO_TARGET_DIR)/js-guest-build"

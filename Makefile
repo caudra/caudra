@@ -17,6 +17,7 @@ endif
 
 export WORKCELL_BUNDLED_MONTY_WORKER := $(CURDIR)/target/code-worker/bin/$(MONTY_WORKER_NAME)
 export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
+export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
 .PHONY: help code-worker js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari ci

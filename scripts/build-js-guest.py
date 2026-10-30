@@ -1,10 +1,13 @@
 import argparse
+import gzip
 import hashlib
 import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +38,17 @@ TOOLCHAIN_ERROR = (
     "(apt install clang llvm, brew install llvm, or nix develop), or set "
     f"{CC_VARIABLE} and {AR_VARIABLE}."
 )
+TYPESCRIPT_VERSION = "5.9.3"
+TYPESCRIPT_URL = (
+    f"https://registry.npmjs.org/typescript/-/typescript-{TYPESCRIPT_VERSION}.tgz"
+)
+TYPESCRIPT_SHA256 = "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3"
+TYPESCRIPT_TARBALL = f"typescript-{TYPESCRIPT_VERSION}.tgz"
+TYPESCRIPT_MEMBER = "package/lib/typescript.js"
+TYPESCRIPT_OUTPUT = "typescript.js.gz"
+TYPESCRIPT_STAMP = "typescript-fingerprint"
+TYPESCRIPT_GZIP_LEVEL = 9
+FETCH_TIMEOUT_SECONDS = 120
 
 
 def supports_wasm(clang: str) -> bool:
@@ -175,17 +189,70 @@ def build(guest: Path, root: Path, target_dir: Path, force: bool) -> tuple[Path,
     artifact = target_dir / TARGET / "release" / ARTIFACT
     if not artifact.read_bytes().startswith(WASM_MAGIC):
         raise RuntimeError(f"{artifact} is not a WebAssembly module")
+    return publish(
+        root, OUTPUT, STAMP, expected, lambda staged: shutil.copy2(artifact, staged)
+    )
+
+
+def publish(
+    root: Path, output: str, stamp_name: str, expected: str, write
+) -> tuple[Path, str]:
     root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="js-guest-", dir=root) as directory:
-        staged = Path(directory) / OUTPUT
-        shutil.copy2(artifact, staged)
+        staged = Path(directory) / output
+        write(staged)
         digest = sha256(staged)
-        staged_stamp = Path(directory) / STAMP
+        staged_stamp = Path(directory) / stamp_name
         staged_stamp.write_text(json.dumps({"fingerprint": expected, "sha256": digest}))
+        stamp = root / stamp_name
         stamp.unlink(missing_ok=True)
-        staged.replace(wasm)
+        staged.replace(root / output)
         staged_stamp.replace(stamp)
-    return wasm, digest
+    return root / output, digest
+
+
+def fetch(url: str, destination: Path, expected: str) -> None:
+    if destination.is_file() and sha256(destination) == expected:
+        return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as staged:
+        staged_path = Path(staged.name)
+    try:
+        with (
+            urllib.request.urlopen(url, timeout=FETCH_TIMEOUT_SECONDS) as response,
+            staged_path.open("wb") as file,
+        ):
+            shutil.copyfileobj(response, file)
+        actual = sha256(staged_path)
+        if actual != expected:
+            raise RuntimeError(f"{url} has sha256 {actual}, expected {expected}")
+        staged_path.replace(destination)
+    finally:
+        staged_path.unlink(missing_ok=True)
+
+
+def prepare_typescript(root: Path, force: bool) -> tuple[Path, str]:
+    """Fetches the pinned TypeScript tarball once and gzips its lib/typescript.js."""
+    output = root / TYPESCRIPT_OUTPUT
+    stamp = root / TYPESCRIPT_STAMP
+    expected = sha256(Path(__file__))
+    if not force and cached(output, stamp, expected):
+        return output, sha256(output)
+    tarball = root / TYPESCRIPT_TARBALL
+    fetch(TYPESCRIPT_URL, tarball, TYPESCRIPT_SHA256)
+    with tarfile.open(tarball) as archive:
+        member = archive.extractfile(TYPESCRIPT_MEMBER)
+        if member is None:
+            raise RuntimeError(f"{tarball} has no {TYPESCRIPT_MEMBER}")
+        source = member.read()
+    compressed = gzip.compress(source, TYPESCRIPT_GZIP_LEVEL, mtime=0)
+    return publish(
+        root,
+        TYPESCRIPT_OUTPUT,
+        TYPESCRIPT_STAMP,
+        expected,
+        lambda staged: staged.write_bytes(compressed),
+    )
 
 
 def main() -> None:
@@ -201,10 +268,13 @@ def main() -> None:
     if args.lint:
         lint(args.guest.resolve(), args.target_dir.resolve())
         return
+    root = args.root.resolve()
     wasm, digest = build(
-        args.guest.resolve(), args.root.resolve(), args.target_dir.resolve(), args.force
+        args.guest.resolve(), root, args.target_dir.resolve(), args.force
     )
     print(f"js-guest {digest}: {wasm}")
+    typescript, digest = prepare_typescript(root, args.force)
+    print(f"typescript {TYPESCRIPT_VERSION} {digest}: {typescript}")
 
 
 if __name__ == "__main__":

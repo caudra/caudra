@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 
+import gzip
+import hashlib
 import importlib.util
+import io
 import json
 import os
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +25,16 @@ CLANG_VERSION = "clang version 18.1.3\n"
 WASM = GUEST.WASM_MAGIC + b"guest body"
 CLANG = "/llvm/bin/clang"
 ARCHIVER = "/llvm/bin/llvm-ar"
+TYPESCRIPT = b"var ts = {};\n"
+
+
+def tarball(member: str, content: bytes) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        info = tarfile.TarInfo(member)
+        info.size = len(content)
+        archive.addfile(info, io.BytesIO(content))
+    return buffer.getvalue()
 
 
 class BuildJsGuestTests(unittest.TestCase):
@@ -150,6 +164,44 @@ class BuildJsGuestTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, GUEST.CC_VARIABLE),
         ):
             GUEST.compiler()
+
+
+class PrepareTypescriptTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="test-typescript-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tarball = tarball(GUEST.TYPESCRIPT_MEMBER, TYPESCRIPT)
+        self.digest = hashlib.sha256(self.tarball).hexdigest()
+
+    def prepare(self, served: bytes):
+        with (
+            patch.object(GUEST, "TYPESCRIPT_SHA256", self.digest),
+            patch.object(
+                GUEST.urllib.request,
+                "urlopen",
+                side_effect=lambda *_a, **_k: io.BytesIO(served),
+            ) as urlopen,
+        ):
+            output, digest = GUEST.prepare_typescript(self.root, False)
+        return output, digest, urlopen.call_count
+
+    def test_typescript_is_fetched_once_and_gzipped(self):
+        output, digest, fetches = self.prepare(self.tarball)
+        self.assertEqual(
+            (gzip.decompress(output.read_bytes()), fetches), (TYPESCRIPT, 1)
+        )
+        self.assertEqual(self.prepare(self.tarball), (output, digest, 0))
+
+    def test_a_kept_tarball_is_reused_offline(self):
+        output, digest, _ = self.prepare(self.tarball)
+        output.unlink()
+        self.assertEqual(self.prepare(self.tarball), (output, digest, 0))
+
+    def test_a_tarball_with_another_hash_is_refused(self):
+        with self.assertRaisesRegex(RuntimeError, "expected"):
+            self.prepare(self.tarball + b"tampered")
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 if __name__ == "__main__":

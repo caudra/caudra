@@ -218,6 +218,20 @@
             }
           );
 
+          # The pinned tarball scripts/build-js-guest.py fetches, gzipped the same way.
+          typescriptJs =
+            pkgs.runCommandLocal "typescript-js-5.9.3"
+              {
+                src = pkgs.fetchurl {
+                  url = "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz";
+                  hash = "sha256-EOEIyc99Xyh5BT3/GFFftAWr8szvY+qvAX2cVxaHodM=";
+                };
+              }
+              ''
+                mkdir $out
+                tar -xzOf $src package/lib/typescript.js | gzip -9n > $out/typescript.js.gz
+              '';
+
           # TODO: Upstream monty includes a relative README path that doesn't
           # survive nix vendoring. Remove this once `monty` stops including
           # the relative path
@@ -269,6 +283,7 @@
             WORKCELL_BASH_EXECUTABLE = "${pkgs.bash}/bin/bash";
             WORKCELL_BUNDLED_MONTY_WORKER = "${montyWorker}/bin/monty";
             WORKCELL_JS_GUEST_WASM = "${jsGuest}/js-guest.wasm";
+            WORKCELL_TYPESCRIPT_JS_GZ = "${typescriptJs}/typescript.js.gz";
             CARGO_PROFILE_RELEASE_STRIP = "none";
           };
 
@@ -283,6 +298,7 @@
         in
         {
           js-guest = jsGuest;
+          typescript-js = typescriptJs;
           default = craneLib.buildPackage (
             commonArgs
             // {
