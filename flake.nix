@@ -133,8 +133,6 @@
       #   mismatch that prints the real hash. This is both the recovery
       #   path for updates and a hard stop if pinned content ever changes.
       gitDepHashes = {
-        "git+https://github.com/pydantic/monty.git?tag=1.4.0#4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6" =
-          "sha256-3hFOGH3tu5u4ZueHcLVV2O2GWVMnSvtgSEx+hSJ4CFw=";
         "git+https://github.com/tensorninja/tla-rs?rev=807f334a2825cd6f225fc9a61870d1ab6e4acd86#807f334a2825cd6f225fc9a61870d1ab6e4acd86" =
           "sha256-PjuAUIedfnuk9I3rYzWjbqhdirzmyJBQWnbmbJKhVm4=";
       };

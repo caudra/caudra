@@ -87,7 +87,6 @@ members = [
   "caudra-emil",
   "caudra-grab",
   "caudra-highlight",
-  "caudra-interpreter",
   "caudra-lua",
   "caudra-markdown",
   "caudra-mattpocock",
@@ -157,7 +156,6 @@ caudra-decision = { path = "caudra-decision" }
 caudra-sandbox = { path = "caudra-sandbox" }
 caudra-diff = { path = "caudra-diff" }
 caudra-docs = { path = "caudra-docs" }
-caudra-interpreter = { path = "caudra-interpreter" }
 caudra-providers = { path = "caudra-providers" }
 caudra-proxy = { path = "caudra-proxy" }
 caudra-pstack = { path = "caudra-pstack" }
@@ -322,8 +320,6 @@ tree-sitter-css = "0.25"
 tree-sitter-hcl = "1.1"
 tree-sitter-json = "0.24"
 tree-sitter-make = "1.1"
-monty = { git = "https://github.com/pydantic/monty.git", tag = "1.4.0", package = "monty" }
-monty-types = { git = "https://github.com/pydantic/monty.git", tag = "1.4.0", package = "monty-types" }
 # The fork carries optional `mcp`/`cli` features, the disjunctive-action label fix and `keep_graph` until upstream takes them.
 tla-checker = { git = "https://github.com/tensorninja/tla-rs", rev = "807f334a2825cd6f225fc9a61870d1ab6e4acd86", default-features = false }
 notify = { version = "=9.0.0-rc.6", default-features = false, features = ["flume", "macos_fsevent"] }

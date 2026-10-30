@@ -96,7 +96,6 @@ The rules:
 | [`caudra.fs`](#caudra-fs) | File-system utilities, modelled after `vim.fs` and `vim.uv`. |
 | [`caudra.image`](#caudra-image) | Small building blocks for working with images: probe metadata, decode |
 | [`caudra.image.Image`](#caudra-image-Image) | A decoded image you can inspect, resize, and re-encode. |
-| [`caudra.interpreter`](#caudra-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
 | [`caudra.json`](#caudra-json) | JSON encoding, decoding, and schema validation. |
 | [`caudra.json.SchemaValidator`](#caudra-json-SchemaValidator) | A compiled JSON Schema validator. |
 | [`caudra.keymap`](#caudra-keymap) | Key mappings, modeled after `vim.keymap`. |
@@ -2403,72 +2402,6 @@ images for sending over the network or writing to disk.
 ```lua
 local bytes = img:encode("png")
 -- bytes is a Lua string containing the raw PNG data
-```
-
-
-## caudra.interpreter {#caudra-interpreter}
-
-Run Python code in a memory-safe, time-limited sandbox.
-
-The sandbox uses the monty interpreter. Python code can call back into
-Lua-defined tools, and stdout is streamed line by line.
-
-```lua
-local r, err = caudra.interpreter.run("print('hello')", {
-  timeout = 10,
-  max_memory_mb = 128,
-  on_output = function(line) print(line) end,
-})
-```
-
----
-
-### `caudra.interpreter.run()` {#caudra-interpreter-run}
-
-```lua
-caudra.interpreter.run({code}, {opts})
-```
-
-Run Python code in a sandboxed interpreter with memory and time limits.
-Stdout lines are streamed to your {on_output} callback as they are produced.
-If the Python code calls tools, those calls are dispatched to the Lua
-functions you provide in {opts}.tools.
-
-The result table has optional fields: `stdout` (string, trimmed combined
-output) and `output` (string, the final expression value). On error, the
-table is empty and the second return value is the error message.
-
-Requires the `run` [plugin permission](#plugin-permissions).
-
-**Parameters:**
-
-- `{code}` (`string`) Python source code to execute.
-- `{opts}` (`table`) Required fields:
-  - `timeout` (`integer`) execution time limit in seconds.
-  - `max_memory_mb` (`integer`) memory limit in megabytes.
-  - `on_output` (`function`) called with each stdout line (string) as it is
-    produced. Must not yield.
-
-  Optional fields:
-
-  - `preamble` (`string?`) Python source (imports, helpers) compiled ahead of
-    {code}. Tracebacks are rebased so line 1 is {code} line 1.
-  - `tools` (`table?`) map of `name -> function` for tools the sandbox may call.
-    Each function receives the tool input table and must return `(string)` or
-    `(nil, err)`. Tool calls are batched and dispatched concurrently.
-
-**Returns:** (`table`, `string?`) Result table, plus an error string on failure.
-
-**Example:**
-
-```lua
-local result, err = caudra.interpreter.run("print(2 + 2)", {
-  timeout = 30,
-  max_memory_mb = 256,
-  on_output = function(line) print("py: " .. line) end,
-})
-if err then error(err) end
-if result.stdout then print(result.stdout) end
 ```
 
 

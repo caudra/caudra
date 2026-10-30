@@ -62,7 +62,6 @@ Rust workspace, key crates in root dir:
 - caudra-workbench: Full-screen explorer/editor/source-control/search overlay, owns its own ratatui rendering
 - caudra-providers: Integration with LLM providers via APIs (e.g. Anthropic, Z.AI, xAI)
 - caudra-agent: An async agent loop that runs on smol
-- caudra-interpreter: legacy Lua interpreter API using pydantic/monty
 - caudra-storage: Persistent state across runs (e.g. sessions, auth)
 - caudra-config: User config
 - caudra-proxy: Explicit outbound proxy selection (`ProxyEnv`, `ProxyRoute`) for Caudra's own HTTP clients

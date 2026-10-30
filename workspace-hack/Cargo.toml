@@ -28,7 +28,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bstr = { version = "1", features = ["serde"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
-byteorder = { version = "1" }
 castaway = { version = "0.2" }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
@@ -62,7 +61,6 @@ hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "service", "tokio"] }
-icu_properties = { version = "2" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 itertools = { version = "0.14" }
@@ -72,7 +70,6 @@ lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 num-bigint = { version = "0.4", features = ["serde"] }
-num-integer = { version = "0.1", features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1", features = ["portable-atomic"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
@@ -80,7 +77,6 @@ percent-encoding = { version = "2" }
 phf_shared-5ef9efb8ec2df382 = { package = "phf_shared", version = "0.12", default-features = false, features = ["std"] }
 phf_shared-a6292c17cd707f01 = { package = "phf_shared", version = "0.11" }
 portable-atomic = { version = "1" }
-postcard = { version = "1", features = ["use-std"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 rand = { version = "0.10" }
@@ -134,7 +130,6 @@ bitflags = { version = "2", default-features = false, features = ["std"] }
 bstr = { version = "1", features = ["serde"] }
 bumpalo = { version = "3", features = ["allocator-api2"] }
 bytemuck = { version = "1", default-features = false, features = ["aarch64_simd", "derive", "extern_crate_alloc", "min_const_generics"] }
-byteorder = { version = "1" }
 castaway = { version = "0.2" }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -170,7 +165,6 @@ hashbrown-9067fe90e8c1f593 = { package = "hashbrown", version = "0.17", features
 hashbrown-986da7b5efc2b80e = { package = "hashbrown", version = "0.16" }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server", "service", "tokio"] }
-icu_properties = { version = "2" }
 image = { version = "0.25", default-features = false, features = ["gif", "ico", "jpeg", "tiff", "webp"] }
 indexmap = { version = "2", features = ["serde"] }
 itertools = { version = "0.14" }
@@ -180,7 +174,6 @@ lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 num-bigint = { version = "0.4", features = ["serde"] }
-num-integer = { version = "0.1", features = ["i128"] }
 num-traits = { version = "0.2", features = ["i128"] }
 once_cell = { version = "1", features = ["portable-atomic"] }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
@@ -188,7 +181,6 @@ percent-encoding = { version = "2" }
 phf_shared-5ef9efb8ec2df382 = { package = "phf_shared", version = "0.12", default-features = false, features = ["std"] }
 phf_shared-a6292c17cd707f01 = { package = "phf_shared", version = "0.11" }
 portable-atomic = { version = "1" }
-postcard = { version = "1", features = ["use-std"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
@@ -235,6 +227,7 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 zlib-rs = { version = "0.6" }
 
 [target.x86_64-unknown-linux-gnu.dependencies]
+byteorder = { version = "1" }
 cbc = { version = "0.2", features = ["alloc"] }
 cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 event-listener-strategy = { version = "0.5" }
@@ -255,6 +248,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [target.x86_64-unknown-linux-gnu.build-dependencies]
+byteorder = { version = "1" }
 cbc = { version = "0.2", features = ["alloc"] }
 cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 event-listener-strategy = { version = "0.5" }
@@ -272,6 +266,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [target.x86_64-unknown-linux-musl.dependencies]
+byteorder = { version = "1" }
 cbc = { version = "0.2", features = ["alloc"] }
 cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 event-listener-strategy = { version = "0.5" }
@@ -292,6 +287,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [target.x86_64-unknown-linux-musl.build-dependencies]
+byteorder = { version = "1" }
 cbc = { version = "0.2", features = ["alloc"] }
 cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 event-listener-strategy = { version = "0.5" }
@@ -309,6 +305,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [target.aarch64-unknown-linux-musl.dependencies]
+byteorder = { version = "1" }
 cbc = { version = "0.2", features = ["alloc"] }
 cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 event-listener-strategy = { version = "0.5" }
@@ -329,6 +326,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [target.aarch64-unknown-linux-musl.build-dependencies]
+byteorder = { version = "1" }
 cbc = { version = "0.2", features = ["alloc"] }
 cipher = { version = "0.5", default-features = false, features = ["alloc", "block-padding"] }
 event-listener-strategy = { version = "0.5" }
@@ -346,6 +344,7 @@ tower = { version = "0.5", default-features = false, features = ["make", "retry"
 uuid = { version = "1", default-features = false, features = ["serde"] }
 
 [target.x86_64-apple-darwin.dependencies]
+byteorder = { version = "1" }
 errno = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
@@ -360,6 +359,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
+byteorder = { version = "1" }
 errno = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
@@ -374,6 +374,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.dependencies]
+byteorder = { version = "1" }
 errno = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
@@ -388,6 +389,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
+byteorder = { version = "1" }
 errno = { version = "0.3" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 libc = { version = "0.2", features = ["extra_traits"] }
@@ -402,6 +404,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 tower = { version = "0.5", default-features = false, features = ["make", "retry", "timeout"] }
 
 [target.x86_64-pc-windows-msvc.dependencies]
+byteorder = { version = "1" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
@@ -411,6 +414,7 @@ winapi = { version = "0.3", default-features = false, features = ["cfg", "consol
 windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_IO", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinSock", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_Debug", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
+byteorder = { version = "1" }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "client-proxy"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 sync_wrapper = { version = "1", default-features = false, features = ["futures"] }
