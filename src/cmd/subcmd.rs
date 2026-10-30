@@ -843,7 +843,7 @@ fn prompt_custom_decision() -> Result<(String, DecisionEndpointDef)> {
 
 /// One trimmed line from stdin. Closed input is an error, so a re-prompting
 /// loop never spins on a pipe that has ended.
-fn prompt_line(prompt: &str) -> Result<String> {
+pub(super) fn prompt_line(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush()?;
     let mut input = String::new();
@@ -1119,6 +1119,7 @@ pub fn auth_status(storage: &StateDir, refresh: bool) -> Result<()> {
         "{}",
         render_decision_status(&decisions::decision_rows(storage, &config)?)
     );
+    print!("{}", super::images::render_status(storage, &config));
     let catalog_entries = catalog_providers();
     if !catalog_entries.is_empty() {
         println!("  \x1b[1mCatalog Providers (models.dev):\x1b[0m");
