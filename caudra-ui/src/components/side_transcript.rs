@@ -404,11 +404,6 @@ impl SideTranscript {
         self.queued.take()
     }
 
-    pub fn set_draft(&mut self, draft: &str) {
-        self.input.set_input(draft.to_owned());
-        self.input.move_to_end();
-    }
-
     /// Puts back a draft, its folded pastes and attached pictures with it.
     pub fn set_state(&mut self, state: InputState) {
         self.input.set_state(state);
@@ -1264,9 +1259,13 @@ mod tests {
     }
 
     #[test]
-    fn a_set_draft_is_what_enter_sends() {
+    fn a_restored_draft_is_what_enter_sends() {
         let mut side = window(SideFooter::Ask);
-        side.set_draft(QUESTION);
+        let draft = InputDraft {
+            text: QUESTION.to_owned(),
+            ..InputDraft::default()
+        };
+        side.set_state(InputState::new(draft, Vec::new()));
         assert_eq!(
             submitted(side.handle_key(key(KeyCode::Enter))).as_deref(),
             Some(QUESTION)
