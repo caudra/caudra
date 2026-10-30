@@ -702,6 +702,10 @@ pub enum ConfigError {
     #[error("invalid project config: [web] is global-only; move it to the global caudra.toml")]
     ProjectWeb,
     #[error(
+        "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
+    )]
+    ProjectImages,
+    #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
     ProjectShellEnv,
@@ -864,6 +868,9 @@ pub struct RawConfig {
     pub project_web_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_images_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -880,7 +887,9 @@ pub struct RawConfig {
     pub storage: StorageFileConfig,
     pub telemetry: TelemetryConfig,
     pub worktrees: WorktreesConfig,
-    pub images: ImagesConfig,
+    /// `Some` for any `[images]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub images: Option<ImagesConfig>,
     /// `Some` for any `[automations]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub automations: Option<AutomationsFileConfig>,
@@ -910,6 +919,8 @@ impl RawConfig {
         self.project_autopilot_override |=
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
+        self.project_images_override |=
+            overlay.project_images_override || overlay.images.take().is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -973,6 +984,7 @@ impl RawConfig {
         self.project_automations_override |= overlay.project_automations_override;
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
+        self.project_images_override |= overlay.project_images_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -989,6 +1001,9 @@ impl RawConfig {
         if let Some(web) = overlay.web.take() {
             self.web.get_or_insert_default().merge(web);
         }
+        if let Some(images) = overlay.images.take() {
+            self.images.get_or_insert_default().merge(images);
+        }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
     }
@@ -1002,7 +1017,6 @@ impl RawConfig {
         self.storage.merge(overlay.storage);
         self.telemetry.merge(overlay.telemetry);
         self.worktrees.merge(overlay.worktrees);
-        self.images.merge(overlay.images);
         for (name, plugin) in overlay.plugins {
             let entry = self.plugins.entry(name).or_default();
             if plugin.enabled.is_some() {
@@ -1027,6 +1041,9 @@ impl RawConfig {
         }
         if self.project_web_override {
             return Err(ConfigError::ProjectWeb);
+        }
+        if self.project_images_override {
+            return Err(ConfigError::ProjectImages);
         }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
@@ -1057,7 +1074,7 @@ impl RawConfig {
                 .transpose()?,
             ui: UiConfig::from_file(self.ui),
             agent: AgentConfig {
-                images: self.images,
+                images: self.images.take().unwrap_or_default(),
                 ..AgentConfig::from_file(
                     self.agent,
                     no_rtk,
@@ -4888,6 +4905,8 @@ mod tests {
     const CUSTOM_UNATTENDED_TURNS: u32 = 50;
     const AUTOPILOT_TABLE: &str = "[autopilot]";
     const WEB_TABLE: &str = "[web]";
+    const IMAGES_TABLE: &str = "[images]";
+    const GLOBAL_IMAGE_MODEL: &str = "[images]\nmodel = \"chatgpt/gpt-image-2.5-sunburst\"\n";
     const PRIVATE_HOSTS_ENTRY: &str = "allow_private_hosts = ['localhost:3000']";
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
@@ -5768,11 +5787,19 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[test_case(GLOBAL_IMAGE_MODEL ; "a_model")]
+    #[test_case(IMAGES_TABLE ; "an_empty_table")]
+    fn a_project_images_table_is_refused(project: &str) {
+        let mut global: RawConfig = toml::from_str(GLOBAL_IMAGE_MODEL).unwrap();
+        global.merge(toml::from_str(project).unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectImages), "{error}");
+    }
+
     #[test]
-    fn a_project_image_model_overrides_the_global_one() {
-        let mut global: RawConfig =
-            toml::from_str("[images]\nmodel = \"chatgpt/gpt-image-2.5-sunburst\"\n").unwrap();
-        global.merge(toml::from_str("[images]\nmodel = \"bfl/flux-2-pro\"\n").unwrap());
+    fn a_global_layer_overrides_the_image_model() {
+        let mut global: RawConfig = toml::from_str(GLOBAL_IMAGE_MODEL).unwrap();
+        global.merge_global(toml::from_str("[images]\nmodel = \"bfl/flux-2-pro\"\n").unwrap());
         assert_eq!(
             global.into_config(false).unwrap().agent.images.model,
             Some(images::ImageSpec::new("bfl", "flux-2-pro"))

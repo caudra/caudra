@@ -724,10 +724,7 @@ todo_reminder = false
 
         assert!(text.contains("# image_model = \"flare\""), "{text}");
         assert_eq!(validate_global(&path, &text), Ok(()));
-        assert_eq!(
-            load_global_config(&path).unwrap().settings.images.model,
-            None
-        );
+        assert_eq!(load_global_config(&path).unwrap().settings.images, None);
     }
 
     #[test]
