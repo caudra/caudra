@@ -26,6 +26,7 @@ pub mod engine_decisions;
 pub mod goal_log;
 pub mod history_search;
 pub mod id;
+pub mod images;
 pub mod input_history;
 #[path = "sessions/learning.rs"]
 pub mod learning;
