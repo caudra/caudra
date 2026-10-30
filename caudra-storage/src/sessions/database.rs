@@ -81,6 +81,7 @@ use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::id::CaudraId;
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
+use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -101,7 +102,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 47;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1001,6 +1002,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 46,
         sql: crate::memory_nudges::TABLES,
     },
+    Migration {
+        from: 46,
+        to: 47,
+        sql: crate::script_runs::TABLES,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1279,7 +1285,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1303,7 +1309,8 @@ fn full_schema() -> String {
         crate::engine_decisions::SCREENING_COLUMN,
         crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
         crate::shell_runs::HOST_COLUMN,
-        crate::memory_nudges::TABLES
+        crate::memory_nudges::TABLES,
+        crate::script_runs::TABLES
     )
 }
 
@@ -2816,7 +2823,7 @@ impl SessionDatabase {
         let mut statement = self.connection.prepare(&format!(
             "SELECT id, title, cwd, created_at, updated_at, last_opened_at, pinned, trimmed_at,\
                     logical_bytes + {SESSION_WORKFLOW_BYTES} + {SESSION_AUTOMATION_BYTES} \
-                    + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
+                    + {SESSION_SCRIPT_BYTES} + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
                     json_extract(metadata, '$.pending_revert') IS NOT NULL \
              FROM sessions WHERE ?1 IS NULL OR cwd = ?1 \
              ORDER BY max(updated_at, coalesce(last_opened_at, 0)) DESC, id DESC",
@@ -2874,6 +2881,7 @@ impl SessionDatabase {
         )?;
         let workflow = trim_workflow_runs(&transaction, id)?;
         let automation = trim_automations(&transaction, id)?;
+        trim_script_runs(&transaction, id)?;
         let (saved_output_rows, saved_output_bytes) = delete_session_outputs(&transaction, id)?;
         let removed_rows = from_i64_usize(rows, "trimmed tool output rows")?;
         let removed_bytes = from_i64_usize(bytes, "trimmed tool output bytes")?;
@@ -7931,9 +7939,17 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    macro_rules! script_runs_downgrade {
+        () => {
+            "DROP TABLE script_calls; DROP TABLE script_runs;"
+        };
+    }
+    const SCRIPT_RUNS_DOWNGRADE: &str = script_runs_downgrade!();
+    const SCRIPT_RUNS_PREVIOUS_SCHEMA: i64 = 46;
+    const SCRIPT_TABLES: [&str; 2] = ["script_runs", "script_calls"];
     macro_rules! memory_nudges_downgrade {
         () => {
-            "DROP TABLE memory_nudges;"
+            concat!(script_runs_downgrade!(), "DROP TABLE memory_nudges;")
         };
     }
     const MEMORY_NUDGES_DOWNGRADE: &str = memory_nudges_downgrade!();
@@ -14969,6 +14985,56 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
+    }
+
+    #[test]
+    fn script_runs_migration_adds_the_tables_and_keeps_a_readable_backup() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCRIPT_RUNS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_RUNS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SCRIPT_RUNS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCRIPT_RUNS_PREVIOUS_SCHEMA,
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        for table in SCRIPT_TABLES {
+            let present: bool = backup
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
+        }
     }
 
     #[test_case(false; "missing_root")]

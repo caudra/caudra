@@ -48,6 +48,8 @@ pub mod prompt_stash;
 pub mod remote_operation_journal;
 pub mod retention;
 pub mod sandbox_auth;
+#[path = "sessions/script_runs.rs"]
+pub mod script_runs;
 #[path = "sessions/secrets.rs"]
 pub mod secrets;
 pub mod sessions;

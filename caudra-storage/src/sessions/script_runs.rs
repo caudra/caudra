@@ -1,0 +1,645 @@
+//! Durable JavaScript runs: one row per run holding the start record it
+//! replays from, plus the journal of host calls it made. A run belongs to a
+//! session and goes with it through the schema's cascade; a call belongs to a
+//! run the same way.
+//!
+//! A call is written when the script makes it, before anything dispatches it,
+//! and settled once under the next delivery seq, so the journal on disk is
+//! always one a resume can replay. Each owner keeps its newest finished runs.
+
+use std::fmt;
+use std::io;
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::StorageError;
+use crate::id::CaudraId;
+use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
+use crate::workflow::{UnknownVariant, parse_column, text_enum};
+
+/// Finished runs each owner keeps per session and surface. Running ones stay.
+pub const MAX_FINISHED_SCRIPT_RUNS: usize = 100;
+/// The journal bounds the runtime enforces, so a stored journal always loads.
+pub const MAX_SCRIPT_CALLS: usize = 16_384;
+pub const MAX_SCRIPT_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IDENTIFIER_BYTES: usize = 256;
+const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
+pub const SCRIPT_CALL_ALREADY_SETTLED: &str = "script call already settled";
+pub const SCRIPT_CALL_SETTLED_AT_ISSUE: &str = "a script call must be issued before it settles";
+const RUN_COLUMNS: &str =
+    "run_id, session_id, surface, owner, start, status, detail, created_at, updated_at";
+const CALL_COLUMNS: &str = "call_id, name, request, replay_safe, seq, ok, result, at_us";
+
+/// Idempotent, because tests that replay older migrations keep the tables.
+pub(crate) const TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS script_runs (
+    run_id     TEXT PRIMARY KEY,
+    session_id BLOB NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    surface    TEXT NOT NULL CHECK(surface IN ('code', 'workflow', 'automation')),
+    owner      TEXT,
+    start      TEXT NOT NULL CHECK(json_valid(start)),
+    status     TEXT NOT NULL CHECK(status IN ('running', 'fulfilled', 'rejected', 'terminated', 'failed')),
+    detail     TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    bytes      INTEGER NOT NULL GENERATED ALWAYS AS (
+        length(CAST(run_id AS BLOB)) + coalesce(length(CAST(owner AS BLOB)), 0)
+        + length(CAST(start AS BLOB)) + coalesce(length(CAST(detail AS BLOB)), 0)
+    ) STORED
+) STRICT;
+CREATE INDEX IF NOT EXISTS script_runs_by_owner ON script_runs(session_id, surface, owner, updated_at);
+CREATE TABLE IF NOT EXISTS script_calls (
+    run_id      TEXT NOT NULL REFERENCES script_runs(run_id) ON DELETE CASCADE,
+    call_id     INTEGER NOT NULL CHECK(call_id >= 0),
+    name        TEXT NOT NULL,
+    request     TEXT NOT NULL,
+    replay_safe INTEGER NOT NULL CHECK(replay_safe IN (0, 1)),
+    seq         INTEGER CHECK(seq >= 0),
+    ok          INTEGER CHECK(ok IN (0, 1)),
+    result      TEXT,
+    at_us       INTEGER,
+    bytes       INTEGER NOT NULL GENERATED ALWAYS AS (
+        length(CAST(name AS BLOB)) + length(CAST(request AS BLOB))
+        + coalesce(length(CAST(result AS BLOB)), 0)
+    ) STORED,
+    PRIMARY KEY(run_id, call_id),
+    CHECK((seq IS NULL) = (ok IS NULL) AND (seq IS NULL) = (result IS NULL)
+        AND (seq IS NULL) = (at_us IS NULL))
+) STRICT, WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS script_calls_by_seq ON script_calls(run_id, seq) WHERE seq IS NOT NULL;
+"#;
+
+/// Per-session script row bytes, as a scalar over the `sessions` alias.
+pub(crate) const SESSION_SCRIPT_BYTES: &str = "coalesce((SELECT sum(bytes) FROM script_runs \
+        WHERE session_id = sessions.id), 0) \
+     + coalesce((SELECT sum(calls.bytes) FROM script_calls AS calls \
+        JOIN script_runs AS runs ON runs.run_id = calls.run_id \
+        WHERE runs.session_id = sessions.id), 0)";
+
+text_enum! {
+    ScriptSurface as "script surface" {
+        Code = "code",
+        Workflow = "workflow",
+        Automation = "automation",
+    }
+}
+
+text_enum! {
+    ScriptRunStatus as "script run status" {
+        Running = "running",
+        Fulfilled = "fulfilled",
+        Rejected = "rejected",
+        Terminated = "terminated",
+        Failed = "failed",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRunStart {
+    pub run_id: String,
+    pub session_id: CaudraId,
+    pub surface: ScriptSurface,
+    /// The workflow run or automation the script runs for, if any.
+    pub owner: Option<String>,
+    /// The runtime's start record as JSON.
+    pub start: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRunRow {
+    pub run_id: String,
+    pub session_id: CaudraId,
+    pub surface: ScriptSurface,
+    pub owner: Option<String>,
+    pub start: String,
+    pub status: ScriptRunStatus,
+    /// The result JSON, the rejection, or why the run ended.
+    pub detail: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptCall {
+    pub call_id: u32,
+    pub name: String,
+    pub request: String,
+    pub replay_safe: bool,
+    pub settlement: Option<ScriptSettlement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptSettlement {
+    pub seq: u32,
+    pub ok: bool,
+    pub result: String,
+    pub at_unix_micros: u64,
+}
+
+impl SessionDatabase {
+    pub fn insert_script_run(&self, run: &ScriptRunStart) -> Result<(), SessionError> {
+        bounded_identifier("script run id", &run.run_id)?;
+        if let Some(owner) = &run.owner {
+            bounded_identifier("script run owner", owner)?;
+        }
+        SessionDatabase::validate_payload_json("script run start", &run.start)?;
+        self.connection().execute(
+            "INSERT INTO script_runs (run_id, session_id, surface, owner, start, status, \
+                 created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', unixepoch(), unixepoch())",
+            params![
+                run.run_id,
+                run.session_id.as_bytes().as_slice(),
+                run.surface.as_str(),
+                run.owner,
+                run.start,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Journals calls a script just made in one commit. The caller dispatches
+    /// none of them until this returns.
+    pub fn issue_script_calls(
+        &self,
+        run_id: &str,
+        calls: &[ScriptCall],
+    ) -> Result<(), SessionError> {
+        for call in calls {
+            if call.settlement.is_some() {
+                return Err(refused(
+                    io::ErrorKind::InvalidInput,
+                    SCRIPT_CALL_SETTLED_AT_ISSUE,
+                ));
+            }
+            bounded_identifier("script call name", &call.name)?;
+            bounded_identifier("script call request", &call.request)?;
+        }
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        {
+            let mut insert = transaction.prepare(
+                "INSERT INTO script_calls (run_id, call_id, name, request, replay_safe) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for call in calls {
+                insert.execute(params![
+                    run_id,
+                    call.call_id,
+                    call.name,
+                    call.request,
+                    call.replay_safe
+                ])?;
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Records one settlement before the run applies it.
+    pub fn settle_script_call(
+        &self,
+        run_id: &str,
+        call_id: u32,
+        settlement: &ScriptSettlement,
+    ) -> Result<(), SessionError> {
+        SessionDatabase::validate_len(
+            "script call result",
+            settlement.result.len(),
+            MAX_RESULT_BYTES,
+        )?;
+        let changed = self.connection().execute(
+            "UPDATE script_calls SET seq = ?3, ok = ?4, result = ?5, at_us = ?6 \
+             WHERE run_id = ?1 AND call_id = ?2 AND seq IS NULL",
+            params![
+                run_id,
+                call_id,
+                settlement.seq,
+                settlement.ok,
+                settlement.result,
+                to_i64(settlement.at_unix_micros, "script call time")?,
+            ],
+        )?;
+        if changed == 1 {
+            return Ok(());
+        }
+        let exists = self
+            .connection()
+            .query_row(
+                "SELECT 1 FROM script_calls WHERE run_id = ?1 AND call_id = ?2",
+                params![run_id, call_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        Err(if exists {
+            refused(io::ErrorKind::AlreadyExists, SCRIPT_CALL_ALREADY_SETTLED)
+        } else {
+            StorageError::NotFound(format!("script call {run_id}#{call_id}")).into()
+        })
+    }
+
+    /// Records how a run ended and prunes its owner's finished runs past
+    /// [`MAX_FINISHED_SCRIPT_RUNS`].
+    pub fn finish_script_run(
+        &self,
+        run_id: &str,
+        status: ScriptRunStatus,
+        detail: Option<&str>,
+    ) -> Result<(), SessionError> {
+        if let Some(detail) = detail {
+            SessionDatabase::validate_len("script run detail", detail.len(), MAX_RESULT_BYTES)?;
+        }
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let owner = transaction
+            .query_row(
+                "UPDATE script_runs SET status = ?2, detail = ?3, updated_at = unixepoch() \
+                 WHERE run_id = ?1 RETURNING session_id, surface, owner",
+                params![run_id, status.as_str(), detail],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("script run {run_id}")))?;
+        let (session_id, surface, owner) = owner;
+        transaction.execute(
+            "DELETE FROM script_runs WHERE run_id IN ( \
+                 SELECT run_id FROM script_runs \
+                 WHERE session_id = ?1 AND surface = ?2 AND owner IS ?3 AND status <> 'running' \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?4)",
+            params![
+                session_id,
+                surface,
+                owner,
+                to_i64(MAX_FINISHED_SCRIPT_RUNS, "script run retention")?
+            ],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn load_script_run(&self, run_id: &str) -> Result<Option<ScriptRunRow>, SessionError> {
+        let mut statement = self.connection().prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM script_runs WHERE run_id = ?1"
+        ))?;
+        let mut rows = statement.query(params![run_id])?;
+        rows.next()?.map(read_run).transpose()
+    }
+
+    /// Runs of a session that have not finished, oldest first: the ones a
+    /// restart may resume.
+    pub fn running_script_runs(
+        &self,
+        session_id: CaudraId,
+    ) -> Result<Vec<ScriptRunRow>, SessionError> {
+        let mut statement = self.connection().prepare(&format!(
+            "SELECT {RUN_COLUMNS} FROM script_runs \
+             WHERE session_id = ?1 AND status = 'running' ORDER BY created_at, rowid"
+        ))?;
+        statement
+            .query_and_then(params![session_id.as_bytes().as_slice()], read_run)?
+            .collect()
+    }
+
+    /// The journal of one run in call order. A journal past the runtime's
+    /// bounds is refused whole, because a partial journal replays as a
+    /// different run.
+    pub fn load_script_calls(&self, run_id: &str) -> Result<Vec<ScriptCall>, SessionError> {
+        let transaction = self.connection().unchecked_transaction()?;
+        let (count, bytes) = transaction.query_row(
+            "SELECT count(*), coalesce(sum(bytes), 0) FROM script_calls WHERE run_id = ?1",
+            params![run_id],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        bounded_count("script call rows", count, MAX_SCRIPT_CALLS)?;
+        bounded_count("script call bytes", bytes, MAX_SCRIPT_JOURNAL_BYTES)?;
+        let calls = transaction
+            .prepare(&format!(
+                "SELECT {CALL_COLUMNS} FROM script_calls WHERE run_id = ?1 ORDER BY call_id"
+            ))?
+            .query_and_then(params![run_id], read_call)?
+            .collect::<Result<Vec<_>, _>>()?;
+        transaction.commit()?;
+        Ok(calls)
+    }
+}
+
+/// What a trim does to a session's script runs: they go, journals and all,
+/// since a trimmed session never resumes one.
+pub(crate) fn trim_script_runs(
+    connection: &Connection,
+    session_id: CaudraId,
+) -> Result<(), SessionError> {
+    connection.execute(
+        "DELETE FROM script_runs WHERE session_id = ?1",
+        params![session_id.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+fn bounded_identifier(kind: &'static str, value: &str) -> Result<(), SessionError> {
+    SessionDatabase::validate_len(kind, value.len(), MAX_IDENTIFIER_BYTES)
+}
+
+fn bounded_count(kind: &'static str, actual: i64, maximum: usize) -> Result<(), SessionError> {
+    SessionDatabase::validate_len(kind, usize::try_from(actual).unwrap_or(usize::MAX), maximum)
+}
+
+fn refused(kind: io::ErrorKind, message: &'static str) -> SessionError {
+    StorageError::Io(io::Error::new(kind, message)).into()
+}
+
+fn read_run(row: &Row<'_>) -> Result<ScriptRunRow, SessionError> {
+    Ok(ScriptRunRow {
+        run_id: row.get(0)?,
+        session_id: id_from_row(row, 1)?,
+        surface: parse_column(row, 2, "script_runs.surface")?,
+        owner: row.get(3)?,
+        start: row.get(4)?,
+        status: parse_column(row, 5, "script_runs.status")?,
+        detail: row.get(6)?,
+        created_at: from_i64(row.get(7)?, "script_runs.created_at")?,
+        updated_at: from_i64(row.get(8)?, "script_runs.updated_at")?,
+    })
+}
+
+fn read_call(row: &Row<'_>) -> Result<ScriptCall, SessionError> {
+    let seq: Option<u32> = row.get(4)?;
+    let settlement = match seq {
+        None => None,
+        Some(seq) => Some(ScriptSettlement {
+            seq,
+            ok: row.get(5)?,
+            result: row.get(6)?,
+            at_unix_micros: from_i64(row.get(7)?, "script_calls.at_us")?,
+        }),
+    };
+    Ok(ScriptCall {
+        call_id: row.get(0)?,
+        name: row.get(1)?,
+        request: row.get(2)?,
+        replay_safe: row.get(3)?,
+        settlement,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::StateDir;
+    use crate::sessions::{Session, SessionLease};
+
+    const CWD: &str = "/project";
+    const MODEL: &str = "test/model";
+    const RUN_ID: &str = "run-1";
+    const OTHER_RUN_ID: &str = "run-2";
+    const OWNER: &str = "automation-1";
+    const OTHER_OWNER: &str = "automation-2";
+    const OLDEST_SEEDED: &str = "seeded-0";
+    const NEXT_SEEDED: &str = "seeded-1";
+    const START: &str = r#"{"seed":1}"#;
+    const NAME: &str = "fetch";
+    const REQUEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const RESULT: &str = r#"{"status":200}"#;
+    const AT_UNIX_MICROS: u64 = 1_767_225_600_000_000;
+    const RESULT_DETAIL: &str = "\"done\"";
+    const CASCADE: &str = "script rows must go with their session";
+    const RETENTION: &str =
+        "an owner keeps its newest finished runs and every running one, and no other owner's";
+
+    type TestSession = Session<Value, Value, Value>;
+
+    fn open() -> (TempDir, StateDir, SessionDatabase, CaudraId) {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        (temp, state_dir, database, session.id)
+    }
+
+    fn run(session_id: CaudraId, run_id: &str, owner: Option<&str>) -> ScriptRunStart {
+        ScriptRunStart {
+            run_id: run_id.to_owned(),
+            session_id,
+            surface: ScriptSurface::Code,
+            owner: owner.map(str::to_owned),
+            start: START.to_owned(),
+        }
+    }
+
+    fn call(call_id: u32) -> ScriptCall {
+        ScriptCall {
+            call_id,
+            name: NAME.to_owned(),
+            request: REQUEST.to_owned(),
+            replay_safe: call_id.is_multiple_of(2),
+            settlement: None,
+        }
+    }
+
+    fn settlement(seq: u32) -> ScriptSettlement {
+        ScriptSettlement {
+            seq,
+            ok: true,
+            result: RESULT.to_owned(),
+            at_unix_micros: AT_UNIX_MICROS,
+        }
+    }
+
+    fn io_kind(error: &SessionError) -> Option<io::ErrorKind> {
+        match error {
+            SessionError::Storage(StorageError::Io(error)) => Some(error.kind()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_journal_loads_as_it_was_issued_and_settled() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database
+            .issue_script_calls(RUN_ID, &[call(0), call(1)])
+            .unwrap();
+        database
+            .settle_script_call(RUN_ID, 1, &settlement(0))
+            .unwrap();
+
+        let mut settled = call(1);
+        settled.settlement = Some(settlement(0));
+        assert_eq!(
+            database.load_script_calls(RUN_ID).unwrap(),
+            [call(0), settled]
+        );
+        let stored = database.load_script_run(RUN_ID).unwrap().unwrap();
+        assert_eq!(stored.status, ScriptRunStatus::Running);
+        assert_eq!(stored.start, START);
+        assert_eq!(database.running_script_runs(session_id).unwrap(), [stored]);
+    }
+
+    #[test_case(0, 1, Some(io::ErrorKind::AlreadyExists); "settled_twice")]
+    #[test_case(7, 1, None; "unknown_call")]
+    fn a_call_settles_once(call_id: u32, seq: u32, kind: Option<io::ErrorKind>) {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database.issue_script_calls(RUN_ID, &[call(0)]).unwrap();
+        database
+            .settle_script_call(RUN_ID, 0, &settlement(0))
+            .unwrap();
+        let error = database
+            .settle_script_call(RUN_ID, call_id, &settlement(seq))
+            .unwrap_err();
+        assert_eq!(io_kind(&error), kind);
+        if kind.is_none() {
+            assert!(matches!(
+                error,
+                SessionError::Storage(StorageError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn two_calls_cannot_share_a_delivery_seq() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database
+            .issue_script_calls(RUN_ID, &[call(0), call(1)])
+            .unwrap();
+        database
+            .settle_script_call(RUN_ID, 0, &settlement(0))
+            .unwrap();
+        assert!(matches!(
+            database.settle_script_call(RUN_ID, 1, &settlement(0)),
+            Err(SessionError::Sqlite(_))
+        ));
+    }
+
+    #[test]
+    fn a_settled_call_cannot_be_issued() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        let mut settled = call(0);
+        settled.settlement = Some(settlement(0));
+        let error = database.issue_script_calls(RUN_ID, &[settled]).unwrap_err();
+        assert_eq!(io_kind(&error), Some(io::ErrorKind::InvalidInput));
+        assert!(database.load_script_calls(RUN_ID).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retention_keeps_the_newest_finished_runs_per_owner_and_every_running_one() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .connection()
+            .execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?2) \
+                 INSERT INTO script_runs (run_id, session_id, surface, owner, start, status, \
+                     created_at, updated_at) \
+                 SELECT 'seeded-' || i, ?1, 'code', ?3, ?4, 'fulfilled', 0, 0 FROM n",
+                params![
+                    session_id.as_bytes().as_slice(),
+                    to_i64(MAX_FINISHED_SCRIPT_RUNS, "seeded runs").unwrap(),
+                    OWNER,
+                    START
+                ],
+            )
+            .unwrap();
+        database
+            .issue_script_calls(OLDEST_SEEDED, &[call(0)])
+            .unwrap();
+        database
+            .insert_script_run(&run(session_id, OTHER_RUN_ID, Some(OWNER)))
+            .unwrap();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, Some(OWNER)))
+            .unwrap();
+        database
+            .insert_script_run(&run(session_id, OTHER_OWNER, Some(OTHER_OWNER)))
+            .unwrap();
+        database
+            .finish_script_run(OTHER_OWNER, ScriptRunStatus::Fulfilled, None)
+            .unwrap();
+
+        database
+            .finish_script_run(RUN_ID, ScriptRunStatus::Fulfilled, Some(RESULT_DETAIL))
+            .unwrap();
+
+        let kept = |run_id: &str| database.load_script_run(run_id).unwrap().is_some();
+        assert!(!kept(OLDEST_SEEDED), "{RETENTION}");
+        assert!(
+            database
+                .load_script_calls(OLDEST_SEEDED)
+                .unwrap()
+                .is_empty(),
+            "{RETENTION}"
+        );
+        assert!(kept(NEXT_SEEDED), "{RETENTION}");
+        assert!(kept(OTHER_RUN_ID), "{RETENTION}");
+        assert!(kept(OTHER_OWNER), "{RETENTION}");
+        let finished = database.load_script_run(RUN_ID).unwrap().unwrap();
+        assert_eq!(
+            (finished.status, finished.detail.as_deref()),
+            (ScriptRunStatus::Fulfilled, Some(RESULT_DETAIL))
+        );
+    }
+
+    #[test]
+    fn script_rows_go_with_their_session_and_count_toward_its_size() {
+        let (_temp, _state, mut database, session_id) = open();
+        let before = database.session_facts(None).unwrap()[0].logical_bytes;
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database.issue_script_calls(RUN_ID, &[call(0)]).unwrap();
+        let after = database.session_facts(None).unwrap()[0].logical_bytes;
+        assert_eq!(
+            after - before,
+            (RUN_ID.len() + START.len() + NAME.len() + REQUEST.len()) as u64
+        );
+
+        database.delete(session_id, None).unwrap();
+
+        assert!(
+            database.load_script_run(RUN_ID).unwrap().is_none(),
+            "{CASCADE}"
+        );
+        assert!(
+            database.load_script_calls(RUN_ID).unwrap().is_empty(),
+            "{CASCADE}"
+        );
+    }
+
+    #[test]
+    fn trim_drops_every_script_run_of_the_session() {
+        let (_temp, state_dir, mut database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database.issue_script_calls(RUN_ID, &[call(0)]).unwrap();
+        let lease = SessionLease::acquire(&state_dir, session_id).unwrap();
+
+        database.trim(&lease).unwrap();
+
+        assert!(database.load_script_run(RUN_ID).unwrap().is_none());
+        assert!(database.load_script_calls(RUN_ID).unwrap().is_empty());
+    }
+}

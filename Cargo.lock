@@ -1026,6 +1026,7 @@ dependencies = [
  "tree-sitter",
  "tree-sitter-bash",
  "url",
+ "workcell-js-runtime",
  "workcell-tool-contract",
  "workspace-hack",
  "yaml_serde",
