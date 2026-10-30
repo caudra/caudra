@@ -25,7 +25,7 @@ pub use manage::{
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
     AccountKind, AccountOverrideError, AccountStatus, PoolStatus, account_providers,
-    fetch_account_usage, invalidate, oauth_account, parse_account_override,
+    api_key_account, fetch_account_usage, invalidate, oauth_account, parse_account_override,
     parse_account_overrides, pool_status, require_account, select_account, set_process_selection,
 };
 pub use route::{

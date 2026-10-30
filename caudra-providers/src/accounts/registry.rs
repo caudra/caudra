@@ -866,17 +866,32 @@ pub fn invalidate(provider: Option<&str>) {
 /// The account a subscription-only feature signs with: the pinned one when it
 /// is a subscription, else the first signed-in subscription account.
 pub fn oauth_account(provider: &str) -> Option<AccountCredential> {
+    account_where(provider, AccountCredential::is_oauth)
+}
+
+/// The account a key-only feature, such as an image API, signs with: the
+/// pinned one when it holds an API key, else the first that does.
+pub fn api_key_account(provider: &str) -> Option<AccountCredential> {
+    account_where(provider, |credential| {
+        credential.optional_api_key().is_some()
+    })
+}
+
+fn account_where(
+    provider: &str,
+    accepts: impl Fn(&AccountCredential) -> bool,
+) -> Option<AccountCredential> {
     let snapshot = slug_state(provider).ok()?.snapshot();
-    let oauth = |slot: &AccountSlot| slot.credential.clone().filter(AccountCredential::is_oauth);
+    let accepted = |slot: &AccountSlot| slot.credential.clone().filter(|c| accepts(c));
     let pinned = match &snapshot.selection {
         AccountSelection::Pinned(name) => snapshot
             .accounts
             .iter()
             .find(|slot| &slot.name == name)
-            .and_then(oauth),
+            .and_then(accepted),
         AccountSelection::Auto => None,
     };
-    pinned.or_else(|| snapshot.accounts.iter().find_map(oauth))
+    pinned.or_else(|| snapshot.accounts.iter().find_map(accepted))
 }
 
 /// Whether the slug has an account to sign with, as stored and configured

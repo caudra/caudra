@@ -87,8 +87,10 @@ impl RepairedInput {
     }
 }
 
+/// Model spend a tool call made on the agent's behalf, which the agent counts
+/// against its budgets and reports once the call is done.
 #[derive(Debug)]
-pub struct RepairUsage {
+pub struct ToolSpend {
     pub usage: TokenUsage,
     pub cost: Option<f64>,
     pub billing: Billing,
@@ -102,7 +104,7 @@ pub struct RepairState {
     invalid: Mutex<HashMap<String, InvalidToolInput>>,
     schemas: Mutex<HashMap<String, Value>>,
     attempted: Mutex<HashSet<String>>,
-    usage: Mutex<Vec<RepairUsage>>,
+    usage: Mutex<Vec<ToolSpend>>,
     wrapper_repairs: Mutex<HashSet<String>>,
 }
 
@@ -155,8 +157,14 @@ impl RepairState {
         lock(&self.schemas).get(name).cloned()
     }
 
-    pub fn take_usage(&self) -> Vec<RepairUsage> {
+    pub fn take_usage(&self) -> Vec<ToolSpend> {
         std::mem::take(&mut *lock(&self.usage))
+    }
+
+    /// Queues spend another tool made, such as an image generation, for the
+    /// agent to book with the repairs'.
+    pub fn record_spend(&self, spend: ToolSpend) {
+        lock(&self.usage).push(spend);
     }
 
     pub async fn repair(
@@ -276,7 +284,7 @@ impl RepairState {
                         },
                     )
                     .await?;
-                    lock(&self.usage).push(RepairUsage {
+                    lock(&self.usage).push(ToolSpend {
                         cost: model.billed_cost(&response.usage, fast),
                         usage: response.usage,
                         billing: model.billing,
