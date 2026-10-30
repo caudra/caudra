@@ -588,6 +588,7 @@ fn config_digest(definition: Option<&ProviderDef>) -> u64 {
 
 fn strategy(switching: &SwitchingDef) -> Strategy {
     match switching.strategy {
+        SwitchStrategy::Drain => Strategy::Drain,
         SwitchStrategy::Ordered => Strategy::Ordered,
         SwitchStrategy::Paced => Strategy::Paced,
     }

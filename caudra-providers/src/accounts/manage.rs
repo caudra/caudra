@@ -137,14 +137,28 @@ pub fn move_account(provider: &str, name: &AccountName, offset: isize) -> Result
 
 /// Keeps the thresholds and windows `[SLUG.switching]` already sets.
 pub fn set_strategy(provider: &str, strategy: SwitchStrategy) -> Result<(), AgentError> {
+    edit_switching(provider, |switching| switching.strategy = strategy)
+}
+
+/// Keeps the strategy and windows `[SLUG.switching]` already sets.
+pub fn set_thresholds(
+    provider: &str,
+    switch_below: u8,
+    prefer_below: u8,
+) -> Result<(), AgentError> {
+    edit_switching(provider, |switching| {
+        switching.switch_below = switch_below;
+        switching.prefer_below = prefer_below;
+    })
+}
+
+fn edit_switching(provider: &str, edit: impl FnOnce(&mut SwitchingDef)) -> Result<(), AgentError> {
     let mut file = ProvidersFile::load().map_err(config_error)?;
-    let switching = SwitchingDef {
-        strategy,
-        ..file
-            .get(provider)
-            .and_then(|definition| definition.switching.clone())
-            .unwrap_or_default()
-    };
+    let mut switching = file
+        .get(provider)
+        .and_then(|definition| definition.switching.clone())
+        .unwrap_or_default();
+    edit(&mut switching);
     file.set_switching(provider, &switching)
         .and_then(|()| file.save())
         .map_err(config_error)?;

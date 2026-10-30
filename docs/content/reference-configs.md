@@ -1862,12 +1862,12 @@ version = 1
 # When Auto moves a session from one account of my-provider to another. It
 # applies once the provider has two or more accounts and its selection is Auto.
 
-# How Auto picks an account. `ordered` takes the first usable account in
-# `accounts` order and returns to it after its quota resets. `paced` takes the
-# account furthest ahead of its quota schedule, so capacity that is about to
-# reset gets used first.
+# How Auto picks an account. `drain` takes the account whose quota resets
+# soonest, so quota that would expire gets used first. `ordered` takes the
+# first usable account in `accounts` order and returns to it after its quota
+# resets. `paced` takes the account furthest ahead of its quota schedule.
 # Type: string.
-# strategy = "ordered"
+# strategy = "drain"
 
 # The quota left in a watched window, in percent, below which a session moves
 # to another account at its next request, even when that loses a warm prompt

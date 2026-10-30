@@ -640,7 +640,7 @@ A `[SLUG.switching]` table takes these keys:
 
 | Field | Type | Default | Min | Max | Description |
 |-------|------|---------|-----|-----|-------------|
-| `strategy` | string | `ordered` | - | - | How Auto picks an account. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule, so capacity that is about to reset gets used first |
+| `strategy` | string | `drain` | - | - | How Auto picks an account. `drain` takes the account whose quota resets soonest, so quota that would expire gets used first. `ordered` takes the first usable account in `accounts` order and returns to it after its quota resets. `paced` takes the account furthest ahead of its quota schedule |
 | `switch_below` | integer | `5` | 0 | 99 | The quota left in a watched window, in percent, below which a session moves to another account at its next request, even when that loses a warm prompt cache. It has to be lower than `prefer_below` |
 | `prefer_below` | integer | `20` | 1 | 100 | The quota left in a watched window, in percent, below which a session moves to another account once its prompt cache is cold anyway, such as in a new session or after compaction |
 | `windows` | string[] | every window the provider reports for the model | - | - | The quota windows the thresholds watch: `5h`, `weekly`, and `monthly` |

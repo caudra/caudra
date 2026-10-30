@@ -20,7 +20,7 @@ pub use login::{
 };
 pub use manage::{
     SignedOut, forget_account, move_account, rename_account, set_provider_order, set_strategy,
-    sign_out,
+    set_thresholds, sign_out,
 };
 pub use quota::{QuotaWindow, WindowKind};
 pub use registry::{
