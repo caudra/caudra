@@ -1186,7 +1186,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertIn("if: inputs.source-sha == ''", changes)
                 for job, body in jobs.items():
                     if job not in ("changes", "ci-pass"):
-                        self.assertIn("needs: changes", body)
+                        self.assertRegex(body, r"needs: (changes|\[changes, )")
                         self.assertIn("if: needs.changes.outputs.code == 'true'", body)
                     for checkout in body.split("uses: actions/checkout@v7")[1:]:
                         self.assertTrue(
@@ -1227,6 +1227,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             set(rust),
             {
                 "changes",
+                "web-assets",
                 "fmt",
                 "fmt-lua",
                 "lint",
@@ -1253,6 +1254,13 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn(
                 "cargo clippy --locked --all --tests -- -D warnings", rust[job]
             )
+            self.assertIn(
+                "cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings",
+                rust[job],
+            )
+            self.assertIn("uses: ./.github/actions/web-ui", rust[job])
+        for job in ("test", "build", "macos"):
+            self.assertIn("uses: ./.github/actions/web-ui", rust[job])
         self.assertIn("make test ARGS=--locked", rust["test"])
         self.assertIn("cargo run --locked -p caudra-docgen -- --check", rust["test"])
         self.assertEqual(rust["test"].count("name: Run make gen-docs-check"), 1)
@@ -1307,6 +1315,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'cargo fetch --locked --manifest-path "$(cat target/code-worker/source-manifest-path)"',
             (
                 "cargo build --locked --release -p caudra -p caudra-workcell "
+                "--features caudra-serve/web-ui "
                 "--bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }}"
             ),
             "python3 scripts/build-attribution.py \\",
@@ -1468,6 +1477,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(body.count("cargo build "), 1)
                 self.assertIn(
                     "cargo build --locked --release -p caudra -p caudra-workcell "
+                    "--features caudra-serve/web-ui "
                     "--bin caudra --bin embedded-worker-smoke "
                     "--target ${{ matrix.target }} --timings",
                     body,
@@ -1477,10 +1487,18 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     "cargo test",
                     "cargo nextest",
                     "smoke-build",
-                    "--features",
                     "test-support",
                 ):
                     self.assertNotIn(forbidden, body)
+                self.assertEqual(
+                    set(re.findall(r"--features (\S+)", body)),
+                    {"caudra-serve/web-ui", "web-ui"},
+                )
+                self.assertIn(
+                    "uses: ./.github/actions/web-ui\n        with:\n"
+                    '          notices: "true"',
+                    body,
+                )
                 for step in re.split(r"(?m)^      - ", body):
                     if step.startswith("name: Package"):
                         self.assertNotIn("embedded-worker-smoke", step)
@@ -1503,6 +1521,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         self.assertIn('time-command.py smoke-execute "$smoke"', jobs["build-other"])
         self.assertIn('WORKCELL_REQUIRE_CODE_WORKER: "1"', self.workflow("release")[0])
+
+    def test_release_binaries_serve_the_embedded_web_ui(self):
+        _, jobs = self.workflow("release")
+        self.assertIn(
+            "python3 scripts/serve-smoke.py target/${{ matrix.target }}/release/caudra\n",
+            jobs["build-linux"],
+        )
+        self.assertIn('python3 scripts/serve-smoke.py "$binary"\n', jobs["build-other"])
 
     def test_musl_cache_keeps_worker_identity_and_source_without_build_targets(self):
         _, jobs = self.workflow("release")
@@ -1741,7 +1767,7 @@ class NixSmokeTests(unittest.TestCase):
     def test_package_builds_keep_locked_dependency_resolution(self):
         text = (WORKFLOWS.parent.parent / "flake.nix").read_text()
         overrides = re.findall(r'cargoExtraArgs = "([^"]+)";', text)
-        self.assertEqual(len(overrides), 2)
+        self.assertEqual(len(overrides), 3)
         for arguments in overrides:
             self.assertIn("--locked", arguments.split())
 
@@ -1763,6 +1789,14 @@ class NixSmokeTests(unittest.TestCase):
             'exit "$SMOKE_STATUS"\n'
         )
         binary.chmod(0o755)
+        self.serve_record = self.root / "serve-smoke"
+        serve_smoke = self.root / "scripts/serve-smoke.py"
+        serve_smoke.parent.mkdir()
+        serve_smoke.write_text(
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(self.serve_record)!r}).write_text(sys.argv[1])\n"
+        )
         phases = re.findall(
             r"installCheckPhase = ''\n(.*?)\n\s*'';",
             (WORKFLOWS.parent.parent / "flake.nix").read_text(),
@@ -1807,6 +1841,9 @@ class NixSmokeTests(unittest.TestCase):
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)
         self.assertEqual(
             arguments, "--model openai/gpt-5.1 tools --enabled-only --names"
+        )
+        self.assertEqual(
+            self.serve_record.read_text(), str(self.root / "out/bin/caudra")
         )
         self.assertEqual(
             self.hooks.read_text().splitlines(), ["preInstallCheck", "postInstallCheck"]
