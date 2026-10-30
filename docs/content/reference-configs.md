@@ -86,6 +86,10 @@ version = 6
 # Type: bool.
 # automations = false
 
+# Turn on `caudra serve` and its web UI.
+# Type: bool.
+# serve = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -1291,8 +1295,9 @@ version = 6
 
 [serve]
 # More names and page origins `caudra serve` answers, besides localhost and the
-# addresses it listens on. Only the global caudra.toml may hold this table, and
-# a change applies when the server starts.
+# addresses it listens on. The web server needs `serve = true` under
+# [experimental]. Only the global caudra.toml may hold this table, and a change
+# applies when the server starts.
 
 # More host names the web server answers to on any port, besides localhost and
 # the addresses it listens on, such as a Tailscale MagicDNS name

@@ -1624,17 +1624,20 @@ impl PeerHost {
         Self::start_messaging(messaging).map(Some)
     }
 
-    /// Starts messaging when the experiment is on, and otherwise a host that
-    /// only lists what this process's sessions do, so other processes of
-    /// this user can show it. `None` where no listing host can start while
-    /// the experiment is off; that failure is only logged, since nothing the
-    /// user asked for depends on it.
+    /// Starts messaging when that experiment is on, and otherwise, with the
+    /// web server experiment on, a host that only lists what this process's
+    /// sessions do, so `caudra serve` can show it. `None` with both off, or
+    /// where no listing host can start; that failure is only logged, since
+    /// nothing the user asked for depends on it.
     pub fn start_listed(
         features: FeatureFlags,
         messaging: &MessagingConfig,
     ) -> Result<Option<Self>, String> {
         if features.enabled(Feature::CrossSessionMessaging) {
             return Self::start_messaging(messaging).map(Some);
+        }
+        if !features.enabled(Feature::Serve) {
+            return Ok(None);
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -4515,6 +4518,15 @@ mod tests {
     fn disabled_start_is_inert() {
         assert!(
             PeerHost::start(FeatureFlags::NONE, &MessagingConfig::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn listing_needs_the_serve_or_messaging_experiment() {
+        assert!(
+            PeerHost::start_listed(FeatureFlags::NONE, &MessagingConfig::default())
                 .unwrap()
                 .is_none()
         );

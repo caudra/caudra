@@ -488,6 +488,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             features.require(Feature::RemoteWorkcell)
         }
         Some(Command::Message { .. }) => features.require(Feature::CrossSessionMessaging),
+        Some(Command::Serve { .. }) => features.require(Feature::Serve),
         _ => Ok(()),
     }
 }
@@ -937,6 +938,21 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::Automations)
+        );
+    }
+
+    #[test_case(FeatureFlags::NONE, &["serve"], false; "serve_experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve"], true; "serve_experiment_on")]
+    #[test_case(FeatureFlags::NONE, &["serve", "pair"], false; "pair_experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve", "pair"], true; "pair_experiment_on")]
+    fn serve_requires_the_experiment(features: FeatureFlags, args: &[&str], allowed: bool) {
+        let mut cli = Cli::parse_from(["caudra"].iter().chain(args));
+        cli.startup.features = features;
+        assert_eq!(
+            require_requested_features(&cli)
+                .err()
+                .map(|FeatureDisabled(feature)| feature),
+            (!allowed).then_some(Feature::Serve)
         );
     }
 

@@ -15,6 +15,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
+use caudra_config::{Feature, FeatureDisabled};
 use caudra_serve::{
     HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, NO_SERVER_LINE, READY_LINE,
     RECORD_FILE, RUNNING_LINE, SIGNED_IN_LINE, SOCKET_DIRECTORY, SOCKET_FILE, STOPPED_LINE,
@@ -29,12 +31,13 @@ const CAUDRA_ENV_PREFIX: &str = "CAUDRA_";
 const NAMESPACE_ENV: &str = "CAUDRA_NAMESPACE";
 const NAMESPACE: &str = "caudra-serve-it";
 const XDG_HOMES: [(&str, &str); 4] = [
-    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_CONFIG_HOME", CONFIG_HOME),
     ("XDG_STATE_HOME", "state"),
     ("XDG_DATA_HOME", "data"),
     ("XDG_CACHE_HOME", "cache"),
 ];
 const OWNER_ONLY: u32 = 0o700;
+const CONFIG_HOME: &str = "config";
 const STATE_HOME: &str = "state";
 const SERVE_ANY_PORT: [&str; 3] = ["serve", "--port", "0"];
 const SERVE_PAIR: [&str; 2] = ["serve", "pair"];
@@ -54,8 +57,24 @@ const STARTED_LINES: usize = 2;
 struct Home(TempDir);
 
 impl Home {
-    /// Owner-only, as the state directory a user's Caudra trusts must be.
+    /// Owner-only, as the state directory a user's Caudra trusts must be,
+    /// with the web server turned on.
     fn new() -> Self {
+        let home = Self::without_serve();
+        let config = home.0.path().join(CONFIG_HOME).join(NAMESPACE);
+        fs::create_dir_all(&config).expect("config directory");
+        fs::write(
+            config.join(CONFIG_FILE),
+            format!(
+                "version = {CONFIG_VERSION}\n\n[experimental]\n{} = true\n",
+                Feature::Serve.key()
+            ),
+        )
+        .expect("global config");
+        home
+    }
+
+    fn without_serve() -> Self {
         let home = TempDir::new().expect("tempdir");
         fs::set_permissions(home.path(), fs::Permissions::from_mode(OWNER_ONLY))
             .expect("owner-only home");
@@ -324,6 +343,23 @@ fn hangup_under_nohup_leaves_the_server_running() {
     let (status, rest) = server.stop(libc::SIGTERM);
     assert!(status.success(), "{status}");
     assert_eq!(rest, [STOPPED_LINE]);
+}
+
+#[test_case(&SERVE_ANY_PORT ; "serve")]
+#[test_case(&SERVE_PAIR ; "pair")]
+fn serve_needs_the_experiment(args: &[&str]) {
+    let home = Home::without_serve();
+
+    let refused = Home::output(home.caudra(args));
+
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains(&FeatureDisabled(Feature::Serve).to_string()),
+        "{stderr}"
+    );
+    assert!(!home.state().join(RECORD_FILE).exists());
 }
 
 #[test]

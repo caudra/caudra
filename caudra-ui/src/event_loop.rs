@@ -2229,7 +2229,10 @@ impl<'t> EventLoop<'t> {
 
         let provider_ms = lap();
 
-        follow::start_following(&ctx.storage);
+        let serving = ctx.config.features.enabled(Feature::Serve);
+        if serving {
+            follow::start_following(&ctx.storage);
+        }
         let count = sessions.len();
         let armings = launch_armings(count, focused, launch_automations);
         let progress = loading.progress();
@@ -2294,7 +2297,11 @@ impl<'t> EventLoop<'t> {
         }
         let input = InputReader::spawn();
         terminal::set_appearance_reporting(true);
-        let release_rx = ctx.status_host.as_deref().map(PeerHost::take_releases);
+        let release_rx = ctx
+            .status_host
+            .as_deref()
+            .filter(|_| serving)
+            .map(PeerHost::take_releases);
 
         let mut event_loop = Self {
             terminal,

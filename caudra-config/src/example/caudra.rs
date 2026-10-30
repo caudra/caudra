@@ -64,7 +64,8 @@ const WEB_ABOUT: &str = "Private targets `webfetch` may reach in local sessions,
      public internet. A redirect may lead to a listed target only from another one. Only the \
      global caudra.toml may hold this table, and a change applies at once.";
 const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
-     localhost and the addresses it listens on. Only the global caudra.toml may hold this table, \
+     localhost and the addresses it listens on. The web server needs `serve = true` under \
+     [experimental]. Only the global caudra.toml may hold this table, \
      and a change applies when the server starts.";
 
 /// Every `caudra.toml` setting with its default, type, bounds, and

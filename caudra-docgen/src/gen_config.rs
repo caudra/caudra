@@ -197,6 +197,11 @@ fn experiment_scope(feature: Feature) -> &'static str {
              `caudra-automation-dev` skill. Messaging triggers and actions also need \
              `cross_session_messaging`, and workflow triggers and actions also need `workflows`."
         }
+        Feature::Serve => {
+            "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
+             A TUI shows its sessions to the server, follows them there, and hands them over \
+             only while this is on."
+        }
     }
 }
 
@@ -588,10 +593,12 @@ fn write_automations_section(out: &mut String) {
 fn write_serve_section(out: &mut String) {
     write_section(out, "[serve]", ServeConfig::FIELDS);
     out.push_str(
-        "[`caudra serve`](/docs/serve/) answers to `localhost`, to loopback addresses, and to the \
-         addresses it listens on. A browser that reaches it under another name, such as a \
-         Tailscale MagicDNS name, gets 421 unless `allowed_hosts` lists that name, so a page on \
-         another site cannot point a DNS name at your machine and read the server. A request \
+        "The [web server](/docs/serve/) is experimental and needs `serve = true` under \
+         [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to \
+         loopback addresses, and to the addresses it listens on. A browser that reaches it \
+         under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` \
+         lists that name, so a page on another site cannot point a DNS name at your machine and \
+         read the server. A request \
          that changes something, and every socket, must come from a page the server served, or \
          from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. \
          Only the global `caudra.toml` may hold this table. Caudra rejects a project \

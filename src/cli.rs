@@ -357,6 +357,7 @@ impl Cli {
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::CrossSessionMessaging))
             })
+            .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("auth", |auth| {
                 auth.mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
                     .mut_subcommand("workcell", |command| command.hide(direct_off))
@@ -2277,6 +2278,18 @@ mod tests {
         assert_eq!(
             command
                 .find_subcommand("message")
+                .map(ClapCommand::is_hide_set),
+            Some(hidden)
+        );
+    }
+
+    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), false; "experiment_on")]
+    fn serve_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
+        let command = Cli::command_for(features);
+        assert_eq!(
+            command
+                .find_subcommand("serve")
                 .map(ClapCommand::is_hide_set),
             Some(hidden)
         );
