@@ -309,7 +309,6 @@ mod tests {
     const DUPLICATE_ERROR: &str = "duplicate notes";
     const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
     const DRAFTS_AHEAD: usize = 1;
-    const SERVE_DRAFT: &str = "0.3.0-preview.1";
     const MAX_HIGHLIGHTS: usize = 8;
     const MAX_HIGHLIGHT_WORDS: usize = 35;
     const MAX_BULLET_WORDS: usize = 180;
@@ -570,27 +569,10 @@ mod tests {
         let notes = checked_in_notes();
         let ahead = notes.releases().len() - notes.up_to(WORKSPACE_VERSION).len();
         assert!(
-            drafts_fit(&notes, WORKSPACE_VERSION),
+            ahead <= DRAFTS_AHEAD,
             "release-notes/ drafts {:?} ahead of {WORKSPACE_VERSION}: merge them into the next release's file",
             versions(&notes.releases()[..ahead])
         );
-    }
-
-    fn drafts_fit(notes: &ReleaseNotes, current: &str) -> bool {
-        let ahead = notes.releases().len() - notes.up_to(current).len();
-        // P11's version bump removes the 0.3.0-preview.1 exception.
-        notes.releases()[..ahead]
-            .iter()
-            .filter(|release| release.version != Version::parse(SERVE_DRAFT).unwrap())
-            .count()
-            <= DRAFTS_AHEAD
-    }
-
-    #[test_case(&["0.2.0-preview.16", SERVE_DRAFT], true; "next_preview_and_serve")]
-    #[test_case(&["0.2.0-preview.16", SERVE_DRAFT, "0.2.0-preview.17"], false; "unexpected_extra_preview")]
-    #[test_case(&["0.2.0-preview.16", "0.3.0-preview.2"], false; "only_first_serve_preview_is_exempt")]
-    fn draft_exception_is_only_for_serve(versions: &[&str], expected: bool) {
-        assert_eq!(drafts_fit(&notes(versions), "0.2.0-preview.15"), expected);
     }
 
     #[test]

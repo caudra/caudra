@@ -1,9 +1,24 @@
 ---
 title: "Web server"
-description: "Start one Caudra web server per user with caudra serve."
+description: "Start one Caudra web server per user with caudra serve (experimental)."
 ---
 
-`caudra serve` starts your Caudra web server. It is experimental. It serves a small API and the [web UI](#web-ui).
+`caudra serve` starts your Caudra web server. It serves a small API and the [web UI](#web-ui).
+
+The web server is experimental and off by default.
+
+## Turn it on
+
+Set `serve = true` under `[experimental]` in the global `caudra.toml`:
+
+```toml
+[experimental]
+serve = true
+```
+
+Until then, `caudra serve` and `caudra serve pair` refuse to start and name the switch. Restart open TUIs after you turn it on, so that the server can show their [session status](#session-status) and [follow](#chat) their sessions. See [Experimental features](/docs/configuration/#experimental-features).
+
+## Start the server
 
 ```bash
 caudra serve
@@ -118,8 +133,6 @@ Every path outside `/api` and `/auth` loads the app, so a link such as `/session
 
 The page may load only the server's own scripts, styles, images, and fonts, and connect only to the server, including WebSockets to the same host and port. Inline scripts are blocked. The only inline styles allowed are the ones the page adds itself, such as the scroll lock while the sidebar is open on a narrow screen. Those carry a nonce that changes on every load.
 
-A `caudra` built without the web UI serves a page that says so in its place. To build it from source, see the [README](https://github.com/caudra/caudra#web-ui).
-
 ## Chat
 
 Type a project directory in the main pane and press **New session**. The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session: the page asks the server's session list where the session runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
@@ -189,7 +202,7 @@ Every session that is open, in the server or in a TUI, shows a status line in th
 
 A session a TUI has open also reads **in terminal**. The subagents a session runs are listed under it by name, up to eight, and a **+N more** line counts the rest. A row leaves when its subagent finishes.
 
-The server learns what its own sessions do as they change. It asks the TUIs of your user on this machine once a second, and only while a page shows the sidebar, so a TUI's change shows, and a TUI that quits or is killed drops its **in terminal** mark, usually within about a second. While other TUIs do not answer, it can take up to 8 seconds. How TUIs list their sessions, and who can read that list, is described in [Cross-session messaging](/docs/messaging/). A TUI on Windows lists nothing, and a session on a remote workspace is not listed, so those show only **In a terminal**. A sandboxed session is listed. A TUI that does not answer within 2 seconds, such as one suspended with Ctrl-Z, shows only **In a terminal** until it answers again, and the others still show what they do.
+The server learns what its own sessions do as they change. It asks the TUIs of your user on this machine once a second, and only while a page shows the sidebar, so a TUI's change shows, and a TUI that quits or is killed drops its **in terminal** mark, usually within about a second. While other TUIs do not answer, it can take up to 8 seconds. A TUI lists its sessions only while `serve` or `cross_session_messaging` is on under `[experimental]`. How TUIs list their sessions, and who can read that list, is described in [Cross-session messaging](/docs/messaging/). A TUI on Windows lists nothing, and a session on a remote workspace is not listed, so those show only **In a terminal**. A sandboxed session is listed. A TUI that does not answer within 2 seconds, such as one suspended with Ctrl-Z, shows only **In a terminal** until it answers again, and the others still show what they do.
 
 The page reads `GET /api/status`, a stream of [server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html), with its device token. It opens with a `snapshot` event, a list of every open session, and then sends a `status` event for each session that changed. Each one is `{"session": "…", "state": …, "subagents": […], "more": 0, "holder": "server"}`. `state` is `"working"`, `"idle"`, `"done"`, `"error"`, `{"blocked": "permission"}`, `{"blocked": "question"}`, `{"blocked": "auth"}`, or `null` where the holder does not say. `holder` is `"server"` or `"terminal"`, and `null` once the session is open nowhere. A session the server closed that has not stopped yet also has `"stopping": true`. A comment line every 15 seconds keeps the stream alive. A stream that falls 64 events behind is closed, and every stream ends after 10 minutes with a `renew` event. The page then opens a new one at once and keeps showing what it heard until the new snapshot replaces it. After it loses the server, it opens a new one too, waiting longer each time, up to 15 seconds. A stream is not bound by the 10-second connection lifetime, but it ends when its browser is [signed out](#devices) or its sign-in expires. At most 8 are open at once, and one beyond them gets `503 Service Unavailable`.
 
