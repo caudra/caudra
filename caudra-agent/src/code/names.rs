@@ -209,6 +209,141 @@ const STDLIB_MODULES: &[&str] = &[
     "unicodedata",
 ];
 
+/// What the JavaScript runtime's prelude defines beside `help`.
+pub const STORE: &str = "store";
+pub const LOAD: &str = "load";
+pub const CONSOLE: &str = "console";
+/// Words JavaScript in strict mode or TypeScript's declarations cannot bind as a namespace.
+const JS_RESERVED: &[&str] = &[
+    "arguments",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "any",
+    "bigint",
+    "boolean",
+    "declare",
+    "module",
+    "namespace",
+    "never",
+    "number",
+    "object",
+    "string",
+    "symbol",
+    "type",
+    "undefined",
+    "unknown",
+];
+/// Globals of the JavaScript the runtime runs, which no namespace may shadow.
+const JS_GLOBALS: &[&str] = &[
+    STORE,
+    LOAD,
+    CONSOLE,
+    "globalThis",
+    "Infinity",
+    "NaN",
+    "AggregateError",
+    "Array",
+    "ArrayBuffer",
+    "Atomics",
+    "BigInt",
+    "BigInt64Array",
+    "BigUint64Array",
+    "Boolean",
+    "DataView",
+    "Date",
+    "Error",
+    "EvalError",
+    "FinalizationRegistry",
+    "Float32Array",
+    "Float64Array",
+    "Function",
+    "Int8Array",
+    "Int16Array",
+    "Int32Array",
+    "Intl",
+    "Iterator",
+    "JSON",
+    "Map",
+    "Math",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "RangeError",
+    "ReferenceError",
+    "Reflect",
+    "RegExp",
+    "Set",
+    "SharedArrayBuffer",
+    "String",
+    "Symbol",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Uint16Array",
+    "Uint32Array",
+    "WeakMap",
+    "WeakRef",
+    "WeakSet",
+    "decodeURI",
+    "decodeURIComponent",
+    "encodeURI",
+    "encodeURIComponent",
+    "escape",
+    "isFinite",
+    "isNaN",
+    "parseFloat",
+    "parseInt",
+    "unescape",
+];
+
 /// What an old global raises: the call that replaced it.
 pub fn renamed(name: &str) -> Option<String> {
     RENAMED_GLOBALS
@@ -218,23 +353,30 @@ pub fn renamed(name: &str) -> Option<String> {
 }
 
 /// Whether `name` is a module's namespace, a global the host defines or once defined, or a name
-/// Python or the stubs already bind.
+/// Python, JavaScript or the stubs already bind.
 pub fn is_reserved(name: &str) -> bool {
     name == HELP
         || MODULE_DOCS.iter().any(|doc| doc.namespace == name)
         || name == caudra_pstack::NAME
         || RENAMED_GLOBALS.iter().any(|(old, _)| *old == name)
-        || [BUILTINS, TYPING_NAMES, STDLIB_MODULES]
-            .iter()
-            .any(|reserved| reserved.contains(&name))
+        || [
+            BUILTINS,
+            TYPING_NAMES,
+            STDLIB_MODULES,
+            JS_RESERVED,
+            JS_GLOBALS,
+        ]
+        .iter()
+        .any(|reserved| reserved.contains(&name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BUILTINS, DECIDE_HELPER, HISTORY_MODULE, STDLIB_MODULES, TYPING_NAMES, is_reserved, renamed,
+        BUILTINS, CONSOLE, DECIDE_HELPER, HISTORY_MODULE, JS_GLOBALS, JS_RESERVED, STDLIB_MODULES,
+        STORE, TYPING_NAMES, is_reserved, renamed,
     };
-    use crate::code::MODULE_DOCS;
+    use crate::code::{MODULE_DOCS, pstack};
     use test_case::test_case;
 
     #[test_case("bisect")]
@@ -245,16 +387,26 @@ mod tests {
     #[test_case("tomllib")]
     #[test_case(HISTORY_MODULE)]
     #[test_case(DECIDE_HELPER)]
+    #[test_case("delete")]
+    #[test_case("Math")]
+    #[test_case(CONSOLE)]
+    #[test_case(STORE)]
     fn reserved_names_cannot_be_shadowed_by_a_server(name: &str) {
         assert!(is_reserved(name));
     }
 
     #[test]
-    fn no_module_namespace_shadows_python() {
-        for doc in MODULE_DOCS {
-            let clash = [BUILTINS, TYPING_NAMES, STDLIB_MODULES]
-                .iter()
-                .any(|names| names.contains(&doc.namespace));
+    fn no_module_namespace_shadows_python_or_javascript() {
+        for doc in MODULE_DOCS.iter().copied().chain([&pstack::DOC]) {
+            let clash = [
+                BUILTINS,
+                TYPING_NAMES,
+                STDLIB_MODULES,
+                JS_RESERVED,
+                JS_GLOBALS,
+            ]
+            .iter()
+            .any(|names| names.contains(&doc.namespace));
             assert!(!clash, "{}", doc.namespace);
         }
     }

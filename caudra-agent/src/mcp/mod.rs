@@ -2166,6 +2166,7 @@ fn publish(inner: &McpManagerInner, index: &ArcSwap<ToolIndex>, snapshot: &ArcSw
                         description: t.description.clone(),
                         input_schema: t.input_schema.clone(),
                         output_schema: t.meta.output_schema.clone(),
+                        read_only_hint: t.meta.annotations.read_only(),
                     },
                 });
             }

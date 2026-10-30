@@ -19,6 +19,7 @@ use super::module::{
 use super::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER};
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation};
+use super::types::{Fallback, Param, Type};
 use crate::CancelToken;
 use crate::decisions::{
     DecisionContext, DecisionFeature, Decisions, join_answered, rerank_budget_units,
@@ -46,20 +47,74 @@ pub static DOC: ModuleDoc = ModuleDoc {
     members: &[
         MemberDoc {
             name: DECIDE_HELPER,
-            signature: "decide(input: Any, questions: list[dict[str, Any]], model: str | None = None, timeout_ms: int | None = None) -> dict[str, Any]",
+            params: &[
+                Param::required(
+                    INPUT_PARAM,
+                    Type::Any,
+                    "The one item every question judges.",
+                ),
+                Param::required(
+                    QUESTIONS_PARAM,
+                    Type::List(&Type::Dict),
+                    "Each a `predicate`, a `choice` with `choices`, or a `score` with `levels`, with its `name` and `instructions`.",
+                ),
+                MODEL_OPTION,
+                TIMEOUT_OPTION,
+            ],
+            returns: Type::Dict,
             awaited: true,
+            replay_safe: false,
             read_first: false,
             page: "Returns `{\"answers\": [...], \"by_name\": {name: answer}, \"model\"}`: a predicate answers `probability`, a choice `choice` with `probabilities`, a score `score` with `probabilities`. It asks no permission, and works while planning.",
         },
         MemberDoc {
             name: RERANK_HELPER,
-            signature: "rerank(query: str, candidates: list[Any], threshold: float | None = None, top_k: int | None = None, model: str | None = None, timeout_ms: int | None = None) -> list[dict[str, Any]]",
+            params: &[
+                Param::required(
+                    QUERY_PARAM,
+                    Type::Str,
+                    "The need the candidates are judged against.",
+                ),
+                Param::required(
+                    CANDIDATES_PARAM,
+                    Type::List(&Type::Any),
+                    "Up to 256 strings or small objects.",
+                ),
+                Param::optional(
+                    THRESHOLD_PARAM,
+                    Type::Float,
+                    Fallback::Null,
+                    "Keeps only scores at or above this.",
+                ),
+                Param::optional(
+                    TOP_K_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Keeps at most this many.",
+                ),
+                MODEL_OPTION,
+                TIMEOUT_OPTION,
+            ],
+            returns: Type::List(&Type::Dict),
             awaited: true,
+            replay_safe: false,
             read_first: false,
             page: "Returns `[{\"index\", \"score\"}]` best first, keeping only scores at or above `threshold` and at most `top_k`. Judges up to 256 strings or small dicts, 64 to a request. Without `timeout_ms` each request waits the engine's rerank budget once per 16 candidates.",
         },
     ],
 };
+const MODEL_OPTION: Param = Param::optional(
+    MODEL_PARAM,
+    Type::Str,
+    Fallback::Null,
+    "The engine's model to ask instead of its default.",
+);
+const TIMEOUT_OPTION: Param = Param::optional(
+    TIMEOUT_PARAM,
+    Type::Int,
+    Fallback::Null,
+    "How long each request waits, in milliseconds.",
+);
 const DECIDE_CALL: &str = "decisions.decide";
 const RERANK_CALL: &str = "decisions.rerank";
 const NO_ENGINE: &str =

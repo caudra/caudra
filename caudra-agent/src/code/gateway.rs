@@ -23,7 +23,8 @@ use super::decide::DecisionsModule;
 use super::history::HistoryModule;
 use super::hosted::HostedCall;
 use super::module::{
-    AbsentModule, CallFailure, HostCallPlan, HostModule, ModuleDoc, Prepared, ToolCallPlan,
+    AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    ToolCallPlan,
 };
 use super::names::{HELP, STUB_IMPORTS, renamed};
 use super::output::{
@@ -37,6 +38,7 @@ use super::runner::{
     ScriptName, ScriptOutput, ScriptReply, ScriptRun, ScriptStatus, WaitFuture, installed,
 };
 use super::tool_module::{ToolModule, output_value};
+use super::types::{Fallback, Param, Type};
 use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, Emit, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
@@ -60,8 +62,8 @@ const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, 
 const UNFINISHED: &str = "did not finish: the run stopped first";
 const WAITING_PREFIX: &str = "waiting ";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
-const HELP_PARAMS: &[&str] = &["topic"];
-const HELP_STUB: &str = "def help(topic: str | None = None) -> str: ...";
+const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
+const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
 /// How the worker shows a host namespace passed as a value, so `help(history)` reads its name.
@@ -73,6 +75,21 @@ const RESTORE_FAILED_NOTE: &str =
     "Variables from earlier runs could not be restored; this run started empty.";
 const RUN_DISCARDED_NOTE: &str =
     "This run's variables could not be kept; the next run sees the variables from before it.";
+/// The one global function beside the modules' namespaces.
+pub static HELP_DOC: MemberDoc = MemberDoc {
+    name: HELP,
+    params: &[Param::positional(
+        HELP_TOPIC,
+        Type::Str,
+        Fallback::Null,
+        "A module, `<module>.<name>` for one call, or an MCP server; every module when left out.",
+    )],
+    returns: Type::Str,
+    awaited: false,
+    replay_safe: true,
+    read_first: false,
+    page: HELP_INDEX,
+};
 
 /// Runs `code` for the agent `ctx` belongs to, holding its variables for the whole run, and stops
 /// it once `timeout` has passed.
@@ -975,7 +992,7 @@ impl ScriptHost for Gateway {
 
     fn stubs(&self) -> String {
         let mut stubs = format!("{STUB_IMPORTS}\n");
-        stubs.push_str(HELP_STUB);
+        stubs.push_str(&HELP_DOC.function_stub());
         stubs.push('\n');
         for module in &self.0.modules {
             stubs.push_str(&module.stubs());
@@ -2030,7 +2047,7 @@ mod tests {
         assert!(page.starts_with(history::DOC.page), "{page}");
         for member in history::DOC.members {
             assert!(
-                page.contains(&format!("await history.{}", member.signature)),
+                page.contains(&format!("await history.{}", member.signature())),
                 "{page}"
             );
         }
@@ -2063,12 +2080,13 @@ mod tests {
     #[test]
     fn stubs_declare_help_and_every_module() {
         let stubs = help_gateway().stubs();
-        assert!(stubs.contains(HELP_STUB), "{stubs}");
+        assert!(stubs.contains(PYTHON_HELP_STUB), "{stubs}");
         for doc in [&history::DOC, &MCP_DOC, &decide::DOC] {
             assert!(stubs.contains(&doc.stubs()), "{stubs}");
         }
     }
 
+    const PYTHON_HELP_STUB: &str = "def help(topic: str | None = None) -> str: ...";
     const FAKE_MODULE: &str = "ledger";
     const FAKE_METHOD: &str = "append";
     const FAKE_READ_FIRST_METHOD: &str = "post";
@@ -2089,15 +2107,19 @@ mod tests {
         members: &[
             MemberDoc {
                 name: FAKE_METHOD,
-                signature: "append() -> Any",
+                params: &[],
+                returns: Type::Any,
                 awaited: true,
+                replay_safe: false,
                 read_first: false,
                 page: "",
             },
             MemberDoc {
                 name: FAKE_READ_FIRST_METHOD,
-                signature: "post() -> Any",
+                params: &[],
+                returns: Type::Any,
                 awaited: true,
+                replay_safe: false,
                 read_first: true,
                 page: FAKE_READ_FIRST_PAGE,
             },

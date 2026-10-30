@@ -29,6 +29,7 @@ use super::module::{
 use super::names::HISTORY_MODULE;
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
+use super::types::{Fallback, Param, Type};
 use crate::decisions::{DecisionFeature, NoteSink, PendingNote, counted};
 use crate::history::{
     self, HistoryProject, HistoryResults, HistorySearch, HistoryStore, Ranking, iso_time,
@@ -76,6 +77,18 @@ const SEARCH_PARAMS: &[&str] = &[
 ];
 const READ_PARAMS: &[&str] = &[REF_PARAM, OFFSET_PARAM, LIMIT_PARAM, AROUND_PARAM];
 const SESSIONS_PARAMS: &[&str] = &[SCOPE_PARAM, TITLE_PARAM, LIMIT_PARAM, OFFSET_PARAM];
+const KIND_NAMES: &[&str] = &[
+    "user",
+    "assistant",
+    "summary",
+    "reasoning",
+    "tool_call",
+    "tool_result",
+];
+const RELEVANCE_SORT: &str = "relevance";
+const NEWEST_SORT: &str = "newest";
+const SCOPE_DESCRIPTION: &str =
+    "`session`, `project`, `all`, or a project path; another project or `all` asks first.";
 const SESSION_SCOPE: &str = "session";
 const PROJECT_SCOPE: &str = "project";
 const ALL_SCOPE: &str = "all";
@@ -112,8 +125,66 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
     members: &[
         MemberDoc {
             name: SEARCH_METHOD,
-            signature: r#"search(query: str, scope: str = "project", kinds: list[Literal["user", "assistant", "summary", "reasoning", "tool_call", "tool_result"]] | None = None, tools: list[str] | None = None, since: str | None = None, until: str | None = None, sort: Literal["relevance", "newest"] = "relevance", rerank: bool | None = None, limit: int | None = None, offset: int = 0) -> dict[str, Any]"#,
+            params: &[
+                Param::required(QUERY_PARAM, Type::Str, "Words to match."),
+                Param::optional(
+                    SCOPE_PARAM,
+                    Type::Str,
+                    Fallback::Str(PROJECT_SCOPE),
+                    SCOPE_DESCRIPTION,
+                ),
+                Param::optional(
+                    KINDS_PARAM,
+                    Type::List(&Type::OneOf(KIND_NAMES)),
+                    Fallback::Null,
+                    "Keeps only these items.",
+                ),
+                Param::optional(
+                    TOOLS_PARAM,
+                    Type::List(&Type::Str),
+                    Fallback::Null,
+                    "Keeps only calls of, and results from, these tools.",
+                ),
+                Param::optional(
+                    SINCE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "An ISO date or time.",
+                ),
+                Param::optional(
+                    UNTIL_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "An ISO date or time.",
+                ),
+                Param::optional(
+                    SORT_PARAM,
+                    Type::OneOf(&[RELEVANCE_SORT, NEWEST_SORT]),
+                    Fallback::Str(RELEVANCE_SORT),
+                    "`relevance` ranks by score; `newest` keeps time order.",
+                ),
+                Param::optional(
+                    RERANK_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "`false` keeps keyword order when the decision engine would rerank.",
+                ),
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "At most 50; 10 reranked or 20 by keyword when left out.",
+                ),
+                Param::optional(
+                    OFFSET_PARAM,
+                    Type::Int,
+                    Fallback::Int(0),
+                    "Hits to skip, to page on while `more` is true.",
+                ),
+            ],
+            returns: Type::Dict,
             awaited: true,
+            replay_safe: true,
             read_first: true,
             page: "Returns `{\"hits\": [{\"ref\", \"session\", \"title\", \"project\", \"when\", \"kind\", \"tool\", \"agent\", \"snippet\", \"score\"}], \"ranking\", \"judged_unrelated\", \"more\", \"unindexed_sessions\", \"note\"}`. Matched words in `snippet` are marked «like this».\n\
 - `kinds` keeps only those items; `tools` keeps only calls of, and results from, the named tools.\n\
@@ -124,15 +195,64 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
         },
         MemberDoc {
             name: READ_METHOD,
-            signature: "read(ref: str, offset: int = 0, limit: int = 8000, around: int = 0) -> dict[str, Any]",
+            params: &[
+                Param::required(REF_PARAM, Type::Str, "A `history.search` hit's `ref`."),
+                Param::optional(
+                    OFFSET_PARAM,
+                    Type::Int,
+                    Fallback::Int(0),
+                    "The byte to start from.",
+                ),
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Int(DEFAULT_READ_BYTES),
+                    "Bytes to return, at most 64 KiB.",
+                ),
+                Param::optional(
+                    AROUND_PARAM,
+                    Type::Int,
+                    Fallback::Int(0),
+                    "Neighbours to preview on each side, at most 20.",
+                ),
+            ],
+            returns: Type::Dict,
             awaited: true,
+            replay_safe: true,
             read_first: true,
             page: "Returns one item's full text from byte `offset`, at most `limit` bytes (64 KiB), with `around` neighbours each side (at most 20) as previews. `ref` comes from a `history.search` hit.",
         },
         MemberDoc {
             name: SESSIONS_METHOD,
-            signature: "sessions(scope: str = \"project\", title: str | None = None, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]",
+            params: &[
+                Param::optional(
+                    SCOPE_PARAM,
+                    Type::Str,
+                    Fallback::Str(PROJECT_SCOPE),
+                    SCOPE_DESCRIPTION,
+                ),
+                Param::optional(
+                    TITLE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Keeps only sessions whose title contains this.",
+                ),
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Int(DEFAULT_SESSIONS),
+                    "Sessions to list, at most 100.",
+                ),
+                Param::optional(
+                    OFFSET_PARAM,
+                    Type::Int,
+                    Fallback::Int(0),
+                    "Sessions to skip.",
+                ),
+            ],
+            returns: Type::List(&Type::Dict),
             awaited: true,
+            replay_safe: true,
             read_first: false,
             page: "Lists sessions newest first, at most 100 per call, optionally only those whose title contains `title`.",
         },

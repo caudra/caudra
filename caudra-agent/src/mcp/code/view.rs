@@ -41,6 +41,8 @@ pub struct ToolView {
     pub description: String,
     pub input_schema: Value,
     pub output_schema: Option<Value>,
+    /// The server annotated the tool `readOnlyHint`, whichever server it is.
+    pub read_only_hint: bool,
 }
 
 /// A server's instructions as the catalog carries them: trimmed, and cut on a character

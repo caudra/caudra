@@ -14,12 +14,12 @@ use serde_json::{Map, Value, json};
 use super::catalog::unavailable;
 use super::naming::{CLASS_PREFIX, Names};
 use super::search::{DEFAULT_LIMIT, MAX_LIMIT, search};
-use super::signature::stubs;
+use super::signature::{declarations, stubs};
 use super::view::ServerView;
 use crate::code::args::{bind, count, required_text, text};
 use crate::code::gateway::Permission;
 use crate::code::module::{
-    CallFailure, CallRun, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
+    CallFailure, CallRun, Declaration, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
 };
 use crate::code::names::{
     MCP_MODULE, READ_RESOURCE_HELPER, RESOURCES_HELPER, SEARCH_HELPER, SERVERS_HELPER,
@@ -28,6 +28,7 @@ use crate::code::output::CodeCall;
 use crate::code::runner::{
     ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName, ScriptReply,
 };
+use crate::code::types::{Fallback, Param, Type};
 use crate::mcp::call::CallScope;
 use crate::mcp::output::{McpBlock, McpOutput, decoded_len};
 use crate::mcp::resources::{ResourceContents, ResourceLists};
@@ -48,34 +49,69 @@ A tool returns its structured content, else its text, parsed when it is JSON. Im
     members: &[
         MemberDoc {
             name: SEARCH_HELPER,
-            signature: "search(query: str, server: str | None = None, limit: int = 10, offset: int = 0) -> list[dict[str, Any]]",
+            params: &[
+                Param::required(
+                    QUERY_PARAM,
+                    Type::Str,
+                    "Words in the tool's name or description.",
+                ),
+                Param::optional(
+                    SERVER_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "Keeps only this server's tools, by namespace or configured name.",
+                ),
+                Param::optional(
+                    LIMIT_PARAM,
+                    Type::Int,
+                    Fallback::Int(DEFAULT_LIMIT),
+                    "Tools to return.",
+                ),
+                Param::optional(OFFSET_PARAM, Type::Int, Fallback::Int(0), "Tools to skip."),
+            ],
+            returns: Type::List(&Type::Dict),
             awaited: false,
+            replay_safe: true,
             read_first: false,
             page: "Finds tools across the connected servers by name and description, best first, as `[{\"name\", \"signature\", \"doc\"}]` with the exact signature to call. Answers at once, so never `await` it.",
         },
         MemberDoc {
             name: SERVERS_HELPER,
-            signature: "servers() -> list[dict[str, Any]]",
+            params: &[],
+            returns: Type::List(&Type::Dict),
             awaited: false,
+            replay_safe: true,
             read_first: false,
             page: "Lists every configured server as `{\"name\", \"server\", \"title\", \"status\", \"tools\", \"resources\"}`, where `name` is its namespace and `status` says whether it is connected. Answers at once, so never `await` it.",
         },
         MemberDoc {
             name: RESOURCES_HELPER,
-            signature: "resources(server: str) -> list[dict[str, Any]]",
+            params: &[SERVER],
+            returns: Type::List(&Type::Dict),
             awaited: true,
+            replay_safe: true,
             read_first: false,
             page: "Lists what a server offers to be read, resources and templates, by namespace or configured name.",
         },
         MemberDoc {
             name: READ_RESOURCE_HELPER,
-            signature: "read_resource(server: str, uri: str) -> Any",
+            params: &[
+                SERVER,
+                Param::required(URI_PARAM, Type::Str, "The resource's URI."),
+            ],
+            returns: Type::Any,
             awaited: true,
+            replay_safe: true,
             read_first: false,
             page: "Reads one resource. It asks first, scoped to the server and URI, and is allowed while planning.",
         },
     ],
 };
+const SERVER: Param = Param::required(
+    SERVER_PARAM,
+    Type::Str,
+    "The server's namespace or configured name.",
+);
 const SEARCH_CALL: &str = "mcp.search";
 const RESOURCES_CALL: &str = "mcp.resources";
 const READ_RESOURCE_CALL: &str = "mcp.read_resource";
@@ -110,6 +146,17 @@ pub struct McpModule {
 impl McpModule {
     pub fn new(session: McpSession) -> Self {
         let servers = session.servers();
+        let names = Names::new(&servers);
+        Self {
+            session,
+            servers,
+            names,
+        }
+    }
+
+    /// A module over `servers` in place of the session's own, for tests of how they are presented.
+    #[cfg(test)]
+    pub(crate) fn presenting(session: McpSession, servers: Vec<ServerView>) -> Self {
         let names = Names::new(&servers);
         Self {
             session,
@@ -443,6 +490,30 @@ impl HostModule for McpModule {
 
     fn stubs(&self) -> String {
         stubs(&self.names, &self.servers) + DOC.stubs().as_str()
+    }
+
+    fn declarations(&self) -> Vec<Declaration> {
+        let mut declarations = declarations(&self.names, &self.servers);
+        declarations.push(DOC.declaration());
+        declarations
+    }
+
+    /// A server's tool is made again only when its server annotated it `readOnlyHint`.
+    fn replay_safe(&self, namespace: &str, name: &str) -> bool {
+        if namespace == MCP_MODULE {
+            return DOC.member(name).is_some_and(|member| member.replay_safe);
+        }
+        let Some(view) = self
+            .names
+            .server(namespace)
+            .and_then(|server| self.view(server))
+        else {
+            return false;
+        };
+        self.names
+            .raw_tool(namespace, name)
+            .and_then(|raw| view.tools.iter().find(|tool| tool.name == raw))
+            .is_some_and(|tool| tool.read_only_hint)
     }
 
     fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {

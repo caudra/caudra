@@ -1195,6 +1195,7 @@ fn example_server(name: &str, tool: &str, description: &str, input_schema: Value
             description: description.to_owned(),
             input_schema,
             output_schema: None,
+            read_only_hint: false,
         }],
         resources: false,
     }

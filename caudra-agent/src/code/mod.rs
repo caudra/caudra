@@ -7,6 +7,7 @@
 
 pub mod args;
 pub mod decide;
+pub mod declarations;
 pub mod gateway;
 pub mod history;
 pub mod hosted;
@@ -17,6 +18,7 @@ pub mod pstack;
 pub mod repeats;
 pub mod runner;
 pub mod tool_module;
+pub mod types;
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

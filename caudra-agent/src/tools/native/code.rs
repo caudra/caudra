@@ -234,7 +234,7 @@ mod tests {
             );
             for member in doc.members {
                 assert!(
-                    member.signature.starts_with(&format!("{}(", member.name))
+                    member.signature().starts_with(&format!("{}(", member.name))
                         && !member.page.is_empty(),
                     "{}.{}",
                     doc.namespace,
