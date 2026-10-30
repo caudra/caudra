@@ -1181,6 +1181,10 @@ mod tests {
         let database = SessionDatabase::open_state(state).unwrap();
         database
             .connection
+            .execute_batch(crate::script_runs::DROP_STORE_COLUMNS)
+            .unwrap();
+        database
+            .connection
             .pragma_update(None, "user_version", version)
             .unwrap();
         drop(database);

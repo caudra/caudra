@@ -102,7 +102,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 47;
+const SCHEMA_VERSION: i64 = 48;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1007,6 +1007,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 47,
         sql: crate::script_runs::TABLES,
     },
+    Migration {
+        from: 47,
+        to: 48,
+        sql: crate::script_runs::STORE_COLUMNS,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1285,7 +1290,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1310,7 +1315,8 @@ fn full_schema() -> String {
         crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
         crate::shell_runs::HOST_COLUMN,
         crate::memory_nudges::TABLES,
-        crate::script_runs::TABLES
+        crate::script_runs::TABLES,
+        crate::script_runs::STORE_COLUMNS
     )
 }
 
@@ -7939,6 +7945,10 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
+    const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
+    const RUNNING_SCRIPT_RUN: &str = "running-before-48";
+    const SCRIPT_RUN_START: &str = r#"{"seed":1}"#;
     macro_rules! script_runs_downgrade {
         () => {
             "DROP TABLE script_calls; DROP TABLE script_runs;"
@@ -14988,6 +14998,74 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn script_run_stores_migration_adds_the_columns_and_keeps_running_runs() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(crate::script_runs::DROP_STORE_COLUMNS)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO script_runs (run_id, session_id, surface, start, status, \
+                     created_at, updated_at) VALUES (?1, ?2, 'code', ?3, 'running', 0, 0)",
+                params![
+                    RUNNING_SCRIPT_RUN,
+                    session.id.as_bytes().as_slice(),
+                    SCRIPT_RUN_START
+                ],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_RUN_STORES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept = migrated
+            .load_script_run(RUNNING_SCRIPT_RUN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.start.as_str(), kept.tool_use_id),
+            (SCRIPT_RUN_START, None)
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SCRIPT_RUN_STORES_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCRIPT_RUN_STORES_PREVIOUS_SCHEMA,
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        for column in SCRIPT_RUN_STORE_COLUMNS {
+            let present: bool = backup
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('script_runs') WHERE name = ?1)",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
+        }
+    }
+
+    #[test]
     fn script_runs_migration_adds_the_tables_and_keeps_a_readable_backup() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
@@ -15822,6 +15900,7 @@ CREATE TABLE subagent_history_items (
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::HOST_COLUMN, "")
+                    .replace(crate::script_runs::STORE_COLUMNS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -15942,6 +16021,7 @@ CREATE TABLE subagents (
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::HOST_COLUMN, "")
+                    .replace(crate::script_runs::STORE_COLUMNS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")

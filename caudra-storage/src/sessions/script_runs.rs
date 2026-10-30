@@ -6,6 +6,9 @@
 //! A call is written when the script makes it, before anything dispatches it,
 //! and settled once under the next delivery seq, so the journal on disk is
 //! always one a resume can replay. Each owner keeps its newest finished runs.
+//!
+//! A run made for a tool call names it, and a finished one keeps the store
+//! it ended on, so the next run of that conversation starts from it.
 
 use std::fmt;
 use std::io;
@@ -28,8 +31,8 @@ const MAX_IDENTIFIER_BYTES: usize = 256;
 const MAX_RESULT_BYTES: usize = 32 * 1024 * 1024;
 pub const SCRIPT_CALL_ALREADY_SETTLED: &str = "script call already settled";
 pub const SCRIPT_CALL_SETTLED_AT_ISSUE: &str = "a script call must be issued before it settles";
-const RUN_COLUMNS: &str =
-    "run_id, session_id, surface, owner, start, status, detail, created_at, updated_at";
+const RUN_COLUMNS: &str = "run_id, session_id, surface, owner, start, status, detail, created_at, \
+     updated_at, tool_use_id";
 const CALL_COLUMNS: &str = "call_id, name, request, replay_safe, seq, ok, result, at_us";
 
 /// Idempotent, because tests that replay older migrations keep the tables.
@@ -71,8 +74,24 @@ CREATE TABLE IF NOT EXISTS script_calls (
 CREATE UNIQUE INDEX IF NOT EXISTS script_calls_by_seq ON script_calls(run_id, seq) WHERE seq IS NOT NULL;
 "#;
 
+/// Schema 48: the tool call a run serves and the store it ended on. Never
+/// idempotent, so tests that seed an older schema strip it.
+pub(crate) const STORE_COLUMNS: &str = "
+ALTER TABLE script_runs ADD COLUMN tool_use_id TEXT;
+ALTER TABLE script_runs ADD COLUMN end_store TEXT CHECK(end_store IS NULL OR json_valid(end_store));
+";
+
+/// Undoes [`STORE_COLUMNS`] for tests that seed a schema before 48.
+#[cfg(test)]
+pub(crate) const DROP_STORE_COLUMNS: &str = "
+ALTER TABLE script_runs DROP COLUMN end_store;
+ALTER TABLE script_runs DROP COLUMN tool_use_id;
+";
+
 /// Per-session script row bytes, as a scalar over the `sessions` alias.
-pub(crate) const SESSION_SCRIPT_BYTES: &str = "coalesce((SELECT sum(bytes) FROM script_runs \
+pub(crate) const SESSION_SCRIPT_BYTES: &str = "coalesce((SELECT sum(bytes \
+            + coalesce(length(CAST(tool_use_id AS BLOB)), 0) \
+            + coalesce(length(CAST(end_store AS BLOB)), 0)) FROM script_runs \
         WHERE session_id = sessions.id), 0) \
      + coalesce((SELECT sum(calls.bytes) FROM script_calls AS calls \
         JOIN script_runs AS runs ON runs.run_id = calls.run_id \
@@ -105,6 +124,8 @@ pub struct ScriptRunStart {
     pub owner: Option<String>,
     /// The runtime's start record as JSON.
     pub start: String,
+    /// The tool call the run serves, such as the `code` call whose snippet it runs.
+    pub tool_use_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +140,7 @@ pub struct ScriptRunRow {
     pub detail: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
+    pub tool_use_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,17 +166,21 @@ impl SessionDatabase {
         if let Some(owner) = &run.owner {
             bounded_identifier("script run owner", owner)?;
         }
+        if let Some(tool_use_id) = &run.tool_use_id {
+            bounded_identifier("script run tool use id", tool_use_id)?;
+        }
         SessionDatabase::validate_payload_json("script run start", &run.start)?;
         self.connection().execute(
             "INSERT INTO script_runs (run_id, session_id, surface, owner, start, status, \
-                 created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, 'running', unixepoch(), unixepoch())",
+                 created_at, updated_at, tool_use_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, 'running', unixepoch(), unixepoch(), ?6)",
             params![
                 run.run_id,
                 run.session_id.as_bytes().as_slice(),
                 run.surface.as_str(),
                 run.owner,
                 run.start,
+                run.tool_use_id,
             ],
         )?;
         Ok(())
@@ -241,24 +267,30 @@ impl SessionDatabase {
         })
     }
 
-    /// Records how a run ended and prunes its owner's finished runs past
-    /// [`MAX_FINISHED_SCRIPT_RUNS`].
+    /// Records how a run ended, with the store it ended on when it keeps one,
+    /// and prunes its owner's finished runs past [`MAX_FINISHED_SCRIPT_RUNS`].
     pub fn finish_script_run(
         &self,
         run_id: &str,
         status: ScriptRunStatus,
         detail: Option<&str>,
+        end_store: Option<&str>,
     ) -> Result<(), SessionError> {
         if let Some(detail) = detail {
             SessionDatabase::validate_len("script run detail", detail.len(), MAX_RESULT_BYTES)?;
+        }
+        if let Some(end_store) = end_store {
+            SessionDatabase::validate_len("script run store", end_store.len(), MAX_RESULT_BYTES)?;
+            SessionDatabase::validate_payload_json("script run store", end_store)?;
         }
         let transaction =
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
         let owner = transaction
             .query_row(
-                "UPDATE script_runs SET status = ?2, detail = ?3, updated_at = unixepoch() \
+                "UPDATE script_runs SET status = ?2, detail = ?3, end_store = ?4, \
+                     updated_at = unixepoch() \
                  WHERE run_id = ?1 RETURNING session_id, surface, owner",
-                params![run_id, status.as_str(), detail],
+                params![run_id, status.as_str(), detail, end_store],
                 |row| {
                     Ok((
                         row.get::<_, Vec<u8>>(0)?,
@@ -307,6 +339,30 @@ impl SessionDatabase {
         statement
             .query_and_then(params![session_id.as_bytes().as_slice()], read_run)?
             .collect()
+    }
+
+    /// The store the newest finished `surface` run of `session_id` ended on,
+    /// among the runs serving one of `tool_use_ids`. `None` when no such run
+    /// is kept or it ended on no store.
+    pub fn newest_script_store(
+        &self,
+        session_id: CaudraId,
+        surface: ScriptSurface,
+        tool_use_ids: &[String],
+    ) -> Result<Option<String>, SessionError> {
+        let ids = serde_json::to_string(tool_use_ids).map_err(StorageError::from)?;
+        let store = self
+            .connection()
+            .query_row(
+                "SELECT end_store FROM script_runs \
+                 WHERE session_id = ?1 AND surface = ?2 AND status <> 'running' \
+                     AND tool_use_id IN (SELECT value FROM json_each(?3)) \
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                params![session_id.as_bytes().as_slice(), surface.as_str(), ids],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(store.flatten())
     }
 
     /// The journal of one run in call order. A journal past the runtime's
@@ -368,6 +424,7 @@ fn read_run(row: &Row<'_>) -> Result<ScriptRunRow, SessionError> {
         detail: row.get(6)?,
         created_at: from_i64(row.get(7)?, "script_runs.created_at")?,
         updated_at: from_i64(row.get(8)?, "script_runs.updated_at")?,
+        tool_use_id: row.get(9)?,
     })
 }
 
@@ -418,6 +475,13 @@ mod tests {
     const CASCADE: &str = "script rows must go with their session";
     const RETENTION: &str =
         "an owner keeps its newest finished runs and every running one, and no other owner's";
+    const OLDER_USE: &str = "toolu_older";
+    const NEWER_USE: &str = "toolu_newer";
+    const DROPPED_USE: &str = "toolu_dropped";
+    const RUNNING_USE: &str = "toolu_running";
+    const OLDER_STORE: &str = r#"{"a":1}"#;
+    const NEWER_STORE: &str = r#"{"a":2}"#;
+    const DROPPED_STORE: &str = r#"{"a":3}"#;
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -437,6 +501,7 @@ mod tests {
             surface: ScriptSurface::Code,
             owner: owner.map(str::to_owned),
             start: START.to_owned(),
+            tool_use_id: None,
         }
     }
 
@@ -576,11 +641,16 @@ mod tests {
             .insert_script_run(&run(session_id, OTHER_OWNER, Some(OTHER_OWNER)))
             .unwrap();
         database
-            .finish_script_run(OTHER_OWNER, ScriptRunStatus::Fulfilled, None)
+            .finish_script_run(OTHER_OWNER, ScriptRunStatus::Fulfilled, None, None)
             .unwrap();
 
         database
-            .finish_script_run(RUN_ID, ScriptRunStatus::Fulfilled, Some(RESULT_DETAIL))
+            .finish_script_run(
+                RUN_ID,
+                ScriptRunStatus::Fulfilled,
+                Some(RESULT_DETAIL),
+                None,
+            )
             .unwrap();
 
         let kept = |run_id: &str| database.load_script_run(run_id).unwrap().is_some();
@@ -602,6 +672,70 @@ mod tests {
         );
     }
 
+    fn finished_code_run(
+        database: &SessionDatabase,
+        session_id: CaudraId,
+        tool_use_id: &str,
+        end_store: Option<&str>,
+    ) {
+        database
+            .insert_script_run(&ScriptRunStart {
+                tool_use_id: Some(tool_use_id.to_owned()),
+                ..run(session_id, tool_use_id, None)
+            })
+            .unwrap();
+        database
+            .finish_script_run(tool_use_id, ScriptRunStatus::Fulfilled, None, end_store)
+            .unwrap();
+    }
+
+    #[test_case(&[OLDER_USE, NEWER_USE], Some(NEWER_STORE); "the_newest_live_run")]
+    #[test_case(&[OLDER_USE], Some(OLDER_STORE); "a_later_run_dropped_from_the_conversation")]
+    #[test_case(&[RUNNING_USE], None; "a_running_run_has_no_store_yet")]
+    #[test_case(&[], None; "no_live_run")]
+    fn the_newest_store_comes_from_a_finished_run_still_in_the_conversation(
+        live: &[&str],
+        expected: Option<&str>,
+    ) {
+        let (_temp, _state, database, session_id) = open();
+        finished_code_run(&database, session_id, OLDER_USE, Some(OLDER_STORE));
+        finished_code_run(&database, session_id, NEWER_USE, Some(NEWER_STORE));
+        finished_code_run(&database, session_id, DROPPED_USE, Some(DROPPED_STORE));
+        database
+            .insert_script_run(&ScriptRunStart {
+                tool_use_id: Some(RUNNING_USE.to_owned()),
+                ..run(session_id, RUNNING_USE, None)
+            })
+            .unwrap();
+        let live: Vec<String> = live.iter().map(|id| (*id).to_owned()).collect();
+        assert_eq!(
+            database
+                .newest_script_store(session_id, ScriptSurface::Code, &live)
+                .unwrap()
+                .as_deref(),
+            expected
+        );
+        assert_eq!(
+            database
+                .newest_script_store(session_id, ScriptSurface::Workflow, &live)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_end_store_that_is_not_json_is_refused() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        assert!(
+            database
+                .finish_script_run(RUN_ID, ScriptRunStatus::Fulfilled, None, Some("{"))
+                .is_err()
+        );
+    }
+
     #[test]
     fn script_rows_go_with_their_session_and_count_toward_its_size() {
         let (_temp, _state, mut database, session_id) = open();
@@ -614,6 +748,12 @@ mod tests {
         assert_eq!(
             after - before,
             (RUN_ID.len() + START.len() + NAME.len() + REQUEST.len()) as u64
+        );
+        finished_code_run(&database, session_id, NEWER_USE, Some(NEWER_STORE));
+        let finished = database.session_facts(None).unwrap()[0].logical_bytes;
+        assert_eq!(
+            finished - after,
+            (2 * NEWER_USE.len() + START.len() + NEWER_STORE.len()) as u64
         );
 
         database.delete(session_id, None).unwrap();

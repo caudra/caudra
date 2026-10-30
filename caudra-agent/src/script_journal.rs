@@ -36,12 +36,14 @@ pub struct StoredJournal {
 
 impl StoredJournal {
     /// Records a new run of `session_id`, for `owner` (a workflow run or an
-    /// automation) when there is one, and returns its empty journal.
+    /// automation) and the tool call `tool_use_id` when there are, and returns
+    /// its empty journal.
     pub fn begin(
         database: SessionDatabase,
         run_id: String,
         session_id: CaudraId,
         owner: Option<String>,
+        tool_use_id: Option<String>,
         start: StartRecord,
     ) -> Result<(Self, Journal), ScriptJournalError> {
         let encoded =
@@ -55,6 +57,7 @@ impl StoredJournal {
             surface: stored_surface(start.surface),
             owner,
             start: encoded,
+            tool_use_id,
         })?;
         Ok((Self { database, run_id }, Journal::new(start)))
     }
@@ -78,6 +81,26 @@ impl StoredJournal {
             .map(|call| (CallId(call.call_id), entry(call)));
         let journal = Journal::restore(start, entries)?;
         Ok((Self { database, run_id }, journal))
+    }
+
+    /// [`JournalSink::finish`], keeping `end_store` as the store the run
+    /// ended on, which the next run of its conversation starts from.
+    pub fn finish_with_store(
+        &mut self,
+        ending: &Ending,
+        end_store: Option<&str>,
+    ) -> Result<(), SessionError> {
+        let (status, detail) = match ending {
+            Ending::Fulfilled(json) => (ScriptRunStatus::Fulfilled, json.clone()),
+            Ending::Rejected(message) => (ScriptRunStatus::Rejected, Some(message.clone())),
+            Ending::Terminated(termination) => (
+                ScriptRunStatus::Terminated,
+                Some(format!("{termination:?}")),
+            ),
+            Ending::Failed(message) => (ScriptRunStatus::Failed, Some(message.clone())),
+        };
+        self.database
+            .finish_script_run(&self.run_id, status, detail.as_deref(), end_store)
     }
 }
 
@@ -112,17 +135,7 @@ impl JournalSink for StoredJournal {
     }
 
     fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {
-        let (status, detail) = match ending {
-            Ending::Fulfilled(json) => (ScriptRunStatus::Fulfilled, json.clone()),
-            Ending::Rejected(message) => (ScriptRunStatus::Rejected, Some(message.clone())),
-            Ending::Terminated(termination) => (
-                ScriptRunStatus::Terminated,
-                Some(format!("{termination:?}")),
-            ),
-            Ending::Failed(message) => (ScriptRunStatus::Failed, Some(message.clone())),
-        };
-        self.database
-            .finish_script_run(&self.run_id, status, detail.as_deref())
+        self.finish_with_store(ending, None)
     }
 }
 
@@ -248,6 +261,7 @@ return { a, b, now: Date.now() };
             database,
             run_id.to_owned(),
             session_id,
+            None,
             None,
             start_record(),
         )
