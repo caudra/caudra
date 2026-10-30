@@ -294,6 +294,47 @@
     }
   },
   "native_license_reviews": {
+    "nix@0.28.0": {
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ab2156c4fce2f8df6c499cc1c763e4394b7482525bf2a9701c9d79d215f519e4",
+      "declared_license": "MIT",
+      "repository": "https://github.com/nix-rust/nix",
+      "revision": "21ab06ef23de214174ddb039be5b5f08750d19e6",
+      "reason": "The exact hello.c source expressly offers GPL-2.0+ or MIT and separately declares MODULE_LICENSE(\"Dual MIT/GPL\"). Select the offered MIT alternative using the upstream package LICENSE, retaining Carl Lerche + nix-rust Authors attribution and the complete original dual-license source and notice. This is not a reinterpretation of an AND expression, a general unknown-SPDX exception, a test-directory exemption or legal clearance.",
+      "verification": "The published archive SHA-256 matches Cargo.lock and every extracted file matches the archive. Cargo.toml.orig, LICENSE, build.rs, test/test.rs, test/test_kmod/mod.rs, hello.c and its Makefile match raw upstream files at the exact recorded revision. Git blob identities below record those upstream bytes.",
+      "reachability": "build.rs only establishes cfg aliases. test/test.rs:12-13 includes test_kmod only under linux_android. test/test_kmod/mod.rs:13-27 copies hello.c and runs its kernel-module Makefile from integration tests; no production build step compiles it, and Darwin does not enable that test module. The file is nevertheless scanned, preserved and attributed; reachability is corroboration, not an exclusion criterion.",
+      "upstream_git_blobs": {
+        "Cargo.toml": "d8176a7500e0b9fab47eee2c5d81d63b32df4f84",
+        "LICENSE": "aff9096fdf11d161613202fe9329fcfa5e35d212",
+        "build.rs": "4535af1f04000f7a302768e3c18ecdf38fcc998a",
+        "test/test.rs": "c7231426c2f08ed1ab61f806ac9535f0752f2aa8",
+        "test/test_kmod/mod.rs": "6f9aaa897f1ded10bdcb85754a298cb8feb97b9d",
+        "test/test_kmod/hello_mod/hello.c": "1c34987d2ac399af2a498233967a425119036f71",
+        "test/test_kmod/hello_mod/Makefile": "74c99b77e96e1434c00eee89f44b0baa07951760"
+      },
+      "reviewed_files": {
+        ".cargo_vcs_info.json": "321e5690710d3220c3f5c95d45da09b8c45c4f5ac09316b6e5097c64b2e49053",
+        "Cargo.toml": "cd8795ba96b904a16c840e69c94b9493d8032b966579e4589b9adb35efdfec5a",
+        "Cargo.toml.orig": "85dc94de9c6d16a54887826822397378150a86180fb6be2931390773b0529e29",
+        "LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70",
+        "build.rs": "f4b3c533039fe39f167251372b4f378ebef43203654f0ac2340dc0e222206787",
+        "test/test.rs": "e1da3bf8ef929a9e4aca354bf72578f6649c80dd5f32400eb124b229bd4506f8",
+        "test/test_kmod/mod.rs": "b4ae25841c2f06f32de9f1acd8230eeccd7095721302ebe78ad454e4e4f9c783",
+        "test/test_kmod/hello_mod/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
+        "test/test_kmod/hello_mod/Makefile": "0219f7bce0603f97d997fb377ca071966c90333ecc665e78a54dfeb97a9c811b"
+      },
+      "evidence_files": {
+        "THIRD_PARTY_LICENSES/dependencies/nix-0.28.0/hello.c": "bcac6b19c5bd807e1f3878c15e426acc85785a8ade9840c3bb4d068635c9188c",
+        "THIRD_PARTY_LICENSES/dependencies/nix-0.28.0/LICENSE": "66e3ee1fa7f909ad3c612d556f2a0cdabcd809ad6e66f3b0605015ac64841b70"
+      },
+      "notices": {
+        "test/test_kmod/hello_mod/hello.c": {
+          "notice_sha256": "84f6d530934fb1b8e57b01a43698621e5ea42532a4d3c43cb4a21e5fcfbf3846",
+          "declared_expression": "GPL-2.0+ or MIT",
+          "selected_license": "MIT"
+        }
+      }
+    },
     "nix@0.31.3": {
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "checksum": "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d",
