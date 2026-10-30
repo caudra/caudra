@@ -61,7 +61,9 @@ impl App {
             .filter(|overlay| overlay.is_open());
         match (open.count(), self.workbench.is_open()) {
             (0, _) => self.surface_tip(),
-            (1, _) if self.permission_prompt.is_open() => {
+            (open, _)
+                if self.permission_prompt.is_open() && (open == 1 || self.prompt_over_btw()) =>
+            {
                 self.permission_prompt.hover_tip(self.tooltip.pointer()?)
             }
             (1, true) => self
@@ -79,7 +81,7 @@ impl App {
     /// A docked form stays drawn under an open `/btw`, which takes its
     /// pointer, so the form has nothing to explain until the modal closes.
     fn docked_under_btw(&self, overlay: &dyn Overlay) -> bool {
-        self.stream_modal.is_open() && !overlay.is_modal()
+        (self.extract.is_open() || self.btw.is_open()) && !overlay.is_modal()
     }
 
     fn docs_badge_tip(&self) -> Option<Tip> {
@@ -213,7 +215,7 @@ mod tests {
     };
     use crate::components::status_bar::{CLICK_MODEL, StatusBarHitTarget};
     use crate::components::tooltip::{TipKey, Tooltip};
-    use crate::components::{Status, key};
+    use crate::components::{Overlay, Status, key};
 
     const WIDE: (u16, u16) = (80, 24);
     const NARROW: (u16, u16) = (40, 12);
@@ -747,7 +749,7 @@ mod tests {
         let form_tip = tip_text(&app).expect(SHOWN);
 
         ask(&mut app);
-        assert!(app.stream_modal.is_open(), "{CONTROL_MISSING}");
+        assert!(app.btw.is_open(), "{CONTROL_MISSING}");
         let _ = rest_at(&mut app, WIDE, control);
 
         assert_ne!(tip_text(&app), Some(form_tip), "{UNDER_BTW}");

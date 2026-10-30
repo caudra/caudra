@@ -98,7 +98,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 45;
+const SCHEMA_VERSION: i64 = 46;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -188,11 +188,16 @@ const CHANGE_RECORDS_CLEANUP: &str = "change_records";
 const LEGACY_SNAPSHOT_CLEANUP: &str = "snapshot";
 const ARTIFACT_CLEANUP_KINDS: [&str; 3] = ["archive", CHANGE_RECORDS_CLEANUP, "workflow_scratch"];
 const SESSION_AUTOMATIONS_CLEANUP: &str = "session_automations";
-const DELETION_CLEANUP_KINDS: [&str; 4] = [
+const SESSION_SECRETS_CLEANUP: &str = "session_secrets";
+/// Kinds that belong to the session itself, so trimming it keeps them.
+const DELETION_ONLY_CLEANUP_KINDS: [&str; 2] =
+    [SESSION_AUTOMATIONS_CLEANUP, SESSION_SECRETS_CLEANUP];
+const DELETION_CLEANUP_KINDS: [&str; 5] = [
     "archive",
     CHANGE_RECORDS_CLEANUP,
     "workflow_scratch",
     SESSION_AUTOMATIONS_CLEANUP,
+    SESSION_SECRETS_CLEANUP,
 ];
 const NO_CHANGE_STORES: &str =
     "this process cannot reach the change stores; a Caudra session or storage command will";
@@ -985,6 +990,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 45,
         sql: crate::automation::SESSION_SCOPE_MIGRATION,
     },
+    Migration {
+        from: 45,
+        to: 46,
+        sql: crate::memory_nudges::TABLES,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1263,7 +1273,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1286,7 +1296,8 @@ fn full_schema() -> String {
         crate::background::TRANSCRIPTS,
         crate::engine_decisions::SCREENING_COLUMN,
         crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
-        crate::shell_runs::HOST_COLUMN
+        crate::shell_runs::HOST_COLUMN,
+        crate::memory_nudges::TABLES
     )
 }
 
@@ -4132,7 +4143,9 @@ impl SessionDatabase {
             .optional()?;
         Ok(match guard {
             Some((true, _)) => CleanupGuard::Deleted,
-            Some((false, true)) if kind != SESSION_AUTOMATIONS_CLEANUP => CleanupGuard::Trimmed,
+            Some((false, true)) if !DELETION_ONLY_CLEANUP_KINDS.contains(&kind) => {
+                CleanupGuard::Trimmed
+            }
             Some((false, true)) => CleanupGuard::Stale,
             Some((false, false)) | None => CleanupGuard::Stale,
         })
@@ -4166,6 +4179,11 @@ impl SessionDatabase {
                 &self.state_dir,
                 &[super::SESSIONS_DIR, &id.to_string()],
                 crate::automation::SESSION_AUTOMATIONS_DIR,
+            ),
+            SESSION_SECRETS_CLEANUP => remove_state_directory(
+                &self.state_dir,
+                &[super::SESSIONS_DIR, &id.to_string()],
+                crate::secrets::SESSION_SECRETS_DIR,
             ),
             CHANGE_RECORDS_CLEANUP => match &self.change_stores {
                 Some(stores) => release_everywhere(stores.as_ref(), &self.state_dir, id),
@@ -7706,6 +7724,7 @@ mod tests {
     use crate::backups::BACKUPS_DIR;
     use crate::id::{UUID_VARIANT_BYTE, UUID_VERSION_BYTE};
     use crate::permission_state::StructuredPermissionEffect;
+    use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
     use crate::sessions::sweep::LEGACY_SNAPSHOT_DIRS;
     use crate::sessions::{
@@ -7853,9 +7872,17 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    macro_rules! memory_nudges_downgrade {
+        () => {
+            "DROP TABLE memory_nudges;"
+        };
+    }
+    const MEMORY_NUDGES_DOWNGRADE: &str = memory_nudges_downgrade!();
+    const MEMORY_NUDGES_PREVIOUS_SCHEMA: i64 = 45;
     macro_rules! session_scope_downgrade {
         () => {
             concat!(
+                memory_nudges_downgrade!(),
                 crate::automation::rebuild_bindings!(v44, "automation_bindings_v45"),
                 crate::automation::rebuild_actions!(v44, "automation_actions_v45")
             )
@@ -14856,6 +14883,35 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn memory_nudges_migration_adds_the_table_and_keeps_the_rest() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(MEMORY_NUDGES_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", MEMORY_NUDGES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
     #[test_case(false; "missing_root")]
     #[test_case(true; "existing_empty_root")]
     fn existing_state_open_never_initializes_missing_storage(existing_root: bool) {
@@ -16437,14 +16493,19 @@ CREATE TABLE subagents (
         database.save(&session, Some(&cursor)).unwrap();
     }
 
-    #[test_case(false; "deletion_removes_scripts")]
-    #[test_case(true; "trim_keeps_scripts")]
-    fn session_automation_cleanup_is_deletion_only(trim: bool) {
+    #[test_case(session_dir, false; "deletion_removes_scripts")]
+    #[test_case(session_dir, true; "trim_keeps_scripts")]
+    #[test_case(session_secrets_dir, false; "deletion_removes_secrets")]
+    #[test_case(session_secrets_dir, true; "trim_keeps_secrets")]
+    fn session_owned_cleanup_is_deletion_only(
+        directory: fn(&StateDir, CaudraId) -> PathBuf,
+        trim: bool,
+    ) {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
         database.save(&session, None).unwrap();
-        let directory = session_dir(&state, session.id);
+        let directory = directory(&state, session.id);
         state.ensure_subdir(&directory).unwrap();
         let script = directory.join(ARTIFACT_NAME);
         fs::write(&script, CHANGE_RECORD_DATA).unwrap();
