@@ -37,6 +37,21 @@
           )
         );
 
+      wasmTarget = "wasm32-unknown-unknown";
+
+      # Unwrapped clang: the cc-wrapper adds host flags that the wasm32 backend rejects.
+      wasmCompiler =
+        pkgs:
+        let
+          llvm = pkgs.llvmPackages_18;
+        in
+        {
+          CC_wasm32_unknown_unknown = pkgs.writeShellScript "wasm-clang" ''
+            exec ${llvm.clang-unwrapped}/bin/clang -resource-dir=${llvm.clang}/resource-root "$@"
+          '';
+          AR_wasm32_unknown_unknown = "${llvm.bintools-unwrapped}/bin/llvm-ar";
+        };
+
       mkCraneLib =
         pkgs:
         let
@@ -45,6 +60,7 @@
               "rust-src"
               "rust-analyzer"
             ];
+            targets = [ wasmTarget ];
           };
         in
         (crane.mkLib pkgs).overrideToolchain rustToolchain;
@@ -180,6 +196,28 @@
             dontStrip = true;
           };
 
+          # Own Cargo.lock outside the workspace, like scripts/build-js-guest.py.
+          jsGuest = craneLib.buildPackage (
+            wasmCompiler pkgs
+            // {
+              pname = "workcell-js-guest";
+              version = "0.1.0";
+              src = craneLib.cleanCargoSource ./workcell/crates/js-guest;
+              strictDeps = true;
+              doCheck = false;
+              CARGO_BUILD_TARGET = wasmTarget;
+              cargoExtraArgs = "--locked";
+              preBuild = ''
+                export CFLAGS_wasm32_unknown_unknown="-ffile-prefix-map=$PWD=/guest"
+                export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$PWD=/guest"
+              '';
+              installPhaseCommand = ''
+                mkdir -p $out
+                cp target/${wasmTarget}/release/workcell_js_guest.wasm $out/js-guest.wasm
+              '';
+            }
+          );
+
           # TODO: Upstream monty includes a relative README path that doesn't
           # survive nix vendoring. Remove this once `monty` stops including
           # the relative path
@@ -230,6 +268,7 @@
             inherit cargoVendorDir;
             WORKCELL_BASH_EXECUTABLE = "${pkgs.bash}/bin/bash";
             WORKCELL_BUNDLED_MONTY_WORKER = "${montyWorker}/bin/monty";
+            WORKCELL_JS_GUEST_WASM = "${jsGuest}/js-guest.wasm";
             CARGO_PROFILE_RELEASE_STRIP = "none";
           };
 
@@ -243,6 +282,7 @@
           );
         in
         {
+          js-guest = jsGuest;
           default = craneLib.buildPackage (
             commonArgs
             // {
@@ -396,30 +436,33 @@
           certs = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         in
         {
-          default = craneLib.devShell {
-            packages = with pkgs; [
-              bash
-              cargo-machete
-              cargo-nextest
-              git
-              gnumake
-              openssl
-              perl
-              pkg-config
-              python3
-              ripgrep
-              ruff
-              stylua
-              ty
-            ];
+          default = craneLib.devShell (
+            wasmCompiler pkgs
+            // {
+              packages = with pkgs; [
+                bash
+                cargo-machete
+                cargo-nextest
+                git
+                gnumake
+                openssl
+                perl
+                pkg-config
+                python3
+                ripgrep
+                ruff
+                stylua
+                ty
+              ];
 
-            SSL_CERT_FILE = certs;
-            NIX_SSL_CERT_FILE = certs;
+              SSL_CERT_FILE = certs;
+              NIX_SSL_CERT_FILE = certs;
 
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-              pkgs.stdenv.cc.cc.lib
-            ];
-          };
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+                pkgs.stdenv.cc.cc.lib
+              ];
+            }
+          );
         }
       );
 

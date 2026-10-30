@@ -68,7 +68,11 @@ caudra-agent = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
 
 [workspace]
-exclude = ["vendor/crossterm", "workcell/crates/output-filter/evals"]
+exclude = [
+  "vendor/crossterm",
+  "workcell/crates/js-guest",
+  "workcell/crates/output-filter/evals",
+]
 default-members = ["."]
 members = [
   "caudra-acp",

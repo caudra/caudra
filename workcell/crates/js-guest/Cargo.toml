@@ -1,0 +1,36 @@
+[package]
+name = "workcell-js-guest"
+description = "QuickJS guest module that workcell-js-runtime runs under wasmtime"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+rquickjs = { version = "=0.14.0", default-features = false, features = ["std"] }
+
+# Built for wasm32-unknown-unknown by scripts/build-js-guest.py, never by the host workspace,
+# so it resolves from its own Cargo.lock.
+[workspace]
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false

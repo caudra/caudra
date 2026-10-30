@@ -19,8 +19,10 @@ CODE_WORKER_ROOT ?= $(CARGO_TARGET_DIR)/code-worker
 CODE_WORKER_BUILD ?= $(CARGO_TARGET_DIR)/code-worker-build
 CODE_WORKER ?= $(CODE_WORKER_ROOT)/bin/monty
 BUNDLED_CODE_WORKER_ENV := WORKCELL_BUNDLED_MONTY_WORKER
+JS_GUEST_ROOT ?= $(CARGO_TARGET_DIR)/js-guest
+export WORKCELL_JS_GUEST_WASM ?= $(JS_GUEST_ROOT)/js-guest.wasm
 
-.PHONY: help code-worker fmt fmt-check check check-native clippy test test-optional-features build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
+.PHONY: help code-worker js-guest fmt fmt-check check check-native clippy test test-optional-features build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
 
 # Cargo wants one comma-separated `--features` value; Make can only build that from a word list.
 comma := ,
@@ -36,6 +38,7 @@ help:
 	@printf '%s\n' \
 		'Workcell MCP targets:' \
 		'  make code-worker   Install the pinned monty worker binary for the code tool group' \
+		'  make js-guest      Build the QuickJS guest wasm that workcell-js-runtime embeds' \
 		'  make fmt           Format the Rust workspace' \
 		'  make fmt-check     Verify formatting without changing files' \
 		'  make check         Type-check all Workcell targets' \
@@ -88,13 +91,18 @@ code-worker:
 	done
 	@printf '%s\n' 'copied $(CODE_WORKER) beside the debug, release, and release-fast binaries'
 
+# workcell-js-runtime embeds the guest at compile time through WORKCELL_JS_GUEST_WASM.
+js-guest:
+	$(PYTHON) "$(REPO_ROOT)/scripts/build-js-guest.py" \
+		--root "$(JS_GUEST_ROOT)" --target-dir "$(CARGO_TARGET_DIR)/js-guest-build"
+
 fmt:
 	$(CARGO) fmt --all
 
 fmt-check:
 	$(CARGO) fmt --all --check
 
-check:
+check: js-guest
 	$(CARGO) check --package 'workcell*' --all-targets --locked
 
 # `check` cannot cover the native path. Cargo unifies features across a workspace build, and the
@@ -149,12 +157,12 @@ check-native:
 		|| { printf '%s\n' 'the native index contains bundled Lua implementation assets'; exit 2; }
 	@printf '%s\n' 'native facade builds for every tool group with no MCP dependency'
 
-clippy:
+clippy: js-guest
 	$(CARGO) clippy --package 'workcell*' --all-targets --locked -- -D warnings
 
 # Build-time bundling is separate from the runtime override, so tests exercise both embedded and
 # explicit-path worker sources without leaking operator configuration into CLI tests.
-test: code-worker test-optional-features
+test: code-worker js-guest test-optional-features
 	$(PYTHON) "$(REPO_ROOT)/scripts/test-build-code-worker.py"
 	WORKCELL_REQUIRE_CODE_WORKER=1 $(BUNDLED_CODE_WORKER_ENV)="$(abspath $(CODE_WORKER))" \
 		$(CARGO) test --package 'workcell*' --locked

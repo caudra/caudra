@@ -64,6 +64,8 @@ jobs:
               - "workcell/**"
               - "scripts/build-code-worker.py"
               - "scripts/test-build-code-worker.py"
+              - "scripts/build-js-guest.py"
+              - "scripts/test-build-js-guest.py"
               - "scripts/ci-runners.py"
               - "scripts/test-ci-runners.py"
               - "scripts/test-install.py"
@@ -78,6 +80,7 @@ jobs:
               - ".config/nextest.toml"
               - ".github/workflows/rust.yml"
               - ".github/actions/code-worker/**"
+              - ".github/actions/js-guest/**"
               - ".github/actions/compiler-cache/**"
               - "scripts/cargo-cache.mk"
               - ".cargo/config.toml"
@@ -134,6 +137,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/code-worker
       - run: make code-worker
+      - uses: ./.github/actions/js-guest
+      - run: python3 scripts/build-js-guest.py --lint
       - run: cargo clippy --locked --all --tests -- -D warnings
 
   test:
@@ -159,7 +164,9 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      - uses: ./.github/actions/js-guest
       - run: python3 scripts/test-build-code-worker.py
+      - run: python3 scripts/test-build-js-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: make test ARGS=--locked
       # Lives here to reuse the warm target dir instead of building the graph twice.
@@ -203,6 +210,7 @@ jobs:
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/code-worker
       - run: python3 scripts/build-code-worker.py
+      - uses: ./.github/actions/js-guest
       - run: make -C workcell check-native test-optional-features
       - run: cargo test --locked -p workcell-mcp-code --no-default-features --features mcp,bundled-worker --test execution
       - run: cargo test --locked --doc --package 'workcell*'
@@ -225,6 +233,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
       - uses: ./.github/actions/code-worker
+      - uses: ./.github/actions/js-guest
       - run: make check build workcell-build ARGS=--locked
 
   macos:
@@ -259,6 +268,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/code-worker
+      - uses: ./.github/actions/js-guest
       - run: make check ARGS=--locked
       - name: Workcell macOS native filesystem checks
         run: |
@@ -308,6 +318,7 @@ jobs:
       - run: python3 scripts/test-make.py
       - uses: ./.github/actions/code-worker
       - run: make code-worker
+      - uses: ./.github/actions/js-guest
       - run: cargo clippy --locked --all --tests -- -D warnings
       - run: make build ARGS=--locked
 

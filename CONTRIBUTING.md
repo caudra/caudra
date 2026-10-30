@@ -45,6 +45,8 @@ make run           # start a debug build
 
 Cargo-compiling targets depend on `code-worker` automatically: `build`, `check`, `run`, `test`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. No manual bootstrap is needed. The first run downloads and compiles the worker, and later runs reuse it. Run `make code-worker` for an optional warmup. A plain `cargo build` works without the worker, but in that binary the `code` tool cannot run, and it says so at startup.
 
+The same targets also depend on `js-guest`, which builds the QuickJS WebAssembly module that `workcell-js-runtime` embeds. It needs clang with the WebAssembly backend and `llvm-ar`: `apt install clang llvm`, `brew install llvm`, or `nix develop`. Later runs reuse the module until its sources or toolchain change.
+
 A debug build keeps its own config, sessions, sign-ins, and logs in `caudra-debug` directories, such as `~/.config/caudra-debug/`. Your everyday Caudra keeps using its own, and the two share only project `.caudra/` directories. Sign in once inside the debug build with `make run ARGS='-- auth login'`. The `run` target passes `ARGS` to Cargo, so arguments for Caudra go after the `--`. To choose another directory name, set `CAUDRA_NAMESPACE`.
 
 ## Everyday commands
@@ -70,10 +72,11 @@ cargo clippy -p caudra-ui --tests -- -D warnings
 cargo nextest run -p caudra-ui
 ```
 
-The Make targets set `WORKCELL_BUNDLED_MONTY_WORKER` to the worker from `make code-worker`. Before using Cargo directly, run `make code-worker` if no Make build has prepared it yet, and export the same value in your shell. Then Cargo and Make build the same way, and switching between them does not trigger rebuilds:
+The Make targets set `WORKCELL_BUNDLED_MONTY_WORKER` to the worker from `make code-worker` and `WORKCELL_JS_GUEST_WASM` to the module from `make js-guest`. Before using Cargo directly, run both targets if no Make build has prepared them yet, and export the same values in your shell. Then Cargo and Make build the same way, and switching between them does not trigger rebuilds. Without `WORKCELL_JS_GUEST_WASM`, any build that includes `workcell-js-runtime` fails and names the fix:
 
 ```sh
 export WORKCELL_BUNDLED_MONTY_WORKER="$PWD/target/code-worker/bin/monty"
+export WORKCELL_JS_GUEST_WASM="$PWD/target/js-guest/js-guest.wasm"
 ```
 
 On Windows, use `monty.exe` in that path.
