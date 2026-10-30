@@ -425,6 +425,7 @@ struct Calls {
     queued: VecDeque<(CallId, ScriptCall)>,
     running: HashMap<CallId, Task<()>>,
     made: usize,
+    unsettled: usize,
     replies: flume::Sender<(CallId, Result<String, String>)>,
     arrived: flume::Receiver<(CallId, Result<String, String>)>,
 }
@@ -437,6 +438,7 @@ impl Calls {
             queued: VecDeque::new(),
             running: HashMap::new(),
             made: 0,
+            unsettled: 0,
             replies,
             arrived,
         }
@@ -444,6 +446,7 @@ impl Calls {
 
     fn dispatch(&mut self, calls: Vec<HostCall>) {
         for call in calls {
+            self.unsettled += 1;
             if !is_help(&call) {
                 self.made += 1;
             }
@@ -481,12 +484,13 @@ impl Calls {
     }
 
     fn waiting(&self) -> usize {
-        self.running.len() + self.queued.len() + self.arrived.len()
+        self.unsettled
     }
 
     async fn next(&mut self) -> (CallId, Result<String, String>) {
         let arrived = self.arrived.recv_async().await;
         let (id, reply) = arrived.unwrap_or_else(|_| unreachable!("the calls hold a sender"));
+        self.unsettled -= 1;
         self.running.remove(&id);
         self.start_queued();
         (id, reply)
