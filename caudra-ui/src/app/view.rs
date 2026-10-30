@@ -470,9 +470,7 @@ impl App {
                     panel_hint,
                     ghost.as_deref(),
                 );
-                self.view_composer_palette(frame, layout.input_area);
-                self.mention_popup.view(frame, layout.input_area);
-                self.commit_popup.view(frame, layout.input_area);
+                self.view_composer_dropdowns(frame, layout.input_area);
             } else {
                 let sep = Block::default()
                     .borders(Borders::TOP)
@@ -543,9 +541,7 @@ impl App {
                 panel_hint,
                 ghost.as_deref(),
             );
-            self.view_composer_palette(frame, layout.input_area);
-            self.mention_popup.view(frame, layout.input_area);
-            self.commit_popup.view(frame, layout.input_area);
+            self.view_composer_dropdowns(frame, layout.input_area);
         }
     }
 
@@ -558,9 +554,15 @@ impl App {
         }
     }
 
-    fn view_composer_palette(&mut self, frame: &mut Frame, input_area: Rect) {
+    /// The `@` and `#` popups follow an open `/btw`, which draws them over
+    /// its own composer.
+    fn view_composer_dropdowns(&mut self, frame: &mut Frame, input_area: Rect) {
         if !self.command_modal.is_open() {
             self.command_palette.view(frame, input_area);
+        }
+        if !self.btw.text_input_active() {
+            self.mention_popup.view(frame, input_area);
+            self.commit_popup.view(frame, input_area);
         }
     }
 

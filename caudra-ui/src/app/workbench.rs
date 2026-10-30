@@ -32,6 +32,7 @@ const PLAN_TITLE: &str = "Plan";
 const MEMORY_TITLE: &str = "Memory";
 const PROMPT_TITLE: &str = "Prompt";
 const PROMPT_KEY_PREFIX: &str = "prompt:";
+const BTW_DRAFT_ID: &str = "btw";
 const PLAN_KEY_PREFIX: &str = "plan:";
 const MEMORY_KEY_PREFIX: &str = "memory:";
 pub(super) const FLASH_NO_PLAN: &str = "No plan file";
@@ -580,6 +581,7 @@ fn prompt_draft_key(target: &PasteEditorTarget) -> DocumentKey {
     let chat = match target {
         PasteEditorTarget::Main => MAIN_TASK_ID,
         PasteEditorTarget::Subagent(id) => id,
+        PasteEditorTarget::Btw => BTW_DRAFT_ID,
     };
     DocumentKey(format!("{PROMPT_KEY_PREFIX}{chat}"))
 }

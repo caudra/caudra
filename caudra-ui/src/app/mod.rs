@@ -166,7 +166,7 @@ use crate::components::{
 use crate::config_problems::ConfigProblems;
 use crate::image;
 use crate::inline_image::{self, ImageRef};
-use crate::input_document::InputDraft;
+use crate::input_document::{InputDraft, PasteId};
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::sandbox::{SandboxWorkers, StoreReply};
 use crate::selection::{SelectionState, SelectionZone, ZoneRegistry};
@@ -1499,6 +1499,9 @@ impl App {
     pub(super) fn set_commit_index(&mut self, index: CommitIndex) {
         self.input_box.set_commit_index(index.clone());
         self.subagent_input_box.set_commit_index(index.clone());
+        for composer in self.btw.composers_mut() {
+            composer.set_commit_index(index.clone());
+        }
         for chat in &mut self.chats {
             chat.set_commit_index(index.clone());
         }
@@ -1584,8 +1587,28 @@ impl App {
     /// `@` popup can never be left open over text that moved on without it.
     fn sync_dropdowns(&mut self, palette_text: &str) {
         self.sync_command_palette(palette_text);
+        self.sync_mention_popups();
+    }
+
+    /// The composer that takes the keys: an open `/btw`'s over the chat's.
+    fn focused_input_box(&self) -> &InputBox {
+        self.btw
+            .composer()
+            .unwrap_or_else(|| self.active_input_box())
+    }
+
+    fn focused_input_box_mut(&mut self) -> &mut InputBox {
+        let chat = match self.is_main_chat() {
+            true => &mut self.input_box,
+            false => &mut self.subagent_input_box,
+        };
+        self.btw.composer_or(chat)
+    }
+
+    /// The `@` and `#` popups follow the caret of whichever composer has it.
+    fn sync_mention_popups(&mut self) {
         let cwd = self.state.session.cwd.clone();
-        let input = self.active_input_box();
+        let input = self.focused_input_box();
         let (text, cursor) = (input.buffer.display_text(), input.buffer.cursor_offset());
         let index = input.commit_index().clone();
         self.mention_popup
@@ -1603,10 +1626,15 @@ impl App {
     /// palette is resynced but the popup is not: it has already decided whether
     /// to stay open for a directory the reader is still drilling into.
     fn complete_mention(&mut self, range: std::ops::Range<usize>, path: &str) {
-        let input = self.active_input_box_mut();
-        input.buffer.replace_range(range, path);
-        let text = self.active_input_box().palette_text();
-        self.sync_command_palette(&text);
+        self.focused_input_box_mut()
+            .buffer
+            .replace_range(range, path);
+        if self.btw.text_input_active() {
+            self.sync_btw_palette();
+        } else {
+            let text = self.active_input_box().palette_text();
+            self.sync_command_palette(&text);
+        }
     }
 
     /// `None` means the popup did not want the event, so the composer still
@@ -1978,8 +2006,8 @@ impl App {
                 if self.extract.is_open() {
                     return vec![];
                 }
-                if self.btw.is_open() {
-                    self.handle_btw_text(&text, true);
+                if self.btw.is_open() && !self.paste_editor.is_open() {
+                    self.paste_into_btw(&text);
                     return vec![];
                 }
                 if self.session_relocation_picker.is_open()
@@ -2691,11 +2719,7 @@ impl App {
                 PasteEditorAction::Copy(text) => self.copy_to_clipboard(&text),
                 PasteEditorAction::Cancel => self.paste_editor.close(),
                 PasteEditorAction::Save { target, id, text } => {
-                    if self.active_input_target() == Some(target)
-                        && self.active_input_box_mut().update_paste(id, &text)
-                    {
-                        self.resync_dropdowns();
-                    }
+                    self.save_paste(target, id, &text);
                     self.paste_editor.close();
                 }
             }
@@ -7033,6 +7057,9 @@ impl App {
     pub(crate) fn adopt_mcp_reader(&mut self, reader: McpSnapshotReader) {
         self.mcp_picker.set_reader(reader.clone());
         self.input_box.set_mcp_reader(reader.clone());
+        for composer in self.btw.composers_mut() {
+            composer.set_mcp_reader(reader.clone());
+        }
         self.mention_popup.set_mcp_reader(reader.clone());
         self.command_palette.set_mcp_reader(reader);
     }
@@ -7106,9 +7133,15 @@ impl App {
         if self.workspace_session.is_some() {
             self.input_box.set_remote_cwd();
             self.subagent_input_box.set_remote_cwd();
+            for composer in self.btw.composers_mut() {
+                composer.set_remote_cwd();
+            }
             return;
         }
         let cwd = PathBuf::from(&self.state.session.cwd);
+        for composer in self.btw.composers_mut() {
+            composer.set_cwd(cwd.clone());
+        }
         self.input_box.set_cwd(cwd.clone());
         self.subagent_input_box.set_cwd(cwd);
     }
@@ -8151,7 +8184,7 @@ impl App {
         if self.float_mgr.handle_paste(text) {
             return;
         }
-        if self.handle_btw_text(text, true) {
+        if !self.paste_editor.is_open() && self.handle_btw_text(text, true) {
             return;
         }
         if self.logs_modal.is_open() {
@@ -8243,7 +8276,7 @@ impl App {
         Vec::new()
     }
 
-    pub(super) fn open_paste_editor(&mut self, id: crate::input_document::PasteId) {
+    pub(super) fn open_paste_editor(&mut self, id: PasteId) {
         let Some(text) = self.active_input_box().paste_text(id).map(str::to_owned) else {
             return;
         };
@@ -8251,6 +8284,20 @@ impl App {
             return;
         };
         self.paste_editor.open(target, id, text);
+    }
+
+    /// An edited paste lands only in the composer it was opened from, so it
+    /// never writes over another chat's prompt.
+    fn save_paste(&mut self, target: PasteEditorTarget, id: PasteId, text: &str) {
+        if target == PasteEditorTarget::Btw {
+            if self.btw.text_input_active() && self.focused_input_box_mut().update_paste(id, text) {
+                self.sync_btw_dropdowns();
+            }
+        } else if self.active_input_target() == Some(target)
+            && self.active_input_box_mut().update_paste(id, text)
+        {
+            self.resync_dropdowns();
+        }
     }
 
     fn active_input_target(&self) -> Option<PasteEditorTarget> {

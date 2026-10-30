@@ -351,6 +351,7 @@ pub mod key {
     /// share with the workbench.
     pub const DELETE_WORD: Bind = Bind::from_workbench(wb::DELETE_WORD);
     pub const CUT: Bind = Bind::from_workbench(wb::CUT);
+    pub const PASTE: Bind = Bind::from_workbench(wb::PASTE);
     pub const SAVE: Bind = Bind::from_workbench(wb::SAVE);
     pub const SANDBOX_APPLY: Bind = Bind {
         code: KeyCode::Enter,
