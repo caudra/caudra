@@ -110,6 +110,7 @@ members = [
   "workcell",
   "workcell/crates/source-code-graph",
   "workcell/crates/environment",
+  "workcell/crates/js-runtime",
   "workcell/crates/mcp-code",
   "workcell/crates/mcp-source-code-graph",
   "workcell/crates/mcp-files",
@@ -184,6 +185,7 @@ workcell = { path = "workcell/crates/workcell", default-features = false }
 workcell-source-code-graph = { path = "workcell/crates/source-code-graph", default-features = false }
 workcell-environment = { path = "workcell/crates/environment", default-features = false }
 workcell-host-contract = { path = "workcell/crates/workcell-host-contract" }
+workcell-js-runtime = { path = "workcell/crates/js-runtime" }
 workcell-mcp-code = { path = "workcell/crates/mcp-code", default-features = false }
 workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph", default-features = false }
 workcell-mcp-files = { path = "workcell/crates/mcp-files", default-features = false }
@@ -214,6 +216,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "registry"] }
 clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
+wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
 ring = "0.17.14"
 hmac = { version = "0.13", default-features = false }
 base64 = "0.23"

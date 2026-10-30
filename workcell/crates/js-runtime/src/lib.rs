@@ -1,0 +1,131 @@
+//! Runs JavaScript on a QuickJS guest compiled to wasm, under wasmtime.
+//!
+//! Every run starts from a snapshot of an initialized guest, with a virtual clock, a seeded random
+//! source and UTC. Host calls become promises that the caller settles by id in any order. Limits
+//! (interrupt polls, guest wall time, linear memory, host calls) end a run uncatchably.
+
+mod engine;
+mod fingerprint;
+mod host;
+mod run;
+#[cfg(test)]
+mod tests;
+
+use std::time::Duration;
+
+pub use engine::{Runtime, warm};
+pub use fingerprint::Fingerprint;
+pub use host::{Stop, StopHandle, SyncHost};
+pub use run::{Image, Run};
+
+const DEFAULT_POLLS: u64 = 100_000;
+const DEFAULT_WALL_TIME: Duration = Duration::from_secs(30);
+const DEFAULT_MEMORY_BYTES: usize = 64 << 20;
+const DEFAULT_HOST_CALLS: u32 = 1_000;
+const DEFAULT_STACK_BYTES: usize = 256 << 10;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("the JavaScript guest module is invalid: {0}")]
+    InvalidGuest(String),
+    #[error("could not compile the JavaScript guest: {0}")]
+    Compile(wasmtime::Error),
+    #[error("could not start the epoch ticker thread: {0}")]
+    Ticker(std::io::Error),
+    #[error("could not instantiate the JavaScript guest: {0}")]
+    Instantiate(wasmtime::Error),
+    #[error("the prelude failed to initialize: {0}")]
+    Prelude(String),
+    #[error("the snapshot needs {snapshot} bytes but the memory limit is {limit} bytes")]
+    SnapshotTooLarge { snapshot: usize, limit: usize },
+    #[error("the guest trapped: {0}")]
+    Trap(wasmtime::Error),
+    #[error("a host import panicked; the run was discarded")]
+    HostPanic,
+    #[error("the guest failed: {0}")]
+    Guest(String),
+    #[error("the guest reported a termination the host did not request")]
+    UnexplainedTermination,
+    #[error("no pending host call has id {0}")]
+    UnknownCall(u32),
+    #[error("the run already started a script")]
+    AlreadyStarted,
+    #[error("the run has not started or has already ended")]
+    Ended,
+}
+
+/// Bounds for one run. All of them are part of the [`Fingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Limits {
+    /// QuickJS interrupt polls (one per ~10,000 bytecode operations): the deterministic budget.
+    pub polls: u64,
+    /// Wall time spent inside the guest across the run, enforced by epoch interruption.
+    pub wall_time: Duration,
+    /// Linear memory cap. Growing past it traps and ends the run.
+    pub memory_bytes: usize,
+    /// Host calls the run may start.
+    pub host_calls: u32,
+    /// QuickJS stack limit; deep recursion past it throws a catchable `RangeError`.
+    pub stack_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            polls: DEFAULT_POLLS,
+            wall_time: DEFAULT_WALL_TIME,
+            memory_bytes: DEFAULT_MEMORY_BYTES,
+            host_calls: DEFAULT_HOST_CALLS,
+            stack_bytes: DEFAULT_STACK_BYTES,
+        }
+    }
+}
+
+/// Inputs that make a run reproducible: replaying with the same options and settlements gives the
+/// same host calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunOptions {
+    pub seed: u64,
+    pub start_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CallId(pub u32);
+
+/// A host call the script started. Its promise stays pending until [`Run::settle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCall {
+    pub id: CallId,
+    pub name: String,
+    pub args: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Termination {
+    PollBudget,
+    WallTime,
+    MemoryCap,
+    HostCallCap,
+    /// Native recursion (getters, JSON nesting) outran the wasm stack before QuickJS's own stack
+    /// check could throw a catchable `RangeError`.
+    StackOverflow,
+    Cancelled,
+    /// The [`SyncHost`] returned a [`Stop`].
+    Host(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    Pending,
+    /// The JSON of the returned value, or `None` for `undefined`.
+    Fulfilled(Option<String>),
+    Rejected(String),
+    Terminated(Termination),
+}
+
+/// What one step of a run did: the host calls it started and where the script stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub calls: Vec<HostCall>,
+    pub state: State,
+}
