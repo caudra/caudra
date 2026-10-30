@@ -1,18 +1,20 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Mutex;
 use std::time::Duration;
 
 use caudra_storage::StateDir;
 use caudra_storage::deferred;
-use caudra_storage::shell_runs::reading::{Call, Reading, read};
+use caudra_storage::id::CaudraId;
+use caudra_storage::shell_runs::reading::{Call, Reading, SessionContext, read};
 use caudra_storage::shell_runs::{HostSnapshot, Prediction, RunOutcome, ShellRun, ShellRuns};
 use tempfile::TempDir;
 use test_case::test_case;
 
 use super::sleep::{Timing, analyze};
 use super::{
-    Guess, INSTANT, INSTANT_BAR, MINUTES, MINUTES_WORD, Model, SECONDS, SECONDS_WORD, ShellEta,
-    WORD_BAR, class_of, class_word,
+    Guess, INSTANT, INSTANT_BAR, MINUTES, MINUTES_WORD, Model, NUMERIC, SECONDS, SECONDS_WORD,
+    SESSION_FEATURES, ShellEta, WORD_BAR, class_of, class_word,
 };
 use crate::tools::Deadline;
 
@@ -31,9 +33,30 @@ const MAKE_BUILD: &str = "make build";
 const MAKE_BUILD_MS: u64 = 40_000;
 const ADDITIVE_ETA: &str = "~1m10s";
 const ADDITIVE_MS: u64 = SLEEP_MS + MAKE_BUILD_MS;
+const TEST: &str = "cargo test";
+const LONG_MS: u64 = 600_000;
+const IDLE_MS: u64 = 5_000;
+/// How long `cargo test` takes after a quick run and after a long one, spread
+/// as real times are.
+const TEST_AFTER_QUICK: Range<u64> = 1_800..2_200;
+const TEST_AFTER_LONG: Range<u64> = 170_000..190_000;
+/// A prime stride that scatters each run inside its range, apart from its order.
+const SCATTER: u64 = 7_919;
 
 fn reading(command: &str) -> Reading {
     read(&call(command))
+}
+
+/// A `cargo test` read just after its session finished a run this long.
+fn after(previous_ms: u64) -> Reading {
+    Reading {
+        session: Some(SessionContext {
+            previous_ms,
+            idle_ms: IDLE_MS,
+            longest_ms: previous_ms,
+        }),
+        ..reading(TEST)
+    }
 }
 
 fn call(command: &str) -> Call<'_> {
@@ -111,7 +134,7 @@ fn the_first_forecast_trains_on_the_log_and_runs_are_recorded() {
     let eta = ShellEta::new(state.clone());
     smol::block_on(async {
         let forecast = eta
-            .forecast(&call(BUILD), None, Deadline::None)
+            .forecast(&call(BUILD), None, None, Deadline::None)
             .await
             .unwrap();
         assert_eq!(forecast.eta(), Some(BUILD_ETA));
@@ -146,6 +169,7 @@ fn sleep_timing_takes_precedence(
 ) {
     let guess = Guess {
         reading: reading(SLEEP),
+        session: None,
         host: None,
         prediction: estimate.map(|ms| Prediction {
             class: class_of(RunOutcome::Completed, ms).unwrap() as u8,
@@ -175,7 +199,7 @@ fn sleep_forecast_without_training_is_recorded() {
     };
     smol::block_on(async {
         let mut forecast = eta
-            .forecast(&call(SLEEP), None, Deadline::None)
+            .forecast(&call(SLEEP), None, None, Deadline::None)
             .await
             .unwrap();
         assert_eq!(forecast.eta(), Some(SLEEP_ETA));
@@ -206,14 +230,14 @@ fn unavailable_model_does_not_hide_literal_sleep() {
             .get_or_init(|| async { None::<Mutex<Model>> })
             .await;
         assert_eq!(
-            eta.forecast(&call(SLEEP), None, Deadline::None)
+            eta.forecast(&call(SLEEP), None, None, Deadline::None)
                 .await
                 .unwrap()
                 .eta(),
             Some(SLEEP_ETA)
         );
         assert!(
-            eta.forecast(&call(UNKNOWN), None, Deadline::None)
+            eta.forecast(&call(UNKNOWN), None, None, Deadline::None)
                 .await
                 .is_none()
         );
@@ -236,7 +260,7 @@ fn an_expired_caller_deadline_suppresses_sleep_prediction() {
     let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
     smol::block_on(async {
         let forecast = eta
-            .forecast(&call(SLEEP), None, Deadline::after(Duration::ZERO))
+            .forecast(&call(SLEEP), None, None, Deadline::after(Duration::ZERO))
             .await
             .unwrap();
         assert_eq!(forecast.eta(), None);
@@ -251,12 +275,87 @@ fn numeric_adapter_preserves_missingness(value: f32, missing: bool) {
     let mut reading = reading(UNKNOWN);
     reading.numbers.fill(value);
     let sample = super::sample(&HashMap::new(), &reading, [value; super::parts::FEATURES]);
-    for number in sample.numbers {
+    for number in &sample.numbers[..NUMERIC - SESSION_FEATURES] {
         if missing {
             assert!(number.is_nan());
         } else {
-            assert_eq!(number, value);
+            assert_eq!(*number, value);
         }
+    }
+}
+
+#[test_case(None, None; "missing_without_a_session")]
+#[test_case(Some([0, 3, 7]), Some([0.0, 2.0, 3.0]); "log_times")]
+fn session_features_are_log_times(session_ms: Option<[u64; 3]>, expected: Option<[f32; 3]>) {
+    let reading = Reading {
+        session: session_ms.map(|[previous_ms, idle_ms, longest_ms]| SessionContext {
+            previous_ms,
+            idle_ms,
+            longest_ms,
+        }),
+        ..reading(UNKNOWN)
+    };
+    let sample = super::sample(&HashMap::new(), &reading, [0.0; super::parts::FEATURES]);
+    let features = &sample.numbers[NUMERIC - SESSION_FEATURES..];
+    match expected {
+        Some(expected) => assert_eq!(features, expected),
+        None => assert!(features.iter().all(|feature| feature.is_nan())),
+    }
+}
+
+#[test]
+fn a_forecast_reads_what_its_session_just_ran() {
+    let temp = TempDir::new().unwrap();
+    let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
+    let (session, other) = (CaudraId::generate(), CaudraId::generate());
+    smol::block_on(async {
+        let first = eta
+            .forecast(&call(SLEEP), Some(session), None, Deadline::None)
+            .await
+            .unwrap();
+        assert_eq!(first.guess.reading.session, None);
+        eta.observe(first.guess, RunOutcome::Completed, SLEEP_MS)
+            .await;
+        let next = eta
+            .forecast(&call(SLEEP), Some(session), None, Deadline::None)
+            .await
+            .unwrap();
+        let context = next.guess.reading.session.unwrap();
+        assert_eq!(
+            (context.previous_ms, context.longest_ms),
+            (SLEEP_MS, SLEEP_MS)
+        );
+        let elsewhere = eta
+            .forecast(&call(SLEEP), Some(other), None, Deadline::None)
+            .await
+            .unwrap();
+        assert_eq!(elsewhere.guess.reading.session, None);
+    });
+}
+
+#[test]
+fn a_session_that_just_ran_something_long_expects_minutes() {
+    let cases = [
+        (QUICK_MS, TEST_AFTER_QUICK, SECONDS),
+        (LONG_MS, TEST_AFTER_LONG, MINUTES),
+    ];
+    let rows = 2 * REPEATS as u64;
+    let runs: Vec<ShellRun> = (0..rows)
+        .map(|row| {
+            // Thue-Morse order, so the part time the last `cargo test` left
+            // says little about the next one.
+            let (previous_ms, took, _) = &cases[(row.count_ones() % 2) as usize];
+            ShellRun {
+                reading: after(*previous_ms),
+                ..run(TEST, took.start + row * SCATTER % (took.end - took.start))
+            }
+        })
+        .collect();
+    let model = Model::trained(&runs);
+    for (previous_ms, took, class) in cases {
+        let prediction = model.guess(after(previous_ms)).prediction.unwrap();
+        assert_eq!(usize::from(prediction.class), class);
+        assert!(took.contains(&prediction.eta_ms.unwrap()));
     }
 }
 
@@ -278,12 +377,12 @@ fn sleep_adds_the_standalone_remainder_estimate(command: &str) {
             .get_or_init(|| async { Some(Mutex::new(model)) })
             .await;
         let standalone = eta
-            .forecast(&call(MAKE_BUILD), None, Deadline::None)
+            .forecast(&call(MAKE_BUILD), None, None, Deadline::None)
             .await
             .unwrap();
         let remainder = standalone.guess.prediction.unwrap().eta_ms.unwrap();
         let forecast = eta
-            .forecast(&call(command), None, Deadline::None)
+            .forecast(&call(command), None, None, Deadline::None)
             .await
             .unwrap();
         assert_eq!(forecast.eta(), Some(ADDITIVE_ETA));
@@ -316,6 +415,7 @@ fn additive_prediction_falls_back_safely(
 ) {
     let guess = Guess {
         reading: reading(SLEEP),
+        session: None,
         host: None,
         eta: Some(BUILD_ETA.into()),
         prediction: Some(Prediction {
@@ -353,7 +453,7 @@ fn untrained_additive_forecast_keeps_the_sleep_floor() {
     let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
     smol::block_on(async {
         let forecast = eta
-            .forecast(&call("sleep 30 && make build"), None, Deadline::None)
+            .forecast(&call("sleep 30 && make build"), None, None, Deadline::None)
             .await
             .unwrap();
         assert_eq!(forecast.eta(), Some(SLEEP_FLOOR));

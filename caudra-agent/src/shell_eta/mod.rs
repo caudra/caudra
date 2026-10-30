@@ -12,6 +12,7 @@
 mod gbdt;
 mod host;
 mod parts;
+mod session;
 mod sleep;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use async_lock::OnceCell;
 use caudra_storage::deferred::{self, DeferredRow};
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::SessionError;
 use caudra_storage::shell_runs::reading::{Call, NUMBERS, Reading, read};
 use caudra_storage::shell_runs::{HostSnapshot, Prediction, RunOutcome, ShellRun, ShellRuns};
@@ -31,6 +33,7 @@ use crate::ToolOutput;
 use crate::tools::{Deadline, ToolExecResult, humanize_duration};
 use gbdt::{CLASSES, Estimate, Forest, Sample};
 use parts::Parts;
+use session::Sessions;
 use sleep::{Analysis, Timing};
 
 const INSTANT: usize = 0;
@@ -47,7 +50,8 @@ const WORD_BAR: f64 = 0.8;
 /// Widest gap, in doublings, between the 10th and 90th percentile time that
 /// still shows the median as a time.
 const SPREAD_BAR: f64 = 2.0;
-const NUMERIC: usize = NUMBERS + parts::FEATURES;
+const SESSION_FEATURES: usize = 3;
+const NUMERIC: usize = NUMBERS + parts::FEATURES + SESSION_FEATURES;
 /// Most frequent tokens the trees may split on.
 const VOCABULARY: usize = 300;
 /// Labelled and finished runs each needed before the trees are trained.
@@ -71,6 +75,7 @@ pub struct ShellEta(Arc<Inner>);
 struct Inner {
     state_dir: StateDir,
     model: OnceCell<Option<Mutex<Model>>>,
+    sessions: Mutex<Sessions>,
 }
 
 /// What the model expects of one call, kept until the call finishes so the
@@ -82,6 +87,7 @@ pub struct Forecast {
 
 struct Guess {
     reading: Reading,
+    session: Option<CaudraId>,
     host: Option<HostSnapshot>,
     prediction: Option<Prediction>,
     eta: Option<String>,
@@ -91,6 +97,7 @@ impl Guess {
     fn empty(reading: Reading) -> Self {
         Self {
             reading,
+            session: None,
             host: None,
             prediction: None,
             eta: None,
@@ -279,6 +286,7 @@ impl Model {
         };
         Guess {
             reading,
+            session: None,
             host: None,
             prediction: Some(Prediction {
                 class: u8::try_from(class).unwrap_or_default(),
@@ -321,9 +329,16 @@ fn sample(
     reading: &Reading,
     parts: [f32; parts::FEATURES],
 ) -> Sample<NUMERIC> {
+    let session = reading
+        .session
+        .as_ref()
+        .map_or([f32::NAN; SESSION_FEATURES], |session| {
+            [session.previous_ms, session.idle_ms, session.longest_ms].map(log2_ms)
+        });
     let mut numbers = [0.0; NUMERIC];
     numbers[..NUMBERS].copy_from_slice(&reading.numbers);
-    numbers[NUMBERS..].copy_from_slice(&parts);
+    numbers[NUMBERS..NUMBERS + parts::FEATURES].copy_from_slice(&parts);
+    numbers[NUMBERS + parts::FEATURES..].copy_from_slice(&session);
     for number in &mut numbers {
         if *number < 0.0 {
             *number = f32::NAN;
@@ -376,24 +391,32 @@ impl ShellEta {
         Self(Arc::new(Inner {
             state_dir,
             model: OnceCell::new(),
+            sessions: Mutex::default(),
         }))
     }
 
     pub async fn forecast(
         &self,
         call: &Call<'_>,
+        session: Option<CaudraId>,
         timeout: Option<Duration>,
         deadline: Deadline,
     ) -> Option<Forecast> {
         let analysis = sleep::analyze(call.command);
-        let reading = read(call);
+        let context =
+            session.and_then(|session| lock(&self.0.sessions).context(session, Instant::now()));
+        let reading_of = |call: &Call| Reading {
+            session: context.clone(),
+            ..read(call)
+        };
+        let reading = reading_of(call);
         let (guess, remainder_ms) = match self.model().await {
             Some(model) => {
                 let model = lock(model);
                 match analysis.as_ref().and_then(|analysis| analysis.remainder) {
                     Some(command) => {
                         let remainder_ms = model
-                            .estimate(&read(&Call { command, ..*call }))
+                            .estimate(&reading_of(&Call { command, ..*call }))
                             .and_then(|estimate| median_ms(&estimate));
                         (Guess::empty(reading), remainder_ms)
                     }
@@ -418,6 +441,7 @@ impl ShellEta {
             Some(Analysis { timing, .. }) => guess.with_sleep(timing, limit),
             None => guess,
         };
+        guess.session = session;
         guess.host = host::snapshot();
         Some(Forecast {
             owner: self.clone(),
@@ -426,6 +450,9 @@ impl ShellEta {
     }
 
     async fn observe(&self, guess: Guess, outcome: RunOutcome, elapsed_ms: u64) {
+        if let Some(session) = guess.session {
+            lock(&self.0.sessions).record(session, Instant::now(), elapsed_ms);
+        }
         let Some(model) = self.model().await else {
             return;
         };

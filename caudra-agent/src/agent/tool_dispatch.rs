@@ -45,6 +45,7 @@ use crate::{
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
+use caudra_storage::id::SessionRef;
 use caudra_storage::shell_runs::reading::Call;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 
@@ -1674,7 +1675,12 @@ async fn shell_forecast(
         timeout_secs: input.get(SHELL_TIMEOUT_FIELD).and_then(Value::as_f64),
     };
     ctx.cancel
-        .race(shell_eta.forecast(&call, invocation.shell_timeout(), ctx.deadline))
+        .race(shell_eta.forecast(
+            &call,
+            ctx.session_id.as_ref().map(SessionRef::id),
+            invocation.shell_timeout(),
+            ctx.deadline,
+        ))
         .await
         .ok()
         .flatten()
