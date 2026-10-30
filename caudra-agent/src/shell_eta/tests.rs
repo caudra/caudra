@@ -124,7 +124,7 @@ fn too_few_runs_train_no_trees() {
 }
 
 #[test]
-fn the_first_forecast_trains_on_the_log_and_runs_are_recorded() {
+fn a_forecast_before_training_starts_it_and_every_run_is_recorded() {
     let temp = TempDir::new().unwrap();
     let state = StateDir::from_path(temp.path().to_path_buf());
     let runs = ShellRuns::open(&state).unwrap();
@@ -132,19 +132,20 @@ fn the_first_forecast_trains_on_the_log_and_runs_are_recorded() {
         runs.append(&run, None).unwrap();
     }
     let eta = ShellEta::new(state.clone());
-    smol::block_on(async {
-        let forecast = eta
-            .forecast(&call(BUILD), None, None, Deadline::None)
-            .await
-            .unwrap();
-        assert_eq!(forecast.eta(), Some(BUILD_ETA));
-        eta.observe(forecast.guess, RunOutcome::Completed, BUILD_MS)
-            .await;
-    });
+    let early = eta
+        .forecast(&call(BUILD), None, None, Deadline::None)
+        .unwrap();
+    assert_eq!(early.eta(), None);
+    eta.observe(early.guess, RunOutcome::Completed, BUILD_MS);
+    smol::block_on(eta.0.model.wait());
+    let trained = eta
+        .forecast(&call(BUILD), None, None, Deadline::None)
+        .unwrap();
+    assert_eq!(trained.eta(), Some(BUILD_ETA));
+    eta.observe(trained.guess, RunOutcome::Completed, BUILD_MS);
     deferred::flush(&state).unwrap();
-    let stored = runs.newest(2 * REPEATS + 2).unwrap();
-    assert_eq!(stored.len(), 2 * REPEATS + 1);
-    assert_eq!(stored.last().map(|run| run.elapsed_ms), Some(BUILD_MS));
+    let stored = runs.newest(2 * REPEATS + 3).unwrap();
+    assert_eq!(stored.len(), 2 * REPEATS + 2);
 }
 
 #[test_case(Timing::Exact(SLEEP_MS), Some(QUICK_MS), None, Some(SLEEP_ETA), Some(SLEEP_MS); "exact_overrides_instant")]
@@ -197,20 +198,16 @@ fn sleep_forecast_without_training_is_recorded() {
         sample_age_ms: Some(50),
         ..Default::default()
     };
-    smol::block_on(async {
-        let mut forecast = eta
-            .forecast(&call(SLEEP), None, None, Deadline::None)
-            .await
-            .unwrap();
-        assert_eq!(forecast.eta(), Some(SLEEP_ETA));
-        assert_eq!(
-            forecast.guess.prediction.as_ref().unwrap().eta_ms,
-            Some(SLEEP_MS)
-        );
-        forecast.guess.host = Some(host.clone());
-        eta.observe(forecast.guess, RunOutcome::Completed, SLEEP_MS)
-            .await;
-    });
+    let mut forecast = eta
+        .forecast(&call(SLEEP), None, None, Deadline::None)
+        .unwrap();
+    assert_eq!(forecast.eta(), Some(SLEEP_ETA));
+    assert_eq!(
+        forecast.guess.prediction.as_ref().unwrap().eta_ms,
+        Some(SLEEP_MS)
+    );
+    forecast.guess.host = Some(host.clone());
+    eta.observe(forecast.guess, RunOutcome::Completed, SLEEP_MS);
     deferred::flush(&state).unwrap();
     let mut expected = run(SLEEP, SLEEP_MS);
     expected.host = Some(host);
@@ -231,14 +228,12 @@ fn unavailable_model_does_not_hide_literal_sleep() {
             .await;
         assert_eq!(
             eta.forecast(&call(SLEEP), None, None, Deadline::None)
-                .await
                 .unwrap()
                 .eta(),
             Some(SLEEP_ETA)
         );
         assert!(
             eta.forecast(&call(UNKNOWN), None, None, Deadline::None)
-                .await
                 .is_none()
         );
     });
@@ -258,14 +253,11 @@ fn contradictory_training_does_not_change_literal_sleep() {
 fn an_expired_caller_deadline_suppresses_sleep_prediction() {
     let temp = TempDir::new().unwrap();
     let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
-    smol::block_on(async {
-        let forecast = eta
-            .forecast(&call(SLEEP), None, None, Deadline::after(Duration::ZERO))
-            .await
-            .unwrap();
-        assert_eq!(forecast.eta(), None);
-        assert_eq!(forecast.guess.prediction, None);
-    });
+    let forecast = eta
+        .forecast(&call(SLEEP), None, None, Deadline::after(Duration::ZERO))
+        .unwrap();
+    assert_eq!(forecast.eta(), None);
+    assert_eq!(forecast.guess.prediction, None);
 }
 
 #[test_case(-1.0, true; "missing_sentinel")]
@@ -308,29 +300,23 @@ fn a_forecast_reads_what_its_session_just_ran() {
     let temp = TempDir::new().unwrap();
     let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
     let (session, other) = (CaudraId::generate(), CaudraId::generate());
-    smol::block_on(async {
-        let first = eta
-            .forecast(&call(SLEEP), Some(session), None, Deadline::None)
-            .await
-            .unwrap();
-        assert_eq!(first.guess.reading.session, None);
-        eta.observe(first.guess, RunOutcome::Completed, SLEEP_MS)
-            .await;
-        let next = eta
-            .forecast(&call(SLEEP), Some(session), None, Deadline::None)
-            .await
-            .unwrap();
-        let context = next.guess.reading.session.unwrap();
-        assert_eq!(
-            (context.previous_ms, context.longest_ms),
-            (SLEEP_MS, SLEEP_MS)
-        );
-        let elsewhere = eta
-            .forecast(&call(SLEEP), Some(other), None, Deadline::None)
-            .await
-            .unwrap();
-        assert_eq!(elsewhere.guess.reading.session, None);
-    });
+    let first = eta
+        .forecast(&call(SLEEP), Some(session), None, Deadline::None)
+        .unwrap();
+    assert_eq!(first.guess.reading.session, None);
+    eta.observe(first.guess, RunOutcome::Completed, SLEEP_MS);
+    let next = eta
+        .forecast(&call(SLEEP), Some(session), None, Deadline::None)
+        .unwrap();
+    let context = next.guess.reading.session.unwrap();
+    assert_eq!(
+        (context.previous_ms, context.longest_ms),
+        (SLEEP_MS, SLEEP_MS)
+    );
+    let elsewhere = eta
+        .forecast(&call(SLEEP), Some(other), None, Deadline::None)
+        .unwrap();
+    assert_eq!(elsewhere.guess.reading.session, None);
 }
 
 #[test]
@@ -378,12 +364,10 @@ fn sleep_adds_the_standalone_remainder_estimate(command: &str) {
             .await;
         let standalone = eta
             .forecast(&call(MAKE_BUILD), None, None, Deadline::None)
-            .await
             .unwrap();
         let remainder = standalone.guess.prediction.unwrap().eta_ms.unwrap();
         let forecast = eta
             .forecast(&call(command), None, None, Deadline::None)
-            .await
             .unwrap();
         assert_eq!(forecast.eta(), Some(ADDITIVE_ETA));
         let predicted = forecast.guess.prediction.as_ref().unwrap();
@@ -391,8 +375,7 @@ fn sleep_adds_the_standalone_remainder_estimate(command: &str) {
         assert_eq!(predicted.class, SECONDS as u8);
         assert_eq!(predicted.confidence, super::UNCLASSIFIED_CONFIDENCE);
         assert_eq!(forecast.guess.reading, reading(command));
-        eta.observe(forecast.guess, RunOutcome::Completed, ADDITIVE_MS)
-            .await;
+        eta.observe(forecast.guess, RunOutcome::Completed, ADDITIVE_MS);
     });
     deferred::flush(&state).unwrap();
     let stored = ShellRuns::open(&state).unwrap().newest(2).unwrap();
@@ -451,12 +434,9 @@ fn additive_prediction_updates_duration_class() {
 fn untrained_additive_forecast_keeps_the_sleep_floor() {
     let temp = TempDir::new().unwrap();
     let eta = ShellEta::new(StateDir::from_path(temp.path().to_path_buf()));
-    smol::block_on(async {
-        let forecast = eta
-            .forecast(&call("sleep 30 && make build"), None, None, Deadline::None)
-            .await
-            .unwrap();
-        assert_eq!(forecast.eta(), Some(SLEEP_FLOOR));
-        assert_eq!(forecast.guess.prediction, None);
-    });
+    let forecast = eta
+        .forecast(&call("sleep 30 && make build"), None, None, Deadline::None)
+        .unwrap();
+    assert_eq!(forecast.eta(), Some(SLEEP_FLOOR));
+    assert_eq!(forecast.guess.prediction, None);
 }

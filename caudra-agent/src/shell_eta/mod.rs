@@ -1,8 +1,10 @@
 //! Shell ETAs from small models trained on this machine's own shell runs.
 //!
-//! Nothing is saved but the run log: the first shell call of a process trains
-//! the models from the newest runs in `shell_runs`, so startup never pays for
-//! them, and every few hundred runs they are trained again in the background.
+//! Nothing is saved but the run log: the first shell call of a process starts
+//! training the models from the newest runs in `shell_runs` in the background,
+//! so neither startup nor that call waits for them, and every few hundred runs
+//! they are trained again. Calls before the first training ends get no learned
+//! ETA, but their runs are still recorded.
 //! Each command is read into facts (sleeps, timeouts, chains, programs and
 //! flags); gradient-boosted trees turn them into the chance it exits at once,
 //! takes seconds or takes minutes, and into a range for its time. A table of
@@ -17,6 +19,7 @@ mod sleep;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -75,6 +78,7 @@ pub struct ShellEta(Arc<Inner>);
 struct Inner {
     state_dir: StateDir,
     model: OnceCell<Option<Mutex<Model>>>,
+    training_started: AtomicBool,
     sessions: Mutex<Sessions>,
 }
 
@@ -391,11 +395,12 @@ impl ShellEta {
         Self(Arc::new(Inner {
             state_dir,
             model: OnceCell::new(),
+            training_started: AtomicBool::new(false),
             sessions: Mutex::default(),
         }))
     }
 
-    pub async fn forecast(
+    pub fn forecast(
         &self,
         call: &Call<'_>,
         session: Option<CaudraId>,
@@ -410,8 +415,8 @@ impl ShellEta {
             ..read(call)
         };
         let reading = reading_of(call);
-        let (guess, remainder_ms) = match self.model().await {
-            Some(model) => {
+        let (guess, remainder_ms) = match self.current() {
+            Some(Some(model)) => {
                 let model = lock(model);
                 match analysis.as_ref().and_then(|analysis| analysis.remainder) {
                     Some(command) => {
@@ -423,8 +428,8 @@ impl ShellEta {
                     None => (model.guess(reading), None),
                 }
             }
-            None if analysis.is_some() => (Guess::empty(reading), None),
-            None => return None,
+            Some(None) if analysis.is_none() => return None,
+            _ => (Guess::empty(reading), None),
         };
         let limit = [
             timeout,
@@ -449,14 +454,19 @@ impl ShellEta {
         })
     }
 
-    async fn observe(&self, guess: Guess, outcome: RunOutcome, elapsed_ms: u64) {
+    /// Records the run even while the model trains, but teaches only a
+    /// trained model.
+    fn observe(&self, guess: Guess, outcome: RunOutcome, elapsed_ms: u64) {
         if let Some(session) = guess.session {
             lock(&self.0.sessions).record(session, Instant::now(), elapsed_ms);
         }
-        let Some(model) = self.model().await else {
-            return;
+        let model = match self.current() {
+            Some(None) => return,
+            model => model.flatten(),
         };
-        lock(model).learn(&guess.reading, outcome, elapsed_ms);
+        if let Some(model) = model {
+            lock(model).learn(&guess.reading, outcome, elapsed_ms);
+        }
         let run = ShellRun {
             reading: guess.reading,
             host: guess.host,
@@ -471,6 +481,9 @@ impl ShellEta {
                 at: now_epoch(),
             },
         );
+        let Some(model) = model else {
+            return;
+        };
         let due = {
             let mut model = lock(model);
             let due = model.retrain_due();
@@ -519,6 +532,27 @@ impl ShellEta {
         }
     }
 
+    /// The model without waiting for it: `None` until its first training
+    /// ends, which the first call starts in the background, and `Some(None)`
+    /// once that training failed.
+    fn current(&self) -> Option<Option<&Mutex<Model>>> {
+        let model = self.0.model.get().map(Option::as_ref);
+        if model.is_none() && !self.0.training_started.swap(true, Ordering::Relaxed) {
+            let owner = self.clone();
+            smol::spawn(async move {
+                owner.model().await;
+            })
+            .detach();
+        }
+        model
+    }
+
+    /// Trains the model now, which a shell call never waits for.
+    #[cfg(test)]
+    pub(crate) async fn train_now(&self) {
+        self.model().await;
+    }
+
     async fn model(&self) -> Option<&Mutex<Model>> {
         self.0
             .model
@@ -537,7 +571,7 @@ pub struct ShellEtaRun {
 }
 
 impl ShellEtaRun {
-    pub async fn finish(mut self, result: &ToolExecResult, cancelled: bool) {
+    pub fn finish(mut self, result: &ToolExecResult, cancelled: bool) {
         let measured = match &result.output {
             Ok(ToolOutput::Shell(shell)) => {
                 let outcome = if shell.timed_out {
@@ -555,7 +589,7 @@ impl ShellEtaRun {
         if let Some(guess) = self.guess.take()
             && let Some((outcome, elapsed_ms)) = measured
         {
-            self.owner.observe(guess, outcome, elapsed_ms).await;
+            self.owner.observe(guess, outcome, elapsed_ms);
         }
     }
 
@@ -569,10 +603,8 @@ impl Drop for ShellEtaRun {
         if !thread::panicking()
             && let Some(guess) = self.guess.take()
         {
-            let elapsed_ms = self.elapsed_ms();
-            let owner = self.owner.clone();
-            smol::spawn(async move { owner.observe(guess, RunOutcome::Stopped, elapsed_ms).await })
-                .detach();
+            self.owner
+                .observe(guess, RunOutcome::Stopped, self.elapsed_ms());
         }
     }
 }
