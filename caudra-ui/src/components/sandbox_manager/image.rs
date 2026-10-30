@@ -646,7 +646,10 @@ mod tests {
     use super::Kind;
     use super::{HostPicker, PickerControl};
     use crate::components::scrollbar;
-    use caudra_workbench::scroll::{SCROLLBAR_THUMB, SCROLLBAR_THUMB_GRABBED};
+    use caudra_workbench::{
+        render,
+        scroll::{SCROLLBAR_THUMB, SCROLLBAR_THUMB_GRABBED},
+    };
     use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend, style::Modifier};
     use std::{env, fs, process::Command};
@@ -679,11 +682,16 @@ mod tests {
         assert_eq!(picker.mouse(at), None);
         let drag = MouseEvent {
             kind: MouseEventKind::Drag(MouseButton::Left),
-            column: picker.path_area.right() - 2,
+            column: picker.path_area.right(),
             row: picker.path_area.bottom(),
             ..at
         };
-        for _ in 0..20 {
+        // The temp dir's length decides how many rows the path wraps to and
+        // whether its last character ends in the last column. Past the corner,
+        // each drag scrolls a row and selects to the end of the row it shows.
+        let body_width = usize::from(picker.path_area.width - 1);
+        let rows = render::wrap_columns(path.to_str().unwrap(), body_width).len();
+        for _ in 0..rows {
             assert_eq!(picker.mouse(drag), None);
             terminal
                 .draw(|frame| picker.view(frame, frame.area()))

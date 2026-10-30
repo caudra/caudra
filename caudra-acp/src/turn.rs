@@ -1,15 +1,15 @@
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, Meta, PromptResponse, RequestId, StopReason,
+    AgentResponse, Error as AcpError, Meta, PromptResponse, SessionId, SessionUpdate, StopReason,
 };
 use caudra_agent::{AgentInput, QueueItemId, SteeringQueue};
 use caudra_storage::id::CaudraId;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Map, Value, json};
 
-use crate::errors::session_ended;
-use crate::outbound::Outbound;
+use crate::errors::{invalid_target, session_ended};
+use crate::outbound::{Caller, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
 
 /// How long a cancelled turn may take to report its own end before the
@@ -22,6 +22,9 @@ pub(crate) const META_DELIVERY: &str = "delivery";
 pub(crate) const META_STEERING: &str = "steering";
 pub(crate) const META_STEERED_INTO: &str = "steeredInto";
 pub(crate) const DELIVERY_STEER: &str = "steer";
+/// The longest `_meta.promptId` a client may give a prompt, which every
+/// update of its turn carries.
+pub(crate) const MAX_PROMPT_ID_BYTES: usize = 128;
 
 /// Names one `session/prompt` on everything its turn sends.
 pub(crate) struct PromptIdentity {
@@ -63,30 +66,41 @@ pub(crate) struct PromptDirective {
 }
 
 impl PromptDirective {
-    pub(crate) fn of(meta: Option<&Meta>) -> Self {
-        let id = meta
+    /// Refuses an id longer than [`MAX_PROMPT_ID_BYTES`].
+    pub(crate) fn of(meta: Option<&Meta>) -> Result<Self, AcpError> {
+        let given = meta
             .and_then(|meta| meta.get(META_PROMPT_ID))
-            .and_then(Value::as_str)
-            .map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
+            .and_then(Value::as_str);
+        if let Some(given) = given
+            && given.len() > MAX_PROMPT_ID_BYTES
+        {
+            return Err(invalid_target(&format!(
+                "_meta.{META_PROMPT_ID} takes {} bytes, more than the {MAX_PROMPT_ID_BYTES} a prompt id may",
+                given.len()
+            )));
+        }
+        let id = given.map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
         let steer = meta
             .and_then(|meta| meta.get(META_NAMESPACE))
             .and_then(|caudra| caudra.get(META_DELIVERY))
             .and_then(Value::as_str)
             == Some(DELIVERY_STEER);
-        Self {
+        Ok(Self {
             identity: PromptIdentity::new(id),
             steer,
-        }
+        })
     }
 }
 
 /// A prompt that joined a running turn through the agent's steering queue.
 pub(crate) struct Steer {
-    pub(crate) request: RequestId,
+    pub(crate) request: Caller,
     pub(crate) identity: PromptIdentity,
     pub(crate) item: QueueItemId,
     /// Whether the turn took it in, as the agent reported.
     pub(crate) consumed: bool,
+    /// What the other connections are shown once the turn takes it in.
+    pub(crate) echo: Vec<SessionUpdate>,
 }
 
 impl Steer {
@@ -97,28 +111,35 @@ impl Steer {
             let meta = Meta::from_iter([(META_NAMESPACE.to_owned(), Value::Object(caudra))]);
             AgentResponse::PromptResponse(PromptResponse::new(stop).meta(meta))
         });
-        outbound.respond(self.request, result);
+        outbound.reply(self.request, result);
     }
 }
 
 /// A prompt no turn took: a steer withdrawn from the queue, or a prompt sent
 /// after its session's turn was cancelled. Either starts the next turn.
 pub(crate) struct Leftover {
-    request: RequestId,
+    request: Caller,
     identity: PromptIdentity,
     input: AgentInput,
+    echo: Vec<SessionUpdate>,
 }
 
 impl Leftover {
-    pub(crate) fn new(request: RequestId, identity: PromptIdentity, input: AgentInput) -> Self {
+    pub(crate) fn new(
+        request: Caller,
+        identity: PromptIdentity,
+        input: AgentInput,
+        echo: Vec<SessionUpdate>,
+    ) -> Self {
         Self {
             request,
             identity,
             input,
+            echo,
         }
     }
 
-    pub(crate) fn request(&self) -> &RequestId {
+    pub(crate) fn request(&self) -> &Caller {
         &self.request
     }
 
@@ -128,7 +149,7 @@ impl Leftover {
             let response = TurnSpend::default().into_response(stop, &self.identity);
             AgentResponse::PromptResponse(response)
         });
-        outbound.respond(self.request, result);
+        outbound.reply(self.request, result);
     }
 }
 
@@ -149,23 +170,27 @@ impl TurnEnd {
 
 /// The prompt a session's turn owes an answer, and the steers that joined it.
 pub(crate) struct OwedPrompt {
-    pub(crate) request: RequestId,
+    pub(crate) request: Caller,
     pub(crate) identity: PromptIdentity,
     /// The client cancelled, so the turn ends `cancelled` however it stops.
     pub(crate) cancelled: bool,
     pub(crate) steers: Vec<Steer>,
     /// A prompt sent after the cancel, which starts the next turn once this one ends.
     pub(crate) next: Option<Leftover>,
+    /// The prompt as a replay shows it, which every other connection is shown
+    /// once a run takes it up.
+    pub(crate) echo: Vec<SessionUpdate>,
 }
 
 impl OwedPrompt {
-    pub(crate) fn new(request: RequestId, identity: PromptIdentity) -> Self {
+    pub(crate) fn new(request: Caller, identity: PromptIdentity, echo: Vec<SessionUpdate>) -> Self {
         Self {
             request,
             identity,
             cancelled: false,
             steers: Vec::new(),
             next: None,
+            echo,
         }
     }
 
@@ -204,11 +229,11 @@ impl OwedPrompt {
                     stop
                 };
                 let response = spend.into_response(stop, &self.identity);
-                outbound.respond(self.request, Ok(AgentResponse::PromptResponse(response)));
+                outbound.reply(self.request, Ok(AgentResponse::PromptResponse(response)));
                 Ok(stop)
             }
             TurnEnd::Failed(error) => {
-                outbound.respond(self.request, Err(error.clone()));
+                outbound.reply(self.request, Err(error.clone()));
                 Err(error)
             }
         };
@@ -220,11 +245,17 @@ impl OwedPrompt {
                 .flatten();
             match untaken {
                 Some(input) if resumable => {
-                    leftovers.push(Leftover::new(steer.request, steer.identity, input));
+                    leftovers.push(Leftover::new(
+                        steer.request,
+                        steer.identity,
+                        input,
+                        steer.echo,
+                    ));
                 }
                 _ => steer.answer(outbound, &end, &self.identity.id),
             }
         }
+        outbound.turn_ended(&end);
         (end, leftovers)
     }
 }
@@ -233,6 +264,7 @@ impl OwedPrompt {
 /// rest steer that turn. `None` when there was none, or the agent is gone.
 pub(crate) fn resubmit(
     leftovers: Vec<Leftover>,
+    sid: &SessionId,
     outbound: &Outbound,
     steering: &SteeringQueue,
     input: &WeakSender<AgentInput>,
@@ -245,16 +277,18 @@ pub(crate) fn resubmit(
             identity: leftover.identity,
             item: steering.push(leftover.input),
             consumed: false,
+            echo: leftover.echo,
         })
         .collect();
     let owed = OwedPrompt {
         steers,
-        ..OwedPrompt::new(first.request, first.identity)
+        ..OwedPrompt::new(first.request, first.identity, first.echo)
     };
     if input
         .upgrade()
         .is_some_and(|input| input.send(first.input).is_ok())
     {
+        outbound.turn_started(sid, &owed.request, &owed.identity.id);
         return Some(owed);
     }
     owed.abandon(outbound, steering, TurnEnd::Failed(session_ended()));
@@ -288,6 +322,7 @@ impl CancelSignal {
 
 #[cfg(test)]
 mod tests {
+    use agent_client_protocol_schema::v1::ErrorCode;
     use test_case::test_case;
 
     use super::*;
@@ -301,11 +336,29 @@ mod tests {
         let Value::Object(meta) = meta else {
             panic!("meta is an object");
         };
-        let directive = PromptDirective::of(Some(&meta));
+        let directive = PromptDirective::of(Some(&meta)).unwrap();
         assert_eq!(directive.steer, steer);
         match id {
             Some(id) => assert_eq!(directive.identity.id, id),
             None => assert!(directive.identity.id.parse::<CaudraId>().is_ok()),
+        }
+    }
+
+    #[test_case(MAX_PROMPT_ID_BYTES, true ; "at_the_limit")]
+    #[test_case(MAX_PROMPT_ID_BYTES + 1, false ; "over_the_limit")]
+    fn a_prompt_id_longer_than_the_limit_is_refused(bytes: usize, taken: bool) {
+        let meta = Meta::from_iter([(META_PROMPT_ID.to_owned(), Value::from("p".repeat(bytes)))]);
+
+        match PromptDirective::of(Some(&meta)) {
+            Ok(directive) => {
+                assert!(taken, "an over-long id was taken");
+                assert_eq!(directive.identity.id.len(), bytes);
+            }
+            Err(error) => {
+                assert!(!taken, "an id within the limit was refused");
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(error.message.contains(&MAX_PROMPT_ID_BYTES.to_string()));
+            }
         }
     }
 }

@@ -117,6 +117,18 @@ impl History {
         self
     }
 
+    /// Seeds the rewrite generation the session was saved in, which every
+    /// swap of the conversation carries one on.
+    pub fn with_rewrite_generation(mut self, generation: u64) -> Self {
+        self.snapshot.rewrite_generation = generation;
+        self
+    }
+
+    /// The rewrite generation the conversation is in now.
+    pub fn rewrite_generation(&self) -> u64 {
+        self.snapshot.rewrite_generation
+    }
+
     /// Seeds the archive with what earlier sessions' compactions replaced, so
     /// a resumed session reads back past its seams the same as a live one.
     pub fn with_archived(mut self, items: Vec<HistoryItem>) -> Self {
@@ -280,6 +292,7 @@ impl History {
         self.snapshot = HistorySnapshot {
             epoch: next_epoch(),
             messages: Arc::new(items),
+            rewrite_generation: self.snapshot.rewrite_generation + 1,
         };
         self.messages = messages;
         self.publish();

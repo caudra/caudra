@@ -9,12 +9,14 @@ mod permissions;
 mod restart;
 mod sandbox;
 mod sandbox_transfer;
+mod serve;
 mod storage;
 mod subcmd;
 mod tui;
 mod workcell_runtime;
 mod worktree;
 
+use std::any::Any;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -37,7 +39,9 @@ use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
 
-use crate::cli::{AuthAction, Cli, Command, McpAction, WorkcellAuthAction, normalize_tool_name};
+use crate::cli::{
+    AuthAction, Cli, Command, McpAction, ServeAction, WorkcellAuthAction, normalize_tool_name,
+};
 use crate::docs;
 use crate::startup::Startup;
 use crate::update;
@@ -51,6 +55,17 @@ const INIT_LUA_SKIPPED: &str = "init.lua not loaded, because Lua plugins are exp
 const FEATURES_CHANGED: &str =
     "the [experimental] table in the global caudra.toml changed; restart Caudra to apply it";
 const ACCOUNT_ENV: &str = "CAUDRA_ACCOUNT";
+
+/// Guards a command hands back because work they guard may outlive it:
+/// `main` drops them last, after the final telemetry and log flushes.
+#[derive(Default)]
+pub struct HeldToExit(Vec<Box<dyn Any>>);
+
+impl HeldToExit {
+    pub fn hold(&mut self, guard: impl Any) {
+        self.0.push(Box::new(guard));
+    }
+}
 
 /// `CAUDRA_ACCOUNT` first, so a `--account` for the same provider wins. Both
 /// hold for this process only.
@@ -473,6 +488,7 @@ fn require_requested_features(cli: &Cli) -> Result<(), FeatureDisabled> {
             features.require(Feature::RemoteWorkcell)
         }
         Some(Command::Message { .. }) => features.require(Feature::CrossSessionMessaging),
+        Some(Command::Serve { .. }) => features.require(Feature::Serve),
         _ => Ok(()),
     }
 }
@@ -500,7 +516,11 @@ fn report_upgrade_notices(cli: &Cli) {
     }
 }
 
-pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Result<Finish> {
+pub fn dispatch(
+    mut cli: Cli,
+    startup: Result<Startup, ConfigFileError>,
+    held: &mut HeldToExit,
+) -> Result<Finish> {
     caudra_storage::paths::check_namespace_override()?;
     cli.startup = match startup {
         Ok(startup) => startup,
@@ -657,6 +677,16 @@ pub fn dispatch(mut cli: Cli, startup: Result<Startup, ConfigFileError>) -> Resu
         }) => {
             acp::run(model.as_deref(), &cli)?;
         }
+        Some(Command::Serve {
+            action: Some(ServeAction::Pair),
+            ..
+        }) => return serve::pair().map(Finish::Exit),
+        Some(Command::Serve {
+            action: None,
+            port,
+            bind,
+            replace,
+        }) => return serve::run(port, bind, replace, &cli, held).map(Finish::Exit),
         Some(Command::Tools {
             enabled_only,
             json,
@@ -908,6 +938,21 @@ mod tests {
                 .err()
                 .map(|FeatureDisabled(feature)| feature),
             (!allowed).then_some(Feature::Automations)
+        );
+    }
+
+    #[test_case(FeatureFlags::NONE, &["serve"], false; "serve_experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve"], true; "serve_experiment_on")]
+    #[test_case(FeatureFlags::NONE, &["serve", "pair"], false; "pair_experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), &["serve", "pair"], true; "pair_experiment_on")]
+    fn serve_requires_the_experiment(features: FeatureFlags, args: &[&str], allowed: bool) {
+        let mut cli = Cli::parse_from(["caudra"].iter().chain(args));
+        cli.startup.features = features;
+        assert_eq!(
+            require_requested_features(&cli)
+                .err()
+                .map(|FeatureDisabled(feature)| feature),
+            (!allowed).then_some(Feature::Serve)
         );
     }
 

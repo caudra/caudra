@@ -985,6 +985,7 @@ mod tests {
         AgentError, CacheKey, ContentBlock, Message, ProviderEvent, Role, StopReason,
         StreamResponse, TokenUsage,
     };
+    use futures_lite::future;
     use serde_json::json;
     use test_case::test_case;
 
@@ -2793,6 +2794,7 @@ mod tests {
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -3441,6 +3443,40 @@ mod tests {
             );
             assert_eq!(outcome.output, Value::Null);
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
+        });
+    }
+
+    /// A run dropped while the subagent works, as an early call of an
+    /// attempt thrown away is, still tells the parent the subagent ended.
+    #[test]
+    fn a_run_dropped_midway_tells_the_parent_its_subagent_ended() {
+        smol::block_on(async {
+            let (stalls, _unheeded) = CancelToken::new();
+            let mut ctx = ctx_with(AgentMode::Build, ScriptedProvider::cancelling(stalls));
+            let (events_tx, events) = flume::unbounded();
+            ctx.event_tx = EventSender::new(events_tx, 0);
+            let run = run_task(&ctx, request(TaskIdentity::Derive, None));
+            let working = async { while events.recv_async().await.unwrap().subagent.is_none() {} };
+
+            let finished = future::or(async { Some(run.await) }, async {
+                working.await;
+                None
+            })
+            .await;
+            drop(ctx);
+
+            assert!(finished.is_none(), "the subagent never finishes on its own");
+            let ends: Vec<AgentEvent> = events
+                .into_iter()
+                .map(|envelope| envelope.event)
+                .filter(|event| matches!(event, AgentEvent::SubagentFinished { .. }))
+                .collect();
+            assert!(matches!(
+                ends.as_slice(),
+                [AgentEvent::SubagentFinished {
+                    end: SubagentEnd::Cancelled { partial: None }
+                }]
+            ));
         });
     }
 

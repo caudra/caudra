@@ -1282,17 +1282,22 @@ impl<'h> Agent<'h> {
     /// run's trigger fires when it is dropped at the end of the turn, so
     /// sharing it cancels every title that outlives the prompt it names.
     /// [`TITLE_TIMEOUT`](title) is what bounds the request instead.
+    ///
+    /// Nor does the title keep the session's events open: a session that
+    /// stops before its title answers stops without waiting, and keeps no
+    /// generated title.
     fn spawn_title(&self, prompt: String) {
         let provider = Arc::clone(&self.provider);
         let model = Arc::clone(&self.model);
         let timeouts = self.timeouts;
         let model_policy = Arc::clone(&self.model_policy);
         let cancel = CancelToken::none();
-        let event_tx = self.event_tx.clone();
+        let events = self.event_tx.downgrade();
         smol::spawn(async move {
             if let Ok((resolved, outcome)) =
                 title::for_prompt(&provider, &model, timeouts, &model_policy, &prompt, &cancel)
                     .await
+                && let Some(event_tx) = events.upgrade()
             {
                 event_tx.try_send(AgentEvent::SessionTitle {
                     title: outcome.title,
@@ -1410,7 +1415,7 @@ impl<'h> Agent<'h> {
             } else {
                 Message::user_with_images(input.message, input.images)
             };
-            let group_id = CaudraId::generate();
+            let group_id = input.message_id.unwrap_or_else(CaudraId::generate);
             self.history.push_in(message, group_id);
             if self.is_main_session() {
                 let _ = self
@@ -4816,7 +4821,6 @@ impl<'h> Agent<'h> {
         self.code.forget_references();
         self.recent_calls =
             RecentCalls::with_threshold(steering::lock(&self.steering).repeat_threshold());
-        self.event_tx.send(AgentEvent::CompactionDone)?;
         self.push_injected(Message::synthetic(compaction::continue_message(
             &self.config,
         )));
@@ -7404,7 +7408,9 @@ mod tests {
             );
             assert!(!events.try_iter().any(|envelope| matches!(
                 envelope.event,
-                AgentEvent::Compacting | AgentEvent::CompactionDone | AgentEvent::Injected { .. }
+                AgentEvent::Compacting
+                    | AgentEvent::CompactionDone { .. }
+                    | AgentEvent::Injected { .. }
             )));
         });
     }
@@ -7641,7 +7647,7 @@ mod tests {
                 assert_eq!(agent.system, old_system);
                 assert!(!events.iter().any(|event| matches!(
                     event,
-                    AgentEvent::CompactionDone
+                    AgentEvent::CompactionDone { .. }
                         | AgentEvent::TurnComplete(_)
                         | AgentEvent::Injected { .. }
                 )));
@@ -7658,9 +7664,9 @@ mod tests {
                 let injected = events.iter().position(|event| matches!(event, AgentEvent::Injected { text, .. } if text == REFRESHED_ENVIRONMENT)).unwrap();
                 let done = events
                     .iter()
-                    .position(|event| matches!(event, AgentEvent::CompactionDone))
+                    .position(|event| matches!(event, AgentEvent::CompactionDone { rewrite_generation } if *rewrite_generation == agent.history.rewrite_generation()))
                     .unwrap();
-                assert!(injected < done);
+                assert!(done < injected);
                 assert!(
                     agent
                         .standing_reminders(agent.history.as_slice())
@@ -7721,7 +7727,7 @@ mod tests {
             )));
             assert!(!events.iter().any(|event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
                     | AgentEvent::TurnComplete(_)
                     | AgentEvent::Injected { .. }
             )));
@@ -8596,6 +8602,7 @@ mod tests {
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -8625,6 +8632,33 @@ mod tests {
                 })
                 .count()
         })
+    }
+
+    #[test_case(false; "immediate")]
+    #[test_case(true; "queued")]
+    fn session_activity_admission_preserves_supplied_message_id(queued: bool) {
+        smol::block_on(async {
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(MockProvider::new(Vec::new()), &mut history);
+            let group_id = CaudraId::generate();
+            let input = AgentInput {
+                message_id: Some(group_id),
+                ..default_input()
+            };
+            agent.push_user_inputs(vec![input], queued).await;
+            drop(agent);
+
+            let admitted: Vec<_> = events
+                .try_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::UserExchangeAdmitted { group_id } => Some(group_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(admitted, [group_id]);
+            assert_eq!(history.active_items().len(), 1);
+            assert_eq!(history.active_items()[0].group_id, group_id);
+        });
     }
 
     #[test_case(false; "completed")]
@@ -11554,7 +11588,10 @@ mod tests {
             );
             let events = drain_events(&events);
             assert_eq!(
-                has_event(&events, |event| matches!(event, AgentEvent::CompactionDone)),
+                has_event(&events, |event| matches!(
+                    event,
+                    AgentEvent::CompactionDone { .. }
+                )),
                 compact
             );
             assert!(!has_event(&events, |event| matches!(
@@ -13674,7 +13711,7 @@ mod tests {
             }
             assert!(has_event(&drain_events(&events), |event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
             )));
         });
     }
@@ -13799,7 +13836,7 @@ mod tests {
             let events = drain_events(&events);
             assert!(has_event(&events, |event| matches!(
                 event,
-                AgentEvent::CompactionDone
+                AgentEvent::CompactionDone { .. }
             )));
             assert_eq!(events.iter().filter(|event| matches!(&event.event, AgentEvent::Injected { text, .. } if text.starts_with(STEERING_CUSTOM))).count(), budget as usize);
         });

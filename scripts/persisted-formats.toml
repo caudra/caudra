@@ -226,6 +226,22 @@ path = "caudra-agent/src/peers.rs"
 const = "PROTOCOL_VERSION"
 kind = "protocol"
 
+[[tracked]]
+name = "follow-protocol"
+path = "caudra-agent/src/follow.rs"
+const = "FOLLOW_PROTOCOL_VERSION"
+kind = "protocol"
+
+[[exempt]]
+path = "caudra-serve/src/take_over.rs"
+const = "PROTOCOL_VERSION"
+reason = "ACP protocol version the server's own client announces, set by the ACP spec"
+
+[[exempt]]
+path = "src/cmd/serve.rs"
+const = "VERSION_MISMATCH"
+reason = "Process exit code"
+
 [[exempt]]
 path = "caudra-config/src/config_version.rs"
 const = "FIRST_VERSION"

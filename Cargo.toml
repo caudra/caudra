@@ -21,6 +21,9 @@ ignored = ["workspace-hack"]
 name = "caudra"
 path = "src/main.rs"
 
+[features]
+web-ui = ["caudra-serve/web-ui"]
+
 [dependencies]
 async-trait = { workspace = true }
 caudra-ui = { workspace = true }
@@ -30,6 +33,7 @@ caudra-acp = { workspace = true }
 caudra-config = { workspace = true }
 caudra-sandbox = { workspace = true }
 caudra-providers = { workspace = true }
+caudra-serve = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 caudra-lua = { workspace = true }
@@ -64,8 +68,10 @@ workspace-hack.workspace = true
 
 [dev-dependencies]
 async-lock = { workspace = true }
+caudra-acp = { workspace = true, features = ["test-support"] }
 caudra-agent = { workspace = true, features = ["test-support"] }
 test-case = { workspace = true }
+wait-timeout = { workspace = true }
 
 [workspace]
 exclude = ["vendor/crossterm", "workcell/crates/output-filter/evals"]
@@ -93,6 +99,7 @@ members = [
   "caudra-proxy",
   "caudra-pstack",
   "caudra-script",
+  "caudra-serve",
   "caudra-skillpack",
   "caudra-storage",
   "caudra-config-macro",
@@ -157,6 +164,7 @@ caudra-providers = { path = "caudra-providers" }
 caudra-proxy = { path = "caudra-proxy" }
 caudra-pstack = { path = "caudra-pstack" }
 caudra-script = { path = "caudra-script", default-features = false }
+caudra-serve = { path = "caudra-serve" }
 caudra-skillpack = { path = "caudra-skillpack" }
 caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
@@ -215,6 +223,7 @@ hmac = { version = "0.13", default-features = false }
 base64 = "0.23"
 url = "2"
 getrandom = "0.4"
+if-addrs = "0.15"
 fastrand = "2"
 test-case = "3"
 ignore = "0.4"
@@ -264,6 +273,8 @@ bitflags = "2"
 async-io = "2"
 event-listener = "5"
 futures-lite = "2"
+piper = "0.2"
+portable-pty = "0.9"
 futures = "0.3"
 isahc = { version = "2.0", default-features = false, features = ["text-decoding", "static-curl", "rustls-tls", "http2"] }
 flate2 = "1"
@@ -272,7 +283,7 @@ indicatif = "0.18"
 libc = "0.2"
 sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
 winapi-util = "0.1.11"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading"] }
 nucleo = "0.5"
 nucleo-matcher = "0.3"
 open = "5"
@@ -326,6 +337,7 @@ agent-client-protocol-schema = { version = "1", features = ["unstable_end_turn_t
 async-trait = "0.1"
 tokio = { version = "1.52.3", features = ["fs", "io-util", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = "0.7"
+tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake"] }
 
 wait-timeout = "0.2"
 inventory = "0.3"
@@ -341,6 +353,8 @@ file-format = { version = "0.29.0", default-features = false }
 futures-util = "0.3.32"
 http = "1.4.2"
 httpdate = "1.0.3"
+hyper = { version = "1.12.0", default-features = false }
+hyper-util = { version = "0.1.21", default-features = false }
 lru = "0.19.0"
 monty-pool = "=1.4.0"
 monty-types-registry = { package = "monty-types", version = "=1.4.0" }
@@ -356,6 +370,7 @@ resvg = { version = "=0.49.0", default-features = false }
 roxmltree = "0.21.1"
 rmcp = { version = "=3.7.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 schemars = "1.2.1"
+socket2 = "0.6.5"
 subtle = "2.6.1"
 tree-sitter-cmake = "0.7.5"
 tree-sitter-cuda = "0.21.2"

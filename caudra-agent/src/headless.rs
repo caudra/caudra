@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
@@ -104,7 +104,9 @@ use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::remote_project_context::RemoteProjectContext;
-use crate::restart::{self, InterruptedJob, InterruptedNotice, Interruption, MainState};
+use crate::restart::{
+    self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
+};
 use crate::session_fork::ReachableTasks;
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
@@ -2075,6 +2077,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     fast,
                     prompt: None,
                     resume: false,
+                    message_id: None,
                 }),
                 async {
                     while let Ok(envelope) = agent_rx.recv_async().await {
@@ -2257,8 +2260,9 @@ pub struct InteractiveHandle {
     pub event_rx: Receiver<Envelope>,
     pub run_rx: Receiver<InteractiveRun>,
     pub background: Option<BackgroundTasks>,
-    /// What the previous process left cut off when this session opened.
-    pub interrupted: Option<InterruptedNotice>,
+    /// What the previous process left cut off when this session opened,
+    /// open until a run starts.
+    pub interrupted: HeldNotice,
     pub tool_names: Vec<String>,
     pub input_tx: flume::Sender<AgentInput>,
     /// The prompts no run has taken yet, which a host withdraws to cancel them
@@ -2284,6 +2288,9 @@ pub struct InteractiveHandle {
     /// Where the session's database lives, for the host's own reads of it.
     pub state_dir: StateDir,
     pub permissions: Arc<PermissionManager>,
+    /// The last run storage holds, for a host that streams a run to some
+    /// clients and replays it from storage to others.
+    pub saved_run: SavedRun,
     /// The session's workflow runtime, when `workflow_mode` asked for one.
     pub workflow: Option<WorkflowHandle>,
     /// The session's goal, the one every run of it pursues.
@@ -2312,10 +2319,63 @@ pub struct InteractiveRun {
     pub run_id: u64,
     pub started: Instant,
     pub automatic: bool,
+    /// Whether the run closed what the session opened on cut off.
+    pub closes_interruption: bool,
     pub task_event_ids: Vec<String>,
     pub workflow_events: Vec<WorkflowEventOrigin>,
     /// The automation deliveries the run starts with.
     pub automation_events: Vec<AutomationEventOrigin>,
+}
+
+/// The last run the session's storage holds. A run is stored while this is
+/// locked, so a host that reads storage under the lock knows which runs that
+/// read holds.
+#[derive(Clone, Default)]
+pub struct SavedRun(Arc<Saved>);
+
+#[derive(Default)]
+struct Saved {
+    run: StdMutex<Option<u64>>,
+    revision: AtomicU64,
+    on_saved: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+impl SavedRun {
+    pub fn lock(&self) -> MutexGuard<'_, Option<u64>> {
+        self.0.run.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Equal fences before and after a storage read mean no run was stored
+    /// during it, without holding the lock across that read.
+    pub fn snapshot(&self) -> (u64, Option<u64>) {
+        let run = self.lock();
+        (self.0.revision.load(Ordering::Relaxed), *run)
+    }
+
+    /// Output delivery must not wait for a database writer under its own lock.
+    pub fn try_saved(&self) -> Option<Option<u64>> {
+        self.0.run.try_lock().ok().map(|run| *run)
+    }
+
+    /// Calls `saved` each time storage took a run, after the lock is
+    /// released. Only the first call sets it.
+    pub fn on_saved(&self, saved: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.on_saved.set(Box::new(saved));
+    }
+
+    /// Runs `store`, which stores run `run_id`, under the lock.
+    pub fn record<E>(&self, run_id: u64, store: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        {
+            let mut saved = self.lock();
+            self.0.revision.fetch_add(1, Ordering::Relaxed);
+            store()?;
+            *saved = Some(run_id);
+        }
+        if let Some(on_saved) = self.0.on_saved.get() {
+            on_saved();
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -2646,6 +2706,7 @@ fn automatic_input(
         preamble,
         prompt: None,
         resume: false,
+        message_id: None,
     }
 }
 
@@ -3256,7 +3317,7 @@ impl InteractiveHandle {
             event_rx: flume::unbounded().1,
             run_rx: flume::unbounded().1,
             background: None,
-            interrupted: None,
+            interrupted: HeldNotice::default(),
             tool_names: Vec::new(),
             input_tx: flume::unbounded().0,
             pending_inputs: PendingInputs::default(),
@@ -3272,6 +3333,7 @@ impl InteractiveHandle {
             session_lease,
             state_dir,
             permissions,
+            saved_run: SavedRun::default(),
             workflow: None,
             goal: GoalHandle::default(),
             automations: None,
@@ -3768,7 +3830,8 @@ async fn spawn_prepared_session(
     let dangling = restart::close_interrupted_items(&mut items, &restored);
     let mut history = History::restored(items)
         .map_err(|error| InteractiveStartError(format!("Failed to restore history: {error}")))?
-        .with_todos(store.todos());
+        .with_todos(store.todos())
+        .with_rewrite_generation(store.session.meta.rewrite_generation);
     let interruption = Interruption::new(
         restored,
         dangling,
@@ -4151,9 +4214,9 @@ async fn spawn_prepared_session(
                 events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
             });
             let (held, notice) = start_interrupted(&interruption, &params.config, restarter);
-            (held, Some(notice))
+            (held, HeldNotice::new(notice))
         }
-        None => (None, None),
+        None => (None, HeldNotice::default()),
     };
     let subagent_cancels = Arc::clone(&base.subagent_cancels);
     let learner = (params.config.continual_learning
@@ -4188,6 +4251,7 @@ async fn spawn_prepared_session(
         })
     });
 
+    let saved_run = SavedRun::default();
     let autopilot_check = autopilot.clone().map(|autopilot| AutopilotCheck {
         autopilot,
         permissions: Arc::clone(&permissions),
@@ -4204,6 +4268,7 @@ async fn spawn_prepared_session(
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
         let permissions = Arc::clone(&permissions);
+        let saved_run = saved_run.clone();
         let workflow = workflow.clone();
         let background = background.clone();
         let live_model = Arc::clone(&live_model);
@@ -4213,6 +4278,7 @@ async fn spawn_prepared_session(
         let autopilot = autopilot.clone();
         let autopilot_events = autopilot_events.clone();
         let pending_inputs = pending_inputs.clone();
+        let run_notice = interrupted.clone();
         async move {
             let _pending_inputs = ClosePendingInputs(pending_inputs);
             let event_forwarder = smol::spawn({
@@ -4561,6 +4627,7 @@ async fn spawn_prepared_session(
                         continue;
                     }
                     NextInput::Compact => {
+                        let compaction_run = run_id;
                         let event_tx = EventSender::new(agent_tx.clone(), run_id);
                         run_id += 1;
                         if let Some(mut selected) = model_rx
@@ -4716,8 +4783,9 @@ async fn spawn_prepared_session(
                             }
                         };
                         if let Some(store) = &mut *store.lock().await
-                            && let Err(error) =
+                            && let Err(error) = saved_run.record(compaction_run, || {
                                 store.record_turn(&history, model.spec(), &permissions)
+                            })
                         {
                             let _ = event_tx.send(AgentEvent::Error {
                                 message: format!("{PERSIST_FAILED}: {error}"),
@@ -4996,6 +5064,7 @@ async fn spawn_prepared_session(
                         .splice(0..0, delivery.messages.iter().cloned());
                 }
                 input.preamble.extend(workflow_delivery.iter().cloned());
+                let closes_interruption = run_notice.close();
                 let resumed = held_resume.take().is_some_and(|held| {
                     input.preamble.insert(0, held.nudge);
                     input.resume |= held.resume;
@@ -5009,6 +5078,7 @@ async fn spawn_prepared_session(
                         run_id,
                         started,
                         automatic,
+                        closes_interruption,
                         task_event_ids: input
                             .preamble
                             .iter()
@@ -5457,7 +5527,9 @@ async fn spawn_prepared_session(
                             .as_ref()
                             .is_some_and(BackgroundTasks::interrupting),
                     );
-                    if let Err(error) = store.record_turn(&history, model.spec(), &permissions) {
+                    if let Err(error) = saved_run.record(run_id, || {
+                        store.record_turn(&history, model.spec(), &permissions)
+                    }) {
                         let _ = EventSender::new(raw_tx.clone(), run_id).send(AgentEvent::Error {
                             message: format!("{PERSIST_FAILED}: {error}"),
                         });
@@ -5559,6 +5631,7 @@ async fn spawn_prepared_session(
         session_lease,
         state_dir,
         permissions,
+        saved_run,
         workflow,
         goal,
         automations: automations.map(|automations| automations.handle.clone()),
@@ -5789,6 +5862,7 @@ mod tests {
     use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
     use caudra_workspace::PlanRef;
+    use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -7283,6 +7357,13 @@ complete(#{ report: first.output });
     const AGENT_NEVER_STARTED: &str = "the workflow agent never reached the provider";
     const REPORTED_ONCE: &str = "a completion is reported in one prompt only";
     const UPDATED_MODEL_ID: &str = "updated-chat-model";
+    const TITLE_STILL_ASKED: &str =
+        "the session must stop while its title request is still unanswered";
+    const TITLE_TEST_DEADLINE: Duration = Duration::from_secs(30);
+    const TURN_NEVER_ENDED: &str = "the turn never ended";
+    const TITLE_NEVER_ASKED: &str = "the title was never asked for";
+    const TITLE_NEVER_ARRIVED: &str = "the title never arrived";
+    const SESSION_NEVER_STOPPED: &str = "the session never stopped";
 
     /// Answers every request with `ANSWER`, or parks forever once built to
     /// hang. Each request's messages are kept, and `started` fires per
@@ -7294,6 +7375,9 @@ complete(#{ report: first.output });
         requests: std::sync::Mutex<Vec<Vec<Message>>>,
         models: std::sync::Mutex<Vec<String>>,
         systems: std::sync::Mutex<Vec<String>>,
+        /// Taken by the first title request, which sends on it once and then
+        /// never answers, so the sender lives exactly as long as the request.
+        title_hold: StdMutex<Option<flume::Sender<()>>>,
     }
 
     impl ScriptedProvider {
@@ -7339,6 +7423,13 @@ complete(#{ report: first.output });
             _: Option<&'a CacheKey>,
         ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
             Box::pin(async move {
+                let title_hold = (system == crate::prompt::TITLE_SYSTEM)
+                    .then(|| self.title_hold.lock().unwrap().take())
+                    .flatten();
+                if let Some(hold) = title_hold {
+                    let _ = hold.send_async(()).await;
+                    futures_lite::future::pending::<()>().await;
+                }
                 self.requests.lock().unwrap().push(messages.to_vec());
                 self.models.lock().unwrap().push(model.id.clone());
                 self.systems.lock().unwrap().push(system.to_owned());
@@ -7385,6 +7476,7 @@ complete(#{ report: first.output });
         /// working directory.
         host_cwd: Option<PathBuf>,
         registry: Arc<ToolRegistry>,
+        titles: bool,
     }
 
     impl WorkflowSession {
@@ -7409,12 +7501,14 @@ complete(#{ report: first.output });
                     requests: std::sync::Mutex::new(Vec::new()),
                     models: std::sync::Mutex::new(Vec::new()),
                     systems: std::sync::Mutex::new(Vec::new()),
+                    title_hold: StdMutex::new(None),
                 }),
                 started,
                 features: FeatureFlags::all(),
                 local_documents: None,
                 host_cwd: None,
                 registry: Arc::new(ToolRegistry::default()),
+                titles: false,
                 _temp: temp,
             }
         }
@@ -7486,7 +7580,7 @@ complete(#{ report: first.output });
             let params = InteractiveParams {
                 model: Model::from_spec(MODEL_SPEC).unwrap(),
                 config: AgentConfig {
-                    generate_titles: false,
+                    generate_titles: self.titles,
                     summarize_memory: false,
                     compaction_requirements: false,
                     features: self.features,
@@ -7545,6 +7639,16 @@ complete(#{ report: first.output });
             .await
             .unwrap()
         }
+    }
+
+    /// Settles `waited`, failing the test as soon as it takes longer than
+    /// [`TITLE_TEST_DEADLINE`] rather than hanging until the runner's limit.
+    async fn within<T>(failure: &str, waited: impl Future<Output = T>) -> T {
+        let deadline = async {
+            Timer::after(TITLE_TEST_DEADLINE).await;
+            panic!("{failure} within {TITLE_TEST_DEADLINE:?}");
+        };
+        futures_lite::future::or(waited, deadline).await
     }
 
     async fn shutdown_interactive(handle: InteractiveHandle) {
@@ -7793,6 +7897,55 @@ complete(#{ report: first.output });
             let handle = session.spawn_session(false, None, enabled).await;
             assert_eq!(handle.background.is_some(), enabled);
             shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
+    fn a_session_stops_without_waiting_for_its_title() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                titles: true,
+                ..WorkflowSession::new(false)
+            };
+            let (hold, held) = flume::bounded(0);
+            *session.provider.title_hold.lock().unwrap() = Some(hold);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            within(TITLE_NEVER_ASKED, held.recv_async()).await.unwrap();
+
+            within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
+
+            assert!(!held.is_disconnected(), "{TITLE_STILL_ASKED}");
+        });
+    }
+
+    #[test]
+    fn a_title_answered_before_the_session_stops_is_stored() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                titles: true,
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            let titled = within(TITLE_NEVER_ARRIVED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::SessionTitle {
+                        title: Some(title), ..
+                    } = envelope.event
+                    {
+                        break title;
+                    }
+                }
+            })
+            .await;
+
+            within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
+
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.title, titled);
         });
     }
 
@@ -8772,6 +8925,7 @@ complete(#{ report: first.output });
             fast: false,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 

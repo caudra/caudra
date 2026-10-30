@@ -1525,6 +1525,7 @@ mod background_runtime {
         let handles = AgentHandles::spawn(
             &slot,
             Vec::new(),
+            0,
             Vec::new(),
             None,
             AgentConfig {
@@ -7577,7 +7578,7 @@ fn a_typed_hidden_command_names_the_switch_instead_of_prompting() {
     assert!(app.state.session.messages().is_empty());
 }
 
-fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
+pub(crate) fn remote_binding(sandbox: bool) -> StoredWorkspaceBinding {
     let workspace = remote_workspace_session();
     let binding = StoredWorkspaceBinding::new_with_cursor(
         workspace.binding().clone(),
@@ -9130,6 +9131,44 @@ fn an_mcp_prompt_wins_over_a_builtin_command_of_the_same_name() {
     assert!(sent_input(&actions).prompt.is_some());
 }
 
+#[test]
+fn queued_events_keep_their_generation_after_the_compaction_is_saved() {
+    const COMPACTED: u64 = 1;
+    let (_temp, _, _, mut app) = tempdir_app();
+    let (tx, rx) = flume::unbounded();
+    let sender = EventSender::new(tx, app.run_id);
+    sender
+        .send(AgentEvent::TextDelta {
+            text: KEPT_REPLY.into(),
+        })
+        .unwrap();
+    sender
+        .send(AgentEvent::CompactionDone {
+            rewrite_generation: COMPACTED,
+        })
+        .unwrap();
+    sender
+        .send(AgentEvent::TextDelta {
+            text: EARLIER_REPLY.into(),
+        })
+        .unwrap();
+    let snapshot = HistorySnapshot {
+        rewrite_generation: COMPACTED,
+        ..HistorySnapshot::new(crate::history_items(&[Message::user(KEPT_PROMPT.into())]))
+    };
+    app.state
+        .session_mut()
+        .merge_history(&snapshot, snapshot.messages.to_vec());
+    app.shared_history = Some(Arc::new(ArcSwap::from_pointee(snapshot)));
+    app.state.session_mut().save(&app.storage).unwrap();
+
+    let epochs: Vec<_> = rx
+        .try_iter()
+        .map(|event| app.produced_in(&event.event).0)
+        .collect();
+    assert_eq!(epochs, [0, COMPACTED, COMPACTED]);
+}
+
 /// A compaction draws its summary below the turns it keeps, and the history
 /// re-adds those turns below the summary with fresh ids. Turns the summary
 /// replaced keep the sources they had.
@@ -9159,7 +9198,9 @@ fn rows_with_history_stay_bound_across_a_compaction() {
     app.update(agent_msg(AgentEvent::TextDelta {
         text: COMPACTION_SUMMARY.into(),
     }));
-    app.update(agent_msg(AgentEvent::CompactionDone));
+    app.update(agent_msg(AgentEvent::CompactionDone {
+        rewrite_generation: 1,
+    }));
     let mut compacted = crate::history_items(&[
         Message::synthetic(caudra_agent::COMPACTION_ANCHOR.into()),
         Message {
@@ -21142,6 +21183,7 @@ fn advance_main_history(app: &mut App, new_epoch: bool) {
         HistorySnapshot {
             epoch: current.epoch,
             messages: Arc::new(messages),
+            rewrite_generation: current.rewrite_generation,
         }
     };
     history.store(Arc::new(next));

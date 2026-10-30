@@ -28,6 +28,7 @@ POLICY = Path(__file__).with_name("attribution-policy.json")
 EXCLUDED_DIRS = {".git", "target", "__pycache__", ".venv", "node_modules"}
 WORKSPACE_BUILD_ENTRIES = {".git", ".cargo", ".cargo-ok", "target"}
 BINARY_DISTRIBUTION = "binary-artifact"
+WEB_UI_FEATURE = "web-ui"
 COMPACT_LABEL = "CAUDRA-ATTRIBUTION compact-v2"
 EVIDENCE_ARCHIVE = "attribution.tar.gz"
 RUST_RUNTIME_REPORT = "COPYRIGHT-library.html"
@@ -351,12 +352,14 @@ def rust_environment(repository):
     return environment
 
 
-def load_graph(manifest, package, target, worker=False):
+def load_graph(manifest, package, target, worker=False, features=()):
     manifest = manifest.resolve()
     environment = rust_environment(ROOT)
     common = ["--locked", "--offline", "--manifest-path", str(manifest)]
     if worker:
         common += ["--no-default-features"]
+    if features:
+        common += ["--features", ",".join(features)]
     metadata = json.loads(
         subprocess.check_output(
             [
@@ -440,6 +443,149 @@ def load_graph(manifest, package, target, worker=False):
     metadata["artifact_root"] = roots[0]
     metadata["manifest_path"] = str(manifest)
     return metadata
+
+
+def npm_package(directory):
+    manifest = json.loads(regular_file(directory / "package.json"))
+    return {
+        "name": manifest["name"],
+        "version": manifest["version"],
+        "license": manifest.get("license")
+        if isinstance(manifest.get("license"), str)
+        else None,
+        "dependencies": sorted(
+            {
+                **manifest.get("dependencies", {}),
+                **manifest.get("optionalDependencies", {}),
+            }
+        ),
+        "optional": set(manifest.get("optionalDependencies", {})),
+        "root": directory,
+    }
+
+
+def resolve_npm(name, dependent, web_root):
+    for ancestor in [dependent, *dependent.parents]:
+        candidate = ancestor / "node_modules" / safe_relative(name)
+        if (candidate / "package.json").is_file():
+            return candidate
+        if ancestor == web_root:
+            return None
+    return None
+
+
+def load_web_graph(repository, policy):
+    """The npm packages whose code or styles the embedded web UI carries.
+
+    That is the closure of package.json dependencies, which the bundle
+    imports, plus the reviewed build tools that put their own code or CSS into
+    it. Peer dependencies are the importer's to declare, so they are skipped.
+    """
+    review = policy.get("web_ui")
+    if review is None:
+        raise AttributionError("Unreviewed web UI: attribution policy has no web_ui")
+    web_root = confined_file(repository, review["root"] + "/package.json").parent
+    if not (web_root / "node_modules").is_dir():
+        raise AttributionError(
+            f"Missing {review['root']}/node_modules: run make web before attribution"
+        )
+    lockfile = regular_file(web_root / "bun.lock").decode()
+    root = npm_package(web_root)
+    pending = [(name, web_root, False) for name in root["dependencies"]]
+    pending += [(name, web_root, False) for name in sorted(review["bundled_tools"])]
+    packages = {}
+    while pending:
+        name, dependent, optional = pending.pop()
+        directory = resolve_npm(name, dependent, web_root)
+        if directory is None:
+            if optional:
+                continue
+            raise AttributionError(f"Uninstalled npm dependency: {name}")
+        if directory in packages:
+            continue
+        package = npm_package(directory)
+        if f'"{package["name"]}@{package["version"]}"' not in lockfile:
+            raise AttributionError(
+                f"npm package absent from bun.lock: {package['name']}@{package['version']}"
+            )
+        packages[directory] = package
+        if name not in review["bundled_tools"]:
+            pending += [
+                (dependency, directory, dependency in package["optional"])
+                for dependency in package["dependencies"]
+            ]
+    return {
+        "name": root["name"],
+        "version": root["version"],
+        "lockfile": web_root / "bun.lock",
+        "packages": sorted(
+            packages.values(), key=lambda p: (p["name"], p["version"], str(p["root"]))
+        ),
+    }
+
+
+def include_web_ui(output, repository, web, manifest, policy):
+    lock = emit_file(output, "graphs/web-ui/bun.lock", regular_file(web["lockfile"]))
+    manifest["files"].append(lock)
+    graph = {
+        "name": "web-ui",
+        "package": web["name"],
+        "version": web["version"],
+        "default_features": False,
+        "lockfile": lock["path"],
+        "packages": [],
+        "binary_scope_exclusions": [],
+    }
+    manifest["graphs"].append(graph)
+    errors = []
+    for package in web["packages"]:
+        source = "npm:" + package["name"]
+        key = f"{package['name'].replace('/', '+')}-{package['version']}-{digest(source.encode())[:12]}"
+        safe_relative(key)
+        graph["packages"].append(key)
+        if any(p["id"] == key for p in manifest["packages"]):
+            continue
+        try:
+            found = [
+                (path, path.relative_to(package["root"]).as_posix())
+                for path in license_files(package["root"], owned=True)
+            ]
+            supplement = policy.get("packages", {}).get(
+                package["name"] + "@" + package["version"], {}
+            )
+            for entry in supplement.get("files", []):
+                path = confined_file(repository, entry["path"])
+                if digest(regular_file(path)) != entry["sha256"]:
+                    raise AttributionError(f"Supplement hash mismatch: {path}")
+                found.append((path, "supplements/" + entry["path"]))
+            if not found:
+                raise AttributionError("Missing license texts")
+            text = "\n".join(
+                notice_bytes(path).decode("utf-8", errors="replace")
+                for path, _ in found
+            )
+            record = {
+                "id": key,
+                "name": package["name"],
+                "version": package["version"],
+                "source": source,
+                "declared_license": package["license"],
+                "checksum": None,
+                "reviewed_expression": package["license"],
+                "selected_license": choose_license(package["license"], text),
+                "native_selected_licenses": {},
+                "notices": [],
+            }
+            for path, relative in found:
+                saved = emit_file(
+                    output, f"packages/{key}/{relative}", notice_bytes(path)
+                )
+                record["notices"].append(saved["path"])
+                manifest["files"].append(saved)
+            manifest["packages"].append(record)
+        except AttributionError as error:
+            errors.append(f"web-ui: {package['name']}@{package['version']}: {error}")
+    return errors
 
 
 def package_checksum(package, locked):
@@ -1000,7 +1146,13 @@ def include_rust_runtime(output, repository, graphs, policy):
 
 
 def write_bundle(
-    output, repository, graphs, target, policy, distribution=BINARY_DISTRIBUTION
+    output,
+    repository,
+    graphs,
+    target,
+    policy,
+    distribution=BINARY_DISTRIBUTION,
+    web=None,
 ):
     policy_file = emit_file(
         output,
@@ -1191,6 +1343,8 @@ def write_bundle(
                 errors.append(
                     f"{label}: {package['name']}@{package['version']}: {error}"
                 )
+    if web is not None:
+        errors += include_web_ui(output, repository, web, manifest, policy)
     if errors:
         raise AttributionError(
             "Unresolved attribution; bundle not published:\n"
@@ -1466,6 +1620,13 @@ def main():
     )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--layout", choices=("compact", "expanded"), default="compact")
+    parser.add_argument(
+        "--features",
+        choices=(WEB_UI_FEATURE,),
+        action="append",
+        default=[],
+        help="Cargo features the artifact was built with",
+    )
     args = parser.parse_args()
     try:
         require_fresh_output(args.output_dir)
@@ -1473,7 +1634,12 @@ def main():
         graphs = [
             (
                 "artifact",
-                load_graph(args.manifest_path.resolve(), args.package, args.target),
+                load_graph(
+                    args.manifest_path.resolve(),
+                    args.package,
+                    args.target,
+                    features=args.features,
+                ),
             ),
             (
                 "worker",
@@ -1491,7 +1657,12 @@ def main():
         ) as temporary:
             staged = Path(temporary) / "licenses"
             staged.mkdir()
-            manifest = write_bundle(staged, ROOT, graphs, args.target, policy)
+            web = (
+                load_web_graph(ROOT, policy)
+                if WEB_UI_FEATURE in args.features
+                else None
+            )
+            manifest = write_bundle(staged, ROOT, graphs, args.target, policy, web=web)
             if args.layout == "compact":
                 compact = Path(temporary) / "compact"
                 write_compact_bundle(compact, staged)

@@ -1,0 +1,311 @@
+import { afterEach, expect, mock, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+
+import { SidebarProvider } from "@/components/ui/sidebar"
+import {
+  PROJECTS_PATH,
+  projectGroup,
+  projectWorktreesPath,
+  worktreeGroup,
+  worktreePath,
+  type Project,
+  type Worktree,
+} from "@/projects/api"
+import { NO_PROJECTS, ProjectTree, removalQuestion } from "@/projects/project-tree"
+import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+const MAIN = "/work/app"
+const LINKED = "/work/app.worktrees/login"
+const NOTES = "/work/notes ü"
+const BRANCH = "feature/login"
+const CREATED = "/work/app.worktrees/signup"
+const NEW_BRANCH = "feature/signup"
+const DIRTY = "worktree feature/login has uncommitted changes: notes.txt. Commit, stash or discard them first"
+const HELD = "worktree feature/login has a session open: \"Fix the login\" (s1). Let the turns finish, or close the sessions, first"
+const STOPPING = "the server is stopping, so no worktree was created or removed. Try again once it has restarted"
+const NOT_A_DIRECTORY = "/nowhere is not a directory: No such file or directory"
+const CONFLICT = 409
+const UNAVAILABLE = 503
+const BAD_REQUEST = 400
+const PROJECT_ROW = '[data-testid="project"]'
+const WORKTREE_ROW = '[data-testid="worktree"]'
+const REFUSAL = '[data-testid="refusal"]'
+
+const worktree = (id: string, root: string, branch: string | null, main: boolean): Worktree => ({
+  id,
+  root,
+  branch,
+  main,
+  sessions: [],
+})
+const APP: Project = {
+  id: "app",
+  root: MAIN,
+  name: "app",
+  worktrees: [worktree("main", MAIN, "main", true), worktree("login", LINKED, BRANCH, false)],
+  sessions: [],
+}
+const NOT_GIT: Project = { id: "notes", root: NOTES, name: "notes ü", worktrees: null, sessions: [] }
+const APP_GROUP = projectGroup(APP)
+const LINKED_GROUP = worktreeGroup(APP.worktrees![1]!)
+const NO_SESSIONS = { sessions: [], nextCursor: null }
+
+declare global {
+  var IS_REACT_ACT_ENVIRONMENT: boolean
+}
+
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+const mounted: Root[] = []
+
+afterEach(() => {
+  for (const root of mounted.splice(0)) {
+    act(() => root.unmount())
+  }
+  document.body.replaceChildren()
+})
+
+interface Asked {
+  path: string
+  method: string
+  body: unknown
+}
+
+type Answer = (asked: Asked) => Response | Promise<Response>
+
+/** A store whose server answers each request with `answer`, and the requests
+ * it was sent, the session lists aside. */
+function projectsStore(answer: Answer) {
+  const asked: Asked[] = []
+  const store = createAppStore({
+    fetch: (async (path: string, init?: RequestInit) => {
+      const request = { path, method: init?.method ?? "GET", body: init?.body ? JSON.parse(String(init.body)) : null }
+      asked.push(request)
+      return answer(request)
+    }) as unknown as typeof globalThis.fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  const newSession = mock(async (_cwd: string) => undefined)
+  const listSessions = mock(async (_cursor?: string) => NO_SESSIONS)
+  store.setState({ listSessions, newSession })
+  return {
+    store,
+    asked,
+    newSession,
+    changes: () => asked.filter((request) => request.method !== "GET"),
+    listed: () => asked.filter((request) => request.path.endsWith("/sessions")).map((request) => request.path),
+  }
+}
+
+/** Lists `projects` and no session under any row, and answers every change
+ * with `change`. */
+function listing(projects: Project[], change: Answer = () => new Response(null, { status: 204 })): Answer {
+  return (asked) => {
+    if (asked.method !== "GET") {
+      return change(asked)
+    }
+    if (asked.path === PROJECTS_PATH) {
+      return Response.json(projects)
+    }
+    return Response.json(asked.path.endsWith("/sessions") ? NO_SESSIONS : [])
+  }
+}
+
+const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
+
+function mount(store: AppStore): HTMLElement {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  act(() =>
+    root.render(
+      <StoreContext.Provider value={store}>
+        <SidebarProvider>
+          <ProjectTree />
+        </SidebarProvider>
+      </StoreContext.Provider>
+    )
+  )
+  return container
+}
+
+function click(container: HTMLElement, selector: string) {
+  const element = container.querySelector(selector)
+  expect(element).toBeInstanceOf(HTMLElement)
+  act(() => (element as HTMLElement).click())
+}
+
+function type(container: HTMLElement, form: string, value: string) {
+  const input = container.querySelector(`${form} input`) as HTMLInputElement
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!
+  act(() => {
+    setValue.call(input, value)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+  act(() => (container.querySelector(form) as HTMLFormElement).requestSubmit())
+}
+
+async function shown(projects: Project[], change?: Answer) {
+  const store = projectsStore(listing(projects, change))
+  await store.store.getState().refreshProjects()
+  const container = mount(store.store)
+  return { ...store, container }
+}
+
+test("a repository lists its linked worktrees under it, and a directory outside git has no worktree section", async () => {
+  const { container } = await shown([APP, NOT_GIT])
+
+  const projects = [...container.querySelectorAll(PROJECT_ROW)].map((row) => row.getAttribute("title"))
+  const worktrees = [...container.querySelectorAll(WORKTREE_ROW)].map((row) => row.textContent)
+  const notGit = container.querySelector(`[data-project-id="${NOT_GIT.id}"]`)!.closest("li")!
+
+  expect(projects).toEqual([MAIN, NOTES])
+  expect(worktrees).toEqual([BRANCH])
+  expect(notGit.querySelector('[data-testid="worktrees"]')).toBeNull()
+  expect(notGit.querySelector('[data-testid="new-worktree"]')).toBeNull()
+})
+
+test("an empty list says there are no projects only once it arrives", async () => {
+  const { store } = projectsStore(listing([]))
+  const container = mount(store)
+  expect(container.textContent).not.toContain(NO_PROJECTS)
+
+  await act(() => store.getState().refreshProjects())
+
+  expect(container.textContent).toContain(NO_PROJECTS)
+})
+
+test("picking a worktree lists the sessions in its directory, and its new chat opens there", async () => {
+  const { store, container, newSession } = await shown([APP])
+
+  click(container, `${WORKTREE_ROW} button[title="${LINKED}"]`)
+  expect(store.getState().group).toEqual(LINKED_GROUP)
+  click(container, `[data-testid="project-new-chat"]`)
+  await settle()
+
+  expect(store.getState().group).toEqual(APP_GROUP)
+  expect(newSession.mock.calls).toEqual([[MAIN]])
+})
+
+test("a project added by path is listed and picked", async () => {
+  const listed: Project[] = []
+  const { store, container, changes } = await shown(listed, () => {
+    listed.push(NOT_GIT)
+    return Response.json(NOT_GIT, { status: 201 })
+  })
+
+  click(container, '[data-testid="add-project"]')
+  type(container, '[data-testid="add-project-form"]', NOTES)
+  await settle()
+
+  expect(changes()).toEqual([{ path: PROJECTS_PATH, method: "POST", body: { path: NOTES } }])
+  expect(store.getState().group).toEqual(projectGroup(NOT_GIT))
+  expect(container.querySelector('[data-testid="add-project-form"]')).toBeNull()
+  expect(container.querySelector(`[data-project-id="${NOT_GIT.id}"]`)).not.toBeNull()
+})
+
+test("a path the server refuses keeps the form open and says why", async () => {
+  const { container } = await shown([], () => new Response(`${NOT_A_DIRECTORY}\n`, { status: BAD_REQUEST }))
+
+  click(container, '[data-testid="add-project"]')
+  type(container, '[data-testid="add-project-form"]', "/nowhere")
+  await settle()
+
+  expect(container.querySelector('[data-testid="add-project-form"]')).not.toBeNull()
+  expect(container.querySelector(REFUSAL)?.textContent).toBe(NOT_A_DIRECTORY)
+})
+
+test("a new worktree is created on its branch, picked, and opens a chat there", async () => {
+  const created = worktree("signup", CREATED, NEW_BRANCH, false)
+  const { store, container, changes, newSession } = await shown([APP], () => Response.json(created, { status: 201 }))
+
+  click(container, '[data-testid="new-worktree"]')
+  type(container, '[data-testid="new-worktree-form"]', ` ${NEW_BRANCH} `)
+  await settle()
+
+  expect(changes()).toEqual([{ path: projectWorktreesPath(APP.id), method: "POST", body: { branch: NEW_BRANCH } }])
+  expect(store.getState().group).toEqual(worktreeGroup(created))
+  expect(newSession.mock.calls).toEqual([[CREATED]])
+})
+
+test("removing a worktree asks first, and Cancel removes nothing", async () => {
+  const { container, changes } = await shown([APP])
+
+  click(container, '[data-testid="remove-worktree"]')
+  expect(container.querySelector('[data-testid="confirm-removal"]')?.textContent).toContain(removalQuestion(APP.worktrees![1]!))
+  click(container, '[data-testid="confirm-removal"] button:last-child')
+
+  expect(container.querySelector('[data-testid="confirm-removal"]')).toBeNull()
+  expect(changes()).toEqual([])
+})
+
+test("removing the picked worktree picks every project again", async () => {
+  const { store, container, changes } = await shown([APP])
+  act(() => store.getState().pickProject(LINKED_GROUP))
+
+  click(container, '[data-testid="remove-worktree"]')
+  click(container, '[data-testid="confirm-remove"]')
+  await settle()
+
+  expect(changes()).toEqual([{ path: worktreePath("login"), method: "DELETE", body: null }])
+  expect(store.getState().group).toBeNull()
+  expect(container.querySelector(REFUSAL)).toBeNull()
+})
+
+test("removing a worktree that is not picked lists the picked project's sessions again", async () => {
+  const { store, container, listed } = await shown([APP])
+  act(() => store.getState().pickProject(APP_GROUP))
+  await settle()
+  const before = listed().length
+
+  click(container, '[data-testid="remove-worktree"]')
+  click(container, '[data-testid="confirm-remove"]')
+  await settle()
+
+  expect(store.getState().group).toEqual(APP_GROUP)
+  expect(listed().slice(before)).toEqual([APP_GROUP.sessions])
+})
+
+test.each([
+  ["dirty files", CONFLICT, DIRTY],
+  ["a held session", CONFLICT, HELD],
+  ["a stopping server", UNAVAILABLE, STOPPING],
+])("a removal refused for %s shows the refusal by name until dismissed", async (_, status, refusal) => {
+  const { store, container } = await shown([APP], () => new Response(`${refusal}\n`, { status }))
+  act(() => store.getState().pickProject(LINKED_GROUP))
+
+  click(container, '[data-testid="remove-worktree"]')
+  click(container, '[data-testid="confirm-remove"]')
+  await settle()
+
+  expect(container.querySelector(`${WORKTREE_ROW} ${REFUSAL}`)?.textContent).toBe(refusal)
+  expect(store.getState().refusals).toEqual({ login: refusal })
+  expect(store.getState().group).toEqual(LINKED_GROUP)
+  click(container, `${REFUSAL} button`)
+  expect(container.querySelector(REFUSAL)).toBeNull()
+})
+
+test.each([
+  ["a list", (answer: (response: Response) => void) => answer(Response.json([NOT_GIT]))],
+  ["a failure", (answer: (response: Response) => void) => answer(new Response("gone\n", { status: UNAVAILABLE }))],
+])("%s asked for before the latest list, answering after it, changes nothing", async (_, answerEarlier) => {
+  const answers: ((response: Response) => void)[] = []
+  const { store } = projectsStore(() => new Promise((resolve) => answers.push(resolve)))
+
+  const earlier = store.getState().refreshProjects()
+  const latest = store.getState().refreshProjects()
+  const [answerFirst, answerLatest] = answers
+  answerLatest!(Response.json([APP]))
+  await latest
+  answerEarlier(answerFirst!)
+  await earlier
+
+  expect(store.getState().projectTree).toEqual([APP])
+  expect(store.getState().projectsError).toBeNull()
+})

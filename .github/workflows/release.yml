@@ -128,6 +128,10 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - uses: ./.github/actions/web-ui
+        with:
+          notices: "true"
+
       - name: Prepare Alpine cache directories
         run: mkdir -p target "$RUNNER_TEMP/alpine-cargo"
 
@@ -166,7 +170,9 @@ jobs:
             -v "$GITHUB_WORKSPACE:/workspace" \
             -v "$RUNNER_TEMP/alpine-cargo:/cargo" \
             -v "$GITHUB_WORKSPACE/target/code-worker/source:/cargo/registry/src" \
+            -v "$CAUDRA_WEB_UI_DIST:/web-ui:ro" \
             -w /workspace \
+            -e CAUDRA_WEB_UI_DIST=/web-ui \
             -e CARGO_HOME=/cargo \
             -e CARGO_TERM_COLOR=always \
             -e CARGO_INCREMENTAL=0 \
@@ -187,9 +193,9 @@ jobs:
               python3 scripts/time-command.py worker-fetch cargo fetch --locked --manifest-path "$(cat target/code-worker/source-manifest-path)"
               export WORKCELL_BUNDLED_MONTY_WORKER="$PWD/target/code-worker/bin/monty"
               export CARGO_PROFILE_RELEASE_STRIP=none
-              python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }} --timings
+              python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }} --timings
               python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
-                --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} \
+                --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
                 --worker-manifest-path "$(cat target/code-worker/source-manifest-path)" \
                 --worker-package monty-runtime --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
               test -s licenses/manifest.json
@@ -205,6 +211,7 @@ jobs:
                 tools --enabled-only --names 2>&1)"
               printf "%s\n" "$smoke_output" | grep -qx code
               ! printf "%s\n" "$smoke_output" | grep -q "The code tool is unavailable"
+              python3 scripts/serve-smoke.py target/${{ matrix.target }}/release/caudra
               '
 
       - name: Restore ownership after Alpine
@@ -323,6 +330,10 @@ jobs:
         with:
           timing: "true"
 
+      - uses: ./.github/actions/web-ui
+        with:
+          notices: "true"
+
       - name: Build
         shell: bash
         run: |
@@ -336,9 +347,9 @@ jobs:
           fi
           export WORKCELL_BUNDLED_MONTY_WORKER="$worker"
           export CARGO_PROFILE_RELEASE_STRIP=none
-          python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }} --timings
+          python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }} --timings
           python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
-            --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} \
+            --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
             --worker-manifest-path "$(cat target/code-worker/source-manifest-path)" \
             --worker-package monty-runtime --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
           test -s licenses/manifest.json
@@ -364,6 +375,7 @@ jobs:
             "$binary" --model openai/gpt-5.1 tools --enabled-only --names 2>&1)"
           printf '%s\n' "$smoke_output" | grep -qx code
           ! printf '%s\n' "$smoke_output" | grep -q 'The code tool is unavailable'
+          python3 scripts/serve-smoke.py "$binary"
 
       - name: Upload build timings
         if: ${{ !cancelled() }}

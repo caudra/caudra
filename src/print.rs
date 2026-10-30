@@ -501,7 +501,7 @@ pub fn run(
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
             | AgentEvent::Compacting
-            | AgentEvent::CompactionDone
+            | AgentEvent::CompactionDone { .. }
             | AgentEvent::MemoryChanged
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::StreamReset

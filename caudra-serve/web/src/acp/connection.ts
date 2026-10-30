@@ -1,0 +1,197 @@
+import {
+  client,
+  PROTOCOL_VERSION,
+  type ClientContext,
+  type CreateElicitationResponse,
+  type ElicitationFormMode,
+  type ElicitationSessionScope,
+  type InitializeResponse,
+  type ListSessionsResponse,
+  type LoadSessionResponse,
+  type NewSessionResponse,
+  type PromptResponse,
+  type RequestPermissionResponse,
+  type SessionNotification,
+  type SetSessionConfigOptionResponse,
+} from "@agentclientprotocol/sdk"
+
+import {
+  closedNotice,
+  isReplaced,
+  noticedSession,
+  resolvedRequest,
+  subagentReport,
+  turnNotice,
+  type ClosedNotice,
+  type SubagentReport,
+  type TurnNotice,
+} from "@/acp/meta"
+import type { AcpSocket } from "@/acp/socket"
+import {
+  CHILD_WORK_METHODS,
+  CLIENT_CAPABILITIES,
+  INTERRUPTION_ENDED,
+  REQUEST_RESOLVED,
+  SESSION_CLOSE,
+  SESSION_CLOSED,
+  SESSION_READ,
+  SESSION_UNFOLLOW,
+  SESSION_UNSHOWN,
+  STEER_DELIVERY,
+  TURN_ENDED,
+  TURN_STARTED,
+} from "@/acp/wire"
+import type { Ask, RequestId } from "@/chat/types"
+
+const CLIENT_NAME = "caudra-web"
+const CLIENT_TITLE = "Caudra web"
+const CLIENT_VERSION = "0"
+
+/** What the agent tells the page, each call one frame in arrival order. */
+export interface AcpEvents {
+  update: (notification: SessionNotification) => void
+  /** Settles with the person's answer. `signal` aborts when the agent
+   * withdraws the question. */
+  ask: (sessionId: string, ask: Ask, signal: AbortSignal) => Promise<AskAnswer>
+  turnStarted: (notice: TurnNotice) => void
+  turnEnded: (notice: TurnNotice) => void
+  resolved: (requestId: RequestId) => void
+  subagent: (report: SubagentReport) => void
+  /** The server closed a session because its worktree was removed. */
+  sessionClosed: (notice: ClosedNotice) => void
+  /** Part of the session's turn could not be routed to the browser. */
+  unshown: (sessionId: string) => void
+  /** A run started, so what a restart cut off no longer describes the
+   * session. */
+  interruptionEnded: (sessionId: string) => void
+}
+
+export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
+
+/** The requests the chat sends over one socket. */
+export interface AcpChannel {
+  initialize: () => Promise<InitializeResponse>
+  newSession: (cwd: string) => Promise<NewSessionResponse>
+  loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
+  /** The server's sessions, newest first, a page at a time; only those in
+   * `cwd` when it is given. */
+  listSessions: (cursor?: string, cwd?: string) => Promise<ListSessionsResponse>
+  /** Replays a stored session without opening it, so one another process
+   * holds still shows, then follows what that process does with it; `cwd`
+   * places a session that recorded no directory. */
+  readSession: (sessionId: string, cwd: string) => Promise<unknown>
+  /** Stops following a session read here. */
+  unfollow: (sessionId: string) => Promise<unknown>
+  prompt: (sessionId: string, promptId: string, text: string, steer: boolean) => Promise<PromptResponse>
+  cancel: (sessionId: string) => Promise<void>
+  /** Closes a session for every client, which lets go of its lease. */
+  closeSession: (sessionId: string) => Promise<unknown>
+  setConfigOption: (
+    sessionId: string,
+    configId: string,
+    value: string
+  ) => Promise<SetSessionConfigOptionResponse>
+  /** Settles with the socket's close code once it has closed. */
+  closed: Promise<number>
+  close: () => void
+}
+
+function identity(params: unknown): unknown {
+  return params
+}
+
+export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
+  const app = client({ name: CLIENT_NAME })
+    .onNotification("session/update", ({ params }) => events.update(params))
+    .onRequest("session/request_permission", ({ params, requestId, signal }) =>
+      events.ask(
+        params.sessionId,
+        {
+          kind: "permission",
+          requestId,
+          toolCall: params.toolCall,
+          options: params.options,
+          replaced: isReplaced(params._meta),
+        },
+        signal
+      ) as Promise<RequestPermissionResponse>
+    )
+    .onRequest("elicitation/create", ({ params, requestId, signal }) => {
+      if (params.mode !== "form" || !("sessionId" in params)) {
+        return { action: "cancel" }
+      }
+      const form = params as ElicitationFormMode & ElicitationSessionScope & { message: string }
+      return events.ask(
+        form.sessionId,
+        {
+          kind: "form",
+          requestId,
+          message: form.message,
+          schema: form.requestedSchema,
+          replaced: isReplaced(params._meta),
+        },
+        signal
+      ) as Promise<CreateElicitationResponse>
+    })
+    .onNotification(TURN_STARTED, identity, ({ params }) => {
+      const notice = turnNotice(params)
+      if (notice) events.turnStarted(notice)
+    })
+    .onNotification(TURN_ENDED, identity, ({ params }) => {
+      const notice = turnNotice(params)
+      if (notice) events.turnEnded(notice)
+    })
+    .onNotification(REQUEST_RESOLVED, identity, ({ params }) => {
+      const requestId = resolvedRequest(params)
+      if (requestId !== null) events.resolved(requestId)
+    })
+    .onNotification(SESSION_CLOSED, identity, ({ params }) => {
+      const notice = closedNotice(params)
+      if (notice) events.sessionClosed(notice)
+    })
+    .onNotification(SESSION_UNSHOWN, identity, ({ params }) => {
+      const sessionId = noticedSession(params)
+      if (sessionId !== null) events.unshown(sessionId)
+    })
+    .onNotification(INTERRUPTION_ENDED, identity, ({ params }) => {
+      const sessionId = noticedSession(params)
+      if (sessionId !== null) events.interruptionEnded(sessionId)
+    })
+  for (const method of CHILD_WORK_METHODS) {
+    app.onNotification(method, identity, ({ params }) => {
+      const report = subagentReport(params)
+      if (report) events.subagent(report)
+    })
+  }
+  const connection = app.connect(socket.stream)
+  const agent: ClientContext = connection.agent
+  return {
+    initialize: () =>
+      agent.request("initialize", {
+        protocolVersion: PROTOCOL_VERSION,
+        clientCapabilities: CLIENT_CAPABILITIES,
+        clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
+      }),
+    newSession: (cwd) => agent.request("session/new", { cwd, mcpServers: [] }),
+    loadSession: (sessionId, cwd) =>
+      agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
+    listSessions: (cursor, cwd) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }) }),
+    readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd, follow: true }),
+    unfollow: (sessionId) => agent.request(SESSION_UNFOLLOW, { sessionId }),
+    prompt: (sessionId, promptId, text, steer) =>
+      agent.request("session/prompt", {
+        sessionId,
+        prompt: [{ type: "text", text }],
+        _meta: steer ? { promptId, caudra: { delivery: STEER_DELIVERY } } : { promptId },
+      }),
+    cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),
+    closeSession: (sessionId) => agent.request(SESSION_CLOSE, { sessionId }),
+    setConfigOption: (sessionId, configId, value) =>
+      agent.request("session/set_config_option", { sessionId, configId, value }),
+    closed: socket.closed,
+    close: () => {
+      connection.close()
+      socket.close()
+    },
+  }
+}

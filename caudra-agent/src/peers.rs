@@ -27,6 +27,7 @@ use caudra_storage::messages::{
 };
 use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
 use caudra_storage::{derived_phrase, random_task_id};
+use caudra_terminal_host::status::{PaneState, PaneSubagent};
 use event_listener::Event;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -38,6 +39,13 @@ use history::{HistoryWriter, MessageHistory};
 pub use observe::{
     MessageKey, MessageObserver, ObservedMessage, ObservedSender, SendFailure, SendFailureKind,
     SendOrigin, StoredDelivery, WorkCursor, WorkPause, WorkReported,
+};
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub use release::release_session_in;
+pub use release::{
+    NOT_LISTED, RELEASE_EXPIRED, RELEASE_LIMIT, RELEASE_SAVE_LIMIT, RELEASE_SUPPORTED,
+    RELEASE_TIMED_OUT, RELEASE_UNSAVED_EDITS, RELEASE_UNSUPPORTED, ReleaseFailure, ReleaseRequest,
+    ReleaseStep, ReleaseWhen, TOO_MANY_RELEASES, UNKNOWN_SESSION, release_session,
 };
 use topics::{parse_pattern, parse_topic, pattern_matches, validate_patterns};
 #[cfg(all(test, unix))]
@@ -53,6 +61,7 @@ use work::{Assignments, check_memberships};
 #[cfg_attr(not(unix), allow(dead_code))]
 mod history;
 mod observe;
+mod release;
 pub mod script;
 pub mod topics;
 #[cfg(unix)]
@@ -60,17 +69,25 @@ mod unix;
 mod work;
 
 #[cfg(unix)]
+pub(crate) use unix::check_peer_uid;
+
+#[cfg(unix)]
 const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_BODY_BYTES: usize = 32 * 1024;
 #[cfg(unix)]
 const MAX_FRAME_BYTES: usize = 64 * 1024;
+/// Take-overs a terminal holds until its loop hears them.
+const MAX_RELEASES: usize = 16;
 const MAX_PENDING: usize = 50;
 const MAX_HELD: usize = 50;
 const MAX_SESSION_BYTES: usize = 1024 * 1024;
 const MAX_PROCESS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SESSIONS: usize = 64;
+/// The subagents a session lists, so a full roster fits one frame.
+const MAX_LISTED_SUBAGENTS: usize = 8;
 const MAX_DEDUP: usize = 1024;
-const MAX_LABEL_BYTES: usize = 256;
+/// The longest session title or subagent name a peer lists.
+pub const MAX_LABEL_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_CORRELATION_BYTES: usize = 256;
 const MAX_TARGET_BYTES: usize = 128;
@@ -138,6 +155,8 @@ const REJECTED: &str = "Rejected by the local receiver";
 const HISTORY_HELD: &str =
     "Reading stored peer messages needs the inbound policy accept or auto in this session";
 const NOT_RECORDED: &str = "Not sent, because the message history could not record it";
+pub const MESSAGING_OFF: &str =
+    "Cross-session messaging is off in that Caudra, which only lists what its sessions do";
 #[cfg(unix)]
 const OLDER_RECIPIENT: &str = "The recipient hung up without answering, as an older Caudra refuses a message from an automation";
 pub const STATUS_QUEUED: &str = "queued";
@@ -192,6 +211,54 @@ pub struct PeerInfo {
     /// not advertise groups take none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<String>,
+    /// What the session is doing. Builds before session status never say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<PeerStatus>,
+    /// The session's process runs without messaging, so it takes no message
+    /// and lists only what the session does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub status_only: bool,
+}
+
+/// Cuts `label` to what a peer may list, at a character boundary, so a long
+/// title or subagent name never fails discovery.
+pub fn bound_label(label: &mut String) {
+    label.truncate(label.floor_char_boundary(MAX_LABEL_BYTES));
+}
+
+/// What a session is doing, as the terminal around its pane is told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatus {
+    pub state: PaneState,
+    /// The subagents still running, oldest first, at most
+    /// [`MAX_LISTED_SUBAGENTS`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<PaneSubagent>,
+    /// The subagents still running that are not listed.
+    #[serde(default, skip_serializing_if = "crate::types::is_zero")]
+    pub more: usize,
+}
+
+impl PeerStatus {
+    pub fn new(state: PaneState, mut subagents: Vec<PaneSubagent>) -> Self {
+        let more = subagents.len().saturating_sub(MAX_LISTED_SUBAGENTS);
+        subagents.truncate(MAX_LISTED_SUBAGENTS);
+        for subagent in &mut subagents {
+            bound_label(&mut subagent.name);
+        }
+        Self {
+            state,
+            subagents,
+            more,
+        }
+    }
+
+    /// Lists none of the subagents, only how many run.
+    #[cfg(unix)]
+    fn without_subagents(&mut self) {
+        self.more += self.subagents.len();
+        self.subagents.clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,7 +501,11 @@ pub struct PeerHost(Arc<HostInner>);
 
 struct HostInner {
     incarnation: String,
+    /// Whether this process takes and sends messages, or only lists what its
+    /// sessions do.
+    messaging: bool,
     sessions: Mutex<HashMap<CaudraId, Weak<SessionInner>>>,
+    presences: Mutex<HashMap<CaudraId, Presence>>,
     reserved: Mutex<HashMap<CaudraId, HandleClaim>>,
     bytes: Arc<AtomicUsize>,
     changed: Event,
@@ -442,9 +513,30 @@ struct HostInner {
     endpoint: unix::Endpoint,
     #[cfg(unix)]
     listener: Mutex<Option<smol::Task<()>>>,
+    /// Where what other processes ask this one to let go of goes, once a
+    /// loop said it hears it.
+    releases: Mutex<Option<flume::Sender<ReleaseRequest>>>,
     history: MessageHistory,
     /// Declared after `history`, so the queue closes before the join.
     _writer: HistoryWriter,
+}
+
+/// A session this process lists with what it does, whether or not it takes
+/// messages, until the presence drops.
+pub struct PeerPresence {
+    host: Arc<HostInner>,
+    session: CaudraId,
+    generation: String,
+    /// What was last listed, so reporting it again costs a comparison only.
+    listed: Option<Presence>,
+}
+
+#[derive(Clone)]
+struct Presence {
+    generation: String,
+    name: String,
+    cwd: PathBuf,
+    status: PeerStatus,
 }
 
 #[derive(Clone)]
@@ -1053,6 +1145,15 @@ enum Request {
         version: u32,
         delivery: Box<Delivery>,
     },
+    /// Lets go of `session` as `when` says, answering by `deadline_ms`, the
+    /// wall clock in milliseconds past which the asker no longer waits.
+    Release {
+        version: u32,
+        host: String,
+        session: CaudraId,
+        when: ReleaseWhen,
+        deadline_ms: u64,
+    },
 }
 
 #[cfg(unix)]
@@ -1061,6 +1162,7 @@ enum Request {
 enum Response {
     Peers { version: u32, peers: Vec<PeerInfo> },
     Receipt { receipt: SendReceipt },
+    Released { write_version: Option<i64> },
     Error { reason: String },
 }
 
@@ -1068,6 +1170,53 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether a roster of `peers` fits the one frame a list is answered in.
+#[cfg(unix)]
+fn fits_frame(peers: &[PeerInfo]) -> bool {
+    serde_json::to_vec(&Response::Peers {
+        version: PROTOCOL_VERSION,
+        peers: peers.to_vec(),
+    })
+    .is_ok_and(|frame| frame.len() <= MAX_FRAME_BYTES)
+}
+
+/// Drops the last of the sessions only shown until `peers`, a roster with
+/// those taking messages first, fits a frame. Those taking messages all
+/// stay; when they alone do not fit, discovery is partial.
+#[cfg(unix)]
+fn trim_to_frame(peers: &mut Vec<PeerInfo>) {
+    let messaging = peers.iter().filter(|peer| !peer.status_only).count();
+    let lengths: Vec<usize> = (messaging..=peers.len()).collect();
+    let fitting = lengths.partition_point(|&length| fits_frame(&peers[..length]));
+    if let Some(&length) = fitting.checked_sub(1).and_then(|last| lengths.get(last)) {
+        peers.truncate(length);
+    }
+}
+
+/// Every session the processes of this user list, those that only say what
+/// they do included, for a process that lists without being listed.
+pub async fn list_sessions() -> Result<Vec<PeerInfo>, String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        unix::discover(&unix::Directory::open(unix::runtime_directory()?)?).await
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(UNAVAILABLE.into())
+}
+
+/// [`list_sessions`] for the hosts started in `directory`.
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub async fn list_sessions_in(directory: PathBuf) -> Result<Vec<PeerInfo>, String> {
+    unix::discover(&unix::Directory::open(directory)?).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_bytes() -> Arc<AtomicUsize> {
+    PROCESS_BYTES
+        .get_or_init(|| Arc::new(AtomicUsize::new(0)))
+        .clone()
 }
 
 fn registrations() -> &'static Mutex<HashMap<CaudraId, Weak<SessionInner>>> {
@@ -1472,16 +1621,46 @@ impl PeerHost {
         if !features.enabled(Feature::CrossSessionMessaging) {
             return Ok(None);
         }
+        Self::start_messaging(messaging).map(Some)
+    }
+
+    /// Starts messaging when that experiment is on, and otherwise, with the
+    /// web server experiment on, a host that only lists what this process's
+    /// sessions do, so `caudra serve` can show it. `None` with both off, or
+    /// where no listing host can start; that failure is only logged, since
+    /// nothing the user asked for depends on it.
+    pub fn start_listed(
+        features: FeatureFlags,
+        messaging: &MessagingConfig,
+    ) -> Result<Option<Self>, String> {
+        if features.enabled(Feature::CrossSessionMessaging) {
+            return Self::start_messaging(messaging).map(Some);
+        }
+        if !features.enabled(Feature::Serve) {
+            return Ok(None);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            let listed = unix::runtime_directory().and_then(|directory| {
+                Self::bind(directory, MessageHistory::stopped(), process_bytes(), false)
+            });
+            Ok(listed
+                .inspect_err(|error| warn!(%error, "sessions not listed for other processes"))
+                .ok())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Ok(None)
+    }
+
+    fn start_messaging(messaging: &MessagingConfig) -> Result<Self, String> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             Self::bind(
                 unix::runtime_directory()?,
                 MessageHistory::open_shared(messaging)?,
-                PROCESS_BYTES
-                    .get_or_init(|| Arc::new(AtomicUsize::new(0)))
-                    .clone(),
+                process_bytes(),
+                true,
             )
-            .map(Some)
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
@@ -1495,18 +1674,22 @@ impl PeerHost {
         directory: PathBuf,
         (history, writer): (MessageHistory, HistoryWriter),
         bytes: Arc<AtomicUsize>,
+        messaging: bool,
     ) -> Result<Self, String> {
         let incarnation = token()?;
         let (endpoint, listener) =
             unix::Endpoint::bind(unix::Directory::open(directory)?, &incarnation)?;
         let host = Arc::new(HostInner {
             incarnation,
+            messaging,
             sessions: Mutex::default(),
+            presences: Mutex::default(),
             reserved: Mutex::default(),
             bytes,
             changed: Event::new(),
             endpoint,
             listener: Mutex::new(None),
+            releases: Mutex::default(),
             history,
             _writer: writer,
         });
@@ -1522,7 +1705,36 @@ impl PeerHost {
             &directory.join(TEST_HISTORY_DIRECTORY),
             &MessagingConfig::default(),
         )?;
-        Self::bind(directory, history, bytes)
+        Self::bind(directory, history, bytes, true)
+    }
+
+    /// A host in `directory` that lists its sessions and takes no message,
+    /// as one started while messaging is off does.
+    #[cfg(all(any(test, feature = "test-support"), unix))]
+    pub fn listed_in(directory: PathBuf) -> Result<Self, String> {
+        Self::bind(
+            directory,
+            MessageHistory::stopped(),
+            Arc::new(AtomicUsize::new(0)),
+            false,
+        )
+    }
+
+    /// Whether this host takes and sends messages, rather than only listing
+    /// what its sessions do.
+    pub fn messaging(&self) -> bool {
+        self.0.messaging
+    }
+
+    /// Lists `session` to every process of this user that asks, until the
+    /// presence drops, with what it does once [`PeerPresence::report`] says.
+    pub fn show(&self, session: CaudraId) -> Result<PeerPresence, String> {
+        Ok(PeerPresence {
+            host: Arc::clone(&self.0),
+            session,
+            generation: token()?,
+            listed: None,
+        })
     }
 
     pub fn register(&self, descriptor: PeerDescriptor) -> Result<PeerSession, String> {
@@ -1535,6 +1747,9 @@ impl PeerHost {
         messaging: &MessagingConfig,
         controls: Option<StoredPeerControls>,
     ) -> Result<PeerSession, String> {
+        if !self.0.messaging {
+            return Err(MESSAGING_OFF.into());
+        }
         validate_descriptor(&descriptor)?;
         let floor = messaging
             .project_inbound
@@ -1622,6 +1837,16 @@ impl PeerHost {
         self.0.changed.listen()
     }
 
+    /// What other processes of this user ask this one to let go of: a
+    /// session this host lists, which the asker then takes over. Until a
+    /// loop takes them, which only a terminal does, an asker is told this
+    /// process cannot be asked; a later take replaces the earlier one.
+    pub fn take_releases(&self) -> flume::Receiver<ReleaseRequest> {
+        let (requests, releases) = flume::bounded(MAX_RELEASES);
+        *lock(&self.0.releases) = Some(requests);
+        releases
+    }
+
     /// Claims `handle` for `session` before it registers, so a conflict can stop
     /// startup. The session's [`PeerSession::claim_handle`] takes the claim over.
     pub async fn reserve_handle(&self, session: CaudraId, handle: &str) -> Result<(), String> {
@@ -1641,6 +1866,55 @@ impl PeerHost {
             ),
             None => handle_in_use(handle),
         })
+    }
+}
+
+impl PeerPresence {
+    pub fn session_id(&self) -> CaudraId {
+        self.session
+    }
+
+    /// Lists the session as `name`, cut to what a peer may list, in `cwd`,
+    /// doing `status`. A `cwd` too long to list leaves the session unlisted,
+    /// as a shortened path would name another directory. Reporting what is
+    /// already listed only compares: it allocates nothing and takes no lock.
+    pub fn report(&mut self, name: &str, cwd: &Path, status: PeerStatus) {
+        let name = &name[..name.floor_char_boundary(MAX_LABEL_BYTES)];
+        if self.listed.as_ref().is_some_and(|listed| {
+            listed.status == status && listed.name == name && listed.cwd == cwd
+        }) {
+            return;
+        }
+        let presence = Presence {
+            generation: self.generation.clone(),
+            name: name.to_owned(),
+            cwd: cwd.to_owned(),
+            status,
+        };
+        let mut presences = lock(&self.host.presences);
+        if cwd.as_os_str().len() > MAX_PATH_BYTES {
+            tracing::debug!(session = %self.session, "session not listed: its directory path is past the peer limit");
+            self.withdraw(&mut presences);
+        } else {
+            presences.insert(self.session, presence.clone());
+        }
+        drop(presences);
+        self.listed = Some(presence);
+    }
+
+    fn withdraw(&self, presences: &mut HashMap<CaudraId, Presence>) {
+        if presences
+            .get(&self.session)
+            .is_some_and(|listed| listed.generation == self.generation)
+        {
+            presences.remove(&self.session);
+        }
+    }
+}
+
+impl Drop for PeerPresence {
+    fn drop(&mut self) {
+        self.withdraw(&mut lock(&self.host.presences));
     }
 }
 
@@ -3474,13 +3748,129 @@ impl HostInner {
         Err(UNAVAILABLE.into())
     }
 
+    /// The sessions that take messages; a host without messaging lists its
+    /// sessions only for what they do.
     async fn discover(&self) -> Result<Vec<PeerInfo>, String> {
         #[cfg(unix)]
         {
-            unix::discover(self.endpoint.directory()).await
+            let mut peers = unix::discover(self.endpoint.directory()).await?;
+            peers.retain(|peer| !peer.status_only);
+            Ok(peers)
         }
         #[cfg(not(unix))]
         Err(UNAVAILABLE.into())
+    }
+
+    /// Every session this host lists: those registered for messaging, then
+    /// those only shown, each with what it does where the process said.
+    #[cfg(unix)]
+    fn roster(&self) -> Vec<PeerInfo> {
+        let sessions: Vec<_> = lock(&self.sessions)
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let presences = lock(&self.presences);
+        let mut peers: Vec<PeerInfo> = sessions
+            .iter()
+            .filter_map(|session| {
+                let state = lock(&session.state);
+                state.open.then(|| PeerInfo {
+                    target: session.route.target(),
+                    session_id: session.route.session,
+                    name: state.descriptor.name.clone(),
+                    handle: state.claimed_handle(),
+                    cwd: state.descriptor.cwd.clone(),
+                    busy: state.descriptor.busy,
+                    blocked: state.wakes_suppressed || state.descriptor.blocked,
+                    inbound: state.descriptor.inbound.clone(),
+                    topics: state.topics.clone(),
+                    broadcasts: state.broadcasts,
+                    groups: state.groups.clone(),
+                    status: presences
+                        .get(&session.route.session)
+                        .map(|presence| presence.status.clone()),
+                    status_only: false,
+                })
+            })
+            .collect();
+        let registered: HashSet<CaudraId> = peers.iter().map(|peer| peer.session_id).collect();
+        let mut unregistered: Vec<_> = presences
+            .iter()
+            .filter(|(session, _)| !registered.contains(session))
+            .collect();
+        unregistered.sort_unstable_by_key(|&(&session, _)| session);
+        let shown = unregistered
+            .into_iter()
+            .take(MAX_SESSIONS.saturating_sub(peers.len()))
+            .map(|(&session, presence)| PeerInfo {
+                target: Route {
+                    host: self.incarnation.clone(),
+                    session,
+                    generation: presence.generation.clone(),
+                }
+                .target(),
+                session_id: session,
+                name: presence.name.clone(),
+                handle: None,
+                cwd: presence.cwd.clone(),
+                busy: presence.status.state == PaneState::Working,
+                blocked: presence.status.state.is_blocked(),
+                inbound: InboundPolicy::Refuse,
+                topics: Vec::new(),
+                broadcasts: false,
+                groups: Vec::new(),
+                status: Some(presence.status.clone()),
+                status_only: true,
+            })
+            .collect::<Vec<_>>();
+        peers.extend(shown);
+        peers
+    }
+
+    /// Whether this host lists `session`, for messaging or only for what it
+    /// does.
+    #[cfg(unix)]
+    fn lists(&self, session: CaudraId) -> bool {
+        lock(&self.presences).contains_key(&session)
+            || lock(&self.sessions)
+                .get(&session)
+                .and_then(Weak::upgrade)
+                .is_some_and(|registered| lock(&registered.state).open)
+    }
+
+    /// Hands a take-over of `session` to the loop that hears
+    /// [`PeerHost::take_releases`], and answers as it does, or that it did not
+    /// by the deadline.
+    #[cfg(unix)]
+    async fn release(&self, session: CaudraId, when: ReleaseWhen, deadline_ms: u64) -> Response {
+        let refused = |reason: &str| Response::Error {
+            reason: reason.into(),
+        };
+        let Some(requests) = lock(&self.releases).clone() else {
+            return refused(NOT_LISTED);
+        };
+        if !self.lists(session) {
+            return refused(UNKNOWN_SESSION);
+        }
+        let deadline = release::deadline_at(deadline_ms);
+        let Ok(within) = deadline.duration_since(SystemTime::now()) else {
+            return refused(RELEASE_EXPIRED);
+        };
+        let (request, answer) = ReleaseRequest::new(session, when, deadline);
+        match requests.try_send(request) {
+            Ok(()) => {}
+            Err(flume::TrySendError::Full(_)) => return refused(TOO_MANY_RELEASES),
+            Err(flume::TrySendError::Disconnected(_)) => return refused(NOT_LISTED),
+        }
+        let answer = futures_lite::future::or(async { Some(answer.recv_async().await) }, async {
+            async_io::Timer::after(within).await;
+            None
+        })
+        .await;
+        match release::answered(answer) {
+            Ok(write_version) => Response::Released { write_version },
+            Err(reason) => Response::Error { reason },
+        }
     }
 
     #[cfg(unix)]
@@ -3489,35 +3879,20 @@ impl HostInner {
             Request::List { version, host }
                 if version == PROTOCOL_VERSION && host == self.incarnation =>
             {
-                let sessions: Vec<_> = lock(&self.sessions)
-                    .values()
-                    .filter_map(Weak::upgrade)
-                    .collect();
-                let peers = sessions
-                    .iter()
-                    .filter_map(|session| {
-                        let state = lock(&session.state);
-                        state.open.then(|| PeerInfo {
-                            target: session.route.target(),
-                            session_id: session.route.session,
-                            name: state.descriptor.name.clone(),
-                            handle: state.claimed_handle(),
-                            cwd: state.descriptor.cwd.clone(),
-                            busy: state.descriptor.busy,
-                            blocked: state.wakes_suppressed || state.descriptor.blocked,
-                            inbound: state.descriptor.inbound.clone(),
-                            topics: state.topics.clone(),
-                            broadcasts: state.broadcasts,
-                            groups: state.groups.clone(),
-                        })
-                    })
-                    .collect();
-                let response = Response::Peers {
-                    version: PROTOCOL_VERSION,
-                    peers,
-                };
-                if serde_json::to_vec(&response).is_ok_and(|frame| frame.len() <= MAX_FRAME_BYTES) {
-                    response
+                let mut peers = self.roster();
+                if !fits_frame(&peers) {
+                    for peer in &mut peers {
+                        if let Some(status) = &mut peer.status {
+                            status.without_subagents();
+                        }
+                    }
+                    trim_to_frame(&mut peers);
+                }
+                if fits_frame(&peers) {
+                    Response::Peers {
+                        version: PROTOCOL_VERSION,
+                        peers,
+                    }
                 } else {
                     Response::Error {
                         reason:
@@ -3526,6 +3901,9 @@ impl HostInner {
                     }
                 }
             }
+            Request::Send { .. } if !self.messaging => Response::Error {
+                reason: MESSAGING_OFF.into(),
+            },
             Request::Send { version, delivery } if version == PROTOCOL_VERSION => {
                 let route = match Route::parse(&delivery.target) {
                     Ok(route) => route,
@@ -3575,28 +3953,31 @@ mod tests {
     use caudra_providers::{Message, PeerAudience, PeerMessageOrigin, expand_message};
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
+    use caudra_terminal_host::status::{PaneState, PaneSubagent};
     use futures_lite::future::poll_once;
     use tempfile::{Builder, TempDir, tempfile};
     use test_case::test_case;
 
     use super::history::MessageHistory;
     use super::script::tests::script;
+    use super::unix::MAX_SHOWN_PEERS;
     use super::{
         AMBIGUOUS_HANDLE, AMBIGUOUS_REPLY, ANSWERS_TO, CLAIM_BATCH, CLOSED, DIRECT_PUBLICATION,
         DUPLICATE, DedupEntry, Delivery, FULL, HANDLE_PREFIX, HELD_BLOCKED, HELD_COHORT,
         HELD_POLICY, HISTORY_HELD, HandleClaim, HistoryChannel, INVALID_HANDLE, INVALID_TARGET,
         INVALID_TEXT, Issued, MAX_BODY_BYTES, MAX_DEDUP, MAX_HELD, MAX_HISTORY_PAGE,
-        MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES, MAX_SESSION_BYTES,
-        MESSAGE_WORDS, MessageChannel, MessageIdentity, MessageKey, MessageObserver,
-        NAME_COLLISION, NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED, NameTable, ObservedMessage,
-        ObservedSender, Outgoing, PEER_WORDS, POLICY_FLOOR, PUBLISH_RATE_EXCEEDED, PeerDecision,
-        PeerDecisionResult, PeerDescriptor, PeerHost, PeerInfo, PeerSession, PeerSummary,
-        RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY, REJECTED, RETRY_FULL, RETRY_WINDOW,
-        REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED, STALE_REVIEW, STALE_TARGET,
-        STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD, STATUS_QUEUED, SendFailure,
-        SendFailureKind, SendOrigin, SendReceipt, Sender, StoredDelivery, TEST_HISTORY_DIRECTORY,
-        UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET, UNTIL_RESUMED, WireMode, generated_handles,
-        handle_address, handle_in_use, literal, lock, message_name, token,
+        MAX_LABEL_BYTES, MAX_MESSAGE_NAMES, MAX_NAME_ATTEMPTS, MAX_PEER_NAMES, MAX_PROCESS_BYTES,
+        MAX_SESSION_BYTES, MESSAGE_WORDS, MESSAGING_OFF, MessageChannel, MessageIdentity,
+        MessageKey, MessageObserver, NAME_COLLISION, NOT_HELD, NOT_RECORDED, NOT_SUBSCRIBED,
+        NameTable, ObservedMessage, ObservedSender, Outgoing, PEER_WORDS, POLICY_FLOOR,
+        PUBLISH_RATE_EXCEEDED, PeerDecision, PeerDecisionResult, PeerDescriptor, PeerHost,
+        PeerInfo, PeerSession, PeerStatus, PeerSummary, RATE_EXCEEDED, RATE_WINDOW, REFUSED_POLICY,
+        REJECTED, RETRY_FULL, RETRY_WINDOW, REUSED_REQUEST, RecipientStatus, Route, SEND_BLOCKED,
+        STALE_REVIEW, STALE_TARGET, STATUS_CONSUMED, STATUS_DELIVERED, STATUS_DROPPED, STATUS_HELD,
+        STATUS_QUEUED, SendFailure, SendFailureKind, SendOrigin, SendReceipt, Sender,
+        StoredDelivery, TEST_HISTORY_DIRECTORY, UNKNOWN_HANDLE, UNKNOWN_REPLY, UNKNOWN_TARGET,
+        UNTIL_RESUMED, WireMode, generated_handles, handle_address, handle_in_use, literal, lock,
+        message_name, token,
         topics::{INVALID_PATTERN, INVALID_TOPIC},
         valid_handle, valid_name, wall_ms,
     };
@@ -3646,6 +4027,26 @@ mod tests {
     const MALFORMED_ROUTE: &str = "not-a-route";
     const SCRIPT_LABEL: &str = "nightly-ci";
     const SINGLE_RATE: usize = 1;
+    const SHOWN_TITLE: &str = "Fix the flaky build";
+    const SUBAGENT_ID: &str = "task-1";
+    const SUBAGENT_NAME: &str = "explore";
+    const RENAMED_TITLE: &str = "Fix the build for good";
+    const SUBAGENTS_NOT_LISTED: usize = 3;
+    /// Past the hosts messaging lists, each with enough sessions that they
+    /// all outnumber what discovery shows.
+    const STATUS_ONLY_HOSTS: usize = 40;
+    const SHOWN_PER_HOST: usize = 4;
+    const MESSAGING_HOSTS: usize = 2;
+    /// A working directory long enough that a host's whole roster of them
+    /// outgrows one frame.
+    const LONG_CWD_BYTES: usize = 1024;
+    /// Grows as JSON: quotes and backslashes take two bytes, control
+    /// characters up to six.
+    const ESCAPED_TEXT: &str = "\"say\" \\path\\ \u{1}\u{1f}\t\n";
+    const MULTI_BYTE_TEXT: &str = "終€ü𝄞";
+    const ROSTER_PAST_FRAME: &str = "the listed roster does not fit one frame";
+    const ROSTER_NOT_FULL: &str = "the next session would have fit the frame too";
+    const MOVED_DIRECTORY: &str = "worktree";
 
     pub(super) fn directory() -> TempDir {
         Builder::new()
@@ -4117,6 +4518,15 @@ mod tests {
     fn disabled_start_is_inert() {
         assert!(
             PeerHost::start(FeatureFlags::NONE, &MessagingConfig::default())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn listing_needs_the_serve_or_messaging_experiment() {
+        assert!(
+            PeerHost::start_listed(FeatureFlags::NONE, &MessagingConfig::default())
                 .unwrap()
                 .is_none()
         );
@@ -5182,6 +5592,355 @@ mod tests {
                 registrations.push(host.register(descriptor).unwrap());
             }
             assert_eq!(session.list().await.unwrap_err(), super::unix::PARTIAL);
+        });
+    }
+
+    fn working() -> PeerStatus {
+        PeerStatus::new(
+            PaneState::Working,
+            vec![PaneSubagent {
+                id: SUBAGENT_ID.into(),
+                name: SUBAGENT_NAME.into(),
+                started_at_ms: 0,
+            }],
+        )
+    }
+
+    async fn listed_sessions(directory: &Path) -> Vec<PeerInfo> {
+        super::list_sessions_in(directory.to_owned()).await.unwrap()
+    }
+
+    #[test]
+    fn list_works_without_messaging_flag() {
+        smol::block_on(async {
+            let directory = directory();
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let messaging = host(directory.path());
+            let peer = messaging
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let session = CaudraId::generate();
+            let mut presence = listed.show(session).unwrap();
+            presence.report(SHOWN_TITLE, directory.path(), working());
+
+            let sessions = listed_sessions(directory.path()).await;
+            let shown = sessions
+                .iter()
+                .find(|listed| listed.session_id == session)
+                .unwrap();
+            assert!(shown.status_only);
+            assert!(shown.busy);
+            assert_eq!(shown.name, SHOWN_TITLE);
+            assert_eq!(shown.status, Some(working()));
+            assert!(
+                peer.list()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|listed| listed.session_id != session)
+            );
+
+            drop(presence);
+
+            assert!(
+                listed_sessions(directory.path())
+                    .await
+                    .iter()
+                    .all(|listed| listed.session_id != session)
+            );
+        });
+    }
+
+    /// More terminals that only say what their sessions do than messaging
+    /// lists hosts leave messaging complete, and are listed up to their own
+    /// cap, the first hosts by name kept whole.
+    #[test]
+    fn hosts_that_only_list_status_never_make_messaging_partial() {
+        smol::block_on(async {
+            let directory = directory();
+            let mut listed: Vec<PeerHost> = (0..STATUS_ONLY_HOSTS)
+                .map(|_| PeerHost::listed_in(directory.path().to_owned()).unwrap())
+                .collect();
+            listed.sort_by(|left, right| left.0.incarnation.cmp(&right.0.incarnation));
+            let mut presences = Vec::new();
+            let mut kept = HashSet::new();
+            for (index, host) in listed.iter().enumerate() {
+                for _ in 0..SHOWN_PER_HOST {
+                    let session = CaudraId::generate();
+                    let mut presence = host.show(session).unwrap();
+                    presence.report(SHOWN_TITLE, directory.path(), working());
+                    presences.push(presence);
+                    if index < MAX_SHOWN_PEERS / SHOWN_PER_HOST {
+                        kept.insert(session);
+                    }
+                }
+            }
+            let messaging: Vec<PeerHost> = (0..MESSAGING_HOSTS)
+                .map(|_| host(directory.path()))
+                .collect();
+            let sessions: Vec<PeerSession> = messaging
+                .iter()
+                .map(|host| {
+                    host.register(descriptor(directory.path(), InboundPolicy::Auto))
+                        .unwrap()
+                })
+                .collect();
+
+            let others = sessions[0].list().await.unwrap();
+            let shown: HashSet<CaudraId> = listed_sessions(directory.path())
+                .await
+                .into_iter()
+                .filter(|listed| listed.status_only)
+                .map(|listed| listed.session_id)
+                .collect();
+
+            assert_eq!(
+                others
+                    .iter()
+                    .map(|peer| peer.session_id)
+                    .collect::<Vec<_>>(),
+                [sessions[1].session_id()]
+            );
+            assert_eq!(shown, kept);
+        });
+    }
+
+    #[test]
+    fn send_still_needs_messaging_flag() {
+        smol::block_on(async {
+            let directory = directory();
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            presence.report(SHOWN_TITLE, directory.path(), working());
+            let sender_host = host(directory.path());
+            let sender = sender_host
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let shown = listed_sessions(directory.path())
+                .await
+                .into_iter()
+                .find(|listed| listed.status_only)
+                .unwrap();
+            let mut message = delivery(&sender);
+            message.target = shown.target;
+
+            let receipt =
+                super::unix::deliver(sender_host.0.endpoint.directory(), message, || Ok(())).await;
+
+            assert_eq!(receipt.status, REFUSED);
+            assert_eq!(receipt.reason.as_deref(), Some(MESSAGING_OFF));
+            assert_eq!(
+                listed
+                    .register(descriptor(directory.path(), InboundPolicy::Accept))
+                    .err()
+                    .as_deref(),
+                Some(MESSAGING_OFF)
+            );
+        });
+    }
+
+    #[test]
+    fn a_messaging_session_lists_what_it_does() {
+        smol::block_on(async {
+            let (directory, host, session) = fixture(InboundPolicy::Auto);
+            let mut presence = host.show(session.session_id()).unwrap();
+            presence.report(SHOWN_TITLE, directory.path(), working());
+
+            let sessions = listed_sessions(directory.path()).await;
+
+            assert_eq!(sessions.len(), 1);
+            assert!(!sessions[0].status_only);
+            assert_eq!(sessions[0].status, Some(working()));
+        });
+    }
+
+    #[test]
+    fn an_oversized_roster_lists_sessions_without_their_subagents() {
+        smol::block_on(async {
+            let directory = directory();
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let subagents: Vec<PaneSubagent> = (0..super::MAX_LISTED_SUBAGENTS)
+                .map(|index| PaneSubagent {
+                    id: index.to_string(),
+                    name: "x".repeat(super::MAX_LABEL_BYTES),
+                    started_at_ms: 0,
+                })
+                .collect();
+            let presences: Vec<_> = (0..super::MAX_SESSIONS)
+                .map(|_| {
+                    let mut presence = listed.show(CaudraId::generate()).unwrap();
+                    presence.report(
+                        SHOWN_TITLE,
+                        directory.path(),
+                        PeerStatus::new(PaneState::Working, subagents.clone()),
+                    );
+                    presence
+                })
+                .collect();
+
+            let sessions = listed_sessions(directory.path()).await;
+
+            assert_eq!(sessions.len(), presences.len());
+            assert!(sessions.iter().all(|listed| {
+                listed.status.as_ref().is_some_and(|status| {
+                    status.subagents.is_empty() && status.more == super::MAX_LISTED_SUBAGENTS
+                })
+            }));
+        });
+    }
+
+    /// A terminal whose sessions only say what they do lists, past one
+    /// frame, as many as fit, the first by session, however much their
+    /// text grows as JSON, and hides no messaging host beside it.
+    #[test_case(SHOWN_TITLE, "x"; "ascii")]
+    #[test_case(ESCAPED_TEXT, ESCAPED_TEXT; "escaped")]
+    #[test_case(MULTI_BYTE_TEXT, MULTI_BYTE_TEXT; "multi_byte")]
+    fn a_roster_past_one_frame_lists_what_fits_and_leaves_messaging_complete(
+        title: &str,
+        cwd_unit: &str,
+    ) {
+        smol::block_on(async {
+            let directory = directory();
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let cwd = PathBuf::from(cwd_unit.repeat(LONG_CWD_BYTES / cwd_unit.len()));
+            let mut sessions: Vec<CaudraId> = (0..super::MAX_SESSIONS)
+                .map(|_| CaudraId::generate())
+                .collect();
+            let _presences: Vec<_> = sessions
+                .iter()
+                .rev()
+                .map(|&session| {
+                    let mut presence = listed.show(session).unwrap();
+                    presence.report(title, &cwd, working());
+                    presence
+                })
+                .collect();
+            let messaging = host(directory.path());
+            let sender = messaging
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+            let recipient = messaging
+                .register(descriptor(directory.path(), InboundPolicy::Auto))
+                .unwrap();
+
+            let others = sender.list().await.unwrap();
+            let mut roster: Vec<PeerInfo> = listed_sessions(directory.path())
+                .await
+                .into_iter()
+                .filter(|listed| listed.status_only)
+                .collect();
+            let shown: Vec<CaudraId> = roster.iter().map(|listed| listed.session_id).collect();
+            assert!(!shown.is_empty() && shown.len() < sessions.len());
+            let fits = super::fits_frame(&roster);
+            let next = roster.last().cloned().map(|last| PeerInfo {
+                session_id: sessions[shown.len()],
+                ..last
+            });
+            roster.extend(next);
+
+            assert_eq!(
+                others
+                    .iter()
+                    .map(|peer| peer.session_id)
+                    .collect::<Vec<_>>(),
+                [recipient.session_id()]
+            );
+            assert!(fits, "{ROSTER_PAST_FRAME}");
+            assert!(!super::fits_frame(&roster), "{ROSTER_NOT_FULL}");
+            sessions.truncate(shown.len());
+            assert_eq!(shown, sessions);
+        });
+    }
+
+    #[test]
+    fn a_status_counts_the_subagents_it_does_not_list() {
+        let running = super::MAX_LISTED_SUBAGENTS + SUBAGENTS_NOT_LISTED;
+        let subagents = (0..running)
+            .map(|index| PaneSubagent {
+                id: index.to_string(),
+                name: SUBAGENT_NAME.into(),
+                started_at_ms: 0,
+            })
+            .collect();
+
+        let status = PeerStatus::new(PaneState::Working, subagents);
+
+        assert_eq!(status.subagents.len(), super::MAX_LISTED_SUBAGENTS);
+        assert_eq!(status.more, SUBAGENTS_NOT_LISTED);
+    }
+
+    #[test_case(RENAMED_TITLE, None, working(); "a_rename")]
+    #[test_case(SHOWN_TITLE, Some(MOVED_DIRECTORY), working(); "a_move")]
+    #[test_case(SHOWN_TITLE, None, PeerStatus::new(PaneState::Idle, Vec::new()); "a_new_state")]
+    fn a_presence_lists_each_change(name: &str, moved_to: Option<&str>, status: PeerStatus) {
+        smol::block_on(async {
+            let directory = directory();
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            presence.report(SHOWN_TITLE, directory.path(), working());
+            let cwd = moved_to.map_or_else(
+                || directory.path().to_owned(),
+                |moved| directory.path().join(moved),
+            );
+
+            presence.report(name, &cwd, status.clone());
+
+            let sessions = listed_sessions(directory.path()).await;
+            assert_eq!(sessions[0].name, name);
+            assert_eq!(sessions[0].cwd, cwd);
+            assert_eq!(sessions[0].status, Some(status));
+        });
+    }
+
+    /// A title past what a peer may list is cut at a character boundary, so
+    /// it hides neither its own session nor a messaging host beside it.
+    #[test_case("x", MAX_LABEL_BYTES + 1, MAX_LABEL_BYTES; "ascii")]
+    #[test_case("€", MAX_LABEL_BYTES / 3 + 1, MAX_LABEL_BYTES / 3; "multi_byte")]
+    fn a_long_title_is_listed_cut(unit: &str, repeats: usize, kept: usize) {
+        smol::block_on(async {
+            let (directory, _host, session) = fixture(InboundPolicy::Auto);
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            presence.report(&unit.repeat(repeats), directory.path(), working());
+
+            let sessions = listed_sessions(directory.path()).await;
+
+            assert_eq!(sessions.len(), 2);
+            assert!(
+                sessions
+                    .iter()
+                    .any(|peer| peer.session_id == session.session_id())
+            );
+            let shown = sessions
+                .iter()
+                .find(|peer| peer.session_id == presence.session_id())
+                .unwrap();
+            assert_eq!(shown.name, unit.repeat(kept));
+        });
+    }
+
+    /// A directory path past what a peer may list leaves that session
+    /// unlisted, whether it starts there or moves there, and hides nothing
+    /// beside it.
+    #[test_case(false; "from_the_start")]
+    #[test_case(true; "after_a_move")]
+    fn a_session_in_a_too_long_directory_is_not_listed(listed_first: bool) {
+        smol::block_on(async {
+            let (directory, _host, session) = fixture(InboundPolicy::Auto);
+            let listed = PeerHost::listed_in(directory.path().to_owned()).unwrap();
+            let mut presence = listed.show(CaudraId::generate()).unwrap();
+            if listed_first {
+                presence.report(SHOWN_TITLE, directory.path(), working());
+            }
+            let deep = directory
+                .path()
+                .join(MOVED_DIRECTORY.repeat(super::MAX_PATH_BYTES));
+
+            presence.report(SHOWN_TITLE, &deep, working());
+
+            let sessions = listed_sessions(directory.path()).await;
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].session_id, session.session_id());
         });
     }
 
@@ -6436,6 +7195,7 @@ mod tests {
                 directory.path().to_owned(),
                 MessageHistory::stopped(),
                 Arc::new(AtomicUsize::new(0)),
+                true,
             )
             .unwrap();
             let sender = unrecorded
@@ -7198,6 +7958,7 @@ mod tests {
             directory.path().to_owned(),
             MessageHistory::stopped(),
             Arc::new(AtomicUsize::new(0)),
+            true,
         )
         .unwrap();
         let limited = MessagingConfig {

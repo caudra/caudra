@@ -6,24 +6,30 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 caudra-agent = { workspace = true }
 caudra-config = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-providers = { workspace = true }
 caudra-storage = { workspace = true }
+caudra-terminal-host = { workspace = true }
 caudra-workspace = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 smol = { workspace = true }
 flume = { workspace = true }
 jiff = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 tracing = { workspace = true }
 color-eyre = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
 caudra-agent = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }

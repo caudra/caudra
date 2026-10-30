@@ -13,6 +13,7 @@ use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::iter;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -28,10 +29,10 @@ pub use config_reload::SettingsReloader;
 use fork_tab::ForkLaunch;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use caudra_agent::peers::PeerHost;
+use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
-use peers::PeerRegistration;
+use peers::{PeerRegistration, Release};
 
 use crate::sandbox::{
     LiveOperation, NETWORK_RECOVERY, NetworkGate, SandboxAttachment, SandboxConnector,
@@ -44,6 +45,7 @@ use caudra_agent::code::runner as code_runner;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::decisions::{DecisionFeature, Decisions};
+use caudra_agent::follow;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
@@ -137,6 +139,7 @@ use crate::config_problems::ConfigProblems;
 use crate::inline_image;
 use crate::input::InputReader;
 use crate::loading_screen::{LoadPhase, LoadProgress, LoadingScreen};
+use crate::off_loop::let_go_off_loop;
 use crate::repaint::{Dirty, FrameLimiter, IDLE_POLL};
 use crate::theme;
 use crate::update::{self, UpdateFlow, UpdateNotice};
@@ -659,6 +662,8 @@ fn parse_session_id(id: &str) -> Result<CaudraId, String> {
 
 struct SessionRuntime {
     peer: Option<PeerRegistration>,
+    /// What other processes of this user are told the session does.
+    presence: Option<PeerPresence>,
     app: App,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
@@ -676,8 +681,99 @@ struct SessionRuntime {
 }
 
 impl SessionRuntime {
+    fn handle_agent(&mut self, envelope: Box<Envelope>) -> Option<Vec<Action>> {
+        let current = is_current_top_level(self.app.run_id, &envelope);
+        if envelope.run_id >= self.app.agent_first_run_id
+            && envelope.subagent.is_none()
+            && envelope.task.is_none()
+            && envelope.workflow.is_none()
+        {
+            let epoch = self.app.produced_in(&envelope.event);
+            if current && let Some(following) = follow::following() {
+                following.observe(
+                    self.id(),
+                    &envelope.event,
+                    self.app.shared_history.as_ref(),
+                    epoch,
+                );
+            }
+        }
+        let terminal = current
+            && matches!(
+                &envelope.event,
+                AgentEvent::Done { .. } | AgentEvent::Error { .. }
+            );
+        match &envelope.event {
+            AgentEvent::QueueDrained => {
+                if current {
+                    self.notifications.on_drain();
+                    let final_save = self.delivery_idle();
+                    self.app.persist_or_retry_background_delivery(
+                        final_save,
+                        DELIVERY_SITE_QUEUE_DRAINED,
+                        Instant::now(),
+                    );
+                }
+                return None;
+            }
+            AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
+                if current =>
+            {
+                self.notifications.on_queue_item_consumed();
+                if self.app.exit_on_done {
+                    self.app.clear_exit_request();
+                }
+            }
+            AgentEvent::TurnComplete(turn) if current => {
+                self.notifications.on_turn_complete(&turn.message);
+            }
+            event if current => self.notifications.on_done(event),
+            _ => {}
+        }
+        let actions = self.app.update(Msg::Agent(envelope));
+        if terminal {
+            let final_save = self.delivery_idle();
+            self.app.persist_or_retry_background_delivery(
+                final_save,
+                DELIVERY_SITE_TERMINAL,
+                Instant::now(),
+            );
+        }
+        Some(actions)
+    }
+
     fn id(&self) -> CaudraId {
         self.app.state.session.id
+    }
+
+    /// Restarts the agent on `history` under the session's lease.
+    fn respawn_agent(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
+        self.close_peer();
+        self.reset_run_notifications();
+        let lua_handle = self.app.lua_event_handle.clone();
+        let permissions = Arc::clone(&self.app.permissions);
+        self.handles.respawn(
+            history,
+            &ctx.model_slot,
+            ctx.config.clone(),
+            ctx.ui_config.tool_output_lines,
+            &permissions,
+            &mut self.app,
+            lua_handle,
+            Some(Arc::clone(&self.lease)),
+        );
+        self.handles
+            .start_automations(&mut self.app, &ctx.automations, Vec::new());
+        self.install_peer(ctx);
+    }
+
+    /// Runs the agent of the fresh session the app reset to, under `lease`,
+    /// letting go of the departing session's off the loop, since the
+    /// retiring agent may have let go of its share already.
+    fn start_new_session(&mut self, lease: Arc<SessionLease>, ctx: &SpawnCtx) {
+        let departing = mem::replace(&mut self.lease, lease);
+        self.respawn_agent(Vec::new(), ctx);
+        let_go_off_loop(departing);
     }
 
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
@@ -1222,6 +1318,8 @@ fn prepare_session_for_runtime(
 /// Everything needed to bring up a new session runtime after startup.
 struct SpawnCtx {
     peer_host: Option<Arc<PeerHost>>,
+    /// Lists every session with what it does, messaging or not.
+    status_host: Option<Arc<PeerHost>>,
     storage: StateDir,
     background_enabled: bool,
     config: AgentConfig,
@@ -1476,6 +1574,7 @@ impl SpawnCtx {
         let mut handles = AgentHandles::spawn(
             &self.model_slot,
             initial_history,
+            session.meta.rewrite_generation,
             archived_history,
             todos,
             self.config.clone(),
@@ -1600,6 +1699,7 @@ impl SpawnCtx {
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
         Ok(SessionRuntime {
             peer: None,
+            presence: None,
             app,
             lease,
             handles,
@@ -1727,6 +1827,8 @@ pub(crate) struct EventLoop<'t> {
     sandbox_control: Option<SandboxControl>,
     sandbox_workflows: Vec<SessionTransition>,
     config_reload: ConfigReload,
+    release_rx: Option<flume::Receiver<ReleaseRequest>>,
+    releases: Vec<Release>,
 }
 
 struct SessionTransition {
@@ -1811,6 +1913,7 @@ enum Wake {
     Title(GeneratedTitle),
     Caveats(AutopilotCaveats),
     Config(BTreeSet<ConfigSource>),
+    Release(ReleaseRequest),
 }
 
 /// What an engagement of session `id` runs without, as its autopilot events.
@@ -2068,8 +2171,10 @@ impl<'t> EventLoop<'t> {
 
         let pane_signals = PaneSignals::new(ui_config.notifications, host_reporter);
         let mut ctx = SpawnCtx {
-            peer_host: peer_host.filter(|_| {
-                config.features.enabled(Feature::CrossSessionMessaging)
+            status_host: peer_host.clone(),
+            peer_host: peer_host.filter(|host| {
+                host.messaging()
+                    && config.features.enabled(Feature::CrossSessionMessaging)
                     && workspace_session.is_none()
                     && sandbox_name.is_none()
             }),
@@ -2124,6 +2229,10 @@ impl<'t> EventLoop<'t> {
 
         let provider_ms = lap();
 
+        let serving = ctx.config.features.enabled(Feature::Serve);
+        if serving {
+            follow::start_following(&ctx.storage);
+        }
         let count = sessions.len();
         let armings = launch_armings(count, focused, launch_automations);
         let progress = loading.progress();
@@ -2186,9 +2295,13 @@ impl<'t> EventLoop<'t> {
         if joined_groups {
             runtimes[focused].warn_joined_groups();
         }
-
         let input = InputReader::spawn();
         terminal::set_appearance_reporting(true);
+        let release_rx = ctx
+            .status_host
+            .as_deref()
+            .filter(|_| serving)
+            .map(PeerHost::take_releases);
 
         let mut event_loop = Self {
             terminal,
@@ -2218,6 +2331,8 @@ impl<'t> EventLoop<'t> {
             sandbox_control: None,
             sandbox_workflows: Vec::new(),
             config_reload: ConfigReload::new(settings_reloader, &cwd),
+            release_rx,
+            releases: Vec::new(),
         };
         event_loop.check_config_files(&cwd);
         Ok(event_loop)
@@ -2433,6 +2548,9 @@ impl<'t> EventLoop<'t> {
         }
         sel = sel.recv(&self.warn_rx, |res| res.ok().map(Wake::Warn));
         sel = sel.recv(&self.title_rx, |res| res.ok().map(Wake::Title));
+        if let Some(releases) = &self.release_rx {
+            sel = sel.recv(releases, |res| res.ok().map(Wake::Release));
+        }
         sel = sel.recv(&self.caveat_rx, |res| res.ok().map(Wake::Caveats));
         sel = sel.recv(self.config_reload.changes(), |res| {
             res.ok().map(Wake::Config)
@@ -2499,6 +2617,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Wake::Config(sources) => self.apply_config_changes(sources),
+            Wake::Release(request) => self.hear_release(request),
         }
         Ok(())
     }
@@ -3005,51 +3124,9 @@ impl<'t> EventLoop<'t> {
     }
 
     fn handle_agent(&mut self, idx: usize, envelope: Box<caudra_agent::Envelope>) {
-        let rt = &mut self.sessions[idx];
-        let current = is_current_top_level(rt.app.run_id, &envelope);
-        let terminal = current
-            && matches!(
-                &envelope.event,
-                AgentEvent::Done { .. } | AgentEvent::Error { .. }
-            );
-        match &envelope.event {
-            AgentEvent::QueueDrained => {
-                if current {
-                    rt.notifications.on_drain();
-                    let final_save = rt.delivery_idle();
-                    rt.app.persist_or_retry_background_delivery(
-                        final_save,
-                        DELIVERY_SITE_QUEUE_DRAINED,
-                        Instant::now(),
-                    );
-                }
-                return;
-            }
-            AgentEvent::QueueItemConsumed { .. } | AgentEvent::QueueBatchConsumed { .. }
-                if current =>
-            {
-                rt.notifications.on_queue_item_consumed();
-                if rt.app.exit_on_done {
-                    rt.app.clear_exit_request();
-                }
-            }
-            AgentEvent::TurnComplete(turn) if current => {
-                rt.notifications.on_turn_complete(&turn.message);
-            }
-            event if current => rt.notifications.on_done(event),
-            _ => {}
+        if let Some(actions) = self.sessions[idx].handle_agent(envelope) {
+            self.dispatch(idx, actions);
         }
-        let actions = self.sessions[idx].app.update(Msg::Agent(envelope));
-        if terminal {
-            let rt = &mut self.sessions[idx];
-            let final_save = rt.delivery_idle();
-            rt.app.persist_or_retry_background_delivery(
-                final_save,
-                DELIVERY_SITE_TERMINAL,
-                Instant::now(),
-            );
-        }
-        self.dispatch(idx, actions);
     }
 
     fn drain_channels(&mut self) -> Result<Dirty> {
@@ -3080,6 +3157,7 @@ impl<'t> EventLoop<'t> {
         }
         drop(slot_model);
 
+        dirty |= self.advance_releases();
         // `emit_focus_change` and `emit_status_changes` only fire Lua
         // autocmds. Anything a handler does comes back as a `UiAction` on the
         // next wake, which repaints then.
@@ -3111,6 +3189,7 @@ impl<'t> EventLoop<'t> {
         self.publish_live_sessions();
         dirty |= self.emit_task_changes();
         self.emit_pane_signals();
+        self.report_presences();
         // An `exit_on_done` exit waits on `QueueDrained`; a dead agent loop
         // can never send it, so fail instead of hanging forever.
         if let Some(runtime) = self.sessions.iter().find(|rt| {
@@ -3739,7 +3818,7 @@ impl<'t> EventLoop<'t> {
             return Err(DELETE_BUSY_ERR.into());
         }
         let lease = Arc::clone(&focused.lease);
-        self.reset_in_place(self.focused)?;
+        self.reset_in_place(self.focused, App::try_reset_session)?;
         Ok(lease)
     }
 
@@ -4005,11 +4084,11 @@ impl<'t> EventLoop<'t> {
             focused.app.state.system_prompt_profile = profile;
             focused.app.state.system_prompt_profile_override =
                 self.ctx.prompt_profile_override.is_some();
-            let old_lease = std::mem::replace(&mut self.sessions[self.focused].lease, lease);
+            let old_lease = mem::replace(&mut self.sessions[self.focused].lease, lease);
             self.loading = loading;
             log_session_opened(id, reuses_tab, lease_ms, read_ms, lap(), started);
             self.dispatch(self.focused, vec![Action::LoadSession(Box::new(loaded))]);
-            drop(old_lease);
+            let_go_off_loop(old_lease);
             return Ok(());
         }
         let runtime = self.ctx.spawn_runtime(
@@ -4248,7 +4327,7 @@ impl<'t> EventLoop<'t> {
             );
             return true;
         }
-        match self.reset_in_place(idx) {
+        match self.reset_in_place(idx, App::try_reset_session) {
             Ok(()) => true,
             Err(error) => {
                 self.sessions[idx].app.flash(error);
@@ -4257,12 +4336,16 @@ impl<'t> EventLoop<'t> {
         }
     }
 
-    /// Swaps a fresh session into the runtime at `idx`, the way an idle
-    /// `/new` does. The retiring session is saved and its runtime work torn
-    /// down before this returns.
-    fn reset_in_place(&mut self, idx: usize) -> Result<(), String> {
+    /// Swaps a fresh session into the runtime at `idx` as `reset` does, the
+    /// way an idle `/new` does. The retiring session is saved and its
+    /// runtime work torn down before this returns.
+    fn reset_in_place(
+        &mut self,
+        idx: usize,
+        reset: impl FnOnce(&mut App) -> Result<Vec<Action>, String>,
+    ) -> Result<(), String> {
         self.sessions[idx].close_peer();
-        match self.sessions[idx].app.try_reset_session() {
+        match reset(&mut self.sessions[idx].app) {
             Ok(actions) => {
                 self.dispatch(idx, actions);
                 Ok(())
@@ -4778,24 +4861,7 @@ impl<'t> EventLoop<'t> {
     }
 
     fn respawn_agent(&mut self, idx: usize, history: Vec<HistoryItem>) {
-        let rt = &mut self.sessions[idx];
-        rt.close_peer();
-        rt.reset_run_notifications();
-        let lua_handle = rt.app.lua_event_handle.clone();
-        let permissions = Arc::clone(&rt.app.permissions);
-        rt.handles.respawn(
-            history,
-            &self.ctx.model_slot,
-            self.ctx.config.clone(),
-            self.ctx.ui_config.tool_output_lines,
-            &permissions,
-            &mut rt.app,
-            lua_handle,
-            Some(Arc::clone(&rt.lease)),
-        );
-        rt.handles
-            .start_automations(&mut rt.app, &self.ctx.automations, Vec::new());
-        rt.install_peer(&self.ctx);
+        self.sessions[idx].respawn_agent(history, &self.ctx);
     }
 
     fn handle_action(&mut self, idx: usize, action: Action) {
@@ -4883,11 +4949,7 @@ impl<'t> EventLoop<'t> {
                 }
                 Err(error) => self.sessions[idx].app.flash(error),
             },
-            Action::NewSession(lease) => {
-                let old_lease = std::mem::replace(&mut self.sessions[idx].lease, lease);
-                self.respawn_agent(idx, Vec::new());
-                drop(old_lease);
-            }
+            Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
                 let loaded = *loaded;
                 if loaded.model_spec != self.ctx.model_slot.load().model.spec()
@@ -6021,6 +6083,7 @@ mod tests {
         source.state.session_mut().cwd = std::env::current_dir().unwrap().to_str().unwrap().into();
         SpawnCtx {
             peer_host: None,
+            status_host: None,
             storage: source.storage.clone(),
             background_enabled: false,
             config: AgentConfig {
@@ -7238,11 +7301,55 @@ mod tests {
     }
 
     /// A fresh session whose agent loop waits for its first prompt.
-    fn idle_runtime() -> SessionRuntime {
+    pub(super) fn idle_runtime() -> SessionRuntime {
+        idle_runtime_with_writer().0
+    }
+
+    /// [`idle_runtime`] and the storage writer that saves it.
+    pub(super) fn idle_runtime_with_writer() -> (SessionRuntime, Arc<StorageWriter>) {
+        let (runtime, ctx) = idle_runtime_with_context();
+        (runtime, Arc::clone(&ctx.storage_writer))
+    }
+
+    /// [`idle_runtime`] and the context it was spawned in.
+    pub(super) fn idle_runtime_with_context() -> (SessionRuntime, SpawnCtx) {
         let mut source = plan_app();
-        plan_spawn_context(&mut source)
+        let ctx = plan_spawn_context(&mut source);
+        let runtime = ctx
             .spawn_fresh_runtime(&source.state.session, None)
-            .unwrap()
+            .unwrap();
+        (runtime, ctx)
+    }
+
+    #[test_case(false; "cancelled_run")]
+    #[test_case(true; "retired_agent")]
+    fn a_compaction_barrier_survives_cancel_but_not_agent_replacement(retired: bool) {
+        const COMPACTED: u64 = 1;
+        let mut runtime = idle_runtime();
+        let (tx, rx) = flume::unbounded();
+        let sender = caudra_agent::EventSender::new(tx.clone(), runtime.app.run_id);
+        sender
+            .send(AgentEvent::CompactionDone {
+                rewrite_generation: COMPACTED,
+            })
+            .unwrap();
+        runtime.app.begin_main_cancel(true, true);
+        if retired {
+            runtime.handles.apply_to_app(&mut runtime.app);
+        }
+        let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        let event = AgentEvent::MessageStarted {
+            id: CaudraId::generate(),
+            model: runtime.app.state.model.spec(),
+            thinking: None,
+        };
+        caudra_agent::EventSender::new(tx, runtime.app.run_id)
+            .send(event)
+            .unwrap();
+        let _ = runtime.handle_agent(Box::new(rx.recv().unwrap()));
+        let expected = if retired { 0 } else { COMPACTED };
+        assert_eq!(runtime.app.agent_rewrite_generation, expected);
+        runtime.handles.cancel();
     }
 
     #[test_case(|_| {}, true; "fully_drained")]
@@ -7303,11 +7410,11 @@ mod tests {
         runtime.handles.cancel();
     }
 
-    fn start_a_run(runtime: &mut SessionRuntime) {
+    pub(super) fn start_a_run(runtime: &mut SessionRuntime) {
         runtime.app.status = Status::Streaming;
     }
 
-    fn open_a_permission_prompt(runtime: &mut SessionRuntime) {
+    pub(super) fn open_a_permission_prompt(runtime: &mut SessionRuntime) {
         runtime.app.permission_prompt.open(
             PERMISSION_ID.into(),
             ToolKey::native(PERMISSION_TOOL),

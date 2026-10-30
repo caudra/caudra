@@ -25,9 +25,9 @@ use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, ConfigValue,
     DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES, DecisionsConfig,
     Feature, FeatureFlags, MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS,
-    PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, SnapshotsConfig, SteeringConfig,
-    StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig, WebConfig,
-    WorktreesConfig,
+    PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig, SnapshotsConfig,
+    SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
+    WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -196,6 +196,11 @@ fn experiment_scope(feature: Feature) -> &'static str {
              conditions hold, within the limits in [`[automations]`](#automations), and the \
              `caudra-automation-dev` skill. Messaging triggers and actions also need \
              `cross_session_messaging`, and workflow triggers and actions also need `workflows`."
+        }
+        Feature::Serve => {
+            "The [web server](/docs/serve/): `caudra serve`, `caudra serve pair`, and the web UI. \
+             A TUI shows its sessions to the server, follows them there, and hands them over \
+             only while this is on."
         }
     }
 }
@@ -583,6 +588,28 @@ fn write_automations_section(out: &mut String) {
          network.\n"
     )
     .unwrap();
+}
+
+fn write_serve_section(out: &mut String) {
+    write_section(out, "[serve]", ServeConfig::FIELDS);
+    out.push_str(
+        "The [web server](/docs/serve/) is experimental and needs `serve = true` under \
+         [`[experimental]`](#experimental-features). `caudra serve` answers to `localhost`, to \
+         loopback addresses, and to the addresses it listens on. A browser that reaches it \
+         under another name, such as a Tailscale MagicDNS name, gets 421 unless `allowed_hosts` \
+         lists that name, so a page on another site cannot point a DNS name at your machine and \
+         read the server. A request \
+         that changes something, and every socket, must come from a page the server served, or \
+         from an origin `allowed_origins` lists, such as a TLS proxy in front of the server. \
+         Only the global `caudra.toml` may hold this table. Caudra rejects a project \
+         `.caudra/caudra.toml` that contains it, even an empty one. The server reads it when it \
+         starts.\n\n\
+         ```toml\n\
+         [serve]\n\
+         allowed_hosts = [\"box.tailnet.ts.net\"]\n\
+         allowed_origins = [\"https://box.tailnet.ts.net\"]\n\
+         ```\n\n",
+    );
 }
 
 fn write_web_section(out: &mut String) {
@@ -1411,6 +1438,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_automations_section(&mut out);
     write_autopilot_section(&mut out);
     write_web_section(&mut out);
+    write_serve_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(

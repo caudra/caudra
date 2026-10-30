@@ -50,6 +50,7 @@ SCCACHE_DEFAULTS = {
 UNCACHED = dict.fromkeys(SCCACHE_DEFAULTS)
 SCCACHE_RAN = "sccache-ran"
 SWEEP = "sweep"
+WEB_UI = ["--features", "caudra-serve/web-ui"]
 PROBE = f"""import json, os, sys, tempfile
 from pathlib import Path
 kind, *args = sys.argv[1:]
@@ -155,8 +156,9 @@ class MakeTests(unittest.TestCase):
             self.addCleanup(harness.doCleanups)
             harness.setUp()
             for arguments, expected in (
-                ((), ["build"]),
-                (("ARGS=--release",), ["build", "--release"]),
+                ((), ["build", *WEB_UI]),
+                (("ARGS=--release",), ["build", *WEB_UI, "--release"]),
+                (("WEB_UI=0",), ["build"]),
             ):
                 with self.subTest(arguments=arguments):
                     result = harness.run_make("build", *arguments)
@@ -203,9 +205,9 @@ class MakeTests(unittest.TestCase):
         self.assertCountEqual(
             [r["args"] for r in records if r["kind"] == "cargo"],
             [
-                ["build"],
-                ["check", "--workspace", "--tests"],
-                ["nextest", "run", "--workspace"],
+                ["build", *WEB_UI],
+                ["check", "--workspace", "--tests", *WEB_UI],
+                ["nextest", "run", "--workspace", *WEB_UI],
                 ["build", "--locked", "--package", "workcell-mcp"],
             ],
         )
@@ -278,6 +280,7 @@ class MakeTests(unittest.TestCase):
                 "run",
                 "--package",
                 "caudra",
+                *WEB_UI,
                 "--",
                 "auth",
                 "login",

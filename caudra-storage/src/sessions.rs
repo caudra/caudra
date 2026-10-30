@@ -57,13 +57,16 @@ pub use database::{
     HistorySessionReadReport, LedgerEntry, RuntimeDatabase, RuntimeRetry, SESSIONS_DB_FILE,
     SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES, SessionCursor,
     SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation, SessionStorageStats,
-    ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES,
+    StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES,
     WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions, eager_load_limit,
     persistent_session_titles, set_eager_load_limit,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use lease::hold_lease_catalog;
 pub use lease::{
-    INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, SessionLease, hold_instance, open_instances,
-    try_instance_lock,
+    HeldSession, INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, OpenSession, ServeLock,
+    SessionLease, hold_instance, open_instances, own_sessions, session_holder, session_holders,
+    try_instance_lock, try_serve_lock,
 };
 pub use prompts::SessionPreview;
 pub use types::PermissionMode;
@@ -160,6 +163,10 @@ pub enum SessionError {
     AlreadyExists { id: CaudraId },
     #[error("session {id} is already open in another Caudra instance")]
     SessionInUse { id: CaudraId },
+    /// A process that stopped responding may keep the lock every session
+    /// lease takes for as long as it lives.
+    #[error("another process kept the session lease lock for {within:?}; try again shortly")]
+    LeaseLockBusy { within: Duration },
     #[error("session {id} has active or undelivered background tasks")]
     BackgroundTasksPending { id: CaudraId },
     #[error(
@@ -225,8 +232,6 @@ pub enum SessionError {
     InvalidRelocationSource,
     #[error("including project usage requires a full source-directory relocation")]
     ProjectUsageRequiresSource,
-    #[error("session relocation requires persistent storage")]
-    RelocationUnavailable,
 }
 
 impl SessionError {
@@ -568,6 +573,13 @@ pub struct SessionMeta {
     pub history_head: Option<CaudraId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_revert: Option<PendingConversationRevert>,
+    /// How many times the conversation was rewritten: each compaction,
+    /// revert and unrevert counts one, saved with the history it left, so
+    /// whatever was said of it before is known to be older than what it
+    /// holds since. A count rather than a clock, so no two processes can
+    /// disagree on which came first.
+    #[serde(default)]
+    pub rewrite_generation: u64,
     /// `None` until the session picks a mode, which is what lets a fresh
     /// session take the front end's default instead of a stored choice.
     #[serde(default)]
@@ -745,6 +757,8 @@ pub struct PendingConversationRevert {
 pub struct HistorySnapshot<M> {
     pub epoch: u64,
     pub messages: Arc<Vec<M>>,
+    /// The session's [`SessionMeta::rewrite_generation`] as of these messages.
+    pub rewrite_generation: u64,
 }
 
 impl<M> HistorySnapshot<M> {
@@ -752,6 +766,7 @@ impl<M> HistorySnapshot<M> {
         Self {
             epoch: next_epoch(),
             messages: Arc::new(messages),
+            rewrite_generation: 0,
         }
     }
 }
@@ -1497,6 +1512,7 @@ where
         let append_only = messages.starts_with(self.messages.as_slice());
         self.messages = Arc::new(messages);
         self.epoch = snapshot.epoch;
+        self.adopt_generation(snapshot);
         self.messages_revision += 1;
         if append_only {
             self.touch();
@@ -1519,6 +1535,7 @@ where
         };
         Arc::make_mut(&mut self.messages).extend_from_slice(added);
         self.epoch = snapshot.epoch;
+        self.adopt_generation(snapshot);
         self.messages_revision += 1;
         self.touch();
     }
@@ -1536,8 +1553,19 @@ where
     fn set_history(&mut self, snapshot: &HistorySnapshot<M>) {
         self.messages = Arc::clone(&snapshot.messages);
         self.epoch = snapshot.epoch;
+        self.adopt_generation(snapshot);
         self.messages_revision += 1;
         self.touch();
+    }
+
+    /// A producer that compacted saves its history a generation on, which
+    /// joins the session with it. Never lower: a producer started before a
+    /// revert holds the generation it started in.
+    fn adopt_generation(&mut self, snapshot: &HistorySnapshot<M>) {
+        self.meta.rewrite_generation = self
+            .meta
+            .rewrite_generation
+            .max(snapshot.rewrite_generation);
     }
 
     /// Applies everything the owner mirrors from live state. It takes an `Arc`
@@ -1547,7 +1575,7 @@ where
     pub fn checkpoint(
         this: &mut Arc<Self>,
         history: Option<&HistorySnapshot<M>>,
-        meta: SessionMeta,
+        mut meta: SessionMeta,
         token_usage: U,
     ) where
         M: Clone,
@@ -1555,6 +1583,12 @@ where
         T: Clone,
     {
         let history = history.filter(|h| !Arc::ptr_eq(&this.messages, &h.messages));
+        // The owner builds `meta` from what it held before this merge, which
+        // may be the one that carried a compaction's generation in.
+        meta.rewrite_generation = meta
+            .rewrite_generation
+            .max(this.meta.rewrite_generation)
+            .max(history.map_or(0, |h| h.rewrite_generation));
         if history.is_none() && this.meta == meta && this.token_usage == token_usage {
             return;
         }
@@ -1707,6 +1741,14 @@ where
     ) {
         if self.meta.history_head == history_head && self.meta.pending_revert == pending_revert {
             return;
+        }
+        let unreverted = self
+            .meta
+            .pending_revert
+            .as_ref()
+            .is_some_and(|pending| pending.original_head == history_head);
+        if self.meta.history_head != history_head && (pending_revert.is_some() || unreverted) {
+            self.meta.rewrite_generation += 1;
         }
         self.meta.history_head = history_head;
         self.meta.pending_revert = pending_revert;
@@ -2470,6 +2512,85 @@ mod tests {
         assert_eq!(restored, meta);
     }
 
+    /// R7-W3: a revert and an unrevert each count one rewrite; an append
+    /// and a change to the file half alone count none.
+    #[test]
+    fn only_a_revert_or_an_unrevert_counts_as_a_rewrite() {
+        let (original, target, next) = (
+            CaudraId::generate(),
+            CaudraId::generate(),
+            CaudraId::generate(),
+        );
+        let pending = PendingConversationRevert {
+            original_head: Some(original),
+            target_head: Some(target),
+            file_status: None,
+        };
+        let mut session = TestSession::new("model", "/project");
+
+        session.set_conversation_state(Some(original), None);
+        let appended = session.meta.rewrite_generation;
+        session.set_conversation_state(Some(target), Some(pending.clone()));
+        let reverted = session.meta.rewrite_generation;
+        session.set_conversation_state(
+            Some(target),
+            Some(PendingConversationRevert {
+                file_status: Some(serde_json::json!({"pending": []})),
+                ..pending
+            }),
+        );
+        let refiled = session.meta.rewrite_generation;
+        session.set_conversation_state(Some(original), None);
+        let unreverted = session.meta.rewrite_generation;
+        session.set_conversation_state(Some(next), None);
+
+        assert_eq!(
+            [
+                appended,
+                reverted,
+                refiled,
+                unreverted,
+                session.meta.rewrite_generation
+            ],
+            [0, 1, 1, 2, 2]
+        );
+    }
+
+    /// R7-W3: a producer that compacted saves its history a generation on,
+    /// which joins the session however it lands, and a meta the owner built
+    /// before that landing does not take it back.
+    #[test_case(|session, produced| session.merge_history(produced, produced.messages.to_vec()) ; "merged")]
+    #[test_case(|session, produced| session.append_history(produced, 0) ; "appended")]
+    #[test_case(checkpointed ; "checkpointed")]
+    fn a_compacted_history_carries_its_generation_into_the_session(
+        save: fn(&mut TestSession, &HistorySnapshot<Value>),
+    ) {
+        let mut session = TestSession::new("model", "/project");
+        session.set_conversation_state(Some(CaudraId::generate()), None);
+        let stale = session.meta.clone();
+        let produced = HistorySnapshot {
+            rewrite_generation: 3,
+            ..HistorySnapshot::new(vec![user_message("summary")])
+        };
+
+        save(&mut session, &produced);
+        let mut shared = Arc::new(session);
+        Session::checkpoint(&mut shared, None, stale, Value::Null);
+
+        assert_eq!(shared.meta.rewrite_generation, 3);
+    }
+
+    fn checkpointed(session: &mut TestSession, produced: &HistorySnapshot<Value>) {
+        let mut shared = Arc::new(session.clone());
+        Session::checkpoint(
+            &mut shared,
+            Some(produced),
+            session.meta.clone(),
+            Value::Null,
+        );
+        *session = Arc::unwrap_or_clone(shared);
+    }
+
     #[test_case(false ; "in_order")]
     #[test_case(true ; "out_of_order")]
     fn unrecorded_calls_keep_the_newest_by_when_they_happened(reversed: bool) {
@@ -3001,6 +3122,7 @@ mod tests {
         let run = HistorySnapshot {
             epoch: next_epoch(),
             messages: Arc::new(vec![user_message("hi")]),
+            rewrite_generation: 0,
         };
         let meta = session.meta.clone();
         Session::checkpoint(&mut session, Some(&run), meta.clone(), Value::Null);
@@ -3014,6 +3136,7 @@ mod tests {
         let advanced = HistorySnapshot {
             epoch: run.epoch,
             messages: Arc::new(vec![user_message("hi"), assistant_message("reply")]),
+            rewrite_generation: 0,
         };
         Session::checkpoint(&mut session, Some(&advanced), meta, Value::Null);
         write_through(&mut database, &mut cursor, &session);
@@ -3636,6 +3759,7 @@ mod tests {
                 let produced = HistorySnapshot {
                     epoch: session.epoch,
                     messages: Arc::new(items),
+                    rewrite_generation: 0,
                 };
                 session.append_history(&produced, known);
             }
@@ -3778,6 +3902,7 @@ mod tests {
         let unchanged = HistorySnapshot {
             epoch: next_epoch(),
             messages: Arc::new(session.messages().to_vec()),
+            rewrite_generation: 0,
         };
         session.append_history(&unchanged, session.messages().len());
 

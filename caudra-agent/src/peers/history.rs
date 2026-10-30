@@ -72,8 +72,8 @@ impl MessageHistory {
         Self::open(&StateDir::from_path(directory.to_owned()), messaging)
     }
 
-    /// A history whose writer is gone, so every query fails.
-    #[cfg(test)]
+    /// A history whose writer is gone, so every query fails: a host without
+    /// messaging records nothing.
     pub(super) fn stopped() -> (Self, HistoryWriter) {
         let (jobs, _) = flume::unbounded();
         (Self { jobs }, HistoryWriter(None))

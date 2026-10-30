@@ -1,0 +1,3986 @@
+//! The projects the web UI lists: the directories saved sessions work in and
+//! the ones a user added, each git repository once, under its main checkout,
+//! or its own directory when it is bare, with every checkout git records for
+//! it. Worktrees are created and removed through the same code as
+//! `/worktree`, and a removal is refused while the worktree has uncommitted
+//! changes, a session open in any Caudra, or a terminal of the server's
+//! started in it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use axum::extract::{self, State};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_agent::worktree::git::{GitError, QUERY_TIMEOUT, TREE_TIMEOUT};
+use caudra_agent::worktree::{
+    self, Backend, Changes, NewWorktree, Removal, RemoveRequest, WorktreeError, counterpart, label,
+};
+use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
+use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::sessions::{
+    SessionDatabase, SessionError, SessionLease, SessionLocation, StoredCwd,
+};
+use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
+use caudra_storage::worktrees::{self as recorded, LeasedMove};
+use caudra_storage::{StateClass, StateDir, StorageError};
+use caudra_terminal_host::bounded_process::ProcessGroups;
+use http::StatusCode;
+use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::task::{self, JoinError};
+
+use crate::lifetime::Lifetime;
+use crate::plain_text::plain;
+#[cfg(all(test, unix))]
+use crate::removals::Wait;
+use crate::removals::{
+    Holders, HostClaim, IdleClose, Removals, Unsettled, Working, inside, judged,
+};
+use crate::routes::AppState;
+use crate::sessions::HostSessions;
+use crate::terminal::{Terminals, Unclaimed};
+
+pub(crate) const PROJECTS_PATH: &str = "/api/projects";
+pub(crate) const PROJECT_WORKTREES_PATH: &str = "/api/projects/{id}/worktrees";
+pub(crate) const WORKTREE_PATH: &str = "/api/worktrees/{id}";
+pub(crate) const SESSION_PATH: &str = "/api/sessions/{id}";
+/// The roots a user added, kept beside the other small values of the state
+/// directory, so they outlive the server.
+const ADDED_PROJECTS: StateKey = StateKey {
+    name: "serve.projects",
+    class: StateClass::Persistent,
+};
+/// Enough of a path's SHA-256 that two listed paths never share an ID.
+const ID_BYTES: usize = 16;
+const DEFAULT_BASE: &str = "HEAD";
+/// How many changed files, or open sessions, a refusal names before it
+/// counts the rest.
+const NAMED: usize = 10;
+const LISTING_MOVES_THEM: &str = "Listing the projects again moves them";
+#[cfg(test)]
+const INJECTED_FAILURE: &str = "the test made this storage step fail";
+/// Creating a worktree asks git at most three questions before it adds one:
+/// the commit its base names, whether its branch name is one, and whether
+/// that branch exists. Removing one asks two: whether it has changes, before
+/// its idle sessions close and again before it is removed.
+const QUERIES_PER_CHANGE: u32 = 3;
+/// As long as git may take to create or remove a worktree, which the request
+/// keeps its connection open for.
+pub(crate) const WORKTREE_LIFETIME: Duration =
+    TREE_TIMEOUT.saturating_add(QUERY_TIMEOUT.saturating_mul(QUERIES_PER_CHANGE));
+/// As long as a removal waits for the host to close its sessions inside the
+/// worktree: the time of the git question a removal does not ask, so the
+/// removal still fits [`WORKTREE_LIFETIME`]. Once it runs out, the host
+/// says what each session it still has there is doing, so the refusal
+/// names each as it is.
+pub const CLOSING_WITHIN: Duration = QUERY_TIMEOUT;
+/// Follows the name of a session a removal is refused for that closed but
+/// has not stopped yet.
+const STILL_STOPPING: &str = "still stopping";
+/// Follows the name of a session a removal is refused for that the server
+/// still has open, doing what it could not say in time.
+const STILL_OPEN: &str = "still open";
+
+#[derive(Debug, Error)]
+pub(crate) enum ProjectError {
+    #[error(transparent)]
+    Session(#[from] SessionError),
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error(transparent)]
+    Worktree(WorktreeError),
+    #[error(transparent)]
+    Git(GitError),
+    #[error("{0} is not an absolute path")]
+    Relative(PathBuf),
+    #[error("{} is not a directory: {source}", path.display())]
+    NotADirectory {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("there is no project {0}")]
+    UnknownProject(String),
+    #[error("there is no worktree {0}")]
+    UnknownWorktree(String),
+    #[error("there is no saved session {0}")]
+    UnknownSession(String),
+    #[error("{} is not a git repository", .0.display())]
+    NotARepository(PathBuf),
+    #[error("{} is the main checkout, which cannot be removed", .0.display())]
+    MainCheckout(PathBuf),
+    #[error("worktree {0} is already being removed")]
+    BeingRemoved(String),
+    #[error("worktree {name} stays: its checkouts could not be recorded first: {source}")]
+    Unrecorded {
+        name: String,
+        #[source]
+        source: Box<SessionError>,
+    },
+    #[error(
+        "worktree {name} has uncommitted changes: {files}. Commit, stash or discard them first"
+    )]
+    Dirty { name: String, files: String },
+    #[error(
+        "worktree {name} has a session open: {sessions}. Let the turns finish, or close the sessions, first"
+    )]
+    Held { name: String, sessions: String },
+    #[error("worktree {name} has {}", terminals_open(*.count))]
+    TerminalsOpen { name: String, count: usize },
+    #[error(
+        "the server is stopping, so no worktree was created or removed. Try again once it has restarted"
+    )]
+    ServerStopping,
+    #[error(
+        "worktree changes are stuck: too much of the git they ran is still running, so no worktree was created or removed. Restart the server"
+    )]
+    ChangesStuck,
+    #[error(
+        "worktree {name} was removed, but its sessions could not be moved out of it: {source}. {}",
+        LISTING_MOVES_THEM
+    )]
+    Unmoved {
+        name: String,
+        #[source]
+        source: Box<SessionError>,
+    },
+    #[error("the request stopped before it finished: {0}")]
+    Stopped(#[from] JoinError),
+    #[error("cursor {0} was not issued by this listing")]
+    BadCursor(String),
+    #[error(
+        "session {0} is still moving out of a worktree being removed. Ask again once the removal ends"
+    )]
+    StillMoving(String),
+}
+
+impl ProjectError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Session(_)
+            | Self::Storage(_)
+            | Self::Git(_)
+            | Self::Unrecorded { .. }
+            | Self::Unmoved { .. }
+            | Self::Stopped(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Worktree(error) => worktree_status(error),
+            Self::Relative(_) | Self::NotADirectory { .. } | Self::BadCursor(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
+                StatusCode::NOT_FOUND
+            }
+            Self::NotARepository(_)
+            | Self::MainCheckout(_)
+            | Self::BeingRemoved(_)
+            | Self::Dirty { .. }
+            | Self::Held { .. }
+            | Self::TerminalsOpen { .. } => StatusCode::CONFLICT,
+            Self::ServerStopping | Self::ChangesStuck | Self::StillMoving(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }
+    }
+
+    /// The message on one line, with nothing a name put in it that a
+    /// terminal would act on.
+    fn message(&self) -> String {
+        plain(&self.to_string())
+    }
+}
+
+/// Git a stop kept from starting reads as the stopping server's refusal,
+/// and git refused for too much still running as changes stuck: a change
+/// here runs no git after the one that changes the worktree, so nothing
+/// changed.
+impl From<GitError> for ProjectError {
+    fn from(error: GitError) -> Self {
+        unstarted(&error).unwrap_or(Self::Git(error))
+    }
+}
+
+impl From<WorktreeError> for ProjectError {
+    fn from(error: WorktreeError) -> Self {
+        match error {
+            WorktreeError::Git(error) => {
+                unstarted(&error).unwrap_or(Self::Worktree(WorktreeError::Git(error)))
+            }
+            error => Self::Worktree(error),
+        }
+    }
+}
+
+/// How many terminals are open in a worktree, and what to do about them.
+fn terminals_open(count: usize) -> String {
+    if count == 1 {
+        "1 terminal open in it. Close it first".to_owned()
+    } else {
+        format!("{count} terminals open in it. Close them first")
+    }
+}
+
+/// What git that never started reads as, if it did not.
+fn unstarted(error: &GitError) -> Option<ProjectError> {
+    if error.is_stopped() {
+        Some(ProjectError::ServerStopping)
+    } else if error.is_busy() {
+        Some(ProjectError::ChangesStuck)
+    } else {
+        None
+    }
+}
+
+/// A revision or branch name git refuses is the request's fault, and what
+/// the repository already holds is a conflict with it. Anything else, such as
+/// git failing to read the repository or to run, is the server's.
+fn worktree_status(error: &WorktreeError) -> StatusCode {
+    match error {
+        WorktreeError::Git(error) if error.is_bad_input() => StatusCode::BAD_REQUEST,
+        WorktreeError::Git(error) if error.is_conflict() => StatusCode::CONFLICT,
+        WorktreeError::Exists(_)
+        | WorktreeError::CarryNeedsHead
+        | WorktreeError::Diverged
+        | WorktreeError::MainDirty
+        | WorktreeError::MovedPast => StatusCode::CONFLICT,
+        WorktreeError::Git(_)
+        | WorktreeError::Host(_)
+        | WorktreeError::Directory { .. }
+        | WorktreeError::BranchName(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+impl IntoResponse for ProjectError {
+    fn into_response(self) -> Response {
+        let status = self.status();
+        if status.is_server_error() {
+            tracing::error!(error = %self, "projects request failed");
+        }
+        (status, format!("{}\n", self.message())).into_response()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Project {
+    pub id: String,
+    #[serde(serialize_with = "lossy")]
+    pub root: PathBuf,
+    pub name: String,
+    /// Every checkout of the repository, the main one first; `None` outside
+    /// git.
+    pub worktrees: Option<Vec<Worktree>>,
+    /// The sessions in none of its checkouts.
+    pub sessions: Vec<ProjectSession>,
+    #[serde(skip)]
+    repository: Option<RepositoryKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Worktree {
+    pub id: String,
+    #[serde(serialize_with = "lossy")]
+    pub root: PathBuf,
+    pub branch: Option<String>,
+    /// The main checkout, which stays.
+    pub main: bool,
+    pub sessions: Vec<ProjectSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ProjectSession {
+    pub id: CaudraId,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: u64,
+}
+
+impl From<SessionLocation> for ProjectSession {
+    fn from(location: SessionLocation) -> Self {
+        Self {
+            id: location.id,
+            title: location.title,
+            cwd: location.cwd,
+            updated_at: location.updated_at,
+        }
+    }
+}
+
+/// Where a saved session works, and whether that is a remote workspace,
+/// which no removal here moves.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct SessionDirectory {
+    pub cwd: String,
+    pub remote: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AddProject {
+    pub path: PathBuf,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct CreateWorktree {
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+pub(crate) async fn list(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<Project>>, ProjectError> {
+    run(state, Projects::listing).await.map(Json)
+}
+
+pub(crate) async fn add(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<AddProject>,
+) -> Result<(StatusCode, Json<Project>), ProjectError> {
+    let project = run(state, move |projects| projects.add(&request.path)).await?;
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+pub(crate) async fn worktrees(
+    State(state): State<Arc<AppState>>,
+    extract::Path(id): extract::Path<String>,
+) -> Result<Json<Vec<Worktree>>, ProjectError> {
+    run(state, move |projects| projects.worktrees(&id))
+        .await
+        .map(Json)
+}
+
+pub(crate) async fn create(
+    State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    extract::Path(id): extract::Path<String>,
+    Json(request): Json<CreateWorktree>,
+) -> Result<(StatusCode, Json<Worktree>), ProjectError> {
+    let _hold = lifetime.hold(WORKTREE_LIFETIME);
+    let worktree = change(state, move |projects| {
+        projects.create(&id, request.branch.as_deref(), request.base.as_deref())
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(worktree)))
+}
+
+pub(crate) async fn remove(
+    State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    extract::Path(id): extract::Path<String>,
+) -> Result<StatusCode, ProjectError> {
+    let _hold = lifetime.hold(WORKTREE_LIFETIME);
+    change(state, move |projects| projects.remove(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/sessions/{id}`: where a saved session works, which a page asks
+/// before it reopens a chat a removal closed. It answers once the removal
+/// has moved the session, so up to as long as one takes.
+pub(crate) async fn session_directory(
+    State(state): State<Arc<AppState>>,
+    Extension(lifetime): Extension<Lifetime>,
+    extract::Path(id): extract::Path<String>,
+) -> Result<Json<SessionDirectory>, ProjectError> {
+    let _hold = lifetime.hold(WORKTREE_LIFETIME);
+    state.projects.session_directory(&id).await.map(Json)
+}
+
+/// Git and the session database block, so they run off the runtime's
+/// workers.
+pub(crate) async fn run<T: Send + 'static>(
+    state: Arc<AppState>,
+    work: impl FnOnce(&Projects) -> Result<T, ProjectError> + Send + 'static,
+) -> Result<T, ProjectError> {
+    task::spawn_blocking(move || work(&state.projects)).await?
+}
+
+/// Runs a worktree change as [`run`] does, counted from before it is
+/// queued until it ends, so a stop waits for it even once its request is
+/// gone. Refused once a stop began waiting.
+async fn change<T: Send + 'static>(
+    state: Arc<AppState>,
+    work: impl FnOnce(&Projects) -> Result<T, ProjectError> + Send + 'static,
+) -> Result<T, ProjectError> {
+    #[cfg(test)]
+    state.projects.paused(Step::Admitting, Path::new(""));
+    let change = state
+        .projects
+        .changing
+        .start()
+        .ok_or(ProjectError::ServerStopping)?;
+    run(state, move |projects| {
+        #[cfg(test)]
+        projects.paused(Step::Queued, Path::new(""));
+        let _change = change;
+        work(projects)
+    })
+    .await
+}
+
+/// The worktree changes still running, which a stop waits for.
+#[derive(Default)]
+pub(crate) struct Changing {
+    admission: Mutex<Admission>,
+    changed: Condvar,
+    /// The git the changes run, in process groups of its own.
+    processes: ProcessGroups,
+}
+
+#[derive(Default)]
+struct Admission {
+    running: usize,
+    /// No change starts once a stop began waiting.
+    closed: bool,
+    /// A second stop request waits for none.
+    cut_short: bool,
+}
+
+/// One worktree change, running until dropped.
+pub(crate) struct Change(Arc<Changing>);
+
+impl Changing {
+    pub(crate) fn start(self: &Arc<Self>) -> Option<Change> {
+        let mut admission = self.admission();
+        if admission.closed {
+            return None;
+        }
+        admission.running += 1;
+        Some(Change(Arc::clone(self)))
+    }
+
+    /// Refuses every change from now on.
+    pub(crate) fn close(&self) {
+        self.admission().closed = true;
+        self.changed.notify_all();
+    }
+
+    /// Ends every wait for the changes at once.
+    pub(crate) fn cut_short(&self) {
+        self.admission().cut_short = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits up to `within` for every change to end, or for the wait to be
+    /// cut short; whether they all ended.
+    pub(crate) fn ended_within(&self, within: Duration) -> bool {
+        let (admission, _) = self
+            .changed
+            .wait_timeout_while(self.admission(), within, |admission| {
+                admission.running > 0 && !admission.cut_short
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.running == 0
+    }
+
+    /// Kills the git the changes still run, and waits up to `within` for it
+    /// to end; whether it did.
+    pub(crate) fn kill_within(&self, within: Duration) -> bool {
+        self.processes.stop_within(within)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn processes(&self) -> &ProcessGroups {
+        &self.processes
+    }
+
+    /// Waits up to `within` for a stop to refuse changes; whether it did.
+    #[cfg(test)]
+    pub(crate) fn closed_within(&self, within: Duration) -> bool {
+        let (admission, _) = self
+            .changed
+            .wait_timeout_while(self.admission(), within, |admission| !admission.closed)
+            .unwrap_or_else(PoisonError::into_inner);
+        admission.closed
+    }
+
+    fn admission(&self) -> MutexGuard<'_, Admission> {
+        self.admission
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Change {
+    fn drop(&mut self) {
+        self.0.admission().running -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+type Pause = Box<dyn Fn(&Path) + Send + Sync>;
+
+/// Where a worktree change runs the pause a test gives it.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Before git changes anything: before a creation runs git, and once a
+    /// removal holds its sessions.
+    Changing,
+    /// Once git has removed the worktree, before its sessions move out.
+    Gone,
+    /// Before a change is let in.
+    Admitting,
+    /// Once a change is let in and queued, before it runs.
+    Queued,
+}
+
+/// A storage step a test makes fail.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failing {
+    /// Recording the repository's worktrees before a removal.
+    Record,
+    /// Moving the sessions out once the worktree is gone.
+    Move,
+}
+
+/// Where projects come from and where worktrees go.
+pub struct Projects {
+    storage: StateDir,
+    backend: Backend,
+    removals: Arc<Removals>,
+    /// The server's ACP host, which may have a session open or starting
+    /// that the session database holds nothing of yet, and which starts
+    /// none in a worktree being removed.
+    host: Arc<dyn HostSessions>,
+    changing: Arc<Changing>,
+    /// The server's terminals, each holding the worktree it started in.
+    terminals: Arc<Terminals>,
+    /// Runs while a worktree changes, at its step.
+    #[cfg(test)]
+    pause: Option<(Step, Pause)>,
+    #[cfg(test)]
+    failing: Option<Failing>,
+    /// How long a read of a session's directory waits for a removal moving
+    /// it, in place of [`WORKTREE_LIFETIME`].
+    #[cfg(test)]
+    settle_within: Option<Duration>,
+}
+
+/// Where saved sessions work, each read once no removal is moving it, apart
+/// from the projects, as a take-over reads it.
+#[derive(Clone)]
+pub(crate) struct SessionDirectories {
+    storage: StateDir,
+    removals: Arc<Removals>,
+    within: Duration,
+}
+
+impl SessionDirectories {
+    /// Where `session` works, `None` for no session, read once no removal
+    /// is moving it, or the removal still moving it once the wait ran out.
+    pub(crate) async fn read(
+        &self,
+        session: CaudraId,
+    ) -> Result<Option<StoredCwd>, Unsettled<ProjectError>> {
+        let read = || {
+            let storage = self.storage.clone();
+            async move {
+                task::spawn_blocking(move || {
+                    Ok(SessionDatabase::open_state(&storage)?.session_cwd(session)?)
+                })
+                .await?
+            }
+        };
+        self.removals.settled(session, self.within, read).await
+    }
+}
+
+/// The sessions found for one project root, each with where it counts as
+/// working, and its repository.
+#[derive(Default)]
+struct Found {
+    repository: Option<RepositoryKey>,
+    sessions: Vec<(SessionLocation, PathBuf)>,
+}
+
+/// A saved session working in a worktree being removed.
+enum Leaving {
+    /// Moves to the directory once the worktree is gone.
+    Moves(ProjectSession, PathBuf),
+    /// Saved in the persistent state, which an ephemeral server only reads,
+    /// so it stays where it is.
+    Stays(ProjectSession),
+}
+
+impl Leaving {
+    fn session(&self) -> &ProjectSession {
+        match self {
+            Self::Moves(session, _) | Self::Stays(session) => session,
+        }
+    }
+}
+
+/// The leases a removal holds until its sessions have moved.
+struct Holding {
+    moves: Vec<LeasedMove>,
+    _kept: Vec<SessionLease>,
+}
+
+impl Projects {
+    /// Runs the git of `backend`'s worktree changes in process groups of its
+    /// own, so a stop finishes them, or kills them when cut short.
+    pub fn new(storage: StateDir, backend: Backend, host: Arc<dyn HostSessions>) -> Self {
+        let changing = Arc::<Changing>::default();
+        Self {
+            storage,
+            backend: backend.running_apart(changing.processes.clone()),
+            removals: Arc::default(),
+            host,
+            changing,
+            terminals: Arc::default(),
+            #[cfg(test)]
+            pause: None,
+            #[cfg(test)]
+            failing: None,
+            #[cfg(test)]
+            settle_within: None,
+        }
+    }
+
+    /// The worktree changes still running, which a stop waits for.
+    pub(crate) fn changing(&self) -> Arc<Changing> {
+        Arc::clone(&self.changing)
+    }
+
+    pub(crate) fn terminals(&self) -> Arc<Terminals> {
+        Arc::clone(&self.terminals)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pausing(self, pause: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+        self.pausing_at(Step::Changing, pause)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pausing_at(
+        mut self,
+        step: Step,
+        pause: impl Fn(&Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.pause = Some((step, Box::new(pause)));
+        self
+    }
+
+    /// Runs the git of worktree changes in `processes`, as a test makes
+    /// them.
+    #[cfg(all(test, unix))]
+    pub(crate) fn running_apart_in(mut self, processes: ProcessGroups) -> Self {
+        self.backend = self.backend.running_apart(processes.clone());
+        self.changing = Arc::new(Changing {
+            processes,
+            ..Changing::default()
+        });
+        self
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn settling_within(mut self, within: Duration) -> Self {
+        self.settle_within = Some(within);
+        self
+    }
+
+    /// Calls `waiting` as a read of a session's directory starts to wait
+    /// for a removal, and as that wait ends.
+    #[cfg(all(test, unix))]
+    pub(crate) fn hearing_reads_wait(
+        mut self,
+        waiting: impl Fn(Wait) + Send + Sync + 'static,
+    ) -> Self {
+        self.removals = Arc::new(Removals::hearing(waiting));
+        self
+    }
+
+    #[cfg(test)]
+    fn paused(&self, step: Step, path: &Path) {
+        if let Some((at, pause)) = &self.pause
+            && *at == step
+        {
+            pause(path);
+        }
+    }
+
+    /// Where saved sessions work, read as [`Self::session_directory`] reads
+    /// it.
+    pub(crate) fn directories(&self) -> SessionDirectories {
+        SessionDirectories {
+            storage: self.storage.clone(),
+            removals: Arc::clone(&self.removals),
+            within: self.settle_within(),
+        }
+    }
+
+    /// The removals running, which a test claims a worktree in.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn removals(&self) -> Arc<Removals> {
+        Arc::clone(&self.removals)
+    }
+
+    fn settle_within(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(within) = self.settle_within {
+            return within;
+        }
+        WORKTREE_LIFETIME
+    }
+
+    #[cfg(test)]
+    pub(crate) fn failing(mut self, step: Failing) -> Self {
+        self.failing = Some(step);
+        self
+    }
+
+    /// [`Self::list`], once the sessions left in worktrees removed since have
+    /// moved out, as the next change to their repository would move them.
+    pub(crate) fn listing(&self) -> Result<Vec<Project>, ProjectError> {
+        if let Err(error) = recorded::reconcile_removed(&self.storage) {
+            tracing::warn!(%error, "could not move sessions out of removed worktrees");
+        }
+        self.list()
+    }
+
+    /// Every project, ordered by root.
+    pub(crate) fn list(&self) -> Result<Vec<Project>, ProjectError> {
+        let added: Vec<PathBuf> =
+            state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
+        let sessions = SessionDatabase::open_state(&self.storage)?.local_session_locations()?;
+        let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
+        for (root, repository) in added.iter().filter_map(|root| locate(root)) {
+            found.entry(root).or_default().repository = repository;
+        }
+        let mut located: HashMap<String, Option<(PathBuf, Option<RepositoryKey>)>> = HashMap::new();
+        for session in sessions {
+            let place = located
+                .entry(session.cwd.clone())
+                .or_insert_with(|| locate(Path::new(&session.cwd)));
+            if let Some((root, repository)) = place.clone() {
+                let project = found.entry(root).or_default();
+                project.repository = repository;
+                let working = judged(Path::new(&session.cwd));
+                project.sessions.push((session, working));
+            }
+        }
+        Ok(found
+            .into_iter()
+            .map(|(root, found)| project(root, found))
+            .collect())
+    }
+
+    /// Adds the project `path` is in, its main checkout when it is a
+    /// checkout of a repository, and keeps it listed from now on.
+    pub(crate) fn add(&self, path: &Path) -> Result<Project, ProjectError> {
+        if !path.is_absolute() {
+            return Err(ProjectError::Relative(path.to_path_buf()));
+        }
+        let directory = path
+            .canonicalize()
+            .and_then(|canonical| {
+                if canonical.is_dir() {
+                    Ok(canonical)
+                } else {
+                    Err(io::ErrorKind::NotADirectory.into())
+                }
+            })
+            .map_err(|source| ProjectError::NotADirectory {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let root = locate(&directory).map_or(directory, |(root, _)| root);
+        state::update(
+            &self.storage,
+            SCOPE_GLOBAL,
+            ADDED_PROJECTS,
+            |roots: &mut Vec<PathBuf>| {
+                if !roots.contains(&root) {
+                    roots.push(root.clone());
+                }
+            },
+        )?;
+        let id = path_id(&root);
+        self.project(&id)
+    }
+
+    pub(crate) fn worktrees(&self, project_id: &str) -> Result<Vec<Worktree>, ProjectError> {
+        let project = self.project(project_id)?;
+        project
+            .worktrees
+            .ok_or(ProjectError::NotARepository(project.root))
+    }
+
+    /// Creates a worktree of the project's repository on `branch`, named for
+    /// it when `None`, starting at `base`, `HEAD` when `None`, then moves
+    /// the sessions left in its removed worktrees back out.
+    pub(crate) fn create(
+        &self,
+        project_id: &str,
+        branch: Option<&str>,
+        base: Option<&str>,
+    ) -> Result<Worktree, ProjectError> {
+        let project = self.project(project_id)?;
+        let Some(repository) = project.repository else {
+            return Err(ProjectError::NotARepository(project.root));
+        };
+        #[cfg(test)]
+        self.paused(Step::Changing, &project.root);
+        let created = worktree::create(
+            &self.backend,
+            &NewWorktree {
+                source: &project.root,
+                main_root: &project.root,
+                branch: branch.filter(|branch| !branch.is_empty()),
+                base: base.unwrap_or(DEFAULT_BASE),
+                carry: false,
+            },
+        )?;
+        if let Err(error) = recorded::reconcile_repository(&self.storage, &repository) {
+            tracing::warn!(%error, root = %created.root.display(), "could not record worktrees");
+        }
+        Ok(Worktree {
+            id: path_id(&created.root),
+            root: created.root,
+            branch: created.branch,
+            main: false,
+            sessions: Vec::new(),
+        })
+    }
+
+    /// Removes a linked worktree, keeping its branch, and moves its sessions
+    /// to the same directory in the main checkout, or the main checkout
+    /// itself; a bare repository's go to the repository's own directory.
+    /// The host's idle sessions there close first. Refused while one of them
+    /// is busy or open elsewhere, or a terminal of the server's started in
+    /// it, so no running session or shell loses its directory, while it has
+    /// uncommitted changes, checked before any closes and again once they
+    /// are leased, or while the server is stopping, and then nothing else
+    /// has changed. Its sessions stay leased until they have moved, and
+    /// neither the host nor the terminals start one in it meanwhile; a
+    /// session another process started there moves too once the worktree is
+    /// gone and it is closed.
+    /// The sessions found are recorded before git deletes anything, so the
+    /// next listing moves any that could not move now, and are forgotten when
+    /// git leaves the worktree in place.
+    pub(crate) fn remove(&self, worktree_id: &str) -> Result<(), ProjectError> {
+        let (project, worktree) = self.worktree(worktree_id)?;
+        if worktree.main {
+            return Err(ProjectError::MainCheckout(worktree.root));
+        }
+        let Some(repository) = project.repository else {
+            return Err(ProjectError::NotARepository(project.root));
+        };
+        let name = label(worktree.branch.as_deref(), &worktree.root);
+        let removing = self
+            .removals
+            .claim(&worktree.root)
+            .ok_or_else(|| ProjectError::BeingRemoved(name.clone()))?;
+        unchanged(&self.backend, &worktree.root, worktree_id, &name)?;
+        let claim = self
+            .host
+            .claim(&worktree.root)
+            .ok_or(ProjectError::ServerStopping)?;
+        let _terminals =
+            self.terminals
+                .claim(&worktree.root)
+                .map_err(|unclaimed| match unclaimed {
+                    Unclaimed::Open(count) => ProjectError::TerminalsOpen {
+                        name: name.clone(),
+                        count,
+                    },
+                    Unclaimed::Stopping => ProjectError::ServerStopping,
+                })?;
+        let bare = project.root == repository.as_path();
+        let leaving = self.leaving(&worktree.root, &project.root, bare)?;
+        let holding = self.hold(&name, &worktree.root, leaving, &claim)?;
+        removing.moving(holding.moves.iter().map(|moving| moving.lease.id()));
+        #[cfg(test)]
+        self.paused(Step::Changing, &worktree.root);
+        unchanged(&self.backend, &worktree.root, worktree_id, &name)?;
+        let unrecorded = |source| ProjectError::Unrecorded {
+            name: name.clone(),
+            source: Box::new(source),
+        };
+        #[cfg(test)]
+        self.fail(Failing::Record).map_err(unrecorded)?;
+        let remembered =
+            recorded::remember(&self.storage, &repository, &worktree.root, &holding.moves)
+                .map_err(unrecorded)?;
+        let request = RemoveRequest {
+            root: worktree.root,
+            main_root: project.root,
+            branch: worktree.branch,
+            changes: Changes::None,
+        };
+        if let Err(error) = Removal::prepare(&self.backend, &request)
+            .and_then(|(removal, _)| removal.run(&self.backend))
+        {
+            if request.root.is_dir()
+                && let Err(forgetting) =
+                    recorded::forget_leaving(&self.storage, &request.root, &remembered)
+            {
+                tracing::warn!(
+                    %error,
+                    %forgetting,
+                    worktree = %request.root.display(),
+                    "could not forget the sessions a failed removal recorded as leaving"
+                );
+            }
+            return Err(error.into());
+        }
+        let unmoved = |source| ProjectError::Unmoved {
+            name: name.clone(),
+            source: Box::new(source),
+        };
+        #[cfg(test)]
+        self.paused(Step::Gone, &request.root);
+        #[cfg(test)]
+        self.fail(Failing::Move).map_err(unmoved)?;
+        recorded::move_leased(&self.storage, &holding.moves).map_err(unmoved)?;
+        drop(holding);
+        recorded::reconcile_repository(&self.storage, &repository).map_err(unmoved)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn fail(&self, step: Failing) -> Result<(), SessionError> {
+        if self.failing == Some(step) {
+            Err(StorageError::Io(io::Error::other(INJECTED_FAILURE)).into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn storage(&self) -> &StateDir {
+        &self.storage
+    }
+
+    /// Every session a project's own row groups: those in its main checkout,
+    /// below it too, and those in none of its checkouts.
+    pub(crate) fn project_sessions(&self, id: &str) -> Result<Vec<ProjectSession>, ProjectError> {
+        let project = self.project(id)?;
+        let main = project
+            .worktrees
+            .into_iter()
+            .flatten()
+            .filter(|worktree| worktree.main)
+            .flat_map(|worktree| worktree.sessions);
+        Ok(project.sessions.into_iter().chain(main).collect())
+    }
+
+    /// Every session a linked worktree's row groups, below its root too.
+    pub(crate) fn worktree_sessions(&self, id: &str) -> Result<Vec<ProjectSession>, ProjectError> {
+        Ok(self.worktree(id)?.1.sessions)
+    }
+
+    /// Where the saved session `id` works, read once no removal is moving
+    /// it.
+    pub(crate) async fn session_directory(
+        &self,
+        id: &str,
+    ) -> Result<SessionDirectory, ProjectError> {
+        let unknown = || ProjectError::UnknownSession(id.to_owned());
+        let session = id.parse::<SessionRef>().map_err(|_| unknown())?.id();
+        let stored =
+            self.directories()
+                .read(session)
+                .await
+                .map_err(|unsettled| match unsettled {
+                    Unsettled::Read(error) => error,
+                    Unsettled::Moving => ProjectError::StillMoving(id.to_owned()),
+                })?;
+        stored
+            .map(|StoredCwd { cwd, remote }| SessionDirectory { cwd, remote })
+            .ok_or_else(unknown)
+    }
+
+    fn project(&self, id: &str) -> Result<Project, ProjectError> {
+        self.list()?
+            .into_iter()
+            .find(|project| project.id == id)
+            .ok_or_else(|| ProjectError::UnknownProject(id.to_owned()))
+    }
+
+    /// The listed worktree `id` names, and its project.
+    fn worktree(&self, id: &str) -> Result<(Project, Worktree), ProjectError> {
+        self.list()?
+            .into_iter()
+            .find_map(|mut project| {
+                let worktree = project
+                    .worktrees
+                    .take()?
+                    .into_iter()
+                    .find(|worktree| worktree.id == id)?;
+                Some((project, worktree))
+            })
+            .ok_or_else(|| ProjectError::UnknownWorktree(id.to_owned()))
+    }
+
+    /// Every saved session working in the checkout at `root`, taken from the
+    /// whole inventory, which holds the sessions the listing leaves out
+    /// because their directory is gone, each with the directory it moves to
+    /// once the checkout is gone: the same one in `main_root`, else
+    /// `main_root`, and `main_root` itself when it is a `bare` repository,
+    /// whose directories are git's. An ephemeral server also finds the
+    /// sessions saved in the persistent state, which stay where they are.
+    fn leaving(
+        &self,
+        root: &Path,
+        main_root: &Path,
+        bare: bool,
+    ) -> Result<Vec<Leaving>, ProjectError> {
+        let resolved = judged(root);
+        let below = |session: &SessionLocation| {
+            Working::new(Path::new(&session.cwd))
+                .below(&[root, &resolved])
+                .map(Path::to_path_buf)
+        };
+        let mut leaving: Vec<Leaving> = SessionDatabase::open_state(&self.storage)?
+            .local_session_locations()?
+            .into_iter()
+            .filter_map(|session| {
+                let relative = below(&session)?;
+                let destination = if bare {
+                    main_root.to_path_buf()
+                } else {
+                    counterpart(&root.join(relative), root, main_root)
+                };
+                Some(Leaving::Moves(session.into(), destination))
+            })
+            .collect();
+        leaving.extend(
+            self.saved_persistently()?
+                .into_iter()
+                .filter(|session| below(session).is_some())
+                .map(|session| Leaving::Stays(session.into())),
+        );
+        Ok(leaving)
+    }
+
+    /// The sessions saved in the persistent state when this server keeps its
+    /// own elsewhere, as an ephemeral one does, read without writing.
+    fn saved_persistently(&self) -> Result<Vec<SessionLocation>, ProjectError> {
+        if !self.storage.is_ephemeral() {
+            return Ok(Vec::new());
+        }
+        match SessionDatabase::open_read_only(&self.storage.for_class(StateClass::Persistent)) {
+            Ok(database) => Ok(database.local_session_locations()?),
+            Err(SessionError::Storage(StorageError::NotFound(_))) => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Has the ACP host close its sessions inside `root`, then leases every
+    /// session in `leaving`. Refused when the host has one there busy or
+    /// starting, which keeps the rest open, when one closed but has not
+    /// stopped, when one is still open once [`CLOSING_WITHIN`] runs out, when
+    /// another process has one open, or when the host is stopping. Any answer
+    /// but closed holds it, naming the sessions asked about when the host
+    /// named none. The host is asked once its claim is in place, so the
+    /// sessions it has there can only close meanwhile.
+    fn hold(
+        &self,
+        name: &str,
+        root: &Path,
+        leaving: Vec<Leaving>,
+        claim: &HostClaim,
+    ) -> Result<Holding, ProjectError> {
+        let hosted = inside(
+            self.host
+                .open_sessions()
+                .ok_or(ProjectError::ServerStopping)?,
+            root,
+        );
+        let holders = match claim.close_idle(&hosted) {
+            IdleClose::Closed => None,
+            IdleClose::Busy(holders) | IdleClose::StillClosing(holders) if holders.is_empty() => {
+                Some(Holders::open(hosted.clone()))
+            }
+            IdleClose::Busy(holders) | IdleClose::StillClosing(holders) => Some(holders),
+            IdleClose::Stopping => return Err(ProjectError::ServerStopping),
+        };
+        let held = holders.is_some();
+        let Holders {
+            working,
+            stopping,
+            open: still_open,
+        } = holders.unwrap_or_default();
+        let name_of = |id: &CaudraId| {
+            leaving
+                .iter()
+                .map(Leaving::session)
+                .find(|session| session.id == *id)
+                .map_or_else(|| id.to_string(), session_name)
+        };
+        let named_as = |ids: Vec<CaudraId>, state: &'static str| {
+            ids.into_iter()
+                .map(move |id| format!("{} {state}", name_of(&id)))
+        };
+        let mut open: Vec<String> = working
+            .iter()
+            .map(name_of)
+            .chain(named_as(stopping, STILL_STOPPING))
+            .chain(named_as(still_open, STILL_OPEN))
+            .collect();
+        let persistent = self.storage.for_class(StateClass::Persistent);
+        let mut moves = Vec::with_capacity(leaving.len());
+        let mut kept = Vec::new();
+        for leaving in leaving {
+            let session = leaving.session();
+            if held && hosted.contains(&session.id) {
+                continue;
+            }
+            let state_dir = match &leaving {
+                Leaving::Moves(..) => &self.storage,
+                Leaving::Stays(_) => &persistent,
+            };
+            match SessionLease::acquire(state_dir, session.id) {
+                Ok(lease) => match leaving {
+                    Leaving::Moves(_, destination) => moves.push(LeasedMove { lease, destination }),
+                    Leaving::Stays(_) => kept.push(lease),
+                },
+                Err(SessionError::SessionInUse { .. }) => open.push(session_name(session)),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if open.is_empty() {
+            Ok(Holding { moves, _kept: kept })
+        } else {
+            Err(ProjectError::Held {
+                name: name.to_owned(),
+                sessions: named(&open),
+            })
+        }
+    }
+}
+
+/// The project root `path` belongs to and its repository: the bare
+/// repository it is, or the main checkout of the repository it is in, else
+/// the directory itself. `None` when it is gone.
+fn locate(path: &Path) -> Option<(PathBuf, Option<RepositoryKey>)> {
+    if let Some(repository) = checkout::bare_repository(path) {
+        return Some((repository.as_path().to_path_buf(), Some(repository)));
+    }
+    match checkout::discover(path) {
+        Some(checkout) => Some((checkout.main_root, Some(checkout.repository))),
+        None => path
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir())
+            .map(|path| (path, None)),
+    }
+}
+
+fn project(root: PathBuf, found: Found) -> Project {
+    let (worktrees, sessions) = match &found.repository {
+        Some(repository) => {
+            let (worktrees, elsewhere) = checkouts(repository, found.sessions);
+            (Some(worktrees), elsewhere)
+        }
+        None => (
+            None,
+            found
+                .sessions
+                .into_iter()
+                .map(|(session, _)| session.into())
+                .collect(),
+        ),
+    };
+    Project {
+        id: path_id(&root),
+        name: label(None, &root),
+        root,
+        worktrees,
+        sessions,
+        repository: found.repository,
+    }
+}
+
+/// The live checkouts of `repository`, each with the sessions it holds
+/// innermost, so a worktree nested in the main checkout keeps its own, and
+/// the sessions none holds.
+fn checkouts(
+    repository: &RepositoryKey,
+    sessions: Vec<(SessionLocation, PathBuf)>,
+) -> (Vec<Worktree>, Vec<ProjectSession>) {
+    let members: Vec<CheckoutMember> = checkout::members(repository)
+        .into_iter()
+        .filter(|member| !member.prunable)
+        .collect();
+    let mut worktrees: Vec<Worktree> = members
+        .iter()
+        .map(|member| Worktree {
+            id: path_id(&member.root),
+            root: member.root.clone(),
+            branch: member.branch.clone(),
+            main: member.admin.is_none(),
+            sessions: Vec::new(),
+        })
+        .collect();
+    let mut elsewhere = Vec::new();
+    for (session, working) in sessions {
+        match innermost(&members, &working) {
+            Some(index) => worktrees[index].sessions.push(session.into()),
+            None => elsewhere.push(session.into()),
+        }
+    }
+    (worktrees, elsewhere)
+}
+
+fn innermost(members: &[CheckoutMember], cwd: &Path) -> Option<usize> {
+    members
+        .iter()
+        .enumerate()
+        .filter(|(_, member)| cwd.starts_with(&member.root))
+        .max_by_key(|(_, member)| member.root.components().count())
+        .map(|(index, _)| index)
+}
+
+/// An ID that names a listed path without being one, so an ID can only
+/// select what the listing holds.
+fn path_id(path: &Path) -> String {
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    URL_SAFE_NO_PAD.encode(&digest[..ID_BYTES])
+}
+
+/// Refuses the removal of the worktree at `root`, listed as `worktree_id`,
+/// while it has uncommitted changes, and as unknown once it is gone.
+fn unchanged(
+    backend: &Backend,
+    root: &Path,
+    worktree_id: &str,
+    name: &str,
+) -> Result<(), ProjectError> {
+    let changed = backend.git_in(root).changed_files().map_err(|error| {
+        if root.is_dir() {
+            error.into()
+        } else {
+            ProjectError::UnknownWorktree(worktree_id.to_owned())
+        }
+    })?;
+    if changed.is_empty() {
+        Ok(())
+    } else {
+        Err(ProjectError::Dirty {
+            name: name.to_owned(),
+            files: named(&changed),
+        })
+    }
+}
+
+fn named(names: &[String]) -> String {
+    let named = names[..names.len().min(NAMED)].join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => named,
+        more => format!("{named} and {more} more"),
+    }
+}
+
+fn session_name(session: &ProjectSession) -> String {
+    if session.title.is_empty() {
+        session.id.to_string()
+    } else {
+        format!("\"{}\" ({})", session.title, session.id)
+    }
+}
+
+fn lossy<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::ffi::CString;
+    use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::TcpStream;
+    #[cfg(unix)]
+    use std::os::fd::AsRawFd;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    #[cfg(unix)]
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread;
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
+
+    #[cfg(unix)]
+    use axum::response::IntoResponse;
+    use caudra_agent::worktree::git::recording::Recording;
+    use caudra_agent::worktree::git::{Git, GitError};
+    use caudra_agent::worktree::{Backend, GENERATED_BRANCH_PREFIX, WorktreeError};
+    use caudra_storage::StateDir;
+    use caudra_storage::id::{CaudraId, SessionRef};
+    use caudra_storage::sessions::{
+        OpenSession, Session, SessionDatabase, SessionError, SessionLease, TitleSource,
+    };
+    use caudra_terminal_host::bounded_process::{MAX_IN_FLIGHT, ProcessError};
+    use http::{Method, StatusCode};
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{
+        Changing, Failing, LISTING_MOVES_THEM, NAMED, PROJECT_WORKTREES_PATH, PROJECTS_PATH,
+        Project, ProjectError, Projects, SESSION_PATH, STILL_OPEN, STILL_STOPPING, Step,
+        WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
+    };
+    use crate::auth::LOCALHOST;
+    #[cfg(unix)]
+    use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+    #[cfg(unix)]
+    use crate::removals::Wait;
+    use crate::removals::{Holders, IdleClose};
+    use crate::sessions::HostSessions;
+    #[cfg(unix)]
+    use crate::terminal::{OpenRequest, TerminalId, TerminalRefusal, Terminals};
+    use crate::test_server::{
+        FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by, projects_of,
+    };
+    use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
+
+    const MODEL: &str = "test-model";
+    /// Past the moment a stop that cut a removal off would have ended.
+    const PAST_THE_BUDGET: Duration = Duration::from_secs(1);
+    const LEASE_LET_GO: &str = "the stop let a moving session's lease go";
+    const NEVER_CLOSED: &str = "the stop never refused new worktree changes";
+    const SESSIONS_LEFT_RUNNING: &str =
+        "the stop left the sessions running while it waited for a removal";
+    const SERVICE_UNAVAILABLE_STATUS_LINE: &str = "HTTP/1.1 503 Service Unavailable";
+    #[cfg(unix)]
+    const HOOK_STARTED: &str = "hook-started";
+    #[cfg(unix)]
+    const POST_CHECKOUT: &str = "post-checkout";
+    #[cfg(unix)]
+    const FSMONITOR: &str = "fsmonitor";
+    /// Runs once: says through a named pipe which process it is, then holds
+    /// the pipe and outlives the test.
+    #[cfg(unix)]
+    const HOOK: &str = "#!/bin/sh\nmkdir '{started}.ran' 2>/dev/null || exit 0\nexec 3> '{started}'\necho $$ >&3\nexec sleep 3600\n";
+    #[cfg(unix)]
+    const EXECUTABLE: u32 = 0o755;
+    #[cfg(unix)]
+    const FIFO_MODE: libc::mode_t = 0o600;
+    #[cfg(unix)]
+    const NOT_APART: &str = "the worktree git runs in the server's process group";
+    #[cfg(unix)]
+    const GIT_LEFT_RUNNING: &str = "the worktree git still ran once the stop was cut short";
+    #[cfg(unix)]
+    const GIT_STILL_TRACKED: &str = "the stop cut short returned with worktree git tracked";
+    #[cfg(unix)]
+    const ACT_ENDED_FIRST: &str = "the worktree change ended before its hook ran";
+    #[cfg(unix)]
+    const HOOK_NEVER_RAN: &str = "the hook never said it runs";
+    #[cfg(unix)]
+    const HANDSHAKE_POLL: Duration = Duration::from_millis(10);
+    /// Leaves a process holding git's output, and says which.
+    #[cfg(unix)]
+    const LEAVES_OUTPUT_OPEN: &str =
+        "#!/bin/sh\nsh -c 'echo $$ >&3; exec sleep {seconds}' 3>'{left}' &\n";
+    #[cfg(unix)]
+    const LEFT_RUNNING_FOR: Duration = Duration::from_secs(30);
+    #[cfg(unix)]
+    const LEFT_RUNNING: &str = "left-running";
+    const NO_WORKTREE_CHANGED: &str = "so no worktree was created or removed";
+    const STATUS: &str = "status";
+    const MAIN: &str = "main";
+    const STATE: &str = "state";
+    const VOLATILE: &str = "volatile";
+    const BRANCH: &str = "feature/login";
+    const OTHER_BRANCH: &str = "feature/signup";
+    const LINKED: &str = "linked";
+    #[cfg(unix)]
+    const LINK: &str = "link";
+    const NESTED: &str = "src";
+    const BARE: &str = "app.git";
+    const LIBRARY: &str = "library";
+    const SUBMODULE: &str = "vendor";
+    const BLOCKER: &str = "blocker";
+    const TRACKED: &str = "tracked.txt";
+    const CHANGED: &str = "notes ü.txt";
+    #[cfg(unix)]
+    const ODD_FILE: &str = "two\nlines\u{202E}.txt";
+    #[cfg(unix)]
+    const SHOWN_ODD_FILE: &str = "two\\nlines.txt";
+    const TITLE: &str = "Fix the login";
+    const OTHER_TITLE: &str = "Fix the signup";
+    const EVIL_TITLE: &str = "Fix\u{1b}[2J the\nlogin";
+    const SHOWN_EVIL_TITLE: &str = "\"Fix[2J the\\nlogin\"";
+    const COUNTED_REST: &str = " and 2 more. Let the turns finish, or close the sessions, first";
+    const PLAIN: &str = "plain";
+    const ODD_NAME: &str = "two  spaces ü";
+    const UNICODE_BRANCH: &str = "feature/ünï-項目";
+    const NOT_GIT: &str = "notes";
+    const RELATIVE: &str = "some/where";
+    const FOREIGN: &str = "/elsewhere";
+    const PATH_FIELD: &str = "path";
+    const BRANCH_FIELD: &str = "branch";
+    const ID_FIELD: &str = "id";
+    const ROOT_FIELD: &str = "root";
+    const WORKTREES_FIELD: &str = "worktrees";
+    const CWD_FIELD: &str = "cwd";
+    #[cfg(unix)]
+    const SESSIONS_FIELD: &str = "sessions";
+    #[cfg(unix)]
+    const NEXT_CURSOR_FIELD: &str = "nextCursor";
+    #[cfg(unix)]
+    const UNGROUPED: &str =
+        "a row must list every session working in its checkout, however its directory is written";
+    const NO_CONFIG_FILE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    /// Keeps the user's own git config out of the repositories tests make.
+    const NO_CONFIG: [(&str, &str); 2] = [
+        ("GIT_CONFIG_GLOBAL", NO_CONFIG_FILE),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
+    const ALLOW_FILE_SUBMODULES: &str = "protocol.file.allow=always";
+    const HOOKS: &str = "hooks";
+    const UNUSABLE_BRANCH: &str = "two words";
+    /// Git's refusal of it would span two lines.
+    const CONTROL_BRANCH: &str = "two\nwords";
+    /// A control character outside ASCII, which git takes.
+    const C1_BRANCH: &str = "feature/a\u{80}b";
+    const GIT_DIR: &str = ".git";
+    const CONFIG_FILE: &str = "config";
+    #[cfg(unix)]
+    const INFO_DIR: &str = "info";
+    /// Where a repository ignores files in every worktree of its own.
+    #[cfg(unix)]
+    const EXCLUDE_FILE: &str = "exclude";
+    const BROKEN_CONFIG: &str = "[[[\n";
+    const SHORT_LIFETIME: Duration = Duration::from_millis(200);
+    #[cfg(unix)]
+    const SHORT_WAIT: Duration = Duration::from_millis(20);
+    /// Far past any answer a test waits for, and past the short lifetime and
+    /// the drain budget after it, so a server that never answers or keeps a
+    /// connection fails the test instead of hanging it.
+    const HEARD_WITHIN: Duration = Duration::from_secs(30);
+    const NOT_FOUND_STATUS_LINE: &str = "HTTP/1.1 404 Not Found";
+    const NOT_DROPPED: &str = "the server must drop a connection past its lifetime";
+    #[cfg(unix)]
+    const LEFT_WAITING: &str = "a read whose page hung up must leave nothing waiting";
+    const NOT_LEASED: &str = "a session must stay leased while its worktree goes";
+    const REMOVED_UNDER_A_SESSION: &str =
+        "a worktree must stay while a session still stopping runs in it";
+    const LEASE_KEPT: &str = "a refused removal must let go of the sessions it leased";
+    const NOT_CLAIMED: &str = "a removal must claim its worktree from the host";
+    const CLAIM_KEPT: &str = "a removal must let go of its claim once it ends";
+    const CLOSED_BUSY: &str = "a removal held off must close none of the host's sessions";
+    const CLAIMED_DIRTY: &str =
+        "a worktree with changes must be refused before the host is claimed";
+    const SERVER_STOPPING: &str = "the server is stopping";
+    const CHANGES_STUCK: &str = "worktree changes are stuck";
+    /// A shell that runs until its terminal closes.
+    #[cfg(unix)]
+    const KEEPS_RUNNING: &str = "exec cat";
+    #[cfg(unix)]
+    const REMOVED_UNDER_A_TERMINAL: &str =
+        "a worktree must stay while a terminal started in it runs";
+    #[cfg(unix)]
+    const ONE_TERMINAL_OPEN: &str = "1 terminal open in it. Close it first";
+    #[cfg(unix)]
+    const TWO_TERMINALS_OPEN: &str = "2 terminals open in it. Close them first";
+    #[cfg(unix)]
+    const TERMINALS_LEFT_RUNNING: &str =
+        "the stop left the terminals running while it waited for a worktree change";
+    const SERVE_DOCS: &str = include_str!("../../docs/content/serve.md");
+    const STUCK_DOCS_BEFORE: &str = "So does one while ";
+    const STUCK_DOCS_AFTER: &str =
+        " git commands the server started are still starting, running or left behind";
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct Message;
+
+    impl TitleSource for Message {
+        fn first_user_text(&self) -> Option<&str> {
+            None
+        }
+    }
+
+    type TestSession = Session<Message, Value, Value>;
+
+    struct Fixture {
+        temp: TempDir,
+        state_dir: StateDir,
+        host: Arc<FakeHost>,
+        projects: Projects,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self::with_state(|base| StateDir::from_path(base.join(STATE)))
+        }
+
+        /// Sessions in a volatile directory of their own, as `--ephemeral`
+        /// keeps them.
+        fn ephemeral() -> Self {
+            Self::with_state(|base| StateDir::split(base.join(VOLATILE), base.join(STATE)))
+        }
+
+        fn with_state(state_dir: impl FnOnce(&Path) -> StateDir) -> Self {
+            let temp = TempDir::new().unwrap();
+            let state_dir = state_dir(&temp.path().canonicalize().unwrap());
+            fs::create_dir(state_dir.persistent_path()).unwrap();
+            let host = Arc::new(FakeHost::default());
+            let projects = projects_hosted_by(&state_dir, Arc::clone(&host));
+            Self {
+                temp,
+                state_dir,
+                host,
+                projects,
+            }
+        }
+
+        fn pausing(mut self, pause: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+            self.projects = self.rebuilt().pausing(pause);
+            self
+        }
+
+        fn failing(mut self, step: Failing) -> Self {
+            self.projects = self.rebuilt().failing(step);
+            self
+        }
+
+        fn rebuilt(&self) -> Projects {
+            projects_hosted_by(&self.state_dir, Arc::clone(&self.host))
+        }
+
+        /// Has the host open one session working in `cwd`, holding its lease
+        /// when `leased`, as it does once the session has opened.
+        fn hosting(&self, id: CaudraId, cwd: &Path, busy: bool, leased: bool) {
+            self.hosts(id, cwd, busy, false, leased);
+        }
+
+        /// Has the host still stopping one session it closed in `cwd`, which
+        /// holds its lease until it has stopped.
+        fn stopping(&self, id: CaudraId, cwd: &Path) {
+            self.hosts(id, cwd, false, true, true);
+        }
+
+        fn hosts(&self, id: CaudraId, cwd: &Path, busy: bool, stopping: bool, leased: bool) {
+            let lease = leased.then(|| SessionLease::acquire(&self.state_dir, id).unwrap());
+            self.host.hosts(Hosted {
+                open: open_in(id, cwd),
+                busy,
+                stopping,
+                _lease: lease,
+            });
+        }
+
+        fn saved_state(&self) -> StateDir {
+            StateDir::from_path(self.state_dir.persistent_path().to_path_buf())
+        }
+
+        /// A bare clone of a repository with one commit, and a worktree of it
+        /// with a `hooks` directory, as the clone has, both listed.
+        fn bare_with_worktree(&self) -> (PathBuf, PathBuf) {
+            let source = self.repository(MAIN);
+            let bare = self.path(BARE);
+            git(
+                &source,
+                &["clone", "--quiet", "--bare", ".", &bare.to_string_lossy()],
+            );
+            let linked = self.path(LINKED);
+            add_worktree(&bare, &linked);
+            fs::create_dir(linked.join(HOOKS)).unwrap();
+            assert!(bare.join(HOOKS).is_dir());
+            self.projects.add(&bare).unwrap();
+            (bare, linked)
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.temp.path().canonicalize().unwrap().join(name)
+        }
+
+        /// A repository with one commit at `name`.
+        fn repository(&self, name: &str) -> PathBuf {
+            let root = self.path(name);
+            fs::create_dir(&root).unwrap();
+            git(&root, &["init", "--quiet", "--initial-branch=main"]);
+            git(&root, &["config", "user.email", "caudra@example.com"]);
+            git(&root, &["config", "user.name", "Caudra"]);
+            git(&root, &["config", "commit.gpgsign", "false"]);
+            fs::write(root.join(TRACKED), TITLE).unwrap();
+            git(&root, &["add", TRACKED]);
+            git(&root, &["commit", "--quiet", "--message", "initial"]);
+            root
+        }
+
+        fn session_in(&self, cwd: &Path) -> CaudraId {
+            save_session(&self.state_dir, cwd, TITLE)
+        }
+
+        fn cwd_of(&self, id: CaudraId) -> PathBuf {
+            SessionDatabase::open_state(&self.state_dir)
+                .unwrap()
+                .local_session_cwd(id)
+                .unwrap()
+                .map(PathBuf::from)
+                .unwrap()
+        }
+
+        fn only_project(&self) -> Project {
+            let mut projects = self.projects.list().unwrap();
+            assert_eq!(projects.len(), 1, "{projects:?}");
+            projects.remove(0)
+        }
+
+        /// Adds the project at `root` and creates a worktree of it.
+        fn create(&self, root: &Path, branch: Option<&str>) -> Worktree {
+            let project = self.projects.add(root).unwrap();
+            self.projects.create(&project.id, branch, None).unwrap()
+        }
+    }
+
+    fn save_session(state_dir: &StateDir, cwd: &Path, title: &str) -> CaudraId {
+        let mut session = TestSession::new(MODEL, &cwd.to_string_lossy());
+        session.title = title.into();
+        session.save(state_dir).unwrap();
+        session.id
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .envs(NO_CONFIG)
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    /// Adds a worktree on `BRANCH` at `root` the way `git worktree add` does,
+    /// so Caudra has not recorded it.
+    fn add_worktree(repository: &Path, root: &Path) {
+        git(
+            repository,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                BRANCH,
+                &root.to_string_lossy(),
+            ],
+        );
+    }
+
+    fn has_branch(root: &Path, branch: &str) -> bool {
+        Command::new("git")
+            .envs(NO_CONFIG)
+            .arg("-C")
+            .arg(root)
+            .args(["show-ref", "--verify", "--quiet"])
+            .arg(format!("refs/heads/{branch}"))
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn roots_and_main(worktrees: Vec<Worktree>) -> Vec<(PathBuf, bool)> {
+        worktrees
+            .into_iter()
+            .map(|worktree| (worktree.root, worktree.main))
+            .collect()
+    }
+
+    fn open_in(id: CaudraId, cwd: &Path) -> OpenSession {
+        OpenSession {
+            id,
+            cwd: Some(cwd.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn linked_worktrees_group_under_their_main_checkout_with_their_sessions() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fs::create_dir(main.join(NESTED)).unwrap();
+        let in_main = fixture.session_in(&main.join(NESTED));
+        let in_linked = fixture.session_in(&linked);
+
+        let project = fixture.only_project();
+
+        assert_eq!(project.root, main);
+        assert_eq!(project.name, MAIN);
+        let worktrees = project.worktrees.unwrap();
+        let listed: Vec<_> = worktrees
+            .iter()
+            .map(|worktree| {
+                let sessions: Vec<_> = worktree.sessions.iter().map(|session| session.id).collect();
+                (
+                    worktree.root.clone(),
+                    worktree.branch.clone(),
+                    worktree.main,
+                    sessions,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (main.clone(), Some(MAIN.to_owned()), true, vec![in_main]),
+                (linked, Some(BRANCH.to_owned()), false, vec![in_linked]),
+            ]
+        );
+        assert!(project.sessions.is_empty());
+    }
+
+    #[test]
+    fn a_worktree_inside_the_main_checkout_keeps_its_own_sessions() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = main.join(LINKED);
+        add_worktree(&main, &linked);
+        let in_linked = fixture.session_in(&linked);
+
+        let worktrees = fixture.only_project().worktrees.unwrap();
+
+        let sessions: Vec<Vec<CaudraId>> = worktrees
+            .iter()
+            .map(|worktree| worktree.sessions.iter().map(|session| session.id).collect())
+            .collect();
+        assert_eq!(sessions, [vec![], vec![in_linked]]);
+    }
+
+    #[test]
+    fn a_worktree_deleted_outside_git_is_not_listed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fixture.projects.add(&main).unwrap();
+        fs::remove_dir_all(&linked).unwrap();
+
+        assert_eq!(
+            roots_and_main(fixture.projects.worktrees(&path_id(&main)).unwrap()),
+            [(main, true)]
+        );
+    }
+
+    #[test_case(Some(BRANCH) ; "named")]
+    #[test_case(None ; "generated")]
+    fn a_new_worktree_gets_a_branch_and_a_directory_and_is_listed(branch: Option<&str>) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+
+        let created = fixture.create(&main, branch);
+
+        assert!(created.root.is_dir());
+        let name = created.branch.clone().unwrap();
+        match branch {
+            Some(branch) => assert_eq!(name, branch),
+            None => assert!(name.starts_with(GENERATED_BRANCH_PREFIX), "{name}"),
+        }
+        assert!(has_branch(&main, &name));
+        assert_eq!(
+            fixture.projects.worktrees(&path_id(&main)).unwrap()[1],
+            created
+        );
+    }
+
+    #[test]
+    fn removing_a_clean_worktree_keeps_its_branch_and_moves_its_sessions_back() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert!(!created.root.exists());
+        assert!(has_branch(&main, BRANCH));
+        assert_eq!(fixture.cwd_of(id), main);
+        assert_eq!(
+            fixture.projects.worktrees(&path_id(&main)).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_dirty_worktree_stays_and_the_refusal_names_its_changes() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        fs::write(created.root.join(CHANGED), TITLE).unwrap();
+        fs::write(created.root.join(TRACKED), CHANGED).unwrap();
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(
+            matches!(&error, ProjectError::Dirty { files, .. } if *files == format!("{TRACKED}, {CHANGED}")),
+            "{error}"
+        );
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(created.root.join(CHANGED).exists());
+        assert_eq!(fixture.cwd_of(id), created.root);
+        assert!(
+            SessionLease::acquire(&fixture.state_dir, id).is_ok(),
+            "{LEASE_KEPT}"
+        );
+    }
+
+    #[test]
+    fn a_worktree_with_an_open_session_stays_and_the_refusal_names_it() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        let _open = SessionLease::acquire(&fixture.state_dir, id).unwrap();
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(
+            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == format!("\"{TITLE}\" ({id})")),
+            "{error}"
+        );
+        assert!(created.root.is_dir());
+        assert_eq!(fixture.cwd_of(id), created.root);
+    }
+
+    /// A terminal holds the worktree it started in, at its root, in a
+    /// directory inside it, or through a symlink that leads into it, and the
+    /// refusal counts them.
+    #[cfg(unix)]
+    #[test_case(&[""], ONE_TERMINAL_OPEN ; "at_its_root")]
+    #[test_case(&[NESTED], ONE_TERMINAL_OPEN ; "in_a_subdirectory")]
+    #[test_case(&[LINK], ONE_TERMINAL_OPEN ; "through_a_symlink")]
+    #[test_case(&["", NESTED], TWO_TERMINALS_OPEN ; "two_of_them")]
+    fn a_worktree_with_a_terminal_open_in_it_stays_and_the_refusal_counts_them(
+        starts: &[&str],
+        counted: &str,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        fs::create_dir(created.root.join(NESTED)).unwrap();
+        symlink(&created.root, fixture.path(LINK)).unwrap();
+        let terminals = fixture.projects.terminals();
+        let started: Vec<TerminalId> = starts
+            .iter()
+            .map(|start| {
+                let cwd = if *start == LINK {
+                    fixture.path(LINK)
+                } else {
+                    created.root.join(start)
+                };
+                open_terminal(&terminals, &cwd).unwrap()
+            })
+            .collect();
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+        for id in started {
+            terminals.close(id).unwrap();
+        }
+
+        assert!(
+            matches!(&error, ProjectError::TerminalsOpen { count, .. } if *count == starts.len()),
+            "{error}"
+        );
+        assert!(error.to_string().ends_with(counted), "{error}");
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(created.root.is_dir(), "{REMOVED_UNDER_A_TERMINAL}");
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_whose_terminal_closed_is_removed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let terminals = fixture.projects.terminals();
+        let id = open_terminal(&terminals, &created.root).unwrap();
+        terminals.close(id).unwrap();
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert!(!created.root.exists());
+    }
+
+    /// A refused removal lets go of the worktree, so terminals start there
+    /// again.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_removal_lets_terminals_start_in_the_worktree_again() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        let _open = SessionLease::acquire(&fixture.state_dir, id).unwrap();
+        let terminals = fixture.projects.terminals();
+
+        let refused = fixture.projects.remove(&created.id);
+        let started = open_terminal(&terminals, &created.root);
+
+        assert!(
+            matches!(refused, Err(ProjectError::Held { .. })),
+            "{refused:?}"
+        );
+        terminals.close(started.unwrap()).unwrap();
+    }
+
+    /// No terminal starts in a worktree while it is being removed, and one
+    /// elsewhere starts as ever.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_inside_a_worktree_being_removed_is_refused() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let terminals = Arc::new(OnceLock::<Arc<Terminals>>::new());
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let fixture = fixture.pausing({
+            let terminals = Arc::clone(&terminals);
+            let started = Arc::clone(&started);
+            let main = main.clone();
+            move |root| {
+                let terminals = terminals.get().unwrap();
+                let mut started = started.lock().unwrap();
+                started.push(open_terminal(terminals, &root.join(NESTED)));
+                started.push(open_terminal(terminals, &main));
+            }
+        });
+        fs::create_dir(created.root.join(NESTED)).unwrap();
+        assert!(terminals.set(fixture.projects.terminals()).is_ok());
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        let [inside, elsewhere] =
+            <[_; 2]>::try_from(std::mem::take(&mut *started.lock().unwrap())).unwrap();
+        terminals.get().unwrap().close(elsewhere.unwrap()).unwrap();
+        let refused = inside.unwrap_err();
+        assert!(
+            matches!(refused, TerminalRefusal::BeingRemoved(_)),
+            "{refused}"
+        );
+        assert_eq!(refused.into_response().status(), StatusCode::CONFLICT);
+    }
+
+    /// A terminal starting in a worktree and the worktree's removal, let go
+    /// at once, end with exactly one of them refused, whichever comes
+    /// second.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_start_racing_a_removal_leaves_exactly_one_winner() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let terminals = fixture.projects.terminals();
+        let barrier = Barrier::new(2);
+
+        let (started, removed) = thread::scope(|scope| {
+            let started = scope.spawn(|| {
+                barrier.wait();
+                open_terminal(&terminals, &created.root)
+            });
+            barrier.wait();
+            let removed = fixture.projects.remove(&created.id);
+            (started.join().unwrap(), removed)
+        });
+
+        match (&started, &removed) {
+            (Ok(id), Err(ProjectError::TerminalsOpen { count: 1, .. })) => {
+                assert!(created.root.is_dir(), "{REMOVED_UNDER_A_TERMINAL}");
+                terminals.close(*id).unwrap();
+            }
+            (Err(TerminalRefusal::BeingRemoved(_) | TerminalRefusal::NoDirectory(_)), Ok(())) => {
+                assert!(terminals.list().is_empty())
+            }
+            _ => panic!("{started:?} {removed:?}"),
+        }
+    }
+
+    /// A session saved through a symlink, or in a directory deleted since,
+    /// is one the listing cannot place, and still works in the worktree.
+    #[cfg(unix)]
+    #[test_case(true, true ; "symlink_open")]
+    #[test_case(true, false ; "symlink_closed")]
+    #[test_case(false, true ; "deleted_directory_open")]
+    #[test_case(false, false ; "deleted_directory_closed")]
+    fn a_session_the_listing_cannot_place_still_counts_for_its_worktree(
+        through_symlink: bool,
+        open: bool,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let cwd = if through_symlink {
+            let link = fixture.path(LINK);
+            symlink(&created.root, &link).unwrap();
+            link
+        } else {
+            created.root.join(NESTED)
+        };
+        fs::create_dir_all(&cwd).unwrap();
+        let id = fixture.session_in(&cwd);
+        if !through_symlink {
+            fs::remove_dir(&cwd).unwrap();
+        }
+        let lease = open.then(|| SessionLease::acquire(&fixture.state_dir, id).unwrap());
+
+        let removed = fixture.projects.remove(&created.id);
+
+        if open {
+            assert!(
+                matches!(&removed, Err(ProjectError::Held { .. })),
+                "{removed:?}"
+            );
+            assert!(created.root.is_dir());
+        } else {
+            removed.unwrap();
+            assert_eq!(fixture.cwd_of(id), main);
+        }
+        drop(lease);
+    }
+
+    #[test]
+    fn a_removal_keeps_its_sessions_leased_and_starts_out_until_they_have_moved() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fixture.projects.add(&main).unwrap();
+        let held = fixture.session_in(&linked);
+        let state_dir = fixture.state_dir.clone();
+        let host = Arc::clone(&fixture.host);
+        let started = Arc::new(Mutex::new(None));
+        let started_meanwhile = Arc::clone(&started);
+        let fixture = fixture.pausing(move |root| {
+            assert!(
+                matches!(
+                    SessionLease::acquire(&state_dir, held),
+                    Err(SessionError::SessionInUse { .. })
+                ),
+                "{NOT_LEASED}"
+            );
+            assert_eq!(host.claimed(), [root], "{NOT_CLAIMED}");
+            *started_meanwhile.lock().unwrap() = Some(save_session(&state_dir, root, TITLE));
+        });
+
+        fixture.projects.remove(&path_id(&linked)).unwrap();
+
+        let started = started.lock().unwrap().unwrap();
+        assert_eq!(fixture.cwd_of(held), main);
+        assert_eq!(fixture.cwd_of(started), main);
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    #[test]
+    fn a_second_removal_of_a_worktree_being_removed_is_refused() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let (entered, on_entered) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel();
+        let gate = Mutex::new((entered, on_resume));
+        let first_in = AtomicBool::new(true);
+        let fixture = fixture.pausing(move |_| {
+            if first_in.swap(false, Ordering::SeqCst) {
+                let gate = gate.lock().unwrap();
+                gate.0.send(()).unwrap();
+                gate.1.recv_timeout(HEARD_WITHIN).unwrap();
+            }
+        });
+
+        thread::scope(|scope| {
+            let first = scope.spawn(|| fixture.projects.remove(&created.id));
+            on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+            let second = fixture.projects.remove(&created.id);
+            resume.send(()).unwrap();
+
+            assert!(
+                matches!(&second, Err(ProjectError::BeingRemoved(_))),
+                "{second:?}"
+            );
+            assert_eq!(second.unwrap_err().status(), StatusCode::CONFLICT);
+            first.join().unwrap().unwrap();
+        });
+        assert!(matches!(
+            fixture.projects.remove(&created.id),
+            Err(ProjectError::UnknownWorktree(_))
+        ));
+    }
+
+    #[test]
+    fn a_worktree_that_vanishes_during_its_removal_is_not_found() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let fixture = fixture.pausing(|root| fs::remove_dir_all(root).unwrap());
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(matches!(error, ProjectError::UnknownWorktree(_)), "{error}");
+        assert_eq!(error.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn an_ephemeral_server_moves_sessions_out_in_its_own_database() {
+        let fixture = Fixture::ephemeral();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert_eq!(fixture.cwd_of(id), main);
+    }
+
+    #[test]
+    fn a_move_that_fails_after_removal_is_reported_and_the_next_change_makes_it() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        let fixture = fixture.failing(Failing::Move);
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(matches!(error, ProjectError::Unmoved { .. }), "{error}");
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(error.message().ends_with(LISTING_MOVES_THEM), "{error}");
+        assert!(!created.root.exists());
+        assert_eq!(fixture.cwd_of(id), created.root);
+        fixture
+            .projects
+            .create(&path_id(&main), Some(OTHER_BRANCH), None)
+            .unwrap();
+        assert_eq!(fixture.cwd_of(id), main);
+    }
+
+    /// A session saved in the worktree's `hooks`, written through `link`
+    /// when `through_link`, so once the worktree is gone no path under its
+    /// root names it.
+    #[cfg(unix)]
+    #[test_case(false, false ; "main_checkout")]
+    #[test_case(false, true ; "main_checkout_through_a_link")]
+    #[test_case(true, false ; "bare_repository")]
+    #[test_case(true, true ; "bare_repository_through_a_link")]
+    fn sessions_a_removal_could_not_move_move_once_the_projects_are_listed(
+        bare: bool,
+        through_link: bool,
+    ) {
+        let fixture = Fixture::new();
+        let (destination, linked) = if bare {
+            fixture.bare_with_worktree()
+        } else {
+            let main = fixture.repository(MAIN);
+            let linked = fixture.path(LINKED);
+            add_worktree(&main, &linked);
+            fs::create_dir(linked.join(HOOKS)).unwrap();
+            fixture.projects.add(&main).unwrap();
+            (main, linked)
+        };
+        let saved_in = if through_link {
+            let link = fixture.path(LINK);
+            symlink(&linked, &link).unwrap();
+            link
+        } else {
+            linked.clone()
+        };
+        let cwd = saved_in.join(HOOKS);
+        let id = fixture.session_in(&cwd);
+        let state_dir = fixture.state_dir.clone();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |_| {
+            projects_of(&state_dir).failing(Failing::Move)
+        });
+        let (status, body) = signed_in(
+            &server,
+            Method::DELETE,
+            &WORKTREE_PATH.replace("{id}", &path_id(&linked)),
+            None,
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!linked.exists());
+        assert_eq!(fixture.cwd_of(id), cwd);
+
+        let (status, body) = signed_in(&server, Method::GET, PROJECTS_PATH, None);
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fixture.cwd_of(id), destination);
+    }
+
+    /// A session saved at `link`, a symlink inside the worktree to its
+    /// `NESTED`, which the main checkout has too, and not `link`.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_saved_through_a_link_inside_the_worktree_moves_where_the_link_led() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        fs::create_dir(main.join(NESTED)).unwrap();
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fs::create_dir(linked.join(NESTED)).unwrap();
+        let info = main.join(GIT_DIR).join(INFO_DIR);
+        fs::create_dir_all(&info).unwrap();
+        fs::write(info.join(EXCLUDE_FILE), LINK).unwrap();
+        let link = linked.join(LINK);
+        symlink(linked.join(NESTED), &link).unwrap();
+        fixture.projects.add(&main).unwrap();
+        let id = fixture.session_in(&link);
+        let state_dir = fixture.state_dir.clone();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |_| {
+            projects_of(&state_dir).failing(Failing::Move)
+        });
+        let (status, body) = signed_in(
+            &server,
+            Method::DELETE,
+            &WORKTREE_PATH.replace("{id}", &path_id(&linked)),
+            None,
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert!(!linked.exists());
+
+        let (status, body) = signed_in(&server, Method::GET, PROJECTS_PATH, None);
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(fixture.cwd_of(id), main.join(NESTED));
+    }
+
+    /// Git refuses to remove a locked worktree, which a session was saved
+    /// in through `link`; the worktree goes later by other means.
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_git_refused_moves_nothing_once_the_worktree_goes_otherwise() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        git(&main, &["worktree", "lock", &linked.to_string_lossy()]);
+        fixture.projects.add(&main).unwrap();
+        let link = fixture.path(LINK);
+        symlink(&linked, &link).unwrap();
+        let id = fixture.session_in(&link);
+
+        let error = fixture.projects.remove(&path_id(&linked)).unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::CONFLICT, "{error}");
+        git(
+            &main,
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                "--force",
+                &linked.to_string_lossy(),
+            ],
+        );
+        fixture.projects.listing().unwrap();
+        assert_eq!(fixture.cwd_of(id), link);
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_recorded_first_stays() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fixture.projects.add(&main).unwrap();
+        let id = fixture.session_in(&linked);
+        let fixture = fixture.failing(Failing::Record);
+
+        let error = fixture.projects.remove(&path_id(&linked)).unwrap_err();
+
+        assert!(matches!(error, ProjectError::Unrecorded { .. }), "{error}");
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(linked.is_dir());
+        assert_eq!(fixture.cwd_of(id), linked);
+    }
+
+    /// Sessions in the worktree's root and in its `hooks`, one of them
+    /// saved by another Caudra while the removal runs, all move to the bare
+    /// repository itself and none into its own `hooks`.
+    #[test]
+    fn a_bare_repositorys_worktree_sessions_move_to_the_repository_and_not_inside_it() {
+        let fixture = Fixture::new();
+        let (bare, linked) = fixture.bare_with_worktree();
+        let at_root = fixture.session_in(&linked);
+        let in_hooks = fixture.session_in(&linked.join(HOOKS));
+        let state_dir = fixture.state_dir.clone();
+        let started = Arc::new(Mutex::new(None));
+        let started_meanwhile = Arc::clone(&started);
+        let fixture = fixture.pausing(move |root| {
+            *started_meanwhile.lock().unwrap() =
+                Some(save_session(&state_dir, &root.join(HOOKS), TITLE));
+        });
+
+        fixture.projects.remove(&path_id(&linked)).unwrap();
+
+        let started = started.lock().unwrap().unwrap();
+        for id in [at_root, in_hooks, started] {
+            assert_eq!(fixture.cwd_of(id), bare);
+        }
+    }
+
+    #[test_case(true ; "open")]
+    #[test_case(false ; "closed")]
+    fn an_ephemeral_server_holds_and_leaves_alone_the_sessions_saved_persistently(open: bool) {
+        let fixture = Fixture::ephemeral();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let saved_state = fixture.saved_state();
+        let id = save_session(&saved_state, &created.root, TITLE);
+        let lease = open.then(|| SessionLease::acquire(&saved_state, id).unwrap());
+        let paused_state = saved_state.clone();
+        let fixture = fixture.pausing(move |_| {
+            assert!(
+                matches!(
+                    SessionLease::acquire(&paused_state, id),
+                    Err(SessionError::SessionInUse { .. })
+                ),
+                "{NOT_LEASED}"
+            );
+        });
+
+        let removed = fixture.projects.remove(&created.id);
+
+        if open {
+            assert!(
+                matches!(&removed, Err(ProjectError::Held { sessions, .. }) if sessions.contains(&id.to_string())),
+                "{removed:?}"
+            );
+            assert!(created.root.is_dir());
+        } else {
+            removed.unwrap();
+            assert!(!created.root.exists());
+            assert!(
+                SessionLease::acquire(&saved_state, id).is_ok(),
+                "{LEASE_KEPT}"
+            );
+        }
+        let saved_cwd = SessionDatabase::open_state(&saved_state)
+            .unwrap()
+            .local_session_cwd(id)
+            .unwrap();
+        assert_eq!(saved_cwd.map(PathBuf::from), Some(created.root));
+        drop(lease);
+    }
+
+    /// A session the host has busy inside the worktree holds it, named,
+    /// whether the session database holds nothing of it yet, a lease the
+    /// host took, or no lease yet as the host reopens it.
+    #[test_case(None, false, NESTED ; "unsaved")]
+    #[test_case(Some(TITLE), true, "" ; "saved_and_leased_by_the_host")]
+    #[test_case(Some(TITLE), false, "" ; "saved_and_being_reopened")]
+    fn a_busy_session_the_host_has_holds_its_worktree(
+        saved: Option<&str>,
+        leased: bool,
+        below: &str,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let cwd = created.root.join(below);
+        let id = saved.map_or_else(CaudraId::generate, |title| {
+            save_session(&fixture.state_dir, &cwd, title)
+        });
+        fixture.hosting(id, &cwd, true, leased);
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        let expected = saved.map_or_else(|| id.to_string(), |title| format!("\"{title}\" ({id})"));
+        assert!(
+            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+            "{error}"
+        );
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(created.root.is_dir());
+        assert!(fixture.host.closed().is_empty(), "{CLOSED_BUSY}");
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+        if saved.is_some() {
+            assert_eq!(fixture.cwd_of(id), cwd);
+        }
+        fixture.host.hosts_none();
+        fixture.projects.remove(&created.id).unwrap();
+    }
+
+    /// The host closes its idle sessions inside the worktree, which then
+    /// move out with the rest, whether saved yet or not.
+    #[test_case(true ; "saved")]
+    #[test_case(false ; "unsaved")]
+    fn an_idle_session_the_host_has_closes_and_moves_out(saved: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = if saved {
+            fixture.session_in(&created.root)
+        } else {
+            CaudraId::generate()
+        };
+        fixture.hosting(id, &created.root, false, saved);
+
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert_eq!(fixture.host.closed(), [id]);
+        assert!(!created.root.exists());
+        if saved {
+            assert_eq!(fixture.cwd_of(id), main);
+        }
+    }
+
+    /// A session of the host's still there once the removal stops waiting
+    /// keeps the worktree, and the refusal names it as the host says it is:
+    /// busy, though the host's answer saying so came too late, still
+    /// stopping, or still open when the host could not say. Any answer but
+    /// closed holds the worktree, one naming no session included.
+    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders { stopping: vec![id], ..Holders::default() }), Some(STILL_STOPPING) ; "still_stopping")]
+    #[test_case(None, |id| IdleClose::StillClosing(Holders { stopping: vec![id], ..Holders::default() }), Some(STILL_STOPPING) ; "unsaved_still_stopping")]
+    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders { working: vec![id], ..Holders::default() }), None ; "busy_said_too_late")]
+    #[test_case(Some(TITLE), |id| IdleClose::StillClosing(Holders::open(vec![id])), Some(STILL_OPEN) ; "unsaid")]
+    #[test_case(Some(TITLE), |_| IdleClose::StillClosing(Holders::default()), Some(STILL_OPEN) ; "still_closing_naming_none")]
+    #[test_case(Some(TITLE), |_| IdleClose::Busy(Holders::default()), Some(STILL_OPEN) ; "busy_naming_none")]
+    fn a_session_still_there_once_the_wait_runs_out_keeps_the_worktree(
+        saved: Option<&str>,
+        answer: fn(CaudraId) -> IdleClose,
+        said: Option<&str>,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = saved.map_or_else(CaudraId::generate, |title| {
+            save_session(&fixture.state_dir, &created.root, title)
+        });
+        fixture.hosting(id, &created.root, false, true);
+        fixture.host.answers(answer(id));
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        let named = saved.map_or_else(|| id.to_string(), |title| format!("\"{title}\" ({id})"));
+        let expected = said.map_or_else(|| named.clone(), |said| format!("{named} {said}"));
+        assert!(
+            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+            "{error}"
+        );
+        assert_eq!(error.status(), StatusCode::CONFLICT);
+        assert!(created.root.is_dir());
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    /// A session of the host's that closed but is still stopping keeps the
+    /// worktree however often the removal is tried, named as still
+    /// stopping, saved or not, and never as open elsewhere for the lease it
+    /// still holds. Once it has stopped, the removal goes ahead.
+    #[test_case(Some(TITLE) ; "saved")]
+    #[test_case(None ; "unsaved")]
+    fn a_session_still_stopping_keeps_the_worktree_until_it_stops(saved: Option<&str>) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = saved.map_or_else(CaudraId::generate, |title| {
+            save_session(&fixture.state_dir, &created.root, title)
+        });
+        fixture.stopping(id, &created.root);
+
+        let refusals = [(); 2].map(|()| fixture.projects.remove(&created.id).unwrap_err());
+        let kept = created.root.is_dir();
+        fixture.host.hosts_none();
+        fixture.projects.remove(&created.id).unwrap();
+
+        let named = saved.map_or_else(|| id.to_string(), |title| format!("\"{title}\" ({id})"));
+        let expected = format!("{named} {STILL_STOPPING}");
+        for error in refusals {
+            assert!(
+                matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+                "{error}"
+            );
+        }
+        assert!(kept, "{REMOVED_UNDER_A_SESSION}");
+        assert!(fixture.host.closed().is_empty(), "{CLOSED_BUSY}");
+        assert!(!created.root.exists());
+    }
+
+    /// One busy session keeps the worktree and every session of the host's
+    /// in it open, and the refusal names only it.
+    #[test]
+    fn a_busy_session_keeps_the_idle_ones_open_and_alone_is_named() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let idle = fixture.session_in(&created.root);
+        let busy = save_session(&fixture.state_dir, &created.root, OTHER_TITLE);
+        fixture.hosting(idle, &created.root, false, true);
+        fixture.hosting(busy, &created.root, true, true);
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        let expected = format!("\"{OTHER_TITLE}\" ({busy})");
+        assert!(
+            matches!(&error, ProjectError::Held { sessions, .. } if *sessions == expected),
+            "{error}"
+        );
+        assert!(fixture.host.closed().is_empty(), "{CLOSED_BUSY}");
+        assert!(created.root.is_dir());
+    }
+
+    /// A worktree with changes keeps the host's sessions in it open: its
+    /// changes are checked before any closes, and again once its sessions
+    /// are held, so a change made meanwhile keeps it too.
+    #[test_case(true ; "changed_before")]
+    #[test_case(false ; "changed_while_held")]
+    fn a_changed_worktree_stays(before: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        fixture.hosting(id, &created.root, false, true);
+        let fixture = if before {
+            fs::write(created.root.join(CHANGED), TITLE).unwrap();
+            fixture
+        } else {
+            fixture.pausing(|root| fs::write(root.join(CHANGED), TITLE).unwrap())
+        };
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(
+            matches!(&error, ProjectError::Dirty { files, .. } if files == CHANGED),
+            "{error}"
+        );
+        assert!(created.root.join(CHANGED).exists());
+        assert_eq!(fixture.host.closed().is_empty(), before, "{error}");
+        assert_eq!(fixture.host.claims_made() == 0, before, "{CLAIMED_DIRTY}");
+        assert_eq!(fixture.cwd_of(id), created.root);
+    }
+
+    /// A removal the host cannot claim for, that it began stopping under as
+    /// it was asked to close, or whose host the stop took once claimed, so
+    /// that it lists nothing, is refused by name, and nothing has changed:
+    /// a stopping host keeps its sessions until it has stopped.
+    #[test_case(FakeHost::stop ; "already_stopping")]
+    #[test_case(FakeHost::stops_when_asked ; "stopping_during_the_removal")]
+    #[test_case(FakeHost::taken_once_claimed ; "taken_between_the_claim_and_the_listing")]
+    fn a_removal_while_the_server_stops_is_refused(stopping: fn(&FakeHost)) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        stopping(&fixture.host);
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(matches!(&error, ProjectError::ServerStopping), "{error}");
+        assert!(error.to_string().contains(SERVER_STOPPING), "{error}");
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(created.root.is_dir());
+        assert_eq!(fixture.cwd_of(id), created.root);
+        assert!(
+            SessionLease::acquire(&fixture.state_dir, id).is_ok(),
+            "{LEASE_KEPT}"
+        );
+        assert!(fixture.host.claimed().is_empty(), "{CLAIM_KEPT}");
+    }
+
+    /// Every git command creating a worktree, or removing one, may take as
+    /// long as its timeout, and the request holds its connection that long,
+    /// which a worktree on a named branch takes in full.
+    #[test_case(Some(BRANCH), true ; "named_branch")]
+    #[test_case(None, false ; "generated_branch")]
+    fn every_git_command_of_a_worktree_change_fits_the_time_its_request_holds(
+        branch: Option<&str>,
+        takes_it_all: bool,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let added = fixture.projects.add(&main).unwrap();
+
+        let creating = Recording::start();
+        let created = fixture.projects.create(&added.id, branch, None).unwrap();
+        let creation = creating.longest();
+        drop(creating);
+        let removing = Recording::start();
+        fixture.projects.remove(&created.id).unwrap();
+        let removal = removing.longest();
+
+        assert!(creation <= WORKTREE_LIFETIME, "{creation:?}");
+        assert!(removal <= WORKTREE_LIFETIME, "{removal:?}");
+        assert_eq!(creation == WORKTREE_LIFETIME, takes_it_all, "{creation:?}");
+    }
+
+    #[test]
+    fn a_bare_repository_lists_only_linked_worktrees_and_takes_new_ones() {
+        let fixture = Fixture::new();
+        let source = fixture.repository(MAIN);
+        let bare = fixture.path(BARE);
+        git(
+            &source,
+            &["clone", "--quiet", "--bare", ".", &bare.to_string_lossy()],
+        );
+        let linked = fixture.path(LINKED);
+        add_worktree(&bare, &linked);
+
+        let added = fixture.projects.add(&bare).unwrap();
+        let from_linked = fixture.projects.add(&linked).unwrap();
+        let created = fixture
+            .projects
+            .create(&added.id, Some(OTHER_BRANCH), None)
+            .unwrap();
+
+        assert_eq!(added.root, bare);
+        assert_eq!(from_linked.id, added.id);
+        assert_eq!(
+            roots_and_main(fixture.projects.worktrees(&added.id).unwrap()),
+            [(linked, false), (created.root, false)]
+        );
+    }
+
+    #[test]
+    fn a_submodule_groups_its_linked_worktrees_under_its_own_checkout() {
+        let fixture = Fixture::new();
+        let library = fixture.repository(LIBRARY);
+        let main = fixture.repository(MAIN);
+        git(
+            &main,
+            &[
+                "-c",
+                ALLOW_FILE_SUBMODULES,
+                "submodule",
+                "add",
+                "--quiet",
+                &library.to_string_lossy(),
+                SUBMODULE,
+            ],
+        );
+        let submodule = main.join(SUBMODULE);
+        let linked = fixture.path(LINKED);
+        add_worktree(&submodule, &linked);
+
+        let project = fixture.projects.add(&linked).unwrap();
+
+        assert_eq!(project.root, submodule);
+        assert_eq!(
+            roots_and_main(project.worktrees.unwrap()),
+            [(submodule, true), (linked, false)]
+        );
+    }
+
+    #[test_case(2, "f0, f1" ; "all_named")]
+    #[test_case(NAMED + 2, "f0, f1, f2, f3, f4, f5, f6, f7, f8, f9 and 2 more" ; "rest_counted")]
+    fn a_refusal_names_the_first_changed_files_and_counts_the_rest(count: usize, expected: &str) {
+        let changed: Vec<String> = (0..count).map(|index| format!("f{index}")).collect();
+
+        assert_eq!(named(&changed), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_names_an_odd_file_on_one_line() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        fs::write(created.root.join(ODD_FILE), TITLE).unwrap();
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert_eq!(
+            error.message(),
+            format!(
+                "worktree {BRANCH} has uncommitted changes: {SHOWN_ODD_FILE}. Commit, stash or discard them first"
+            )
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_open_sessions_without_controls_and_counts_the_rest() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let _open: Vec<SessionLease> = (0..NAMED + 2)
+            .map(|_| {
+                let id = save_session(&fixture.state_dir, &created.root, EVIL_TITLE);
+                SessionLease::acquire(&fixture.state_dir, id).unwrap()
+            })
+            .collect();
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        let message = error.message();
+        assert!(matches!(error, ProjectError::Held { .. }), "{message}");
+        assert_eq!(
+            message.matches(SHOWN_EVIL_TITLE).count(),
+            NAMED,
+            "{message}"
+        );
+        assert!(message.ends_with(COUNTED_REST), "{message}");
+    }
+
+    #[test_case(Some("-delete"), None ; "option_like_branch")]
+    #[test_case(Some(UNUSABLE_BRANCH), None ; "unusable_branch")]
+    #[test_case(None, Some("no-such-revision") ; "unknown_base")]
+    fn a_branch_or_base_git_refuses_is_a_bad_request(branch: Option<&str>, base: Option<&str>) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let added = fixture.projects.add(&main).unwrap();
+
+        let error = fixture
+            .projects
+            .create(&added.id, branch, base)
+            .unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(fixture.projects.worktrees(&added.id).unwrap().len(), 1);
+    }
+
+    /// A creation that fails because of the request, the repository, or git.
+    enum Failure {
+        UnreadableConfig,
+        UnusableBranch,
+        ControlInBranch,
+        NoCommitYet,
+        BranchInUse,
+    }
+
+    impl Failure {
+        /// Adds a project whose creation fails this way to `projects`, and
+        /// names the branch to ask for.
+        fn project(&self, fixture: &Fixture, projects: &Projects) -> (String, &'static str) {
+            let root = match self {
+                Self::NoCommitYet => {
+                    let root = fixture.path(MAIN);
+                    fs::create_dir(&root).unwrap();
+                    git(&root, &["init", "--quiet"]);
+                    root
+                }
+                _ => fixture.repository(MAIN),
+            };
+            let id = projects.add(&root).unwrap().id;
+            let branch = match self {
+                Self::UnreadableConfig => {
+                    let mut config = fs::OpenOptions::new()
+                        .append(true)
+                        .open(root.join(GIT_DIR).join(CONFIG_FILE))
+                        .unwrap();
+                    config.write_all(BROKEN_CONFIG.as_bytes()).unwrap();
+                    BRANCH
+                }
+                Self::UnusableBranch => UNUSABLE_BRANCH,
+                Self::ControlInBranch => CONTROL_BRANCH,
+                Self::NoCommitYet => BRANCH,
+                Self::BranchInUse => MAIN,
+            };
+            (id, branch)
+        }
+    }
+
+    #[test_case(Failure::UnreadableConfig, StatusCode::INTERNAL_SERVER_ERROR ; "unreadable_config")]
+    #[test_case(Failure::UnusableBranch, StatusCode::BAD_REQUEST ; "unusable_branch")]
+    #[test_case(Failure::ControlInBranch, StatusCode::BAD_REQUEST ; "control_in_branch")]
+    #[test_case(Failure::NoCommitYet, StatusCode::CONFLICT ; "no_commit_yet")]
+    #[test_case(Failure::BranchInUse, StatusCode::CONFLICT ; "branch_in_use")]
+    fn a_failed_creation_answers_for_what_failed(failure: Failure, status: StatusCode) {
+        let fixture = Fixture::new();
+        let (id, branch) = failure.project(&fixture, &fixture.projects);
+
+        let error = fixture
+            .projects
+            .create(&id, Some(branch), None)
+            .unwrap_err();
+
+        assert_eq!(error.status(), status, "{error}");
+    }
+
+    #[test_case(Failure::UnreadableConfig, StatusCode::INTERNAL_SERVER_ERROR ; "unreadable_config")]
+    #[test_case(Failure::UnusableBranch, StatusCode::BAD_REQUEST ; "unusable_branch")]
+    #[test_case(Failure::ControlInBranch, StatusCode::BAD_REQUEST ; "control_in_branch")]
+    #[test_case(Failure::NoCommitYet, StatusCode::CONFLICT ; "no_commit_yet")]
+    #[test_case(Failure::BranchInUse, StatusCode::CONFLICT ; "branch_in_use")]
+    fn a_failed_creation_answers_for_what_failed_over_the_api(
+        failure: Failure,
+        status: StatusCode,
+    ) {
+        let fixture = Fixture::new();
+        let mut created = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            created = Some(failure.project(&fixture, &projects));
+            projects
+        });
+        let (id, branch) = created.unwrap();
+
+        let (answered, body) = signed_in(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &id),
+            Some(json!({ BRANCH_FIELD: branch })),
+        );
+
+        assert_eq!(answered, status, "{body}");
+    }
+
+    /// `check-ref-format` failing to read the repository, rather than
+    /// refusing the name, is the server's fault.
+    #[test]
+    fn a_branch_name_git_could_not_check_is_the_servers_fault() {
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        fs::write(root.join(GIT_DIR).join(CONFIG_FILE), BROKEN_CONFIG).unwrap();
+        let error = Git::new(&root).branch_name(BRANCH).unwrap_err();
+
+        let status = worktree_status(&WorktreeError::Git(error));
+
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn a_worktree_directory_that_cannot_be_made_is_the_servers_fault() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let blocker = fixture.path(BLOCKER);
+        fs::write(&blocker, TITLE).unwrap();
+        let projects = Projects::new(
+            fixture.state_dir.clone(),
+            Backend::git(Some(blocker.join(NESTED))),
+            Arc::clone(&fixture.host) as Arc<dyn HostSessions>,
+        );
+        let added = projects.add(&main).unwrap();
+
+        let error = projects.create(&added.id, Some(BRANCH), None).unwrap_err();
+
+        assert_eq!(error.status(), StatusCode::INTERNAL_SERVER_ERROR, "{error}");
+    }
+
+    #[test]
+    fn the_main_checkout_is_never_removed() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        fixture.projects.add(&main).unwrap();
+
+        let error = fixture.projects.remove(&path_id(&main)).unwrap_err();
+
+        assert!(matches!(error, ProjectError::MainCheckout(root) if root == main));
+        assert!(main.is_dir());
+    }
+
+    #[test]
+    fn a_directory_outside_git_shows_without_worktrees() {
+        let fixture = Fixture::new();
+        let notes = fixture.path(NOT_GIT);
+        fs::create_dir(&notes).unwrap();
+        let id = fixture.session_in(&notes);
+
+        let added = fixture.projects.add(&notes).unwrap();
+
+        assert_eq!(added.worktrees, None);
+        assert_eq!(
+            added
+                .sessions
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            [id]
+        );
+        assert!(matches!(
+            fixture.projects.worktrees(&added.id),
+            Err(ProjectError::NotARepository(_))
+        ));
+        assert!(matches!(
+            fixture.projects.create(&added.id, None, None),
+            Err(ProjectError::NotARepository(_))
+        ));
+    }
+
+    /// Git runs with its messages in C, and names outside ASCII still pass
+    /// whole.
+    #[test_case(PLAIN, BRANCH ; "plain")]
+    #[test_case("my project", BRANCH ; "spaces")]
+    #[test_case("projét ünï 項目", UNICODE_BRANCH ; "unicode")]
+    #[test_case(ODD_NAME, UNICODE_BRANCH ; "spaces_and_unicode")]
+    fn a_project_at_an_odd_path_is_added_branched_and_pruned(name: &str, branch: &str) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(name);
+
+        let added = fixture.projects.add(&main).unwrap();
+        let created = fixture.create(&main, Some(branch));
+        let listed = fixture.projects.worktrees(&added.id).unwrap();
+        fixture.projects.remove(&created.id).unwrap();
+
+        assert_eq!(added.root, main);
+        assert_eq!(added.name, name);
+        assert_eq!(created.branch.as_deref(), Some(branch));
+        assert_eq!(listed[1], created);
+        assert!(!created.root.exists());
+        assert!(has_branch(&main, branch));
+        assert_eq!(fixture.projects.worktrees(&added.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn added_projects_outlive_the_server_and_a_worktree_adds_its_main_checkout() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fixture.projects.add(&linked).unwrap();
+
+        let restarted = projects_of(&fixture.state_dir);
+
+        let roots: Vec<_> = restarted
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|project| project.root)
+            .collect();
+        assert_eq!(roots, [main]);
+    }
+
+    #[test_case("" ; "empty")]
+    #[test_case(".." ; "parent")]
+    #[test_case("../../etc" ; "traversal")]
+    #[test_case(FOREIGN ; "absolute_path")]
+    fn an_id_selects_only_what_the_listing_holds(id: &str) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        fixture.projects.add(&main).unwrap();
+        let foreign = path_id(Path::new(FOREIGN));
+
+        for id in [id, foreign.as_str()] {
+            assert!(matches!(
+                fixture.projects.worktrees(id),
+                Err(ProjectError::UnknownProject(_))
+            ));
+            assert!(matches!(
+                fixture.projects.remove(id),
+                Err(ProjectError::UnknownWorktree(_))
+            ));
+        }
+    }
+
+    /// Every file under `root` with its contents, or `None` for a directory.
+    fn files_under(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut files = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.push((path.clone(), None));
+                    pending.push(path);
+                } else {
+                    files.push((path.clone(), Some(fs::read(&path).unwrap())));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// The status line of `method` on `target`, sent as written, so no
+    /// client resolves its dot segments first.
+    fn raw_status(server: &TestServer, method: &Method, target: &str) -> String {
+        let mut stream = TcpStream::connect(server.server.url().addr()).unwrap();
+        stream.set_read_timeout(Some(HEARD_WITHIN)).unwrap();
+        let body = json!({ BRANCH_FIELD: OTHER_BRANCH }).to_string();
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nhost: {LOCALHOST}\r\nauthorization: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            server.server.secret().bearer(),
+            body.len(),
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut status = String::new();
+        BufReader::new(stream).read_line(&mut status).unwrap();
+        status.trim_end().to_owned()
+    }
+
+    /// IDs that try to climb out of the listing, and the IDs of a repository
+    /// and its worktree that exist but are not listed, reach nothing over
+    /// HTTP, and change nothing on disk.
+    #[test_case("..%2F..%2Fetc" ; "encoded_slashes")]
+    #[test_case("%2e%2e" ; "encoded_dots")]
+    #[test_case("%2E%2E%2F%2E%2E%2Fetc" ; "encoded_dots_and_slashes")]
+    #[test_case(".." ; "parent")]
+    fn an_id_reaches_only_what_the_listing_holds_over_the_api(climbing: &str) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let unlisted = fixture.repository(LIBRARY);
+        let unlisted_worktree = fixture.path(LINKED);
+        add_worktree(&unlisted, &unlisted_worktree);
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            projects
+        });
+        let before = files_under(fixture.temp.path());
+
+        for id in [
+            climbing.to_owned(),
+            path_id(&unlisted),
+            path_id(&unlisted_worktree),
+        ] {
+            let worktrees = PROJECT_WORKTREES_PATH.replace("{id}", &id);
+            let worktree = WORKTREE_PATH.replace("{id}", &id);
+            for (method, target) in [
+                (Method::GET, &worktrees),
+                (Method::POST, &worktrees),
+                (Method::DELETE, &worktree),
+            ] {
+                assert_eq!(
+                    raw_status(&server, &method, target),
+                    NOT_FOUND_STATUS_LINE,
+                    "{method} {target}"
+                );
+            }
+        }
+
+        assert_eq!(files_under(fixture.temp.path()), before);
+    }
+
+    #[test_case(RELATIVE ; "relative")]
+    #[test_case("/no/such/directory" ; "missing")]
+    fn a_path_that_names_no_directory_is_refused(path: &str) {
+        let fixture = Fixture::new();
+        let path = Path::new(path);
+
+        let error = fixture.projects.add(path).unwrap_err();
+
+        if path.is_absolute() {
+            assert!(
+                matches!(error, ProjectError::NotADirectory { .. }),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, ProjectError::Relative(_)), "{error}");
+        }
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(fixture.projects.list().unwrap().is_empty());
+    }
+
+    fn signed_in(
+        server: &TestServer,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, String) {
+        let reply = server.send(method, path, |request| {
+            let request = request.bearer_auth(server.server.secret().expose());
+            match body {
+                Some(body) => request.json(&body),
+                None => request,
+            }
+        });
+        (reply.status, reply.body)
+    }
+
+    #[test_case(C1_BRANCH ; "control_outside_ascii")]
+    fn a_branch_name_git_takes_is_created_over_the_api(branch: &str) {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(MAIN);
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let worktrees_path =
+            PROJECT_WORKTREES_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            &worktrees_path,
+            Some(json!({ BRANCH_FIELD: branch })),
+        );
+
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(created[BRANCH_FIELD], branch);
+        assert!(has_branch(&root, branch));
+    }
+
+    #[test]
+    fn a_worktree_is_created_listed_refused_and_removed_over_the_api() {
+        let server = TestServer::start();
+        let fixture = Fixture::new();
+        let root = fixture.repository(ODD_NAME);
+
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            PROJECTS_PATH,
+            Some(json!({ PATH_FIELD: root })),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let project: Value = serde_json::from_str(&body).unwrap();
+        let worktrees_path =
+            PROJECT_WORKTREES_PATH.replace("{id}", project[ID_FIELD].as_str().unwrap());
+        let (status, body) = signed_in(
+            &server,
+            Method::POST,
+            &worktrees_path,
+            Some(json!({ BRANCH_FIELD: BRANCH })),
+        );
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let created: Value = serde_json::from_str(&body).unwrap();
+        let created_root = PathBuf::from(created[ROOT_FIELD].as_str().unwrap());
+        let worktree_path = WORKTREE_PATH.replace("{id}", created[ID_FIELD].as_str().unwrap());
+
+        let (status, body) = signed_in(&server, Method::GET, &worktrees_path, None);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed[1], created);
+        let (status, body) = signed_in(&server, Method::GET, PROJECTS_PATH, None);
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let projects: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(projects[0][WORKTREES_FIELD], listed);
+
+        fs::write(created_root.join(CHANGED), TITLE).unwrap();
+        let (status, body) = signed_in(&server, Method::DELETE, &worktree_path, None);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains(CHANGED), "{body}");
+
+        fs::remove_file(created_root.join(CHANGED)).unwrap();
+        let (status, body) = signed_in(&server, Method::DELETE, &worktree_path, None);
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(!created_root.exists());
+        let (status, _) = signed_in(&server, Method::DELETE, &worktree_path, None);
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// A worktree's row lists every session working in it: at its root, in a
+    /// directory below, and saved through a link into it, as written; the
+    /// project's row lists its main checkout's and none of the worktree's.
+    #[cfg(unix)]
+    #[test]
+    fn a_row_lists_its_sessions_below_its_root_and_through_a_link_over_the_api() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fs::create_dir(linked.join(NESTED)).unwrap();
+        fs::create_dir(main.join(NESTED)).unwrap();
+        let link = fixture.path(LINK);
+        symlink(&linked, &link).unwrap();
+        let in_linked = [linked.clone(), linked.join(NESTED), link.join(NESTED)];
+        let in_main = [main.join(NESTED)];
+        let mut saved = Vec::new();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            for cwd in in_linked.iter().chain(&in_main) {
+                saved.push((
+                    SessionRef::from(save_session(state_dir, cwd, TITLE)).to_string(),
+                    cwd.clone(),
+                ));
+            }
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            projects
+        });
+        let listed = |path: &str| {
+            let (status, body) = signed_in(&server, Method::GET, path, None);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let page: Value = serde_json::from_str(&body).unwrap();
+            assert!(page[NEXT_CURSOR_FIELD].is_null(), "{body}");
+            let mut rows: Vec<(String, PathBuf)> = page[SESSIONS_FIELD]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row[ID_FIELD].as_str().unwrap().to_owned(),
+                        PathBuf::from(row[CWD_FIELD].as_str().unwrap()),
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let expected = |cwds: &[PathBuf]| {
+            let mut rows: Vec<_> = saved
+                .iter()
+                .filter(|(_, cwd)| cwds.contains(cwd))
+                .cloned()
+                .collect();
+            rows.sort();
+            rows
+        };
+
+        let worktree_row = listed(&WORKTREE_SESSIONS_PATH.replace("{id}", &path_id(&linked)));
+        let project_row = listed(&PROJECT_SESSIONS_PATH.replace("{id}", &path_id(&main)));
+
+        assert_eq!(worktree_row, expected(&in_linked), "{UNGROUPED}");
+        assert_eq!(project_row, expected(&in_main), "{UNGROUPED}");
+    }
+
+    /// A page reopening a chat a removal closed reads where the session
+    /// works from the server, which names the directory the removal moved
+    /// it to, and no session it never saved.
+    #[test]
+    fn a_sessions_directory_is_where_its_removal_moved_it_over_the_api() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fs::create_dir(linked.join(NESTED)).unwrap();
+        fs::create_dir(main.join(NESTED)).unwrap();
+        let mut saved = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            saved = Some(save_session(state_dir, &linked.join(NESTED), TITLE));
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            projects
+        });
+        let session = SESSION_PATH.replace("{id}", &SessionRef::from(saved.unwrap()).to_string());
+        let directory = || {
+            let (status, body) = signed_in(&server, Method::GET, &session, None);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()[CWD_FIELD].clone()
+        };
+        assert_eq!(directory(), json!(linked.join(NESTED)));
+
+        let worktree = WORKTREE_PATH.replace("{id}", &path_id(&linked));
+        let (status, body) = signed_in(&server, Method::DELETE, &worktree, None);
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+
+        assert_eq!(directory(), json!(main.join(NESTED)));
+        for unknown in [
+            CaudraId::generate().to_string(),
+            RELATIVE.replace('/', "%2F"),
+        ] {
+            let (status, body) = signed_in(
+                &server,
+                Method::GET,
+                &SESSION_PATH.replace("{id}", &unknown),
+                None,
+            );
+            assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}: {body}");
+        }
+    }
+
+    /// A page asking where a session works while a removal that has deleted
+    /// the worktree has yet to move it hears where it moved, though the
+    /// symlink the session's directory goes through dangles by then, or,
+    /// once its wait runs out first, that the session is still moving.
+    #[cfg(unix)]
+    #[test_case(None ; "waits_until_moved")]
+    #[test_case(Some(SHORT_WAIT) ; "gives_up_when_its_wait_runs_out")]
+    fn a_sessions_directory_through_a_link_is_read_once_its_removal_moved_it(
+        within: Option<Duration>,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        fs::create_dir(linked.join(NESTED)).unwrap();
+        fs::create_dir(main.join(NESTED)).unwrap();
+        let alias = fixture.path(LINK);
+        symlink(&linked, &alias).unwrap();
+        let (gone, on_gone) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel();
+        let gate = Mutex::new((gone, on_resume));
+        let (waits, waiting) = mpsc::channel();
+        let mut saved = None;
+        let server = &TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            saved = Some(save_session(state_dir, &alias.join(NESTED), TITLE));
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            let projects = projects
+                .pausing_at(Step::Gone, move |_| {
+                    let gate = gate.lock().unwrap();
+                    gate.0.send(()).unwrap();
+                    gate.1.recv_timeout(HEARD_WITHIN).unwrap();
+                })
+                .hearing_reads_wait(move |wait| {
+                    if wait == Wait::Began {
+                        let _ = waits.send(());
+                    }
+                });
+            match within {
+                Some(within) => projects.settling_within(within),
+                None => projects,
+            }
+        });
+        let id = SessionRef::from(saved.unwrap()).to_string();
+        let session = &SESSION_PATH.replace("{id}", &id);
+        let worktree = &WORKTREE_PATH.replace("{id}", &path_id(&linked));
+
+        let (removed, (status, body)) = thread::scope(|scope| {
+            let removal = scope.spawn(|| signed_in(server, Method::DELETE, worktree, None));
+            on_gone.recv_timeout(HEARD_WITHIN).unwrap();
+            let read = scope.spawn(|| signed_in(server, Method::GET, session, None));
+            waiting.recv_timeout(HEARD_WITHIN).unwrap();
+            let read = if within.is_some() {
+                let read = read.join().unwrap();
+                resume.send(()).unwrap();
+                read
+            } else {
+                resume.send(()).unwrap();
+                read.join().unwrap()
+            };
+            (removal.join().unwrap(), read)
+        });
+
+        assert_eq!(removed.0, StatusCode::NO_CONTENT, "{}", removed.1);
+        if within.is_some() {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert!(body.contains(&id), "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let cwd = serde_json::from_str::<Value>(&body).unwrap()[CWD_FIELD].clone();
+            assert_eq!(cwd, json!(main.join(NESTED)));
+        }
+    }
+
+    /// A page that hangs up while it waits to hear where a session a
+    /// removal is moving works leaves nothing of the server waiting on that
+    /// removal.
+    #[cfg(unix)]
+    #[test]
+    fn a_page_that_hangs_up_on_a_directory_read_leaves_nothing_waiting() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let (gone, on_gone) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel();
+        let gate = Mutex::new((gone, on_resume));
+        let (waits, waiting) = mpsc::channel();
+        let mut saved = None;
+        let server = &TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            saved = Some(save_session(state_dir, &linked, TITLE));
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            projects
+                .pausing_at(Step::Gone, move |_| {
+                    let gate = gate.lock().unwrap();
+                    gate.0.send(()).unwrap();
+                    gate.1.recv_timeout(HEARD_WITHIN).unwrap();
+                })
+                .hearing_reads_wait(move |wait| {
+                    let _ = waits.send(wait);
+                })
+        });
+        let session = SESSION_PATH.replace("{id}", &SessionRef::from(saved.unwrap()).to_string());
+        let worktree = &WORKTREE_PATH.replace("{id}", &path_id(&linked));
+        let address = server.server.url().addr();
+
+        let (removed, heard) = thread::scope(|scope| {
+            let removal = scope.spawn(|| signed_in(server, Method::DELETE, worktree, None));
+            on_gone.recv_timeout(HEARD_WITHIN).unwrap();
+            let mut page = TcpStream::connect(address).unwrap();
+            write!(
+                page,
+                "GET {session} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\n\r\n",
+                server.server.secret().expose()
+            )
+            .unwrap();
+            let began = waiting.recv_timeout(HEARD_WITHIN);
+            drop(page);
+            let ended = waiting.recv_timeout(HEARD_WITHIN);
+            resume.send(()).unwrap();
+            (removal.join().unwrap(), [began, ended])
+        });
+
+        assert_eq!(removed.0, StatusCode::NO_CONTENT, "{}", removed.1);
+        assert_eq!(heard, [Ok(Wait::Began), Ok(Wait::Ended)], "{LEFT_WAITING}");
+    }
+
+    /// Sends `method` to `path`, signed in, with `body`, on a connection of
+    /// its own, which it hands back to read the reply from.
+    fn sent(server: &TestServer, method: Method, path: &str, body: Option<Value>) -> TcpStream {
+        let address = server.server.url().addr();
+        let body = body.map(|body| body.to_string()).unwrap_or_default();
+        let mut stream = TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            server.server.secret().expose(),
+            body.len()
+        )
+        .unwrap();
+        stream
+    }
+
+    /// Everything the server sent on `stream` until it closed it.
+    fn reply_on(mut stream: TcpStream) -> String {
+        stream.set_read_timeout(Some(HEARD_WITHIN)).unwrap();
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        reply
+    }
+
+    #[cfg(unix)]
+    fn open_terminal(terminals: &Terminals, cwd: &Path) -> Result<TerminalId, TerminalRefusal> {
+        terminals
+            .start(OpenRequest::new(
+                cwd.to_path_buf(),
+                Some(KEEPS_RUNNING.to_owned()),
+            ))
+            .map(|info| info.id)
+    }
+
+    /// Stops `server` on a thread of its own, telling how the stop ended.
+    fn stopping(server: Server) -> Receiver<Result<(), ServeError>> {
+        let (stopped, stopping) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = stopped.send(server.stop());
+        });
+        stopping
+    }
+
+    /// Pauses at its step until told to go on, saying it got there.
+    fn gate() -> (
+        impl Fn(&Path) + Send + Sync + 'static,
+        Receiver<()>,
+        Sender<()>,
+    ) {
+        let (entered, on_entered) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel();
+        let gate = Mutex::new((entered, on_resume));
+        let pause = move |_: &Path| {
+            let gate = gate.lock().unwrap();
+            gate.0.send(()).unwrap();
+            gate.1.recv_timeout(HEARD_WITHIN).unwrap();
+        };
+        (pause, on_entered, resume)
+    }
+
+    /// A worktree creation that reaches admission only once a stop began
+    /// waiting for the changes is refused as the server stopping, and never
+    /// runs, so the stop ends cleanly with no worktree made.
+    #[test]
+    fn a_change_let_in_only_once_a_stop_waits_is_refused() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (pause, on_entered, resume) = gate();
+        let mut added = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            added = Some((projects.add(&main).unwrap().id, projects.changing()));
+            projects.pausing_at(Step::Admitting, pause)
+        });
+        let (project_id, changing) = added.unwrap();
+        let state_dir = server.state_dir.clone();
+        let creation = sent(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+            Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+        );
+        on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let closed = changing.closed_within(DRAIN_BUDGET + HEARD_WITHIN);
+        resume.send(()).unwrap();
+        let reply = reply_on(creation);
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(
+            reply.starts_with(SERVICE_UNAVAILABLE_STATUS_LINE) && reply.contains(SERVER_STOPPING),
+            "{reply}"
+        );
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+        assert_eq!(
+            projects_of(&state_dir)
+                .worktrees(&project_id)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A worktree creation let in and queued before a stop began waiting,
+    /// that has not begun to run, is waited for past the budget of the rest
+    /// of the server's work, and runs to its end before the stop ends
+    /// cleanly.
+    #[test]
+    fn a_stop_waits_for_a_change_let_in_before_it_runs() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (pause, on_entered, resume) = gate();
+        let mut added = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            added = Some((projects.add(&main).unwrap().id, projects.changing()));
+            projects.pausing_at(Step::Queued, pause)
+        });
+        let (project_id, changing) = added.unwrap();
+        let state_dir = server.state_dir.clone();
+        let _creation = sent(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+            Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+        );
+        on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let closed = changing.closed_within(DRAIN_BUDGET + HEARD_WITHIN);
+        let waited = stopping.recv_timeout(RUNTIME_STOP_BUDGET + PAST_THE_BUDGET);
+        resume.send(()).unwrap();
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(
+            matches!(waited, Err(RecvTimeoutError::Timeout)),
+            "{waited:?}"
+        );
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+        assert_eq!(
+            projects_of(&state_dir)
+                .worktrees(&project_id)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    /// A stop closes the terminals before it waits for a worktree change, so
+    /// none runs on for as long as the change takes, and starts none
+    /// meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_closes_the_terminals_before_it_waits_for_a_change() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (pause, on_entered, resume) = gate();
+        let mut added = None;
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            let projects = projects_of(state_dir);
+            added = Some((
+                projects.add(&main).unwrap().id,
+                projects.changing(),
+                projects.terminals(),
+            ));
+            projects.pausing_at(Step::Queued, pause)
+        });
+        let (project_id, changing, terminals) = added.unwrap();
+        open_terminal(&terminals, &main).unwrap();
+        let _creation = sent(
+            &server,
+            Method::POST,
+            &PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+            Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+        );
+        on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let closed = changing.closed_within(DRAIN_BUDGET + HEARD_WITHIN);
+        let listed = terminals.list();
+        let refused = open_terminal(&terminals, &main);
+        resume.send(()).unwrap();
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(listed.is_empty(), "{TERMINALS_LEFT_RUNNING}");
+        assert!(
+            matches!(refused, Err(TerminalRefusal::Stopping)),
+            "{refused:?}"
+        );
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+    }
+
+    /// A stop stops the sessions while a removal that deleted its worktree
+    /// is still to move its sessions, then waits, past the budget of the
+    /// rest of the server's work, for it to move them, which stay leased
+    /// until then, and then stops cleanly.
+    #[test]
+    fn a_stop_stops_the_sessions_then_waits_for_a_removal_to_move_its_sessions() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        let (pause, on_gone, resume) = gate();
+        let (sessions_stopped, on_sessions_stopped) = mpsc::channel();
+        let mut saved = None;
+        let server = TestServer::start_hosting(Arc::new(Stops(sessions_stopped)), |state_dir| {
+            let id = save_session(state_dir, &linked, TITLE);
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            saved = Some((id, projects.changing()));
+            projects.pausing_at(Step::Gone, pause)
+        });
+        let (id, changing) = saved.unwrap();
+        let state_dir = server.state_dir.clone();
+        let _removal = sent(
+            &server,
+            Method::DELETE,
+            &WORKTREE_PATH.replace("{id}", &path_id(&linked)),
+            None,
+        );
+        on_gone.recv_timeout(HEARD_WITHIN).unwrap();
+        let stopping = stopping(server.server);
+
+        let sessions = on_sessions_stopped.recv_timeout(DRAIN_BUDGET + HEARD_WITHIN);
+        let closed = changing.closed_within(HEARD_WITHIN);
+        let waited = stopping.recv_timeout(RUNTIME_STOP_BUDGET + PAST_THE_BUDGET);
+        let leased = SessionLease::acquire(&state_dir, id).is_err();
+        resume.send(()).unwrap();
+        let stopped = stopping.recv_timeout(HEARD_WITHIN);
+
+        assert_eq!(sessions, Ok(()), "{SESSIONS_LEFT_RUNNING}");
+        assert!(closed, "{NEVER_CLOSED}");
+        assert!(
+            matches!(waited, Err(RecvTimeoutError::Timeout)),
+            "{waited:?}"
+        );
+        assert!(leased, "{LEASE_LET_GO}");
+        assert!(matches!(stopped, Ok(Ok(()))), "{stopped:?}");
+        assert_eq!(
+            SessionDatabase::open_state(&state_dir)
+                .unwrap()
+                .local_session_cwd(id)
+                .unwrap()
+                .map(PathBuf::from),
+            Some(main)
+        );
+    }
+
+    /// The change waits until a connection made after it, whose request
+    /// never finishes, has been dropped at the end of its lifetime and the
+    /// drain budget after it, so a connection that only lived by its
+    /// lifetime would be gone by then too.
+    #[test_case(Method::DELETE, StatusCode::NO_CONTENT ; "removal")]
+    #[test_case(Method::POST, StatusCode::CREATED ; "creation")]
+    fn a_worktree_change_that_outlasts_the_connection_lifetime_still_answers(
+        method: Method,
+        expected: StatusCode,
+    ) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let (entered, on_entered) = mpsc::channel();
+        let (resume, on_resume) = mpsc::channel();
+        let gate = Mutex::new((entered, on_resume));
+        let mut ids = None;
+        let server = &TestServer::start_with_projects(
+            Limits {
+                lifetime: SHORT_LIFETIME,
+                ..SERVE_LIMITS
+            },
+            |state_dir| {
+                let projects = projects_of(state_dir);
+                let added = projects.add(&main).unwrap();
+                let created = projects.create(&added.id, Some(BRANCH), None).unwrap();
+                ids = Some((added.id, created.id));
+                projects.pausing(move |_| {
+                    let gate = gate.lock().unwrap();
+                    gate.0.send(()).unwrap();
+                    gate.1.recv_timeout(HEARD_WITHIN).unwrap();
+                })
+            },
+        );
+        let (project_id, worktree_id) = ids.unwrap();
+        let (path, body) = if method == Method::POST {
+            (
+                PROJECT_WORKTREES_PATH.replace("{id}", &project_id),
+                Some(json!({ BRANCH_FIELD: OTHER_BRANCH })),
+            )
+        } else {
+            (WORKTREE_PATH.replace("{id}", &worktree_id), None)
+        };
+        let path = &path;
+
+        let (status, body) = thread::scope(move |scope| {
+            let change = scope.spawn(move || signed_in(server, method, path, body));
+            on_entered.recv_timeout(HEARD_WITHIN).unwrap();
+            let mut later = TcpStream::connect(server.server.url().addr()).unwrap();
+            later.set_read_timeout(Some(HEARD_WITHIN)).unwrap();
+            later.write_all(UNFINISHED_BODY.as_bytes()).unwrap();
+            let dropped = later.read(&mut [0; 1]);
+            resume.send(()).unwrap();
+            assert!(
+                matches!(dropped, Ok(0))
+                    || dropped.is_err_and(|error| error.kind() == ErrorKind::ConnectionReset),
+                "{NOT_DROPPED}"
+            );
+            change.join().unwrap()
+        });
+
+        assert_eq!(status, expected, "{body}");
+    }
+
+    /// The git of a worktree creation runs in a process group of its own,
+    /// with the hooks it starts, so the terminal's Ctrl-C never reaches it,
+    /// and a stop cut short kills it before it ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_cut_short_kills_the_worktree_git_it_ran_apart() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let hooks = fixture.path(HOOKS);
+        fs::create_dir(&hooks).unwrap();
+        git(
+            &main,
+            &["config", "core.hooksPath", &hooks.display().to_string()],
+        );
+        let project = fixture.projects.add(&main).unwrap();
+
+        assert_a_stop_cut_short_kills(&fixture, &hooks.join(POST_CHECKOUT), || {
+            fixture.projects.create(&project.id, Some(BRANCH), None)
+        });
+    }
+
+    /// A hook that leaves a process holding git's output holds up the
+    /// creation no longer than git runs and the output's grace after: it
+    /// succeeds, with the process left running.
+    #[cfg(unix)]
+    #[test]
+    fn a_creation_whose_hook_leaves_its_output_open_succeeds() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let hooks = fixture.path(HOOKS);
+        fs::create_dir(&hooks).unwrap();
+        git(
+            &main,
+            &["config", "core.hooksPath", &hooks.display().to_string()],
+        );
+        let pipe = fixture.path(LEFT_RUNNING);
+        let mut left = Writer::at(&pipe);
+        let hook = hooks.join(POST_CHECKOUT);
+        fs::write(
+            &hook,
+            LEAVES_OUTPUT_OPEN
+                .replace("{seconds}", &LEFT_RUNNING_FOR.as_secs().to_string())
+                .replace("{left}", &pipe.display().to_string()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, Permissions::from_mode(EXECUTABLE)).unwrap();
+        let project = fixture.projects.add(&main).unwrap();
+        let called = Instant::now();
+
+        let created = fixture.projects.create(&project.id, Some(BRANCH), None);
+
+        let took = called.elapsed();
+        assert!(created.is_ok(), "{:?}", created.err());
+        assert!(took < LEFT_RUNNING_FOR, "{took:?}");
+        assert!(left.alive().is_some());
+    }
+
+    /// The git status a removal checks the worktree with runs apart too.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_cut_short_kills_the_status_git_of_a_removal() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let monitor = fixture.path(FSMONITOR);
+        git(
+            &main,
+            &["config", "core.fsmonitor", &monitor.display().to_string()],
+        );
+
+        assert_a_stop_cut_short_kills(&fixture, &monitor, || fixture.projects.remove(&created.id));
+    }
+
+    /// Installs `hook` for the git `act` starts. Once it runs, a stop is
+    /// cut short, and must have killed it, in the group of a git the server
+    /// tracked, and with it all the server tracked, by the time it returns.
+    #[cfg(unix)]
+    fn assert_a_stop_cut_short_kills<T: Send>(
+        fixture: &Fixture,
+        hook: &Path,
+        act: impl FnOnce() -> Result<T, ProjectError> + Send,
+    ) {
+        let started = fixture.path(HOOK_STARTED);
+        fs::write(
+            hook,
+            HOOK.replace("{started}", &started.display().to_string()),
+        )
+        .unwrap();
+        fs::set_permissions(hook, Permissions::from_mode(EXECUTABLE)).unwrap();
+        let mut hook_runs = Writer::at(&started);
+        let changing = fixture.projects.changing();
+        let _change = changing.start();
+
+        let (finished, apart, ended, all_killed) = thread::scope(|scope| {
+            let acting = scope.spawn(act);
+            let Some(pid) = hook_runs.pid_within(|| acting.is_finished()) else {
+                panic!("{ACT_ENDED_FIRST}: {:?}", acting.join().unwrap().err());
+            };
+            let tracked = changing.processes().running_within(HEARD_WITHIN);
+            // SAFETY: getpgid only reads.
+            let apart = tracked.contains(&unsafe { libc::getpgid(pid) });
+            changing.cut_short();
+            let finished = crate::finish_worktree_changes(&changing);
+            let all_killed = changing.kill_within(Duration::ZERO);
+            (finished, apart, hook_runs.ended_within(), all_killed)
+        });
+
+        assert!(apart, "{NOT_APART}");
+        assert!(ended, "{GIT_LEFT_RUNNING}");
+        assert!(all_killed, "{GIT_STILL_TRACKED}");
+        assert!(
+            matches!(finished, Err(crate::ServeError::ChangesUnfinished)),
+            "{finished:?}"
+        );
+    }
+
+    /// A process a test has git start, which writes its process ID to a
+    /// named pipe it alone holds open while it lives, so the pipe says
+    /// whether it does. Killed when dropped while it does.
+    #[cfg(unix)]
+    struct Writer {
+        pipe: fs::File,
+        said: Vec<u8>,
+    }
+
+    #[cfg(unix)]
+    impl Writer {
+        /// Makes the named pipe at `path`, and opens it before the process
+        /// starts, so the process can open it to write.
+        fn at(path: &Path) -> Self {
+            let named = CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: mkfifo only creates the named pipe at a path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(named.as_ptr(), FIFO_MODE) }, 0);
+            let pipe = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+                .unwrap();
+            Self {
+                pipe,
+                said: Vec::new(),
+            }
+        }
+
+        /// Its process ID once it has said it, while it holds the pipe.
+        fn alive(&mut self) -> Option<libc::pid_t> {
+            let mut chunk = [0; 32];
+            loop {
+                match (&self.pipe).read(&mut chunk) {
+                    Ok(0) => return None,
+                    Ok(read) => self.said.extend_from_slice(&chunk[..read]),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            let line = self.said.strip_suffix(b"\n")?;
+            Some(String::from_utf8_lossy(line).parse().unwrap())
+        }
+
+        /// Its process ID, heard within [`HEARD_WITHIN`]; `None` when
+        /// `ended` says what starts it ended first.
+        fn pid_within(&mut self, ended: impl Fn() -> bool) -> Option<libc::pid_t> {
+            let called = Instant::now();
+            loop {
+                if let Some(pid) = self.alive() {
+                    return Some(pid);
+                }
+                if ended() {
+                    return None;
+                }
+                assert!(called.elapsed() < HEARD_WITHIN, "{HOOK_NEVER_RAN}");
+                thread::sleep(HANDSHAKE_POLL);
+            }
+        }
+
+        /// Whether, once it said which it is, it ended within
+        /// [`HEARD_WITHIN`]: a kill of its group can reach it a little
+        /// after its git has ended.
+        fn ended_within(&mut self) -> bool {
+            let called = Instant::now();
+            while self.alive().is_some() {
+                let left = HEARD_WITHIN.saturating_sub(called.elapsed());
+                if left.is_zero() {
+                    return false;
+                }
+                let mut ready = libc::pollfd {
+                    fd: self.pipe.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let milliseconds =
+                    libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+                // SAFETY: poll only writes the events of the one open pipe it
+                // is given.
+                unsafe { libc::poll(&raw mut ready, 1, milliseconds) };
+            }
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            if let Some(pid) = self.alive() {
+                // SAFETY: the process is this test's, and its pipe shows it
+                // still lives.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// A stop that refuses a removal's git once the host has closed its idle
+    /// sessions says only that the worktree was not removed, and the
+    /// sessions it closed are closed.
+    #[test]
+    fn a_removal_a_stop_refuses_after_closing_sessions_says_no_worktree_was_removed() {
+        let stopping = Arc::new(OnceLock::<Arc<Changing>>::new());
+        let fixture = Fixture::new().pausing({
+            let stopping = Arc::clone(&stopping);
+            move |_| {
+                if let Some(changing) = stopping.get() {
+                    changing.kill_within(Duration::ZERO);
+                }
+            }
+        });
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        fixture.hosting(id, &created.root, false, true);
+        assert!(stopping.set(fixture.projects.changing()).is_ok());
+
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+
+        assert!(matches!(error, ProjectError::ServerStopping), "{error}");
+        assert!(error.message().contains(NO_WORKTREE_CHANGED), "{error}");
+        assert_eq!(fixture.host.closed(), [id]);
+        assert!(created.root.exists());
+    }
+
+    #[test_case(ProjectError::from(stopped_git()) ; "git")]
+    #[test_case(ProjectError::from(WorktreeError::Git(stopped_git())) ; "worktree")]
+    fn git_a_stop_kept_from_starting_reads_as_the_server_stopping(error: ProjectError) {
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message().contains(SERVER_STOPPING), "{error}");
+    }
+
+    fn stopped_git() -> GitError {
+        GitError::Run {
+            command: STATUS,
+            source: ProcessError::Stopped,
+        }
+    }
+
+    #[test_case(ProjectError::from(busy_git()) ; "git")]
+    #[test_case(ProjectError::from(WorktreeError::Git(busy_git())) ; "worktree")]
+    fn git_refused_for_too_much_still_running_reads_as_changes_stuck(error: ProjectError) {
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message().contains(CHANGES_STUCK), "{error}");
+    }
+
+    #[test]
+    fn the_docs_say_how_many_git_commands_leave_changes_stuck() {
+        assert!(SERVE_DOCS.contains(&format!(
+            "{STUCK_DOCS_BEFORE}{MAX_IN_FLIGHT}{STUCK_DOCS_AFTER}"
+        )));
+    }
+
+    fn busy_git() -> GitError {
+        GitError::Run {
+            command: STATUS,
+            source: ProcessError::Busy,
+        }
+    }
+}

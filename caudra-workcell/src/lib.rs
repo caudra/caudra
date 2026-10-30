@@ -157,6 +157,8 @@ pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "execution_environment",
 ];
 const WEBSEARCH_TOOL: &str = "websearch";
+const PRESENTED_TOOL_RUNS_NOTHING: &str =
+    "this tool only shows the calls a stored session made; open the session to run it";
 /// The year a description states when the clock cannot be read.
 const FALLBACK_YEAR: i32 = 2026;
 const REFS_REACHED_UNIT: &str = "reached";
@@ -615,6 +617,28 @@ impl WorkcellHost {
     }
 }
 
+/// Registers every Workcell tool by its name and kind, without a host to run
+/// it, so the calls a stored session made show as a running session shows them.
+pub fn register_presentation(registry: &ToolRegistry) -> Result<(), RegistryError> {
+    let entries: Vec<_> = canonical_remote_specs()
+        .into_iter()
+        .filter_map(|spec| {
+            let kind = ToolKind::from_name(spec.name)?;
+            let source = ToolSource::Native {
+                owner: OWNER.into(),
+                contract: spec.contract_id.into(),
+                trusted: true,
+            };
+            Some((
+                Arc::new(PresentedTool { kind, spec }) as Arc<dyn Tool>,
+                source,
+                kind.effect(),
+            ))
+        })
+        .collect();
+    registry.register_many_audited(entries)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteHostRegistrationError {
     #[error("remote Workcell endpoint is also configured as generic MCP")]
@@ -962,6 +986,38 @@ impl Tool for WorkcellTool {
             raw_input,
             prepared: Mutex::new(None),
         }))
+    }
+}
+
+/// A Workcell tool that only names a stored call's kind and runs nothing.
+struct PresentedTool {
+    kind: ToolKind,
+    spec: ToolSpec,
+}
+
+impl Tool for PresentedTool {
+    fn name(&self) -> &str {
+        self.spec.name
+    }
+
+    fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
+        Cow::Borrowed(&self.spec.description)
+    }
+
+    fn schema(&self) -> Value {
+        Value::Object(self.spec.input_schema.clone())
+    }
+
+    fn audience(&self) -> ToolAudience {
+        self.kind.audience()
+    }
+
+    fn tool_kind(&self) -> Option<&str> {
+        Some(self.kind.presentation_kind())
+    }
+
+    fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        Err(ParseError::custom(PRESENTED_TOOL_RUNS_NOTHING))
     }
 }
 
@@ -9049,6 +9105,31 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn presented_tools_show_the_kinds_the_host_registers_and_run_nothing() {
+        let root = TempDir::new().expect("tempdir");
+        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let (hosted, presented) = (ToolRegistry::new(), ToolRegistry::new());
+        host.register(&hosted).unwrap();
+        register_presentation(&presented).unwrap();
+        let kinds = |registry: &ToolRegistry| {
+            registry
+                .iter()
+                .iter()
+                .map(|entry| {
+                    let kind = entry.tool.tool_kind().map(str::to_owned);
+                    (entry.name().to_owned(), kind)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+
+        assert_eq!(kinds(&presented), kinds(&hosted));
+        for entry in presented.iter().iter() {
+            let refused = entry.tool.parse(&json!({})).err().expect("runs nothing");
+            assert!(refused.to_string().contains(PRESENTED_TOOL_RUNS_NOTHING));
+        }
     }
 
     #[test]

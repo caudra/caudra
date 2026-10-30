@@ -337,6 +337,7 @@ fn agent_params(
 fn prompt(message: &str) -> AgentInput {
     AgentInput {
         message: message.into(),
+        message_id: None,
         mode: AgentMode::Build,
         plan: None,
         images: Vec::new(),

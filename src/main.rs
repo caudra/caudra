@@ -21,6 +21,7 @@ use caudra_config::FeatureFlags;
 use clap::error::ErrorKind;
 
 use cli::Cli;
+use cmd::HeldToExit;
 use startup::Startup;
 
 /// How long a final telemetry export may take before caudra stops waiting.
@@ -54,19 +55,23 @@ fn main() -> ExitCode {
         Err(err) => return report_parse_error(&err),
     };
     progress::install();
-    let result = cmd::dispatch(cli, startup);
+    let mut held = HeldToExit::default();
+    let result = cmd::dispatch(cli, startup, &mut held);
     caudra_storage::deferred::flush_all(DEFERRED_FLUSH_TIMEOUT);
     // Detached export tasks die with the process, so drain them once every
     // command has released its resources.
     caudra_otel::shutdown(TELEMETRY_SHUTDOWN_TIMEOUT);
     caudra_storage::log::flush_blocking(LOG_FLUSH_TIMEOUT);
-    match result {
-        Ok(cmd::Finish::Exit(code)) => code,
-        Ok(cmd::Finish::Restart(command)) => cmd::restart(command),
-        Err(e) => {
-            print_error(&e);
-            ExitCode::FAILURE
-        }
+    let finish = result.unwrap_or_else(|e| {
+        print_error(&e);
+        cmd::Finish::Exit(ExitCode::FAILURE)
+    });
+    // Last, so what a command left running keeps its state until the
+    // process has nothing else to do.
+    drop(held);
+    match finish {
+        cmd::Finish::Exit(code) => code,
+        cmd::Finish::Restart(command) => cmd::restart(command),
     }
 }
 
