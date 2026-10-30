@@ -19,6 +19,7 @@ mod projects;
 mod removals;
 mod routes;
 mod sessions;
+pub mod stamp;
 mod status;
 mod take_over;
 mod terminal;

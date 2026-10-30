@@ -8,6 +8,8 @@ ARGS ?=
 LUA_SOURCES := caudra-lua/lua caudra-lua/example caudra-lua/tests/lua
 WEB_DIR := caudra-serve/web
 BUN := bun --no-env-file
+WEB_UI ?= 1
+WEB_UI_FEATURES := $(if $(filter 1,$(WEB_UI)),--features caudra-serve/web-ui)
 
 include scripts/cargo-cache.mk
 
@@ -53,11 +55,12 @@ help:
 		'  make workcell-doc-test  Run Workcell doctests' \
 		'  make machete        Check unused dependencies' \
 		'  make hakari         Check the workspace-hack is current' \
-		'  make web            Build the web UI that --features web-ui embeds (needs bun)' \
+		'  make web            Build and test the web UI that Make builds embed (needs bun)' \
 		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
+		'Web UI: Make builds embed it with bun, or from CAUDRA_WEB_UI_DIST; opt out with WEB_UI=0' \
 		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
 
 code-worker:
@@ -67,32 +70,32 @@ incremental-sweep:
 	$(PYTHON) scripts/sweep-incremental.py
 
 install: code-worker incremental-sweep
-	$(CARGO) install --locked --path . --force
+	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
 
 install-fast: code-worker incremental-sweep
-	$(CARGO) install --locked --path . --force --profile release-fast
+	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
 
 build: code-worker incremental-sweep
-	$(CARGO) build $(ARGS)
+	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
 
 check: code-worker incremental-sweep
-	$(CARGO) check --workspace --tests $(ARGS)
+	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)
 
 run: code-worker incremental-sweep
-	$(CARGO) run --package caudra $(ARGS)
+	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
 test: code-worker incremental-sweep
-	WORKCELL_REQUIRE_CODE_WORKER=1 $(CARGO) nextest run --workspace $(ARGS)
+	WORKCELL_REQUIRE_CODE_WORKER=1 $(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
 test-mcp-servers: code-worker incremental-sweep
 	WORKCELL_REQUIRE_CODE_WORKER=1 $(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
 lint: code-worker incremental-sweep
-	$(CARGO) clippy --all --tests -- -D warnings
+	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
 lint-fix: code-worker incremental-sweep
-	$(CARGO) clippy --all --tests --fix
+	$(CARGO) clippy --all --tests --fix $(WEB_UI_FEATURES)
 
 fmt-check:
 	$(CARGO) fmt --all -- --check
@@ -118,6 +121,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
+	$(PYTHON) scripts/test-web-ui-stamp.py
 
 formats-lint:
 	$(PYTHON) scripts/persisted-formats.py lint

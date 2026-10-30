@@ -8,11 +8,12 @@ use include_dir::{Dir, File, include_dir};
 
 use crate::auth::random_token;
 use crate::routes::ONLY_OWN_RESOURCES;
+use crate::stamp::STAMP_FILE;
 
-/// The web UI `bun run build` wrote, which `build.rs` runs with the feature.
-static WEB_UI: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/web/dist");
+/// The web UI `build.rs` built with bun or took from `CAUDRA_WEB_UI_DIST`.
+static WEB_UI: Dir<'static> = include_dir!("$CAUDRA_WEB_UI_EMBED");
 /// Embedded on its own so a build without it fails to compile.
-const INDEX_PAGE: &str = include_str!("../web/dist/index.html");
+const INDEX_PAGE: &str = include_str!(concat!(env!("CAUDRA_WEB_UI_EMBED"), "/index.html"));
 /// What `web/index.html` holds where each load's style nonce goes.
 const NONCE_PLACEHOLDER: &str = "__CAUDRA_STYLE_NONCE__";
 const INDEX: &str = "index.html";
@@ -54,7 +55,9 @@ async fn serve(method: Method, uri: Uri, headers: HeaderMap) -> Response {
     // Compared as paths, the way `get_file` matches, so `index.html/.` is the
     // page too and never the file with its nonce placeholder.
     match WEB_UI.get_file(relative) {
-        Some(file) if file.path() != Path::new(INDEX) => asset(file, relative),
+        Some(file) if ![INDEX, STAMP_FILE].map(Path::new).contains(&file.path()) => {
+            asset(file, relative)
+        }
         None if relative.starts_with(HASHED_DIR) => StatusCode::NOT_FOUND.into_response(),
         _ => index(&headers),
     }
@@ -205,6 +208,20 @@ mod tests {
         assert_eq!(
             parts.headers[CONTENT_SECURITY_POLICY],
             page_policy(Some(TEST_HOST), nonce(page)).as_str()
+        );
+    }
+
+    #[test]
+    fn the_stamp_is_not_served() {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, &format!("/{STAMP_FILE}"), |request| request);
+
+        assert!(WEB_UI.get_file(STAMP_FILE).is_some());
+        assert_eq!(reply.headers[CONTENT_TYPE], HTML);
+        assert_eq!(
+            INDEX_PAGE.replace(NONCE_PLACEHOLDER, nonce(&reply.body)),
+            reply.body
         );
     }
 
