@@ -7,7 +7,8 @@ use async_lock::OnceCell;
 use wasmtime::wasmparser::{Parser, Payload};
 use wasmtime::{Config, Engine, ExternType, InstancePre, Module};
 
-use crate::fingerprint::{engine_digest, sha256_hex};
+use crate::digest::sha256_hex;
+use crate::fingerprint::engine_digest;
 use crate::host::{self, HostState};
 use crate::{Error, Phase, PhaseSink};
 
@@ -82,7 +83,7 @@ impl Runtime {
         Ok(Self {
             inner: Arc::new(Inner {
                 engine_sha256: engine_digest(&engine),
-                wasm_sha256: sha256_hex(wasm),
+                wasm_sha256: sha256_hex(&[wasm]),
                 _ticker: Ticker::start(engine.clone())?,
                 engine,
                 pre,

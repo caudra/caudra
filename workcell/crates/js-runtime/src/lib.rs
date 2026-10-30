@@ -6,10 +6,13 @@
 
 mod checker;
 mod delivery;
+mod digest;
+mod durable;
 mod engine;
 mod fingerprint;
 mod header;
 mod host;
+mod journal;
 mod run;
 mod syntax;
 #[cfg(test)]
@@ -19,10 +22,17 @@ use std::time::Duration;
 
 pub use checker::{Category, Checked, Checker, Diagnostic, Location};
 pub use delivery::{Delivery, Divergence};
+pub use digest::{HEX_DIGEST_LEN, canonical_json, sha256_hex};
+pub use durable::{DurableError, DurableRun, Ending, INTERRUPTED, JournalSink, Step};
 pub use engine::{Runtime, warm};
 pub use fingerprint::Fingerprint;
 pub use header::{HeaderError, ScalarKind, parse_header};
 pub use host::{Stop, StopHandle, SyncHost};
+pub use journal::{
+    CallState, Entry, Journal, JournalDivergence, JournalError, MAX_JOURNAL_BYTES,
+    MAX_JOURNAL_ENTRIES, Settlement, Signature, StartRecord, Surface, request_digest,
+    source_digest,
+};
 pub use run::{Image, Run};
 pub use syntax::{SourceKind, SyntaxError};
 

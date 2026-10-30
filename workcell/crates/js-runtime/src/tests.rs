@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod delivery;
+mod durable;
 mod syntax;
 
 const PRELUDE: &str = include_str!("test_prelude.js");

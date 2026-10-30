@@ -1,10 +1,10 @@
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 
 use sha2::{Digest, Sha256};
 use wasmtime::Engine;
 
 use crate::Limits;
+use crate::digest::hex;
 
 const FIELD_SEPARATOR: &[u8] = b"\0";
 
@@ -60,17 +60,4 @@ pub(crate) fn engine_digest(engine: &Engine) -> String {
     let mut hasher = DigestHasher(Sha256::new());
     engine.precompile_compatibility_hash().hash(&mut hasher);
     hex(&hasher.0.finalize())
-}
-
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut text, byte| {
-            let _ = write!(text, "{byte:02x}");
-            text
-        })
 }

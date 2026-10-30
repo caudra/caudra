@@ -17,8 +17,8 @@ use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+use crate::digest::sha256_hex;
 use crate::engine::{GUEST_WASM, initialized};
-use crate::fingerprint::sha256_hex;
 use crate::{Error, Image, Limits, Phase, PhaseSink, Run, RunOptions, Runtime, State, Stop};
 
 const TYPESCRIPT_GZ: &[u8] = include_bytes!(env!("WORKCELL_TYPESCRIPT_JS_GZ"));
@@ -133,18 +133,16 @@ impl Checker {
     /// [`Self::shared`].
     pub fn new() -> Result<Self, Error> {
         let runtime = Runtime::from_wasm(GUEST_WASM, WASM_STACK_BYTES)?;
-        let digest = sha256_hex(
-            [
-                runtime.engine_sha256(),
-                runtime.wasm_sha256(),
-                &sha256_hex(TYPESCRIPT_GZ),
-                &sha256_hex(CHECKER_JS.as_bytes()),
-                &sha256_hex(LIB.as_bytes()),
-                &format!("{LIMITS:?}"),
-            ]
-            .join(FIELD_SEPARATOR)
-            .as_bytes(),
-        );
+        let digest = sha256_hex(&[[
+            runtime.engine_sha256(),
+            runtime.wasm_sha256(),
+            &sha256_hex(&[TYPESCRIPT_GZ]),
+            &sha256_hex(&[CHECKER_JS.as_bytes()]),
+            &sha256_hex(&[LIB.as_bytes()]),
+            &format!("{LIMITS:?}"),
+        ]
+        .join(FIELD_SEPARATOR)
+        .as_bytes()]);
         Ok(Self {
             runtime,
             digest,
@@ -167,11 +165,9 @@ impl Checker {
     /// Identifies the snapshot for `declarations`: the engine, the guest, TypeScript, the lib,
     /// the compiler options, the limits and the declarations themselves.
     pub fn fingerprint(&self, declarations: &str) -> String {
-        sha256_hex(
-            [self.digest.as_str(), declarations]
-                .join(FIELD_SEPARATOR)
-                .as_bytes(),
-        )
+        sha256_hex(&[[self.digest.as_str(), declarations]
+            .join(FIELD_SEPARATOR)
+            .as_bytes()])
     }
 
     /// Type checks `snippet` against `declarations`. Declarations that do not compile fail with

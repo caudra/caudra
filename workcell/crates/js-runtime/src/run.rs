@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 use wasmtime::{Memory, ResourceLimiter, Store, Trap, TypedFunc, UpdateDeadline};
 
 use crate::delivery::{Deliveries, Delivery, Divergence};
+use crate::digest::sha256_hex;
 use crate::engine::Runtime;
-use crate::fingerprint::{Fingerprint, sha256_hex};
+use crate::fingerprint::Fingerprint;
 use crate::host::{HostConfig, HostState, Stop, StopHandle, SyncHost};
 use crate::syntax::{SourceKind, SyntaxError};
 use crate::{CallId, Error, Limits, Progress, RunOptions, State, Termination};
@@ -238,7 +239,7 @@ impl Image {
             fingerprint: Fingerprint {
                 engine_sha256: runtime.engine_sha256().to_owned(),
                 wasm_sha256: runtime.wasm_sha256().to_owned(),
-                prelude_sha256: sha256_hex(prelude.as_bytes()),
+                prelude_sha256: sha256_hex(&[prelude.as_bytes()]),
                 limits,
             },
             runtime: runtime.clone(),
@@ -463,6 +464,11 @@ impl Run {
         let micros = u64::try_from(by.as_micros()).unwrap_or(u64::MAX);
         let clock = &mut self.guest.store.data_mut().clock_micros;
         *clock = clock.saturating_add(micros);
+    }
+
+    /// What `Date` reads now, in microseconds since the Unix epoch.
+    pub fn clock_unix_micros(&self) -> u64 {
+        self.guest.store.data().clock_micros
     }
 
     pub fn stop_handle(&self) -> StopHandle {
