@@ -368,8 +368,8 @@ Prompt size: a prompt is a string in a Rhai script, so it may be as long as 16 M
 
    Because the canned output is `{}`, every schema-backed key reads as `()` during validation. A script that does `for f in r.output.findings` fails there with `For loop expects iterable type`. Guard the shape before using it, which also protects a real run: `if type_of(r.output.findings) == "array" { ... }`, and compare booleans with `== true` so a missing key counts as false.
 4. For a project script, ask the user to approve it in `/workflows`. `start` refuses an untrusted script with a hint that says so.
-5. Start: `await workflow.start("<name>", {...}, agent_budget=N)`. The answer is the run's snapshot with its `run_id`, and the run continues in the background.
-6. Do not poll in a loop. Continue with other work, or end your turn. Caudra reports completion to you as a new message that begins `Workflow <run> (<name>) finished with status <status>.` followed by `Report:` or `Result:`, and `Scratch file:` when the result has a `path`. Use `await workflow.status(run_id)` only when the user asks how it is going or when you need the full result.
+5. Start: `await workflow.start("<name>", { args: {...}, agent_budget: N })`. The answer is the run's snapshot with its `run_id`, and the run continues in the background.
+6. Do not poll in a loop. Continue with other work, or end your turn. Caudra reports completion to you as a new message that begins `Workflow <run> (<name>) finished with status <status>.` followed by `Report:` or `Result:`, and `Scratch file:` when the result has a `path`. Use `await workflow.status({ run_id })` only when the user asks how it is going or when you need the full result.
 7. `pause`, `resume`, and `stop` take a `run_id`. The user has the same controls in `/workflow`.
 
 When a validation or a run fails, the message names the line and position in the script. Fix the file and validate again. Editing the file does not change runs already started.

@@ -16,7 +16,7 @@ Break a plan, spec, or conversation into a set of **tickets**: tracer-bullet ver
 
 Work from whatever is already in the conversation context. If the user passes a reference (a spec path, an issue number or URL) as an argument, fetch it and read its full body and comments.
 
-If necessary decisions are missing, use targeted history recovery in `code`: read `help("history")` first, then `await history.search(query, scope="session")` (or `scope="project"` for related sessions), and `await history.read(hit["ref"], around=2)` for relevant returned hits. Read current source artifacts too: history is not current file or tracker truth.
+If necessary decisions are missing, use targeted history recovery in `code`: read `help("history")` first, then `await history.search(query, { scope: "session" })` (or `scope: "project"` for related sessions), and `await history.read(hit.ref, { around: 2 })` for relevant returned hits. Read current source artifacts too: history is not current file or tracker truth.
 
 ### 2. Explore the codebase (optional)
 

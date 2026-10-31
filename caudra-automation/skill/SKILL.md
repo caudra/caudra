@@ -15,7 +15,7 @@ A firing can also read the time with `now()` and compare its checkout with a loc
 
 The script is trusted. Values from outside it, such as the model's last response, the session title, or another session's message, arrive marked untrusted, and the host refuses to turn them into this session's instructions.
 
-An automation does nothing until it is armed in a session. The user can arm it with `/automations`, with `--automation` at launch, from a prompt profile, or through `arm: "always"` in a user script. You can arm it with `await automation.arm(name, args)` in `code`, subject to Caudra's permission rules. Arming takes args, so one script can serve many sessions. An armed automation runs while its session is open until it is disarmed, including by its own `done(reason)` call. Automations run in TUI sessions and in SDK sessions (`--print --input-format stream-json`), whose client arms them with the `automation_arm` control. An SDK session shows no prompt to wait on and takes no part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `messaging` capabilities in its header, is invalid there and cannot be armed. One-shot `--print` and ACP sessions cannot arm automations.
+An automation does nothing until it is armed in a session. The user can arm it with `/automations`, with `--automation` at launch, from a prompt profile, or through `arm: "always"` in a user script. You can arm it with `await automation.arm(name, { args })` in `code`, subject to Caudra's permission rules. Arming takes args, so one script can serve many sessions. An armed automation runs while its session is open until it is disarmed, including by its own `done(reason)` call. Automations run in TUI sessions and in SDK sessions (`--print --input-format stream-json`), whose client arms them with the `automation_arm` control. An SDK session shows no prompt to wait on and takes no part in cross-session messaging, so a script with a `needs_input`, `message_received`, or `work_finished` trigger, or with `messaging` capabilities in its header, is invalid there and cannot be armed. One-shot `--print` and ACP sessions cannot arm automations.
 
 Before a model request, `# Automations` reports armed scripts, their scopes and triggers, and changes made outside your automation tool calls. Use the latest reminder. An unchanged session adds no new reminder, except after compaction. A quiet session that has not used automations adds none.
 
@@ -63,7 +63,7 @@ Use a session automation when work needs a later trigger, such as a reminder in 
 1. Read `session_dir` from `await automation.list()`. It points to `<state>/sessions/<id>/automations`. If it is absent because tools run remotely, report that session scripts are unavailable. Do not retry or write into the project or user directory instead.
 2. Choose a descriptive, unused kebab-case name, such as `follow-up`. Check the catalog first so the script does not hide another automation. Write `<session_dir>/<name>.rhai` with the same `meta.name`.
 3. Give a one-shot script a `done(reason)` call after its action. The `follow-up` example in section 12 queues trusted `args.text` after twenty minutes, then requests its own disarm. Keep the session open for the trigger to run.
-4. Validate with `await automation.validate(name)` before calling `await automation.arm(name, args)`. Arming asks the user unless a rule, YOLO, or autopilot approves. If the user denies it, report that the script remains disarmed. Do not retry, rename it to evade the denial, or write it elsewhere.
+4. Validate with `await automation.validate(name)` before calling `await automation.arm(name, { args })`. Arming asks the user unless a rule, YOLO, or autopilot approves. If the user denies it, report that the script remains disarmed. Do not retry, rename it to evade the denial, or write it elsewhere.
 5. Report what was armed and when it acts. Use `automation.disarm(name)` to cancel it or `automation.delete(name)` to remove its file when no longer needed. Session disarm and delete need no prompt by default, though user deny or ask rules still win. Deleting the session removes its scripts.
 
 Only this session sees the file. It survives closing and reopening the session, and `done()` leaves the file and state in place for inspection or re-arming.
@@ -726,8 +726,8 @@ Rhai looks like a small JavaScript with Rust flavour. These are the points that 
 3. Validate with `await automation.validate("<name>")`. Validation parses the header, compiles the script, checks the args the body reads, and runs the body once per trigger against a canned event. Each run gets every arg's default or `example`, an empty `state`, and a session without a goal, a cost, or an engaged autopilot, and it performs nothing. A `message_received` run gets a message its trigger matches, consumed when the trigger consumes. A `workflow_finished` run gets a run of the first workflow its trigger names, or else the first in `meta.workflows`, with the first of its `statuses`. A stop or an uncaught failure fails the validation with its line and column. Each run follows one path, so branches that depend on real event values are not reached. Fix the file and validate again.
 4. Arm the validated script with the args the task needs:
 
-   ```python
-   await automation.arm("goal-chain", {"goals": ["The login tests pass", "The signup tests pass"]})
+   ```ts
+   await automation.arm("goal-chain", { args: { goals: ["The login tests pass", "The signup tests pass"] } });
    ```
 
    Caudra asks for permission unless a rule, YOLO or autopilot approves. The prompt shows the action, name, scope, path, digest, triggers, args, and network, secrets, messaging and workflow capabilities. For an untrusted project script, approval also trusts that exact digest. An edit during approval refuses the call. Tell the user what was armed, with its args, and whether it will start work immediately. If arming is denied or the task only asks for a file, leave it disarmed and give `/automations arm NAME {json}` instead.
@@ -769,7 +769,7 @@ message(args.text);
 done("sent");
 ```
 
-Write this to the reported `session_dir`, validate it, then arm with `await automation.arm("follow-up", {"text": "Check whether the test run has finished."})`. Args are trusted, so `message(args.text)` is allowed. Completing the firing disarms the script without dropping its message. Re-arming starts another twenty-minute wait. The session must be open to fire, and a missed occurrence follows the schedule's default catch-up rule.
+Write this to the reported `session_dir`, validate it, then arm with `await automation.arm("follow-up", { args: { text: "Check whether the test run has finished." } })`. Args are trusted, so `message(args.text)` is allowed. Completing the firing disarms the script without dropping its message. Re-arming starts another twenty-minute wait. The session must be open to fire, and a missed occurrence follows the schedule's default catch-up rule.
 
 ### keep-going
 

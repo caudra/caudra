@@ -10,7 +10,7 @@ The user has asked for a **retrospective**. You are suggesting improvements to t
 
 1. Load `mattpocock/writing-for-agents` with the `skill` tool for the writing style guide.
 
-2. Use the visible conversation for the session the user specifies, defaulting to the current one. Recover missing evidence with targeted history queries, not an exhaustive search: in `code`, read `help("history")` first, use `await history.search(query, scope="session")` or `scope="project"`, then `await history.read(hit["ref"], around=2)` on relevant returned hits. History establishes what happened, not what files contain now; read current files before recommending changes. Search existing native memory and inspect relevant instruction files, including learned blocks, so proposals improve existing knowledge rather than duplicate it. Use learning output already available; do not require a search of every past session.
+2. Use the visible conversation for the session the user specifies, defaulting to the current one. Recover missing evidence with targeted history queries, not an exhaustive search: in `code`, read `help("history")` first, use `await history.search(query, { scope: "session" })` or `scope: "project"`, then `await history.read(hit.ref, { around: 2 })` on relevant returned hits. History establishes what happened, not what files contain now; read current files before recommending changes. Search existing native memory and inspect relevant instruction files, including learned blocks, so proposals improve existing knowledge rather than duplicate it. Use learning output already available; do not require a search of every past session.
 
 3. Look for candidates for improvement in these categories.
 
