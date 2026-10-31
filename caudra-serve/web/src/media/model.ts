@@ -6,17 +6,101 @@ import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type StoredMedia } from "./schema"
 
 export type StoredSource = StoredMedia & { type: "media" }
+export type FileSource = {
+  type: "file"
+  path: string
+  worktreeId?: string
+  includeIgnored?: boolean
+}
+export type MediaSource = StoredSource | FileSource
 export type ImageSource =
-  | StoredSource
-  | { type: "base64"; data: string; media_type: string }
-  | { type: "file"; path: string }
+  StoredSource | { type: "base64"; data: string; media_type: string } | FileSource
 export type ImageMedia = { kind: "image"; title: string; source: ImageSource }
-export type PdfMedia = { kind: "pdf"; title: string; source: StoredSource | null; pages: number }
+export type PdfMedia = { kind: "pdf"; title: string; source: MediaSource | null; pages: number }
 export type HtmlMedia = { kind: "html"; title: string; source: StoredSource }
-export type MediaItem = ImageMedia | PdfMedia | HtmlMedia
+export type FileMedia = {
+  kind: "csv" | "tsv" | "svg" | "markdown" | "audio" | "video"
+  title: string
+  source: MediaSource
+}
+export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia
+export type PreviewKind = MediaItem["kind"]
+const EXTENSIONS: Record<string, PreviewKind> = {
+  csv: "csv",
+  tsv: "tsv",
+  svg: "svg",
+  md: "markdown",
+  markdown: "markdown",
+  mdx: "markdown",
+  mp3: "audio",
+  wav: "audio",
+  ogg: "audio",
+  oga: "audio",
+  m4a: "audio",
+  flac: "audio",
+  aac: "audio",
+  opus: "audio",
+  mp4: "video",
+  webm: "video",
+  mov: "video",
+  ogv: "video",
+  m4v: "video",
+  png: "image",
+  jpg: "image",
+  jpeg: "image",
+  gif: "image",
+  webp: "image",
+  avif: "image",
+  bmp: "image",
+  pdf: "pdf"
+}
+const CONTENT_TYPES: Record<string, PreviewKind> = {
+  "text/csv": "csv",
+  "text/tab-separated-values": "tsv",
+  "image/svg+xml": "svg",
+  "text/markdown": "markdown",
+  "text/x-markdown": "markdown",
+  "application/pdf": "pdf",
+  "text/html": "html"
+}
 const mediaMetaSchema = z.object({
   caudra: z.object({ media: z.unknown().optional(), documents: z.unknown().optional() })
 })
+
+export function previewKind({
+  declared,
+  filename,
+  contentType
+}: {
+  declared?: PreviewKind
+  filename?: string
+  contentType?: string | null
+}): PreviewKind | null {
+  if (declared === "html") return "html"
+  const type = contentType?.split(";")[0].trim().toLowerCase()
+  const extension = filename?.split(/[?#]/)[0].split(".").at(-1)?.toLowerCase() ?? ""
+  if (type && Object.hasOwn(CONTENT_TYPES, type)) return CONTENT_TYPES[type]
+  if (type?.startsWith("audio/")) return "audio"
+  if (type?.startsWith("video/")) return "video"
+  if (type?.startsWith("image/")) return "image"
+  if (Object.hasOwn(EXTENSIONS, extension)) return EXTENSIONS[extension]
+  return declared ?? null
+}
+
+export function fileMedia(
+  path: string,
+  {
+    contentType,
+    worktreeId,
+    includeIgnored
+  }: Omit<FileSource, "type" | "path"> & { contentType?: string } = {}
+): MediaItem | null {
+  const kind = previewKind({ filename: path, contentType })
+  if (!kind || kind === "html") return null
+  const source: FileSource = { type: "file", path, worktreeId, includeIgnored }
+  const title = path.split("/").at(-1) || path
+  return kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
+}
 
 export function mediaKey(item: MediaItem): string {
   const source = item.source
@@ -25,7 +109,7 @@ export function mediaKey(item: MediaItem): string {
     case "media":
       return source.sha256
     case "file":
-      return source.path
+      return `${source.worktreeId ?? ""}:${source.includeIgnored ?? false}:${source.path}`
     case "base64":
       return source.data
   }
@@ -33,13 +117,21 @@ export function mediaKey(item: MediaItem): string {
 
 export function outputMedia(output: ToolOutput, depth = 0): MediaItem[] {
   if (depth > 8) return []
-  if ("Image" in output)
-    return [{ kind: "image", title: output.Image.text || "Image", source: output.Image.source }]
+  if ("Image" in output) {
+    const { source, text } = output.Image
+    const kind = previewKind({ declared: "image", contentType: source.media_type })
+    if (kind === "svg" && source.type === "media") return [{ kind, title: text || "SVG", source }]
+    return [{ kind: "image", title: text || "Image", source }]
+  }
+  if ("WriteCode" in output || "ReadCode" in output) {
+    const item = fileMedia("WriteCode" in output ? output.WriteCode.path : output.ReadCode.path)
+    return item ? [item] : []
+  }
   if ("SavedImage" in output) {
     const { media, path, text } = output.SavedImage
     return [
       {
-        kind: "image",
+        kind: previewKind({ filename: path, declared: "image" }) === "svg" ? "svg" : "image",
         title: text || path,
         source: media ? { type: "media", ...media } : { type: "file", path }
       }
@@ -129,7 +221,8 @@ export function worktreeImageUrl(
   tree: { id: string; root: string } | null
 ): string | null {
   if (!tree) return null
-  const relative = path.startsWith(`${tree.root}/`) ? path.slice(tree.root.length + 1) : path
+  const relative =
+    tree.root && path.startsWith(`${tree.root}/`) ? path.slice(tree.root.length + 1) : path
   if (
     relative.startsWith("/") ||
     relative.includes("\\") ||

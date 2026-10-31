@@ -6,7 +6,7 @@ import { usePanel } from "@/router"
 import { mediaKey, type MediaItem } from "./model"
 import ImageViewer from "./image-viewer"
 
-const PdfViewer = lazy(() => import("./pdf-viewer"))
+const Preview = lazy(() => import("./preview"))
 
 export default function Lightbox({
   item,
@@ -83,9 +83,9 @@ export default function Lightbox({
           </button>
         </div>
         {item.kind === "image" && <ImageViewer item={item} move={move} />}
-        {item.kind === "pdf" && (
-          <Suspense fallback={<p className="media-placeholder">Loading PDF viewer…</p>}>
-            <PdfViewer item={item} />
+        {item.kind !== "image" && (
+          <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
+            <Preview item={item} />
           </Suspense>
         )}
       </DialogContent>

@@ -71,7 +71,7 @@ export function MediaRow({ item }: { item: MediaItem }) {
   const media = useMedia()
   const { ref, near } = useNearMedia()
   if (item.kind === "image") return <ImageThumbnail item={item} />
-  if (item.kind === "pdf")
+  if (item.kind !== "html")
     return (
       <button
         className="media-action my-2 max-w-full border text-left"
@@ -81,7 +81,11 @@ export function MediaRow({ item }: { item: MediaItem }) {
         <span className="min-w-0 break-words">
           {item.title}
           <span className="block text-xs text-muted-foreground">
-            PDF{item.pages > 0 ? ` · ${item.pages} pages` : ""}
+            {item.kind === "pdf"
+              ? `PDF${item.pages > 0 ? ` · ${item.pages} pages` : ""}`
+              : item.kind === "markdown"
+                ? "Markdown"
+                : item.kind.toUpperCase()}
           </span>
         </span>
       </button>

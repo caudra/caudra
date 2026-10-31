@@ -329,6 +329,15 @@
           "sha256": "cb992262f361a5359e6771c28740d33c7041e15332ae8537fae40538992591a9"
         }
       ]
+    },
+    "saxes@6.0.0": {
+      "reason": "The npm package declares ISC but ships no license text. Preserve the complete LICENSE from github.com/lddubeau/saxes at v6.0.0, byte-identical to the file at the published package's gitHead, 211fa0ebec9b628affc09219199639887174bfc3. It includes the saxes and original sax ISC notices and the historical String.fromCodePoint MIT notice, which upstream says no longer applies to current code.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Saxes.txt",
+          "sha256": "0fac2374380621b22e6b50451057721a9c52935b02d16d106a9f04897f061d0e"
+        }
+      ]
     }
   },
   "native_license_reviews": {

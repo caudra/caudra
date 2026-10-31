@@ -257,6 +257,9 @@ function body(output: ToolOutput, depth: number): ReactNode {
     return (
       <>
         <FileLink path={value.path} line={value.start_line} />
+        {outputMedia(output).map((item) => (
+          <MediaRow key={item.title} item={item} />
+        ))}
         <CodeBlock
           text={value.lines.join("\n")}
           language={value.path.split(".").at(-1)}
@@ -280,6 +283,9 @@ function body(output: ToolOutput, depth: number): ReactNode {
     return (
       <>
         <p>{value.byte_count.toLocaleString()} bytes written</p>
+        {outputMedia(output).map((item) => (
+          <MediaRow key={item.title} item={item} />
+        ))}
         <DiffBody path={value.path} before="" after={value.lines.join("\n")} />
       </>
     )
@@ -614,10 +620,10 @@ function body(output: ToolOutput, depth: number): ReactNode {
       </Entries>
     )
   if ("Image" in output) {
-    const { source, text } = output.Image
+    const { text } = output.Image
     return (
       <figure>
-        <MediaRow item={{ kind: "image", title: text || "Image", source }} />
+        <MediaRow item={outputMedia(output)[0]} />
         <figcaption>{text}</figcaption>
       </figure>
     )

@@ -1,10 +1,14 @@
-import { useEffect, useRef, useState } from "react"
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { CodeIcon, ExternalLinkIcon, LinkIcon, PanelRightIcon, RefreshCwIcon } from "lucide-react"
 
 import { usePanel } from "@/router"
+import { FollowOutput } from "@/chat/follow"
 import { frameTicket, mediaError, mediaRequest } from "./client"
 import { previewLink, type HtmlMedia } from "./model"
 import { mediaUrl } from "./schema"
+import { frameHeight, frameTheme, FRAME_DEFAULT_HEIGHT } from "./frame-messages"
+
+const RESIZE_CORNER = 24
 
 type FrameState =
   { status: "loading" } | { status: "ready"; url: string } | { status: "failed"; message: string }
@@ -12,6 +16,10 @@ type FrameState =
 export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; panel?: boolean }) {
   const { setPanel } = usePanel()
   const frame = useRef<HTMLIFrameElement>(null)
+  const box = useRef<HTMLDivElement>(null)
+  const manualHeight = useRef(false)
+  const [height, setHeight] = useState(FRAME_DEFAULT_HEIGHT)
+  const follow = useContext(FollowOutput)
   const [state, setState] = useState<FrameState>({ status: "loading" })
   const [loaded, setLoaded] = useState(false)
   const [generation, setGeneration] = useState(0)
@@ -20,19 +28,33 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
   const [interacting, setInteracting] = useState(false)
   const [copied, setCopied] = useState(false)
   const hash = item.source.sha256
-  const theme = () =>
-    frame.current?.contentWindow?.postMessage(
-      {
-        type: "caudra:theme",
-        theme: document.documentElement.classList.contains("dark") ? "dark" : "light"
-      },
-      "*"
-    )
+  const theme = () => frame.current?.contentWindow?.postMessage(frameTheme(), "*")
+  useLayoutEffect(follow, [follow, height])
+  useEffect(() => {
+    let pending: number | null = null
+    const receive = (event: MessageEvent) => {
+      const next = frameHeight(event, frame.current?.contentWindow ?? null)
+      if (next === null || manualHeight.current) return
+      if (pending !== null) cancelAnimationFrame(pending)
+      pending = requestAnimationFrame(() => {
+        pending = null
+        if (!manualHeight.current) setHeight(next)
+      })
+    }
+    window.addEventListener("message", receive)
+    return () => {
+      window.removeEventListener("message", receive)
+      if (pending !== null) cancelAnimationFrame(pending)
+    }
+  }, [])
   useEffect(() => {
     const controller = new AbortController()
     setState({ status: "loading" })
     setLoaded(false)
     setInteracting(false)
+    manualHeight.current = false
+    setHeight(FRAME_DEFAULT_HEIGHT)
+    if (box.current) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
     void frameTicket(hash, controller.signal)
       .then((url) => {
         if (!controller.signal.aborted) setState({ status: "ready", url })
@@ -64,7 +86,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
   return (
     <section
       aria-label={item.title}
-      className="media-html flex min-h-0 flex-1 flex-col"
+      className={`media-html flex min-h-0 flex-1 flex-col ${panel ? "overflow-y-auto overscroll-contain" : ""}`}
       data-testid="html-preview"
     >
       <div className="media-toolbar">
@@ -139,7 +161,19 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
           {source ?? "Loading source…"}
         </pre>
       )}
-      <div className={`media-frame-box ${panel ? "flex-1" : ""}`}>
+      <div
+        ref={box}
+        className="media-frame-box shrink-0"
+        style={{ height }}
+        onPointerDown={(event) => {
+          const bounds = event.currentTarget.getBoundingClientRect()
+          if (
+            event.clientX >= bounds.right - RESIZE_CORNER &&
+            event.clientY >= bounds.bottom - RESIZE_CORNER
+          )
+            manualHeight.current = true
+        }}
+      >
         {state.status === "ready" && (
           <iframe
             key={state.url}
