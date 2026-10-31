@@ -95,7 +95,6 @@ members = [
   "caudra-providers",
   "caudra-proxy",
   "caudra-pstack",
-  "caudra-script",
   "caudra-skillpack",
   "caudra-storage",
   "caudra-config-macro",
@@ -158,7 +157,6 @@ caudra-docs = { path = "caudra-docs" }
 caudra-providers = { path = "caudra-providers" }
 caudra-proxy = { path = "caudra-proxy" }
 caudra-pstack = { path = "caudra-pstack" }
-caudra-script = { path = "caudra-script", default-features = false }
 caudra-skillpack = { path = "caudra-skillpack" }
 caudra-automation = { path = "caudra-automation" }
 caudra-storage = { path = "caudra-storage" }
@@ -330,7 +328,6 @@ tokio-util = "0.7"
 
 wait-timeout = "0.2"
 inventory = "0.3"
-rhai = { version = "1.26", default-features = false, features = ["std", "serde", "internals", "no_time", "no_module"] }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 bytes = "1.12.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }

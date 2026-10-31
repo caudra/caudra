@@ -55,26 +55,6 @@
       "git_blob_sha1": "776bf200770e7bb9b264f3cf41ad09e2a83a1509"
     },
     {
-      "path": "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-APACHE.txt",
-      "kind": "license",
-      "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
-      "repository": "https://github.com/rhaiscript/rhai",
-      "revision": "b247dd730de3f2c97fa1e46f138a17f9d844de67",
-      "upstream_path": "LICENSE-APACHE.txt",
-      "url": "https://raw.githubusercontent.com/rhaiscript/rhai/b247dd730de3f2c97fa1e46f138a17f9d844de67/LICENSE-APACHE.txt",
-      "git_blob_sha1": "d9a10c0d8e868ebf8da0b3dc95bb0be634c34bfe"
-    },
-    {
-      "path": "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-MIT.txt",
-      "kind": "license",
-      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-      "repository": "https://github.com/rhaiscript/rhai",
-      "revision": "b247dd730de3f2c97fa1e46f138a17f9d844de67",
-      "upstream_path": "LICENSE-MIT.txt",
-      "url": "https://raw.githubusercontent.com/rhaiscript/rhai/b247dd730de3f2c97fa1e46f138a17f9d844de67/LICENSE-MIT.txt",
-      "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031"
-    },
-    {
       "path": "THIRD_PARTY_LICENSES/dependencies/selectors-0.38.0/LICENSE-MPL-2.0.txt",
       "kind": "license",
       "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04",
@@ -427,35 +407,6 @@
       "status": "collected",
       "inspected_ancestor_legal_paths": [
         "LICENSE"
-      ]
-    },
-    {
-      "name": "rhai_codegen",
-      "version": "3.2.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "3cd3a7535e50bf36857e7be7bec276d334e8c2dfa469c2201226fd01638ea5ca",
-      "declared_license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/rhaiscript/rhai",
-      "revision": "b247dd730de3f2c97fa1e46f138a17f9d844de67",
-      "path_in_vcs": "codegen",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "b247dd730de3f2c97fa1e46f138a17f9d844de67"
-        },
-        "path_in_vcs": "codegen"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "d906a8356fb3e19494299101bf7c144d86d310dc",
-      "manifest_match": "CRLF in published manifest, LF in Git",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-APACHE.txt",
-        "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-MIT.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE-APACHE.txt",
-        "LICENSE-MIT.txt"
       ]
     },
     {
@@ -993,64 +944,6 @@
           "preserved_path": "THIRD_PARTY_LICENSES/dependencies/agent-client-protocol-schema-1.7.0/LICENSE"
         }
       ]
-    },
-    {
-      "name": "rhai_codegen",
-      "version": "3.3.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "3d9661edb4a4b8145b017582d634c5eb88ff1a5284a5aa701f83a28f0657a826",
-      "declared_license": "MIT OR Apache-2.0",
-      "repository": "https://github.com/rhaiscript/rhai",
-      "revision": "aaf90906bfa7eae090fc236b8572a67528cab3ed",
-      "path_in_vcs": "codegen",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "aaf90906bfa7eae090fc236b8572a67528cab3ed",
-          "dirty": true
-        },
-        "path_in_vcs": "codegen"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "2d25c717b038b5e95c08f86db9a8f28067cb3c2d",
-      "manifest_match": "CRLF and removal of the dev-dependency rhai version requirement",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-APACHE.txt",
-        "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-MIT.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE-APACHE.txt",
-        "LICENSE-MIT.txt"
-      ],
-      "lockfile": "Cargo.lock",
-      "verified_ancestor_legal_files": [
-        {
-          "path": "LICENSE-APACHE.txt",
-          "git_blob_sha1": "d9a10c0d8e868ebf8da0b3dc95bb0be634c34bfe",
-          "sha256": "a6cba85bc92e0cff7a450b1d873c0eaa2e9fc96bf472df0247a26bec77bf3ff9",
-          "preserved_path": "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-APACHE.txt"
-        },
-        {
-          "path": "LICENSE-MIT.txt",
-          "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031",
-          "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
-          "preserved_path": "THIRD_PARTY_LICENSES/dependencies/rhai_codegen-3.2.0/LICENSE-MIT.txt"
-        }
-      ],
-      "notes": [
-        "The exact registry archive checksum matches Cargo.lock, and every extracted package file matches the archive. The original manifest and packaged source were compared with the recorded Git tree. Existing license evidence is reused only after byte-identical verification at that exact revision.",
-        "The published VCS record reports dirty=true and is preserved verbatim. All packaged differences from that Git revision are accounted for by the recorded manifest change and line endings; the root MIT and Apache-2.0 license texts are unchanged."
-      ],
-      "manifest_differences": {
-        "published_sha256": "d6bf36e4700d3a5202ed209ccfbe9d52edf3519c07b00f1a100dc8696f9dfaaa",
-        "git_sha256": "0c9ab86d64f0a2c6cc157f470e539b8bef3daea396082f5cfe6b91058744203a",
-        "changes": [
-          "CRLF line endings in the published manifest and 144 other packaged files.",
-          "Only semantic manifest change: the development-only rhai path dependency omits version = \"1.27.0\"."
-        ],
-        "all_other_packaged_files_match_git": true
-      }
     },
     {
       "name": "selectors",

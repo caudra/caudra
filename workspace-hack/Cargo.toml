@@ -16,7 +16,6 @@ publish = false
 
 ### BEGIN HAKARI SECTION
 [dependencies]
-ahash = { version = "0.8", features = ["compile-time-rng", "serde"] }
 aho-corasick = { version = "1" }
 anstream = { version = "1" }
 anyhow = { version = "1" }
@@ -65,10 +64,9 @@ lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", features = ["i128"] }
-once_cell = { version = "1", features = ["portable-atomic"] }
+once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
-portable-atomic = { version = "1" }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
 rand = { version = "0.10" }
@@ -108,7 +106,6 @@ zerocopy = { version = "0.8", default-features = false, features = ["derive", "s
 zlib-rs = { version = "0.6" }
 
 [build-dependencies]
-ahash = { version = "0.8", features = ["compile-time-rng", "serde"] }
 aho-corasick = { version = "1" }
 anstream = { version = "1" }
 anyhow = { version = "1" }
@@ -159,10 +156,9 @@ lock_api = { version = "0.4", features = ["arc_lock"] }
 log = { version = "0.4", default-features = false, features = ["std"] }
 memchr = { version = "2" }
 num-traits = { version = "0.2", features = ["i128"] }
-once_cell = { version = "1", features = ["portable-atomic"] }
+once_cell = { version = "1" }
 parking_lot = { version = "0.12", features = ["arc_lock", "send_guard"] }
 percent-encoding = { version = "2" }
-portable-atomic = { version = "1" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 pulley-interpreter = { version = "50", default-features = false, features = ["disas", "interp", "std"] }
 quick-xml = { version = "0.42", features = ["serialize"] }
