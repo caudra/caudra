@@ -1,5 +1,5 @@
 use caudra_automation::args::resolve;
-use caudra_automation::engine::FiringLimits;
+use caudra_automation::engine::Program;
 use caudra_automation::event::{Event, EventDetail};
 use caudra_automation::matcher::{TopicMatcher, first_match};
 use caudra_automation::meta::Trigger;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 const EMPTY_CASES: &str = "replay needs at least one case";
 const UNROUTED: &str = "no declared trigger routes this event";
+const REPLAY_SEED: u64 = 0;
 
 struct ExactTopics;
 
@@ -34,7 +35,8 @@ pub fn check(source: &str, cases: Vec<Case>) -> Result<usize> {
     let Some(first) = cases.first() else {
         bail!(EMPTY_CASES);
     };
-    let meta = validate(source, first.now_ms)?.meta;
+    let meta = smol::block_on(validate(source, first.now_ms))?.meta;
+    let program = smol::block_on(Program::check(source))?;
     for case in &cases {
         let routed = match &case.event.detail {
             EventDetail::Schedule { .. } => meta
@@ -49,12 +51,11 @@ pub fn check(source: &str, cases: Vec<Case>) -> Result<usize> {
         let args = resolve(&meta.args, &case.args)
             .wrap_err_with(|| format!("{}: resolving args", case.name))?;
         let report = dry_run(DryRun {
-            source,
-            meta: &meta,
+            program: &program,
             event: &case.event,
             state: &case.state,
             args: &args,
-            limits: &FiringLimits::default(),
+            seed: REPLAY_SEED,
             now_ms: case.now_ms,
             journal: &[],
             admission: Ok(()),
@@ -84,9 +85,9 @@ mod tests {
     use super::{Case, EMPTY_CASES, UNROUTED, check};
 
     const SOURCE: &str = r#"
-        let meta = #{ name: "replay-test", description: "Replay test", triggers: [#{ kind: "armed" }], timezone: "UTC" };
+        export const meta = { name: "replay-test", description: "Replay test", triggers: [{ kind: "armed" }], timezone: "UTC" };
         state.runs = (state.runs ?? 0) + 1;
-        notify("checked");
+        await notify("checked");
     "#;
     const CASE: &str = "recorded firing";
     const MESSAGE: &str = "checked";
