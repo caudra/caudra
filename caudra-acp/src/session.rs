@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,7 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -23,7 +24,7 @@ use caudra_agent::types::{
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, ImageMediaType, ImageSource, McpPromptRef, Message,
-    QueueItemId, SteeringQueue, mentions,
+    QueueItemId, SteeringQueue,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -35,6 +36,7 @@ use flume::{Receiver, Sender, WeakSender};
 use serde_json::json;
 use smol::{Timer, future};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::asks::{
     ClientUpdates, PermissionAsker, present_permission_update, request_permission,
@@ -57,6 +59,9 @@ use crate::turn::{DRAIN_TIMEOUT, Leftover, OwedPrompt, PromptDirective, Steer, T
 use crate::{AcpRuntime, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
+pub(crate) const LINK_OUTSIDE_TREE: &str =
+    "a file resource link must name a file in the session's directory";
+const FILE_SCHEME: &str = "file";
 /// The runs the agent tags its work between turns with, which no stored turn
 /// holds.
 const BETWEEN_TURNS: [u64; 5] = [
@@ -271,7 +276,10 @@ impl SessionState {
     /// A prompt naming an offered slash command runs it as the TUI does;
     /// any other text is a turn as typed.
     fn submission(&self, blocks: &[ContentBlock]) -> Result<Submission, AcpError> {
-        let (message, images) = extract_prompt_content(blocks);
+        let link_root = (!self.remote)
+            .then(|| self.cwd.canonicalize().ok())
+            .flatten();
+        let (message, images, linked) = extract_prompt_content(blocks, link_root.as_deref())?;
         let catalog = self.catalog();
         let (preamble, prompt) = match catalog.route(&message) {
             None => (Vec::new(), None),
@@ -301,11 +309,17 @@ impl SessionState {
                 (Vec::new(), Some(Box::new(prompt)))
             }
         };
-        Ok(Submission::Turn(Box::new(AgentInput {
+        let mut input = AgentInput {
             preamble,
             prompt,
             ..self.input(message, images)
-        })))
+        };
+        for mention in linked {
+            if !input.mentions.contains(&mention) {
+                input.mentions.push(mention);
+            }
+        }
+        Ok(Submission::Turn(Box::new(input)))
     }
 
     fn input(&self, message: String, images: Vec<ImageSource>) -> AgentInput {
@@ -1067,9 +1081,16 @@ fn interrupt(message: &mut Option<MessageCursor>) {
     }
 }
 
-fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageSource>) {
+/// A prompt's text and images, and the files its resource links name in
+/// `root`, which the agent reads as it reads an `@` mention, the link
+/// written into the text as one.
+fn extract_prompt_content(
+    blocks: &[ContentBlock],
+    root: Option<&Path>,
+) -> Result<(String, Vec<ImageSource>, Vec<Mention>), AcpError> {
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut linked = Vec::new();
 
     for block in blocks {
         match block {
@@ -1085,12 +1106,40 @@ fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageSource>)
                     append(&mut text, &format!("--- {} ---\n{}", trc.uri, trc.text));
                 }
             }
-            ContentBlock::ResourceLink(rl) => append(&mut text, &format!("[Resource: {}]", rl.uri)),
+            ContentBlock::ResourceLink(link) => {
+                match root
+                    .map(|root| linked_file(root, &link.uri))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(mention) => {
+                        append(&mut text, &mention.raw);
+                        linked.push(mention);
+                    }
+                    None => append(&mut text, &format!("[Resource: {}]", link.uri)),
+                }
+            }
             _ => {}
         }
     }
 
-    (text, images)
+    Ok((text, images, linked))
+}
+
+/// The file a `file:` link names, as a mention relative to `root`, which it
+/// must lie in. A link to anything else is not a file to read.
+fn linked_file(root: &Path, uri: &str) -> Result<Option<Mention>, AcpError> {
+    let Some(path) = Url::parse(uri)
+        .ok()
+        .filter(|url| url.scheme() == FILE_SCHEME)
+        .and_then(|url| url.to_file_path().ok())
+    else {
+        return Ok(None);
+    };
+    let outside = || invalid_params(&format!("{LINK_OUTSIDE_TREE}: {uri}"));
+    let path = path.canonicalize().map_err(|_| outside())?;
+    let relative = path.strip_prefix(root).map_err(|_| outside())?;
+    Ok(path.is_file().then(|| Mention::new(relative, None)))
 }
 
 fn append(text: &mut String, part: &str) {
@@ -1112,6 +1161,7 @@ fn image_media_type(mime: &str) -> ImageMediaType {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::iter;
     use std::path::Path;
     use std::sync::Mutex;
@@ -2242,5 +2292,80 @@ mod tests {
                 "{STALE_END_ANSWERS_NOTHING}"
             );
         });
+    }
+
+    const LINK_TEXT: &str = "summarise";
+    const LINKED_FILE: &str = "linked notes.md";
+    const LINKED_DIRECTORY: &str = "docs";
+    const WEB_LINK: &str = "https://example.com/notes.md";
+
+    /// A session directory holding [`LINKED_FILE`] and [`LINKED_DIRECTORY`],
+    /// canonical as a link root is, beside a file outside it.
+    fn linked_tree() -> (TempDir, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().join(LINKED_DIRECTORY);
+        fs::create_dir_all(root.join(LINKED_DIRECTORY)).unwrap();
+        fs::write(root.join(LINKED_FILE), LINK_TEXT).unwrap();
+        let outside = root.parent().unwrap().join(LINKED_FILE);
+        fs::write(&outside, LINK_TEXT).unwrap();
+        (temp, root, outside)
+    }
+
+    fn file_uri(path: &Path) -> String {
+        Url::from_file_path(path).unwrap().to_string()
+    }
+
+    fn prompt_linking(uri: &str) -> Vec<ContentBlock> {
+        serde_json::from_value(json!([
+            {"type": "text", "text": LINK_TEXT},
+            {"type": "resource_link", "name": LINKED_FILE, "uri": uri},
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_file_link_in_the_tree_is_read_as_a_mention() {
+        let (_temp, root, _) = linked_tree();
+        let mention = Mention::new(LINKED_FILE, None);
+
+        let (text, _, linked) = extract_prompt_content(
+            &prompt_linking(&file_uri(&root.join(LINKED_FILE))),
+            Some(&root),
+        )
+        .unwrap();
+
+        assert_eq!(text, format!("{LINK_TEXT}\n{}", mention.raw));
+        assert_eq!(linked, [mention]);
+    }
+
+    /// What is no file in a local tree stays the marker it always was.
+    #[test_case(|_| WEB_LINK.to_owned(), true ; "web_link")]
+    #[test_case(|root| file_uri(&root.join(LINKED_DIRECTORY)), true ; "directory_in_the_tree")]
+    #[test_case(|root| file_uri(&root.join(LINKED_FILE)), false ; "remote_session")]
+    fn a_link_to_no_local_file_stays_a_marker(uri: fn(&Path) -> String, local: bool) {
+        let (_temp, root, _) = linked_tree();
+        let uri = uri(&root);
+
+        let (text, _, linked) =
+            extract_prompt_content(&prompt_linking(&uri), local.then_some(root.as_path())).unwrap();
+
+        assert_eq!(text, format!("{LINK_TEXT}\n[Resource: {uri}]"));
+        assert!(linked.is_empty());
+    }
+
+    #[test_case(|_, outside| outside.to_owned() ; "outside_the_tree")]
+    #[test_case(|root, _| root.join(LINKED_DIRECTORY).join("..").join("..").join(LINKED_FILE) ; "climbing_out")]
+    #[test_case(|root, _| root.join("missing.md") ; "no_such_file")]
+    fn a_file_link_outside_the_tree_is_refused(path: fn(&Path, &Path) -> PathBuf) {
+        let (_temp, root, outside) = linked_tree();
+        let uri = file_uri(&path(&root, &outside));
+
+        let refused = extract_prompt_content(&prompt_linking(&uri), Some(&root)).unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert_eq!(
+            refused.data,
+            Some(json!(format!("{LINK_OUTSIDE_TREE}: {uri}")))
+        );
     }
 }

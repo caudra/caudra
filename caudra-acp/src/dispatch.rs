@@ -1204,6 +1204,7 @@ mod tests {
     };
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
+    use caudra_agent::mentions::Mention;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
     use caudra_agent::tools::native;
@@ -1228,6 +1229,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use url::Url;
 
     use super::*;
     use crate::asks::{
@@ -1246,6 +1248,7 @@ mod tests {
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
     use crate::server::Hosting;
+    use crate::session::LINK_OUTSIDE_TREE;
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
@@ -1277,6 +1280,8 @@ mod tests {
     const SHM_SUFFIX: &str = "-shm";
     const STRUCTURED_CALL: &str = "structured-call";
     const STRUCTURED_TEXT: &str = "λ\n";
+    const LINKED_FILE: &str = "notes.md";
+    const LINKED_DIRECTORY: &str = "project";
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -3926,5 +3931,48 @@ mod tests {
                 .unwrap()
                 .starts_with(UNKNOWN_CONFIG_OPTION)
         );
+    }
+
+    /// A prompt linking a file in the session's directory hands the agent
+    /// that file as a mention; one linking a file outside it is refused and
+    /// starts no turn.
+    #[test_case(true ; "inside")]
+    #[test_case(false ; "outside")]
+    fn a_prompt_reads_the_files_it_links_in_the_sessions_directory(inside: bool) {
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().canonicalize().unwrap();
+        let root = outside.join(LINKED_DIRECTORY);
+        fs::create_dir(&root).unwrap();
+        let file = match inside {
+            true => root.join(LINKED_FILE),
+            false => outside.join(LINKED_FILE),
+        };
+        fs::write(&file, PROMPT_TEXT).unwrap();
+        let mut test = TestServer::with_session();
+        test.session_mut().cwd = root;
+        let inputs = agent_inputs(&mut test);
+        let sid = test.sid.clone();
+        let uri = Url::from_file_path(&file).unwrap().to_string();
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_PROMPT,
+            json!({"sessionId": sid, "prompt": [
+                {"type": "text", "text": PROMPT_TEXT},
+                {"type": "resource_link", "name": LINKED_FILE, "uri": uri},
+            ]}),
+        ));
+
+        let taken = inputs.try_recv().ok().map(|input| input.mentions);
+        if inside {
+            assert_eq!(taken, Some(vec![Mention::new(LINKED_FILE, None)]));
+        } else {
+            assert_eq!(taken, None);
+            let refused = test.next_message();
+            assert_eq!(
+                refused["error"]["data"],
+                format!("{LINK_OUTSIDE_TREE}: {uri}")
+            );
+        }
     }
 }

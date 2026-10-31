@@ -949,6 +949,7 @@ dependencies = [
  "test-case",
  "tracing",
  "tracing-subscriber",
+ "url",
  "workspace-hack",
 ]
 
