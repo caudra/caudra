@@ -45,7 +45,8 @@ use crate::asks::{
     resolve_presented_permission, withdraw_asks,
 };
 use crate::child_work::{
-    ChildContext, ChildTier, ChildWork, Children, StopOutcome, UNKNOWN_SUBAGENT, watch_tasks,
+    ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
+    watch_tasks,
 };
 use crate::commands::{CommandCatalog, Invocation};
 use crate::errors::{
@@ -496,6 +497,11 @@ impl SessionState {
         server: WeakSender<Incoming>,
         initial_cost: Option<f64>,
     ) -> EventPump {
+        let background = self.handle.background.clone();
+        let ends = background
+            .clone()
+            .filter(|_| self.child_tier == ChildTier::Vendor)
+            .map(TaskEnds::new);
         EventPump {
             events: self.handle.event_rx.clone(),
             runs: self.handle.run_rx.clone(),
@@ -513,12 +519,8 @@ impl SessionState {
             home: paths::home(),
             initial_cost,
             updates: self.updates.clone(),
-            child: ChildWork::new(self.child_tier, self.id(), self.children.clone()),
-            background: self
-                .handle
-                .background
-                .clone()
-                .filter(|_| self.child_tier == ChildTier::Vendor),
+            child: ChildWork::new(self.child_tier, self.id(), self.children.clone(), ends),
+            background,
         }
     }
 }
@@ -566,7 +568,8 @@ pub(crate) struct EventPump {
     pub(crate) initial_cost: Option<f64>,
     pub(crate) updates: ClientUpdates,
     pub(crate) child: ChildWork,
-    /// The shells to report, for a client that reads `_caudra/task/*`.
+    /// The tasks to report: their transcript saves, and to a client that
+    /// reads `_caudra/*` their shells and subagent ends too.
     pub(crate) background: Option<BackgroundTasks>,
 }
 
@@ -602,8 +605,15 @@ impl EventPump {
             .parse()
             .ok()
             .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
-        let _task_watch = background
-            .map(|background| smol::spawn(watch_tasks(background, outbound.clone(), sid.clone())));
+        let ends = child.task_ends();
+        let _task_watch = background.map(|background| {
+            smol::spawn(watch_tasks(
+                background,
+                outbound.clone(),
+                sid.clone(),
+                ends.clone(),
+            ))
+        });
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
@@ -726,6 +736,9 @@ impl EventPump {
                 }
                 Err(Wake::Announced(_) | Wake::Unannounced) => continue,
                 Err(Wake::Ended) => {
+                    if let Some(ends) = &ends {
+                        ends.release_all(&outbound);
+                    }
                     turn.settle_open_calls(&mut announced, &mut plans, true, None);
                     let mut owed = locked(&pending);
                     owed.agent_gone = true;
@@ -756,6 +769,9 @@ impl EventPump {
                 };
                 child.observe(&ctx, info, event, Instant::now());
                 continue;
+            }
+            if let Some(ends) = &ends {
+                ends.release_settled(&outbound);
             }
             let answers = !answerless.contains(&run_id);
             if answers && turn_run.is_none() && is_run_activity(&event) && turn.owed() {
@@ -1405,6 +1421,7 @@ mod tests {
                 ChildTier::Projected,
                 session_id.clone(),
                 Children::default(),
+                None,
             ),
             background: None,
             session_id,

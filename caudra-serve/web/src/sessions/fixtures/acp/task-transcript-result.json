@@ -19,5 +19,7 @@
       "messageId": "CUhBfhm2csHNXtpwnyEjF"
     }
   ],
-  "nextCursor": null
+  "nextCursor": null,
+  "prevCursor": null,
+  "total": 2
 }

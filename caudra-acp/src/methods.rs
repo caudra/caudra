@@ -47,7 +47,7 @@ const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
 pub(crate) const META_FEATURES: &str = "features";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 11] = [
+pub(crate) const FEATURES: [&str; 12] = [
     "queue",
     "queue/messageId",
     "session/fork",
@@ -59,6 +59,7 @@ pub(crate) const FEATURES: [&str; 11] = [
     "task/guide",
     "task/list",
     "task/transcript",
+    "task/transcript/tail",
 ];
 
 struct PermissionChoice {

@@ -25,6 +25,7 @@ export const TASK_TRANSCRIPT = "_caudra/task/transcript"
 export const FEATURES = [
   "queue", "queue/messageId", "session/fork", "session/rewind", "session/retry", "session/rename",
   "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript",
+  "task/transcript/tail",
 ] as const
 export type Feature = (typeof FEATURES)[number]
 
@@ -184,11 +185,25 @@ export const taskListSchema = z.strictObject({ sessionId: z.string() })
 export const taskListResultSchema = z.strictObject({
   tasks: z.array(taskCardSchema), workflows: z.array(workflowRunSchema),
 })
-/** `cursor` is the first message the page shows; the start when absent. */
-export const taskTranscriptSchema = z.strictObject({ sessionId: z.string(), taskId: z.string(), cursor: count.optional() })
+/** `cursor` is the first message the page shows; the start when both it
+ * and `from` are absent. `from: "end"` reads the page holding the newest
+ * message instead, and never comes with a cursor. */
+export const taskTranscriptSchema = z.strictObject({
+  sessionId: z.string(), taskId: z.string(), cursor: count.optional(), from: z.literal("end").optional(),
+}).refine((request) => request.cursor === undefined || request.from === undefined, "name a cursor or read from the end, not both")
 /** A page of a task's transcript as `session/update`s, as a load replays a
- * conversation; `nextCursor` is null on the last page. */
+ * conversation, of the `total` messages saved. `nextCursor` is null on the
+ * last page and `prevCursor` on the first. */
 export const taskTranscriptResultSchema = z.strictObject({
   taskId: z.string(), invocationId: z.string(),
   updates: z.array(z.looseObject({ sessionUpdate: z.string() })), nextCursor: count.nullable(),
+  prevCursor: count.nullable(), total: count,
+})
+/** The `_caudra/event` every structured connection hears when a running
+ * task's transcript saved, at most once a second per invocation. */
+export const taskTranscriptSavedSchema = z.strictObject({
+  sessionId: z.string(), runId: z.null(),
+  event: z.strictObject({
+    type: z.literal("task_transcript_saved"), taskId: z.string(), invocationId: z.string(), messages: count,
+  }),
 })

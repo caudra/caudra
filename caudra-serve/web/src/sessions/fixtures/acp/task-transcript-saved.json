@@ -1,0 +1,10 @@
+{
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "runId": null,
+  "event": {
+    "type": "task_transcript_saved",
+    "taskId": "task-7",
+    "invocationId": "invocation-7",
+    "messages": 2
+  }
+}
