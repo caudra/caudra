@@ -402,6 +402,8 @@ A screenshot needs a `path`, and a relative one starts at the session's director
 
 The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. The screencast stays the default and is always available.
 
+Choose **DOM (experimental)** in the Browser toolbar, on desktop or phone, to show tabs in the DOM view. **Screencast** switches back, and the panel remembers the choice on this device. When the DOM view cannot show a tab, a notice says why, and that tab shows the screencast until you choose **DOM (experimental)** again.
+
 The DOM view has these limits:
 
 - Page scripts do not run in the copy. A menu that JavaScript opens on hover appears after a round trip to the browser.
@@ -410,6 +412,8 @@ The DOM view has these limits:
 - A page whose snapshot is larger than 8 MiB, a page that sends no snapshot within 5 seconds, and a document that is not HTML, such as a PDF, show in the screencast instead.
 - A resource larger than 32 MiB does not load in the copy.
 - A closed shadow root that a page created before the DOM view opened shows after the next reload. A closed declarative shadow root, `<template shadowrootmode="closed">`, never shows.
+
+Scrolling the copy moves it at once, and the panel then sends the new position to the page. Date, color, and select controls open your browser's own pickers, and the chosen value goes to the page. On a phone, tap a text field in the copy to open the keyboard. Typing, paste, and IME composition reach the page.
 
 The frame and its resources need no device token. The frame URL holds a ticket that works once, within 30 seconds. Each resource URL holds the viewer's capability and the number of a URL that the copy uses. The capability is a random 128-bit ID that stops working when the viewer closes.
 

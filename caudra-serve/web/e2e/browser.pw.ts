@@ -42,19 +42,22 @@ async function browserPanel(page: Page, phone: boolean) {
       .click()
   }
   await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
-  if (await page.getByRole("button", { name: "Use current directory" }).isVisible()) {
-    await page.getByRole("button", { name: "Use current directory" }).click()
-  }
+  await page.getByRole("button", { name: "Use current directory" }).evaluateAll((buttons) => {
+    if (buttons[0] instanceof HTMLButtonElement) buttons[0].click()
+  })
 }
 
 async function fixture() {
-  const state = { text: "", clicks: 0, scroll: 0, focused: false }
+  const state = { text: "", clicks: 0, scroll: 0, focused: false, choice: "one", nestedScroll: 0 }
   const server = createServer(async (request, response) => {
     if (request.url === "/event") {
       const chunks: Buffer[] = []
       for await (const chunk of request) chunks.push(Buffer.from(chunk))
       Object.assign(state, JSON.parse(Buffer.concat(chunks).toString()))
       response.end("ok")
+    } else if (request.url === "/not-html") {
+      response.writeHead(200, { "Content-Type": "text/plain" })
+      response.end("This is a plain text document.")
     } else if (request.url === "/download") {
       response.writeHead(200, {
         "Content-Disposition": 'attachment; filename="browser-test.txt"',
@@ -68,8 +71,14 @@ async function fixture() {
         <h1>Browser fixture</h1><input aria-label="Remote input" placeholder="Type here" onfocus="report({focused:true})" oninput="report({text:this.value})">
         <button onclick="report({clicks:++clicks});this.textContent='Clicked '+clicks">Click the page</button>
         <button onclick="alert('Hello from the remote page')">Show alert</button>
-        <a href="/download">Download text</a><div class="space">Scroll the page</div>
-        <script>let clicks=0;function report(value){fetch('/event',{method:'POST',body:JSON.stringify(value)})}addEventListener('scroll',()=>report({scroll:scrollY}));report({scroll:scrollY});</script></body></html>`)
+        <a href="/download">Download text</a>
+        <label>Native choice <select onchange="report({choice:this.value})"><option value="one">One</option><option value="two">Two</option></select></label>
+        <div id="scrollbox" style="height:96px;overflow:auto;border:1px solid #526476" onscroll="report({nestedScroll:this.scrollTop})"><div style="height:600px">Scroll this region</div></div>
+        <canvas id="pixels" width="200" height="64" aria-label="Remote canvas"></canvas>
+        <button popovertarget="popover">Open popover</button><div id="popover" popover>Popover detail</div>
+        <button onclick="document.querySelector('#modal').showModal()">Open modal</button><dialog id="modal">Modal detail<button onclick="this.closest('dialog').close()">Close modal</button></dialog>
+        <div class="space">Scroll the page</div>
+        <script>let clicks=0,pending=Promise.resolve();function report(value){pending=pending.then(()=>fetch('/event',{method:'POST',body:JSON.stringify(value)}))}addEventListener('scroll',()=>report({scroll:scrollY}));report({scroll:scrollY});const pixels=document.querySelector('#pixels').getContext('2d');pixels.fillStyle='#165dba';pixels.fillRect(0,0,200,64);</script></body></html>`)
     }
   })
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve))
@@ -335,6 +344,92 @@ test("full browser DevTools loads inside its opaque sandbox", async ({ page }, i
     animations: "disabled"
   })
   await page.getByRole("button", { name: "Close DevTools", exact: true }).click()
+})
+
+test("DOM view renders, forwards input and touch, reconnects, and falls back without relaxing CSP", async ({ page }, info) => {
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const phone = info.project.name === "phone"
+  const app = await fixture()
+  const errors: string[] = []
+  const inputs: { kind: string; event?: string }[] = []
+  await page.addInitScript(() => {
+    document.addEventListener("securitypolicyviolation", (event) => console.error("CSP violation", event.effectiveDirective, event.blockedURI))
+  })
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("console", (message) => {
+    if (message.type() === "error" && /Content Security Policy|violates.*directive|CSP violation/i.test(message.text())) errors.push(message.text())
+  })
+  page.on("websocket", (socket) => {
+    if (!socket.url().endsWith("/viewer/dom")) return
+    socket.on("framesent", (frame) => {
+      if (typeof frame.payload !== "string") return
+      const message = JSON.parse(frame.payload)
+      if (message.type === "domInput") inputs.push(message.input)
+    })
+  })
+  try {
+    await signIn(page, runtime)
+    await browserPanel(page, phone)
+    const address = page.getByRole("textbox", { name: "Browser address" })
+    await expect(address).toBeEnabled()
+    await address.fill(app.url)
+    await address.press("Enter")
+    await expect(page.getByRole("tab", { name: /Browser fixture/, selected: true })).toBeVisible()
+    await page.getByRole("tab", { name: "DOM (experimental)", exact: true }).click()
+    const iframe = page.getByTitle("DOM browser page")
+    await expect(iframe).toHaveAttribute("sandbox", "allow-scripts")
+    const copy = page.frameLocator('iframe[title="DOM browser page"]')
+    await expect(copy.getByRole("heading", { name: "Browser fixture" })).toBeVisible()
+    const input = copy.getByRole("textbox", { name: "Remote input" })
+    if (phone) await input.tap()
+    else await input.click()
+    await expect(input).toBeFocused()
+    await expect.poll(() => app.state.focused).toBe(true)
+    await page.keyboard.type("DOM input")
+    await expect.poll(() => app.state.text).toBe("DOM input")
+    await expect(input).toHaveValue("DOM input")
+    await input.evaluate((element) => {
+      element.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }))
+      element.dispatchEvent(new CompositionEvent("compositionupdate", { data: "語", bubbles: true }))
+      element.dispatchEvent(new CompositionEvent("compositionend", { data: "語", bubbles: true }))
+    })
+    await expect.poll(() => app.state.text).toBe("DOM input語")
+    const button = copy.getByRole("button", { name: "Click the page", exact: true })
+    if (phone) await button.tap()
+    else await button.click()
+    await expect.poll(() => app.state.clicks).toBe(1)
+    await expect(copy.getByRole("button", { name: "Clicked 1", exact: true })).toBeVisible()
+    expect(inputs.some((message) => message.kind === (phone ? "touch" : "mouse"))).toBe(true)
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `browser-dom-${info.project.name}.png`), animations: "disabled" })
+    await copy.getByLabel("Native choice").selectOption("two")
+    await expect.poll(() => app.state.choice).toBe("two")
+    await copy.locator("#scrollbox").evaluate((element) => { element.scrollTop = 120 })
+    await expect.poll(() => app.state.nestedScroll).toBe(120)
+    await copy.getByLabel("Remote canvas").scrollIntoViewIfNeeded()
+    await expect.poll(async () => copy.getByLabel("Remote canvas").evaluate((element) => {
+      const [red, , blue] = (element as HTMLCanvasElement).getContext("2d")!.getImageData(10, 10, 1, 1).data
+      return red < 100 && blue > 100
+    })).toBe(true)
+    await copy.getByRole("button", { name: "Open popover", exact: true }).click()
+    await expect(copy.getByText("Popover detail", { exact: true })).toBeVisible()
+    await copy.getByRole("button", { name: "Open popover", exact: true }).click()
+    await expect(copy.getByText("Popover detail", { exact: true })).toBeHidden()
+    await copy.getByRole("button", { name: "Open modal", exact: true }).click()
+    await expect(copy.getByRole("dialog")).toBeVisible()
+    await copy.getByRole("button", { name: "Close modal", exact: true }).click()
+    await expect(copy.getByRole("dialog")).toBeHidden()
+    await page.getByRole("button", { name: "Close panel", exact: true }).click()
+    await browserPanel(page, phone)
+    await expect(copy.getByRole("button", { name: "Clicked 1", exact: true })).toBeVisible()
+    await expect(page.getByRole("tab", { name: "DOM (experimental)", exact: true })).toHaveAttribute("aria-selected", "true")
+    await address.fill(`${app.url}/not-html`)
+    await address.press("Enter")
+    await expect(page.getByText("This page is not an HTML document.", { exact: false })).toBeVisible()
+    await expect(page.getByTestId("browser-canvas")).toHaveAttribute("data-frame", /\d+/)
+    await expect(page.getByRole("tab", { name: "Screencast", exact: true })).toHaveAttribute("aria-selected", "true")
+    expect(errors).toEqual([])
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `browser-dom-fallback-${info.project.name}.png`), animations: "disabled" })
+  } finally { await app.close() }
 })
 
 test("browser download asks for consent and shows progress without downloading", async ({

@@ -2,12 +2,15 @@ import { lazy, Suspense } from "react"
 import type { ComponentType } from "react"
 import type { ViewerKind } from "./schema"
 import type { BrowserViewProps } from "./screencast"
+import type { DomViewConnection } from "./dom-view"
 
-const screencast = lazy(() => import("./screencast"))
+type Props = BrowserViewProps & { dom: DomViewConnection }
+const views: Record<ViewerKind, ComponentType<Props>> = {
+  screencast: lazy(() => import("./screencast")),
+  dom: lazy(() => import("./dom-view"))
+}
 
-const views: Record<ViewerKind, ComponentType<BrowserViewProps>> = { screencast, dom: screencast }
-
-export function BrowserView({ kind, ...props }: BrowserViewProps & { kind: ViewerKind }) {
+export function BrowserView({ kind, ...props }: Props & { kind: ViewerKind }) {
   const View = views[kind]
   return (
     <Suspense fallback={<p className="browser-empty">Loading browser view…</p>}>

@@ -132,6 +132,36 @@
   font-size: 0.75rem;
   color: var(--muted-foreground);
 }
+.browser-toolbar {
+  flex-wrap: wrap;
+}
+.browser-view-choice {
+  width: 100%;
+  padding-top: 0.25rem;
+}
+.browser-view-choice [data-slot="tabs-list"] {
+  height: auto;
+  width: 100%;
+}
+.browser-view-choice [data-slot="tabs-trigger"] {
+  min-height: 44px;
+  font-size: 0.75rem;
+  touch-action: manipulation;
+  transition: none;
+}
+.browser-dom-notice {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--muted);
+  font-size: 0.75rem;
+}
+.browser-dom-frame {
+  flex: 1;
+  width: 100%;
+  min-height: 64px;
+  border: 0;
+  background: white;
+}
 .browser-ownership {
   min-height: 44px;
 }
