@@ -92,6 +92,8 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
   const input = page.getByTestId("prompt")
