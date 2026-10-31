@@ -85,7 +85,7 @@ const hits = load<{ title: string; ref: string }[]>("checklist") ?? [];
 return hits.filter((hit) => hit.title.includes("preview")).map((hit) => hit.ref);
 ```
 
-`store(key, value)` keeps a JSON value under a string key, and storing `undefined` removes the key. `load(key)` returns the value, or `undefined` when the key holds nothing. Its type is `unknown` unless the snippet names one, as in `load<string[]>(key)`. `load` reads the values as they were when the run started, so a value stored in a run is read back in the next one. The store holds up to 256 keys and 1 MiB in all.
+`store(key, value)` keeps a JSON value under a string key, and storing `undefined` removes the key. `load(key)` returns the value, or `undefined` when the key holds nothing. Its type is `any` unless the snippet names one, as in `load<string[]>(key)`. `load` sees what the same run stored before it. The store holds up to 256 keys and 1 MiB in all.
 
 A run hands on what it stored only when it returns. A run that throws, times out, or is stopped leaves the store as the run found it.
 

@@ -56,7 +56,7 @@ const OTHER_SNIPPET: &str = "return 2;";
 const SOURCE_CHANGED: &str = "the script changed since this run started";
 const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
 declare function store(key: string, value: unknown): void;
-declare function load<T = unknown>(key: string): T | undefined;
+declare function load<T = any>(key: string): T | undefined;
 declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void };
 declare const stub: {
   echo<T>(value: T): Promise<T>;
@@ -543,11 +543,11 @@ fn stores_reach_later_runs_of_the_conversation_only() {
     };
     assert_eq!(
         step("a", &["a"], false, &read_then_store(1)),
-        json!([null, null])
+        json!([null, 1])
     );
     assert_eq!(
         step("b", &["a", "b"], false, &read_then_store(2)),
-        json!([1, 1])
+        json!([1, 2])
     );
     assert_eq!(
         step("c", &["a", "b", "c"], false, "return load(\"n\");"),
@@ -579,7 +579,7 @@ fn a_run_that_throws_keeps_none_of_its_stores() {
     let (host, _controls) = FakeHost::new(false);
     let slot = ReplSlot::shared(false);
     let runner = JsRunner::default();
-    let code = "store(\"n\", (load<number>(\"n\") ?? 0) + 1); if (load(\"n\") !== undefined) throw new Error(\"no\"); return null;";
+    let code = "const n = (load<number>(\"n\") ?? 0) + 1; store(\"n\", n); if (n > 1) throw new Error(\"no\"); return null;";
     for _ in 0..2 {
         smol::block_on(start(&runner, code, &host, &slot, Options::default()));
     }

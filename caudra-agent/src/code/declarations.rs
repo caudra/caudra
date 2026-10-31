@@ -34,7 +34,7 @@ fn globals() -> String {
         "{VALUES_NOTE}\
          declare function {HELP}{};\n\
          declare function {STORE}(key: string, value: unknown): void;\n\
-         declare function {LOAD}<T = unknown>(key: string): T | undefined;\n\
+         declare function {LOAD}<T = any>(key: string): T | undefined;\n\
          declare const {CONSOLE}: {{\n{console}}};\n",
         HELP_DOC.typescript()
     )

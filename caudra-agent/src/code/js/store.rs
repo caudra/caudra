@@ -1,8 +1,9 @@
 //! What `store()` and `load()` reach, and where a durable run journals its calls.
 //!
-//! `load` reads the store the run started from and `store` writes the one it ends on, so both
-//! answer the same on every attempt of a run and need no journal of their own. Only a run that
-//! returns keeps what it stored; any other ending hands on the store it started from.
+//! `load` reads what the run has stored so far, on top of the store it started from. Both depend
+//! only on the run's own code, so they answer the same on every attempt and need no journal of
+//! their own. Only a run that returns keeps what it stored; any other ending hands on the store it
+//! started from.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -62,7 +63,7 @@ impl Shared {
     }
 
     pub(super) fn load(&self, key: &str) -> Option<&str> {
-        self.start.0.get(key).map(String::as_str)
+        self.pending.0.get(key).map(String::as_str)
     }
 
     /// Sets `key` to the JSON `value`, or removes it for `None`, within the store's bounds.
@@ -160,10 +161,14 @@ mod tests {
 
     #[test_case(true, OTHER_VALUE ; "a_returned_run_keeps_what_it_stored")]
     #[test_case(false, VALUE ; "any_other_run_hands_on_its_start")]
-    fn a_run_reads_its_start_and_hands_on_what_its_ending_keeps(returned: bool, expected: &str) {
+    fn a_run_reads_what_it_stored_and_hands_on_what_its_ending_keeps(
+        returned: bool,
+        expected: &str,
+    ) {
         let mut shared = started();
-        shared.store(KEY, Some(OTHER_VALUE.to_owned())).unwrap();
         assert_eq!(shared.load(KEY), Some(VALUE));
+        shared.store(KEY, Some(OTHER_VALUE.to_owned())).unwrap();
+        assert_eq!(shared.load(KEY), Some(OTHER_VALUE));
         assert_eq!(shared.end(returned).0[KEY], expected);
     }
 
