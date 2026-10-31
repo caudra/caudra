@@ -172,7 +172,7 @@ mod tests {
                 error: None,
                 repeats: 1,
                 attempts: 0,
-                operations: 0,
+                polls: 0,
                 state_outcome: None,
                 queued_at: AT,
                 deferred_until: None,

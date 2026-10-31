@@ -1043,7 +1043,7 @@ mod tests {
     const PLAN_PATH: &str = ".caudra/plans/current.md";
     const BOUND_PLAN: &str = ".caudra/plans/bound.md";
     const CURSOR_PROBE: &str = "resume_cursor_probe";
-    const CURSOR_WORKFLOW: &str = r#"let meta = #{ name: "echo", description: "cursor test" }; let result = agent("probe the cursor"); complete(result.output);"#;
+    const CURSOR_WORKFLOW: &str = r#"export const meta = { name: "echo", description: "cursor test" }; const result = await agent("probe the cursor"); return result.output;"#;
     const FIRST_TURN: TokenUsage = TokenUsage {
         input: 100,
         output: 20,

@@ -1,7 +1,5 @@
-# The code execution worker is a separate stage so that editing server sources does not rebuild
-# Monty. `--locked` builds it against Monty's own published lockfile, the only resolution its ruff/ty
-# dependency tree is known to satisfy, and `--no-default-features` drops Monty's standalone CLI,
-# leaving a binary that only serves `monty subprocess`.
+# The QuickJS guest is a separate stage so that editing server sources does not rebuild it. It
+# resolves from its own lockfile, and the stage also fetches the pinned TypeScript compiler.
 #
 # Build from the repository root: docker build -f workcell/Dockerfile .
 FROM rust:1.99.1-trixie AS toolchain
@@ -10,15 +8,17 @@ RUN apt-get update \
     && apt-get upgrade --yes --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-FROM toolchain AS worker
+FROM toolchain AS guest
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends python3 \
+    && apt-get install --yes --no-install-recommends clang llvm python3 \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
-COPY Cargo.lock ./
-COPY scripts/build-code-worker.py scripts/build-code-worker.py
-RUN python3 scripts/build-code-worker.py --root /out --target-dir /build/target/code-worker-build
+COPY rust-toolchain.toml ./
+COPY scripts/build-js-guest.py scripts/build-js-guest.py
+COPY workcell/crates/js-guest workcell/crates/js-guest
+RUN rustup target add wasm32-unknown-unknown \
+    && python3 scripts/build-js-guest.py --root /out --target-dir /build/target/js-guest-build
 
 FROM toolchain AS builder
 
@@ -28,30 +28,30 @@ RUN apt-get update \
 
 WORKDIR /build
 COPY . .
-COPY --from=worker /usr/local/cargo/registry /usr/local/cargo/registry
-COPY --from=worker /out/source-manifest-path /out/source-manifest-path
+COPY --from=guest /usr/local/cargo/registry /usr/local/cargo/registry
+COPY --from=guest /out/js-guest.wasm /out/typescript.js.gz /js-guest/
+ENV WORKCELL_JS_GUEST_WASM=/js-guest/js-guest.wasm \
+    WORKCELL_TYPESCRIPT_JS_GZ=/js-guest/typescript.js.gz
 
-# Built as a single package rather than `--workspace`: the workspace build is only used for
-# verification, and the shipped server must not link anything the code group needs. Symbols are
-# kept in the build for the diagnostics stage and stripped from the copy the runtime ships.
+# Built as a single package rather than `--workspace`, because the workspace build is only used
+# for verification. Symbols are kept in the build for the diagnostics stage and stripped from the
+# copy the runtime ships.
 RUN cargo fetch --locked \
-    && cargo fetch --locked --manifest-path "$(cat /out/source-manifest-path)" \
+    && cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml \
     && CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release --package workcell-mcp \
     && mkdir -p /out/bin \
     && strip -o /out/bin/workcell-mcp target/release/workcell-mcp \
     && python3 scripts/build-attribution.py \
       --manifest-path Cargo.toml --package workcell-mcp \
       --target "$(rustc -vV | sed -n 's/^host: //p')" \
-      --worker-manifest-path "$(cat /out/source-manifest-path)" \
-      --worker-package monty-runtime --output-dir /out/licenses \
+      --output-dir /out/licenses \
     && test -s /out/licenses/manifest.json
 
-# Unstripped executables for symbolizing a crash, exported rather than run:
+# The unstripped executable for symbolizing a crash, exported rather than run:
 # `docker build -f workcell/Dockerfile --target diagnostics --output <directory> .`
 FROM scratch AS diagnostics
 
 COPY --from=builder /build/target/release/workcell-mcp /workcell-mcp
-COPY --from=worker /out/symbols/bin/monty /monty
 COPY --from=builder /out/licenses /licenses
 
 FROM debian:13.7-slim AS runtime
@@ -65,11 +65,8 @@ RUN apt-get update \
       --shell /usr/sbin/nologin workcell
 
 COPY --from=builder /out/bin/workcell-mcp /usr/local/bin/workcell-mcp
-# The server discovers the worker beside its own executable, so no configuration is needed in the
-# image. Keep the file name `monty`: it is what the discovery path looks for.
-COPY --from=worker /out/bin/monty /usr/local/bin/monty
 COPY --from=builder /out/licenses /usr/share/licenses/workcell-mcp
-COPY workcell/LICENSE.md workcell/THIRD_PARTY.md workcell/THIRD_PARTY_LICENSES/Monty.txt THIRD_PARTY_LICENSES/RTK.txt /usr/share/doc/workcell-mcp/
+COPY workcell/LICENSE.md workcell/THIRD_PARTY.md THIRD_PARTY_LICENSES/RTK.txt THIRD_PARTY_LICENSES/TypeScript.txt THIRD_PARTY_LICENSES/TypeScriptThirdPartyNotices.txt /usr/share/doc/workcell-mcp/
 COPY workcell/crates/output-filter/NOTICE /usr/share/doc/workcell-mcp/RTK-NOTICE
 
 USER 10001:10001

@@ -17,22 +17,16 @@ const GET_SUM: &str = "get-sum";
 const GET_SUM_KEY: &str = "everything.get-sum";
 const GET_SUM_CALLED_AS: &str = "everything.get_sum";
 const SUM: &str = "The sum of 2 and 3 is 5.";
+const STORE_CLEARED: &str = "gone";
 const SECOND_SUM: &str = "The sum of 10 and 20 is 30.";
-const CALL_SUM: &str = "await everything.get_sum(a=2, b=3)";
+const CALL_SUM: &str = "return await everything.get_sum({a: 2, b: 3})";
 const DOCUMENT: &str = "demo://resource/static/document/architecture.md";
 const PERMISSION_ERROR: &str = "PermissionError";
-const GATHER_SUMS: &str =
-    "await asyncio.gather(everything.get_sum(a=2, b=3), everything.get_sum(a=10, b=20))";
-const IMPORTED_ASYNCIO: &str = "imported `asyncio`";
-const UNAWAITED_SEARCH: &str = "dropped `await` before `mcp.search()`";
-const MEANT_GET_SUM: &str = "Did you mean `get_sum`?";
+const ALL_SUMS: &str = "return await Promise.all([everything.get_sum({a: 2, b: 3}), everything.get_sum({a: 10, b: 20})])";
 const TRUE: &str = "true";
-const DROPPED_RETURN: &str = "dropped `return` from the last line";
-// MONTY-GATHER-SHIM: gone once Monty's `gather` takes `return_exceptions`.
-const SETTLED: &str = "ran `asyncio.gather` without `return_exceptions`";
-const GATHER_SETTLED: &str = "import asyncio\n\
-     results = await asyncio.gather(everything.get_sum(a=2, b=3), everything.get_sum(a=10, b=20), return_exceptions=True)\n\
-     [type(r).__name__ if isinstance(r, Exception) else r for r in results]";
+const MEANT_GET_SUM: &str = "Did you mean `get_sum`?";
+const SETTLED_SUMS: &str = "const results = await Promise.allSettled([everything.get_sum({a: 2, b: 3}), everything.get_sum({a: 10, b: 20})]);\n\
+     return results.map((r) => r.status === 'rejected' ? r.reason.name : r.value)";
 
 fn everything(mode: AgentMode, permission_mode: PermissionMode) -> Servers {
     Servers::connect(
@@ -51,7 +45,7 @@ fn building() -> Servers {
 #[ignore = "needs Docker: make test-mcp-servers"]
 fn server_everything_works_in_whichever_era_it_speaks() {
     let servers = building();
-    let output = servers.run("await everything.echo(message='everything')");
+    let output = servers.run("return await everything.echo({message: 'everything'})");
     assert!(completed(&output).contains(EVERYTHING), "{output:?}");
 }
 
@@ -59,17 +53,11 @@ fn server_everything_works_in_whichever_era_it_speaks() {
 #[ignore = "needs Docker: make test-mcp-servers"]
 fn the_helpers_find_what_a_snippet_can_call() {
     let servers = building();
-    let listed = servers.run("mcp.servers()");
+    let listed = servers.run("return await mcp.servers()");
     assert!(completed(&listed).contains(EVERYTHING), "{listed:?}");
-    let found = servers.run("mcp.search('sum', server='everything')");
+    let found = servers.run("return await mcp.search('sum', {server: 'everything'})");
     assert!(completed(&found).contains(GET_SUM_CALLED_AS), "{found:?}");
     assert!(found.calls.is_empty(), "{:?}", found.calls);
-    let awaited = servers.run("await mcp.search('sum', server='everything')");
-    assert!(
-        completed(&awaited).contains(GET_SUM_CALLED_AS),
-        "{awaited:?}"
-    );
-    assert_eq!(awaited.repairs, [UNAWAITED_SEARCH]);
 }
 
 #[test]
@@ -87,47 +75,26 @@ fn a_call_answers_with_the_server_result_and_is_recorded_as_written() {
     assert_eq!(call.status, CodeCallStatus::Success);
 }
 
-/// `asyncio` used without its import is imported before the snippet runs.
-#[test_case("import asyncio\n", &[] ; "imported")]
-#[test_case("", &[IMPORTED_ASYNCIO] ; "unimported")]
+#[test]
 #[ignore = "needs Docker: make test-mcp-servers"]
-fn gathered_calls_all_answer(prelude: &str, repairs: &[&str]) {
+fn concurrent_calls_all_answer() {
     let servers = building();
-    let output = servers.run(&format!("{prelude}{GATHER_SUMS}"));
+    let output = servers.run(ALL_SUMS);
     let result = completed(&output);
     assert!(
         result.contains(SUM) && result.contains(SECOND_SUM),
         "{result}"
     );
     assert_eq!(output.calls.len(), 2);
-    assert_eq!(output.repairs, repairs);
 }
 
-#[test]
-#[ignore = "needs Docker: make test-mcp-servers"]
-fn a_tool_takes_one_dict_of_arguments() {
-    let output = building().run("await everything.get_sum({'a': 2, 'b': 3})");
-    assert_eq!(completed(&output), SUM);
-}
-
-/// A snippet that ends on `return` runs as though it ended on the value, and the model is told why.
-#[test]
-#[ignore = "needs Docker: make test-mcp-servers"]
-fn a_final_return_is_dropped_and_explained() {
-    let output = building().run(&format!("return {CALL_SUM}"));
-    assert_eq!(completed(&output), SUM);
-    assert_eq!(output.repairs, [DROPPED_RETURN]);
-    assert_eq!(output.lessons.len(), 1, "{output:?}");
-}
-
-/// With `return_exceptions=True` a denied call settles as its error, and the other still answers.
-/// The repair is MONTY-GATHER-SHIM; without the shim it must pass with no repair listed.
+/// Under `Promise.allSettled` a denied call settles as its error, and the other still answers.
 #[test]
 #[ignore = "needs Docker: make test-mcp-servers"]
 fn a_denied_call_in_a_settled_gather_leaves_the_other_answer() {
     let servers = everything(AgentMode::Build, PermissionMode::Ask);
     let (output, asked) = servers.run_answering(
-        GATHER_SETTLED,
+        SETTLED_SUMS,
         &[PermissionAnswer::AllowOnce, PermissionAnswer::Deny],
     );
     assert_eq!(asked.len(), 2);
@@ -137,21 +104,16 @@ fn a_denied_call_in_a_settled_gather_leaves_the_other_answer() {
         result.contains(SUM) != result.contains(SECOND_SUM),
         "{result}"
     );
-    assert_eq!(output.repairs, [SETTLED]);
-    assert!(output.lessons.is_empty(), "{output:?}");
 }
 
 #[test]
 #[ignore = "needs Docker: make test-mcp-servers"]
-fn variables_last_between_runs_until_a_reset() {
+fn stored_values_last_between_runs_until_a_reset() {
     let servers = building();
-    completed(&servers.run(&format!("kept = {CALL_SUM}")));
-    assert_eq!(completed(&servers.run("kept")), SUM);
-    let reset = servers.reset_and_run("kept");
-    assert!(
-        matches!(reset.outcome, CodeOutcome::Rejected { .. }),
-        "{reset:?}"
-    );
+    completed(&servers.run("store('kept', await everything.get_sum({a: 2, b: 3}))"));
+    assert_eq!(completed(&servers.run("return load('kept')")), SUM);
+    let reset = servers.reset_and_run("return load('kept') ?? 'gone'");
+    assert_eq!(completed(&reset), STORE_CLEARED);
 }
 
 #[test]
@@ -159,9 +121,9 @@ fn variables_last_between_runs_until_a_reset() {
 fn resources_are_listed_and_read() {
     let servers = building();
     let output = servers.run(&format!(
-        "listed = await mcp.resources('everything')\n\
-         read = await mcp.read_resource('everything', '{DOCUMENT}')\n\
-         [entry['uri'] for entry in listed if entry['uri'] == '{DOCUMENT}'] == [read[0]['uri']] and len(read[0]['text']) > 0"
+        "const listed = await mcp.resources('everything');\n\
+         const read = await mcp.read_resource('everything', '{DOCUMENT}');\n\
+         return listed.some((entry) => entry.uri === '{DOCUMENT}') && read[0].uri === '{DOCUMENT}' && read[0].text.length > 0"
     ));
     assert_eq!(completed(&output), TRUE);
 }
@@ -171,7 +133,7 @@ fn resources_are_listed_and_read() {
 #[ignore = "needs Docker: make test-mcp-servers"]
 fn a_misspelt_tool_never_runs_and_names_the_real_one() {
     let servers = building();
-    let output = servers.run("await everything.get_summ(a=2, b=3)");
+    let output = servers.run("return await everything.get_summ({a: 2, b: 3})");
     let CodeOutcome::Rejected { message } = &output.outcome else {
         panic!("{output:?}");
     };
@@ -207,7 +169,7 @@ fn each_call_asks_and_a_denial_raises_permission_error(
 fn allowing_for_the_session_asks_once() {
     let servers = everything(AgentMode::Build, PermissionMode::Ask);
     let (output, asked) = servers.run_answering(
-        &format!("{CALL_SUM}\nawait everything.get_sum(a=10, b=20)"),
+        "await everything.get_sum({a: 2, b: 3});\nreturn await everything.get_sum({a: 10, b: 20})",
         &[whole_tool_for_the_session()],
     );
     assert_eq!(completed(&output), SECOND_SUM);

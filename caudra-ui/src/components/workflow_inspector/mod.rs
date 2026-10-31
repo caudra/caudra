@@ -2726,7 +2726,7 @@ mod tests {
     const TOOLS_RUN: u32 = 3;
     const TOOLS_TALLY: &str = "3 tools";
     const ACTIVITY_IS_TALLIED: &str = "a running agent counts the tools it has called";
-    const SCRIPT_PATH: &str = "/project/.caudra/workflows/review.rhai";
+    const SCRIPT_PATH: &str = "/project/.caudra/workflows/review.ts";
     const EXPORT_ASKS_FIRST: &str = "an export must fetch every body before it copies";
     const EXPORT_IS_THE_WHOLE_RUN: &str = "an export must carry every call name, prompt and result";
     const TIMELINE_REACHES_THE_TRANSCRIPT: &str =

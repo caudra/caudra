@@ -571,7 +571,7 @@ mod tests {
     const SKILL_FILE: &str = "SKILL.md";
     const SKILL_SWAP: &str = ".SKILL.md.swp";
     const COMMAND: &str = "review.md";
-    const SCRIPT: &str = "review.rhai";
+    const SCRIPT: &str = "review.ts";
     const PROFILE: &str = "terse.md";
     const MODULE: &str = "helpers.lua";
     const UNRELATED: &str = "notes.txt";

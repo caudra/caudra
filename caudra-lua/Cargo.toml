@@ -17,7 +17,6 @@ crossterm = { workspace = true }
 caudra-agent = { workspace = true }
 caudra-config = { workspace = true }
 caudra-highlight = { workspace = true }
-caudra-interpreter = { workspace = true }
 caudra-lua-macro = { workspace = true }
 caudra-markdown = { workspace = true }
 caudra-providers = { workspace = true }

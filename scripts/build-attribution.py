@@ -1,9 +1,10 @@
 """Build a fail-closed, offline-readable attribution bundle using Cargo and stdlib.
 
-The artifact uses default features; the separately locked worker uses no default
-features, matching build-code-worker.py. This inventories distributed dependency
-source and Rust standard-library/runtime notices, not system libraries or compiler
-build tools, and is not legal clearance.
+Both graphs use default features: the artifact for its release target, and the
+separately locked QuickJS guest for wasm32-unknown-unknown, matching
+build-js-guest.py. This inventories distributed dependency source and Rust
+standard-library/runtime notices, not system libraries or compiler build tools, and
+is not legal clearance.
 """
 
 import argparse
@@ -25,8 +26,10 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = Path(__file__).with_name("attribution-policy.json")
+GUEST_MANIFEST = Path("workcell/crates/js-guest/Cargo.toml")
+GUEST_PACKAGE = "workcell-js-guest"
+GUEST_TARGET = "wasm32-unknown-unknown"
 EXCLUDED_DIRS = {".git", "target", "__pycache__", ".venv", "node_modules"}
-WORKSPACE_BUILD_ENTRIES = {".git", ".cargo", ".cargo-ok", "target"}
 BINARY_DISTRIBUTION = "binary-artifact"
 WEB_UI_FEATURE = "web-ui"
 COMPACT_LABEL = "CAUDRA-ATTRIBUTION compact-v2"
@@ -37,7 +40,7 @@ LICENSE_NAME = re.compile(
     r"licen[cs]e|copying|copyright|notice|authors|patents|credits|contributors|thanks",
     re.IGNORECASE,
 )
-REVIEW_REQUIRED = {"aws-lc-sys", "ring", "rmcp", "two-face", "monty-typeshed"}
+REVIEW_REQUIRED = {"aws-lc-sys", "ring", "rmcp", "two-face"}
 NATIVE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".hpp", ".s", ".asm"}
 NATIVE_COMMENT = re.compile(
     rb"/\*.*?\*/|(?m:^\s*//[^\n]*(?:\n\s*//[^\n]*)*)", re.DOTALL
@@ -358,12 +361,10 @@ def rust_environment(repository):
     return environment
 
 
-def load_graph(manifest, package, target, worker=False, features=()):
+def load_graph(manifest, package, target, features=()):
     manifest = manifest.resolve()
     environment = rust_environment(ROOT)
     common = ["--locked", "--offline", "--manifest-path", str(manifest)]
-    if worker:
-        common += ["--no-default-features"]
     if features:
         common += ["--features", ",".join(features)]
     metadata = json.loads(
@@ -745,37 +746,6 @@ def load_policy(repository):
     return policy
 
 
-def workspace_digest(root):
-    records = []
-
-    def visit(directory):
-        for path in sorted(directory.iterdir()):
-            if directory == root and path.name in WORKSPACE_BUILD_ENTRIES:
-                continue
-            relative = path.relative_to(root).as_posix()
-            if path.is_symlink():
-                records.append([relative, "symlink", os.readlink(path)])
-            elif path.is_dir():
-                visit(path)
-            else:
-                records.append([relative, "file", digest(regular_file(path))])
-
-    visit(root)
-    return digest(json.dumps(sorted(records), separators=(",", ":")).encode())
-
-
-def verify_workspace(root, policy):
-    actual = workspace_digest(root)
-    matches = [
-        entry
-        for entry in policy.get("workspace_sources", [])
-        if entry["tree_sha256"] == actual
-    ]
-    if len(matches) != 1:
-        raise AttributionError(f"Unreviewed worker workspace source tree: {actual}")
-    return matches[0]
-
-
 def notice_bytes(source):
     return source if isinstance(source, bytes) else regular_file(source)
 
@@ -958,16 +928,6 @@ def package_licenses(package, repository, policy):
             actual_vcs = json.loads(regular_file(root / ".cargo_vcs_info.json"))
             if actual_vcs != provenance["cargo_vcs_info"]:
                 raise AttributionError(f"Supplement source revision mismatch: {key}")
-        elif package["source"] is None and package.get("verified_workspace"):
-            workspace = Path(package["workspace_root"])
-            expected_vcs = provenance["cargo_vcs_info"]
-            if (
-                package["verified_workspace"]["revision"] != expected_vcs["git"]["sha1"]
-                or root.relative_to(workspace).as_posix() != expected_vcs["path_in_vcs"]
-            ):
-                raise AttributionError(
-                    f"Supplement workspace revision/path mismatch: {key}"
-                )
         else:
             supplement = {}
     if package["name"] in REVIEW_REQUIRED and not supplement:
@@ -1188,7 +1148,7 @@ def write_bundle(
         "schema_version": 1,
         "target": target,
         "distribution": distribution,
-        "scope": "Selected normal/build dependencies, separately locked bundled worker, and Rust standard-library/runtime notices; excludes system libraries and compiler build tools.",
+        "scope": "Selected normal/build dependencies, separately locked QuickJS guest, and Rust standard-library/runtime notices; excludes system libraries and compiler build tools.",
         "policy": {
             "sha256": policy_file["sha256"],
             "path": policy_file["path"],
@@ -1222,16 +1182,6 @@ def write_bundle(
     errors = []
     for label, metadata in graphs:
         workspace = Path(metadata["workspace_root"])
-        worker_workspace = None
-        if (
-            label == "worker"
-            and not (
-                Path(metadata["artifact_root"]["manifest_path"]).parent
-                / ".cargo_vcs_info.json"
-            ).exists()
-            and any(p["source"] is None for p in metadata["selected"])
-        ):
-            worker_workspace = verify_workspace(workspace, policy)
         lock = emit_file(
             output, f"graphs/{label}/Cargo.lock", regular_file(workspace / "Cargo.lock")
         )
@@ -1242,7 +1192,7 @@ def write_bundle(
             "name": label,
             "package": metadata["artifact_root"]["name"],
             "version": metadata["artifact_root"]["version"],
-            "default_features": label != "worker",
+            "default_features": True,
             "lockfile": lock["path"],
             "packages": [],
             "binary_scope_exclusions": [],
@@ -1251,14 +1201,12 @@ def write_bundle(
         for package in sorted(
             metadata["selected"], key=lambda p: (p["name"], p["version"], p["id"])
         ):
-            if package["source"] is None and worker_workspace:
-                package["verified_workspace"] = worker_workspace
             package["checksum"] = package_checksum(package, locked)
             root = Path(package["manifest_path"]).parent
             source = package["source"] or (
                 "path:" + root.relative_to(repository).as_posix()
                 if root.is_relative_to(repository)
-                else "worker-root"
+                else "external-root"
             )
             key = (
                 f"{package['name']}-{package['version']}-{digest(source.encode())[:12]}"
@@ -1639,10 +1587,6 @@ def main():
     parser.add_argument("--manifest-path", type=Path, required=True)
     parser.add_argument("--package", choices=("caudra", "workcell-mcp"), required=True)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--worker-manifest-path", type=Path, required=True)
-    parser.add_argument(
-        "--worker-package", choices=("monty-runtime", "monty"), required=True
-    )
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--layout", choices=("compact", "expanded"), default="compact")
     parser.add_argument(
@@ -1666,15 +1610,7 @@ def main():
                     features=args.features,
                 ),
             ),
-            (
-                "worker",
-                load_graph(
-                    args.worker_manifest_path.resolve(),
-                    args.worker_package,
-                    args.target,
-                    True,
-                ),
-            ),
+            ("guest", load_graph(ROOT / GUEST_MANIFEST, GUEST_PACKAGE, GUEST_TARGET)),
         ]
         args.output_dir.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(

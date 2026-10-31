@@ -23,7 +23,7 @@ pub struct BundledAutomation {
 }
 
 impl BundledAutomation {
-    /// Where the script comes from, as `builtin:<provider>/<name>.rhai`. Not a file.
+    /// Where the script comes from, as `builtin:<provider>/<name>.ts`. Not a file.
     pub fn path(&self) -> PathBuf {
         PathBuf::from(format!(
             "{PATH_SCHEME}{}/{}.{SCRIPT_EXTENSION}",
@@ -83,7 +83,7 @@ mod tests {
     const PROVIDER: &str = "bundled-registry-test";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
-    const SOURCE: &str = "let meta = #{};";
+    const SOURCE: &str = "export const meta = {};";
 
     fn installed_names() -> Vec<String> {
         bundled_automations()

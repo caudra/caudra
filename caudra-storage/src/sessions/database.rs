@@ -53,7 +53,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
-/// Undoes schema 47, for the tests here and in the modules below that
+/// Undoes schema 52, for the tests here and in the modules below that
 /// start from an older schema.
 #[cfg(test)]
 macro_rules! session_arrangement_downgrade {
@@ -90,6 +90,7 @@ use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::id::CaudraId;
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
+use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -110,7 +111,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 47;
+const SCHEMA_VERSION: i64 = 52;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1031,6 +1032,31 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         from: 46,
         to: 47,
+        sql: crate::script_runs::TABLES,
+    },
+    Migration {
+        from: 47,
+        to: 48,
+        sql: crate::script_runs::STORE_COLUMNS,
+    },
+    Migration {
+        from: 48,
+        to: 49,
+        sql: crate::workflow::DROP_RHAI_RUNS,
+    },
+    Migration {
+        from: 49,
+        to: 50,
+        sql: crate::automation::DROP_RHAI_AUTOMATIONS,
+    },
+    Migration {
+        from: 50,
+        to: 51,
+        sql: crate::script_runs::REPORTS_TABLE,
+    },
+    Migration {
+        from: 51,
+        to: 52,
         sql: SESSION_ARRANGEMENT_COLUMNS,
     },
 ];
@@ -1311,7 +1337,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{SESSION_ARRANGEMENT_COLUMNS}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}{SESSION_ARRANGEMENT_COLUMNS}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1335,7 +1361,10 @@ fn full_schema() -> String {
         crate::engine_decisions::SCREENING_COLUMN,
         crate::tool_outputs::SAVED_OUTPUTS_SCHEMA,
         crate::shell_runs::HOST_COLUMN,
-        crate::memory_nudges::TABLES
+        crate::memory_nudges::TABLES,
+        crate::script_runs::TABLES,
+        crate::script_runs::STORE_COLUMNS,
+        crate::script_runs::REPORTS_TABLE
     )
 }
 
@@ -2930,7 +2959,7 @@ impl SessionDatabase {
         let mut statement = self.connection.prepare(&format!(
             "SELECT id, title, cwd, created_at, updated_at, last_opened_at, pinned, trimmed_at,\
                     logical_bytes + {SESSION_WORKFLOW_BYTES} + {SESSION_AUTOMATION_BYTES} \
-                    + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
+                    + {SESSION_SCRIPT_BYTES} + {SESSION_OWNER_CHECKPOINT_BYTES} + {} + {}, \
                     json_extract(metadata, '$.pending_revert') IS NOT NULL \
              FROM sessions WHERE ?1 IS NULL OR cwd = ?1 \
              ORDER BY max(updated_at, coalesce(last_opened_at, 0)) DESC, id DESC",
@@ -3003,6 +3032,7 @@ impl SessionDatabase {
         )?;
         let workflow = trim_workflow_runs(&transaction, id)?;
         let automation = trim_automations(&transaction, id)?;
+        trim_script_runs(&transaction, id)?;
         let (saved_output_rows, saved_output_bytes) = delete_session_outputs(&transaction, id)?;
         let removed_rows = from_i64_usize(rows, "trimmed tool output rows")?;
         let removed_bytes = from_i64_usize(bytes, "trimmed tool output bytes")?;
@@ -8139,16 +8169,49 @@ mod tests {
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
     const SESSION_ARRANGEMENT_DOWNGRADE: &str = session_arrangement_downgrade!();
-    const SESSION_ARRANGEMENT_PREVIOUS_SCHEMA: i64 = 46;
+    const SESSION_ARRANGEMENT_PREVIOUS_SCHEMA: i64 = 51;
     const RENAMED: &str = "renamed";
     const PINS_KEPT_NEWEST_FIRST: &str =
-        "schema 47 must keep every pin, ordering the existing ones newest first";
-    macro_rules! memory_nudges_downgrade {
+        "schema 52 must keep every pin, ordering the existing ones newest first";
+    const RHAI_RUNS_PREVIOUS_SCHEMA: i64 = 48;
+    const RHAI_LANGUAGE_VERSION: u32 = 1;
+    const SCRIPT_LANGUAGE_VERSION: u32 = 2;
+    const MIGRATED_RUN: &str = "run-before-49";
+    const MIGRATED_LOG: &str = "logged before 49";
+    const WORKFLOW_CHILD_TABLES: [&str; 3] =
+        ["workflow_calls", "workflow_run_events", "workflow_receipts"];
+    const RHAI_AUTOMATIONS_PREVIOUS_SCHEMA: i64 = 49;
+    const SCRIPT_REPORTS_PREVIOUS_SCHEMA: i64 = 50;
+    const SCRIPT_REPORTS_DOWNGRADE: &str = concat!(
+        session_arrangement_downgrade!(),
+        "DROP TABLE script_reports;"
+    );
+    const RHAI_AUTOMATION: &str = "rhai-automation";
+    const AUTOMATION_TABLES: [&str; 4] = [
+        "automation_bindings",
+        "automation_sources",
+        "automation_firings",
+        "automation_actions",
+    ];
+    const RHAI_AUTOMATIONS_DROPPED: &str = "schema 50 must drop every Rhai-era automation row";
+    const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
+    const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
+    const RUNNING_SCRIPT_RUN: &str = "running-before-48";
+    const SCRIPT_RUN_START: &str = r#"{"seed":1}"#;
+    macro_rules! script_runs_downgrade {
         () => {
             concat!(
                 session_arrangement_downgrade!(),
-                "DROP TABLE memory_nudges;"
+                "DROP TABLE script_calls; DROP TABLE script_runs;"
             )
+        };
+    }
+    const SCRIPT_RUNS_DOWNGRADE: &str = script_runs_downgrade!();
+    const SCRIPT_RUNS_PREVIOUS_SCHEMA: i64 = 46;
+    const SCRIPT_TABLES: [&str; 2] = ["script_runs", "script_calls"];
+    macro_rules! memory_nudges_downgrade {
+        () => {
+            concat!(script_runs_downgrade!(), "DROP TABLE memory_nudges;")
         };
     }
     const MEMORY_NUDGES_DOWNGRADE: &str = memory_nudges_downgrade!();
@@ -10994,8 +11057,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, source_kind, \
              source_digest, language_version, abi_version, source, args, launch_mode, status, \
              agent_budget, usage, roster, result, error, created_at, updated_at) \
-             VALUES (?1, ?2, ?1, ?1, 'project', ?1, 1, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
-            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE],
+             VALUES (?1, ?2, ?1, ?1, 'project', ?1, ?6, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
+            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE, SCRIPT_LANGUAGE_VERSION],
         ).unwrap();
         database.connection.execute(
             "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, result, started_at) \
@@ -15111,7 +15174,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn bundled_scope_migrates_from_schema_thirty_six_keeping_bindings() {
+    fn bundled_scope_rebuild_keeps_bindings_and_migrates_to_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -15139,18 +15202,22 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let bindings = database.load_automation_bindings(session.id).unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA)
+            .execute_batch(crate::automation::BUNDLED_SCOPE_MIGRATION)
+            .unwrap();
+        assert_eq!(
+            database.load_automation_bindings(session.id).unwrap(),
+            bindings,
+            "{MIGRATION_KEEPS_BINDINGS}"
+        );
+        database
+            .connection
+            .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA + 1)
             .unwrap();
         drop(database);
 
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(
-            migrated.load_automation_bindings(session.id).unwrap(),
-            bindings,
-            "{MIGRATION_KEEPS_BINDINGS}"
-        );
         migrated
             .upsert_automation_binding(&AutomationArming {
                 session_id: session.id,
@@ -15172,7 +15239,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test_case((); "version_44")]
-    fn session_scope_migration_preserves_bindings_actions_and_backup(_: ()) {
+    fn session_scope_rebuild_preserves_bindings_and_actions(_: ()) {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -15239,23 +15306,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let firing = database.load_automation_firing(RELOCATION_FIRING).unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", SESSION_SCOPE_PREVIOUS_SCHEMA)
+            .execute_batch(crate::automation::SESSION_SCOPE_MIGRATION)
             .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         assert_eq!(
-            migrated.load_automation_bindings(session.id).unwrap(),
+            database.load_automation_bindings(session.id).unwrap(),
             bindings
         );
         assert_eq!(
-            migrated.load_automation_firing(RELOCATION_FIRING).unwrap(),
+            database.load_automation_firing(RELOCATION_FIRING).unwrap(),
             firing
         );
-        migrated.upsert_automation_binding(&arming).unwrap();
+        database.upsert_automation_binding(&arming).unwrap();
         assert_eq!(
-            migrated
+            database
                 .load_automation_binding(session.id, SESSION_AUTOMATION)
                 .unwrap()
                 .unwrap()
@@ -15263,12 +15326,21 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             AutomationScope::Session
         );
         assert_eq!(
-            migrated
+            database
                 .connection
                 .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
                 .unwrap(),
             1
         );
+        let rebuilt_schema = SESSION_SCOPE_PREVIOUS_SCHEMA + 1;
+        database
+            .connection
+            .pragma_update(None, "user_version", rebuilt_schema)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
         assert_eq!(
@@ -15276,21 +15348,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        let backup_path = state.path().join(BACKUPS_DIR).join(format!(
-            "{SESSIONS_DB_FILE}.v{SESSION_SCOPE_PREVIOUS_SCHEMA}.bak"
-        ));
-        assert!(backup_path.is_file());
-        let backup = Connection::open(backup_path).unwrap();
+        let backup = Connection::open(
+            state
+                .path()
+                .join(BACKUPS_DIR)
+                .join(format!("{SESSIONS_DB_FILE}.v{rebuilt_schema}.bak")),
+        )
+        .unwrap();
         assert_eq!(
             backup
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            SESSION_SCOPE_PREVIOUS_SCHEMA
-        );
-        assert!(
-            backup
-                .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
-                .is_err()
+            rebuilt_schema,
+            "{BACKUP_KEEPS_ORIGIN}"
         );
     }
 
@@ -15321,6 +15391,315 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
+    }
+
+    #[test]
+    fn script_run_stores_migration_adds_the_columns_and_keeps_running_runs() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .execute_batch(crate::script_runs::DROP_STORE_COLUMNS)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO script_runs (run_id, session_id, surface, start, status, \
+                     created_at, updated_at) VALUES (?1, ?2, 'code', ?3, 'running', 0, 0)",
+                params![
+                    RUNNING_SCRIPT_RUN,
+                    session.id.as_bytes().as_slice(),
+                    SCRIPT_RUN_START
+                ],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_RUN_STORES_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept = migrated
+            .load_script_run(RUNNING_SCRIPT_RUN)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (kept.start.as_str(), kept.tool_use_id),
+            (SCRIPT_RUN_START, None)
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SCRIPT_RUN_STORES_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCRIPT_RUN_STORES_PREVIOUS_SCHEMA,
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        for column in SCRIPT_RUN_STORE_COLUMNS {
+            let present: bool = backup
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('script_runs') WHERE name = ?1)",
+                    params![column],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
+        }
+    }
+
+    fn rows_for_run(connection: &Connection, table: &str) -> u32 {
+        connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE run_id = ?1"),
+                params![MIGRATED_RUN],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Run row, then one count per `WORKFLOW_CHILD_TABLES` entry.
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (false, [0, 0, 0]); "unfinished_rhai_run_goes_whole")]
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Failed => (false, [0, 0, 0]); "failed_rhai_run_goes_whole")]
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Completed => (true, [0, 1, 1]); "completed_rhai_run_keeps_all_but_its_journal")]
+    #[test_case(SCRIPT_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (true, [1, 1, 1]); "script_run_is_untouched")]
+    fn rhai_runs_migration_drops_the_rhai_journal(
+        language_version: u32,
+        status: WorkflowRunStatus,
+    ) -> (bool, [u32; 3]) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let session_id = session.id.as_bytes();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, \
+                 source_kind, source_digest, language_version, abi_version, source, args, \
+                 launch_mode, status, agent_budget, usage, roster, created_at, updated_at) \
+                 VALUES (?1, ?2, ?1, ?1, 'user', ?1, ?3, 1, '', '{}', 'build', ?4, 1, '{}', '[]', 0, 0)",
+                params![
+                    MIGRATED_RUN,
+                    session_id.as_slice(),
+                    language_version,
+                    status.as_str()
+                ],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, \
+                 result, started_at) VALUES (?1, 1, 'agent', ?1, '{}', 'completed', '{}', 0)",
+                params![MIGRATED_RUN],
+            )
+            .unwrap();
+        database
+            .append_workflow_event(MIGRATED_RUN, WorkflowEventKind::Log, MIGRATED_LOG)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_receipts (session_id, run_id, revision) VALUES (?1, ?2, 0)",
+                params![session_id.as_slice(), MIGRATED_RUN],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", RHAI_RUNS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{RHAI_RUNS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&backup, table)),
+            [1, 1, 1],
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        (
+            migrated.load_workflow_run(MIGRATED_RUN).unwrap().is_some(),
+            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&migrated.connection, table)),
+        )
+    }
+
+    fn automation_rows(connection: &Connection) -> [u32; 4] {
+        AUTOMATION_TABLES.map(|table| {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn rhai_automations_migration_drops_every_automation_row() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        for insert in [
+            "INSERT INTO automation_bindings (session_id, automation, scope, origin, armed, \
+             created_ms, updated_ms, args, state, limiter, schedule, work_cursor) \
+             VALUES (?1, ?2, 'user', 'manual', 1, 0, 0, '{}', '{}', '{}', '{}', '{}')",
+            "INSERT INTO automation_sources (session_id, digest, created_ms, source) \
+             VALUES (?1, ?2, 0, 'let meta = #{};')",
+            "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+             trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
+             VALUES (?2, ?1, ?2, ?2, 'idle', 0, 0, 'queued', 0, 0, '{}')",
+        ] {
+            database
+                .connection
+                .execute(
+                    insert,
+                    params![session.id.as_bytes().as_slice(), RHAI_AUTOMATION],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .execute(
+                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
+                 status, started_ms, request) VALUES (?1, 0, 'message', '', 0, 'queued', 0, '{}')",
+                params![RHAI_AUTOMATION],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", RHAI_AUTOMATIONS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        assert_eq!(
+            automation_rows(&migrated.connection),
+            [0; 4],
+            "{RHAI_AUTOMATIONS_DROPPED}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{RHAI_AUTOMATIONS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(automation_rows(&backup), [1; 4], "{BACKUP_KEEPS_ORIGIN}");
+    }
+
+    #[test]
+    fn script_reports_migration_adds_the_table() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCRIPT_REPORTS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_REPORTS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(schema_objects(&migrated), schema_objects(&fresh));
+    }
+
+    #[test]
+    fn script_runs_migration_adds_the_tables_and_keeps_a_readable_backup() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCRIPT_RUNS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_RUNS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SCRIPT_RUNS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            backup
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+                .unwrap(),
+            SCRIPT_RUNS_PREVIOUS_SCHEMA,
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        for table in SCRIPT_TABLES {
+            let present: bool = backup
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1)",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
+        }
     }
 
     #[test]
@@ -16263,6 +16642,7 @@ CREATE TABLE subagent_history_items (
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::HOST_COLUMN, "")
+                    .replace(crate::script_runs::STORE_COLUMNS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")
@@ -16384,6 +16764,7 @@ CREATE TABLE subagents (
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
                     .replace(crate::background::TRANSCRIPTS, "")
                     .replace(crate::shell_runs::HOST_COLUMN, "")
+                    .replace(crate::script_runs::STORE_COLUMNS, "")
                     .replace(crate::shell_runs::TABLE, "")
                     .replace(crate::learning::TRANSCRIPTS, "")
                     .replace(crate::learning::TABLES, "")

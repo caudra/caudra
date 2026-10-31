@@ -94,8 +94,8 @@ A reply that announces work and calls no tool gets a nudge. A dim row holds the 
 </picture></a>
 </td></tr>
 <tr><td>
-<p><b>Call MCP servers from Python</b><br>
-The model calls a Home Assistant MCP server from Python in its <code>code</code> tool. Independent calls run together, and each passes your permission rules.<br>
+<p><b>Call MCP servers from code</b><br>
+The model calls a Home Assistant MCP server from a snippet in its <code>code</code> tool. Independent calls run together, and each passes your permission rules.<br>
 <sub>Model: <code>openai/gpt-6.1-sol</code> · <a href="https://caudra.ai/docs/mcp/#code-mode">Code mode</a> · <a href="https://caudra.ai/gallery/#code-mode">Full session</a></sub></p>
 <a href="https://caudra.ai/gallery/#code-mode"><picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="https://caudra.ai/readme/code-mode-still.webp?v=1">
@@ -197,16 +197,16 @@ In daily use, the `abandoned_turn` rule matched 35 of 386 final Qwen3.8-27B repl
 
 *When a server ships 100 tools*
 
-The model reaches your MCP servers, your past conversations, and the decision engine by writing Python in one `code` tool. The tool definitions never change when a server connects, so the prompt cache holds, and a snippet returns only what the model needs to read.
+The model reaches your MCP servers, your past conversations, and the decision engine by writing JavaScript or TypeScript in one `code` tool. The tool definitions never change when a server connects, so the prompt cache holds, and a snippet returns only what the model needs to read.
 
-- **One tool for every MCP server.** The model never sees an MCP tool definition. It calls your servers from Python, and a snippet can call several tools at once. A server that connects, fails, or changes its tools never changes the tool definitions or the system prompt.
-- **Filter before the model reads.** A snippet can filter, join, and summarise results before the model reads anything. Only what it prints and the value of its last expression come back, so a list of 500 issues can come back as three lines.
-- **Python in an isolated worker.** `code` runs snippets in a separate worker with no file system, network, environment variables, or subprocesses. A snippet that calls nothing outside the worker runs without a prompt, and each call it makes, such as a search of your past conversations, is checked on its own. `timeoutSec` bounds the whole run, waits included.
+- **One tool for every MCP server.** The model never sees an MCP tool definition. It calls your servers from a snippet, and a snippet can call several tools at once. A server that connects, fails, or changes its tools never changes the tool definitions or the system prompt.
+- **Filter before the model reads.** A snippet can filter, join, and summarise results before the model reads anything. Only what it prints and the value it returns come back, so a list of 500 issues can come back as three lines.
+- **JavaScript in a runtime of its own.** `code` type-checks each snippet, then runs it in a WebAssembly runtime with no file system, network, environment variables, or subprocesses. A snippet that calls nothing outside the runtime runs without a prompt, and each call it makes, such as a search of your past conversations, is checked on its own. Caudra journals every call, so a run cut off by a crash resumes without repeating the calls it finished.
 - **Judgement inside the snippet.** [`decisions.decide()` and `decisions.rerank()`](https://caudra.ai/docs/code/#decisions-and-reranking) judge what a snippet gathered before any of it reaches the model.
 
 Tools provided by [Workcell](https://github.com/caudra/caudra/tree/main/workcell).
 
-[Code mode](https://caudra.ai/docs/mcp/#code-mode) · [More about Code mode](https://caudra.ai/features/code-mode/) · Watch: [Call MCP servers from Python](https://caudra.ai/gallery/#code-mode), [Compute with Python](https://caudra.ai/gallery/#python), [Search past conversations from Python](https://caudra.ai/gallery/#history)
+[Code mode](https://caudra.ai/docs/mcp/#code-mode) · [More about Code mode](https://caudra.ai/features/code-mode/) · Watch: [Call MCP servers from code](https://caudra.ai/gallery/#code-mode), [Compute in a snippet](https://caudra.ai/gallery/#python), [Search past conversations](https://caudra.ai/gallery/#history)
 
 ## Stop assembling your coding agent.
 
@@ -273,9 +273,9 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Source code graph for 38 languages and formats, TLA+ included](https://caudra.ai/docs/tools/#code-intelligence)
 - [Shell with output filtering](https://caudra.ai/docs/tools/#shell)
 - [Shell ETAs learned on your machine, shown in `/shells`](https://caudra.ai/docs/configuration/#agent)
-- [Python for computation, history search, MCP, and modules loaded on demand](https://caudra.ai/docs/code/)
+- [JavaScript and TypeScript for computation, history search, MCP, and modules loaded on demand](https://caudra.ai/docs/code/)
 - [`decisions.decide()` and `decisions.rerank()` inside snippets](https://caudra.ai/docs/code/#decisions-and-reranking)
-- [JavaScript snippets translated to Python when the meaning holds](https://caudra.ai/docs/mcp/#results-and-errors)
+- [Snippets type-checked before any call runs](https://caudra.ai/docs/code/#type-checking)
 - [Parallel calls with `batch`](https://caudra.ai/docs/tools/#batch)
 - [Retained output search](https://caudra.ai/docs/tools/#tool_output)
 - [Web search and fetch, with PDFs as text or as the file](https://caudra.ai/docs/tools/#web)
@@ -283,8 +283,8 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Fetches from local and tailnet servers you list](https://caudra.ai/docs/configuration/#web)
 - [Image generation with a ChatGPT login](https://caudra.ai/docs/code/#image-generation)
 - [Tool-call JSON repair](https://caudra.ai/docs/token-economy/#fewer-round-trips)
-- [Polling and waiting inside snippets](https://caudra.ai/docs/code/#the-python-subset)
-- [Exact decimal arithmetic in Python](https://caudra.ai/docs/code/#the-python-subset)
+- [Snippet runs that resume after a crash](https://caudra.ai/docs/code/#runs-that-caudra-stopped)
+- [Values kept between snippets with `store()` and `load()`](https://caudra.ai/docs/code/#variables-between-runs)
 
 </details>
 <details>
@@ -322,7 +322,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 - [Search this chat or past sessions with `/search`](https://caudra.ai/docs/sessions/#search-past-sessions)
 - [The model and thinking level behind each message](https://caudra.ai/docs/sessions/#message-actions)
 - [Print runs saved as sessions you can resume](https://caudra.ai/docs/headless/)
-- [Search past conversations from Python](https://caudra.ai/docs/code/#search-past-conversations)
+- [Search past conversations from a snippet](https://caudra.ai/docs/code/#search-past-conversations)
 - [Spend by model and purpose in `/usage`](https://caudra.ai/docs/token-economy/#cache-hit-rate)
 - [Subscription spend beside billed spend](https://caudra.ai/docs/token-economy/#spend-on-a-subscription)
 - [Priced decision calls in `/usage`, goals, and autopilot budgets](https://caudra.ai/docs/providers/#decision-prices)
@@ -369,7 +369,7 @@ Each one links to its documentation. Experimental items are marked and stay off 
 <details>
 <summary><b>Integrations</b> (15)</summary>
 
-- [MCP code mode: the model calls your servers from Python](https://caudra.ai/docs/mcp/#code-mode)
+- [MCP code mode: the model calls your servers from a snippet](https://caudra.ai/docs/mcp/#code-mode)
 - [MCP OAuth with client ID metadata documents](https://caudra.ai/docs/mcp/#oauth)
 - [MCP results drawn by type, with token estimates](https://caudra.ai/docs/mcp/#results-in-the-transcript)
 - [MCP server questions and `@` resources](https://caudra.ai/docs/mcp/#server-questions)
@@ -502,10 +502,12 @@ nix run github:caudra/caudra
 Prebuilt binaries for Linux and macOS on x86_64 and ARM64, and for Windows on x86_64, are on [GitHub Releases](https://github.com/caudra/caudra/releases). To build the main branch yourself:
 
 ```sh
-cargo install --locked --git https://github.com/caudra/caudra.git caudra
+git clone https://github.com/caudra/caudra.git
+cd caudra
+make install
 ```
 
-A plain `cargo install` build has no worker for the `code` tool, the isolated Python tool, because only release builds, Nix, and `make install` from a checkout embed it. The other tools work as usual.
+A plain `cargo install` cannot build Caudra on its own. The `code` tool embeds a QuickJS guest compiled to WebAssembly, and `make install` builds it first. That step needs clang and `llvm-ar`, listed in [CONTRIBUTING.md](CONTRIBUTING.md#without-nix).
 
 ### First steps
 
@@ -582,10 +584,10 @@ make check         # type-check the workspace
 make lint          # clippy, with warnings as errors
 make test          # the test suite
 make ci            # most application CI checks
-make install       # install from your checkout, Python worker included
+make install       # install from your checkout
 ```
 
-Cargo-compiling targets build the Python worker automatically. `make code-worker` is an optional warmup. Pass extra flags with `ARGS='...'`, such as `make build ARGS='--release'`. To sign in from a debug build, use `make run ARGS='-- auth login'`.
+Cargo-compiling targets build the QuickJS guest behind the `code` tool automatically. `make js-guest` builds it alone. Pass extra flags with `ARGS='...'`, such as `make build ARGS='--release'`. To sign in from a debug build, use `make run ARGS='-- auth login'`.
 
 Canonical docs live in `docs/content/`, with navigation in `docs/navigation.json` and generated config examples in `docs/examples/`. The pages are compiled into the binary for `/docs`. The website is maintained separately and consumes these same sources. Docs generation and a plain `cargo build` do not require JavaScript tooling. The Make targets that compile Caudra embed the [web UI](#web-ui), which needs bun.
 
@@ -615,7 +617,7 @@ The projects whose ideas Caudra builds on are listed [above](#the-last-coding-ag
 - Most of Workcell's filter rules are copied from [RTK](https://www.rtk-ai.app/docs/) under the Apache License 2.0.
 - The built-in `deep-research` workflow is adapted from [Grok Build](https://x.ai/news/workflows) under the Apache License 2.0.
 
-The file, shell, web, source code, and Python tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell), released under the Apache License 2.0 and developed in this workspace under `workcell/`. The isolated Python tool runs on [Monty](https://github.com/pydantic/monty) by Pydantic.
+The file, shell, web, source code, and code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell), released under the Apache License 2.0 and developed in this workspace under `workcell/`. The `code` tool runs JavaScript on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) through [rquickjs](https://github.com/DelSkayn/rquickjs), inside [Wasmtime](https://wasmtime.dev), and compiles TypeScript with Microsoft's [TypeScript](https://github.com/microsoft/TypeScript) compiler.
 
 ## License
 

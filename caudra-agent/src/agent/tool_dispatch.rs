@@ -850,8 +850,8 @@ async fn run_inner(
     ctx: &ToolContext,
     emit: &mut Emit<'_>,
 ) -> DispatchResult {
-    // Covers names re-entering from model JSON (batch children, `call_tool`,
-    // the interpreter bridge); streamed names are canonicalized in streaming.rs.
+    // Covers names re-entering from model JSON (batch children, `call_tool`);
+    // streamed names are canonicalized in streaming.rs.
     let name = canonical_tool_name(name, ctx);
     let local = ctx.local_tools.get(name);
     let entry = registry.get(name);

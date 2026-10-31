@@ -27,7 +27,7 @@ use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, val
 use crate::tools::{AUTOMATION_TOOL_NAME, DescriptionContext, ToolAudience, ToolContext};
 use crate::types::{TextOutput, ToolOutput, counted};
 
-pub const DESCRIPTION: &str = "Inspect and manage this session's automations: short Rhai scripts that react to events in one session, such as the session going idle, a goal finishing, or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one.
+pub const DESCRIPTION: &str = "Inspect and manage this session's automations: short TypeScript scripts that react to events in one session, such as the session going idle, a goal finishing, or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one.
 
 Automations can manage this session with reminders, steps after a goal finishes, or checks while waiting. When a trigger fits better than a todo or goal, load `caudra-automation-dev` first and write a short script to the `session_dir` that `list` reports. Only this session sees it, it needs no trust, and deleting the session removes it. If `session_dir` is absent, report that instead of writing elsewhere. Validate, then `arm`, which asks unless a rule, YOLO, or autopilot approves. A one-shot calls `done(reason)` after acting. Session disarm and delete need no prompt by default, though user deny or ask rules still win.
 
@@ -118,7 +118,7 @@ const QUEUED_LABEL: &str = "queued ";
 const DEFERRED_LABEL: &str = "deferred until ";
 const STARTED_LABEL: &str = "started ";
 const FINISHED_LABEL: &str = "finished ";
-const OPERATIONS_LABEL: &str = "operations: ";
+const POLLS_LABEL: &str = "polls: ";
 const STATE_LABEL: &str = "state: ";
 const EVENT_LABEL: &str = "event: ";
 const ACTIONS_LABEL: &str = "actions:";
@@ -672,7 +672,7 @@ fn render_firing(detail: &FiringDetail) -> String {
     .map(|(label, at)| format!("{label}{}", time(at)))
     .collect();
     lines.push(timings.join(FIELD_SEPARATOR));
-    let mut effort = format!("{OPERATIONS_LABEL}{}", firing.operations);
+    let mut effort = format!("{POLLS_LABEL}{}", firing.polls);
     if let Some(outcome) = firing.state_outcome {
         let _ = write!(effort, "{FIELD_SEPARATOR}{STATE_LABEL}{outcome}");
     }
@@ -738,7 +738,7 @@ fn wait_text(reason: WaitReason) -> String {
     }
 }
 
-/// `kind: message (L3:9)`, at the script position Rhai reported.
+/// `kind: message`, then `(L3:9)` when the error carries a script position.
 fn error_text(error: &ErrorView) -> String {
     let mut text = format!("{}: {}", error.kind, error.message);
     if let Some(line) = error.line {
@@ -824,15 +824,13 @@ mod tests {
     const TURNS_DESCRIPTION: &str = "Most turns";
     const GOAL_ARG: &str = "goal";
     const GOAL_DESCRIPTION: &str = "What to pursue";
-    const ARMED_TRIGGER: &str = r#"triggers: [#{ kind: "armed" }]"#;
-    const IDLE_TRIGGER: &str = r#"triggers: [#{ kind: "idle" }]"#;
-    const QUIET_BODY: &str = r#"log("quiet");"#;
-    const MISNAMED: &str = r#"let meta = #{ name: "elsewhere", description: "Misnamed", triggers: [#{ kind: "idle" }] };"#;
+    const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
+    const IDLE_TRIGGER: &str = r#"triggers: [{ kind: "idle" }]"#;
+    const QUIET_BODY: &str = r#"await log("quiet");"#;
+    const MISNAMED: &str = r#"export const meta = { name: "elsewhere", description: "Misnamed", triggers: [{ kind: "idle" }] };"#;
     const LOG_TEXT: &str = "checked";
     const THROWN: &str = "boom";
-    /// The header takes line 1, so the body's `log` is on line 2 and its `throw` on line 3.
     const LOG_LINE: u32 = 2;
-    const ERROR_LINE: u32 = 3;
     const FIRE_ID: &str = "fire-1";
     const DIGEST: &str = "abc123";
     const QUEUED_AT: i64 = 1_790_000_000_000;
@@ -874,7 +872,7 @@ mod tests {
     }
 
     fn failing_body() -> String {
-        format!("log(\"{LOG_TEXT}\");\nthrow \"{THROWN}\";")
+        format!("await log(\"{LOG_TEXT}\");\nthrow new Error(\"{THROWN}\");")
     }
 
     async fn first_firing(handle: &AutomationHandle, status: FiringStatus) -> String {
@@ -1112,10 +1110,10 @@ mod tests {
             let fixture = AutomationFixture::default();
             let user = fixture.user_scripts();
             let greeter_fields = format!(
-                "{IDLE_TRIGGER}, args: #{{ {TURNS_ARG}: #{{ type: \"int\", default_value: {TURNS_DEFAULT}, description: \"{TURNS_DESCRIPTION}\" }} }}"
+                "{IDLE_TRIGGER}, args: {{ {TURNS_ARG}: {{ type: \"int\", default_value: {TURNS_DEFAULT}, description: \"{TURNS_DESCRIPTION}\" }} }}"
             );
             let planner_fields = format!(
-                "{IDLE_TRIGGER}, args: #{{ {GOAL_ARG}: #{{ type: \"string\", description: \"{GOAL_DESCRIPTION}\" }} }}"
+                "{IDLE_TRIGGER}, args: {{ {GOAL_ARG}: {{ type: \"string\", description: \"{GOAL_DESCRIPTION}\" }} }}"
             );
             fixture.script(&user, GREETER, &greeter_fields, QUIET_BODY);
             fixture.script(&user, PLANNER, &planner_fields, QUIET_BODY);
@@ -1230,13 +1228,9 @@ mod tests {
                 .find(|line| line.contains(&row))
                 .unwrap_or_else(|| panic!("{row:?} in {listed}"));
             assert!(failed.contains(THROWN), "{listed}");
-            assert!(
-                failed.contains(&format!("({LINE_PREFIX}{ERROR_LINE}:")),
-                "{listed}"
-            );
             assert!(!trace_is_error, "{trace}");
             let log = format!(
-                "{LINE_PREFIX}{LOG_LINE} {} {}: {LOG_TEXT}",
+                "#0 {LINE_PREFIX}{LOG_LINE} {} {}: {LOG_TEXT}",
                 ActionKind::Log.as_str(),
                 ActionStatus::Done
             );
@@ -1294,7 +1288,7 @@ mod tests {
             error: None,
             repeats: 1,
             attempts: 0,
-            operations: 0,
+            polls: 0,
             state_outcome: None,
             queued_at: QUEUED_AT,
             deferred_until: None,

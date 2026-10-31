@@ -674,7 +674,7 @@ The broader `These directories and descendants` option uses `FilesystemRead`, co
 
 ## MCP tool calls
 
-The model calls MCP tools from Python inside the [`code` tool](/docs/mcp/#code-mode). Starting a run does not ask. Each server call the snippet makes is reviewed on its own, under the rules below, by its `server.tool` name, such as `github.list_issues`. A call you decline raises `PermissionError` in the snippet, which can catch it and carry on. A deny rule for `code` itself blocks every run.
+The model calls MCP tools from a JavaScript snippet inside the [`code` tool](/docs/mcp/#code-mode). Starting a run does not ask. Each server call the snippet makes is reviewed on its own, under the rules below, by its `server.tool` name, such as `github.list_issues`. A call you decline throws a `PermissionError` in the snippet, which can catch it and carry on. A deny rule for `code` itself blocks every run.
 
 Reading a resource with `read_resource` asks too, scoped to the server and the resource's URI. It is allowed in [plan mode](#plan-mode) and in [read-only agents](#read-only-agents), and the prompt offers to always allow reads from that server. Listing a server's resources never asks.
 
@@ -696,7 +696,7 @@ A [recognised server](/docs/mcp/#recognised-servers) gets more care, and its rea
 
 ## Session history
 
-A snippet in the [`code` tool](/docs/code/#search-past-conversations) can search and read stored conversations through its `history` module. Each call asks as the `code` tool to read a `session_history` resource, named by its project: the main checkout of a local project, the project of a remote workspace, or `*` for `scope="all"`.
+A snippet in the [`code` tool](/docs/code/#search-past-conversations) can search and read stored conversations through its `history` module. Each call asks as the `code` tool to read a `session_history` resource, named by its project: the main checkout of a local project, the project of a remote workspace, or `*` for `scope: "all"`.
 
 - **The current project.** A built-in rule allows reading the history of the session's own project: its main checkout and verified linked worktrees, or its remote workspace. It follows `/cd`. Only the `history` module marks a read as the current project's, and the rule allows nothing else.
 - **Other projects.** A search, listing, or `read()` that reaches another project, or every project, asks. The prompt offers to always allow `reads history of <project>`, or `reads history of all projects`, so later reads of that history do not ask.

@@ -13,6 +13,7 @@ use arc_swap::ArcSwap;
 use caudra_providers::WorkflowEventOrigin;
 use caudra_workflow::{RunStatus, WorkflowError, WorkflowRequest, WorkflowResponse, WorkflowState};
 use caudra_workspace::WorkspaceSession;
+use workcell_js_runtime::PhaseSink;
 
 const INVALID_RECEIPT_RESPONSE: &str = "invalid workflow receipt response";
 
@@ -25,7 +26,7 @@ pub struct WorkspaceRebind {
 pub(crate) enum RuntimeRequest {
     BindBackground(BackgroundTasks),
     ReceivedCompletion(WorkflowEventOrigin),
-    Workflow(WorkflowRequest, Option<u64>),
+    Workflow(WorkflowRequest, Option<u64>, Progress),
     #[cfg(test)]
     Park(flume::Sender<()>, flume::Receiver<()>),
     Suspend(Arc<()>),
@@ -33,6 +34,9 @@ pub(crate) enum RuntimeRequest {
     Commit(Arc<()>),
     Release(Arc<()>),
 }
+
+/// Where a request reports what the runtime is doing while it prepares a script.
+pub type Progress = Arc<dyn PhaseSink>;
 
 pub(crate) type Reply = flume::Sender<Result<WorkflowResponse, WorkflowError>>;
 pub(crate) type RequestSender = flume::Sender<(RuntimeRequest, Reply)>;
@@ -94,7 +98,7 @@ impl WorkflowHandle {
         smol::spawn(async move {
             while let Ok((request, reply)) = inbox.recv_async().await {
                 let result = match request {
-                    RuntimeRequest::Workflow(request, _) => answer(request),
+                    RuntimeRequest::Workflow(request, ..) => answer(request),
                     _ => Ok(WorkflowResponse::Ack),
                 };
                 let _ = reply.send(result);
@@ -109,6 +113,17 @@ impl WorkflowHandle {
         &self,
         request: WorkflowRequest,
     ) -> Result<WorkflowResponse, WorkflowError> {
+        self.request_with_progress(request, caudra_workflow::silent())
+            .await
+    }
+
+    /// [`Self::request`], telling `progress` the runtime's phases while it
+    /// checks or prepares a script.
+    pub async fn request_with_progress(
+        &self,
+        request: WorkflowRequest,
+        progress: Progress,
+    ) -> Result<WorkflowResponse, WorkflowError> {
         let generation = if matches!(
             request,
             WorkflowRequest::Start(_) | WorkflowRequest::Resume { .. }
@@ -117,7 +132,7 @@ impl WorkflowHandle {
         } else {
             None
         };
-        self.send(RuntimeRequest::Workflow(request, generation))
+        self.send(RuntimeRequest::Workflow(request, generation, progress))
             .await
     }
 

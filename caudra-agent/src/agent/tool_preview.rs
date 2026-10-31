@@ -6,6 +6,7 @@
 //! and the status line can say *which* file is being edited before the model
 //! has finished saying it.
 
+use crate::code::CODE_LANGUAGE;
 use crate::tools::{CODE_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, SHELL_TOOL_NAME, relative_path};
 
 /// Wide enough for a path or a short command, short enough that a header row
@@ -77,7 +78,7 @@ const SCRIPT_TOOLS: &[ScriptTool] = &[
     },
     ScriptTool {
         tool: CODE_TOOL_NAME,
-        language: "python",
+        language: CODE_LANGUAGE,
         key: "code",
         names_row: true,
     },
@@ -531,6 +532,7 @@ impl<'a> Scanner<'a> {
 #[cfg(test)]
 mod tests {
     use super::{PREVIEW_SCAN_CAP, Preview, preview_for, size_label};
+    use crate::code::CODE_LANGUAGE;
     use crate::tools::CODE_TOOL_NAME;
     use test_case::test_case;
 
@@ -555,7 +557,7 @@ mod tests {
     #[test_case(SHELL, r#"{"command": "a\nb""#, Some("a b") ; "escape_collapses_to_space")]
     #[test_case(SHELL, r#"{"command": "a\"#, Some("a") ; "truncated_mid_escape")]
     #[test_case(SHELL, r#"{"command": "sp   aced""#, Some("sp aced") ; "whitespace_collapsed")]
-    #[test_case(CODE_TOOL_NAME, r#"{"code": "print(1)""#, None ; "blob_tool_suppressed")]
+    #[test_case(CODE_TOOL_NAME, r#"{"code": "return 1""#, None ; "blob_tool_suppressed")]
     #[test_case("batch", r#"{"tool_calls": []}"#, None ; "aggregate_tool_suppressed")]
     #[test_case("mcp_File_read", r#"{"filePath": "a.rs""#, Some("a.rs") ; "mcp_qualified_name")]
     #[test_case("some_plugin_tool", r#"{"target": "thing""#, Some("thing") ; "unknown_tool_fallback")]
@@ -667,7 +669,7 @@ mod tests {
         because the call is named by the file it writes";
 
     #[test_case(SHELL, Some(("bash", "command", true)) ; "a_command_names_its_own_row")]
-    #[test_case(CODE_TOOL_NAME, Some(("python", "code", true)) ; "a_script_names_its_own_row")]
+    #[test_case(CODE_TOOL_NAME, Some((CODE_LANGUAGE, "code", true)) ; "a_script_names_its_own_row")]
     #[test_case(IMAGE, Some(("markdown", "prompt", false)) ; "a_prompt_names_no_row")]
     #[test_case(EDIT, None ; "a_tool_called_with_arguments_has_no_script")]
     fn a_tools_script_argument(tool: &str, expected: Option<(&str, &str, bool)>) {

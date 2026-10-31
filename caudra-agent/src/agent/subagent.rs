@@ -2168,6 +2168,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use crate::AgentError;
+    use crate::code::CODE_LANGUAGE;
     use caudra_config::decisions::DecisionsConfig;
     use caudra_decision::{DecisionEngine, DecisionError, DecisionRequest};
     use caudra_providers::provider::{BoxFuture, Provider};
@@ -3987,8 +3988,8 @@ mod tests {
         );
     }
 
-    const SNIPPET: &str = "rows = history.search('flaky')\nrows";
-    const SNIPPET_SUMMARY: &str = "rows = history.search('flaky') · 2 lines";
+    const SNIPPET: &str = "const rows = await history.search('flaky');\nreturn rows;";
+    const SNIPPET_SUMMARY: &str = "const rows = await history.search('flaky'); · 2 lines";
     const HOST_CALL: &str = "history.search";
     const ONE_CALL: &str = "1 call";
 
@@ -3998,7 +3999,7 @@ mod tests {
         };
         start.summary = "2 lines".to_owned();
         start.input = Some(ToolInput::Code {
-            language: "python".to_owned(),
+            language: CODE_LANGUAGE.to_owned(),
             code: code.to_owned(),
         });
         AgentEvent::ToolStart(start)
@@ -4042,7 +4043,7 @@ mod tests {
     }
 
     fn written(index: usize) -> String {
-        format!("{HOST_CALL}(query=\"q{index}\")")
+        format!("{HOST_CALL}({{\"query\":\"q{index}\"}})")
     }
 
     /// The reported bug: a subagent's `code` row read `code 1 line` whatever it did. Before any

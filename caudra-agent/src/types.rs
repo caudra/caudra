@@ -53,6 +53,8 @@ use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, ToolFailure};
 
 pub const NO_FILES_FOUND: &str = "No files found";
+pub const IMAGE_NOT_VISIBLE_NOTE: &str =
+    "image pixels are not visible from here; call the view_image tool directly";
 pub const INDEX_TRUNCATED: &str = "[truncated]";
 /// The `run_id` every [`AgentEvent::Workflow`] envelope carries. Workflow runs
 /// outlive agent turns, so they never belong to one. One below the UI's
@@ -2885,6 +2887,18 @@ const UNKNOWN_TOOL: &str = "unknown";
 const MODEL_SUFFIX_SEPARATOR: &str = "\n\n";
 
 impl ToolDoneEvent {
+    /// The result as text a calling plugin can read, `Err` when the call failed.
+    pub fn text_result(&self) -> Result<String, String> {
+        let text = match (&self.model_output, &self.output) {
+            (_, ToolOutput::Image { text, .. }) if !self.is_error => {
+                format!("{text} ({IMAGE_NOT_VISIBLE_NOTE})")
+            }
+            (Some(model_output), _) => model_output.clone(),
+            (None, output) => output.as_text(),
+        };
+        if self.is_error { Err(text) } else { Ok(text) }
+    }
+
     /// Whether the result carries an image or PDF not yet in the media store.
     pub(crate) fn holds_unstored_media(&self) -> bool {
         let image =
@@ -5628,7 +5642,7 @@ mod tests {
     #[test_case(ToolOutput::Markdown, "webfetch", token_label(estimate_tokens(WEB_RESULT)) ; "a_fetched_page_counts_tokens")]
     #[test_case(ToolOutput::Plain, "webfetch", token_label(estimate_tokens(WEB_RESULT)) ; "a_page_fetched_as_text_counts_tokens")]
     #[test_case(ToolOutput::Markdown, "websearch", token_label(estimate_tokens(WEB_RESULT)) ; "search_results_count_tokens")]
-    #[test_case(ToolOutput::Plain, "code", format!("4 lines{CARD_ANNOTATION_SEPARATOR}{}", token_label(estimate_tokens(WEB_RESULT))) ; "a_python_result_counts_lines")]
+    #[test_case(ToolOutput::Plain, "code", format!("4 lines{CARD_ANNOTATION_SEPARATOR}{}", token_label(estimate_tokens(WEB_RESULT))) ; "a_code_result_counts_lines")]
     fn a_text_result_is_sized_by_its_kind(
         variant: fn(TextOutput) -> ToolOutput,
         kind: &str,
@@ -7207,5 +7221,90 @@ mod tests {
             serde_json::from_value::<AnswerSheet>(stored).unwrap(),
             sheet
         );
+    }
+
+    #[test_case(false ; "success")]
+    #[test_case(true ; "error")]
+    fn text_result_excludes_model_suffix(is_error: bool) {
+        let done = ToolDoneEvent {
+            id: "t1".into(),
+            tool: Arc::from("test"),
+            output: ToolOutput::Plain("visible output".into()),
+            is_error,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: None,
+            model_output: None,
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        }
+        .with_model_suffix(Some("model-only context".into()));
+
+        let result = done.text_result();
+        if is_error {
+            assert_eq!(result.unwrap_err(), "visible output");
+        } else {
+            assert_eq!(result.unwrap(), "visible output");
+        }
+    }
+
+    #[test]
+    fn text_result_returns_bounded_presentation_after_dispatch_limiting() {
+        let mut done = ToolDoneEvent {
+            id: "t1".into(),
+            tool: Arc::from("test"),
+            output: ToolOutput::Plain("x".repeat(2_000).into()),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: Some("model-only context".into()),
+            model_output: None,
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        };
+        let mut ctx = crate::tools::test_support::stub_ctx(&crate::AgentMode::Build);
+        ctx.config.max_output_lines = 10;
+        ctx.config.max_output_bytes = 220;
+        smol::block_on(crate::tool_output::limit(&mut done, &ctx));
+
+        let flattened = done.text_result().unwrap();
+        assert!(flattened.len() <= ctx.config.max_output_bytes);
+        assert!(!flattened.contains("model-only context"));
+        assert!(flattened.contains("Full output was unavailable"));
+    }
+
+    #[test]
+    fn text_result_prefers_exact_model_output() {
+        let mut done = ToolDoneEvent {
+            id: "t1".into(),
+            tool: Arc::from("test"),
+            output: ToolOutput::Plain("presentation".into()),
+            is_error: false,
+            annotation: None,
+            written_path: None,
+            written_paths: Vec::new(),
+            remote_written_paths: false,
+            output_ref: None,
+            output_limits: None,
+            model_suffix: None,
+            model_output: Some("exact model output".into()),
+            model_output_from_ref: false,
+            documents: Vec::new(),
+            accounting: ToolAccounting::default(),
+        };
+
+        assert_eq!(done.text_result().unwrap(), "exact model output");
+        done.is_error = true;
+        assert_eq!(done.text_result().unwrap_err(), "exact model output");
     }
 }

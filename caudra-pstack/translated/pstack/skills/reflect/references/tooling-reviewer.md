@@ -16,7 +16,7 @@ Examples of the pattern:
 - User describes a flaky test the agent could have queried via an observability MCP. Routing: the debugging skill should mention the observability MCP.
 - User links a chat thread the agent could have fetched via a chat MCP. Routing: the relevant skill should mention the chat MCP.
 
-Read the digest below, then search the active transcript, this session's history, with `history.search(query, scope="session")` in `code`, and read each moment in full with `history.read`.
+Read the digest below, then search the active transcript, this session's history, with `history.search(query, { scope: "session" })` in `code`, and read each moment in full with `history.read`.
 
 Scan for:
 - Tool invocations and command flags the agent had to discover

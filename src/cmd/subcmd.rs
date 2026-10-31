@@ -2154,7 +2154,7 @@ mod auth_tests {
         const FILE: &str = "source.rs";
         let root = TempDir::new().unwrap();
         std::fs::write(root.path().join(FILE), SOURCE).unwrap();
-        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let host = WorkcellHost::new(root.path()).unwrap();
         let registry = ToolRegistry::new();
         host.register(&registry).unwrap();
         let mut ctx = cli_tool_ctx(root.path());

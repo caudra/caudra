@@ -1,16 +1,14 @@
-use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use caudra_script::{HeaderError, SandboxLimits, ScalarKind, parse_header, restricted_engine};
 use jiff::tz::TimeZone;
-use rhai::{ASTNode, BinaryExpr, Expr, OptimizationLevel, Stmt};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::{Host, Url};
+use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 
-use crate::args::{ARGS_VARIABLE, ArgDecl, parse_decls};
+use crate::args::{ArgDecl, parse_decls};
 use crate::event::{
     Admission, Audience, EventDetail, GoalVerdict, InputKind, WorkState, WorkflowStatus,
 };
@@ -47,21 +45,12 @@ const CLOCK_SEPARATOR: char = ':';
 const CLOCK_DIGITS: usize = 2;
 const HOURS_PER_DAY: u8 = 24;
 const MINUTES_PER_HOUR: u8 = 60;
-const SCRIPT_HINT: &str = "automation scripts; end a firing with return or skip()";
 const HEADER_SCALARS: [ScalarKind; 4] = [
     ScalarKind::String,
     ScalarKind::Integer,
     ScalarKind::Float,
     ScalarKind::Bool,
 ];
-const SANDBOX_LIMITS: SandboxLimits = SandboxLimits {
-    max_operations: 1_000_000,
-    max_call_levels: 64,
-    max_expr_depth: 128,
-    max_string_size: 1024 * 1024,
-    max_array_size: 65_536,
-    max_map_size: 65_536,
-};
 const DEFAULT_INPUTS: [InputKind; 6] = [
     InputKind::Permission,
     InputKind::Question,
@@ -146,7 +135,7 @@ pub const INVALID_SECRET: &str = "expected an environment variable name such as 
 pub const UNKNOWN_TIMEZONE: &str = "expected an IANA time zone such as \"Europe/Berlin\"";
 pub const ALWAYS_NEEDS_DEFAULT: &str = "needs a default_value, because arm is \"always\"";
 
-/// The validated `let meta = #{…}` header of an automation script, read without running it.
+/// The validated `export const meta = {…}` header of an automation script, read without running it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AutomationMeta {
     pub name: String,
@@ -330,20 +319,11 @@ impl EventDetail {
     }
 }
 
-/// What a script reads from `args` and calls, found by walking its AST without running it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct References {
-    /// Names read as `args.name` or `args["name"]`.
-    pub args: BTreeSet<String>,
-    /// Every function and method called by name; operators are left out.
-    pub calls: BTreeSet<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MetaError {
     #[error("the source is {bytes} bytes; the limit is {MAX_SOURCE_BYTES}")]
     SourceTooLarge { bytes: usize },
-    #[error("the first statement must be `let {META_VARIABLE} = #{{ … }};`")]
+    #[error("the first statement must be `export const {META_VARIABLE} = {{ … }};`")]
     NotFirst,
     #[error(transparent)]
     Header(HeaderError),
@@ -464,16 +444,21 @@ struct RawMessaging {
     publish: Vec<String>,
 }
 
-/// The bounds a header is parsed under and a firing runs under.
-pub fn sandbox_limits() -> SandboxLimits {
-    SANDBOX_LIMITS
-}
-
 /// Reads and validates the header without running the script. An invalid value is reported
 /// with its path, such as `meta.triggers[1].after`.
 pub fn parse_meta(source: &str) -> Result<AutomationMeta, MetaError> {
+    parse_script(source).map(|(meta, _)| meta)
+}
+
+/// The header and the body that runs after it, with every line and column where it was.
+pub fn parse_script(source: &str) -> Result<(AutomationMeta, String), MetaError> {
     within_size(source)?;
-    let header = parse_header(source, &SANDBOX_LIMITS, META_VARIABLE, &HEADER_SCALARS)?;
+    let header = parse_header(source, META_VARIABLE, &HEADER_SCALARS)?;
+    let body = header.body(source);
+    Ok((meta_from(header.value)?, body))
+}
+
+fn meta_from(header: Value) -> Result<AutomationMeta, MetaError> {
     let raw: RawMeta = section(META_VARIABLE, header)?;
     let path = |key: &str| field(META_VARIABLE, key);
     if !is_valid_name(&raw.name) {
@@ -543,54 +528,6 @@ pub fn parse_meta(source: &str) -> Result<AutomationMeta, MetaError> {
         timezone: raw.timezone,
         arm: raw.arm,
     })
-}
-
-/// The args a script reads by name and the functions it calls, across its body, closures and
-/// functions, so `validate` can flag an `args.x` that `meta.args` does not declare.
-pub fn references(source: &str) -> Result<References, MetaError> {
-    within_size(source)?;
-    let mut engine = restricted_engine(&SANDBOX_LIMITS, SCRIPT_HINT);
-    engine.set_optimization_level(OptimizationLevel::None);
-    let ast = engine
-        .compile(source)
-        .map_err(|error| MetaError::Header(HeaderError::Parse(error)))?;
-    let mut found = References::default();
-    ast.walk(&mut |path: &[ASTNode]| {
-        match path.last() {
-            Some(ASTNode::Expr(Expr::Dot(chain, ..) | Expr::Index(chain, ..))) => {
-                found.args.extend(arg_read(chain).map(str::to_owned));
-            }
-            Some(
-                ASTNode::Expr(Expr::FnCall(call, _) | Expr::MethodCall(call, _))
-                | ASTNode::Stmt(Stmt::FnCall(call, _)),
-            ) if !call.is_operator_call() => {
-                found.calls.insert(call.name.to_string());
-            }
-            _ => {}
-        }
-        true
-    });
-    Ok(found)
-}
-
-/// The name in `args.name…` or `args["name"]…`. Chains nest to the right, so the name is the
-/// right side itself or the left end of the rest of the chain.
-fn arg_read(chain: &BinaryExpr) -> Option<&str> {
-    let Expr::Variable(variable, ..) = &chain.lhs else {
-        return None;
-    };
-    if variable.1.as_str() != ARGS_VARIABLE {
-        return None;
-    }
-    let accessed = match &chain.rhs {
-        Expr::Dot(rest, ..) | Expr::Index(rest, ..) => &rest.lhs,
-        accessed => accessed,
-    };
-    match accessed {
-        Expr::Property(property, _) => Some(property.2.as_str()),
-        Expr::StringConstant(name, _) => Some(name.as_str()),
-        _ => None,
-    }
 }
 
 fn parse_trigger(path: &str, value: Value) -> Result<Trigger, MetaError> {
@@ -947,21 +884,20 @@ mod tests {
 
     const VALID_HEADER: &str = "the header is valid";
     const INVALID_HEADER: &str = "the header is invalid";
-    const VALID_SOURCE: &str = "the source compiles";
     const PROBE: &str = "probe";
     const PROBE_DESCRIPTION: &str = "Probe the header";
-    const ARMED: &str = r#"#{ kind: "armed" }"#;
+    const ARMED: &str = r#"{ kind: "armed" }"#;
     /// The default `max_per_hour` the plan documents.
     const PLAN_MAX_PER_HOUR: u32 = 12;
-    const KEEP_GOING: &str = r##"let meta = #{
+    const KEEP_GOING: &str = r##"export const meta = {
     name: "keep-going",
     description: "Work through a backlog file during work hours",
-    triggers: [#{ kind: "idle", after: "2m" }],
-    limits: #{ max_per_hour: 6 },
-    args: #{
-        file: #{ type: "string", default_value: "TODO.md", description: "Backlog with checkboxes" },
-        from_hour: #{ type: "int", default_value: 9, min: 0, max: 23 },
-        until_hour: #{ type: "int", default_value: 18, min: 1, max: 24 },
+    triggers: [{ kind: "idle", after: "2m" }],
+    limits: { max_per_hour: 6 },
+    args: {
+        file: { type: "string", default_value: "TODO.md", description: "Backlog with checkboxes" },
+        from_hour: { type: "int", default_value: 9, min: 0, max: 23 },
+        until_hour: { type: "int", default_value: 18, min: 1, max: 24 },
     },
 };
 let t = now();
@@ -970,12 +906,12 @@ if event.outcome != "completed" { skip("the last turn ended " + event.outcome); 
 if event.last_response.contains("BACKLOG EMPTY") { skip("the backlog is empty"); }
 message("Continue with the next unchecked item in " + args.file + ". When none remain, reply with BACKLOG EMPTY.");
 "##;
-    const STANDUP: &str = r##"let meta = #{
+    const STANDUP: &str = r##"export const meta = {
     name: "standup",
     description: "Write standup bullets at 09:00 on weekdays and post them to Slack",
     triggers: [
-        #{ kind: "schedule", at: "09:00", weekdays: ["mon", "tue", "wed", "thu", "fri"], catch_up: "skip" },
-        #{ kind: "idle" },
+        { kind: "schedule", at: "09:00", weekdays: ["mon", "tue", "wed", "thu", "fri"], catch_up: "skip" },
+        { kind: "idle" },
     ],
     network: ["https://hooks.slack.com"],
     secrets: ["SLACK_STANDUP_URL"],
@@ -984,16 +920,16 @@ message("Continue with the next unchecked item in " + args.file + ". When none r
 if event.trigger == "schedule" {
     message("Summarize yesterday's commits in this repository as three standup bullets. Reply with only the bullets.");
 } else if (meta.name in event.automations) && event.outcome == "completed" {
-    http(#{ method: "POST", url_env: "SLACK_STANDUP_URL", json: #{ text: event.last_response } });
+    http({ method: "POST", url_env: "SLACK_STANDUP_URL", json: { text: event.last_response } });
 }
 "##;
-    const GOAL_CHAIN: &str = r##"let meta = #{
+    const GOAL_CHAIN: &str = r##"export const meta = {
     name: "goal-chain",
     description: "Pursue a list of goals in order, starting with the first when armed",
-    triggers: [#{ kind: "armed" }, #{ kind: "goal_finished" }],
-    args: #{
-        goals: #{ type: "list", min: 1, description: "Goal conditions, in order" },
-        continuation_limit: #{ type: "int", default_value: 24, min: 1, max: 100 },
+    triggers: [{ kind: "armed" }, { kind: "goal_finished" }],
+    args: {
+        goals: { type: "list", min: 1, description: "Goal conditions, in order" },
+        continuation_limit: { type: "int", default_value: 24, min: 1, max: 100 },
     },
 };
 let done = state.done ?? [];
@@ -1013,12 +949,12 @@ if next == () {
     notify("goal-chain: all " + args.goals.len() + " goals are met");
     return;
 }
-state.current = set_goal(next, #{ continuation_limit: args.continuation_limit }).condition;
+state.current = set_goal(next, { continuation_limit: args.continuation_limit }).condition;
 "##;
-    const PAGE_ME: &str = r##"let meta = #{
+    const PAGE_ME: &str = r##"export const meta = {
     name: "page-me",
     description: "Push a phone notification when the session has waited on me for 10 minutes",
-    triggers: [#{ kind: "needs_input", after: "10m" }],
+    triggers: [{ kind: "needs_input", after: "10m" }],
     network: ["https://ntfy.sh"],
     secrets: ["NTFY_URL", "NTFY_TOKEN"],
     arm: "always",
@@ -1030,28 +966,28 @@ let ask = switch event.input {
     "autopilot" => "take over from autopilot",
     _ => "answer a " + event.input,
 };
-http(#{
+http({
     method: "POST",
     url_env: "NTFY_URL",
     bearer_env: "NTFY_TOKEN",
-    headers: #{ Title: "Caudra is waiting" },
+    headers: { Title: "Caudra is waiting" },
     body: event.session.title + " needs you to " + ask,
 });
 "##;
-    const CI_WATCH: &str = r##"let meta = #{
+    const CI_WATCH: &str = r##"export const meta = {
     name: "ci-watch",
     description: "Poll GitHub Actions on main and publish new failures to ci.failures",
-    triggers: [#{ kind: "schedule", every: "10m" }],
+    triggers: [{ kind: "schedule", every: "10m" }],
     network: ["https://api.github.com"],
     secrets: ["GITHUB_TOKEN"],
-    messaging: #{ publish: ["ci.failures"] },
+    messaging: { publish: ["ci.failures"] },
 };
-let response = http(#{
+let response = http({
     method: "GET",
     url: "https://api.github.com/repos/acme/app/actions/runs",
-    query: #{ branch: "main", per_page: "1" },
+    query: { branch: "main", per_page: "1" },
     bearer_env: "GITHUB_TOKEN",
-    headers: #{ Accept: "application/vnd.github+json", "User-Agent": "caudra-ci-watch" },
+    headers: { Accept: "application/vnd.github+json", "User-Agent": "caudra-ci-watch" },
 });
 if response.status != 200 { log("GitHub returned " + response.status); return; }
 let run = response.json.workflow_runs[0];
@@ -1061,42 +997,42 @@ if run.conclusion == "failure" {
     publish("ci.failures", "CI failed on main: " + run.display_title + " " + run.html_url);
 }
 "##;
-    const TASK_TRACKER: &str = r##"let meta = #{
+    const TASK_TRACKER: &str = r##"export const meta = {
     name: "task-tracker",
     description: "React to the outcomes of tasks this coordinator published",
-    triggers: [#{ kind: "work_finished", groups: ["swarm-tasks"], states: ["completed", "failed", "paused"] }],
-    limits: #{ max_per_hour: 30 },
+    triggers: [{ kind: "work_finished", groups: ["swarm-tasks"], states: ["completed", "failed", "paused"] }],
+    limits: { max_per_hour: 30 },
 };
 if event.state == "completed" {
-    message("A swarm task finished. Check its result, then publish follow-up tasks to swarm.tasks if any remain.", #{ attach: event });
+    message("A swarm task finished. Check its result, then publish follow-up tasks to swarm.tasks if any remain.", { attach: event });
 } else {
     notify("Swarm task " + event.work + " is " + event.state + " after " + event.attempts + " attempts");
 }
 "##;
-    const CI_TRIAGE: &str = r##"let meta = #{
+    const CI_TRIAGE: &str = r##"export const meta = {
     name: "ci-triage",
     description: "Start a root-cause run for each CI failure, instead of waking the model",
-    triggers: [#{ kind: "message_received", topics: ["ci.failures"], senders: ["@ci-watcher"], scripts: ["nightly-ci"], consume: true }],
+    triggers: [{ kind: "message_received", topics: ["ci.failures"], senders: ["@ci-watcher"], scripts: ["nightly-ci"], consume: true }],
     workflows: ["root-cause"],
-    limits: #{ max_per_hour: 2 },
+    limits: { max_per_hour: 2 },
 };
-start_workflow("root-cause", #{ failure: event.text }, #{ agent_budget: 24 });
+start_workflow("root-cause", { failure: event.text }, { agent_budget: 24 });
 "##;
-    const RESEARCH_DESK: &str = r##"let meta = #{
+    const RESEARCH_DESK: &str = r##"export const meta = {
     name: "research-desk",
     description: "Answer research requests from other sessions with deep-research",
     triggers: [
-        #{ kind: "message_received", audiences: ["direct"], consume: true },
-        #{ kind: "workflow_finished", workflows: ["deep-research"] },
+        { kind: "message_received", audiences: ["direct"], consume: true },
+        { kind: "workflow_finished", workflows: ["deep-research"] },
     ],
     workflows: ["deep-research"],
-    messaging: #{ reply: true, send: ["*"] },
+    messaging: { reply: true, send: ["*"] },
 };
-let requests = state.requests ?? #{};
+let requests = state.requests ?? {};
 if event.trigger == "message_received" {
     if event.sender == () || !event.text.starts_with("research:") { release("not a research request"); }
-    let run = start_workflow("deep-research", #{ query: event.text.sub_string(9) });
-    requests[run.run_id] = #{ to: event.sender, message: event.message_id };
+    let run = start_workflow("deep-research", { query: event.text.sub_string(9) });
+    requests[run.run_id] = { to: event.sender, message: event.message_id };
     try {
         reply("Started " + run.name + ". The report follows when it finishes.");
     } catch (err) {
@@ -1104,52 +1040,43 @@ if event.trigger == "message_received" {
     }
 } else if requests.contains(event.run_id) {
     let request = requests.remove(event.run_id);
-    send(request.to, "Report from " + event.name + " (" + event.status + ")\n\n" + event.report, #{ reply_to: request.message });
+    send(request.to, "Report from " + event.name + " (" + event.status + ")\n\n" + event.report, { reply_to: request.message });
 }
 state.requests = requests;
 "##;
-    const BARE_TRIGGERS: &str = r##"let meta = #{
+    const BARE_TRIGGERS: &str = r##"export const meta = {
     name: "probe",
     description: "Probe the header",
     triggers: [
-        #{ kind: "armed" },
-        #{ kind: "idle" },
-        #{ kind: "needs_input" },
-        #{ kind: "goal_finished" },
-        #{ kind: "message_received" },
-        #{ kind: "work_finished" },
-        #{ kind: "workflow_finished" },
-        #{ kind: "schedule", at: "02:30" },
+        { kind: "armed" },
+        { kind: "idle" },
+        { kind: "needs_input" },
+        { kind: "goal_finished" },
+        { kind: "message_received" },
+        { kind: "work_finished" },
+        { kind: "workflow_finished" },
+        { kind: "schedule", at: "02:30" },
     ],
 };"##;
-    const EVERY_OPTION: &str = r##"let meta = #{
+    const EVERY_OPTION: &str = r##"export const meta = {
     name: "probe",
     description: "Probe the header",
     triggers: [
-        #{ kind: "idle", after: "90s" },
-        #{ kind: "needs_input", after: "5m", inputs: ["messages", "plan", "autopilot"] },
-        #{ kind: "goal_finished", verdicts: ["impossible"] },
-        #{ kind: "message_received", audiences: ["topic"], topics: ["swarm.*"], senders: ["@worker-*", "*"], admissions: ["held"], from_automations: true },
-        #{ kind: "work_finished", states: ["paused"] },
-        #{ kind: "workflow_finished", statuses: ["failed", "interrupted"] },
-        #{ kind: "schedule", every: "1h", catch_up: "skip" },
+        { kind: "idle", after: "90s" },
+        { kind: "needs_input", after: "5m", inputs: ["messages", "plan", "autopilot"] },
+        { kind: "goal_finished", verdicts: ["impossible"] },
+        { kind: "message_received", audiences: ["topic"], topics: ["swarm.*"], senders: ["@worker-*", "*"], admissions: ["held"], from_automations: true },
+        { kind: "work_finished", states: ["paused"] },
+        { kind: "workflow_finished", statuses: ["failed", "interrupted"] },
+        { kind: "schedule", every: "1h", catch_up: "skip" },
     ],
-    limits: #{ cooldown: "30m", max_per_hour: 600 },
-    messaging: #{ publish: ["swarm.status", "broadcast"] },
+    limits: { cooldown: "30m", max_per_hour: 600 },
+    messaging: { publish: ["swarm.status", "broadcast"] },
 };"##;
-    const REFERENCING: &str = r#"let meta = #{ name: "probe" };
-let flag = args.flag && args["quoted"] == 1;
-let next = args.goals.find(|goal| goal != args.in_closure);
-args["chained"].len();
-fn helper(x) { notify(args.in_function + x); }
-let dynamic = args[event.key];
-let unrelated = event.args + state.args.nested;
-skip("done");
-"#;
 
     /// The body calls a function nothing defines, so a header that parses was never run.
     fn script(fields: &str) -> String {
-        format!("let meta = #{{ {fields} }};\nundefined_host_call();")
+        format!("export const meta = {{ {fields} }};\nundefined_host_call();")
     }
 
     fn with(fields: &str) -> String {
@@ -1562,54 +1489,54 @@ skip("done");
 
     #[test_case(&named(&"a".repeat(MAX_NAME_BYTES), PROBE_DESCRIPTION); "the_longest_name")]
     #[test_case(&named(PROBE, &"d".repeat(MAX_DESCRIPTION_BYTES)); "the_longest_description")]
-    #[test_case(&with(r#"limits: #{ cooldown: "24h", max_per_hour: 1 }"#); "the_longest_cooldown_and_lowest_rate")]
-    #[test_case(&triggered(r#"#{ kind: "idle", after: "24h" }"#); "the_longest_delay")]
-    #[test_case(&triggered(r#"#{ kind: "schedule", every: "1m" }"#); "the_shortest_period")]
-    #[test_case(&triggered(r#"#{ kind: "schedule", at: "23:59" }"#); "the_last_minute_of_the_day")]
-    #[test_case(&with(r#"arm: "always", args: #{ file: #{ type: "string", default_value: "TODO.md" } }"#); "always_with_every_arg_defaulted")]
+    #[test_case(&with(r#"limits: { cooldown: "24h", max_per_hour: 1 }"#); "the_longest_cooldown_and_lowest_rate")]
+    #[test_case(&triggered(r#"{ kind: "idle", after: "24h" }"#); "the_longest_delay")]
+    #[test_case(&triggered(r#"{ kind: "schedule", every: "1m" }"#); "the_shortest_period")]
+    #[test_case(&triggered(r#"{ kind: "schedule", at: "23:59" }"#); "the_last_minute_of_the_day")]
+    #[test_case(&with(r#"arm: "always", args: { file: { type: "string", default_value: "TODO.md" } }"#); "always_with_every_arg_defaulted")]
     fn limits_are_inclusive(source: &str) {
         parse_meta(source).expect(VALID_HEADER);
     }
 
-    #[test_case(r#"#{ kind: "idle", after: "soon" }"#, "meta.triggers[1].after", EXPECTED_DURATION; "an_unreadable_delay")]
-    #[test_case(r#"#{ kind: "needs_input", after: "25h" }"#, "meta.triggers[1].after", WAIT_TOO_LONG; "a_delay_past_a_day")]
-    #[test_case(r#"#{ kind: "needs_input", inputs: [] }"#, "meta.triggers[1].inputs", EMPTY_LIST; "no_inputs")]
-    #[test_case(r#"#{ kind: "needs_input", inputs: ["plan", "plan"] }"#, "meta.triggers[1].inputs[1]", DUPLICATE_ENTRY; "a_repeated_input")]
-    #[test_case(r#"#{ kind: "goal_finished", verdicts: [] }"#, "meta.triggers[1].verdicts", EMPTY_LIST; "no_verdicts")]
-    #[test_case(r#"#{ kind: "message_received", audiences: [] }"#, "meta.triggers[1].audiences", EMPTY_LIST; "no_audiences")]
-    #[test_case(r#"#{ kind: "message_received", consume: true, admissions: ["queued", "held"] }"#, "meta.triggers[1].consume", CONSUME_NEEDS_QUEUED; "consuming_held_messages_too")]
-    #[test_case(r#"#{ kind: "message_received", consume: true, admissions: ["held"] }"#, "meta.triggers[1].consume", CONSUME_NEEDS_QUEUED; "consuming_only_held_messages")]
-    #[test_case(r#"#{ kind: "message_received", senders: ["ci-watcher"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_sender_without_at")]
-    #[test_case(r#"#{ kind: "message_received", senders: ["@worker*"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_wildcard_without_its_hyphen")]
-    #[test_case(r#"#{ kind: "message_received", senders: ["@CI"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "an_uppercase_sender")]
-    #[test_case(r#"#{ kind: "message_received", scripts: [""] }"#, "meta.triggers[1].scripts[0]", INVALID_LABEL; "an_empty_label")]
-    #[test_case(r#"#{ kind: "message_received", scripts: ["nightly\u200bci"] }"#, "meta.triggers[1].scripts[0]", INVALID_LABEL; "an_invisible_character_in_a_label")]
-    #[test_case(r#"#{ kind: "message_received", topics: ["ci.failures", "ci.failures"] }"#, "meta.triggers[1].topics[1]", DUPLICATE_ENTRY; "a_repeated_topic")]
-    #[test_case(r#"#{ kind: "work_finished", groups: ["Swarm"] }"#, "meta.triggers[1].groups[0]", INVALID_GROUP; "an_invalid_group")]
-    #[test_case(r#"#{ kind: "work_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_states")]
-    #[test_case(r#"#{ kind: "workflow_finished", workflows: ["deep_research"] }"#, "meta.triggers[1].workflows[0]", INVALID_WORKFLOW; "an_invalid_workflow")]
-    #[test_case(r#"#{ kind: "workflow_finished", statuses: [] }"#, "meta.triggers[1].statuses", EMPTY_LIST; "no_statuses")]
-    #[test_case(r#"#{ kind: "schedule" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "no_cadence")]
-    #[test_case(r#"#{ kind: "schedule", every: "1h", at: "09:00" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "both_cadences")]
-    #[test_case(r#"#{ kind: "schedule", every: "often" }"#, "meta.triggers[1].every", EXPECTED_DURATION; "an_unreadable_period")]
-    #[test_case(r#"#{ kind: "schedule", every: "30s" }"#, "meta.triggers[1].every", EVERY_TOO_SHORT; "a_period_under_a_minute")]
-    #[test_case(r#"#{ kind: "schedule", at: "9:00" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "a_one_digit_hour")]
-    #[test_case(r#"#{ kind: "schedule", at: "+9:00" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "a_signed_hour")]
-    #[test_case(r#"#{ kind: "schedule", at: "24:00" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "hour_24")]
-    #[test_case(r#"#{ kind: "schedule", at: "09:60" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "minute_60")]
-    #[test_case(r#"#{ kind: "schedule", every: "1h", weekdays: ["mon"] }"#, "meta.triggers[1].weekdays", WEEKDAYS_NEED_AT; "weekdays_with_every")]
-    #[test_case(r#"#{ kind: "schedule", at: "09:00", weekdays: ["mon", "mon"] }"#, "meta.triggers[1].weekdays[1]", DUPLICATE_ENTRY; "a_repeated_weekday")]
+    #[test_case(r#"{ kind: "idle", after: "soon" }"#, "meta.triggers[1].after", EXPECTED_DURATION; "an_unreadable_delay")]
+    #[test_case(r#"{ kind: "needs_input", after: "25h" }"#, "meta.triggers[1].after", WAIT_TOO_LONG; "a_delay_past_a_day")]
+    #[test_case(r#"{ kind: "needs_input", inputs: [] }"#, "meta.triggers[1].inputs", EMPTY_LIST; "no_inputs")]
+    #[test_case(r#"{ kind: "needs_input", inputs: ["plan", "plan"] }"#, "meta.triggers[1].inputs[1]", DUPLICATE_ENTRY; "a_repeated_input")]
+    #[test_case(r#"{ kind: "goal_finished", verdicts: [] }"#, "meta.triggers[1].verdicts", EMPTY_LIST; "no_verdicts")]
+    #[test_case(r#"{ kind: "message_received", audiences: [] }"#, "meta.triggers[1].audiences", EMPTY_LIST; "no_audiences")]
+    #[test_case(r#"{ kind: "message_received", consume: true, admissions: ["queued", "held"] }"#, "meta.triggers[1].consume", CONSUME_NEEDS_QUEUED; "consuming_held_messages_too")]
+    #[test_case(r#"{ kind: "message_received", consume: true, admissions: ["held"] }"#, "meta.triggers[1].consume", CONSUME_NEEDS_QUEUED; "consuming_only_held_messages")]
+    #[test_case(r#"{ kind: "message_received", senders: ["ci-watcher"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_sender_without_at")]
+    #[test_case(r#"{ kind: "message_received", senders: ["@worker*"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "a_wildcard_without_its_hyphen")]
+    #[test_case(r#"{ kind: "message_received", senders: ["@CI"] }"#, "meta.triggers[1].senders[0]", INVALID_SENDER; "an_uppercase_sender")]
+    #[test_case(r#"{ kind: "message_received", scripts: [""] }"#, "meta.triggers[1].scripts[0]", INVALID_LABEL; "an_empty_label")]
+    #[test_case(r#"{ kind: "message_received", scripts: ["nightly\u200bci"] }"#, "meta.triggers[1].scripts[0]", INVALID_LABEL; "an_invisible_character_in_a_label")]
+    #[test_case(r#"{ kind: "message_received", topics: ["ci.failures", "ci.failures"] }"#, "meta.triggers[1].topics[1]", DUPLICATE_ENTRY; "a_repeated_topic")]
+    #[test_case(r#"{ kind: "work_finished", groups: ["Swarm"] }"#, "meta.triggers[1].groups[0]", INVALID_GROUP; "an_invalid_group")]
+    #[test_case(r#"{ kind: "work_finished", states: [] }"#, "meta.triggers[1].states", EMPTY_LIST; "no_states")]
+    #[test_case(r#"{ kind: "workflow_finished", workflows: ["deep_research"] }"#, "meta.triggers[1].workflows[0]", INVALID_WORKFLOW; "an_invalid_workflow")]
+    #[test_case(r#"{ kind: "workflow_finished", statuses: [] }"#, "meta.triggers[1].statuses", EMPTY_LIST; "no_statuses")]
+    #[test_case(r#"{ kind: "schedule" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "no_cadence")]
+    #[test_case(r#"{ kind: "schedule", every: "1h", at: "09:00" }"#, "meta.triggers[1]", CADENCE_REQUIRED; "both_cadences")]
+    #[test_case(r#"{ kind: "schedule", every: "often" }"#, "meta.triggers[1].every", EXPECTED_DURATION; "an_unreadable_period")]
+    #[test_case(r#"{ kind: "schedule", every: "30s" }"#, "meta.triggers[1].every", EVERY_TOO_SHORT; "a_period_under_a_minute")]
+    #[test_case(r#"{ kind: "schedule", at: "9:00" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "a_one_digit_hour")]
+    #[test_case(r#"{ kind: "schedule", at: "+9:00" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "a_signed_hour")]
+    #[test_case(r#"{ kind: "schedule", at: "24:00" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "hour_24")]
+    #[test_case(r#"{ kind: "schedule", at: "09:60" }"#, "meta.triggers[1].at", EXPECTED_CLOCK; "minute_60")]
+    #[test_case(r#"{ kind: "schedule", every: "1h", weekdays: ["mon"] }"#, "meta.triggers[1].weekdays", WEEKDAYS_NEED_AT; "weekdays_with_every")]
+    #[test_case(r#"{ kind: "schedule", at: "09:00", weekdays: ["mon", "mon"] }"#, "meta.triggers[1].weekdays[1]", DUPLICATE_ENTRY; "a_repeated_weekday")]
     fn trigger_options_are_validated(trigger: &str, path: &str, reason: &str) {
         assert_eq!(rejection(&triggered(trigger)), at_path(path, reason));
     }
 
-    #[test_case(r#"#{ kind: "armed", after: "2m" }"#, "meta.triggers[1]: unknown field `after`"; "an_option_of_another_kind")]
-    #[test_case(r#"#{ kind: "idle", "for": "2m" }"#, "meta.triggers[1]: unknown field `for`"; "the_keyword_the_plan_renamed")]
-    #[test_case(r#"#{ kind: "sometimes" }"#, "meta.triggers[1]: unknown variant `sometimes`"; "an_unknown_kind")]
-    #[test_case(r#"#{ after: "2m" }"#, "meta.triggers[1]: missing field `kind`"; "no_kind")]
-    #[test_case(r#"#{ kind: "needs_input", inputs: ["typing"] }"#, "meta.triggers[1]: unknown variant `typing`"; "an_unknown_input")]
-    #[test_case(r#"#{ kind: "idle", after: 120 }"#, "meta.triggers[1]: invalid type: integer `120`"; "a_delay_without_a_unit")]
-    #[test_case(r#"#{ kind: "schedule", at: "09:00", weekdays: ["someday"] }"#, "meta.triggers[1]: unknown variant `someday`"; "an_unknown_weekday")]
+    #[test_case(r#"{ kind: "armed", after: "2m" }"#, "meta.triggers[1]: unknown field `after`"; "an_option_of_another_kind")]
+    #[test_case(r#"{ kind: "idle", "for": "2m" }"#, "meta.triggers[1]: unknown field `for`"; "the_keyword_the_plan_renamed")]
+    #[test_case(r#"{ kind: "sometimes" }"#, "meta.triggers[1]: unknown variant `sometimes`"; "an_unknown_kind")]
+    #[test_case(r#"{ after: "2m" }"#, "meta.triggers[1]: missing field `kind`"; "no_kind")]
+    #[test_case(r#"{ kind: "needs_input", inputs: ["typing"] }"#, "meta.triggers[1]: unknown variant `typing`"; "an_unknown_input")]
+    #[test_case(r#"{ kind: "idle", after: 120 }"#, "meta.triggers[1]: invalid type: integer `120`"; "a_delay_without_a_unit")]
+    #[test_case(r#"{ kind: "schedule", at: "09:00", weekdays: ["someday"] }"#, "meta.triggers[1]: unknown variant `someday`"; "an_unknown_weekday")]
     fn trigger_shapes_are_checked(trigger: &str, prefix: &str) {
         let rejection = rejection(&triggered(trigger));
         assert!(rejection.starts_with(prefix), "{rejection}");
@@ -1622,22 +1549,22 @@ skip("done");
     #[test_case(&named(PROBE, &"d".repeat(MAX_DESCRIPTION_BYTES + 1)), "meta.description", DESCRIPTION_TOO_LONG; "a_description_past_the_limit")]
     #[test_case(&script(r#"name: "probe", description: "Probe", triggers: []"#), "meta.triggers", TRIGGER_COUNT; "no_triggers")]
     #[test_case(&script(&format!(r#"name: "probe", description: "Probe", triggers: [{}]"#, repeated(ARMED, MAX_TRIGGERS + 1))), "meta.triggers", TRIGGER_COUNT; "a_trigger_past_the_limit")]
-    #[test_case(&with(r#"limits: #{ cooldown: "a while" }"#), "meta.limits.cooldown", EXPECTED_DURATION; "an_unreadable_cooldown")]
-    #[test_case(&with(r#"limits: #{ cooldown: "25h" }"#), "meta.limits.cooldown", WAIT_TOO_LONG; "a_cooldown_past_a_day")]
-    #[test_case(&with("limits: #{ max_per_hour: 0 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_zero_rate")]
-    #[test_case(&with("limits: #{ max_per_hour: 601 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_rate_past_the_cap")]
-    #[test_case(&with("limits: #{ max_per_hour: -1 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_negative_rate")]
+    #[test_case(&with(r#"limits: { cooldown: "a while" }"#), "meta.limits.cooldown", EXPECTED_DURATION; "an_unreadable_cooldown")]
+    #[test_case(&with(r#"limits: { cooldown: "25h" }"#), "meta.limits.cooldown", WAIT_TOO_LONG; "a_cooldown_past_a_day")]
+    #[test_case(&with("limits: { max_per_hour: 0 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_zero_rate")]
+    #[test_case(&with("limits: { max_per_hour: 601 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_rate_past_the_cap")]
+    #[test_case(&with("limits: { max_per_hour: -1 }"), "meta.limits.max_per_hour", PER_HOUR_RANGE; "a_negative_rate")]
     #[test_case(&with(r#"secrets: ["github_token"]"#), "meta.secrets[0]", INVALID_SECRET; "a_lowercase_secret")]
     #[test_case(&with(r#"secrets: ["1PASSWORD"]"#), "meta.secrets[0]", INVALID_SECRET; "a_secret_starting_with_a_digit")]
     #[test_case(&with(&format!(r#"secrets: ["{}"]"#, "S".repeat(MAX_SECRET_BYTES + 1))), "meta.secrets[0]", INVALID_SECRET; "a_secret_past_the_limit")]
     #[test_case(&with(r#"secrets: ["TOKEN", "TOKEN"]"#), "meta.secrets[1]", DUPLICATE_ENTRY; "a_repeated_secret")]
     #[test_case(&with(&format!("secrets: [{}]", repeated(r#""TOKEN""#, MAX_ENTRIES + 1))), "meta.secrets", TOO_MANY_ENTRIES; "a_secret_past_the_count")]
-    #[test_case(&with(r#"messaging: #{ send: ["worker-1"] }"#), "meta.messaging.send[0]", INVALID_SENDER; "a_target_without_at")]
-    #[test_case(&with(r#"messaging: #{ publish: ["ci.failures", "ci.failures"] }"#), "meta.messaging.publish[1]", DUPLICATE_ENTRY; "a_repeated_publication_topic")]
+    #[test_case(&with(r#"messaging: { send: ["worker-1"] }"#), "meta.messaging.send[0]", INVALID_SENDER; "a_target_without_at")]
+    #[test_case(&with(r#"messaging: { publish: ["ci.failures", "ci.failures"] }"#), "meta.messaging.publish[1]", DUPLICATE_ENTRY; "a_repeated_publication_topic")]
     #[test_case(&with(r#"workflows: ["review_changes"]"#), "meta.workflows[0]", INVALID_WORKFLOW; "an_invalid_workflow")]
     #[test_case(&with(r#"workflows: ["review", "review"]"#), "meta.workflows[1]", DUPLICATE_ENTRY; "a_repeated_workflow")]
     #[test_case(&with(r#"timezone: "Mars/Olympus_Mons""#), "meta.timezone", UNKNOWN_TIMEZONE; "an_unknown_zone")]
-    #[test_case(&with(r#"arm: "always", args: #{ goals: #{ type: "list" } }"#), "meta.args.goals", ALWAYS_NEEDS_DEFAULT; "always_with_a_required_arg")]
+    #[test_case(&with(r#"arm: "always", args: { goals: { type: "list" } }"#), "meta.args.goals", ALWAYS_NEEDS_DEFAULT; "always_with_a_required_arg")]
     fn header_fields_are_validated(source: &str, path: &str, reason: &str) {
         assert_eq!(rejection(source), at_path(path, reason));
     }
@@ -1645,9 +1572,9 @@ skip("done");
     #[test_case(&with("cron: true"), "meta: unknown field `cron`"; "an_unknown_key")]
     #[test_case(&script(&format!(r#"name: "probe", triggers: [{ARMED}]"#)), "meta: missing field `description`"; "no_description")]
     #[test_case(&with(r#"arm: "sometimes""#), "meta: unknown variant `sometimes`"; "an_unknown_arm_mode")]
-    #[test_case(&with("limits: #{ burst: 3 }"), "meta.limits: unknown field `burst`"; "an_unknown_limit")]
-    #[test_case(&with(r#"messaging: #{ reply: "yes" }"#), "meta.messaging: invalid type: string \"yes\""; "a_reply_that_is_not_a_bool")]
-    #[test_case(&with(r#"args: #{ goals: #{ type: "list", "default": [] } }"#), "meta.args.goals: unknown field `default`"; "the_arg_keyword_the_plan_renamed")]
+    #[test_case(&with("limits: { burst: 3 }"), "meta.limits: unknown field `burst`"; "an_unknown_limit")]
+    #[test_case(&with(r#"messaging: { reply: "yes" }"#), "meta.messaging: invalid type: string \"yes\""; "a_reply_that_is_not_a_bool")]
+    #[test_case(&with(r#"args: { goals: { type: "list", "default": [] } }"#), "meta.args.goals: unknown field `default`"; "the_arg_keyword_the_plan_renamed")]
     fn header_shapes_are_checked(source: &str, prefix: &str) {
         let rejection = rejection(source);
         assert!(rejection.starts_with(prefix), "{rejection}");
@@ -1699,12 +1626,11 @@ skip("done");
         let refusal = MetaError::SourceTooLarge {
             bytes: source.len(),
         };
-        assert_eq!(parse_meta(&source), Err(refusal.clone()));
-        assert_eq!(references(&source), Err(refusal));
+        assert_eq!(parse_meta(&source), Err(refusal));
     }
 
-    #[test_case("let other = 1;\nlet meta = #{};"; "a_later_header")]
-    #[test_case("const meta = #{};"; "a_constant_header")]
+    #[test_case("const other = 1;\nexport const meta = {};"; "a_later_header")]
+    #[test_case("const meta = {};"; "a_constant_header")]
     fn the_header_comes_first(source: &str) {
         assert_eq!(parse_meta(source), Err(MetaError::NotFirst));
     }
@@ -1714,43 +1640,6 @@ skip("done");
         assert!(matches!(
             parse_meta(&with("timezone: zone")),
             Err(MetaError::Header(HeaderError::NonLiteral { .. }))
-        ));
-    }
-
-    #[test]
-    fn references_find_every_named_arg_read() {
-        let expected: BTreeSet<String> = [
-            "chained",
-            "flag",
-            "goals",
-            "in_closure",
-            "in_function",
-            "quoted",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-        assert_eq!(references(REFERENCING).expect(VALID_SOURCE).args, expected);
-    }
-
-    #[test_case("skip" => true; "a_statement_call")]
-    #[test_case("find" => true; "a_method_call")]
-    #[test_case("len" => true; "a_method_call_on_an_indexed_arg")]
-    #[test_case("notify" => true; "a_call_inside_a_function")]
-    #[test_case("+" => false; "an_operator")]
-    #[test_case("==" => false; "a_comparison")]
-    fn references_find_calls(name: &str) -> bool {
-        references(REFERENCING)
-            .expect(VALID_SOURCE)
-            .calls
-            .contains(name)
-    }
-
-    #[test]
-    fn references_report_parse_errors() {
-        assert!(matches!(
-            references("let meta = #{"),
-            Err(MetaError::Header(HeaderError::Parse(_)))
         ));
     }
 }

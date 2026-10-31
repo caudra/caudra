@@ -2290,8 +2290,8 @@ mod tests {
     use test_case::test_case;
 
     use super::dry_run::{
-        BADGE, CANNOT_REPLAY, CUT, JOURNAL, LIMITED, RAN_AGAINST, RECORDED, SCRIPT_CHANGED,
-        STUBBED, UNTIL,
+        BADGE, CANNOT_REPLAY, JOURNAL, LIMITED, RAN_AGAINST, RECORDED, SCRIPT_CHANGED, STUBBED,
+        UNTIL,
     };
     use super::editor::{ARGS_NOT_JSON, CONFLICT_PREFIX};
     use super::firings::{
@@ -2334,7 +2334,7 @@ mod tests {
     const BROKEN_SCRIPT: &str = "broken";
     const NAME_FILTER: &str = "TRI";
     const DESCRIPTION_FILTER: &str = "day's commits";
-    const SCRIPT_PATH: &str = ".caudra/automations/triage.rhai";
+    const SCRIPT_PATH: &str = ".caudra/automations/triage.ts";
     const DIGEST: &str = "sha256:5f1d0c";
     const SESSION_ID: &str = "session-1";
     const FIRE_ID: &str = "fire-done";
@@ -2490,7 +2490,7 @@ mod tests {
             error: None,
             repeats: 1,
             attempts: 0,
-            operations: 0,
+            polls: 0,
             state_outcome: None,
             queued_at,
             deferred_until: None,
@@ -4719,7 +4719,6 @@ mod tests {
     #[test_case(Answer::Recorded, RECORDED; "recorded")]
     #[test_case(Answer::Journal, JOURNAL; "journal")]
     #[test_case(Answer::Stubbed, STUBBED; "stubbed")]
-    #[test_case(Answer::Cut, CUT; "cut")]
     fn every_dry_run_answer_reads_as_its_badge(answer: Answer, badge: &str) {
         let mut inspector = dry_run_answered(replayed(replay(DIGEST, answer, None)));
         let _ = press(&mut inspector, KeyCode::Enter);

@@ -19,18 +19,18 @@ use caudra_storage::workflow::{
     WorkflowRunRow, WorkflowRunStatus, WorkflowUpdate,
 };
 use caudra_workflow::{
-    CallKey, CallKind, CallState, DEFAULT_AGENT_BUDGET, Journal, JournalEntry, LaunchRequest,
-    MAX_ACTIVE_RUNS, MAX_AGENT_BUDGET, RunCall, RunCallBody, RunDetail, RunHistoryEntry,
-    RunSnapshot, RunStatus, RunUsage, SmokeResult, WORKFLOW_ABI_VERSION, WORKFLOW_LANGUAGE_VERSION,
+    CallKind, CallState, DEFAULT_AGENT_BUDGET, EngineError, LaunchRequest, MAX_ACTIVE_RUNS,
+    MAX_AGENT_BUDGET, Program, RunCall, RunCallBody, RunDetail, RunHistoryEntry, RunSnapshot,
+    RunStatus, RunUsage, SmokeResult, WORKFLOW_ABI_VERSION, WORKFLOW_LANGUAGE_VERSION,
     WorkflowError, WorkflowEvent, WorkflowOutcome, WorkflowRequest, WorkflowResponse,
-    WorkflowState, call_body, call_preview, hash_request, validate,
+    WorkflowState, call_body, call_preview, validate,
 };
 use flume::Receiver;
 use serde_json::Value;
 use tracing::{info, warn};
 
 use super::catalog::Catalog;
-use super::handle::{Reply, RuntimeRequest, WorkflowHandle, WorkspaceRebind};
+use super::handle::{Progress, Reply, RuntimeRequest, WorkflowHandle, WorkspaceRebind};
 use super::run::{ActiveRun, RunEnv, RunSpec, launch};
 use super::state::{
     Published, publish, restore_timeline, run_event, run_status, snapshot_from_row,
@@ -60,7 +60,7 @@ const PHASE_LIST_SEPARATOR: &str = ", ";
 const DEFAULT_HISTORY_RUNS: usize = 20;
 pub(super) const CALL_LABEL_FIELD: &str = "label";
 const CALL_PROMPT_FIELD: &str = "prompt";
-const CALL_NAME_FIELD: &str = "name";
+pub(super) const CALL_NAME_FIELD: &str = "name";
 const INVALID_BACKGROUND_BINDING: &str =
     "workflow background binding must be unique and session-owned";
 const STALE_ADMISSION: &str = "workflow admission belongs to an obsolete session generation";
@@ -132,13 +132,15 @@ impl WorkflowRuntime {
         Catalog::ensure_user_scope(user_config_dir.as_deref());
         let project = canonicalize_clean(&deps.cwd).display().to_string();
         let manager = Manager {
-            state_dir: deps.state_dir,
+            state_dir: deps.state_dir.clone(),
             session_id: deps.session_id,
             cwd: deps.cwd,
             user_config_dir,
             remote_project_context: deps.remote_project_context,
             env: RunEnv {
                 store,
+                state_dir: deps.state_dir,
+                session_id: deps.session_id,
                 decisions,
                 project,
                 runner: deps.runner,
@@ -200,7 +202,7 @@ impl Manager {
         while let Ok((request, reply)) = inbox.recv_async().await {
             if matches!(
                 request,
-                RuntimeRequest::Workflow(WorkflowRequest::Shutdown, _)
+                RuntimeRequest::Workflow(WorkflowRequest::Shutdown, ..)
             ) {
                 self.shutdown().await;
                 let _ = reply.send(Ok(WorkflowResponse::Ack));
@@ -229,8 +231,8 @@ impl Manager {
                             .map_err(|_| internal(INVALID_BACKGROUND_BINDING))
                     }
                 }
-                RuntimeRequest::Workflow(request, generation) => {
-                    self.handle(request, generation).await
+                RuntimeRequest::Workflow(request, generation, progress) => {
+                    self.handle(request, generation, &progress).await
                 }
                 RuntimeRequest::Suspend(token) => {
                     if self.suspended.is_some()
@@ -309,7 +311,17 @@ impl Manager {
         &mut self,
         request: WorkflowRequest,
         generation: Option<u64>,
+        progress: &Progress,
     ) -> Result<WorkflowResponse, WorkflowError> {
+        if matches!(
+            request,
+            WorkflowRequest::List
+                | WorkflowRequest::Validate { .. }
+                | WorkflowRequest::Start(_)
+                | WorkflowRequest::Resume { .. }
+        ) {
+            caudra_workflow::warm();
+        }
         if self.suspended.is_some()
             && matches!(
                 request,
@@ -342,8 +354,8 @@ impl Manager {
         };
         match request {
             WorkflowRequest::List => Ok(WorkflowResponse::Catalog(self.scan().await.to_catalog())),
-            WorkflowRequest::Validate { name } => self.validate(name).await,
-            WorkflowRequest::Start(launch) => self.start(launch).await,
+            WorkflowRequest::Validate { name } => self.validate(name, progress).await,
+            WorkflowRequest::Start(launch) => self.start(launch, progress).await,
             WorkflowRequest::Status { run_id } => self.status(run_id.as_deref()),
             WorkflowRequest::Inspect { run_id } => self.inspect(&run_id).await,
             WorkflowRequest::CallBodies { run_id, call_key } => {
@@ -355,7 +367,7 @@ impl Manager {
             WorkflowRequest::Resume {
                 run_id,
                 agent_budget,
-            } => self.resume(run_id, agent_budget).await,
+            } => self.resume(run_id, agent_budget, progress).await,
             WorkflowRequest::Trust { name, digest } => {
                 self.scan().await.trust(&self.state_dir, &name, &digest)?;
                 Ok(WorkflowResponse::Trusted { name })
@@ -376,9 +388,13 @@ impl Manager {
             .await
     }
 
-    async fn validate(&self, name: String) -> Result<WorkflowResponse, WorkflowError> {
+    async fn validate(
+        &self,
+        name: String,
+        progress: &Progress,
+    ) -> Result<WorkflowResponse, WorkflowError> {
         let resolved = self.scan().await.resolve(&name)?;
-        let report = smol::unblock(move || validate(&resolved.source)).await;
+        let report = validate(&resolved.source, progress).await;
         let (ok, report) = match report {
             Ok(report) => (true, smoke_summary(&report.smoke)),
             Err(error) => (false, error.to_string()),
@@ -386,7 +402,11 @@ impl Manager {
         Ok(WorkflowResponse::Validation { name, ok, report })
     }
 
-    async fn start(&mut self, launch: LaunchRequest) -> Result<WorkflowResponse, WorkflowError> {
+    async fn start(
+        &mut self,
+        launch: LaunchRequest,
+        progress: &Progress,
+    ) -> Result<WorkflowResponse, WorkflowError> {
         let resolved = self.scan().await.resolve(&launch.name)?;
         let source_label = resolved.source_label();
         if !resolved.trusted {
@@ -399,6 +419,9 @@ impl Manager {
         let agent_budget = launch.agent_budget.unwrap_or(DEFAULT_AGENT_BUDGET);
         check_budget(agent_budget)?;
         self.check_capacity()?;
+        let program = Program::check(&resolved.source, progress)
+            .await
+            .map_err(|error| refused(&launch.name, error))?;
         let run_id = random_task_id()
             .map_err(|error| WorkflowError::Storage(format!("{WORKFLOW_ID_ERROR}: {error}")))?;
         let launch_mode = mode_label(&(self.env.mode)());
@@ -441,9 +464,8 @@ impl Manager {
         self.launch(
             snapshot.clone(),
             RunSpec {
-                source: row.source,
+                program,
                 args: launch.args,
-                journal: Journal::new(),
             },
         )?;
         Ok(WorkflowResponse::Started(Box::new(snapshot)))
@@ -453,6 +475,7 @@ impl Manager {
         &mut self,
         run_id: String,
         agent_budget: Option<u32>,
+        progress: &Progress,
     ) -> Result<WorkflowResponse, WorkflowError> {
         let row = self.load_row(&run_id).await?;
         if row.session_id != self.session_id {
@@ -468,6 +491,11 @@ impl Manager {
             check_budget(budget)?;
         }
         self.check_capacity()?;
+        let program = Program::strip(&row.source, progress)
+            .await
+            .map_err(|error| refused(&row.workflow_name, error))?;
+        let args = serde_json::from_str(&row.args)
+            .map_err(|error| WorkflowError::Internal(format!("stored workflow args: {error}")))?;
         let patch = WorkflowRunPatch {
             status: Some(WorkflowRunStatus::Active),
             execution_epoch: Some(row.execution_epoch + 1),
@@ -494,23 +522,12 @@ impl Manager {
             &self.env.store.load_events(run_id.clone()).await?,
         );
         publish(&self.env.published, &snapshot);
-        let journal = self.journal(&run_id).await?;
-        let args = serde_json::from_str(&row.args)
-            .map_err(|error| WorkflowError::Internal(format!("stored workflow args: {error}")))?;
         info!(
             run_id,
             epoch = snapshot.execution_epoch,
-            journaled = journal.len(),
             "workflow run resumed"
         );
-        self.launch(
-            snapshot.clone(),
-            RunSpec {
-                source: row.source,
-                args,
-                journal,
-            },
-        )?;
+        self.launch(snapshot.clone(), RunSpec { program, args })?;
         Ok(WorkflowResponse::Run(Box::new(snapshot)))
     }
 
@@ -716,32 +733,6 @@ impl Manager {
         Ok(())
     }
 
-    async fn journal(&self, run_id: &str) -> Result<Journal, WorkflowError> {
-        let calls = self.env.store.load_calls(run_id.to_owned()).await?;
-        let mut journal = Journal::new();
-        for call in calls {
-            let (WorkflowCallState::Completed, Some(result)) = (call.state, call.result) else {
-                continue;
-            };
-            let kind = call_kind(call.kind);
-            // Decision inputs are omitted from the journal; their original hash still fences replay.
-            let request_hash = if kind == CallKind::Decision {
-                serde_json::from_value(Value::String(call.request_hash)).map_err(internal)?
-            } else {
-                let request: Value = serde_json::from_str(&call.request).map_err(internal)?;
-                hash_request(kind, &request)
-            };
-            let result: Value = serde_json::from_str(&result).map_err(internal)?;
-            journal
-                .insert(
-                    CallKey(call.call_key),
-                    JournalEntry::new(kind, request_hash, result),
-                )
-                .map_err(internal)?;
-        }
-        Ok(journal)
-    }
-
     async fn load_row(&self, run_id: &str) -> Result<WorkflowRunRow, WorkflowError> {
         self.env
             .store
@@ -927,6 +918,18 @@ fn json_text<T: serde::Serialize>(value: &T) -> String {
         .unwrap_or_else(|_| Value::Null.to_string())
 }
 
+/// A script the engine will not run: its header or types are wrong, or the
+/// runtime is missing.
+fn refused(name: &str, error: EngineError) -> WorkflowError {
+    match error {
+        error @ EngineError::Unavailable(_) => internal(error),
+        error => WorkflowError::Invalid {
+            name: name.to_owned(),
+            error: error.to_string(),
+        },
+    }
+}
+
 fn internal(error: impl std::fmt::Display) -> WorkflowError {
     WorkflowError::Internal(error.to_string())
 }
@@ -966,14 +969,14 @@ mod tests {
     const MODEL: &str = "test/model";
     const DUPLICATE_LABELS: &str = "duplicate-labels";
     const DUPLICATE_LABELS_BODY: &str = r#"
-let first = agent("one", #{ label: "worker" });
-let second = agent("two", #{ label: "worker" });
-complete([first.output.echo, second.output.echo]);
+const first = await agent("one", { label: "worker" });
+const second = await agent("two", { label: "worker" });
+return [first.output.echo, second.output.echo];
 "#;
     const DESCRIPTION: &str = "A test workflow";
     const USER_WORKFLOWS: &str = "workflows";
     const PROJECT_WORKFLOWS: &str = ".caudra/workflows";
-    const SCRIPT_EXTENSION: &str = "rhai";
+    const SCRIPT_EXTENSION: &str = "ts";
     const BLOCK_PREFIX: &str = "block-";
     const HOLD_PREFIX: &str = "hold-";
     const CANCEL_PREFIX: &str = "cancel-";
@@ -1011,78 +1014,75 @@ complete([first.output.echo, second.output.echo]);
     const ECHO_BODY: &str = r#"
 phase("Work");
 log("starting");
-let first = agent("hello", #{ label: "worker-1" });
-let path = write_scratch_file("notes.md", "draft");
-complete(#{ echoed: first.output.echo, path: path });
+const first = await agent("hello", { label: "worker-1" });
+const path = await write_scratch_file("notes.md", "draft");
+return { echoed: first.output.echo, path };
 "#;
     const SLOW: &str = "slow";
     const SLOW_BODY: &str = r#"
-let first = agent("one", #{ label: "worker-1" });
-let second = agent("two", #{ label: "block-2" });
-complete([first.output.echo, second.output.echo]);
+const first = await agent("one", { label: "worker-1" });
+const second = await agent("two", { label: "block-2" });
+return [first.output.echo, second.output.echo];
 "#;
     const PAIR: &str = "pair";
     const PAIR_BODY: &str = r#"
-let first = agent("one", #{ label: "worker-1" });
-let second = agent("two", #{ label: "worker-2" });
-complete([first.output.echo, second.output.echo]);
+const first = await agent("one", { label: "worker-1" });
+const second = await agent("two", { label: "worker-2" });
+return [first.output.echo, second.output.echo];
 "#;
     const FAILING: &str = "failing";
     const FAILING_BODY: &str = r#"
-let first = agent("one", #{ label: "worker-1" });
-let second = agent("two", #{ label: "fail-2" });
-complete([first.output.echo, second.output.echo]);
+const first = await agent("one", { label: "worker-1" });
+const second = await agent("two", { label: "fail-2" });
+return [first.output.echo, second.output.echo];
 "#;
     const FANOUT: &str = "fanout";
     const FANOUT_BODY: &str = r#"
-let results = parallel([
-    #{ prompt: "a", label: "worker-a" },
-    #{ prompt: "b", label: "worker-b" },
-    #{ prompt: "c", label: "worker-c" },
+const results = await Promise.all([
+    agent("a", { label: "worker-a" }),
+    agent("b", { label: "worker-b" }),
+    agent("c", { label: "worker-c" }),
 ]);
-let echoes = [];
-for result in results { echoes.push(result.output.echo); }
-complete(echoes);
+return results.map((result) => result.output.echo);
 "#;
     const PAUSING: &str = "pausing";
     const PAUSING_BODY: &str = r#"
-let first = agent("one", #{ label: "worker-1" });
+await agent("one", { label: "worker-1" });
 pause("verification", "check the first result");
 "#;
     const FRAGILE: &str = "fragile";
     const FRAGILE_BODY: &str = r#"
 let note = "unset";
-try { agent("x", #{ label: "fail-1" }); } catch (error) { note = "caught"; }
-complete(note);
+try { await agent("x", { label: "fail-1" }); } catch { note = "caught"; }
+return note;
 "#;
     const BLOCKING: &str = "blocking";
     const BLOCKING_BODY: &str = r#"
-let first = agent("one", #{ label: "block-1" });
-complete(first.output.echo);
+const first = await agent("one", { label: "block-1" });
+return first.output.echo;
 "#;
     const HOLDING: &str = "holding";
     const HOLDING_BODY: &str = r#"
-let first = agent("one", #{ label: "hold-1" });
-complete(first.output.echo);
+const first = await agent("one", { label: "hold-1" });
+return first.output.echo;
 "#;
     const CANCELLING: &str = "cancelling";
     const CANCELLING_BODY: &str = r#"
-let first = agent("one", #{ label: "cancel-1" });
-complete(first.output.echo);
+const first = await agent("one", { label: "cancel-1" });
+return first.output.echo;
 "#;
     const FLAKY: &str = "flaky";
     const FLAKY_BODY: &str = r#"
-let first = agent("one", #{ label: "flaky-1" });
-complete(first.output.echo);
+const first = await agent("one", { label: "flaky-1" });
+return first.output.echo;
 "#;
     /// Fails as soon as `fail-a` does, while `block-b` still runs.
     const SPLIT: &str = "split";
     const SPLIT_BODY: &str = r#"
-let results = parallel([
-    #{ prompt: "a", label: "fail-a" },
-    #{ prompt: "b", label: "block-b" },
+return await Promise.all([
+    agent("a", { label: "fail-a" }),
+    agent("b", { label: "block-b" }),
 ]);
-complete(results);
 "#;
 
     const EVENTS_CLOSED: &str = "the runtime dropped its event channel mid-run";
@@ -1108,6 +1108,16 @@ complete(results);
         "a run that ended before the feed opened must not settle until it ends again";
     const RESUME_ADVANCES_THE_REVISION: &str =
         "each settle of a resumed run must carry a newer revision";
+    const MISTYPED: &str = "mistyped";
+    const MISTYPED_BODY: &str = r#"
+const count: number = "three";
+await agent("never", { label: "worker-1" });
+return count;
+"#;
+    /// TypeScript's code for a value that does not fit its declared type.
+    const TYPE_ERROR: &str = "TS2322";
+    const TYPE_ERRORS_BLOCK_START: &str =
+        "a script that does not type-check must not record a run or start an agent";
     const DECIDING: &str = "deciding";
     const DECISION_MODEL: &str = "workflow/model";
     const DECISION_SECRET: &str = "workflow-test-secret";
@@ -1116,7 +1126,7 @@ complete(results);
     const DECISION_NOUL: f64 = 0.9;
     const RERANKING: &str = "reranking";
     const RERANKING_BODY: &str = r#"
-complete(rerank("where parse errors are reported", ["parser.rs reports parse errors", #{ path: "lexer.rs", note: "TOKEN=workflow-test-secret" }]));
+return await rerank("where parse errors are reported", ["parser.rs reports parse errors", { path: "lexer.rs", note: "TOKEN=workflow-test-secret" }]);
 "#;
     const RERANK_CANDIDATE_FIELD: &str = "candidate";
     const RERANK_IDS: [&str; 2] = ["c00", "c01"];
@@ -1129,33 +1139,33 @@ complete(rerank("where parse errors are reported", ["parser.rs reports parse err
     const CONTROL_TIMEOUT_ERROR: &str = "workflow control waited for the decision deadline";
     const CAUGHT: &str = "caught";
     const DECIDING_BODY: &str = r#"
-let result = decide(#{ command: "ls", api_key: "workflow-test-secret" }, [#{ type: "predicate", name: "ready", instructions: "Is it ready?" }], #{ model: "workflow/model" });
-agent("one", #{ label: "block-1" });
-complete(result);
+const result = await decide({ command: "ls", api_key: "workflow-test-secret" }, [{ type: "predicate", name: "ready", instructions: "Is it ready?" }], { model: "workflow/model" });
+await agent("one", { label: "block-1" });
+return result;
 "#;
     const DECISION_FAILURE_BODY: &str = r#"
 let result = "not caught";
 try {
-    decide(#{ command: "ls" }, [#{ type: "predicate", name: "ready", instructions: "Is it ready?" }]);
-} catch (error) { result = "caught"; }
-complete(result);
+    await decide({ command: "ls" }, [{ type: "predicate", name: "ready", instructions: "Is it ready?" }]);
+} catch { result = "caught"; }
+return result;
 "#;
     const DECISION_ERROR_BODY: &str = r#"
 let result = "not caught";
 try {
-    decide(#{ command: "ls" }, [#{ type: "predicate", name: "ready", instructions: "Is it ready?" }]);
-} catch (error) { result = error; }
-complete(result);
+    await decide({ command: "ls" }, [{ type: "predicate", name: "ready", instructions: "Is it ready?" }]);
+} catch (error) { result = error.message; }
+return result;
 "#;
     const DECISION_ONLY_BODY: &str = r#"
-complete(decide(#{ command: "ls" }, [#{ type: "predicate", name: "ready", instructions: "Is it ready?" }]));
+return await decide({ command: "ls" }, [{ type: "predicate", name: "ready", instructions: "Is it ready?" }]);
 "#;
     const DECISION_DEADLINE_BODY: &str = r#"
 let result = "not caught";
 try {
-    decide(#{ command: "ls" }, [#{ type: "predicate", name: "ready", instructions: "Is it ready?" }], #{ timeout_ms: 10 });
-} catch (error) { result = "caught"; }
-complete(result);
+    await decide({ command: "ls" }, [{ type: "predicate", name: "ready", instructions: "Is it ready?" }], { timeout_ms: 10 });
+} catch { result = "caught"; }
+return result;
 "#;
 
     struct FakeDecisionEngine {
@@ -1841,7 +1851,7 @@ complete(result);
         fn write(&self, dir: &Path, name: &str, body: &str) -> String {
             fs::create_dir_all(dir).unwrap();
             let source = format!(
-                "let meta = #{{ name: \"{name}\", description: \"{DESCRIPTION}\" }};\n{body}"
+                "export const meta = {{ name: \"{name}\", description: \"{DESCRIPTION}\" }};\n{body}"
             );
             fs::write(dir.join(format!("{name}.{SCRIPT_EXTENSION}")), &source).unwrap();
             source
@@ -1965,6 +1975,20 @@ complete(result);
                     && snapshot.status == status
                 {
                     return *snapshot.clone();
+                }
+            }
+        }
+
+        /// Waits until every run of `run_ids` reached `status`, in whatever order they get there.
+        async fn wait_for_each(&self, run_ids: &[&str], status: RunStatus) {
+            let mut waiting = run_ids.to_vec();
+            while !waiting.is_empty() {
+                let envelope = self.events.recv_async().await.expect(EVENTS_CLOSED);
+                if let AgentEvent::Workflow(event) = &envelope.event
+                    && let WorkflowEvent::Snapshot(snapshot) = event.as_ref()
+                    && snapshot.status == status
+                {
+                    waiting.retain(|run_id| *run_id != snapshot.run_id);
                 }
             }
         }
@@ -2493,6 +2517,91 @@ complete(result);
                     (FIRST_KEY, RosterState::Completed),
                     (SECOND_KEY, RosterState::Completed)
                 ]
+            );
+            runtime.shutdown().await;
+        });
+    }
+
+    /// The run pauses while its second agent is mid-call, and the process goes away. The next
+    /// one resumes it from the stored journal: the first agent replays, and only the one that
+    /// never answered starts again.
+    #[test]
+    fn a_restarted_runtime_resumes_without_running_an_answered_agent_again() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.user_workflow(SLOW, SLOW_BODY);
+            let runtime = fixture.spawn().await;
+            let handle = runtime.handle();
+            let run_id = start(&handle, SLOW, None).await.run_id;
+            assert_eq!(fixture.started().await, "worker-1");
+            assert_eq!(fixture.started().await, "block-2");
+            let paused = run(
+                &handle,
+                WorkflowRequest::Pause {
+                    run_id: run_id.clone(),
+                },
+            )
+            .await;
+            assert_eq!(paused.status, RunStatus::Paused);
+            runtime.shutdown().await;
+
+            let runtime = fixture.spawn().await;
+            let handle = runtime.handle();
+            resume(&handle, &run_id, None).await.unwrap();
+            assert_eq!(fixture.started().await, "block-2");
+            fixture.release.send(()).unwrap();
+            let done = fixture.wait_for(&run_id, RunStatus::Completed).await;
+
+            assert_eq!(done.result, Some(json!(["one", "two"])));
+            assert_eq!(
+                fixture.runner.labels(),
+                ["worker-1", "block-2", "block-2"],
+                "{JOURNAL_REPLAYS}"
+            );
+            let journaled = SessionDatabase::open(&fixture.state_dir)
+                .unwrap()
+                .load_script_calls(&run_id)
+                .unwrap();
+            assert_eq!(
+                journaled
+                    .iter()
+                    .map(|call| (call.call_id, call.settlement.is_some()))
+                    .collect::<Vec<_>>(),
+                [(0, true), (1, true)],
+                "{JOURNAL_REPLAYS}"
+            );
+            runtime.shutdown().await;
+        });
+    }
+
+    #[test]
+    fn a_script_that_does_not_type_check_never_starts() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.user_workflow(MISTYPED, MISTYPED_BODY);
+            let runtime = fixture.spawn().await;
+            let handle = runtime.handle();
+
+            let refused = handle
+                .request(WorkflowRequest::Start(LaunchRequest {
+                    name: MISTYPED.into(),
+                    args: json!({}),
+                    agent_budget: None,
+                }))
+                .await;
+
+            let Err(WorkflowError::Invalid { name, error }) = refused else {
+                panic!("expected a type error, got {refused:?}");
+            };
+            assert_eq!(name, MISTYPED);
+            assert!(error.contains(TYPE_ERROR), "{error}");
+            assert!(
+                runtime.store.load_runs().await.unwrap().is_empty(),
+                "{TYPE_ERRORS_BLOCK_START}"
+            );
+            assert!(
+                fixture.runner.labels().is_empty(),
+                "{TYPE_ERRORS_BLOCK_START}"
             );
             runtime.shutdown().await;
         });
@@ -3117,9 +3226,9 @@ complete(result);
             };
             let ids: Vec<&str> = runs.iter().map(|run| run.run_id.as_str()).collect();
             assert_eq!(ids, [second.run_id.as_str(), first.run_id.as_str()]);
-            for run in [&first, &second] {
-                fixture.wait_for(&run.run_id, RunStatus::Completed).await;
-            }
+            fixture
+                .wait_for_each(&[&first.run_id, &second.run_id], RunStatus::Completed)
+                .await;
             runtime.shutdown().await;
         });
     }

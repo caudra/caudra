@@ -3,12 +3,15 @@
 //! tracks the committed state. Recorded firings also replay from their journals.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use caudra_automation::args::resolve;
 use caudra_automation::engine::{
-    ErrorKind, Firing, FiringEnd, FiringError, FiringLimits, FiringOutcome, run_firing,
+    DEFAULT_POLLS, Discard, ErrorKind, Firing, FiringEnd, FiringError, FiringOutcome, Program,
+    run_firing,
 };
 use caudra_automation::event::{
     Admission, ArmedReason, Audience, AutopilotView, Delivery, ErrorKind as ProviderError, Event,
@@ -20,13 +23,13 @@ use caudra_automation::event::{
 use caudra_automation::host::{
     ActionKind, ActionReply, ActionRequest, AutomationHost, CallSite, Failure, FailureKind,
     GitCompare, GitOperation, GoalSet, HostError, HostResult, HttpResponse, Interruption,
-    PublishReceipt, SendReceipt, SendStatus, WorkflowStarted, request_hash,
+    PublishReceipt, SendReceipt, SendStatus, WorkflowStarted,
 };
 use caudra_automation::limits::{LimitReason, LimitRefusal};
 use caudra_automation::matcher::{TopicMatcher, first_match};
-use caudra_automation::meta::{AutomationMeta, Trigger, parse_meta};
+use caudra_automation::meta::Trigger;
 use caudra_automation::replay::{
-    Answer, DryRun, DryRunReport, JournalEntry, JournalResult, dry_run, dry_run_with_git_compare,
+    Answer, DryRun, DryRunReport, JournalEntry, dry_run, dry_run_with_git_compare, journal_digest,
 };
 use caudra_automation::untrusted::{UNTRUSTED_TAG, Untrusted};
 use caudra_automation::validate::validate;
@@ -34,10 +37,11 @@ use jiff::civil::{Date, date};
 use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
 use test_case::test_case;
+use workcell_js_runtime::Journal;
 
 const EXAMPLES_DIR: &str = "tests/examples";
 const PROJECT_AUTOMATIONS_DIR: &str = "../.caudra/automations";
-const EXAMPLE_EXTENSION: &str = "rhai";
+const EXAMPLE_EXTENSION: &str = "ts";
 const CI_TRIAGE: &str = "ci-triage";
 const CI_WATCH: &str = "ci-watch";
 const FOLLOW_UP: &str = "follow-up";
@@ -91,6 +95,9 @@ const SECONDS_PER_MINUTE: i64 = 60;
 const SHORT_TURN_MINUTES: i64 = 30;
 const LONG_TURN_MINUTES: i64 = 65;
 const LIMITED_UNTIL: i64 = NOW_MS + 3_600_000;
+const SEED: u64 = 7;
+/// How many times its costliest firing each example's compute budget must cover.
+const POLL_HEADROOM: u64 = 10;
 
 const FIRE_ID: &str = "fire-1";
 const SESSION_ID: &str = "session-1";
@@ -124,8 +131,6 @@ const CHAIN_IMPOSSIBLE: &str = "goal-chain stopped: verdict impossible";
 const CHAIN_CLEARED: &str = "goal-chain stopped: verdict cleared";
 const CHAIN_DONE: &str = "goal-chain: all 3 goals are met";
 const GOAL_OWNED: &str = "autopilot owns the active goal";
-const CHAIN_SET_GOAL_LINE: u32 = 27;
-const CHAIN_SET_GOAL_COLUMN: u32 = 17;
 
 const BACKLOG_PROMPT: &str =
     "Continue with the next unchecked item in TODO.md. When none remain, reply with BACKLOG EMPTY.";
@@ -147,8 +152,6 @@ const THIRD_RUN: i64 = 44;
 const CI_FAILURES: &str = "ci.failures";
 const GITHUB_UNAVAILABLE: &str = "GitHub returned 502";
 const HISTORY_UNAVAILABLE: &str = "the history could not record the publication";
-const CI_PUBLISH_LINE: u32 = 21;
-const CI_PUBLISH_COLUMN: u32 = 5;
 
 const HOOK_URL: &str = "https://hooks.example.com/caudra";
 const BLOCKERS_PROMPT: &str =
@@ -161,8 +164,6 @@ const ARMED_BY_HAND: &str = "armed by hand";
 const IDLE_ANNOUNCEMENT: &str = "@builder is idle";
 const HOLDING: &str = "working on swarm-tasks/fix-login";
 const HOLDING_ANNOUNCEMENT: &str = "@builder is working on swarm-tasks/fix-login";
-const BEACON_PUBLISH_LINE: u32 = 12;
-const BEACON_PUBLISH_COLUMN: u32 = 1;
 
 const REVIEW_CHANGES: &str = "review-changes";
 const REVIEW_SCOPE: &str = "commits from the last 24 hours on main";
@@ -213,8 +214,6 @@ const WORKING_STATUS: &str =
     "@builder (Fix the login flow) is working. Goal: The login tests pass.";
 const NOT_STATUS: &str = "not a status question";
 const SCRIPT_SENDER: &str = "a script cannot take a reply";
-const STATUS_REPLY_LINE: u32 = 14;
-const STATUS_REPLY_COLUMN: u32 = 1;
 
 const SWARM_TASKS: &str = "swarm-tasks";
 const SWARM_TASKS_TOPIC: &str = "swarm.tasks";
@@ -241,6 +240,7 @@ const STRANGER: &str = "@intern";
 const AGENT_BUDGET: u32 = 24;
 
 const SYNC_MAIN: &str = "sync-main";
+const PSTACK_SYNC: &str = "pstack-sync";
 const SYNC_HEAD: &str = "1111111111111111111111111111111111111111";
 const SYNC_BASE_HEAD: &str = "2222222222222222222222222222222222222222";
 const SYNC_NEW_HEAD: &str = "3333333333333333333333333333333333333333";
@@ -263,8 +263,14 @@ const SYNC_IDLE_LEAD: &str = "Sync this worktree with main: 1 commits arrived (n
 const SYNC_GUIDE_LEAD: &str = "main gained 1 commits (now 2222222222222222222222222222222222222222). Add the todo `Sync with main` right after your current item, and run it at the next safe point under the sync policy below. Do not stop running work for it.";
 const MS_PER_HOUR: i64 = 3_600_000;
 const MUST_READ: &str = "the example is readable";
+const MUST_CALL: &str = "the example makes the call";
+const SET_GOAL_CALL: &str = "set_goal(";
+const PUBLISH_CALL: &str = "publish(";
+const REPLY_CALL: &str = "reply(";
 const MUST_LIST: &str = "the examples directory is listable";
-const MUST_PARSE: &str = "the example's header parses";
+const MUST_LOCK: &str = "the program cache lock is poisoned";
+const MUST_PARSE: &str = "the example type-checks";
+const COMPUTE_EXCEEDED: &str = "a firing used more than its share of the compute budget";
 const MUST_RESOLVE: &str = "the args resolve";
 const MUST_EXIST: &str = "the local time exists";
 const UNROUTED: &str = "no trigger of the automation routes this event";
@@ -286,7 +292,7 @@ struct ScriptedHost {
 /// One example armed in one session.
 struct Automation {
     source: String,
-    meta: AutomationMeta,
+    program: Program,
     args: Map<String, Value>,
     /// The committed state, as tagged JSON.
     state: Value,
@@ -386,10 +392,10 @@ impl ScriptedHost {
             .iter()
             .filter(|(request, _)| request.kind() == ActionKind::Http)
             .map(|(request, answer)| JournalEntry {
-                request_hash: request_hash(&request.to_journal()),
+                request: journal_digest(request),
                 result: match answer {
-                    Ok(ActionReply::Http(response)) => JournalResult::Response(response.clone()),
-                    Err(HostError::Failure(failure)) => JournalResult::Failure(failure.clone()),
+                    Ok(ActionReply::Http(response)) => Ok(response.clone()),
+                    Err(HostError::Failure(failure)) => Err(failure.clone()),
                     other => panic!("{NOT_HTTP}: {other:?}"),
                 },
             })
@@ -423,14 +429,33 @@ impl Automation {
     }
 
     fn from_source(source: String, args: Value) -> Self {
-        let meta = parse_meta(&source).expect(MUST_PARSE);
-        let args = resolve(&meta.args, &args).expect(MUST_RESOLVE);
+        let program = program(&source);
+        let args = resolve(&program.meta().args, &args).expect(MUST_RESOLVE);
         Self {
             source,
-            meta,
+            program,
             args,
             state: json!({}),
         }
+    }
+
+    /// A firing that failed at the call that starts with `call`, the first in the script.
+    fn failed_at(&self, call: &str, kind: FailureKind, message: &str) -> FiringEnd {
+        let (line, column) = self
+            .source
+            .lines()
+            .zip(1..)
+            .find_map(|(text, line)| {
+                let at = text.find(call)?;
+                Some((line, u32::try_from(text[..at].chars().count()).ok()? + 1))
+            })
+            .expect(MUST_CALL);
+        FiringEnd::Failed(FiringError {
+            kind: ErrorKind::Failure(kind),
+            message: message.to_owned(),
+            line: Some(line),
+            column: Some(column),
+        })
     }
 
     /// Fires an event that a trigger routes here, keeps the state the firing commits, and
@@ -445,42 +470,65 @@ impl Automation {
     }
 
     fn outcome(&self, event: &Event, host: &ScriptedHost) -> FiringOutcome {
-        run_firing(Firing {
-            source: &self.source,
-            meta: &self.meta,
-            event,
-            state: &self.state,
-            args: &self.args,
-            limits: &FiringLimits::default(),
-            host,
-        })
+        let start_unix_ms = u64::try_from(host.now_ms).expect(MUST_EXIST);
+        let outcome = run_firing(
+            Firing {
+                program: &self.program,
+                event,
+                state: &self.state,
+                args: &self.args,
+                host,
+            },
+            Journal::new(self.program.start_record(SEED, start_unix_ms)),
+            Discard,
+        );
+        assert!(
+            outcome.polls * POLL_HEADROOM <= DEFAULT_POLLS,
+            "{COMPUTE_EXCEEDED}: {} polls",
+            outcome.polls
+        );
+        outcome
     }
 
     fn replay(&self, event: &Event, journal: &[JournalEntry]) -> DryRunReport {
-        dry_run(DryRun {
-            source: &self.source,
-            meta: &self.meta,
+        dry_run(self.dry(event, journal))
+    }
+
+    fn dry<'a>(&'a self, event: &'a Event, journal: &'a [JournalEntry]) -> DryRun<'a> {
+        DryRun {
+            program: &self.program,
             event,
             state: &self.state,
             args: &self.args,
-            limits: &FiringLimits::default(),
+            seed: SEED,
             now_ms: NOW_MS,
             journal,
             admission: Ok(()),
-        })
+        }
     }
 
     /// Whether a trigger routes the event here. The scheduler routes schedule events itself.
     fn routes(&self, event: &Event) -> bool {
         match event.detail {
             EventDetail::Schedule { .. } => self
-                .meta
+                .program
+                .meta()
                 .triggers
                 .iter()
                 .any(|trigger| matches!(trigger, Trigger::Schedule(_))),
-            _ => first_match(&self.meta.triggers, &event.detail, &ExactTopics).is_some(),
+            _ => first_match(&self.program.meta().triggers, &event.detail, &ExactTopics).is_some(),
         }
     }
+}
+
+/// Checks each script once per test process: the type check is the slow part.
+fn program(source: &str) -> Program {
+    static CHECKED: LazyLock<Mutex<HashMap<String, Program>>> = LazyLock::new(Mutex::default);
+    let mut checked = CHECKED.lock().expect(MUST_LOCK);
+    checked
+        .entry(source.to_owned())
+        .or_insert_with(|| smol::block_on(Program::check(source)).expect(MUST_PARSE))
+        .clone()
 }
 
 fn examples_dir() -> PathBuf {
@@ -773,15 +821,6 @@ fn released(reason: &str) -> FiringEnd {
     }
 }
 
-fn failed(kind: FailureKind, message: &str, line: u32, column: u32) -> FiringEnd {
-    FiringEnd::Failed(FiringError {
-        kind: ErrorKind::Failure(kind),
-        message: message.to_owned(),
-        line: Some(line),
-        column: Some(column),
-    })
-}
-
 fn goal_set(condition: &str) -> Value {
     json!({
         "kind": "set_goal",
@@ -915,13 +954,39 @@ fn the_examples_are_the_ones_scripted_here() {
 fn every_example_validates_under_its_own_name() {
     let failures = EXAMPLES
         .iter()
-        .filter_map(|name| match validate(&source(name), NOW_MS) {
-            Ok(report) if report.meta.name == *name => None,
-            Ok(report) => Some(format!("{name}: {MISNAMED} {}", report.meta.name)),
-            Err(error) => Some(format!("{name}: {error}")),
-        })
+        .filter_map(
+            |name| match smol::block_on(validate(&source(name), NOW_MS)) {
+                Ok(report) if report.meta.name == *name => None,
+                Ok(report) => Some(format!("{name}: {MISNAMED} {}", report.meta.name)),
+                Err(error) => Some(format!("{name}: {error}")),
+            },
+        )
         .collect::<Vec<_>>();
     assert_eq!(failures, Vec::<String>::new());
+}
+
+/// Prints each example's costliest smoke firing, a measurement `DEFAULT_POLLS` rests on.
+#[test]
+fn every_example_fits_its_compute_budget() {
+    let costs = EXAMPLES
+        .iter()
+        .map(|name| {
+            let report = smol::block_on(validate(&source(name), NOW_MS)).expect(MUST_PARSE);
+            let polls = report
+                .smoke
+                .iter()
+                .map(|smoke| smoke.run.outcome.polls)
+                .max()
+                .unwrap_or_default();
+            (*name, polls)
+        })
+        .collect::<Vec<_>>();
+    println!("{costs:?}");
+    let over = costs
+        .iter()
+        .filter(|(_, polls)| polls * POLL_HEADROOM > DEFAULT_POLLS)
+        .collect::<Vec<_>>();
+    assert!(over.is_empty(), "{COMPUTE_EXCEEDED}: {over:?}");
 }
 
 #[test_case(FOLLOW_UP_TEXT; "reminder")]
@@ -1076,12 +1141,7 @@ fn goal_chain_waits_out_a_goal_autopilot_owns() {
     assert_eq!(
         chain.fire(&armed(ArmedReason::Launch), &refusing),
         (
-            failed(
-                FailureKind::GoalOwnedByAutopilot,
-                GOAL_OWNED,
-                CHAIN_SET_GOAL_LINE,
-                CHAIN_SET_GOAL_COLUMN
-            ),
+            chain.failed_at(SET_GOAL_CALL, FailureKind::GoalOwnedByAutopilot, GOAL_OWNED),
             vec![goal_set(GOAL_A)]
         )
     );
@@ -1185,12 +1245,7 @@ fn ci_watch_publishes_each_failed_run_once() {
     assert_eq!(
         watch.fire(&scheduled(), &unrecorded),
         (
-            failed(
-                FailureKind::Unavailable,
-                HISTORY_UNAVAILABLE,
-                CI_PUBLISH_LINE,
-                CI_PUBLISH_COLUMN
-            ),
+            watch.failed_at(PUBLISH_CALL, FailureKind::Unavailable, HISTORY_UNAVAILABLE),
             failed_run(SECOND_RUN).1
         )
     );
@@ -1486,12 +1541,7 @@ fn status_beacon_publishes_each_status_change_once() {
     assert_eq!(
         beacon.fire(&holding, &unrecorded),
         (
-            failed(
-                FailureKind::Unavailable,
-                HISTORY_UNAVAILABLE,
-                BEACON_PUBLISH_LINE,
-                BEACON_PUBLISH_COLUMN
-            ),
+            beacon.failed_at(PUBLISH_CALL, FailureKind::Unavailable, HISTORY_UNAVAILABLE),
             vec![published(SWARM_STATUS, HOLDING_ANNOUNCEMENT)]
         )
     );
@@ -1541,12 +1591,7 @@ fn status_desk_answers_status_questions_and_releases_the_rest() {
     assert_eq!(
         desk.fire(&received(asked(STATUS_QUESTION)), &sender_left),
         (
-            failed(
-                FailureKind::Unavailable,
-                SENDER_LEFT,
-                STATUS_REPLY_LINE,
-                STATUS_REPLY_COLUMN
-            ),
+            desk.failed_at(REPLY_CALL, FailureKind::Unavailable, SENDER_LEFT),
             vec![replied(IDLE_STATUS)]
         )
     );
@@ -1755,6 +1800,17 @@ fn sync_main() -> Automation {
     Automation::from_source(fs::read_to_string(path).expect(MUST_READ), json!({}))
 }
 
+#[test]
+fn pstack_sync_validates_under_its_own_name() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(PROJECT_AUTOMATIONS_DIR)
+        .join(PSTACK_SYNC)
+        .with_extension(EXAMPLE_EXTENSION);
+    let source = fs::read_to_string(path).expect(MUST_READ);
+    let report = smol::block_on(validate(&source, NOW_MS)).expect(MUST_PARSE);
+    assert_eq!(report.meta.name, PSTACK_SYNC);
+}
+
 fn kinds(requests: &[Value]) -> Vec<&str> {
     requests
         .iter()
@@ -1790,7 +1846,7 @@ fn sync_reply(reply: &str) -> Event {
 #[test]
 fn sync_main_validates_every_trigger_with_a_behind_comparison() {
     let sync = sync_main();
-    let report = validate(&sync.source, NOW_MS).unwrap();
+    let report = smol::block_on(validate(&sync.source, NOW_MS)).unwrap();
     assert_eq!(report.smoke.len(), 3);
     for smoke in report.smoke {
         assert_eq!(smoke.run.outcome.end, FiringEnd::Completed);
@@ -1998,18 +2054,7 @@ fn sync_main_replay_uses_scripted_comparison_without_actions() {
     let sync = sync_main();
     let host = sync_host();
     let event = scheduled();
-    let run = DryRun {
-        source: &sync.source,
-        meta: &sync.meta,
-        event: &event,
-        state: &sync.state,
-        args: &sync.args,
-        limits: &FiringLimits::default(),
-        now_ms: NOW_MS,
-        journal: &[],
-        admission: Ok(()),
-    };
-    let replayed = dry_run_with_git_compare(run, host.comparison.clone());
+    let replayed = dry_run_with_git_compare(sync.dry(&event, &[]), host.comparison.clone());
     assert_eq!(replayed.outcome.end, FiringEnd::Completed);
     assert_eq!(replayed.actions.len(), 1);
     assert_eq!(replayed.actions[0].answer, Answer::Recorded);

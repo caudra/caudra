@@ -306,7 +306,10 @@ mod tests {
         let hit = &hits[0];
         assert_eq!(hit.namespace, NAMESPACE);
         assert_eq!(hit.method, "list_issues");
-        assert_eq!(hit.signature, "list_issues() -> Any");
+        assert_eq!(
+            hit.signature,
+            "list_issues(input?: Record<string, unknown>): Promise<any>"
+        );
         assert_eq!(hit.doc, ISSUES_DESCRIPTION);
     }
 }

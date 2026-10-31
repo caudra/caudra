@@ -1,0 +1,99 @@
+//! What crosses between the guest and the gateway: the synchronous calls the prelude makes, the
+//! host calls it starts, and the values and errors that answer them.
+//!
+//! Only JSON crosses. The guest's `JSON.stringify` already turns `NaN` and `Infinity` into `null`
+//! and drops `undefined` members, and the prelude refuses a `BigInt` or a cycle with a
+//! `TypeError`. Replies follow [`safe_integers`].
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use workcell_js_runtime::{HostCall, Stop, safe_integers};
+
+use super::store::{SharedState, lock};
+use crate::code::names::HELP;
+use crate::code::runner::{ScriptCall, ScriptError, ScriptErrorKind, ScriptHost, ScriptReply};
+
+const NAMESPACES: &str = "namespaces";
+const PRINT: &str = "print";
+const STORE: &str = "store";
+const LOAD: &str = "load";
+const STDERR_STREAMS: &[&str] = &["warn", "error"];
+const MEMBER_SEPARATOR: char = '.';
+const NOT_JSON: &str = "the arguments did not arrive as a JSON list";
+
+/// The synchronous calls the prelude makes, answered `{"ok": …}` or `{"err": "…"}`.
+pub(super) fn sync_host(
+    host: Arc<dyn ScriptHost>,
+    shared: SharedState,
+) -> impl FnMut(&str, &str) -> Result<String, Stop> + Send + 'static {
+    move |name: &str, args: &str| {
+        let args: Vec<Value> = serde_json::from_str(args).map_err(|error| Stop {
+            reason: format!("the prelude sent {name} arguments that are not JSON: {error}"),
+        })?;
+        let text = |index: usize| args.get(index).and_then(Value::as_str);
+        let reply = match (name, text(0)) {
+            (NAMESPACES, _) => Ok(json!(host.namespaces())),
+            (PRINT, Some(stream)) => {
+                let mut shared = lock(&shared);
+                let capture = match STDERR_STREAMS.contains(&stream) {
+                    true => &mut shared.stderr,
+                    false => &mut shared.stdout,
+                };
+                capture.push_line(text(1).unwrap_or_default());
+                Ok(Value::Null)
+            }
+            (STORE, Some(key)) => lock(&shared)
+                .store(key, text(1).map(str::to_owned))
+                .map(|()| Value::Null),
+            (LOAD, Some(key)) => Ok(json!(lock(&shared).load(key))),
+            _ => {
+                return Err(Stop {
+                    reason: format!("the prelude made an unknown synchronous call {name}"),
+                });
+            }
+        };
+        Ok(match reply {
+            Ok(value) => json!({ "ok": value }),
+            Err(message) => json!({ "err": message }),
+        }
+        .to_string())
+    }
+}
+
+/// The gateway call a guest host call stands for: `help`, or `namespace.member`.
+pub(super) fn script_call(
+    host: &dyn ScriptHost,
+    call: &HostCall,
+) -> Result<ScriptCall, ScriptError> {
+    let args: Vec<Value> = serde_json::from_str(&call.args)
+        .map_err(|_| ScriptError::new(ScriptErrorKind::Type, NOT_JSON))?;
+    let (namespace, name) = match call.name.split_once(MEMBER_SEPARATOR) {
+        Some((namespace, member)) => (Some(namespace), member),
+        None => (None, call.name.as_str()),
+    };
+    Ok(host.javascript_call(namespace, name, args))
+}
+
+pub(super) fn is_help(call: &HostCall) -> bool {
+    call.name == HELP
+}
+
+/// How a reply settles the guest's promise: the JSON of a value, or the message of an error led by
+/// the name the prelude gives it.
+pub(super) fn settlement(reply: ScriptReply) -> Result<String, String> {
+    match reply {
+        Ok(value) => Ok(safe_integers(value).to_string()),
+        Err(error) => Err(format!("{}: {}", error_name(error.kind), error.message)),
+    }
+}
+
+fn error_name(kind: ScriptErrorKind) -> &'static str {
+    match kind {
+        ScriptErrorKind::Runtime => "Error",
+        ScriptErrorKind::Permission => "PermissionError",
+        ScriptErrorKind::Type | ScriptErrorKind::Attribute => "TypeError",
+        ScriptErrorKind::Value => "RangeError",
+        ScriptErrorKind::Name => "ReferenceError",
+    }
+}

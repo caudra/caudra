@@ -1,0 +1,22 @@
+name: Cached QuickJS guest
+description: Build the QuickJS wasm guest and fetch the TypeScript compiler that workcell-js-runtime embeds, and export WORKCELL_JS_GUEST_WASM and WORKCELL_TYPESCRIPT_JS_GZ
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: rustup target add wasm32-unknown-unknown
+    - uses: actions/cache/restore@v6.1.0
+      id: cache
+      with:
+        key: js-guest-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/build-js-guest.py', 'workcell/crates/js-guest/**', '.github/actions/js-guest/action.yml') }}
+        path: target/js-guest
+    - shell: bash
+      run: |
+        python3 scripts/build-js-guest.py
+        echo "WORKCELL_JS_GUEST_WASM=$GITHUB_WORKSPACE/target/js-guest/js-guest.wasm" >> "$GITHUB_ENV"
+        echo "WORKCELL_TYPESCRIPT_JS_GZ=$GITHUB_WORKSPACE/target/js-guest/typescript.js.gz" >> "$GITHUB_ENV"
+    - uses: actions/cache/save@v6.1.0
+      if: steps.cache.outputs.cache-hit != 'true'
+      with:
+        key: ${{ steps.cache.outputs.cache-primary-key }}
+        path: target/js-guest

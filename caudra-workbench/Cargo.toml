@@ -9,21 +9,18 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-trait = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-files = { workspace = true }
 caudra-grab = { workspace = true }
 caudra-highlight = { workspace = true }
 caudra-workspace = { workspace = true }
 crossterm = { workspace = true }
-flume = { workspace = true }
 gix = { workspace = true }
 jiff = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }
 smol = { workspace = true }
 tempfile = { workspace = true }
-thiserror = { workspace = true }
 tracing = { workspace = true }
 unicode-width = { workspace = true }
 workspace-hack.workspace = true

@@ -1,14 +1,8 @@
 {
   "schema_version": 1,
   "path_base": "repository_root",
-  "scope": "The 40 previously assigned application/worker missing-text package versions plus seven exact-version macOS objc2 package dependencies and the explicitly recorded sublime-rhai and vscode-tlaplus embedded assets. Excludes quote-use, quote-use-macros, siphasher, monty-typeshed and two-face package entries. Does not select build dependencies or audit other embedded assets. Canonical license terms may be referenced from another collected package directory.",
-  "verification": "46 cached .crate SHA-256 values match root or actual worker Cargo.lock. The worker-root monty-runtime archive matches the exact-version crates.io sparse-index checksum because its own lockfile has no checksum. Cached manifests and .cargo_vcs_info.json match the archives. All 47 original manifests match their reported revision Git blobs byte-for-byte. Upstream ancestor legal files match pinned Git blob hashes. Legal texts are unmodified. Existing texts are referenced when exact sources and contents match. The seven objc2 packages explicitly link canonical MIT terms rather than supply full historical license files; those terms are identified separately, with their original text extraction and reuse recorded. Upstream Apple SDK licensing uncertainty remains unresolved.",
-  "worker_source": {
-    "manifest_pointer": "target/code-worker/source-manifest-path",
-    "package": "monty-runtime",
-    "version": "1.0.0",
-    "lockfile": "Cargo.lock beside the selected worker manifest"
-  },
+  "scope": "The previously assigned application missing-text package versions plus seven exact-version macOS objc2 package dependencies and the explicitly recorded sublime-rhai, vscode-tlaplus, and typescript embedded assets. Excludes siphasher and two-face package entries. Does not select build dependencies or audit other embedded assets. Canonical license terms may be referenced from another collected package directory.",
+  "verification": "Cached .crate SHA-256 values match root Cargo.lock. Cached manifests and .cargo_vcs_info.json match the archives. All original manifests match their reported revision Git blobs byte-for-byte. Upstream ancestor legal files match pinned Git blob hashes. Legal texts are unmodified. Existing texts are referenced when exact sources and contents match. The seven objc2 packages explicitly link canonical MIT terms rather than supply full historical license files; those terms are identified separately, with their original text extraction and reuse recorded. Upstream Apple SDK licensing uncertainty remains unresolved.",
   "embedded_assets": [
     {
       "name": "sublime-rhai",
@@ -61,6 +55,29 @@
         "The grammars and their local modifications remain MIT. Other caudra-highlight files retain their own licenses.",
         "The upstream LICENSE names Andrew Lygin (2019) and the TLA+ Foundation (2020) as copyright holders."
       ]
+    },
+    {
+      "name": "typescript",
+      "repository": "https://github.com/microsoft/TypeScript",
+      "version": "5.9.3",
+      "archive_url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+      "archive_sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3",
+      "revision_evidence": "scripts/build-js-guest.py and flake.nix pin the npm archive by this SHA-256.",
+      "upstream_path": "package/lib/typescript.js",
+      "path": "target/js-guest/typescript.js.gz, embedded by workcell-js-runtime",
+      "declared_license": "Apache-2.0",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/TypeScript.txt"
+      ],
+      "notice_files": [
+        "THIRD_PARTY_LICENSES/TypeScriptThirdPartyNotices.txt"
+      ],
+      "modifications": [
+        "Compressed with gzip. The JavaScript is not changed."
+      ],
+      "notes": [
+        "Both legal files are copied byte-for-byte from the pinned archive, CRLF line endings included."
+      ]
     }
   ],
   "files": [
@@ -83,16 +100,6 @@
       "upstream_path": "LICENSE.md",
       "url": "https://raw.githubusercontent.com/rhaiscript/sublime-rhai/3d973e99bb58df253f1e4b3c56baa776e2718451/LICENSE.md",
       "git_blob_sha1": "0afe08dc8c3814fe04b1bda7820b364c08f2daab"
-    },
-    {
-      "path": "THIRD_PARTY_LICENSES/Monty.txt",
-      "kind": "license",
-      "sha256": "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "85c5d1f6bef038405cfc40a4eed94806e303567e",
-      "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/pydantic/monty/85c5d1f6bef038405cfc40a4eed94806e303567e/LICENSE",
-      "git_blob_sha1": "d30ac52dc1727d9b88cc1ce816a70ca66dc5df31"
     },
     {
       "path": "THIRD_PARTY_LICENSES/TreeSitterQueries.txt",
@@ -315,16 +322,6 @@
       "git_blob_sha1": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98"
     },
     {
-      "path": "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE",
-      "kind": "license",
-      "sha256": "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/astral-sh/ruff/62914c4b9b79a9e5004374a9c482ad2ed69290e1/LICENSE",
-      "git_blob_sha1": "655a0c76fc5539b2f8e63b673741a5fd0e0c5799"
-    },
-    {
       "path": "THIRD_PARTY_LICENSES/dependencies/siphasher-1.0.3/LICENSE-MIT.txt",
       "kind": "license",
       "sha256": "4790c01c0726db5d666ede1ad9b0875ed4789b89c9a38a37c7b214b707b69249",
@@ -335,6 +332,22 @@
       "resolved_url": "https://opensource.org/license/MIT",
       "source_html_sha256": "a3ff15e09daa488ebb53e0da4b49abdb0c475afc938bbe9dac7e36d6f4ca4f4b",
       "transformation": "Original collection extracted the heading and four license paragraphs from official OSI HTML, decoded entities and collapsed paragraph whitespace. The existing file is reused byte-for-byte. The copyright template remains unchanged: the pinned objc2 LICENSE.md does not state a copyright holder or year, and none is inferred."
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/TypeScript.txt",
+      "kind": "license",
+      "sha256": "a7d00bfd54525bc694b6e32f64c7ebcf5e6b7ae3657be5cc12767bce74654a47",
+      "archive_url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+      "archive_sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3",
+      "upstream_path": "package/LICENSE.txt"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/TypeScriptThirdPartyNotices.txt",
+      "kind": "notice",
+      "sha256": "1af3c68039c57e539422da82a4faada506ce6d0ea6f90e0b699d02dbcdb7a90c",
+      "archive_url": "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz",
+      "archive_sha256": "10e108c9cf7d5f2879053dff18515fb405abf2ccef63eaaf017d9c571687a1d3",
+      "upstream_path": "package/ThirdPartyNoticeText.txt"
     }
   ],
   "packages": [
@@ -534,134 +547,6 @@
       "archive_checksum_source": "Applicable lockfile checksum",
       "license_files": [
         "THIRD_PARTY_LICENSES/dependencies/mlua-sys-0.12.0/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "monty",
-      "version": "1.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "2146a40e2752039fd9e0582d141b832b4de4a9cb113a830cd46afbd79798ea89",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty/",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "85c5d1f6bef038405cfc40a4eed94806e303567e"
-        },
-        "path_in_vcs": "crates/monty"
-      },
-      "revision": "85c5d1f6bef038405cfc40a4eed94806e303567e",
-      "path_in_vcs": "crates/monty",
-      "manifest_git_blob_sha1": "c66034a1e5248438acc372dc4a55ad2136285616",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "Cargo.lock",
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "monty-alloc",
-      "version": "1.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "8ec3304f593d027c1157791e11e102d65a4ef0231d93d5f56a48f1cbb99df9b7",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty/",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "85c5d1f6bef038405cfc40a4eed94806e303567e"
-        },
-        "path_in_vcs": "crates/monty-alloc"
-      },
-      "revision": "85c5d1f6bef038405cfc40a4eed94806e303567e",
-      "path_in_vcs": "crates/monty-alloc",
-      "manifest_git_blob_sha1": "c8d3c8761da010324056cdc5f31e2fe9fab52e5b",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "monty-runtime",
-      "version": "1.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "000d04b3bc56ca99aa2c74927fc4abaf90b6baa08ef2e3759e64298a01fe97a0",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty/",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "85c5d1f6bef038405cfc40a4eed94806e303567e"
-        },
-        "path_in_vcs": "crates/monty-runtime"
-      },
-      "revision": "85c5d1f6bef038405cfc40a4eed94806e303567e",
-      "path_in_vcs": "crates/monty-runtime",
-      "manifest_git_blob_sha1": "7411d9b0ede8170f8fe8f177f0963d30490f0287",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Cached crates.io sparse-index mo/nt/monty-runtime record for version 1.0.0",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "notes": [
-        "The worker root package has no source/checksum in its own Cargo.lock. Its .crate SHA-256 was verified against the exact-version crates.io index record instead. The worker source pointer resolves to this cached published package."
-      ]
-    },
-    {
-      "name": "monty-type-checking",
-      "version": "1.0.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "8853a103b69f8fc47b435033b32b80eeec17ee5dd03c5e28067a023e3dccac08",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty/",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "85c5d1f6bef038405cfc40a4eed94806e303567e"
-        },
-        "path_in_vcs": "crates/monty-type-checking"
-      },
-      "revision": "85c5d1f6bef038405cfc40a4eed94806e303567e",
-      "path_in_vcs": "crates/monty-type-checking",
-      "manifest_git_blob_sha1": "a43876768ef5e6199fa0ba7c315c222a2343c859",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
       ],
       "notice_files": [],
       "status": "collected"
@@ -932,285 +817,6 @@
         "The upstream notice states uncertainty about redistribution of Apple SDK-derived bindings and points to the Xcode license. This collection preserves that caveat and does not resolve it or claim distribution clearance.",
         "The package contains src/copying.rs and src/tests/copying.rs, which implement and test NSCopying behavior. They are Rust source, not license notices; a filename-based license scan can falsely identify them as COPYING material."
       ]
-    },
-    {
-      "name": "ruff_db",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "87865e21ccc5da729edbe16bf8fd6bc0d8f97183b23e432dbf1c75f37896a9fc",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_db"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_db",
-      "manifest_git_blob_sha1": "bda41110548344643e8929a8fa19cb9cc0f817ac",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_diagnostics",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "3ad300b25e4bf76831905415a0d9eefa5edd5e3da5ba1bac934cbc368e3d3f47",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_diagnostics"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_diagnostics",
-      "manifest_git_blob_sha1": "d0462a979ddc8e7a6b3764f174d93fa273c40a55",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_index",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "3c9a735ae02d7c9343fd409b199e063de972c773aa596d4fc5468172b4e6f14b",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_index"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_index",
-      "manifest_git_blob_sha1": "9a5dcc611e8b1d5bf53bb028c024e54b933e935b",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_macros",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "86d07871452a1708c4794437880df354b9d44cd92eede9bb7ee4eb265ee9455a",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_macros"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_macros",
-      "manifest_git_blob_sha1": "e9bc68e90050eb083a08a509504e6c396f261239",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_memory_usage",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "12e66c773ebb716329e615febf9571cd61219072602da6da962e089d52e9e039",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_memory_usage"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_memory_usage",
-      "manifest_git_blob_sha1": "75123dcfa067486c590ee52befaeb48364e8a3a8",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_notebook",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "391c4665c6871a4c849ed6750a6a6f9bc0f64bf2af6edffba0fdd7a9a5550e13",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_notebook"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_notebook",
-      "manifest_git_blob_sha1": "7bd0d0d016ff200cdaaf4b11b80cd49b51a14af5",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_python_edits",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "c5331a30a52c6f08a4fcd59cb9195dea1cee93f775736773eefaab2b30aab898",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_edits"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_edits",
-      "manifest_git_blob_sha1": "8f0bc6f024b9a60f0a08a46878196111f4ef5d77",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_python_importer",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "38b17eb806844fcaab982a82777316d34f8f6c50733918e071bd11a5feae0d11",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_importer"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_importer",
-      "manifest_git_blob_sha1": "933cf59156da0ecaf0dd4adbf277195ab877f301",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ruff_ranged_value",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "2f8e255bdee86430eb66b1317d751a1b4cba60a4fe56b15ce3c58b900fb5baec",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_ranged_value"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_ranged_value",
-      "manifest_git_blob_sha1": "b6b62e4c362116bbd1be06aa5d5a3535ebc2b179",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
     },
     {
       "name": "tree-sitter-cpp",
@@ -1743,192 +1349,6 @@
       "archive_checksum_source": "Applicable lockfile checksum",
       "license_files": [
         "THIRD_PARTY_LICENSES/additional/tree-sitter-zig-1.1.2/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ty_combine",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "de677e80db2061cacd5cc3f1d32a122fb7b601ba8904e4c1a714e265453f4183",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ty_combine"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ty_combine",
-      "manifest_git_blob_sha1": "680681a96a350726d7f202e1adf4922d70716fbc",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ty_module_resolver",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "3ea2bef761b110e6ad5b0cc42ae071ba393266bc0d0938dfe5bc2809118059e9",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ty_module_resolver"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ty_module_resolver",
-      "manifest_git_blob_sha1": "dea7c785af263334ac30a5199943a327dde744a0",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ty_python_core",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "ce875d7dcdf819db79618cdf2023a5493a8173cd7395eb1e9470a8ec7575a6c6",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ty_python_core"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ty_python_core",
-      "manifest_git_blob_sha1": "740c2dc951b79c41ae4ff16a8194dec500c1ed30",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ty_python_semantic",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "7adcef02a5cffcc52863ba0f5928ad7451f8e5403082d234bbe1dff91f5d7a89",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ty_python_semantic"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ty_python_semantic",
-      "manifest_git_blob_sha1": "dd83f085cab619b84f7350c1b66a9b5d255e670b",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ty_site_packages",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b1ac21186f9bd5a853e7f5447900081e0e46bf5288f63a35c37cab7b79c237b0",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ty_site_packages"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ty_site_packages",
-      "manifest_git_blob_sha1": "4e185a4ffe373e77be5341ceec9e5e20004c4633",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected"
-    },
-    {
-      "name": "ty_static",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "ed63664107dcb76725bd47f4dcc67fd8aff1a79db5f61b98a5749cb68a65b835",
-      "archive_checksum_verified": true,
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ty_static"
-      },
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ty_static",
-      "manifest_git_blob_sha1": "b1562587db702e3d2f8a3325528f377676d09bcc",
-      "manifest_match": "exact",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "lockfiles": [
-        "monty-runtime-1.0.0/Cargo.lock (worker source selected by target/code-worker/source-manifest-path)"
-      ],
-      "archive_checksum_source": "Applicable lockfile checksum",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
       ],
       "notice_files": [],
       "status": "collected"

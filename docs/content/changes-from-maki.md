@@ -39,7 +39,7 @@ Maki provided the native Rust TUI, Lua plugin system, provider integrations, MCP
 
 ## Decoupled native tools with recoverable output
 
-**What changed:** Caudra moves first-party file, web, shell, index, isolated Python, and execution-environment tools behind Workcell's protocol-neutral typed contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled Monty worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision. Long successful results can be searched or read later with [`tool_output`](/docs/tools/#tool_output).
+**What changed:** Caudra moves first-party file, web, shell, index, and execution-environment tools behind Workcell's protocol-neutral typed contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the JavaScript runtime behind the `code` tool. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision. Long successful results can be searched or read later with [`tool_output`](/docs/tools/#tool_output).
 
 **Why:** Separating execution contracts from the agent and protocol layers keeps validation and cleanup consistent across the TUI, headless mode, and ACP. Workcell can evolve and be tested independently, while the pinned release source remains reproducible. Bounded results control context growth, and retained output keeps omitted evidence available after truncation, compaction, cancellation, and session forks.
 

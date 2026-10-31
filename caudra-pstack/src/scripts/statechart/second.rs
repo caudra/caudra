@@ -462,32 +462,34 @@ mod tests {
     const NO_DOUBLE_CHARGE: &str = "NoDoubleCharge";
     const NO_LOST_EDIT: &str = "NoLostEdit";
     const EDIT_MAP: &str = r#"
-        fn reader_actions() { ["Tap"] }
-        fn state(v) { v.s }
-        fn step(a) { #{ Tap: "you tap Save", Lose: "the save fails", Flash: "the screen flashes", Back: "you go back" }[a] ?? "" }
+        export const readerActions = ["Tap"];
+        export const state = (v) => v.s;
+        export const step = (a) =>
+            ({ Tap: "you tap Save", Lose: "the save fails", Flash: "the screen flashes", Back: "you go back" })[a] ?? "";
     "#;
     const NOTIFY_CFG: &str =
         "SPECIFICATION Spec\nINVARIANT NeverMissed\nINVARIANT NoBannerOnThread\n";
     const NOTIFY_MAP: &str = r#"
-        fn reader_actions() { ["OpenThread", "OpenSettings", "TapBack", "Mute", "Refresh"] }
-        fn state(v) {
+        export const readerActions = ["OpenThread", "OpenSettings", "TapBack", "Mute", "Refresh"];
+        export function state(v) {
             let shown = v.screen;
-            if v.muted { shown += ", muted"; }
-            if v.banner { shown += ", banner"; }
-            if v.badge { shown += ", badge"; }
-            shown
+            if (v.muted) shown += ", muted";
+            if (v.banner) shown += ", banner";
+            if (v.badge) shown += ", badge";
+            return shown;
         }
-        fn step(a) { #{ OpenThread: "you open the thread", OpenSettings: "you open settings", TapBack: "you tap Back", Mute: "you mute alerts", Refresh: "you pull to refresh", Arrive: "a message arrives" }[a] }
-        fn cause() { () }
+        export const step = (a) =>
+            ({ OpenThread: "you open the thread", OpenSettings: "you open settings", TapBack: "you tap Back", Mute: "you mute alerts", Refresh: "you pull to refresh", Arrive: "a message arrives" })[a];
+        export const cause = () => null;
     "#;
     const NOTIFY_MISSED: &str = r"missed' = TRUE /\ UNCHANGED <<banner, badge>>";
     const NOTIFY_BADGE: &str = r"badge' = TRUE /\ UNCHANGED <<banner, missed>>";
     const SAVE_STATE: &str = "${v.note.text}`";
     const SAVE_STATE_WITH_REV: &str = "${v.note.text} r${v.note.rev}`";
     const SAVE_STATE_TESTING_REV: &str =
-        r#"${v.note.text}${if "rev" in v.note { ` r${v.note.rev}` } else { "" }}`"#;
-    const READS_THE_LACKED_REV: &str = "Test.map.rhai: the agreed chart has no note.rev, and the mapping reads v.note.rev on its states. Label states and steps only from what both models have, or test \"rev\" in v.note first.";
-    const GROUP_YOUR_NOTES: &str = "\nfn group(v) { \"Your notes\" }\n";
+        r#"${v.note.text}${"rev" in v.note ? ` r${v.note.rev}` : ""}`"#;
+    const READS_THE_LACKED_REV: &str = "Test.map.mjs: the agreed chart has no note.rev, and the mapping reads v.note.rev on its states. Label states and steps only from what both models have, or test \"rev\" in v.note first.";
+    const GROUP_YOUR_NOTES: &str = "\nexport const group = () => \"Your notes\";\n";
 
     fn vars(value: Json) -> Vars {
         value.as_object().expect("an object").clone()
@@ -658,7 +660,7 @@ NoBannerOnThread == ~(banner /\ screen = "Thread")
     }
 
     fn save_map() -> String {
-        fs::read_to_string(fixture("SaveCode.map.rhai")).expect("the mapping reads")
+        fs::read_to_string(fixture("SaveCode.map.mjs")).expect("the mapping reads")
     }
 
     fn agreed(listed: Option<Listed>) -> (Model, Role) {
@@ -929,7 +931,7 @@ NoBannerOnThread == ~(banner /\ screen = "Thread")
     #[test]
     fn a_grouped_chart_marks_fixed_states_in_their_group_color() {
         let read = |name: &str| fs::read_to_string(fixture(name)).expect("the fixture reads");
-        let map = format!("{}{GROUP_YOUR_NOTES}", read("Sync.map.rhai"));
+        let map = format!("{}{GROUP_YOUR_NOTES}", read("Sync.map.mjs"));
         let spec = Spec::new("Sync", &read("Sync.tla"), &read("Sync.cfg"), &map);
         let fixed =
             explore(&fixture("SyncFixed.tla"), &fixture("Sync.cfg")).expect("the model explores");

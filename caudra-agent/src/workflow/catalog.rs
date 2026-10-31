@@ -15,8 +15,9 @@ use caudra_storage::workflow_trust::{is_workflow_trusted, trust_workflow, workfl
 use caudra_workflow::meta::MAX_SOURCE_BYTES;
 use caudra_workflow::{
     CatalogEntry, DEEP_RESEARCH_NAME, DEEP_RESEARCH_SOURCE, InvalidEntry, REVIEW_CHANGES_NAME,
-    REVIEW_CHANGES_SOURCE, ROOT_CAUSE_NAME, ROOT_CAUSE_SOURCE, SourceKind, WORKFLOW_ABI_VERSION,
-    WORKFLOW_LANGUAGE_VERSION, WorkflowCatalog, WorkflowError, WorkflowMeta, parse_meta,
+    REVIEW_CHANGES_SOURCE, RHAI_EXTENSION, RHAI_REFUSED, ROOT_CAUSE_NAME, ROOT_CAUSE_SOURCE,
+    SCRIPT_EXTENSIONS, SourceKind, WORKFLOW_ABI_VERSION, WORKFLOW_LANGUAGE_VERSION,
+    WorkflowCatalog, WorkflowError, WorkflowMeta, is_script_file_of, parse_meta,
 };
 use tracing::{debug, warn};
 
@@ -24,7 +25,7 @@ use crate::remote_project_context::{RemoteAssetIdentity, RemoteProjectContext};
 
 const PROJECT_DIR: &str = ".caudra";
 pub(crate) const WORKFLOWS_SUBDIR: &str = "workflows";
-const SCRIPT_EXTENSION: &str = "rhai";
+const BUILTIN_EXTENSION: &str = "ts";
 const BUILTINS: [(&str, &str); 3] = [
     (DEEP_RESEARCH_NAME, DEEP_RESEARCH_SOURCE),
     (REVIEW_CHANGES_NAME, REVIEW_CHANGES_SOURCE),
@@ -343,7 +344,7 @@ fn reject(invalid: &mut Vec<InvalidEntry>, candidate: ResolvedWorkflow, error: S
 }
 
 fn builtin_path(name: &str) -> PathBuf {
-    Path::new(BUILTIN_PATH_PREFIX).join(format!("{name}.{SCRIPT_EXTENSION}"))
+    Path::new(BUILTIN_PATH_PREFIX).join(format!("{name}.{BUILTIN_EXTENSION}"))
 }
 
 fn builtin_candidates(invalid: &mut Vec<InvalidEntry>) -> Vec<ResolvedWorkflow> {
@@ -392,7 +393,14 @@ fn scan_directory(
     trusted: impl Fn(&Path, &str) -> bool,
 ) -> Vec<ResolvedWorkflow> {
     let paths = match script_paths(dir) {
-        Ok(paths) => paths,
+        Ok((paths, rhai)) => {
+            invalid.extend(rhai.into_iter().map(|path| InvalidEntry {
+                path: path.display().to_string(),
+                source_kind: scope,
+                error: RHAI_REFUSED.to_owned(),
+            }));
+            paths
+        }
         Err(error) => {
             invalid.push(InvalidEntry {
                 path: dir.display().to_string(),
@@ -426,13 +434,13 @@ fn scan_directory(
         .collect()
 }
 
-/// The `.rhai` files directly inside `dir`, sorted by name. A missing
-/// directory is an empty scope; anything else that is not a real directory
-/// is an error.
-fn script_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
+/// The `.ts` and `.js` files directly inside `dir`, then its `.rhai` files,
+/// each sorted by name. A missing directory is an empty scope; anything else
+/// that is not a real directory is an error.
+fn script_paths(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
     let metadata = match fs::symlink_metadata(dir) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(error) => return Err(error.to_string()),
     };
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -444,15 +452,22 @@ fn script_paths(dir: &Path) -> Result<Vec<PathBuf>, String> {
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<io::Result<Vec<_>>>()
         })
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    paths.sort();
+    let has_extension = |path: &Path, wanted: &str| {
+        path.extension()
+            .is_some_and(|extension| extension == wanted)
+    };
+    let (scripts, rhai) = paths
         .into_iter()
         .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == SCRIPT_EXTENSION)
+            has_extension(path, RHAI_EXTENSION)
+                || SCRIPT_EXTENSIONS
+                    .iter()
+                    .any(|extension| has_extension(path, extension))
         })
-        .collect();
-    paths.sort();
-    Ok(paths)
+        .partition(|path| !has_extension(path, RHAI_EXTENSION));
+    Ok((scripts, rhai))
 }
 
 /// Reads the file once; the same buffer is hashed, parsed, and kept as the
@@ -463,13 +478,13 @@ fn load_script(path: &Path) -> Result<(WorkflowMeta, String, String), String> {
     let source = String::from_utf8(bytes).map_err(|_| NOT_UTF8.to_owned())?;
     let digest = digest_of(&source);
     let meta = parse_meta(&source).map_err(|error| error.to_string())?;
-    let expected = format!("{}.{SCRIPT_EXTENSION}", meta.name);
     if path
         .file_name()
-        .is_none_or(|name| name != expected.as_str())
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| !is_script_file_of(&meta.name, name))
     {
         return Err(format!(
-            "file name must be {expected:?} to match meta.name {:?}",
+            "file name must be \"{0}.ts\" or \"{0}.js\" to match meta.name",
             meta.name
         ));
     }
@@ -557,11 +572,11 @@ mod tests {
     }
 
     fn script(name: &str) -> String {
-        format!("let meta = #{{ name: \"{name}\", description: \"{DESCRIPTION}\" }};\n")
+        format!("export const meta = {{ name: \"{name}\", description: \"{DESCRIPTION}\" }};\n")
     }
 
     fn file_name(name: &str) -> String {
-        format!("{name}.{SCRIPT_EXTENSION}")
+        format!("{name}.{BUILTIN_EXTENSION}")
     }
 
     fn builtin_names() -> Vec<&'static str> {
@@ -683,7 +698,7 @@ mod tests {
     #[test]
     fn a_symlinked_script_is_invalid() {
         let fixture = Fixture::new();
-        let target = fixture.write(&fixture.config, "elsewhere.rhai", script(REVIEW).as_bytes());
+        let target = fixture.write(&fixture.config, "elsewhere.ts", script(REVIEW).as_bytes());
         let dir = fixture.project_workflows();
         fs::create_dir_all(&dir).unwrap();
         let link = dir.join(file_name(REVIEW));
@@ -698,10 +713,12 @@ mod tests {
         assert!(catalog.invalid[0].error.contains("symbolic link"));
     }
 
-    #[test_case("other.rhai", script(REVIEW).into_bytes(), "meta.name"; "filename_mismatch")]
-    #[test_case("review.rhai", b"let meta = #{ name: \"review\" }".to_vec(), "description"; "missing_description")]
-    #[test_case("review.rhai", b"let x = 1;".to_vec(), "first statement"; "meta_not_first")]
-    #[test_case("review.rhai", vec![0xff, 0xfe], NOT_UTF8; "invalid_utf8")]
+    #[test_case("other.ts", script(REVIEW).into_bytes(), "meta.name"; "filename_mismatch")]
+    #[test_case("review.ts", b"export const meta = { name: \"review\" };".to_vec(), "description"; "missing_description")]
+    #[test_case("review.ts", b"const x = 1;".to_vec(), "first statement"; "meta_not_first")]
+    #[test_case("review.ts", vec![0xff, 0xfe], NOT_UTF8; "invalid_utf8")]
+    #[test_case("review.rhai", script(REVIEW).into_bytes(), RHAI_REFUSED; "rhai_refused")]
+    #[test_case("review.rhai", vec![0xff, 0xfe], RHAI_REFUSED; "rhai_refused_unread")]
     fn broken_scripts_are_invalid(file: &str, content: Vec<u8>, expected: &str) {
         let fixture = Fixture::new();
         let path = fixture.write(&fixture.user_workflows(), file, &content);
@@ -735,9 +752,9 @@ mod tests {
 
         catalog.admit(
             SourceKind::Project,
-            vec![candidate("review.rhai"), candidate("Review.rhai")],
+            vec![candidate("review.ts"), candidate("review.js")],
         );
-        catalog.admit(SourceKind::User, vec![candidate("review.rhai")]);
+        catalog.admit(SourceKind::User, vec![candidate("review.ts")]);
 
         let listed = catalog.to_catalog();
         assert_eq!(names(&listed), builtin_names());
@@ -767,7 +784,7 @@ mod tests {
         );
         fixture.write(
             &fixture.user_workflows(),
-            &file_name("audit"),
+            "audit.js",
             script("audit").as_bytes(),
         );
 
@@ -847,7 +864,7 @@ mod tests {
     #[test]
     fn a_symlinked_workflow_directory_is_invalid() {
         let fixture = Fixture::new();
-        fixture.write(&fixture.config, "real.rhai", script(REVIEW).as_bytes());
+        fixture.write(&fixture.config, "real.ts", script(REVIEW).as_bytes());
         fs::create_dir_all(fixture.project.join(PROJECT_DIR)).unwrap();
         let dir = fixture.project_workflows();
         std::os::unix::fs::symlink(&fixture.config, &dir).unwrap();

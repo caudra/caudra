@@ -1430,7 +1430,7 @@ mod tests {
             definition(TASK_TOOL_NAME, "Profiles: builtin and review"),
             definition(MEMORY_TOOL_NAME, "Read memory on demand"),
             definition(SKILL_TOOL_NAME, "Skills: deploy"),
-            definition(CODE_TOOL_NAME, "Run Python that calls MCP servers")
+            definition(CODE_TOOL_NAME, "Run JavaScript that calls MCP servers")
         ]);
         let inventory = ContextInventory {
             memory: ContextMemoryInventory {

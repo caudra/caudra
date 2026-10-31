@@ -455,7 +455,7 @@ mod tests {
     }
 
     fn registered(root: &TempDir) -> (WorkcellHost, ToolRegistry) {
-        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let host = WorkcellHost::new(root.path()).unwrap();
         let registry = ToolRegistry::new();
         host.register(&registry).unwrap();
         (host, registry)

@@ -18,6 +18,7 @@ use crate::markdown::TRUNCATION_PREFIX;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
+use caudra_agent::code::CODE_LANGUAGE;
 use caudra_agent::code::output::{CodeCallStatus, CodeOutput};
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::tools::native::plan;
@@ -15383,7 +15384,7 @@ fn mcp_code_progress_appends_calls_and_keeps_settled_ones() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.tool_start(ToolStartEvent {
         input: Some(ToolInput::Code {
-            language: "python".into(),
+            language: CODE_LANGUAGE.into(),
             code: SNIPPET.into(),
         }),
         ..start(TOOL_ID, CODE_TOOL_NAME)
@@ -15529,14 +15530,14 @@ fn a_recognised_code_call_opens_whole_and_folds_on_a_click() {
     assert!(shows_data(&panel), "{OWN_CARD_MODE_KEEPS_MSG}");
 }
 
-const DUMP_FOLDED_MSG: &str = "a printed dict rests as its tree's root row";
+const DUMP_FOLDED_MSG: &str = "a printed object rests as its tree's root row";
 const DUMP_OPENS_MSG: &str = "a click on the root row opens the tree whole, and the next folds it";
 
-/// A printed dict rests as its tree's root row, which a click opens whole and the next folds, in
+/// A printed object rests as its tree's root row, which a click opens whole and the next folds, in
 /// every view that draws the card.
 #[test_case(ViewMode::Expanded ; "expanded")]
 #[test_case(ViewMode::Auto ; "auto")]
-fn a_printed_dict_opens_whole_on_a_click(view: ViewMode) {
+fn a_printed_object_opens_whole_on_a_click(view: ViewMode) {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.set_view(view);
     panel.tool_start(start(TOOL_ID, CODE_TOOL_NAME));
@@ -15748,7 +15749,7 @@ fn copying_a_rerank_card_copies_its_answer(raw: bool) {
 fn a_code_card_windows_its_output_on_its_tail() {
     const CODE_WINDOW_MSG: &str = "a code card draws its output in the scroll window";
     const OUTPUT_LINES: usize = 40;
-    const SNIPPET: &str = "for i in range(40): print(i)";
+    const SNIPPET: &str = "for (let i = 0; i < 40; i++) console.log(i);";
     const HIDDEN_ABOVE: &str = " above";
     let line = |index: usize| format!("computed row {index}");
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());

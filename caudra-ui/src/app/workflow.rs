@@ -1845,7 +1845,7 @@ mod tests {
                 error: None,
                 repeats: 1,
                 attempts: 0,
-                operations: 0,
+                polls: 0,
                 state_outcome: None,
                 queued_at: 0,
                 deferred_until: None,
@@ -2329,7 +2329,7 @@ mod tests {
             result: Err(WorkflowError::TrustRequired {
                 name: "review".into(),
                 digest: "abc".into(),
-                path: "/project/.caudra/workflows/review.rhai".into(),
+                path: "/project/.caudra/workflows/review.ts".into(),
             }),
         });
 

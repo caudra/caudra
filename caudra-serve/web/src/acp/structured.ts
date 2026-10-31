@@ -102,9 +102,8 @@ const codeOutput = z.strictObject({
     z.strictObject({ status: z.literal("unavailable"), message: z.string() }),
     z.strictObject({ status: z.literal("timed_out"), after_secs: count }),
   ]),
-  state_note: z.string().optional(), repairs: strings.optional(), lessons: strings.optional(),
-  repaired_lines: z.array(z.strictObject({ line: count, text: z.string() })).optional(),
-  ran_as: z.string().optional(), printed_repeats: z.array(count).optional(), result_repeats: count.optional(), duration_ms: count.optional(),
+  state_note: z.string().optional(), printed_repeats: z.array(count).optional(), result_repeats: count.optional(),
+  duration_ms: count.optional(),
 })
 export const taskCardSchema = z.strictObject({
   kind: z.string(), owner: json, shell: json.optional(), task_id: z.string(), invocation_id: z.string(),

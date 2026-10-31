@@ -11,7 +11,7 @@
 !caudra-*/**
 !workcell/**
 !vendor/**
-!scripts/build-code-worker.py
+!scripts/build-js-guest.py
 !scripts/build-attribution.py
 !scripts/attribution-policy.json
 !docs/**

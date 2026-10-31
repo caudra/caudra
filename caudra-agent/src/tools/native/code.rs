@@ -1,4 +1,4 @@
-//! `code`: one fixed tool that runs Python in an isolated interpreter. Whatever it reaches beyond
+//! `code`: one fixed tool that runs JavaScript or TypeScript in an isolated runtime. Whatever it reaches beyond
 //! the language, MCP servers among it, reaches the model as reminders, so connecting,
 //! reconnecting or reconfiguring a server never changes the request's tool array.
 
@@ -9,27 +9,29 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::code::module::ModuleDoc;
-use crate::code::{MODULE_DOCS, gateway};
+use crate::code::{CODE_LANGUAGE, MODULE_DOCS, gateway};
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolEffect, ToolExecResult,
     ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolAudience, ToolContext};
+use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolContext};
 use crate::types::{ToolInput, ToolOutput};
 
-const SNIPPETS: &str = "Run Python in an isolated interpreter: compute, reshape data, and reach what the session connects it to.
+const SNIPPETS: &str = "Run JavaScript or TypeScript in an isolated runtime: compute, reshape data, and reach what the session connects it to.
 
-- A snippet is module code, not a function body: its last expression is the result, returned with anything printed. Do not use `return` at top level. Top-level `await` works. Filter and summarise in the snippet, and return only what you need.
-- Variables persist between runs; `reset: true` starts empty.";
-const MODULES: &str = "- Modules are namespaces of calls that reach beyond the interpreter; `await` each call unless its help says otherwise:";
-const CALLS: &str = "- Calls take Python arguments, positional or keyword: `r = await history.search(\"flaky test\", scope=\"all\")`. Never write JavaScript: no `const` or `let`, and no single object such as `history.search({query: ...})`.";
-const HELP: &str = "- `help()` lists the modules and what this session can reach now; `help(\"history\")` shows a module's calls, `help(\"history.search\")` one call's full reference, `help(\"github\")` an MCP server's tools. A call a module line says to read `help(...)` for first raises with its reference instead of running until this agent has read it; then call it again.";
+- A snippet is the body of an async function: `return` gives the result, `console.log` prints, and `await` works anywhere. Filter and summarise in the snippet, and return only what you need.
+- Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.
+- Variables last for one run. `store(key, value)` keeps a JSON value for later runs and `load(key)` reads it back. `reset: true` clears them.";
+const MODULES: &str =
+    "- Modules are namespaces of async calls that reach beyond the runtime. `await` each call:";
+const CALLS: &str = "- A call takes its positional arguments, then one options object: `const page = await history.search(\"flaky test\", { scope: \"all\" })`. A call starts when it is made, so `await Promise.all([a(), b()])` runs calls together.";
+const HELP: &str = "- `await help()` lists the modules and what this session can reach now. `help(\"history\")` shows a module's calls, `help(\"history.search\")` one call's full reference, `help(\"github\")` an MCP server's tools. A call a module line says to read `help(...)` for first throws its reference instead of running, until this agent has read it. Then call it again.";
 const READ_FIRST_LEAD: &str = " Before the first ";
 const READ_FIRST_JOIN: &str = " or ";
 const READ_FIRST_HELP: &str = ", read ";
-const FAILURES: &str = "- A failed call raises `RuntimeError` and a refused one `PermissionError`; catch them to carry on. Calls that ran before a failure keep their effects.";
-const SANDBOX: &str = "- The interpreter runs a Python subset: no filesystem, network, subprocesses, class inheritance or third-party packages. Its modules are `asyncio`, `base64`, `binascii`, `bisect`, `collections`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `functools`, `hashlib`, `itertools`, `json`, `math`, `os`, `pathlib`, `posixpath`, `random`, `re`, `sys`, `time`, `tomllib`, `typing` and `unicodedata`. `os.path` supports POSIX path manipulation, not host access. Clocks read the host clock in UTC, and `time.sleep` or `await asyncio.sleep` wait for real within `timeoutSec`; prefer `asyncio.sleep` beside gathered calls, and seed `random` explicitly. `match`, list slice assignment, set subset ordering, dataclass fields/factories and `__post_init__`, arithmetic/subscript/call dunders, and `re.split` capture groups work. Type checking can reject `map`, `filter`, `getattr`, `setattr`, `hasattr` and `format`; use comprehensions and f-strings.";
+const FAILURES: &str = "- A failed call throws an `Error` and a refused one a `PermissionError`. Catch them to carry on. Calls that ran before a failure keep their effects.";
+const SANDBOX: &str = "- The runtime has the ES2022 built-ins and nothing from Node or the browser: no filesystem, network, timers or sleep. The snippet is type-checked first, and one that fails the check never runs.";
 /// The description in reading order: each module's one-line summary, then how to load the rest.
 /// Nothing here depends on what the session connects, so the tool array stays cache-stable.
 pub static DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
@@ -68,22 +70,21 @@ pub fn permission_contract() -> &'static str {
     &PERMISSION_CONTRACT
 }
 
-const CODE_FIELD: &str = "code";
+pub(crate) const CODE_FIELD: &str = "code";
 const RESET_FIELD: &str = "reset";
 const TIMEOUT_FIELD: &str = "timeoutSec";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 3600;
-const PYTHON_LANGUAGE: &str = "python";
 const ONE_LINE: &str = "1 line";
 const LINES: &str = "lines";
 
 static CODE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Python to run, not JavaScript. Top-level `await` works",
+    description: "JavaScript or TypeScript to run as the body of an async function. `return` gives the result",
 };
 static RESET_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Bool,
-    description: "Drop the variables earlier runs kept before running",
+    description: "Clear the values `store()` kept before running",
 };
 static TIMEOUT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::Integer,
@@ -113,11 +114,6 @@ impl Tool for CodeTool {
 
     fn schema(&self) -> Value {
         to_json_schema(&SCHEMA)
-    }
-
-    /// No interpreter audience: a snippet already running in the code worker cannot start another.
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
@@ -173,7 +169,7 @@ impl ToolInvocation for CodeRun {
 
     fn start_input(&self) -> Option<ToolInput> {
         Some(ToolInput::Code {
-            language: PYTHON_LANGUAGE.to_owned(),
+            language: CODE_LANGUAGE.to_owned(),
             code: self.code.clone(),
         })
     }
@@ -205,7 +201,7 @@ mod tests {
 
     use super::*;
 
-    const SNIPPET: &str = "1";
+    const SNIPPET: &str = "return 1";
     /// What the always-loaded description may cost; the rest of every module loads with `help()`.
     const DESCRIPTION_TOKENS: usize = 1_000;
     const SUMMARY_CHARS: usize = 260;
@@ -234,7 +230,7 @@ mod tests {
             );
             for member in doc.members {
                 assert!(
-                    member.signature.starts_with(&format!("{}(", member.name))
+                    member.signature().starts_with(&format!("{}(", member.name))
                         && !member.page.is_empty(),
                     "{}.{}",
                     doc.namespace,

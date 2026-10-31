@@ -8968,7 +8968,7 @@ mod tests {
     )]
     #[test_case(
         "python_execution", serde_json::json!({ "timeoutSec": 5 }), None
-        ; "so does the code worker"
+        ; "so does a stored python_execution call"
     )]
     #[test_case(
         "webfetch", serde_json::json!({ "timeout": 30 }), Some(" [timeout=30s]")
@@ -9056,11 +9056,11 @@ mod tests {
     )]
     #[test_case(
         PYTHON_EXECUTION_TOOL_NAME, Some(serde_json::json!({ "code": DEADLINE_CODE })), Some("(5s timeout)")
-        ; "the code worker names its own default"
+        ; "a stored python_execution call names its own default"
     )]
     #[test_case(
         PYTHON_EXECUTION_TOOL_NAME, Some(serde_json::json!({ "code": DEADLINE_CODE, "timeoutSec": 0 })), None
-        ; "zero is not a deadline the code worker would take"
+        ; "zero is not a deadline python_execution would take"
     )]
     fn a_command_card_names_the_deadline_it_will_run_under(
         tool: &str,

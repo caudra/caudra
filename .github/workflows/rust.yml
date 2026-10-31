@@ -18,7 +18,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  WORKCELL_REQUIRE_CODE_WORKER: "1"
   CAUDRA_ENABLE_UPDATE_CHECK: "0"
 
 jobs:
@@ -62,12 +61,12 @@ jobs:
               - "src/**"
               - "caudra-*/**"
               - "workcell/**"
-              - "scripts/build-code-worker.py"
+              - "scripts/build-js-guest.py"
+              - "scripts/test-build-js-guest.py"
               - "scripts/web-ui-stamp.py"
               - "scripts/test-web-ui-stamp.py"
               - "scripts/web-ui-notices.py"
               - ".gitattributes"
-              - "scripts/test-build-code-worker.py"
               - "scripts/ci-runners.py"
               - "scripts/test-ci-runners.py"
               - "scripts/test-install.py"
@@ -81,7 +80,7 @@ jobs:
               - "scripts/test-make.py"
               - ".config/nextest.toml"
               - ".github/workflows/rust.yml"
-              - ".github/actions/code-worker/**"
+              - ".github/actions/js-guest/**"
               - ".github/actions/compiler-cache/**"
               - ".github/actions/web-ui/**"
               - "scripts/cargo-cache.mk"
@@ -161,8 +160,6 @@ jobs:
     needs: [changes, web-assets]
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64 }}
-    env:
-      WORKCELL_BUNDLED_MONTY_WORKER: ${{ github.workspace }}/target/code-worker/bin/monty
     steps:
       - uses: actions/checkout@v7
         with:
@@ -174,9 +171,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: ./.github/actions/code-worker
+      - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
-      - run: make code-worker
+      - run: python3 scripts/build-js-guest.py --lint
       - run: cargo clippy --locked --all --tests -- -D warnings
       - run: cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings
 
@@ -185,8 +182,6 @@ jobs:
     needs: [changes, web-assets]
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64_heavy }}
-    env:
-      WORKCELL_BUNDLED_MONTY_WORKER: ${{ github.workspace }}/target/code-worker/bin/monty
     steps:
       - uses: actions/checkout@v7
         with:
@@ -199,12 +194,12 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
-      - uses: ./.github/actions/code-worker
       - uses: ./.github/actions/web-ui
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: python3 scripts/test-build-code-worker.py
+      - uses: ./.github/actions/js-guest
+      - run: python3 scripts/test-build-js-guest.py
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
       - run: make test ARGS=--locked
       # Lives here to reuse the warm target dir instead of building the graph twice.
@@ -232,8 +227,6 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).linux_x64 }}
-    env:
-      WORKCELL_BUNDLED_MONTY_WORKER: ${{ github.workspace }}/target/code-worker/bin/monty
     steps:
       - uses: actions/checkout@v7
         with:
@@ -246,10 +239,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
-      - uses: ./.github/actions/code-worker
-      - run: python3 scripts/build-code-worker.py
+      - uses: ./.github/actions/js-guest
       - run: make -C workcell check-native test-optional-features
-      - run: cargo test --locked -p workcell-mcp-code --no-default-features --features mcp,bundled-worker --test execution
+      - run: cargo test --locked -p workcell-mcp-code --no-default-features --features mcp --test execution
       - run: cargo test --locked --doc --package 'workcell*'
 
   build:
@@ -269,7 +261,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/compiler-cache
-      - uses: ./.github/actions/code-worker
+      - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
       - run: make check build workcell-build ARGS=--locked
 
@@ -304,7 +296,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: ./.github/actions/code-worker
+      - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
       - run: make check ARGS=--locked
       - name: Workcell macOS native filesystem checks
@@ -314,14 +306,10 @@ jobs:
           cargo test --locked -p workcell-mcp-files --lib staged_files_keep_exact_permission_bits
           cargo test --locked -p workcell-mcp-files --lib metadata_descriptors_refuse_unsupported_platforms
       - run: cargo test --locked -p caudra-agent directory_ancestry_respects_sticky_permissions
-        env:
-          WORKCELL_BUNDLED_MONTY_WORKER: ${{ github.workspace }}/target/code-worker/bin/monty
       - name: Check sandbox platform guards
         run: |
           cargo clippy --locked -p caudra-sandbox --tests -- -D warnings
           cargo test --locked -p caudra-sandbox local_admin::image
-        env:
-          WORKCELL_BUNDLED_MONTY_WORKER: ${{ github.workspace }}/target/code-worker/bin/monty
       - run: make build ARGS=--locked
 
   windows:
@@ -329,8 +317,6 @@ jobs:
     needs: [changes, web-assets]
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ fromJSON(needs.changes.outputs.runners).windows_x64 }}
-    env:
-      WORKCELL_BUNDLED_MONTY_WORKER: ${{ github.workspace }}/target/code-worker/bin/monty.exe
     defaults:
       run:
         shell: bash
@@ -353,9 +339,8 @@ jobs:
           "$env:ProgramFiles\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - run: make --version && bash --version
       - run: python3 scripts/test-make.py
-      - uses: ./.github/actions/code-worker
+      - uses: ./.github/actions/js-guest
       - uses: ./.github/actions/web-ui
-      - run: make code-worker
       - run: cargo clippy --locked --all --tests -- -D warnings
       - run: cargo clippy --locked --all --tests --features caudra-serve/web-ui -- -D warnings
       - run: make build ARGS=--locked

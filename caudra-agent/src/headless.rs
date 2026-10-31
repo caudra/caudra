@@ -92,6 +92,7 @@ use crate::background::{
 };
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::code::CodeSession;
+use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::commits;
 use crate::learning::runner::Spend as LearnerSpend;
 use crate::learning::{Learner, LearnerDeps};
@@ -2795,11 +2796,12 @@ struct HeldResume {
     resume: bool,
 }
 
-/// What restarts the tasks the main chat started.
+/// What restarts the tasks the main chat started, and the `code` runs its open calls left running.
 struct TaskRestarter {
     background: BackgroundTasks,
     host: WorkflowHostContext,
     events: EventSender,
+    state_dir: StateDir,
 }
 
 impl TaskRestarter {
@@ -2834,6 +2836,36 @@ impl TaskRestarter {
         })
         .detach();
     }
+
+    /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
+    /// chat as a report.
+    fn resume_code(&self, code_resume: CodeResume) {
+        let (host, events, state_dir, session) = (
+            self.host.clone(),
+            self.events.clone(),
+            self.state_dir.clone(),
+            self.background.session_id(),
+        );
+        smol::spawn(async move {
+            match host
+                .tool_context(CancelToken::none(), events, &code_resume.call_id)
+                .await
+            {
+                Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
+                Err(error) => {
+                    warn!(run_id = %code_resume.run_id, %error, "interrupted code run did not resume");
+                    interrupted_code::abandon(state_dir, vec![code_resume.run_id]).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn abandon_code(&self, run_ids: Vec<String>) {
+        if !run_ids.is_empty() {
+            smol::spawn(interrupted_code::abandon(self.state_dir.clone(), run_ids)).detach();
+        }
+    }
 }
 
 /// What a session reopened with interrupted work does as it starts. Under
@@ -2850,7 +2882,19 @@ fn start_interrupted(
         now_epoch(),
         false,
     );
-    let restarter = restarter.filter(|_| choice == ResumeInterrupted::Auto);
+    let auto = choice == ResumeInterrupted::Auto;
+    if let Some(restarter) = &restarter {
+        let (resumes, mut abandoned) =
+            interrupted_code::plan(&interruption.work, &interruption.dangling);
+        match auto {
+            true => resumes
+                .into_iter()
+                .for_each(|code_resume| restarter.resume_code(code_resume)),
+            false => abandoned.extend(resumes.into_iter().map(|code_resume| code_resume.run_id)),
+        }
+        restarter.abandon_code(abandoned);
+    }
+    let restarter = restarter.filter(|_| auto);
     info!(
         main = ?interruption.main,
         cause = ?interruption.cause,
@@ -4007,10 +4051,11 @@ async fn spawn_prepared_session(
     } else {
         None
     };
-    let restored = background
+    let mut restored = background
         .as_ref()
         .map(BackgroundTasks::take_restored)
         .unwrap_or_default();
+    let code_reports = std::mem::take(&mut restored.code_reports);
     let dangling = restart::close_interrupted_items(&mut items, &restored);
     let mut history = History::restored(items)
         .map_err(|error| InteractiveStartError(format!("Failed to restore history: {error}")))?
@@ -4381,6 +4426,14 @@ async fn spawn_prepared_session(
         workflow: workflow.clone(),
         ..base
     };
+    if !code_reports.is_empty() {
+        smol::spawn(interrupted_code::redeliver(
+            state_dir.clone(),
+            session_id,
+            code_reports,
+        ))
+        .detach();
+    }
     let (mut held_resume, interrupted) = match interruption {
         Some(interruption) => {
             let restarter = background.as_ref().map(|background| TaskRestarter {
@@ -4397,6 +4450,7 @@ async fn spawn_prepared_session(
                     Arc::clone(&base.subagent_cancels),
                 ),
                 events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
+                state_dir: state_dir.clone(),
             });
             let (held, notice) = start_interrupted(&interruption, &params.config, restarter);
             (held, HeldNotice::new(notice))
@@ -7548,12 +7602,13 @@ mod tests {
 
     const WORKFLOW_NAME: &str = "echo";
     const WORKFLOW_SOURCE: &str = r#"
-let meta = #{ name: "echo", description: "A test workflow" };
-let first = agent("hello", #{ label: "worker" });
-complete(#{ report: first.output });
+export const meta = { name: "echo", description: "A test workflow" };
+const first = await agent("hello", { label: "worker" });
+return { report: first.output };
 "#;
     const PROJECT_WORKFLOWS: &str = ".caudra/workflows";
-    const SCRIPT_EXTENSION: &str = "rhai";
+    const WORKFLOW_EXTENSION: &str = "ts";
+    const AUTOMATION_EXTENSION: &str = "ts";
     const ANSWER: &str = "the worker's findings";
     const PROMPT: &str = "what did the workflow find?";
     const SECOND_PROMPT: &str = "and now?";
@@ -7695,7 +7750,7 @@ complete(#{ report: first.output });
             let workflows = project.join(PROJECT_WORKFLOWS);
             std::fs::create_dir_all(&workflows).unwrap();
             std::fs::write(
-                workflows.join(format!("{WORKFLOW_NAME}.{SCRIPT_EXTENSION}")),
+                workflows.join(format!("{WORKFLOW_NAME}.{WORKFLOW_EXTENSION}")),
                 WORKFLOW_SOURCE,
             )
             .unwrap();
@@ -9810,11 +9865,11 @@ complete(#{ report: first.output });
     /// A tool no session offers, so a call to it fails and the run asks the model again.
     const UNOFFERED_TOOL: &str = "unoffered_tool";
     const UNOFFERED_CALL: &str = "unoffered-call";
-    const ARMED_TRIGGER: &str = r#"#{ kind: "armed" }"#;
-    const IDLE_TRIGGER: &str = r#"#{ kind: "idle" }"#;
-    const GOAL_FINISHED_TRIGGER: &str = r#"#{ kind: "goal_finished" }"#;
+    const ARMED_TRIGGER: &str = r#"{ kind: "armed" }"#;
+    const IDLE_TRIGGER: &str = r#"{ kind: "idle" }"#;
+    const GOAL_FINISHED_TRIGGER: &str = r#"{ kind: "goal_finished" }"#;
     const ARM_ALWAYS: &str = r#"arm: "always""#;
-    const LOG_BODY: &str = r#"log("seen");"#;
+    const LOG_BODY: &str = r#"await log("seen");"#;
     const FALLBACK_PLAN: &str = "fallback-plan.md";
     const AUTOMATION_START_MS: i64 = 1_790_000_000_000;
     const AUTOMATION_TITLE: &str = "Ship the release";
@@ -9902,14 +9957,14 @@ complete(#{ report: first.output });
         }
     }
 
-    /// `<name>.rhai` in `dir`, a user script, which needs no trust.
+    /// `<name>.ts` in `dir`, a user script, which needs no trust.
     fn write_script(dir: &Path, name: &str, triggers: &[&str], fields: &[&str], body: &str) {
         let fields: String = fields.iter().map(|field| format!(", {field}")).collect();
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
-            dir.join(format!("{name}.{SCRIPT_EXTENSION}")),
+            dir.join(format!("{name}.{AUTOMATION_EXTENSION}")),
             format!(
-                "let meta = #{{ name: \"{name}\", description: \"{AUTOMATION_DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
+                "export const meta = {{ name: \"{name}\", description: \"{AUTOMATION_DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
                 triggers.join(", ")
             ),
         )
@@ -9917,15 +9972,15 @@ complete(#{ report: first.output });
     }
 
     fn message_body() -> String {
-        format!(r#"message("{AUTOMATION_MESSAGE}");"#)
+        format!(r#"await message("{AUTOMATION_MESSAGE}");"#)
     }
 
     fn goal_body() -> String {
-        format!(r#"set_goal("{GOAL}", #{{ replace: false }});"#)
+        format!(r#"await set_goal("{GOAL}", {{ replace: false }});"#)
     }
 
     fn guide_body() -> String {
-        format!(r#"message("{GUIDANCE}", #{{ delivery: "guide" }});"#)
+        format!(r#"await message("{GUIDANCE}", {{ delivery: "guide" }});"#)
     }
 
     fn unoffered_call() -> StreamResponse {

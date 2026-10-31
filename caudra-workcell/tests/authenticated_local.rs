@@ -9,13 +9,14 @@ use std::{
 #[cfg(unix)]
 use async_trait::async_trait;
 use caudra_agent::agent::tool_dispatch::{self, Emit};
+use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner::{
-    ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation, ScriptName, ScriptRun,
-    ScriptRunner, ScriptStatus,
+    ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation, ScriptRun, ScriptRunner,
+    ScriptStatus,
 };
 #[cfg(unix)]
 use caudra_agent::permissions::{PermissionSubject, PluginRuleStore};
-use caudra_agent::tools::{FileReadTracker, ToolRegistry, interpreter_ctx, stale_read_message};
+use caudra_agent::tools::{FileReadTracker, ToolRegistry, stale_read_message, standalone_tool_ctx};
 #[cfg(unix)]
 use caudra_agent::workspace_transfer::{
     CleanBufferLease, ComparisonKind, ExclusionReason, FileOutcome, LocalAccess, LocalRootIdentity,
@@ -43,12 +44,12 @@ use caudra_workbench::{
     Workbench, WorkbenchBackend, WorkbenchFilesystem, WorkbenchPath, WorkbenchStyles,
     WorkspaceFilesystem,
 };
+use caudra_workcell::RemoteWorkcellHost;
 #[cfg(unix)]
 use caudra_workcell::{LocalTransferPublisher, ReviewedTransferHost, reviewed_workspace_transfer};
 use caudra_workcell::{
     NamedBearerCredential, RemoteToolResultEnvelope, RemoteWorkcellClient, RemoteWorkcellError,
 };
-use caudra_workcell::{RemoteWorkcellHost, WorkcellScriptRunner};
 #[cfg(unix)]
 use caudra_workcell::{TransferSession, TransferSessionHost};
 #[cfg(unix)]
@@ -180,9 +181,8 @@ const RPC_REQUEST_TRACE: &str = "batch-rpc-trace";
 #[cfg(unix)]
 const TRANSFER_SESSION_ID: &str = "transfer-session";
 const REMOTE_ISOLATED_CODE: &str = "code";
-const CODE_WORKER_ENV: &str = "WORKCELL_MCP_CODE_WORKER";
-const PYTHON_SUM: &str = "1 + 1";
-const PYTHON_SUM_RESULT: i64 = 2;
+const SUM: &str = "return 1 + 1";
+const SUM_RESULT: i64 = 2;
 const PERMISSION_DENIED: &str = "Permission denied";
 const BATCH_TIMEOUT: Duration = Duration::from_secs(15);
 const BATCH_POLL: Duration = Duration::from_millis(10);
@@ -1560,22 +1560,14 @@ async fn tool(
 struct NoModules;
 
 impl ScriptHost for NoModules {
-    fn lookup(&self, _namespace: Option<&str>, _name: &str) -> ScriptName {
-        ScriptName::Undefined(None)
-    }
-
     fn call(&self, call: ScriptCall) -> ScriptInvocation {
         panic!("plain computation made a host call: {}", call.name)
-    }
-
-    fn stubs(&self) -> String {
-        String::new()
     }
 }
 
 /// The remote catalog carries Workcell's isolated `code`, and Caudra checks its contract, but
-/// never registers it: plain computation runs through Caudra's own `code` on this machine's worker, which a
-/// remote session builds as its runtime does, so a missing worker fails here.
+/// never registers it: plain computation runs through Caudra's own `code` on this machine's
+/// JavaScript runtime.
 async fn remote_sessions_compute_through_code(client: &RemoteWorkcellClient) {
     assert!(
         client
@@ -1588,19 +1580,22 @@ async fn remote_sessions_compute_through_code(client: &RemoteWorkcellClient) {
         .unwrap();
     assert!(registry.get(REMOTE_ISOLATED_CODE).is_none());
     assert!(registry.get("file_read").is_some());
-    let runner = WorkcellScriptRunner::standalone(env::var_os(CODE_WORKER_ENV).map(PathBuf::from));
+    let runner = JsRunner::default();
     let repl = ReplSlot::shared(false);
     let outcome = runner
         .run(ScriptRun {
-            code: PYTHON_SUM.to_owned(),
+            code: SUM.to_owned(),
             host: Arc::new(NoModules),
             state: ReplLease::acquire(&repl).await,
             cancel: CancelToken::none(),
+            reset: false,
+            timeout: None,
+            record: None,
         })
         .await;
     let output = outcome.output.expect("the snippet ran");
     assert_eq!(output.status, ScriptStatus::Completed, "{output:?}");
-    assert_eq!(output.result, json!(PYTHON_SUM_RESULT));
+    assert_eq!(output.result, json!(SUM_RESULT));
     eprintln!("PASS remote isolated code is verified but not registered, and code computes");
 }
 
@@ -1633,7 +1628,7 @@ async fn concurrent_registry_regressions(
         Arc::default(),
     ));
     let (tx, rx) = flume::unbounded();
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -1950,7 +1945,7 @@ async fn lapsed_preparation_regression(client: &RemoteWorkcellClient, root: &Pat
     ));
     let (tx, rx) = flume::unbounded();
     let (_response_tx, response_rx) = flume::unbounded();
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -2078,7 +2073,7 @@ async fn canonical_registry_regressions(client: &RemoteWorkcellClient, root: &Pa
         root.to_path_buf(),
         Arc::default(),
     ));
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::RemotePlan(caudra_workspace::PlanRef::new("fixture-plan").unwrap()),
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -2195,7 +2190,7 @@ async fn canonical_registry_regressions(client: &RemoteWorkcellClient, root: &Pa
         done.output.as_text()
     );
     eprintln!(
-        "PASS actual registry Python, read/write/unknown plan shell, large progress, stale edit asks for a re-read and leaves no record, definitive network denial"
+        "PASS actual registry code, read/write/unknown plan shell, large progress, stale edit asks for a re-read and leaves no record, definitive network denial"
     );
     let trace = PathBuf::from(env::var_os("WORKCELL_TEST_RPC_TRACE").unwrap());
     fs::write(&trace, "").unwrap();
@@ -2440,7 +2435,7 @@ async fn remote_image_bytes(client: &RemoteWorkcellClient, root: &Path) {
         Arc::default(),
     ));
     let (tx, _events) = flume::unbounded();
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -3722,8 +3717,8 @@ fn authenticated_local() {
         drop(session);
         tool(&client, cursor, "file_index", json!({"path":"."})).await;
         tool(&client, cursor, "execution_environment", json!({})).await;
-        let python = tool(&client, cursor, "code", json!({"code":"1 + 1"})).await;
-        assert!(python.model_output.contains('2'));
+        let computed = tool(&client, cursor, "code", json!({"code":"return 1 + 1;"})).await;
+        assert!(computed.model_output.contains('2'));
         for nested in [false, true] {
             let resolved;
             let current = if nested {

@@ -9,7 +9,6 @@ pub mod execution;
 mod file_tracker;
 pub mod grep;
 pub(crate) mod image_bytes;
-pub mod interpreter_bridge;
 pub mod json_repair;
 pub mod native;
 mod output_so_far;
@@ -860,7 +859,7 @@ impl Provider for NullProvider {
     }
 }
 
-pub fn interpreter_ctx(
+pub fn standalone_tool_ctx(
     mode: &AgentMode,
     event_tx: &EventSender,
     cancel: CancelToken,
@@ -939,7 +938,7 @@ pub fn interpreter_ctx(
 pub fn cli_tool_ctx(project_cwd: &Path) -> ToolContext {
     let (tx, _rx) = flume::unbounded::<crate::Envelope>();
     let event_tx = crate::EventSender::new(tx, 0);
-    interpreter_ctx(
+    standalone_tool_ctx(
         &AgentMode::Build,
         &event_tx,
         CancelToken::none(),
@@ -1100,7 +1099,7 @@ pub mod test_support {
                 &fallback_tx
             }
         };
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             mode,
             event_tx,
             CancelToken::none(),
@@ -1141,7 +1140,7 @@ pub mod test_support {
     ) -> ToolContext {
         let (tx, _rx) = flume::unbounded::<crate::Envelope>();
         let event_tx = EventSender::new(tx, 0);
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             mode,
             &event_tx,
             CancelToken::none(),
@@ -1162,7 +1161,7 @@ pub mod test_support {
         event_tx: &EventSender,
     ) -> ToolContext {
         let (_replies, user_responses) = flume::unbounded();
-        interpreter_ctx(
+        standalone_tool_ctx(
             mode,
             event_tx,
             CancelToken::none(),

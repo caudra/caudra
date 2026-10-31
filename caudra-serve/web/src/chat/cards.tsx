@@ -780,7 +780,7 @@ function body(output: ToolOutput, depth: number): ReactNode {
     const value = output.Code
     return (
       <>
-        <CodeBlock text={value.code} language="python" />
+        <CodeBlock text={value.code} language="typescript" />
         <Badge variant={value.outcome.status === "completed" ? "secondary" : "outline"}>
           {value.outcome.status}
         </Badge>

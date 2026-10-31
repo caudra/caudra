@@ -114,7 +114,7 @@ const MODERN_PROTOCOLS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28];
 const DUAL_ERA_PROTOCOLS: &[ProtocolVersion] =
     &[ProtocolVersion::V_2026_07_28, ProtocolVersion::V_2025_11_25];
 const RESOURCE_NAMESPACE_VERSION: &str = "v1";
-const ISOLATED_PYTHON_RESOURCE: &str = "isolated-python";
+const ISOLATED_CODE_RESOURCE: &str = "isolated-javascript";
 const INVALID_ARGUMENTS_CODE: &str = "invalid_arguments";
 const CAPABILITY_UNAVAILABLE_CODE: &str = "capability_unavailable";
 const UNKNOWN_OPERATION_CODE: &str = "unknown_operation";
@@ -124,7 +124,7 @@ const SOURCE_CODE_INTERNAL_CODE: &str = "source_code_internal";
 const CANCELLED_CODE: &str = "cancelled";
 const WEB_PREPARATION_FAILED_CODE: &str = "web_preparation_failed";
 const SHELL_COMMAND_REFUSED_CODE: &str = "shell_command_refused";
-const PYTHON_PREPARATION_FAILED_CODE: &str = "python_preparation_failed";
+const CODE_PREPARATION_FAILED_CODE: &str = "code_preparation_failed";
 const PREPARATION_INTERNAL_CODE: &str = "preparation_internal_error";
 const INVALID_SHELL_ENVIRONMENT_CODE: &str = "invalid_shell_environment";
 const SHELL_TOOL: &str = "shell";
@@ -161,11 +161,10 @@ pub struct ToolConfiguration<'a> {
     pub shell_environment: Option<ShellForwarding>,
     /// Applies to every group that traverses: the file tools and the source-code graph.
     pub honor_gitignore: bool,
-    pub code: CodeConfiguration<'a>,
+    pub code: CodeConfiguration,
     pub max_transfer_bytes: usize,
     pub snapshot_root: Option<&'a Path>,
     pub transfer_root: Option<&'a Path>,
-    pub snapshot_exclusions: &'a [PathBuf],
 }
 
 #[derive(Clone)]
@@ -179,8 +178,8 @@ pub struct WorkcellServer {
     web: Option<WebToolGroup>,
     shell: Option<ShellToolGroup>,
     shell_environment: Option<Arc<ShellForwarding>>,
-    // The code group owns a worker pool, which is shared rather than cloned so every server clone
-    // draws on the same bounded set of subprocesses.
+    // The code group owns a bound on concurrent runs, which is shared rather than cloned so every
+    // server clone draws on the same one.
     code: Option<Arc<CodeToolGroup>>,
     transfer: Option<TransferGroup>,
     execution_environment: Option<ExecutionEnvironmentDisclosure>,
@@ -194,14 +193,13 @@ pub struct WorkcellServer {
     snapshots: Option<SnapshotManager>,
     snapshot_root: Option<Arc<PathBuf>>,
     transfer_root: Option<Arc<PathBuf>>,
-    snapshot_exclusions: Arc<[PathBuf]>,
     modern_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerBuildError {
     Filesystem,
-    CodeWorker(CodeBuildError),
+    Code(CodeBuildError),
     DuplicateToolName,
     CatalogSerialization,
     IncompleteExactPreparation,
@@ -216,7 +214,7 @@ impl fmt::Display for ServerBuildError {
                 formatter.write_str("filesystem or shell tools could not be initialized")
             }
             // The inner message names the missing configuration, which is what an operator needs.
-            Self::CodeWorker(error) => write!(formatter, "{error}"),
+            Self::Code(error) => write!(formatter, "{error}"),
             Self::DuplicateToolName => {
                 formatter.write_str("tool catalog contains a duplicate name")
             }
@@ -333,12 +331,12 @@ impl WorkcellServer {
         } else {
             None
         };
-        // Building the group starts a worker, so a missing or unrunnable binary fails here.
+        // Building the group compiles the JavaScript runtime, so a broken build fails here.
         let code = if groups.contains(&ToolGroup::Code) {
             Some(Arc::new(
                 CodeToolGroup::new(tools.code)
                     .await
-                    .map_err(ServerBuildError::CodeWorker)?,
+                    .map_err(ServerBuildError::Code)?,
             ))
         } else {
             None
@@ -436,16 +434,8 @@ impl WorkcellServer {
             snapshots: None,
             snapshot_root: tools.snapshot_root.map(|path| Arc::new(path.to_path_buf())),
             transfer_root: tools.transfer_root.map(|path| Arc::new(path.to_path_buf())),
-            snapshot_exclusions: tools.snapshot_exclusions.to_vec().into(),
             modern_only: behavior.modern_only,
         })
-    }
-
-    /// Releases pooled worker processes during graceful shutdown.
-    pub async fn shutdown(&self) {
-        if let Some(code) = &self.code {
-            code.shutdown().await;
-        }
     }
 
     #[must_use]
@@ -505,7 +495,7 @@ impl WorkcellServer {
                 SnapshotManager::open_bound(
                     workspace_files.workspace_snapshot_access(),
                     snapshot_root.as_ref(),
-                    &self.snapshot_exclusions,
+                    &[],
                     &workspace_binding,
                 )
                 .await
@@ -1760,13 +1750,13 @@ impl WorkcellServer {
                     .as_ref()
                     .ok_or_else(unavailable)?
                     .prepare(input)
-                    .map_err(|error| failed(PYTHON_PREPARATION_FAILED_CODE, &error))?;
+                    .map_err(|error| failed(CODE_PREPARATION_FAILED_CODE, &error))?;
                 (
                     PreparedRemoteOperation::Code(prepared),
                     OperationKind::Execute,
                     false,
                     vec![resource_intent(
-                        ISOLATED_PYTHON_RESOURCE,
+                        ISOLATED_CODE_RESOURCE,
                         ResourceAccess::Execute,
                     )?],
                 )
@@ -3681,8 +3671,6 @@ fn year_from_unix_days(days: i64) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use tempfile::TempDir;
     use test_case::test_case;
     #[cfg(unix)]
@@ -3692,7 +3680,6 @@ mod tests {
         RecordScope,
     };
     use workcell_host_contract::{RevertCounts, SnapshotLimit};
-    use workcell_mcp_code::{CodePools, WORKER_FILE_NAME, WorkerSource};
     use workcell_mcp_files::{
         WorkspaceWatchErrorKind, WorkspaceWatchPhase, catalog as file_catalog,
     };
@@ -3804,17 +3791,10 @@ mod tests {
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: crate::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         }
     }
 
@@ -4791,22 +4771,12 @@ mod tests {
 
     #[tokio::test]
     async fn remote_code_consumes_the_stored_snippet() {
-        let Some(worker) = test_worker() else {
-            eprintln!("skipping: no monty worker; run make code-worker");
-            return;
-        };
         let root = tempfile::tempdir().unwrap();
-        let mut tools = test_tools();
-        tools.code = CodeConfiguration {
-            worker: WorkerSource::Path(&worker),
-            type_check: true,
-            pools: CodePools::All,
-        };
         let server = WorkcellServer::configured(
             Some(root.path()),
             &[ToolGroup::Code],
             ServerBehavior::default(),
-            tools,
+            test_tools(),
         )
         .await
         .unwrap()
@@ -4814,23 +4784,19 @@ mod tests {
         .await
         .unwrap();
         let (operation, intent) = server
-            .prepare_operation("code", serde_json::json!({"code":"40 + 2"}))
+            .prepare_operation("code", serde_json::json!({"code":"return 40 + 2;"}))
             .await
             .unwrap();
         assert!(!intent.mutating);
         assert_eq!(intent.kind, OperationKind::Execute);
         assert_eq!(intent.resources.len(), 1);
-        assert_eq!(
-            intent.resources[0].display.as_str(),
-            ISOLATED_PYTHON_RESOURCE
-        );
+        assert_eq!(intent.resources[0].display.as_str(), ISOLATED_CODE_RESOURCE);
         assert_eq!(intent.resources[0].access, ResourceAccess::Execute);
         let result = server
             .execute_prepared_operation(operation, CancellationToken::new(), None)
             .await
             .unwrap();
         assert_eq!(result.structured_content.unwrap()["result"], 42);
-        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -4950,15 +4916,13 @@ mod tests {
         let Err(error) = server.prepare_operation(name, arguments).await else {
             panic!("preparation of {name} was expected to be refused")
         };
-        let symbolic = error
+        error
             .data
             .as_ref()
             .and_then(|data| data.get("code"))
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .to_owned();
-        server.shutdown().await;
-        symbolic
+            .to_owned()
     }
 
     #[tokio::test]
@@ -5375,26 +5339,6 @@ mod tests {
             "principal".into(),
         )
         .unwrap()
-    }
-
-    fn test_worker() -> Option<PathBuf> {
-        if let Some(configured) = std::env::var_os("WORKCELL_MCP_CODE_WORKER") {
-            return Some(configured.into());
-        }
-        let built = option_env!("WORKCELL_BUNDLED_MONTY_WORKER")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("../target/code-worker/bin")
-                    .join(WORKER_FILE_NAME)
-            });
-        assert!(
-            built.is_file()
-                || (std::env::var_os("WORKCELL_REQUIRE_CODE_WORKER").is_none()
-                    && option_env!("WORKCELL_BUNDLED_MONTY_WORKER").is_none()),
-            "required monty worker is missing; run make code-worker"
-        );
-        built.is_file().then_some(built)
     }
 
     fn running_operation(

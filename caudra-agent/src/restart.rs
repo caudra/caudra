@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime};
 
 use caudra_config::ResumeInterrupted;
 use caudra_providers::{ContentBlock, HistoryItem, HistoryItemKind, Message, Role, expand_message};
@@ -12,6 +13,7 @@ use caudra_storage::background::{JobKind, JobOwner};
 use caudra_storage::sessions::StoredOpenRun;
 use caudra_storage::shell_history::ShellExecutionRecord;
 use serde::Serialize;
+use serde_json::Value;
 
 const NUDGE_OPEN: &str = "<system-reminder>\n# Resumed after interruption";
 const HEADING_DETAIL_SEPARATOR: &str = ": ";
@@ -24,6 +26,7 @@ const WHILE_WAITING: &str = "while you were waiting on background work";
 const REOPENED: &str = "The session has been reopened.";
 const INTERRUPTED_HEADING: &str = "Interrupted:";
 pub const CALL_INTERRUPTED: &str = "Interrupted: Caudra stopped while this call ran. Its effects are unknown and it was not run again.";
+pub const CODE_RESUMES: &str = "Interrupted: Caudra stopped while this `code` run ran. It resumes from its journal and skips the calls it already finished. Its result arrives as a report.";
 const TASK_TOOL: &str = "task";
 const MAIN_TURN: &str = "main turn";
 const MAIN_CHAT: &str = "main chat";
@@ -80,6 +83,44 @@ pub struct RestoredWork {
     /// Tasks whose finished result an earlier build lost to a failed save,
     /// recovered on this load, by task_id.
     pub recovered: Vec<String>,
+    /// The `code` runs a call of the main transcript may have left running.
+    pub code_runs: Vec<InterruptedCodeRun>,
+    /// Reports resumed `code` runs owe the main chat, which an earlier process never delivered.
+    pub code_reports: Vec<OwedCodeReport>,
+}
+
+/// A report a resumed `code` run owes its session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedCodeReport {
+    pub run_id: String,
+    pub report: String,
+}
+
+/// A `code` run the previous process left running, by the call it served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptedCodeRun {
+    pub call_id: String,
+    pub run_id: String,
+    /// Why it cannot resume from its journal. A refused run is already finished.
+    pub refused: Option<String>,
+    /// When its `timeoutSec` ends it, as its journal recorded.
+    pub deadline: Option<RunDeadline>,
+}
+
+/// When the `timeoutSec` of a `code` run ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDeadline {
+    pub timeout: Duration,
+    pub at: SystemTime,
+}
+
+impl RunDeadline {
+    /// The time left before the deadline, zero once it has passed.
+    pub fn remaining(&self) -> Duration {
+        self.at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+    }
 }
 
 impl RestoredWork {
@@ -115,6 +156,10 @@ impl RestoredWork {
         self.jobs
             .iter()
             .find(|job| job.kind == JobKind::Agent && job.call_id == call_id)
+    }
+
+    pub fn code_run(&self, call_id: &str) -> Option<&InterruptedCodeRun> {
+        self.code_runs.iter().find(|run| run.call_id == call_id)
     }
 }
 
@@ -338,6 +383,7 @@ pub fn main_state(open_run: bool, work: &RestoredWork) -> MainState {
 pub struct DanglingCall {
     pub call_id: String,
     pub tool: String,
+    pub input: Value,
 }
 
 /// The calls of a stored transcript that no result answers, oldest first.
@@ -352,14 +398,16 @@ pub fn dangling_items(items: &[HistoryItem]) -> Vec<DanglingCall> {
     items
         .iter()
         .filter_map(|item| match &item.kind {
-            HistoryItemKind::ToolCall { call_id, name, .. }
-                if !answered.contains(call_id.as_str()) =>
-            {
-                Some(DanglingCall {
-                    call_id: call_id.clone(),
-                    tool: name.clone(),
-                })
-            }
+            HistoryItemKind::ToolCall {
+                call_id,
+                name,
+                input,
+                ..
+            } if !answered.contains(call_id.as_str()) => Some(DanglingCall {
+                call_id: call_id.clone(),
+                tool: name.clone(),
+                input: input.clone(),
+            }),
             _ => None,
         })
         .collect()
@@ -378,6 +426,14 @@ pub fn interrupted_call_result(call_id: &str, work: &RestoredWork) -> String {
             "Interrupted: Caudra stopped while `{}` ran in {}. Its outcome is unknown and it was not run again; processes it detached may still be running.",
             shell.command, shell.workdir
         );
+    }
+    if let Some(run) = work.code_run(call_id) {
+        return match &run.refused {
+            None => CODE_RESUMES.to_owned(),
+            Some(why) => format!(
+                "Interrupted: Caudra stopped while this `code` run ran, and it cannot resume from its journal: {why}. Caudra did not run it again, and the calls it made may have had effects."
+            ),
+        };
     }
     CALL_INTERRUPTED.to_owned()
 }
@@ -415,9 +471,10 @@ pub fn close_interrupted_calls(
     };
     let calls: Vec<DanglingCall> = last
         .tool_uses()
-        .map(|(id, name, _)| DanglingCall {
+        .map(|(id, name, input)| DanglingCall {
             call_id: id.to_owned(),
             tool: name.to_owned(),
+            input: input.clone(),
         })
         .collect();
     if !calls.is_empty() {
@@ -449,15 +506,22 @@ pub fn close_interrupted_items(
     calls
 }
 
-/// One line of the reminder for a call that never settled.
-pub fn call_line(call: &DanglingCall, work: &RestoredWork) -> String {
+/// One line of the reminder for a call that never settled. `resuming` is whether Caudra resumes
+/// what it can on its own.
+pub fn call_line(call: &DanglingCall, work: &RestoredWork, resuming: bool) -> String {
     if let Some(shell) = work.shell(&call.call_id) {
         return format!(
             "`{}` call running `{}` in {}: outcome unknown, not run again",
             call.tool, shell.command, shell.workdir
         );
     }
-    format!("`{}` call: effects unknown, not run again", call.tool)
+    match work.code_run(&call.call_id) {
+        Some(run) if run.refused.is_none() && resuming => format!(
+            "`{}` call: resumed from its journal, and its result arrives as a report",
+            call.tool
+        ),
+        _ => format!("`{}` call: effects unknown, not run again", call.tool),
+    }
 }
 
 /// One line of the reminder for a job the agent started. `resumed` is whether
@@ -549,7 +613,7 @@ pub fn agent_lines(
     dangling
         .iter()
         .filter(|call| !started.contains(call.call_id.as_str()))
-        .map(|call| call_line(call, work))
+        .map(|call| call_line(call, work, resuming))
         .chain(
             jobs.into_iter()
                 .map(|job| job_line(job, resuming && job.kind == JobKind::Agent)),
@@ -569,6 +633,10 @@ mod tests {
     const SHELL_CALL: &str = "call-shell";
     const TASK_CALL: &str = "call-task";
     const CODE_CALL: &str = "call-code";
+    const CODE_RUN: &str = "run-code";
+    const CODE_TOOL: &str = "code";
+    const REFUSAL: &str = "its deadline passed";
+    const AS_A_REPORT: &str = "arrives as a report";
     const TASK_ID: &str = "brave-otter";
     const COMMAND: &str = "cargo test";
     const WORKDIR: &str = "/repo";
@@ -640,6 +708,43 @@ mod tests {
         assert!(interrupted_call_result(call_id, &work()).contains(expected));
     }
 
+    fn code_work(refused: Option<&str>) -> RestoredWork {
+        RestoredWork {
+            code_runs: vec![InterruptedCodeRun {
+                call_id: CODE_CALL.into(),
+                run_id: CODE_RUN.into(),
+                refused: refused.map(str::to_owned),
+                deadline: None,
+            }],
+            ..RestoredWork::default()
+        }
+    }
+
+    #[test_case(None, CODE_RESUMES ; "a_run_that_resumes")]
+    #[test_case(Some(REFUSAL), REFUSAL ; "a_run_that_cannot_says_why")]
+    fn an_interrupted_code_call_says_whether_its_run_resumes(
+        refused: Option<&str>,
+        expected: &str,
+    ) {
+        let result = interrupted_call_result(CODE_CALL, &code_work(refused));
+        assert!(result.contains(expected), "{result}");
+    }
+
+    #[test_case(None, true => true ; "resumed")]
+    #[test_case(None, false => false ; "left_for_later")]
+    #[test_case(Some(REFUSAL), true => false ; "refused")]
+    fn the_reminder_says_a_code_run_resumed_only_when_it_did(
+        refused: Option<&str>,
+        resuming: bool,
+    ) -> bool {
+        let call = DanglingCall {
+            call_id: CODE_CALL.into(),
+            tool: CODE_TOOL.into(),
+            input: json!({}),
+        };
+        call_line(&call, &code_work(refused), resuming).contains(AS_A_REPORT)
+    }
+
     #[test]
     fn a_stored_transcript_gets_its_final_calls_answered() {
         let mut items = expand_message(&Message::user("go".into()), None);
@@ -672,6 +777,7 @@ mod tests {
             [DanglingCall {
                 call_id: SHELL_CALL.into(),
                 tool: "shell".into(),
+                input: json!({}),
             }]
         );
     }
@@ -854,6 +960,7 @@ mod tests {
         let dangling = [DanglingCall {
             call_id: TASK_CALL.into(),
             tool: TASK_TOOL.into(),
+            input: json!({}),
         }];
         let lines = agent_lines(&dangling, &work, &JobOwner::Main, true);
         assert_eq!(lines, [job_line(&work.jobs[0], true)]);
@@ -867,6 +974,7 @@ mod tests {
             vec![DanglingCall {
                 call_id: SHELL_CALL.into(),
                 tool: "shell".into(),
+                input: json!({}),
             }],
         );
         let interruption = Interruption::new(work, Vec::new(), None, 0).unwrap();

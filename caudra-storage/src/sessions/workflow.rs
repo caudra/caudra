@@ -1,12 +1,12 @@
-//! Durable workflow runs: one canonical row per run plus the journal of host
-//! calls it made. A run belongs to a session and is deleted with it through
-//! the schema's cascade; a call belongs to a run the same way.
+//! Durable workflow runs: one canonical row per run plus the ledger of host
+//! calls it made, which the inspector reads. A run belongs to a session and is
+//! deleted with it through the schema's cascade; a call belongs to a run the
+//! same way. The replay journal lives in `script_runs`.
 //!
 //! Every run update is conditional on the revision and execution epoch the
 //! writer last saw, so an engine that lost a race learns it is stale instead
-//! of overwriting newer state. The journal is what makes a run resumable:
-//! a committed call replays from its stored result, so committing twice is
-//! refused rather than merged.
+//! of overwriting newer state. A committed call is final, so committing twice
+//! is refused rather than merged.
 
 use std::fmt;
 use std::io;
@@ -66,6 +66,20 @@ const RUN_COLUMNS: &str = "run_id, session_id, display_name, workflow_name, sour
 const CALL_COLUMNS: &str = "run_id, call_key, kind, request_hash, request, state, result, \
      error, task_id, started_at, finished_at, tokens_used, duration_ms, bytes";
 const EVENT_COLUMNS: &str = "run_id, seq, at, kind, text";
+/// Schema 49: workflows run as TypeScript, and a Rhai run (language version 1)
+/// can never resume. Its call rows were the Rhai journal, so they go for every
+/// Rhai run; a run that had not completed goes whole.
+pub(crate) const DROP_RHAI_RUNS: &str = "
+DELETE FROM workflow_calls
+    WHERE run_id IN (SELECT run_id FROM workflow_runs WHERE language_version = 1);
+DELETE FROM workflow_run_events
+    WHERE run_id IN (SELECT run_id FROM workflow_runs
+        WHERE language_version = 1 AND status <> 'completed');
+DELETE FROM workflow_receipts
+    WHERE run_id IN (SELECT run_id FROM workflow_runs
+        WHERE language_version = 1 AND status <> 'completed');
+DELETE FROM workflow_runs WHERE language_version = 1 AND status <> 'completed';
+";
 
 /// A stored text that names no variant of the enum it should decode to.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -1173,11 +1187,11 @@ mod tests {
             display_name: "Review".into(),
             workflow_name: "review".into(),
             source_kind: WorkflowSourceKind::Project,
-            source_path: Some(".caudra/workflows/review.rhai".into()),
+            source_path: Some(".caudra/workflows/review.ts".into()),
             source_digest: DIGEST.into(),
             language_version: 1,
             abi_version: 1,
-            source: "let meta = #{};".into(),
+            source: "export const meta = {};".into(),
             args: r#"{"branch":"main"}"#.into(),
             objective: Some("review the branch".into()),
             launch_mode: "interactive".into(),

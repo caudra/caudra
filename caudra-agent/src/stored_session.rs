@@ -374,7 +374,7 @@ pub(crate) mod tests {
 
         fn asset(&self) -> ProjectAsset {
             ProjectAsset {
-                path: WorkspacePath::new(".caudra/workflows/echo.rhai").unwrap(),
+                path: WorkspacePath::new(".caudra/workflows/echo.ts").unwrap(),
                 resource_id: ResourceId::new("workflow-echo").unwrap(),
                 revision: ResourceRevision::new(format!(
                     "revision-{}-{}",

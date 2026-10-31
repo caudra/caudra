@@ -26,9 +26,10 @@ For a larger change, open an issue first and describe your plan. That covers new
 
 Install these yourself:
 
-- [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1, and rustup fetches it with clippy and rustfmt the first time you build.
+- [rustup](https://rustup.rs). `rust-toolchain.toml` pins Rust 1.99.1, and rustup fetches it with clippy, rustfmt, and the `wasm32-unknown-unknown` target the first time you build.
+- clang with the WebAssembly backend, and `llvm-ar`, to build the QuickJS guest behind the `code` tool: `apt install clang llvm` or `brew install llvm`. On Windows, the LLVM installer's default location, `C:\Program Files\LLVM`, works.
 - GNU Make and Bash for the targets in the `Makefile`, and [cargo-nextest](https://nexte.st) for the tests.
-- Python 3, which builds the worker behind the `code` tool, and [ripgrep](https://github.com/BurntSushi/ripgrep), which some tests call.
+- Python 3, which runs the build helpers in `scripts/`, and [ripgrep](https://github.com/BurntSushi/ripgrep), which some tests call.
 - [bun](https://bun.sh) for the web UI that the Make targets embed. Pass `WEB_UI=0` to build without it.
 - [stylua](https://github.com/JohnnyMorganz/StyLua), [ruff](https://docs.astral.sh/ruff/), [ty](https://github.com/astral-sh/ty), and [cargo-machete](https://github.com/bnjbvr/cargo-machete) for the formatting and lint checks.
 
@@ -44,7 +45,7 @@ cd caudra
 make run           # start a debug build
 ```
 
-Cargo-compiling targets depend on `code-worker` automatically: `build`, `check`, `run`, `test`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. No manual bootstrap is needed. The first run downloads and compiles the worker, and later runs reuse it. Run `make code-worker` for an optional warmup. A plain `cargo build` works without the worker, but in that binary the `code` tool cannot run, and it says so at startup.
+Cargo-compiling targets depend on `js-guest` automatically: `build`, `check`, `run`, `test`, `lint`, `install`, `install-fast`, `gen-docs`, `gen-docs-check`, and the Workcell targets that compile Rust. It builds the QuickJS WebAssembly module and downloads the pinned TypeScript compiler that `workcell-js-runtime` embeds, so no manual bootstrap is needed. Later runs reuse both until their sources or the toolchain change. Run `make js-guest` for an optional warmup.
 
 A debug build keeps its own config, sessions, sign-ins, and logs in `caudra-debug` directories, such as `~/.config/caudra-debug/`. Your everyday Caudra keeps using its own, and the two share only project `.caudra/` directories. Sign in once inside the debug build with `make run ARGS='-- auth login'`. The `run` target passes `ARGS` to Cargo, so arguments for Caudra go after the `--`. To choose another directory name, set `CAUDRA_NAMESPACE`.
 
@@ -71,13 +72,12 @@ cargo clippy -p caudra-ui --tests -- -D warnings
 cargo nextest run -p caudra-ui
 ```
 
-The Make targets set `WORKCELL_BUNDLED_MONTY_WORKER` to the worker from `make code-worker`. Before using Cargo directly, run `make code-worker` if no Make build has prepared it yet, and export the same value in your shell. Then Cargo and Make build the same way, and switching between them does not trigger rebuilds:
+The Make targets set `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to the files from `make js-guest`. Before using Cargo directly, run `make js-guest` if no Make build has prepared them yet, and export the same values in your shell. Then Cargo and Make build the same way, and switching between them does not trigger rebuilds. Without them, any build that includes `workcell-js-runtime` fails and names the fix:
 
 ```sh
-export WORKCELL_BUNDLED_MONTY_WORKER="$PWD/target/code-worker/bin/monty"
+export WORKCELL_JS_GUEST_WASM="$PWD/target/js-guest/js-guest.wasm"
+export WORKCELL_TYPESCRIPT_JS_GZ="$PWD/target/js-guest/typescript.js.gz"
 ```
-
-On Windows, use `monty.exe` in that path.
 
 Run tests with nextest rather than `cargo test`. nextest gives every test its own process, and some UI tests share global state that a single process would mix up.
 
@@ -204,7 +204,7 @@ The optional args are `base` (default `"main"`), `check` (`"make check"`), `brie
 
 ## Working on Workcell
 
-The file, shell, web, Python, and source-code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell). Its crates live under `workcell/` as local members of this Rust workspace and share the root `Cargo.lock`.
+The file, shell, web, code, and source-code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell). Its crates live under `workcell/` as local members of this Rust workspace and share the root `Cargo.lock`.
 
 Edit Workcell in this checkout and use the same Cargo and Make commands as for Caudra. For example, check the adapter after a tool change:
 
@@ -221,7 +221,7 @@ The flake supports x86_64 and aarch64 Linux, and Apple Silicon macOS. Intel macO
 CI checks the flake when the Nix files, the Rust or Lua sources, or the docs change. If you edit `flake.nix`, run the same checks locally:
 
 ```sh
-nix build         # release build with the Python worker embedded
+nix build         # release build with the JavaScript runtime embedded
 nix fmt           # format the Nix files
 nix flake check   # includes the Git dependency hash check
 ```
@@ -242,7 +242,7 @@ The hybrid profile requires the Ubicloud integration and account-level Premium R
 
 `CAUDRA_EXPANDED_ATTRIBUTION=false` or `0` selects compact attribution, also the default when unset. The installed bundle keeps readable licenses and notices plus a compressed evidence/source companion. `true` or `1` selects the expanded audit tree. Both modes perform the same license validation. The selected mode is recorded in artifacts and fixed for the release attempt. Installers follow the verified artifact rather than querying repository variables.
 
-Release archives include their license bundles and the embedded Python worker. Binary distribution clearance does not imply clearance to distribute every dependency source or build cache. Review the attribution evidence and unresolved exceptions before publication. Repository-level immutable releases and protected release tags are recommended operational settings, not guarantees made by the workflow.
+Release archives hold the `caudra` binary and its license bundle. Binary distribution clearance does not imply clearance to distribute every dependency source or build cache. Review the attribution evidence and unresolved exceptions before publication. Repository-level immutable releases and protected release tags are recommended operational settings, not guarantees made by the workflow.
 
 The website deploys separately. `.github/workflows/website-docs.yml` keeps it current: after a successful `Rust` run on `main` it proposes the new docs commit to the website, and after a successful release it sends the release identity there. Production docs always come from the latest published release. The workflow needs the `WEBSITE_APP_ID` variable and the `WEBSITE_APP_PRIVATE_KEY` secret of the website GitHub App. Self-updates use the installer attached to the selected GitHub Release.
 

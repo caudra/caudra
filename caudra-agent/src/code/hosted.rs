@@ -19,7 +19,7 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
     (
         "html_render",
         RENDER_MODULE,
-        "await render.html(html, title=None)",
+        "await render.html(html, { title })",
     ),
     (
         "image_generate",

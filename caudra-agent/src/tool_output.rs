@@ -1213,10 +1213,7 @@ mod tests {
             ctx.config.max_output_lines,
             ctx.config.max_output_bytes
         ));
-        assert_eq!(
-            crate::tools::interpreter_bridge::flatten(&done).unwrap(),
-            presentation
-        );
+        assert_eq!(done.text_result().unwrap(), presentation);
         let message = crate::types::tool_results(vec![done.clone()]);
         let model_content = match &message.content[0] {
             caudra_providers::ContentBlock::ToolResult { content, .. } => content,

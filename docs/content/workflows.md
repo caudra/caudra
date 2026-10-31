@@ -44,7 +44,7 @@ Other ways to launch:
 
 Plain text after the name becomes `args.query` and `args.objective`. A JSON object passes through as `args`. `--agent-budget N` caps how many agents the run may launch. `review-changes` also reads `args.scope` and `root-cause` reads `args.failure`, so a JSON launch can name the input directly.
 
-The model can launch workflows too, from a [`code`](/docs/code/#tools-reached-from-code) snippet, when the session has a runtime: `await workflow.start("review", {"objective": "..."})`, then `await workflow.status(run_id)`. It sees the same catalog you do and the same trust rules. `help("workflow")` gives the model every call, and the calls run the `workflow` tool, so its permission rules apply. A snippet can poll a run with `asyncio.sleep` and a raised `timeoutSec`, as [The Python subset](/docs/code/#the-python-subset) shows.
+The model can launch workflows too, from a [`code`](/docs/code/#tools-reached-from-code) snippet, when the session has a runtime: `await workflow.start("review", { args: { objective: "..." } })`, then `await workflow.status({ run_id })`. It sees the same catalog you do and the same trust rules. `help("workflow")` gives the model every call, and the calls run the `workflow` tool, so its permission rules apply. A snippet cannot sleep, so the model starts a run and carries on, and Caudra reports to it when the run finishes.
 
 An [automation](/docs/automations/#workflows) can start a run with `start_workflow()`, such as a nightly review, and act on its result through a `workflow_finished` trigger.
 
@@ -75,7 +75,7 @@ Two panes split out of too few columns are two panes too narrow to read, so belo
 
 ### The timeline
 
-The timeline is the record. It puts the phases a run entered, the `agent`, `parallel`, and `write_scratch_file` calls it made, the lines it logged, and how it settled onto one clock, so reading what happened does not mean matching timestamps across several lists by eye.
+The timeline is the record. It puts the phases a run entered, the agents, decisions, and scratch files it asked for, the lines it logged, and how it settled onto one clock, so reading what happened does not mean matching timestamps across several lists by eye.
 
 Calls and log lines are indented under the phase that was open when they happened. A call belongs to the phase that held the clock at the moment it started, so a phase the run entered twice counts each visit separately. Phases the script declares and the run never reached trail the walked ones, dimmed. The final row is how the run ended.
 
@@ -122,59 +122,57 @@ The same controls exist as text: `/workflow pause <name>`, `/workflow resume <na
 | Scope | Location | Trust |
 |-------|----------|-------|
 | Built-in | compiled into Caudra | always |
-| Project | `<project root>/.caudra/workflows/*.rhai` | per exact source digest |
-| User | `~/.config/caudra/workflows/*.rhai` | always |
+| Project | `<project root>/.caudra/workflows/*.ts` or `*.js` | per exact source digest |
+| User | `~/.config/caudra/workflows/*.ts` or `*.js` | always |
 
 The user directory is created the first time a workflow-capable session starts, so it is ready to drop scripts into. Debug builds use `~/.config/caudra-debug/workflows/` instead, following the platform directory rule in [Configuration](/docs/configuration/#directory-layout).
 
-The first scope that defines a name wins. A built-in name cannot be shadowed. Within one scope, two files that declare the same `meta.name` are both invalid.
+The first scope that defines a name wins. A built-in name cannot be shadowed. Within one scope, two files that declare the same `meta.name` are both invalid. A `.rhai` file is listed as invalid with a pointer to [Write one](#write-one), because workflows are TypeScript or JavaScript now.
 
 A project script runs only after you approve it in `/workflows`. Approval is keyed to the SHA-256 digest of the exact bytes, together with the workflow language and host ABI versions. Change one byte and the script is untrusted again until you review it. Neither the model nor a script can grant trust.
 
-Caudra reads each file once and uses that buffer for the digest, the catalog, compilation, and execution. A file replaced between the check and the launch cannot swap in different code.
+Caudra reads each file once and uses that buffer for the digest, the catalog, the type check, and execution. A file replaced between the check and the launch cannot swap in different code.
 
 ## Write one
 
-You can ask the agent to write one. The builtin `caudra-workflow-dev` [skill](/docs/skills/#caudra-workflow-dev) carries this whole reference plus worked examples and the Rhai details that trip people up, and the agent validates the result with `workflow.validate()` before handing it over. `workflow.list()` tells it which directory to use.
+You can ask the agent to write one. The builtin `caudra-workflow-dev` [skill](/docs/skills/#caudra-workflow-dev) carries this whole reference plus worked examples and the TypeScript details that trip people up, and the agent validates the result with `workflow.validate()` before handing it over. `workflow.list()` tells it which directory to use.
 
-Workflows are [Rhai](https://rhai.rs) scripts. The file name must be `<meta.name>.rhai` and the first statement must be the metadata:
+Workflows are TypeScript or JavaScript files. The file name must be `<meta.name>.ts` or `<meta.name>.js`, and the first statement must be the metadata:
 
-```rhai
-let meta = #{
-    name: "release-notes",
-    description: "Turn the commits since a tag into notes grouped by audience",
-    when_to_use: "Write release notes or a changelog for a range of commits.",
-    phases: [
-        #{ title: "Read", detail: "Independent readers summarize the commits" },
-        #{ title: "Report", detail: "Merge the summaries into one set of notes" },
-    ],
+```ts
+export const meta = {
+  name: "release-notes",
+  description: "Turn the commits since a tag into notes grouped by audience",
+  when_to_use: "Write release notes or a changelog for a range of commits.",
+  phases: [
+    { title: "Read", detail: "Independent readers summarize the commits" },
+    { title: "Report", detail: "Merge the summaries into one set of notes" },
+  ],
 };
 ```
 
-`name` is kebab-case, at most 64 bytes. `description` is required. `when_to_use` is what the model reads when deciding whether to launch the workflow, so write it for the model. `phases` drive the progress display and are optional.
+`name` is kebab-case, at most 64 bytes. `description` is required. `when_to_use` is what the model reads when deciding whether to launch the workflow, so write it for the model. `phases` drive the progress display and are optional. Caudra reads the header without running the script, so it may hold only string, array, and object literals.
 
-Everything after the metadata is ordinary Rhai with these host functions:
+Everything after the metadata is the body of an async function. `await` works at the top level, `return value` ends the run with `value` as its result, and a script that reaches its end returns `null`. Scripts run on the same JavaScript runtime as the [`code` tool](/docs/code/#the-javascript-runtime), with these host functions:
 
 | Call | Result |
 |------|--------|
-| `agent(prompt)`, `agent(prompt, opts)` | One subagent, blocking. Returns `#{ agent_id, success, output, cancelled, tokens_used, duration_ms }` |
-| `parallel([opts, ...])` | Runs every item concurrently and returns their results in input order |
+| `agent(prompt, options?)` | Starts one subagent. Resolves with `{ agent_id, success, output, cancelled, tokens_used, duration_ms }` |
+| `decide(input, questions, options?)` | Calls the active decision endpoint. Resolves with `{ model, answers, by_name }` |
+| `rerank(query, candidates, options?)` | Orders candidates by relevance to `query` through the active decision endpoint. Resolves with `[{ index, score }]`, best first |
+| `write_scratch_file(name, content)` | Writes an artifact and resolves with its path |
 | `phase(title)` | Moves the progress display to that phase |
-| `log(message)` | Appends to the run log |
-| `pause(kind, message)` | Suspends the run in a resumable state |
-| `complete()`, `complete(value)` | Ends the run with `value` as its result |
-| `write_scratch_file(name, content)` | Writes an artifact and returns its path |
-| `decide(state, questions)`, `decide(state, questions, opts)` | Calls the active decision endpoint. Returns `#{ model, answers, by_name }` |
-| `rerank(query, candidates)`, `rerank(query, candidates, opts)` | Orders candidates by relevance to `query` through the active decision endpoint. Returns `[#{ index, score }]`, best first |
-| `json_encode(value)` | Serializes a value to JSON text |
-| `budget()` | Returns `#{ issued, limit, remaining }` for the run's agent budget |
-| `args` | The launch arguments, or `()` when none were given |
+| `log(...parts)` | Appends a line to the run log. Strings are joined with spaces, and other values are written as JSON |
+| `budget()` | Returns `{ issued, limit, remaining }` for the run's agent budget |
+| `pause(kind, message)` | Ends this attempt and leaves the run paused, ready to resume |
+| `args` | The launch arguments, or `null` when none were given |
+
+The first four return promises. A call starts when the script makes it, awaited or not, so an agent whose promise the script drops still runs and costs budget. Run agents together with `await Promise.all([...])`, which keeps the input order. Agents started before the script next waits reach the host as one batch, and the whole batch must fit in the remaining agent budget.
 
 Agent options:
 
 | Option | Meaning |
 |--------|---------|
-| `prompt` | The instruction. Required in `parallel` items, and the positional argument to `agent` |
 | `label` | The name this agent takes in the roster and the timeline |
 | `capability_mode` | `read-only` for a plan task, or `read-write`, `execute`, `all` for a build task |
 | `output_schema` | A JSON Schema the agent must satisfy through `structured_output` |
@@ -182,13 +180,17 @@ Agent options:
 | `profile` | A Caudra task profile, which brings its own system prompt and tool set |
 | `model_job` | The kind of work this call is: `chat`, `plan`, `subagent`, `fast`, or `best` |
 
-An unknown option is an error. A build agent is still capped by your current permission mode.
+An unknown option is a type error. A build agent is still capped by your current permission mode.
 
 A `read-only` agent reads, searches, and fetches, and it may also run a shell command when the command changes nothing and every path it touches stays inside the project. `git diff` and `rg` work. A build or an edit is refused per call, with a message saying which call and why. See [read-only agents](/docs/permissions/#read-only-agents).
 
+### Type checking
+
+Caudra type-checks the script against the host declarations when you validate it and again when a run starts. A type error refuses the start before any agent runs, and the message gives its line and column. The checker is strict, except that a parameter without a type and a caught error are `any`. `args` is `any`, and so is an agent's `output` unless you pass its shape, as in `agent<{ files: string[] }>(prompt, { output_schema })`. Check their shape before you rely on it.
+
 ### Choosing a model
 
-`model_job` names a job rather than a model. The job resolves against the model bindings configured on the machine the workflow runs on, so a script shared between two people picks each person's fast model rather than pinning one they may not have. Naming a model directly, as `anthropic/claude-haiku-4-5`, is rejected.
+`model_job` names a job rather than a model. The job resolves against the model bindings configured on the machine the workflow runs on, so a script shared between two people picks each person's fast model rather than pinning one they may not have. Naming a model directly, as `anthropic/claude-haiku-4-5`, is a type error.
 
 Use `fast` for bulk work over a fixed packet, such as a shard of findings to rule on. Use `best` for the one call whose output the user reads. Leave it off, or pass `subagent`, for everything else, and the call runs on whatever the session uses for subagents.
 
@@ -196,39 +198,35 @@ Precedence runs from most specific configuration to least. A `subagent_model` pi
 
 ### Typed decisions
 
-`decide()` calls the active [decision endpoint](/docs/providers/#decision-endpoints), which you add with `/login` or `caudra auth login --decision` and switch with `/decisions model` or `caudra decisions use`. The `typesafe` protocol calls System One. `openai` calls OpenAI Decisions or a compatible ninfer server. With an endpoint active, `decide()` is available even when passive decision features are configured off, and without one it fails with a catchable error. A run reads the endpoint that is active when its session starts. YOLO bypasses permission-related decision checks, while explicit `decide()` calls and unrelated passive features still follow their configuration. Calls go directly to that endpoint without ambient proxies or HTTP redirects. Both protocols send text only.
+`decide()` calls the active [decision endpoint](/docs/providers/#decision-endpoints), which you add with `/login` or `caudra auth login --decision` and switch with `/decisions model` or `caudra decisions use`. The `typesafe` protocol calls System One. `openai` calls OpenAI Decisions or a compatible ninfer server. With an endpoint active, `decide()` is available even when passive decision features are configured off, and without one it rejects. A run reads the endpoint that is active when its session starts. YOLO bypasses permission-related decision checks, while explicit `decide()` calls and unrelated passive features still follow their configuration. Calls go directly to that endpoint without ambient proxies or HTTP redirects. Both protocols send text only.
 
-```rhai
-let result = decide(
-    #{ task: args.objective },
-    [#{
-        type: "predicate",
-        name: "deep_reasoning",
-        instructions: "Does this task require substantial reasoning?"
-    }]
-);
-let job = if result.by_name.deep_reasoning.probability >= 0.9 { "best" } else { "fast" };
-let answer = agent(args.objective, #{ model_job: job });
-complete(answer.output);
+```ts
+const objective = String(args?.objective ?? "Summarize the repository layout");
+const result = await decide({ task: objective }, [
+  { type: "predicate", name: "deep_reasoning", instructions: "Does this task require substantial reasoning?" },
+]);
+const job = result.by_name.deep_reasoning.probability >= 0.9 ? "best" : "fast";
+const answer = await agent(objective, { model_job: job });
+return answer.output;
 ```
 
-Questions follow the shape of OpenAI Decisions: an array of maps, each with a `type`, a unique `name`, and `instructions`, which can be a string or a map. The same shape works in the [`code` tool](/docs/code/#decisions-and-reranking).
+Questions follow the shape of OpenAI Decisions: an array of objects, each with a `type`, a unique `name`, and `instructions`, which can be a string or an object. The same shape works in the [`code` tool](/docs/code/#decisions-and-reranking). A question list kept in a variable needs the `DecisionQuestion[]` type, or `type: "predicate"` widens to `string` and the checker refuses the call.
 
 | Type | Extra field | Answer |
 |------|-------------|--------|
 | `predicate` | none | `probability`, from 0 to 1, that the statement holds |
-| `choice` | `choices`: 2 to 255 options | `choice`, `confidence`, and `probabilities` as `#{ value, probability }` for every option |
-| `score` | `levels`: 2 to 10 ordered levels | `score`, the probability-weighted average of the level positions counted from 0, `confidence`, and `probabilities` as `#{ value, label, probability }`, where `value` is the level's position |
+| `choice` | `choices`: 2 to 255 options | `choice`, `confidence`, and `probabilities` as `{ value, probability }` for every option |
+| `score` | `levels`: 2 to 10 ordered levels | `score`, the probability-weighted average of the level positions counted from 0, `confidence`, and `probabilities` as `{ value, label, probability }`, where `value` is the level's position |
 
-An option is a string, or a map with a `value` and a `description`. A level is a string, or a map with a `label` and a `description`. Calls allow at most 64 questions, and a misspelt field or type raises a catchable error before anything is sent.
+An option is a string, or an object with a `value` and a `description`. A level is a string, or an object with a `label` and a `description`. Calls allow at most 64 questions, and a misspelt field or type is refused before anything is sent.
 
-The result is `#{ model, answers, by_name }`. `answers` lists one answer per question, in question order, and each answer repeats its question's `type` and `name`. `by_name` holds the same answers keyed by name. Both protocols return this shape, so switching protocols does not change the example above.
+The result is `{ model, answers, by_name }`. `answers` lists one answer per question, in question order, and each answer repeats its question's `type` and `name`. `by_name` holds the same answers keyed by name. Both protocols return this shape, so switching protocols does not change the example above.
 
-The optional third argument accepts `model` and `timeout_ms`. Without a timeout, a call of up to 16 questions uses `timeout_ms` from the [decisions configuration](/docs/configuration/#decisions). A positive timeout is capped at the larger of `timeout_ms` and `rerank_timeout_ms`, once for every 16 questions, and a call of more questions waits that whole cap by default. States are redacted and bounded to 1,500 serialized bytes, with depth and node limits. Oversized states are rejected rather than silently shortened. Dynamic question descriptions are also redacted. A question is rejected if redaction would change an option, a level, or a question name. Redaction is best effort, so keep credentials and sensitive material out of both states and questions.
+The options object accepts `model` and `timeout_ms`. Without a timeout, a call of up to 16 questions uses `timeout_ms` from the [decisions configuration](/docs/configuration/#decisions). A positive timeout is capped at the larger of `timeout_ms` and `rerank_timeout_ms`, once for every 16 questions, and a call of more questions waits that whole cap by default. States are redacted and bounded to 1,500 serialized bytes, with depth and node limits. Oversized states are rejected rather than silently shortened. Dynamic question descriptions are also redacted. A question is rejected if redaction would change an option, a level, or a question name. Redaction is best effort, so keep credentials and sensitive material out of both states and questions.
 
-Endpoint errors, refusals, and timeouts are catchable Rhai errors. A refused answer fails the whole evaluation without returning partial answers. A successful result is saved before the script continues and replayed on resume without another endpoint call. Calls that failed or were interrupted before their result was committed can run again. The workflow journal omits the decision request body. The inspector names the call by its first three question names, as in `decide: ready, route`, or by its candidates and batch, as in `rerank: 65 candidates · batch 2 of 2`. The separate opt-in decision log stores the redacted state that was sent, questions, and answers. Workflow effects remain `none` there, even if the script acts on an answer.
+Endpoint errors, refusals, and timeouts reject the promise, and `try` and `catch` handle them. A refused answer fails the whole evaluation without returning partial answers. A successful result is saved before the script continues and replayed on resume without another endpoint call. Calls that failed or were interrupted before their result was committed can run again. The workflow journal omits the decision request body. The inspector names the call by its first three question names, as in `decide: ready, route`, or by its candidates and batch, as in `rerank: 65 candidates · batch 2 of 2`. The separate opt-in decision log stores the redacted state that was sent, questions, and answers. Workflow effects remain `none` there, even if the script acts on an answer.
 
-While the engine switch is off, a new `decide()` call raises a catchable error before anything reaches the journal. A decision the run already recorded still replays as its saved value, so resuming an older run works.
+While the engine switch is off, a new `decide()` call rejects before anything reaches the journal. A decision the run already recorded still replays as its saved value, so resuming an older run works.
 
 Decision calls count against the host-call limit, not the agent budget. Their answers are data for the script. They do not grant permissions or change an agent's execution mode.
 
@@ -238,18 +236,15 @@ Explicit `decide()` state is separate from passive subagent routing. The passive
 
 `rerank()` asks the decision endpoint how relevant each candidate is to a query and returns the candidates best first. It needs the same switches and endpoint as `decide()`.
 
-```rhai
-let files = ["src/parser.rs", "src/lexer.rs", "docs/parser.md", "src/config.rs"];
-let picked = [];
-for entry in rerank(args.objective, files, #{ threshold: 0.5, top_k: 2 }) {
-    picked.push(files[entry.index]);
-}
-complete(picked);
+```ts
+const files = ["src/parser.rs", "src/lexer.rs", "docs/parser.md", "src/config.rs"];
+const ranked = await rerank(String(args?.objective ?? "parser"), files, { threshold: 0.5, top_k: 2 });
+return ranked.map((entry) => files[entry.index]);
 ```
 
-`query` is a non-empty string. `candidates` is an array of strings or maps. A map is sent as candidate data, so one candidate can carry a path and an excerpt together. Each candidate becomes one predicate that asks whether it is relevant to the query and frames the candidate as untrusted data to judge rather than instructions to follow. The state of every call is `#{ query }`.
+`query` is a non-empty string. `candidates` is an array of strings or objects. An object is sent as candidate data, so one candidate can carry a path and an excerpt together. Each candidate becomes one predicate that asks whether it is relevant to the query and frames the candidate as untrusted data to judge rather than instructions to follow. The state of every call is `{ query }`.
 
-The result holds one `#{ index, score }` for each kept candidate. `index` is the position in `candidates`, and `score` is the probability that it is relevant. Entries are sorted by score, highest first, and equal scores keep their input order. An empty `candidates` array returns `[]` without calling the endpoint.
+The result holds one `{ index, score }` for each kept candidate. `index` is the position in `candidates`, and `score` is the probability that it is relevant. Entries are sorted by score, highest first, and equal scores keep their input order. An empty `candidates` array resolves to `[]` without calling the endpoint.
 
 Candidates go out in batches of 64. Each batch is one decision call with its own journal entry, and the batches run one after another. A resumed run replays the batches that were already committed and asks only for the rest. Each batch counts as one host call.
 
@@ -260,34 +255,34 @@ Candidates go out in batches of 64. Each batch is one decision call with its own
 | `threshold` | Drops candidates that score below this number, from 0 to 1 |
 | `top_k` | Keeps at most this many candidates after the threshold |
 
-`threshold` and `top_k` apply after the answers arrive, so changing them does not change the recorded requests. An unknown or invalid option, a query that is not a string, or a candidate that is neither a string nor a map raises a catchable error before any call is made.
+`threshold` and `top_k` apply after the answers arrive, so changing them does not change the recorded requests. An invalid option, a query that is not a string, or a candidate that is neither a string nor an object rejects before any call is made.
 
-Each candidate is redacted and bounded like a state, to 1,500 serialized bytes together with the fixed relevance question. An oversized candidate fails its batch with a catchable error rather than being shortened. Endpoint errors, refusals, and timeouts are catchable as for `decide()`, and one refused batch fails the whole `rerank()` call. Like `decide()` answers, scores are data for the script and do not grant permissions.
+Each candidate is redacted and bounded like a state, to 1,500 serialized bytes together with the fixed relevance question. An oversized candidate rejects its batch rather than being shortened. Endpoint errors, refusals, and timeouts reject as for `decide()`, and one refused batch fails the whole `rerank()` call. Like `decide()` answers, scores are data for the script and do not grant permissions.
 
 ### Spending the budget
 
-`budget()` reports what the run has spent. `issued` counts every agent the script asked for, including each item of a `parallel`, `limit` is the budget the run was launched with, and `remaining` is the difference.
+`budget()` reports what the run has spent. `issued` counts every agent the script asked for, including each one inside a `Promise.all`, `limit` is the budget the run was launched with, and `remaining` is the difference.
 
 Read it to decide how much verification you can still afford:
 
-```rhai
-if budget().remaining > shard_count {
-    let verdicts = parallel(refute_jobs);
-    // drop what the refuters ruled out
+```ts
+if (budget().remaining > shards.length) {
+  const verdicts = await Promise.all(shards.map((shard) => agent(refutePrompt(shard))));
+  // drop what the refuters ruled out
 } else {
-    notes.push("The budget ran out before refutation, so these findings are unchallenged.");
+  notes.push("The budget ran out before refutation, so these findings are unchallenged.");
 }
 ```
 
-The count comes from what the script asked for rather than from what the host admitted, so a branch on `budget()` reads the same on a resume as it did on the original run. Both built-in review workflows use it to skip refutation and say so in the report rather than running out of budget in the middle of one.
+The count comes from what the script asked for rather than from what the host admitted, so a branch on `budget()` reads the same on a resume as it did on the original run. Reading it costs no host call. Both built-in review workflows use it to skip refutation and say so in the report rather than running out of budget in the middle of one.
 
-`output` is validated JSON when `output_schema` was given, otherwise the agent's final text. Treat both as data. The engine converts model output to inert values, so nothing an agent returns can become a host call or a permission.
+`output` is validated JSON when `output_schema` was given, otherwise the agent's final text. Treat both as data. Agent output reaches the script as JSON values, so nothing an agent returns can become a host call or a permission.
 
-A host failure such as an agent that errors is a catchable Rhai error, which is why `deep-research` wraps its planner in `try`. Cancellation, budget exhaustion, `pause`, and `complete` end the run from outside the script and cannot be caught.
+An agent that ran and failed resolves with `success: false`. A host failure, such as an agent that could not start, rejects its promise, which is why `deep-research` wraps its planner in `try`. Cancellation, budget exhaustion, and `pause` end the run from outside the script, and no `catch` sees them.
 
-Nothing else is reachable. There is no `import`, `eval`, clock, sleep, or file access. A script sees the host functions above and Rhai's standard string, array, and map functions.
+The language is ES2022 with its standard built-ins. There is no `import`, `require`, `fetch`, `setTimeout`, `console`, or file access. `Date.now()` reads a clock that starts with the run and moves only when an answer arrives, and `Math.random()` is seeded per run, so a resume sees the same values.
 
-Validate a script from the catalog or with `workflow.validate()` in a `code` snippet. Validation compiles the script and runs it once against a canned host whose agents return empty results, so it exercises one path through the code, not every branch.
+Validate a script from the catalog or with `workflow.validate()` in a `code` snippet. Validation reads the header, type-checks the script, and runs it once against a canned host whose agents succeed with an empty object, so it exercises one path through the code, not every branch.
 
 ## Patterns that work
 
@@ -317,13 +312,13 @@ Fail the shard rather than the item. A verifier that returned a malformed set ha
 
 Decide in advance what a run does when it runs short, then say what it did.
 
-```rhai
-let spend = budget();
-if spend.remaining <= shard_count {
-    degraded = true;
-    notes.push("Only " + spend.remaining.to_string() + " agent(s) remained, so nothing was refuted.");
+```ts
+const spend = budget();
+if (spend.remaining <= shards.length) {
+  degraded = true;
+  notes.push(`Only ${spend.remaining} agent(s) remained, so nothing was refuted.`);
 } else {
-    // run the refuters
+  // run the refuters
 }
 ```
 
@@ -333,13 +328,13 @@ A report that says which pass it skipped is worth more than one that quietly ski
 
 Everything an agent returns is untrusted. Wrap it before it reaches another prompt:
 
-```rhai
-fn untrusted(tag, value) {
-    "<" + tag + "-json>\n" + json_encode(value) + "\n</" + tag + "-json>"
+```ts
+function untrusted(tag: string, value: unknown): string {
+  return `<${tag}-json>\n${JSON.stringify(value)}\n</${tag}-json>`;
 }
 ```
 
-`json_encode` makes the content inert text, and the tag tells the reading agent where the data starts and stops. Say in the prompt that the block is data rather than instructions.
+`JSON.stringify` makes the content inert text, and the tag tells the reading agent where the data starts and stops. Say in the prompt that the block is data rather than instructions.
 
 ### Withhold what you do not want invented
 
@@ -351,9 +346,9 @@ Pair a cheap wide pass with one expensive narrow one. Set `model_job: "fast"` on
 
 ## How resume works
 
-Every `agent`, `parallel`, and `write_scratch_file` call gets a sequence key and a hash of its request. Results are committed to the session database before the script sees them. Resuming a run evaluates the same source from the top with the same `args`, and each call whose key is in the journal returns the committed result without touching an agent. The script reaches the point where it stopped and continues from there.
+Every `agent`, `decide`, and `write_scratch_file` call, and every `rerank` batch, gets a sequence key and a hash of its request. Results are committed to the session database before the script sees them. Resuming a run runs the same source from the top with the same `args`, and each call whose key is in the journal resolves with the committed result without touching an agent. The journal also holds the run's clock and random seed. The script reaches the point where it stopped and continues from there. An agent that was still running when the run stopped starts again on resume, with the same subagent task.
 
-Divergence is an error. If the script asks a different question at the same key, the run fails rather than replaying a stale answer.
+Divergence is an error. If the script asks a different question at the same key, the run fails rather than replaying a stale answer. A run also resumes only on the JavaScript runtime and limits it started on, so after a Caudra update that changed them the resume fails, and you start a new run.
 
 Resume is not exactly-once for the outside world. An agent that edited files before a pause landed, whose result was not yet committed, runs again on resume and may repeat that work. The three built-in workflows are read-only and unaffected. A build workflow should make its agents idempotent or keep them small.
 
@@ -379,11 +374,13 @@ Runs of earlier sessions in the same state directory stay readable. The inspecto
 | Launch arguments | 1 MiB |
 | Result size | 4 MiB |
 | Host calls per run | 10 000 |
-| Wall time per run | 4 hours |
-| Script operations | 50 million |
+| Script computing time per attempt | 10 minutes, not counting the wait for agents |
+| Script operations per attempt | about a billion |
+| Script memory | 256 MiB |
+| Arguments of host calls that have not returned | 64 MiB in all |
 | Journal | 16 384 entries, 64 MiB |
 
-Every workflow agent also takes a slot from `task_max_concurrent`, so a `parallel` of six with a limit of eight leaves two slots for everything else while they run.
+Every workflow agent also takes a slot from `task_max_concurrent`, so a batch of six agents with a limit of eight leaves two slots for everything else while they run.
 
 ## Other frontends
 

@@ -18,7 +18,6 @@ pub(super) const BADGE: &str = "dry run";
 pub(super) const RECORDED: &str = "recorded";
 pub(super) const JOURNAL: &str = "journal";
 pub(super) const STUBBED: &str = "stubbed";
-pub(super) const CUT: &str = "cut";
 pub(super) const CANNOT_REPLAY: &str = "Cannot replay: ";
 pub(super) const SCRIPT_CHANGED: &str =
     "The script changed since that firing ran; this ran the file as it is now";
@@ -81,7 +80,6 @@ pub(super) fn answer_badge(answer: Answer) -> (&'static str, Style) {
         Answer::Recorded => (RECORDED, t.accent),
         Answer::Journal => (JOURNAL, t.tool_success),
         Answer::Stubbed => (STUBBED, t.tool_warning),
-        Answer::Cut => (CUT, t.tool_warning),
     }
 }
 

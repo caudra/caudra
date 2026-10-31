@@ -1,0 +1,27 @@
+[package]
+name = "workcell-js-runtime"
+description = "Deterministic, bounded JavaScript runs on the QuickJS guest under wasmtime"
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[dependencies]
+async-lock.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, default-features = true }
+smol.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-typescript.workspace = true
+wasmtime.workspace = true
+workspace-hack.workspace = true
+
+[dev-dependencies]
+test-case.workspace = true
+
+[lints]
+workspace = true

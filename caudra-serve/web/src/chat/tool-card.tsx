@@ -127,7 +127,7 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
           : preview?.patch?.length ? <StructuredOutput output={{ Patch: { files: preview.patch } }} />
           : preview?.todos ? <StructuredOutput output={{ TodoList: preview.todos }} />
           : preview?.roster ? <StructuredOutput output={{ Batch: { entries: preview.roster, text: "" } }} />
-          : preview?.body ? hints?.live === "markdown" ? <Markdown text={preview.body} /> : <CodeBlock text={preview.body} language={call.toolName === "code" ? "python" : "shellscript"} />
+          : preview?.body ? hints?.live === "markdown" ? <Markdown text={preview.body} /> : <CodeBlock text={preview.body} language={call.toolName === "code" ? "typescript" : "shellscript"} />
           : call.content.length === 0 ? (
           <p className="text-xs text-muted-foreground">No output yet.</p>
         ) : (

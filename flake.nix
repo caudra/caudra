@@ -37,6 +37,21 @@
           )
         );
 
+      wasmTarget = "wasm32-unknown-unknown";
+
+      # Unwrapped clang: the cc-wrapper adds host flags that the wasm32 backend rejects.
+      wasmCompiler =
+        pkgs:
+        let
+          llvm = pkgs.llvmPackages_18;
+        in
+        {
+          CC_wasm32_unknown_unknown = pkgs.writeShellScript "wasm-clang" ''
+            exec ${llvm.clang-unwrapped}/bin/clang -resource-dir=${llvm.clang}/resource-root "$@"
+          '';
+          AR_wasm32_unknown_unknown = "${llvm.bintools-unwrapped}/bin/llvm-ar";
+        };
+
       mkCraneLib =
         pkgs:
         let
@@ -45,6 +60,7 @@
               "rust-src"
               "rust-analyzer"
             ];
+            targets = [ wasmTarget ];
           };
         in
         (crane.mkLib pkgs).overrideToolchain rustToolchain;
@@ -64,10 +80,15 @@
             || (builtins.match ".*/decisions/questions/.*" path != null)
             || (builtins.match ".*/caudra-workflow/(builtins|skill)/.*" path != null)
             || (builtins.match ".*/caudra-automation/(skill|tests/examples)/.*" path != null)
+            || (
+              builtins.match ".*/caudra-(emil|mattpocock|pstack)/(upstream|translated|caudra|automations)/.*" path
+              != null
+            )
             || (builtins.match ".*/docs/(content|examples)/.*" path != null)
             || (lib.hasSuffix "/docs/navigation.json" path)
             || (lib.hasSuffix "/models/bundled.json" path)
             || (builtins.match ".*/release-notes/.*" path != null)
+            || (builtins.match ".*\\.(js|mjs|ts)" path != null)
             || (builtins.match ".*/workcell/.*/(queries|rules.*|fixtures|evals)/.*" path != null)
             || (builtins.match ".*/workcell/fixtures/.*" path != null)
             || (builtins.match ".*/caudra-serve/(web|src/placeholder)/.*" path != null)
@@ -118,8 +139,6 @@
       #   mismatch that prints the real hash. This is both the recovery
       #   path for updates and a hard stop if pinned content ever changes.
       gitDepHashes = {
-        "git+https://github.com/pydantic/monty.git?tag=1.4.0#4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6" =
-          "sha256-3hFOGH3tu5u4ZueHcLVV2O2GWVMnSvtgSEx+hSJ4CFw=";
         "git+https://github.com/tensorninja/tla-rs?rev=807f334a2825cd6f225fc9a61870d1ab6e4acd86#807f334a2825cd6f225fc9a61870d1ab6e4acd86" =
           "sha256-PjuAUIedfnuk9I3rYzWjbqhdirzmyJBQWnbmbJKhVm4=";
       };
@@ -155,44 +174,48 @@
         let
           craneLib = mkCraneLib pkgs;
           workspaceSrc = mkWorkspaceSrc craneLib;
-          montySrc = builtins.fetchTree {
-            type = "github";
-            owner = "pydantic";
-            repo = "monty";
-            rev = "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6";
-            narHash = "sha256-3hFOGH3tu5u4ZueHcLVV2O2GWVMnSvtgSEx+hSJ4CFw=";
-          };
-          montyVendorDeps = craneLib.vendorCargoDeps { src = montySrc; };
-          montyAttributionVendor = pkgs.runCommandLocal "monty-attribution-vendor" { } (
-            materializeVendor montyVendorDeps
+          # Own Cargo.lock outside the workspace, like scripts/build-js-guest.py.
+          jsGuestSrc = craneLib.cleanCargoSource ./workcell/crates/js-guest;
+          jsGuestVendorDeps = craneLib.vendorCargoDeps { src = jsGuestSrc; };
+          jsGuestAttributionVendor = pkgs.runCommandLocal "js-guest-attribution-vendor" { } (
+            materializeVendor jsGuestVendorDeps
           );
-          montyWorker = craneLib.buildPackage {
-            pname = "caudra-monty-worker";
-            version = "1.4.0";
-            src = montySrc;
-            cargoVendorDir = montyVendorDeps;
-            cargoExtraArgs = "--locked --package monty-runtime --no-default-features";
-            CARGO_PROFILE_RELEASE_LTO = "thin";
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
-            CARGO_PROFILE_RELEASE_STRIP = "none";
-            outputs = [
-              "out"
-              "debug"
-            ];
-            doCheck = false;
-            installPhaseCommand = ''
-              mkdir -p $out/bin $debug/bin
-              cp target/release/monty $debug/bin/monty
-              cp target/release/monty $out/bin/monty
-              $STRIP $out/bin/monty
-              $out/bin/monty --version | grep -qx 'monty-runtime 1.4.0'
-            '';
-            dontStrip = true;
-          };
+          jsGuest = craneLib.buildPackage (
+            wasmCompiler pkgs
+            // {
+              pname = "workcell-js-guest";
+              version = "0.1.0";
+              src = jsGuestSrc;
+              cargoVendorDir = jsGuestVendorDeps;
+              strictDeps = true;
+              doCheck = false;
+              CARGO_BUILD_TARGET = wasmTarget;
+              cargoExtraArgs = "--locked";
+              preBuild = ''
+                export CFLAGS_wasm32_unknown_unknown="-ffile-prefix-map=$PWD=/guest"
+                export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--remap-path-prefix=$PWD=/guest"
+              '';
+              installPhaseCommand = ''
+                mkdir -p $out
+                cp target/${wasmTarget}/release/workcell_js_guest.wasm $out/js-guest.wasm
+              '';
+            }
+          );
 
-          # TODO: Upstream monty includes a relative README path that doesn't
-          # survive nix vendoring. Remove this once `monty` stops including
-          # the relative path
+          # The pinned tarball scripts/build-js-guest.py fetches, gzipped the same way.
+          typescriptJs =
+            pkgs.runCommandLocal "typescript-js-5.9.3"
+              {
+                src = pkgs.fetchurl {
+                  url = "https://registry.npmjs.org/typescript/-/typescript-5.9.3.tgz";
+                  hash = "sha256-EOEIyc99Xyh5BT3/GFFftAWr8szvY+qvAX2cVxaHodM=";
+                };
+              }
+              ''
+                mkdir $out
+                tar -xzOf $src package/lib/typescript.js | gzip -9n > $out/typescript.js.gz
+              '';
+
           vendorDeps = craneLib.vendorCargoDeps {
             src = workspaceSrc;
             outputHashes = gitDepHashes;
@@ -211,21 +234,7 @@
                 '';
               });
           };
-          cargoVendorDir = pkgs.runCommandLocal "vendor-cargo-deps" { } ''
-            cp -rL ${vendorDeps} $out
-            chmod -R +w $out
-            # config.toml has absolute paths to the original vendor dir;
-            # rewrite them to point to our patched copy
-            substituteInPlace "$out/config.toml" \
-              --replace-fail "${vendorDeps}" "$out"
-            find "$out" -name "*.rs" -print0 | while IFS= read -r -d "" f; do
-              if grep -qF '#![doc = include_str!("../../../README.md")]' "$f"; then
-                substituteInPlace "$f" \
-                  --replace-fail '#![doc = include_str!("../../../README.md")]' \
-                            '#![doc = "Monty Python bridge."]'
-              fi
-            done
-          '';
+          cargoVendorDir = pkgs.runCommandLocal "vendor-cargo-deps" { } (materializeVendor vendorDeps);
 
           webUiDeps = pkgs.stdenvNoCC.mkDerivation {
             pname = "caudra-web-ui-deps";
@@ -299,7 +308,8 @@
             ];
             inherit cargoVendorDir;
             WORKCELL_BASH_EXECUTABLE = "${pkgs.bash}/bin/bash";
-            WORKCELL_BUNDLED_MONTY_WORKER = "${montyWorker}/bin/monty";
+            WORKCELL_JS_GUEST_WASM = "${jsGuest}/js-guest.wasm";
+            WORKCELL_TYPESCRIPT_JS_GZ = "${typescriptJs}/typescript.js.gz";
             CARGO_PROFILE_RELEASE_STRIP = "none";
           };
 
@@ -314,6 +324,8 @@
           );
         in
         {
+          js-guest = jsGuest;
+          typescript-js = typescriptJs;
           web-ui = webUi;
           default = craneLib.buildPackage (
             commonArgs
@@ -328,18 +340,15 @@
                 "out"
                 "debug"
               ];
+              # The guest graph resolves from its own lockfile, so point its directory at its vendor.
               postBuild = ''
-                worker_source="$(mktemp -d)"
-                cp -r ${montySrc}/. "$worker_source/"
-                chmod -R u+w "$worker_source"
-                mkdir -p "$worker_source/.cargo"
-                cp ${montyAttributionVendor}/config.toml "$worker_source/.cargo/config.toml"
+                mkdir -p workcell/crates/js-guest/.cargo
+                cp ${jsGuestAttributionVendor}/config.toml workcell/crates/js-guest/.cargo/config.toml
                 ln -s ${webUiDeps} caudra-serve/web/node_modules
                 CARGO_NET_OFFLINE=true python3 scripts/build-attribution.py \
                   --manifest-path Cargo.toml --package ${packageName} --features web-ui \
                   --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
-                  --worker-manifest-path "$worker_source/Cargo.toml" \
-                  --worker-package monty-runtime --output-dir licenses
+                  --output-dir licenses
                 test -s licenses/manifest.json
               '';
               installPhaseCommand = ''
@@ -348,7 +357,6 @@
                 cp -r licenses $out/share/licenses/caudra
                 ln -s $out/share/licenses/caudra $debug/share/licenses/caudra
                 cp target/release/caudra $debug/bin/caudra
-                ln -s ${montyWorker.debug}/bin/monty $debug/bin/monty
                 cp target/release/caudra $out/bin/caudra
                 $STRIP $out/bin/caudra
               '';
@@ -371,8 +379,7 @@
                   printf '%s\n' "$smoke_output" >&2
                   exit 1
                 fi
-                if ! printf '%s\n' "$smoke_output" | grep -qx code ||
-                  printf '%s\n' "$smoke_output" | grep -q 'The code tool is unavailable'; then
+                if ! printf '%s\n' "$smoke_output" | grep -qx code; then
                   printf '%s\n' "$smoke_output" >&2
                   exit 1
                 fi
@@ -471,30 +478,33 @@
           certs = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         in
         {
-          default = craneLib.devShell {
-            packages = with pkgs; [
-              bash
-              cargo-machete
-              cargo-nextest
-              git
-              gnumake
-              openssl
-              perl
-              pkg-config
-              python3
-              ripgrep
-              ruff
-              stylua
-              ty
-            ];
+          default = craneLib.devShell (
+            wasmCompiler pkgs
+            // {
+              packages = with pkgs; [
+                bash
+                cargo-machete
+                cargo-nextest
+                git
+                gnumake
+                openssl
+                perl
+                pkg-config
+                python3
+                ripgrep
+                ruff
+                stylua
+                ty
+              ];
 
-            SSL_CERT_FILE = certs;
-            NIX_SSL_CERT_FILE = certs;
+              SSL_CERT_FILE = certs;
+              NIX_SSL_CERT_FILE = certs;
 
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-              pkgs.stdenv.cc.cc.lib
-            ];
-          };
+              LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+                pkgs.stdenv.cc.cc.lib
+              ];
+            }
+          );
         }
       );
 

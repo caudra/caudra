@@ -1575,7 +1575,7 @@ version = 2
 # [mcp.filesystem]
 # Each [mcp.NAME] table is one server, and a stdio server like this one runs
 # `command`. NAME is 1 to 64 ASCII letters, digits, and hyphens, and cannot be
-# the name of a built-in tool. In the `code` tool the server is a Python
+# the name of a built-in tool. In the `code` tool the server is a JavaScript
 # namespace, and its tools are that namespace's async functions.
 
 # Start the server. `/mcp` sets this key when it turns a server on or off.

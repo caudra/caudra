@@ -1,6 +1,7 @@
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner as script_runner;
 use caudra_agent::mcp::config::{http_endpoints, load_global_config};
 use caudra_agent::tools::{RegistryError, ToolRegistry};
@@ -30,7 +31,7 @@ use caudra_workcell::host_contract::ShellEnvironmentSelection;
 use caudra_workcell::{
     GuestShellEnvironment, HostError, NamedBearerCredential, RemoteConnectionStatus,
     RemoteHostRegistrationError, RemoteWorkcellClient, RemoteWorkcellError, RemoteWorkcellHost,
-    ShellEnvironmentTarget, WorkcellHost, WorkcellScriptRunner,
+    ShellEnvironmentTarget, WorkcellHost,
 };
 use caudra_workspace::{
     DirectoryNavigation, IdentifierError, SessionBindingId, WorkspaceCapability, WorkspaceError,
@@ -42,7 +43,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cli::WorkcellSelectorArgs;
 
-const WORKCELL_CODE_WORKER_ENV: &str = "WORKCELL_MCP_CODE_WORKER";
 const PENDING_REACHABLE_REMEDY: &str = "reconcile it, or inspect its effects and acknowledge it";
 const PENDING_UNREACHABLE_REMEDY: &str = "it ran on an earlier workspace generation and cannot be reconciled; inspect its effects and acknowledge it";
 
@@ -340,9 +340,7 @@ impl WorkcellRuntime {
             features,
         )
         .map_err(WorkcellRuntimeError::Registry)?;
-        script_runner::install(Arc::new(WorkcellScriptRunner::standalone(
-            std::env::var_os(WORKCELL_CODE_WORKER_ENV).map(PathBuf::from),
-        )));
+        install_code_runner();
         Ok(Self {
             backend: WorkcellBackend::Remote(host),
             workspace_session: Some(workspace_session),
@@ -361,14 +359,12 @@ impl WorkcellRuntime {
         registry: &ToolRegistry,
         features: FeatureFlags,
     ) -> Result<Self, WorkcellRuntimeError> {
-        let worker = std::env::var_os(WORKCELL_CODE_WORKER_ENV).map(PathBuf::from);
-        let host = WorkcellHost::new_production(client_cwd, worker.as_deref())
-            .map_err(WorkcellRuntimeError::Embedded)?;
+        let host = WorkcellHost::new(client_cwd).map_err(WorkcellRuntimeError::Embedded)?;
         host.register(registry)
             .map_err(WorkcellRuntimeError::Registry)?;
         caudra_agent::tools::native::register(registry, features)
             .map_err(WorkcellRuntimeError::Registry)?;
-        script_runner::install(Arc::new(host.script_runner()));
+        install_code_runner();
         for warning in host.warnings() {
             eprintln!("warning: {warning}");
         }
@@ -690,6 +686,13 @@ pub fn connect_control(
         workspace,
         _lifecycle: lifecycle,
     })
+}
+
+/// Makes the JavaScript runtime the `code` tool's runner and starts compiling it, so the first
+/// snippet waits less without holding up registration.
+fn install_code_runner() {
+    script_runner::install(Arc::new(JsRunner::default()));
+    JsRunner::warm();
 }
 
 #[cfg(test)]

@@ -60,4 +60,4 @@ Fine when genuine: anaphora in scannable checklists ("No prompt text / No model 
 - Telemetry names use the `caudra.*` namespace.
 - Mark every experimental capability as experimental. Never present one as a default.
 - Wherever Claude subscription sign-in appears, show that it is experimental and that Anthropic's terms limit Pro and Max subscriptions to official clients. Present ChatGPT, Copilot, and xAI sign-in plainly.
-- Never call the Python worker a sandbox. Tool claims follow the generated Tools page.
+- Never call the `code` tool's JavaScript runtime a sandbox. Tool claims follow the generated Tools page.

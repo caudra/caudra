@@ -2289,7 +2289,7 @@ mod tests {
             let mut app = test_app();
             let workspace = PathBuf::from(&app.state.session.cwd);
             let state = TempDir::new().unwrap();
-            let service = WorkcellHost::new(&workspace, None)
+            let service = WorkcellHost::new(&workspace)
                 .unwrap()
                 .change_service(&workspace, &StateDir::from_path(state.path().to_path_buf()));
             app.local_changes = Some(Arc::clone(&service));

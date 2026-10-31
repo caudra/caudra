@@ -16,7 +16,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
-  WORKCELL_REQUIRE_CODE_WORKER: "1"
   CAUDRA_ENABLE_UPDATE_CHECK: "0"
   BINARY_NAME: caudra
 
@@ -138,17 +137,26 @@ jobs:
       - uses: actions/cache/restore@v6.1.0
         id: cargo-cache
         with:
-          key: alpine-cargo-v1-3.24.3-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', 'scripts/build-code-worker.py') }}
+          key: alpine-cargo-v1-3.24.3-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             alpine-cargo-v1-3.24.3-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
           path: |
             ${{ runner.temp }}/alpine-cargo/registry/cache
             ${{ runner.temp }}/alpine-cargo/git/db
 
-      - uses: ./.github/actions/musl-worker
-        id: worker
+      - uses: actions/setup-python@v7
         with:
-          target: ${{ matrix.target }}
+          python-version: "3.15.1"
+
+      - name: Resolve the Alpine image and Rust toolchain
+        id: alpine
+        run: |
+          docker pull alpine:3.24.3
+          echo "image=$(docker image inspect --format '{{.Id}}' alpine:3.24.3)" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')" >> "$GITHUB_OUTPUT"
+
+      # The guest is wasm32 whatever the release target, so the runner builds it outside Alpine.
+      - uses: ./.github/actions/js-guest
 
       # The release-profile workspace crates peak near the hosted runner's 16 GB at four jobs, and
       # a runner out of memory stops without an error. Extra swap turns that into a slower build.
@@ -163,13 +171,12 @@ jobs:
 
       - name: Build in Alpine container
         env:
-          ALPINE_IMAGE: ${{ steps.worker.outputs.image }}
-          RUST_TOOLCHAIN: ${{ steps.worker.outputs.toolchain }}
+          ALPINE_IMAGE: ${{ steps.alpine.outputs.image }}
+          RUST_TOOLCHAIN: ${{ steps.alpine.outputs.toolchain }}
         run: |
           docker run --rm \
             -v "$GITHUB_WORKSPACE:/workspace" \
             -v "$RUNNER_TEMP/alpine-cargo:/cargo" \
-            -v "$GITHUB_WORKSPACE/target/code-worker/source:/cargo/registry/src" \
             -v "$CAUDRA_WEB_UI_DIST:/web-ui:ro" \
             -w /workspace \
             -e CAUDRA_WEB_UI_DIST=/web-ui \
@@ -177,7 +184,8 @@ jobs:
             -e CARGO_TERM_COLOR=always \
             -e CARGO_INCREMENTAL=0 \
             -e CARGO_NET_RETRY \
-            -e WORKCELL_REQUIRE_CODE_WORKER=1 \
+            -e WORKCELL_JS_GUEST_WASM=/workspace/target/js-guest/js-guest.wasm \
+            -e WORKCELL_TYPESCRIPT_JS_GZ=/workspace/target/js-guest/typescript.js.gz \
             -e CAUDRA_ENABLE_UPDATE_CHECK=0 \
             -e GITHUB_REF_NAME \
             -e ATTRIBUTION_LAYOUT \
@@ -190,27 +198,23 @@ jobs:
               curl --proto "=https" --tlsv1.2 --retry 5 --retry-delay 2 --retry-all-errors -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal --target ${{ matrix.target }}
               . "$CARGO_HOME/env"
               python3 scripts/time-command.py application-fetch cargo fetch --locked --manifest-path Cargo.toml
-              python3 scripts/time-command.py worker-fetch cargo fetch --locked --manifest-path "$(cat target/code-worker/source-manifest-path)"
-              export WORKCELL_BUNDLED_MONTY_WORKER="$PWD/target/code-worker/bin/monty"
+              python3 scripts/time-command.py guest-fetch cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml
               export CARGO_PROFILE_RELEASE_STRIP=none
-              python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }} --timings
+              python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
               python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
                 --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
-                --worker-manifest-path "$(cat target/code-worker/source-manifest-path)" \
-                --worker-package monty-runtime --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
+                --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
               test -s licenses/manifest.json
               mkdir -p target/release-symbols
               cp target/${{ matrix.target }}/release/caudra target/release-symbols/caudra
-              cp target/code-worker/symbols/bin/monty target/release-symbols/monty
               strip target/${{ matrix.target }}/release/caudra
               test "$(target/${{ matrix.target }}/release/caudra --version)" = "caudra ${GITHUB_REF_NAME#v}"
-              python3 scripts/time-command.py smoke-execute target/${{ matrix.target }}/release/embedded-worker-smoke
+              python3 scripts/time-command.py smoke-execute target/${{ matrix.target }}/release/js-runtime-smoke
               smoke_output="$(OPENAI_API_KEY=release-smoke \
                 XDG_CACHE_HOME="$PWD/target/release-smoke-cache" \
                 target/${{ matrix.target }}/release/caudra --model openai/gpt-5.1 \
                 tools --enabled-only --names 2>&1)"
               printf "%s\n" "$smoke_output" | grep -qx code
-              ! printf "%s\n" "$smoke_output" | grep -q "The code tool is unavailable"
               python3 scripts/serve-smoke.py target/${{ matrix.target }}/release/caudra
               '
 
@@ -326,9 +330,7 @@ jobs:
           key: release-${{ matrix.target }}
           cache-on-failure: true
 
-      - uses: ./.github/actions/code-worker
-        with:
-          timing: "true"
+      - uses: ./.github/actions/js-guest
 
       - uses: ./.github/actions/web-ui
         with:
@@ -338,33 +340,24 @@ jobs:
         shell: bash
         run: |
           python3 scripts/time-command.py application-fetch cargo fetch --locked --manifest-path Cargo.toml
-          python3 scripts/time-command.py worker-validation python3 scripts/build-code-worker.py --target ${{ matrix.target }}
-          python3 scripts/time-command.py worker-fetch cargo fetch --locked --manifest-path "$(cat target/code-worker/source-manifest-path)"
-          if [[ "${{ runner.os }}" == "Windows" ]]; then
-            worker="$PWD/target/code-worker/bin/monty.exe"
-          else
-            worker="$PWD/target/code-worker/bin/monty"
-          fi
-          export WORKCELL_BUNDLED_MONTY_WORKER="$worker"
+          python3 scripts/time-command.py guest-fetch cargo fetch --locked --manifest-path workcell/crates/js-guest/Cargo.toml
           export CARGO_PROFILE_RELEASE_STRIP=none
-          python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin embedded-worker-smoke --target ${{ matrix.target }} --timings
+          python3 scripts/time-command.py application-build cargo build --locked --release -p caudra -p caudra-workcell --features caudra-serve/web-ui --bin caudra --bin js-runtime-smoke --target ${{ matrix.target }} --timings
           python3 scripts/time-command.py attribution python3 scripts/build-attribution.py \
             --manifest-path Cargo.toml --package caudra --target ${{ matrix.target }} --features web-ui \
-            --worker-manifest-path "$(cat target/code-worker/source-manifest-path)" \
-            --worker-package monty-runtime --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
+            --output-dir licenses --layout "$ATTRIBUTION_LAYOUT"
           test -s licenses/manifest.json
           mkdir -p target/release-symbols
-          cp "$PWD/target/code-worker/symbols/bin/"* target/release-symbols/
           if [[ "${{ runner.os }}" == "Windows" ]]; then
             binary="target/${{ matrix.target }}/release/caudra.exe"
-            smoke="target/${{ matrix.target }}/release/embedded-worker-smoke.exe"
+            smoke="target/${{ matrix.target }}/release/js-runtime-smoke.exe"
             cp "$binary" target/release-symbols/
             if [[ -f "target/${{ matrix.target }}/release/caudra.pdb" ]]; then
               cp "target/${{ matrix.target }}/release/caudra.pdb" target/release-symbols/
             fi
           else
             binary="target/${{ matrix.target }}/release/caudra"
-            smoke="target/${{ matrix.target }}/release/embedded-worker-smoke"
+            smoke="target/${{ matrix.target }}/release/js-runtime-smoke"
             cp "$binary" target/release-symbols/
             strip "$binary"
           fi
@@ -374,7 +367,6 @@ jobs:
             XDG_CACHE_HOME="$PWD/target/release-smoke-cache" \
             "$binary" --model openai/gpt-5.1 tools --enabled-only --names 2>&1)"
           printf '%s\n' "$smoke_output" | grep -qx code
-          ! printf '%s\n' "$smoke_output" | grep -q 'The code tool is unavailable'
           python3 scripts/serve-smoke.py "$binary"
 
       - name: Upload build timings

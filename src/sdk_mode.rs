@@ -6368,7 +6368,7 @@ mod tests {
     const TRIGGER_INDEX: u32 = 1;
     const FIRING_REPEATS: u64 = 2;
     const FIRING_ATTEMPTS: u64 = 1;
-    const FIRING_OPERATIONS: u64 = 4;
+    const FIRING_POLLS: u64 = 4;
     const FIRING_ACTIONS: u64 = 1;
     const FIRED_AT_MS: i64 = 1_790_000_000_000;
     const STATE_REVISION: u64 = 3;
@@ -6381,7 +6381,7 @@ mod tests {
     const AUTOMATION_PROMPT: &str = "check CI";
     const CONTROL_ID: &str = "req_automation";
     const INTERRUPT: &str = "interrupt";
-    const ARMED_TRIGGER: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
     const WIRE_IDS: [&str; 2] = ["session_id", "uuid"];
     const PUMP_ROUNDS: usize = 3;
     const UNATTENDED_TURNS: u32 = 2;
@@ -6663,7 +6663,7 @@ mod tests {
                 }),
                 repeats: FIRING_REPEATS,
                 attempts: FIRING_ATTEMPTS,
-                operations: FIRING_OPERATIONS,
+                polls: FIRING_POLLS,
                 state_outcome: Some(StateOutcome::Conflict),
                 queued_at: FIRED_AT_MS,
                 deferred_until: Some(FIRED_AT_MS),
@@ -6734,7 +6734,7 @@ mod tests {
             },
             "repeats": FIRING_REPEATS,
             "attempts": FIRING_ATTEMPTS,
-            "operations": FIRING_OPERATIONS,
+            "polls": FIRING_POLLS,
             "state_outcome": "conflict",
             "queued_at": FIRED_AT_MS,
             "deferred_until": FIRED_AT_MS,
@@ -7031,7 +7031,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             ARMED_TRIGGER,
-            &format!(r#"message("{AUTOMATION_PROMPT}"); notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await message("{AUTOMATION_PROMPT}"); await notify("{NOTICE_TEXT}");"#),
         );
         let runtime = smol::block_on(sdk_runtime(&fixture));
         let automations = runtime.handle();
@@ -7175,7 +7175,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             ARMED_TRIGGER,
-            &format!(r#"notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await notify("{NOTICE_TEXT}");"#),
         );
         let wired = WiredRuntime::spawn(&fixture, sdk_deps(&fixture));
         let events = wired.runtime.handle().events();
@@ -7208,7 +7208,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             &format!(r#"{ARMED_TRIGGER}, workflows: ["{WORKFLOW_NAME}"]"#),
-            &format!(r#"start_workflow("{WORKFLOW_NAME}", #{{}});"#),
+            &format!(r#"await start_workflow("{WORKFLOW_NAME}", {{}});"#),
         );
         let (workflows, starts, _settles) = FakeWorkflows::new();
         let wired = WiredRuntime::spawn(
@@ -7257,7 +7257,7 @@ mod tests {
             &fixture.user_scripts(),
             AUTOMATION_NAME,
             ARMED_TRIGGER,
-            &format!(r#"notify("{NOTICE_TEXT}");"#),
+            &format!(r#"await notify("{NOTICE_TEXT}");"#),
         );
         let counted = StoredAutomationControls {
             unattended: StoredUnattendedTurns {

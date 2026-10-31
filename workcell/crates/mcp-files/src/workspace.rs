@@ -77,6 +77,7 @@ const LIST_INVENTORY_TTL: Duration = Duration::from_secs(30);
 const LIST_CAPACITY_MESSAGE: &str =
     "Workspace listing inventory capacity is exhausted; retry after expiry";
 const PROJECT_ASSET_HASH_BUFFER_BYTES: usize = 64 * 1_024;
+const WORKFLOW_SCRIPT_SUFFIXES: [&str; 2] = [".ts", ".js"];
 #[cfg(target_os = "linux")]
 const LIST_RESOLVE_FLAGS: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_SYMLINKS)
@@ -2791,7 +2792,9 @@ fn project_asset_kind(path: &str) -> Option<(ProjectAssetKind, ProjectAssetTrust
         && parts[0] == ".caudra"
         && parts[1] == "workflows"
         && !parts[2].starts_with('.')
-        && parts[2].ends_with(".rhai")
+        && WORKFLOW_SCRIPT_SUFFIXES
+            .iter()
+            .any(|suffix| parts[2].ends_with(suffix))
     {
         return Some((
             ProjectAssetKind::Workflow,
@@ -5093,7 +5096,7 @@ mod tests {
         fs::write(root.join(".caudra/skills/release/SKILL.md"), "skill")
             .await
             .unwrap();
-        fs::write(root.join(".caudra/workflows/review.rhai"), "workflow")
+        fs::write(root.join(".caudra/workflows/review.ts"), "workflow")
             .await
             .unwrap();
         fs::write(root.join(".caudra/commands/review.md"), "command")
@@ -5156,7 +5159,7 @@ mod tests {
                 ".caudra/commands/review.md",
                 ".caudra/permissions.toml",
                 ".caudra/skills/release/SKILL.md",
-                ".caudra/workflows/review.rhai",
+                ".caudra/workflows/review.ts",
                 ".claude/commands/compat.md",
                 ".opencode/commands/build.md",
                 "AGENTS.md",

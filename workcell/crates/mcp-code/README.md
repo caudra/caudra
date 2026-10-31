@@ -1,69 +1,42 @@
 # workcell-mcp-code
 
-`workcell-mcp-code` implements Workcell's `code` MCP tool. It evaluates a bounded Python
-snippet in a separate [Monty](https://github.com/pydantic/monty) worker process, returns the value of
-the final expression as JSON alongside captured output, and converts interpreter failures into a
-structured taxonomy with guidance aimed at an agent rather than a human reading a traceback.
-
-Snippets never execute in the server process. The crate supervises a pool of worker processes over
-Monty's subprocess transport, retires workers after a bounded number of checkouts, and replaces any
-worker that aborts, so an out-of-memory kill or a stack overflow inside a snippet cannot take the
-server down with it.
+`workcell-mcp-code` implements Workcell's `code` MCP tool. It runs a bounded JavaScript or
+TypeScript snippet in a fresh QuickJS guest under wasmtime (`workcell-js-runtime`), returns the value
+the snippet returns as JSON alongside its console output, and reports failures as a structured
+outcome with guidance aimed at an agent.
 
 ## Isolation
 
-Isolation is the absence of capability, not a kernel boundary. Every interpreter suspension that would
-reach outside the process is answered rather than forwarded:
+Isolation is the absence of capability, not a kernel boundary. The guest imports a virtual clock, a
+seeded random source and a `console` printer, and nothing else:
 
-- Filesystem calls are refused with `PermissionError`, and the result names the filesystem or shell
-  tool that the caller should use instead. Other OS calls are refused with `RuntimeError`.
-- Environment reads observe an explicitly empty environment, so no host variable is disclosed.
-- Monty's system-clock, entropy, and sleep defaults are overridden with refused host calls.
-  Process-time reads return zero and the virtual timezone is UTC. Explicitly seeded random
-  computation and arithmetic on supplied dates need no host capability.
-- Absent callables such as `compile` resolve to `NameError` rather than being satisfied by the host.
-- `eval` and `exec` execute inside the same interpreter, under the same limits and OS refusals.
-- There is no network access, no subprocess creation, and no session state between calls.
+- There is no filesystem, network, environment, subprocess, `require`, or `import`.
+- `Date.now()` returns the time the call started and stays there for the whole run. The timezone is
+  UTC.
+- Every call restores a fresh guest from one snapshot, so nothing crosses calls.
 
-Bounds are compile-time constants and are never accepted as tool input: 64 KiB of source, a
-caller-selected timeout capped at 30 seconds, a 256 MiB memory ceiling enforced by the worker's global
-allocator, 256 KiB of captured output per stream, a suspension cap, and a concurrency limit of two.
-The timeout applies to the whole feed as well as each turn. A conservative 8 MiB expansion-cost
-budget is checked over the shared-node wire graph before rendering JSON or repr; values exceeding
-it return null with an explicit omission notice rather than expanding without bound in the server.
+Bounds are constants and are never accepted as tool input: 64 KiB of source, a caller-selected
+timeout capped at 30 seconds, the runtime's default limits (an interrupt-poll compute budget, 64 MiB
+of linear memory, 30 seconds of guest wall time, a QuickJS stack limit), 256 KiB of captured output
+per stream, and four runs at once. A limit stops the run uncatchably and the call reports it as
+`limited`.
 
-The interpreter is Monty, not CPython, and implements an incomplete subset of the language. The tool
-description enumerates the divergences that most often waste a caller's turn, and the fixture-backed
-catalog test keeps that list from silently drifting.
-
-## Worker binary
-
-The crate does not build the worker as a Rust dependency. `WorkerSource` selects an authoritative
-external path, a bundled-only worker extracted under a caller-provided cache root, or discovery.
-Discovery checks beside the current executable, then the configured bundle, then `PATH`. Install an
-external worker with `make code-worker`; release builds embed it, while the container image ships it
-at `/usr/local/bin/monty` to remain compatible with its read-only filesystem and `noexec` temporary
-directory.
-
-The worker is installed from a pinned release rather than built as a workspace member. Monty's
-interpreter and type checker pull a large ruff/ty tree that only resolves under Monty's own lockfile,
-and workspace feature unification would enable `monty-proto/worker` for the server as well, linking
-the interpreter into the binary Workcell ships. Because the wire protocol is version-coupled, the
-`monty-pool` pin and the installed worker version must move together; `make code-worker` fails when
-they diverge, and the pool reports any remaining skew as a fatal error on the first checkout.
+With type checking on (the default), the snippet is checked as strict TypeScript against the
+ES2022 lib and a `console` declaration, then stripped to JavaScript. The checker loads TypeScript
+once per process when the group is built. With type checking off, snippets are plain JavaScript and
+only their syntax is checked before they run.
 
 ## Verification
 
 ```bash
-cargo clippy -p workcell-mcp-code --all-targets -- -D warnings
-cargo test -p workcell-mcp-code
+cargo clippy -p workcell-mcp-code --all-targets --features mcp -- -D warnings
+cargo nextest run -p workcell-mcp-code --features mcp
 ```
 
-Integration tests need a worker binary and skip with an explicit message when none is found. Set
-`WORKCELL_MCP_CODE_WORKER` to test against a specific build.
+Building needs the guest artifacts: run `make js-guest` at the repository root once. Make targets
+export `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ`; plain cargo needs them exported to
+the files under `target/js-guest/`.
 
 ## License
 
-Apache-2.0, consistent with the workspace. Monty is a separate MIT-licensed project by Pydantic. It
-may be embedded as data, but is extracted and executed as a separate program rather than linked into
-Workcell. See the repository's `THIRD_PARTY_LICENSES/Monty.txt`.
+Apache-2.0, consistent with the workspace.

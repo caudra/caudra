@@ -108,14 +108,14 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: PREVIEWS_PROMPT, turns: [
     ...Object.entries({ "preview.csv": PREVIEW_CSV, "preview.svg": PREVIEW_SVG, "preview.md": PREVIEW_MARKDOWN, "preview.wav": previewWav().toString("latin1") })
       .map(([filePath, content]) => ({ tool: { name: "file_write", arguments: { filePath, content } } })),
-    { tool: { name: "code", arguments: { code: 'help("render")' } } },
-    { tool: { name: "code", arguments: { code: `await render.html(${JSON.stringify(PREVIEW_HTML)}, title="Themed build report")` } } },
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(PREVIEW_HTML)}, { title: "Themed build report" })` } } },
     { text: PREVIEWS_REPLY },
   ] },
   { prompt: MEDIA_PROMPT, turns: [
     { tool: { name: "view_image", arguments: { path: "media-fixture.png" } } },
-    { tool: { name: "code", arguments: { code: 'help("render")' } } },
-    { tool: { name: "code", arguments: { code: `await render.html(${JSON.stringify(MEDIA_HTML)}, title="Build activity")` } } },
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(MEDIA_HTML)}, { title: "Build activity" })` } } },
     { text: MEDIA_REPLY },
   ] },
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },

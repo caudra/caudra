@@ -18,7 +18,7 @@ use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
 use crate::types::ToolOutput;
 
 pub const NAME: &str = "html_render";
-pub const DESCRIPTION: &str = "Publish an HTML page in the session through `await render.html(html, title=None)` in the code tool. The page is sandboxed, cannot access the app's origin, and cannot make fetch or WebSocket requests. HTTPS scripts, styles and images are allowed. HTML is limited to 2 MiB.";
+pub const DESCRIPTION: &str = "Publish an HTML page in the session through `await render.html(html, { title })` in the code tool. The page is sandboxed, cannot access the app's origin, and cannot make fetch or WebSocket requests. HTTPS scripts, styles and images are allowed. HTML is limited to 2 MiB.";
 pub const UNAVAILABLE: &str = "render is unavailable. Enable experimental.serve and use the TUI or an ACP client with caudra/structuredOutput enabled.";
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_TITLE: &str = "HTML preview";

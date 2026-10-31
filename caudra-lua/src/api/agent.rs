@@ -9,7 +9,6 @@ use std::time::Duration;
 use async_lock::Mutex as AsyncMutex;
 use caudra_agent::agent::subagent::{self, STRUCTURED_OUTPUT_TOOL, Subagent};
 use caudra_agent::agent::tool_dispatch::{self, Emit};
-use caudra_agent::tools::interpreter_bridge;
 use caudra_agent::tools::schema::sanitize_tool_input_schema;
 use caudra_agent::tools::{
     Deadline, DescriptionContext, LocalToolFn, LocalTools, ToolAudience, ToolContext, ToolEffect,
@@ -342,7 +341,7 @@ async fn call_tool(
     // wrong thing to show a reader. The display form comes off the same
     // output the transcript renders a standalone call from.
     let display = done.output.as_display_text();
-    match interpreter_bridge::flatten(&done) {
+    match done.text_result() {
         Ok(mut text) => {
             if let Some(suffix) = suffix {
                 text.push_str("\n\n");
@@ -395,7 +394,7 @@ async fn call_tool(
 ///   `task_id` (string?) - completed task to continue with its existing history.
 ///   `audience` (string?) - tool audience for capability gating. Default: `"general_sub"`.
 ///   `mcp` (boolean?) - give the session access to your MCP servers. The
-///     model calls them from Python through the `code` tool, so keep `code` in
+///     model calls them from JavaScript through the `code` tool, so keep `code` in
 ///     `tools`. Default: `true`.
 ///   `thinking` (string|integer?) - thinking mode: `"off"`, `"adaptive"`, an
 ///     effort level (`"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`,
@@ -706,8 +705,8 @@ async fn call_opt(f: &Option<Function>, arg: impl IntoLuaMulti) -> Option<LuaRes
     }
 }
 
-/// Like `interpreter_bridge::dispatch`, but keeps the full `ToolDoneEvent`
-/// (the annotation lives there) and feeds live events to `cbs` while the
+/// Dispatches a child tool call, keeping the full `ToolDoneEvent` (the
+/// annotation lives there) and feeding live events to `cbs` while the
 /// child runs.
 async fn dispatch_racing_live(
     tctx: &ToolContext,

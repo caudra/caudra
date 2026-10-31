@@ -13,7 +13,7 @@ use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{DescriptionContext, ToolAudience, ToolContext};
+use crate::tools::{DescriptionContext, ToolContext};
 use crate::types::{TodoItem, TodoPriority, TodoStatus, ToolOutput};
 
 pub const DESCRIPTION: &str = "Create or update a structured todo list to track tasks.
@@ -76,10 +76,6 @@ impl Tool for TodoWrite {
 
     fn schema(&self) -> Value {
         to_json_schema(&SCHEMA)
-    }
-
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {

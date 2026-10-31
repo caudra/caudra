@@ -67,8 +67,8 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "skill",
         ],
     ),
-    ("Media", &["image_generate"]),
-    ("Web", &["webfetch", "websearch"]),
+    ("Media", &["image_generate", "html_render"]),
+    ("Web", &["webfetch", "websearch", "browser"]),
 ];
 
 struct ToolInfo {
@@ -311,9 +311,9 @@ fn tool_notes(name: &str) -> &'static [&'static str] {
         ],
         "view_image" => &["Only models that accept images are offered `view_image`."],
         "code" => &[
-            "Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets run on this machine in the bundled Monty worker, even when the session uses a remote Workcell. Variables persist between runs of the same agent, in memory only.",
-            "A snippet has no file system, network, environment variables, or subprocesses, and runs under time, memory, and recursion limits. Host clocks, unseeded randomness, and sleep are refused. A snippet that calls nothing outside the interpreter has nothing to ask about, so it runs without a prompt.",
-            "Release builds include the Monty worker. `WORKCELL_MCP_CODE_WORKER` can override it with an operator-supplied worker binary.",
+            "Offered in every session, with or without [MCP servers](/docs/mcp/#code-mode). [Code](/docs/code/) covers snippets, [history search](/docs/code/#search-past-conversations), and the decision helpers. Snippets are JavaScript or TypeScript and run on this machine in a WebAssembly runtime built into Caudra, even when the session uses a remote Workcell. Variables last for one run, and `store()` keeps JSON values for later runs in the same conversation.",
+            "A snippet has no file system, network, environment variables, timers, or subprocesses, and runs under time and memory limits. Caudra type-checks it first, and a snippet that fails the check never runs. A snippet that calls nothing outside the runtime has nothing to ask about, so it runs without a prompt.",
+            "Caudra records each call a snippet makes, and what `Date.now()` and `Math.random()` return. When Caudra stops during a run, the next load of its session resumes the run from that record instead of repeating the calls it finished, and the result arrives as a report.",
             "Enabled servers and their tools reach the model in a `# MCP servers` reminder, so a server connecting or changing its tools never changes the tool definitions. Each server call a snippet makes goes through [permissions](/docs/permissions/#mcp-tool-calls) on its own, and reading a resource asks first.",
         ],
         "shell" => &[
@@ -382,8 +382,7 @@ fn collect_tool_info(
 
 fn load_builtin_registry() -> Arc<ToolRegistry> {
     let registry = Arc::new(ToolRegistry::new());
-    let workcell =
-        caudra_workcell::WorkcellHost::new(repository_path(""), None).expect("Workcell host");
+    let workcell = caudra_workcell::WorkcellHost::new(repository_path("")).expect("Workcell host");
     workcell.register(&registry).expect("Workcell tools");
     caudra_agent::tools::native::register(&registry, FeatureFlags::all())
         .expect("native Caudra tools");
@@ -439,7 +438,7 @@ pub fn generate() -> String {
     writeln!(out).unwrap();
     writeln!(
         out,
-        "First-party file, web, shell, index, Python, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision."
+        "First-party file, web, shell, index, code, and environment tools run through protocol-neutral Workcell contracts. Workcell owns schemas, validation, execution bounds, atomic file changes, network policy, subprocess cleanup, cancellation, and the bundled worker lifecycle. Caudra owns registration, authorization, retained session output, and model or UI presentation. Release builds pin an exact Workcell revision."
     )
     .unwrap();
     writeln!(
