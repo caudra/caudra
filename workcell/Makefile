@@ -15,15 +15,11 @@ TAG ?= local
 ROOT ?=
 PORT ?= 3001
 ARGS ?=
-CODE_WORKER_ROOT ?= $(CARGO_TARGET_DIR)/code-worker
-CODE_WORKER_BUILD ?= $(CARGO_TARGET_DIR)/code-worker-build
-CODE_WORKER ?= $(CODE_WORKER_ROOT)/bin/monty
-BUNDLED_CODE_WORKER_ENV := WORKCELL_BUNDLED_MONTY_WORKER
 JS_GUEST_ROOT ?= $(CARGO_TARGET_DIR)/js-guest
 export WORKCELL_JS_GUEST_WASM ?= $(JS_GUEST_ROOT)/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ ?= $(JS_GUEST_ROOT)/typescript.js.gz
 
-.PHONY: help code-worker js-guest fmt fmt-check check check-native clippy test test-optional-features build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
+.PHONY: help js-guest fmt fmt-check check check-native clippy test test-optional-features build release release-fast ci install run run-web clean docker-build docker-smoke docker-run
 
 # Cargo wants one comma-separated `--features` value; Make can only build that from a word list.
 comma := ,
@@ -38,7 +34,6 @@ NATIVE_CRATES := workcell-mcp-files workcell-mcp-web workcell-mcp-shell workcell
 help:
 	@printf '%s\n' \
 		'Workcell MCP targets:' \
-		'  make code-worker   Install the pinned monty worker binary for the code tool group' \
 		'  make js-guest      Build the QuickJS guest wasm that workcell-js-runtime embeds' \
 		'  make fmt           Format the Rust workspace' \
 		'  make fmt-check     Verify formatting without changing files' \
@@ -57,40 +52,6 @@ help:
 		'  make docker-smoke  Verify the built container starts' \
 		'  make docker-run ROOT=... WORKCELL_MCP_HTTP_TOKEN=...  Run hardened HTTP' \
 		'  make clean         Remove Cargo build artifacts'
-
-# The code tool group executes snippets in a separate `monty` worker process.
-#
-# Installed rather than built as a workspace member for two reasons. `--locked` builds it against
-# Monty's own published lockfile, which is the only resolution its large ruff/ty dependency tree is
-# known to satisfy. And keeping it out of the workspace stops feature unification from enabling
-# `monty-proto/worker` for the server too, which would link the interpreter into the binary we ship.
-#
-# `--no-default-features` drops Monty's standalone CLI, leaving a binary that only serves
-# `monty subprocess` and cannot run a REPL, a file, or `-c`.
-#
-# The root `scripts/build-code-worker.py` fixes the worker's profile and install command instead of taking
-# Cargo's defaults, so every checkout builds the same worker and a shared CODE_WORKER_BUILD reuses
-# compiled artifacts. It publishes a stripped `bin/monty`, keeps the unstripped build at
-# `symbols/bin/monty` for diagnostics, and rebuilds when the helper, toolchain, target, or RUSTFLAGS
-# no longer match its stamp. Any other CODE_WORKER belongs to the caller: it is version-checked,
-# never built or stripped.
-code-worker:
-	@expected=$$($(PYTHON) "$(REPO_ROOT)/scripts/build-code-worker.py" --check-version) || exit 2; \
-	if [[ "$(CODE_WORKER)" == "$(CODE_WORKER_ROOT)/bin/monty" ]]; then \
-		$(PYTHON) "$(REPO_ROOT)/scripts/build-code-worker.py" \
-			--root "$(CODE_WORKER_ROOT)" --target-dir "$(CODE_WORKER_BUILD)"; \
-	elif ! "$(CODE_WORKER)" --version 2>&1 | grep -qxF "$$expected"; then \
-		printf '%s\n' "CODE_WORKER=$(CODE_WORKER) must be an executable reporting $$expected"; \
-		exit 2; \
-	fi
-	@# The server finds the worker beside its own executable, which is the same rule the container
-	@# relies on. Placing a copy in each Cargo profile directory makes `cargo run` and a direct
-	@# `./target/<profile>/workcell-mcp` work with no configuration, exactly like the image.
-	@for profile in debug release release-fast; do \
-		mkdir -p "$(CARGO_TARGET_DIR)/$$profile"; \
-		install -m 0755 "$(CODE_WORKER)" "$(CARGO_TARGET_DIR)/$$profile/monty"; \
-	done
-	@printf '%s\n' 'copied $(CODE_WORKER) beside the debug, release, and release-fast binaries'
 
 # workcell-js-runtime embeds the guest and TypeScript at compile time through
 # WORKCELL_JS_GUEST_WASM and WORKCELL_TYPESCRIPT_JS_GZ.
@@ -112,7 +73,7 @@ check: js-guest
 # resolves the MCP adapter in. The facade's own `default = []` then leaves it compiling empty. Both
 # effects together mean no workspace-wide command ever builds a tool crate without `rmcp`, which is
 # precisely the configuration native hosts consume. These per-package checks are that coverage.
-check-native:
+check-native: js-guest
 	@for group in $(NATIVE_GROUPS); do \
 		printf '%s\n' "checking facade group: $$group"; \
 		$(CARGO) check --locked --package workcell --no-default-features --features "$$group" || exit 1; \
@@ -153,12 +114,8 @@ check-native:
 clippy: js-guest
 	$(CARGO) clippy --package 'workcell*' --all-targets --locked -- -D warnings
 
-# Build-time bundling is separate from the runtime override, so tests exercise both embedded and
-# explicit-path worker sources without leaking operator configuration into CLI tests.
-test: code-worker js-guest test-optional-features
-	$(PYTHON) "$(REPO_ROOT)/scripts/test-build-code-worker.py"
-	WORKCELL_REQUIRE_CODE_WORKER=1 $(BUNDLED_CODE_WORKER_ENV)="$(abspath $(CODE_WORKER))" \
-		$(CARGO) test --package 'workcell*' --locked
+test: js-guest test-optional-features
+	$(CARGO) test --package 'workcell*' --locked
 
 # Optional features are dark to `--workspace` until something in the workspace turns them on, and a
 # feature nothing exercises is a feature nothing protects. These run the crates that carry one.
@@ -170,28 +127,25 @@ test-optional-features:
 	$(CARGO) clippy --locked --all-targets --package workcell-mcp-source-code-graph --features git \
 		-- -D warnings
 
-build:
+build: js-guest
 	$(CARGO) build --package workcell-mcp --locked
 
-release: code-worker
-	$(BUNDLED_CODE_WORKER_ENV)="$(abspath $(CODE_WORKER))" \
-		$(CARGO) build --release --locked --package workcell-mcp
+release: js-guest
+	$(CARGO) build --release --locked --package workcell-mcp
 
-release-fast: code-worker
-	$(BUNDLED_CODE_WORKER_ENV)="$(abspath $(CODE_WORKER))" \
-		$(CARGO) build --profile release-fast --locked --package workcell-mcp
+release-fast: js-guest
+	$(CARGO) build --profile release-fast --locked --package workcell-mcp
 
-ci: code-worker fmt-check check check-native clippy test release
+ci: fmt-check check check-native clippy test release
 
-# The installed server carries the bundled worker; build input is not a runtime override.
-install: code-worker
-	$(BUNDLED_CODE_WORKER_ENV)="$(abspath $(CODE_WORKER))" $(CARGO) install --path . --locked
+install: js-guest
+	$(CARGO) install --path . --locked
 
-run: code-worker
+run: js-guest
 	@test -n "$(ROOT)" || { printf '%s\n' 'ROOT is required, for example: make run ROOT=/absolute/workspace'; exit 2; }
 	$(CARGO) run --locked --package workcell-mcp -- $(ARGS) "$(ROOT)"
 
-run-web:
+run-web: js-guest
 	$(CARGO) run --locked --package workcell-mcp -- --tool-group web $(ARGS)
 
 clean:
@@ -202,11 +156,11 @@ docker-build:
 
 docker-smoke: docker-build
 	$(DOCKER) run --rm "$(IMAGE):$(TAG)" --version
-	@printf '%s\n' 'executing code through the packaged MCP server and adjacent worker'
+	@printf '%s\n' 'executing code through the packaged MCP server'
 	@output=$$(printf '%s\n' \
 		'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"container-smoke","version":"1"}}}' \
 		'{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}' \
-		'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code","arguments":{"code":"sum([1, 2, 3, 4])"}}}' \
+		'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"code","arguments":{"code":"return 1 + 2 + 3 + 4"}}}' \
 		| $(DOCKER) run --rm --interactive "$(IMAGE):$(TAG)" --tool-group code); \
 	printf '%s\n' "$$output" | grep -q '"outcome":"completed".*"result":10' \
 		|| { printf '%s\n' 'packaged code execution failed'; exit 2; }

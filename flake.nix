@@ -159,48 +159,19 @@
         let
           craneLib = mkCraneLib pkgs;
           workspaceSrc = mkWorkspaceSrc craneLib;
-          montySrc = builtins.fetchTree {
-            type = "github";
-            owner = "pydantic";
-            repo = "monty";
-            rev = "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6";
-            narHash = "sha256-3hFOGH3tu5u4ZueHcLVV2O2GWVMnSvtgSEx+hSJ4CFw=";
-          };
-          montyVendorDeps = craneLib.vendorCargoDeps { src = montySrc; };
-          montyAttributionVendor = pkgs.runCommandLocal "monty-attribution-vendor" { } (
-            materializeVendor montyVendorDeps
-          );
-          montyWorker = craneLib.buildPackage {
-            pname = "caudra-monty-worker";
-            version = "1.4.0";
-            src = montySrc;
-            cargoVendorDir = montyVendorDeps;
-            cargoExtraArgs = "--locked --package monty-runtime --no-default-features";
-            CARGO_PROFILE_RELEASE_LTO = "thin";
-            CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "1";
-            CARGO_PROFILE_RELEASE_STRIP = "none";
-            outputs = [
-              "out"
-              "debug"
-            ];
-            doCheck = false;
-            installPhaseCommand = ''
-              mkdir -p $out/bin $debug/bin
-              cp target/release/monty $debug/bin/monty
-              cp target/release/monty $out/bin/monty
-              $STRIP $out/bin/monty
-              $out/bin/monty --version | grep -qx 'monty-runtime 1.4.0'
-            '';
-            dontStrip = true;
-          };
-
           # Own Cargo.lock outside the workspace, like scripts/build-js-guest.py.
+          jsGuestSrc = craneLib.cleanCargoSource ./workcell/crates/js-guest;
+          jsGuestVendorDeps = craneLib.vendorCargoDeps { src = jsGuestSrc; };
+          jsGuestAttributionVendor = pkgs.runCommandLocal "js-guest-attribution-vendor" { } (
+            materializeVendor jsGuestVendorDeps
+          );
           jsGuest = craneLib.buildPackage (
             wasmCompiler pkgs
             // {
               pname = "workcell-js-guest";
               version = "0.1.0";
-              src = craneLib.cleanCargoSource ./workcell/crates/js-guest;
+              src = jsGuestSrc;
+              cargoVendorDir = jsGuestVendorDeps;
               strictDeps = true;
               doCheck = false;
               CARGO_BUILD_TARGET = wasmTarget;
@@ -230,9 +201,6 @@
                 tar -xzOf $src package/lib/typescript.js | gzip -9n > $out/typescript.js.gz
               '';
 
-          # TODO: Upstream monty includes a relative README path that doesn't
-          # survive nix vendoring. Remove this once `monty` stops including
-          # the relative path
           vendorDeps = craneLib.vendorCargoDeps {
             src = workspaceSrc;
             outputHashes = gitDepHashes;
@@ -251,21 +219,7 @@
                 '';
               });
           };
-          cargoVendorDir = pkgs.runCommandLocal "vendor-cargo-deps" { } ''
-            cp -rL ${vendorDeps} $out
-            chmod -R +w $out
-            # config.toml has absolute paths to the original vendor dir;
-            # rewrite them to point to our patched copy
-            substituteInPlace "$out/config.toml" \
-              --replace-fail "${vendorDeps}" "$out"
-            find "$out" -name "*.rs" -print0 | while IFS= read -r -d "" f; do
-              if grep -qF '#![doc = include_str!("../../../README.md")]' "$f"; then
-                substituteInPlace "$f" \
-                  --replace-fail '#![doc = include_str!("../../../README.md")]' \
-                            '#![doc = "Monty Python bridge."]'
-              fi
-            done
-          '';
+          cargoVendorDir = pkgs.runCommandLocal "vendor-cargo-deps" { } (materializeVendor vendorDeps);
 
           commonArgs = {
             nativeBuildInputs = with pkgs; [
@@ -279,7 +233,6 @@
             ];
             inherit cargoVendorDir;
             WORKCELL_BASH_EXECUTABLE = "${pkgs.bash}/bin/bash";
-            WORKCELL_BUNDLED_MONTY_WORKER = "${montyWorker}/bin/monty";
             WORKCELL_JS_GUEST_WASM = "${jsGuest}/js-guest.wasm";
             WORKCELL_TYPESCRIPT_JS_GZ = "${typescriptJs}/typescript.js.gz";
             CARGO_PROFILE_RELEASE_STRIP = "none";
@@ -309,17 +262,14 @@
                 "out"
                 "debug"
               ];
+              # The guest graph resolves from its own lockfile, so point its directory at its vendor.
               postBuild = ''
-                worker_source="$(mktemp -d)"
-                cp -r ${montySrc}/. "$worker_source/"
-                chmod -R u+w "$worker_source"
-                mkdir -p "$worker_source/.cargo"
-                cp ${montyAttributionVendor}/config.toml "$worker_source/.cargo/config.toml"
+                mkdir -p workcell/crates/js-guest/.cargo
+                cp ${jsGuestAttributionVendor}/config.toml workcell/crates/js-guest/.cargo/config.toml
                 CARGO_NET_OFFLINE=true python3 scripts/build-attribution.py \
                   --manifest-path Cargo.toml --package ${packageName} \
                   --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
-                  --worker-manifest-path "$worker_source/Cargo.toml" \
-                  --worker-package monty-runtime --output-dir licenses
+                  --output-dir licenses
                 test -s licenses/manifest.json
               '';
               installPhaseCommand = ''
@@ -328,7 +278,6 @@
                 cp -r licenses $out/share/licenses/caudra
                 ln -s $out/share/licenses/caudra $debug/share/licenses/caudra
                 cp target/release/caudra $debug/bin/caudra
-                ln -s ${montyWorker.debug}/bin/monty $debug/bin/monty
                 cp target/release/caudra $out/bin/caudra
                 $STRIP $out/bin/caudra
               '';
@@ -351,8 +300,7 @@
                   printf '%s\n' "$smoke_output" >&2
                   exit 1
                 fi
-                if ! printf '%s\n' "$smoke_output" | grep -qx code ||
-                  printf '%s\n' "$smoke_output" | grep -q 'The code tool is unavailable'; then
+                if ! printf '%s\n' "$smoke_output" | grep -qx code; then
                   printf '%s\n' "$smoke_output" >&2
                   exit 1
                 fi

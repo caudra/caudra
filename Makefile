@@ -9,27 +9,19 @@ LUA_SOURCES := caudra-lua/lua caudra-lua/example caudra-lua/tests/lua
 
 include scripts/cargo-cache.mk
 
-ifeq ($(OS),Windows_NT)
-MONTY_WORKER_NAME := monty.exe
-else
-MONTY_WORKER_NAME := monty
-endif
-
-export WORKCELL_BUNDLED_MONTY_WORKER := $(CURDIR)/target/code-worker/bin/$(MONTY_WORKER_NAME)
 export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help code-worker js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari ci
+.PHONY: help js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari ci
 
 help:
 	@printf '%s\n' \
 		'Caudra development targets:' \
-		'  make build          Build Caudra with the pinned worker' \
+		'  make build          Build Caudra' \
 		'  make run            Run Caudra (Cargo flags via ARGS)' \
-		'  make install        Install Caudra with the pinned worker' \
+		'  make install        Install Caudra' \
 		'  make install-fast   Install using the release-fast profile' \
-		'  make code-worker    Prepare the worker without building Caudra' \
 		'  make js-guest       Build the QuickJS guest wasm without building Caudra' \
 		'  make incremental-sweep  Trim incremental caches to INCREMENTAL_CACHE_SIZE (default 10G)' \
 		'  make check          Type-check workspace tests' \
@@ -59,9 +51,6 @@ help:
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
 		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
-
-code-worker:
-	$(PYTHON) scripts/build-code-worker.py
 
 js-guest:
 	$(PYTHON) scripts/build-js-guest.py
@@ -119,7 +108,6 @@ distribution-tests:
 	$(PYTHON) scripts/test-sweep-incremental.py
 	$(PYTHON) scripts/test-time-command.py
 	$(PYTHON) scripts/test-make.py
-	$(PYTHON) scripts/test-build-code-worker.py
 	$(PYTHON) scripts/test-build-js-guest.py
 	$(PYTHON) scripts/test-build-attribution.py
 	$(PYTHON) scripts/test-install.py

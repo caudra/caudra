@@ -709,8 +709,8 @@ on_exit = "detach"
             generation=self.descriptor["workspaceGeneration"],
         )
         require(
-            "42" in self.tool("code", {"code": "6 * 7"}),
-            "bundled Python worker failed",
+            "42" in self.tool("code", {"code": "return 6 * 7;"}),
+            "embedded JavaScript runtime failed",
         )
         self.tool(
             "file_write", {"filePath": "acceptance.txt", "content": "before-snapshot\n"}
