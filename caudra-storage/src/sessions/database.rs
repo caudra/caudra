@@ -149,6 +149,8 @@ pub const WAL_RETENTION_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
+const MAX_TITLE_BYTES: usize = 1024;
+const TITLE_FIELD: &str = "session title";
 const MAX_OWNER_CHECKPOINTS: usize = 128;
 const MAX_OWNER_CHECKPOINT_MESSAGES: usize = 16_384;
 const MAX_OWNER_CHECKPOINT_SESSION_BYTES: usize = 64 * 1024 * 1024;
@@ -2758,6 +2760,23 @@ impl SessionDatabase {
                 params![id_bytes, order],
             )?,
         };
+        if changed == 0 {
+            return Err(StorageError::NotFound(id.to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Retitles the session `lease` holds as a save of the new title would,
+    /// without reading its transcript. Holding the lease is what keeps any
+    /// process from saving its own title back over this one.
+    pub fn rename(&self, lease: &SessionLease, title: &str) -> Result<(), SessionError> {
+        let id = lease.id();
+        lease.validate(&self.state_dir, id)?;
+        validate_len(TITLE_FIELD, title.len(), MAX_TITLE_BYTES)?;
+        let changed = self.connection.execute(
+            "UPDATE sessions SET title = ?2, write_version = write_version + 1 WHERE id = ?1",
+            params![id.as_bytes().as_slice(), title],
+        )?;
         if changed == 0 {
             return Err(StorageError::NotFound(id.to_string()).into());
         }
@@ -6683,7 +6702,7 @@ fn verify_auto_vacuum(connection: &Connection) -> Result<(), SessionError> {
 }
 
 fn validate_scalars<M, U, T>(session: &Session<M, U, T>) -> Result<(), SessionError> {
-    validate_len("session title", session.title.len(), 1024)?;
+    validate_len(TITLE_FIELD, session.title.len(), MAX_TITLE_BYTES)?;
     validate_len("session cwd", session.cwd.len(), MAX_PATH_BYTES)?;
     validate_identifier("session model", &session.model)?;
     for id in session
@@ -15332,6 +15351,24 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(matches!(
             database.set_archived(CaudraId::generate(), true),
             Err(SessionError::Storage(StorageError::NotFound(_)))
+        ));
+    }
+
+    #[test]
+    fn rename_writes_the_title_a_load_reads() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let lease = SessionLease::acquire(&state, session.id).unwrap();
+
+        database.rename(&lease, RENAMED).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        assert_eq!(loaded.title, RENAMED);
+        assert!(matches!(
+            database.rename(&lease, &"t".repeat(MAX_TITLE_BYTES + 1)),
+            Err(SessionError::LimitExceeded { .. })
         ));
     }
 

@@ -134,7 +134,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .route(WORKTREE_PATH, delete(projects::remove))
         .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
         .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
-        .route(SESSION_PATH, get(projects::session_directory))
+        .route(
+            SESSION_PATH,
+            get(projects::session_directory).patch(sessions::arrange),
+        )
         .route(TAKE_OVER_PATH, post(take_over::take_over))
         .route(STATUS_PATH, get(status::stream))
         .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))

@@ -6,11 +6,13 @@
 //! order is frozen for the picker's lifetime, so a background agent finishing
 //! a turn never moves a row out from under the cursor.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use caudra_grab::grab_scope;
 use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::SessionArrangement;
 use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::Frame;
@@ -33,6 +35,8 @@ const REPLACES_CURRENT: &str = " and start a new one";
 const RENAME_TITLE: &str = " Rename session ";
 const UNTITLED: &str = "(untitled)";
 const DETACHED_LABEL: &str = "detached";
+const PINNED_LABEL: &str = "pinned";
+const ARCHIVED_LABEL: &str = "archived";
 const SECTION_SEPARATOR: &str = " · ";
 
 /// Largest unit first, so an age reads as the coarsest one that fits.
@@ -63,6 +67,8 @@ pub struct SessionRow {
     pub focused: bool,
     /// Set for a session in another checkout of this repository.
     pub checkout: Option<OtherCheckout>,
+    /// Where the browser pinned or archived it.
+    pub arrangement: SessionArrangement,
 }
 
 /// Where a session in another checkout of this repository works.
@@ -191,16 +197,20 @@ impl SessionPicker {
     fn rank_and_build(&mut self, rows: Vec<SessionRow>) -> Vec<SessionItem> {
         let (mut here, elsewhere): (Vec<_>, Vec<_>) =
             rows.into_iter().partition(|row| row.checkout.is_none());
-        // Anything unseen is ranked as a batch, most recent first, and placed
-        // above every row already on screen.
+        // Anything unseen is ranked as a batch, pinned first in their order,
+        // then most recent first, and placed above every row already on screen.
         let mut fresh: Vec<&SessionRow> = here
             .iter()
             .filter(|row| !self.rank.contains_key(&row.id))
             .collect();
-        fresh.sort_by(|a, b| {
-            b.focused
-                .cmp(&a.focused)
-                .then(b.updated_at.cmp(&a.updated_at))
+        fresh.sort_by_key(|row| {
+            let pin_order = row.arrangement.pin_order;
+            (
+                !row.focused,
+                pin_order.is_none(),
+                pin_order,
+                Reverse(row.updated_at),
+            )
         });
         let base = self.next_rank - fresh.len() as i64;
         for (offset, row) in fresh.iter().enumerate() {
@@ -501,16 +511,27 @@ fn section(checkout: &OtherCheckout) -> String {
 }
 
 /// The current session says so; every other row is described by how long ago
-/// it was touched, which is what tells two similar titles apart.
+/// it was touched, which is what tells two similar titles apart, after
+/// whether it is pinned or archived.
 fn detail(row: &SessionRow, now: u64) -> String {
     if row.focused {
         return CURRENT_LABEL.to_owned();
     }
-    match row.activity {
+    let state = match row.activity {
         Some(SessionActivity::NeedsInput) => "needs input".to_owned(),
         Some(SessionActivity::Working) => "working".to_owned(),
         _ => age(now.saturating_sub(row.updated_at)),
-    }
+    };
+    let placed = [
+        row.arrangement.pin_order.map(|_| PINNED_LABEL),
+        row.arrangement.archived_at.map(|_| ARCHIVED_LABEL),
+    ];
+    placed
+        .into_iter()
+        .flatten()
+        .chain([state.as_str()])
+        .collect::<Vec<_>>()
+        .join(SECTION_SEPARATOR)
 }
 
 pub(crate) fn age(seconds: u64) -> String {
@@ -534,6 +555,9 @@ mod tests {
     const FIRST: &str = "CNK1hV6GWoysH3KQMm5wv";
     const SECOND: &str = "CNK1hV6GWoysH3KQMm5ww";
     const THIRD: &str = "CNK1hV6GWoysH3KQMm5wx";
+    const FOURTH: &str = "CNK1hV6GWoysH3KQMm5wy";
+    const PINNED_DETAIL: &str = "pinned · 1h";
+    const PINNED_ARCHIVED_DETAIL: &str = "pinned · archived · 2h";
     const NOW: u64 = 1_000_000;
     const TITLE_A: &str = "refactor the parser";
     const TITLE_B: &str = "fix the tests";
@@ -558,6 +582,17 @@ mod tests {
             activity,
             focused: false,
             checkout: None,
+            arrangement: SessionArrangement::default(),
+        }
+    }
+
+    fn placed(row: SessionRow, pin_order: Option<i64>, archived_at: Option<u64>) -> SessionRow {
+        SessionRow {
+            arrangement: SessionArrangement {
+                pin_order,
+                archived_at,
+            },
+            ..row
         }
     }
 
@@ -612,6 +647,26 @@ mod tests {
             row(SECOND, TITLE_B, 10, None),
         ]);
         assert_eq!(picker.ids(), [id(SECOND), id(FIRST)]);
+    }
+
+    /// Pins and archives made in the browser show here too: the pinned rows
+    /// follow the current one in their order, and both say what they are.
+    #[test]
+    fn pinned_rows_follow_the_current_one_in_their_order_and_say_so() {
+        let mut current = row(FOURTH, TITLE_B, 500, Some(SessionActivity::Idle));
+        current.focused = true;
+        let picker = opened(vec![
+            row(FIRST, TITLE_A, 10, None),
+            placed(row(SECOND, TITLE_A, 5_000, None), Some(1), None),
+            placed(row(THIRD, TITLE_B, 7_200, None), Some(0), Some(NOW)),
+            current,
+        ]);
+
+        assert_eq!(picker.ids(), [id(FOURTH), id(THIRD), id(SECOND), id(FIRST)]);
+        let details: Vec<Option<&str>> = (1..=2)
+            .map(|index| picker.picker.item(index).unwrap().detail())
+            .collect();
+        assert_eq!(details, [Some(PINNED_ARCHIVED_DETAIL), Some(PINNED_DETAIL)]);
     }
 
     #[test]

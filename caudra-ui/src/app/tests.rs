@@ -123,11 +123,11 @@ use caudra_storage::permission_patterns::{
 use caudra_storage::plans::PlanFile;
 use caudra_storage::prompt_stash::{PromptStash, StashEntry};
 use caudra_storage::sessions::{
-    PermissionMode, SESSIONS_DB_FILE, SessionActivity, SessionDatabase, SessionLocation,
-    SessionMeta, StoredActiveGoal, StoredAutomationControls, StoredGoalVerdict, StoredGoalWait,
-    StoredImage, StoredInboundPolicy, StoredMode, StoredPasteRange, StoredPeerControls,
-    StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
-    StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
+    PermissionMode, SESSIONS_DB_FILE, SessionActivity, SessionArrangement, SessionDatabase,
+    SessionLocation, SessionMeta, StoredActiveGoal, StoredAutomationControls, StoredGoalVerdict,
+    StoredGoalWait, StoredImage, StoredInboundPolicy, StoredMode, StoredPasteRange,
+    StoredPeerControls, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
+    StoredSubagent, StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
 };
 use caudra_storage::state::{self as stored_state, SCOPE_GLOBAL, StateKey};
 use caudra_storage::thinking::StoredThinking;
@@ -27111,6 +27111,7 @@ fn open_repeat_test_session_picker(app: &mut App) {
             activity: None,
             focused: true,
             checkout: None,
+            arrangement: SessionArrangement::default(),
         }],
         0,
     );

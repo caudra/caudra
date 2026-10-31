@@ -40,8 +40,8 @@ use caudra_providers::{
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{
-    PendingConversationRevert, SessionDatabase, SessionError, SessionLease, SessionLocation,
-    SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget,
+    PendingConversationRevert, SessionArrangement, SessionDatabase, SessionError, SessionLease,
+    SessionLocation, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget,
     StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
     StoredSubagentOutcome, StoredSubagentTaskSpec,
 };
@@ -2442,6 +2442,12 @@ impl App {
         } else {
             self.other_checkout_rows(&seen)
         };
+        let mut arrangements = SessionDatabase::open_state(&self.storage)
+            .and_then(|database| database.arrangements())
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "failed to read which sessions are pinned or archived");
+                HashMap::new()
+            });
         live.iter()
             .cloned()
             .chain(
@@ -2455,9 +2461,14 @@ impl App {
                         activity: None,
                         focused: false,
                         checkout: None,
+                        arrangement: SessionArrangement::default(),
                     }),
             )
             .chain(elsewhere)
+            .map(|row| SessionRow {
+                arrangement: arrangements.remove(&row.id).unwrap_or_default(),
+                ..row
+            })
             .collect()
     }
 
@@ -2486,6 +2497,7 @@ impl App {
                             branch: branch.clone(),
                             cwd: PathBuf::from(session.cwd),
                         }),
+                        arrangement: SessionArrangement::default(),
                     })
                 },
             )

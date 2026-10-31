@@ -688,7 +688,7 @@ mod tests {
     /// Every route under `/api` that a credential guards, each method it takes.
     /// Kept by hand, as axum lists no router's routes: every `/api` route the
     /// router gains must be listed here, or these tests never check it.
-    const API_ROUTES: [(Method, &str); 25] = [
+    const API_ROUTES: [(Method, &str); 26] = [
         (Method::GET, INFO_PATH),
         (Method::POST, TICKET_PATH),
         (Method::GET, SEARCH_PATH),
@@ -702,6 +702,7 @@ mod tests {
         (Method::GET, PROJECT_SESSIONS_PATH),
         (Method::GET, WORKTREE_SESSIONS_PATH),
         (Method::GET, SESSION_PATH),
+        (Method::PATCH, SESSION_PATH),
         (Method::POST, TAKE_OVER_PATH),
         (Method::GET, STATUS_PATH),
         (Method::GET, TERMINALS_PATH),
