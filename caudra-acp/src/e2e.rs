@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use agent_client_protocol_schema::v1::SessionId;
 use caudra_agent::AgentConfig;
+use caudra_agent::agent::mention_preamble::test_support::register_text_read;
 use caudra_agent::prompt::TITLE_SYSTEM;
 use caudra_agent::tools::native::task::TaskTool;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
@@ -361,6 +362,17 @@ fn delegating(mut params: AcpParams) -> AcpParams {
                 ToolEffect::Orchestrator,
             )
             .map_err(|error| error.to_string())?;
+        Ok(runtime)
+    });
+    params
+}
+
+/// `params` whose sessions read the files in their directory.
+fn reading_files(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let runtime = resolve(cwd.clone(), stored)?;
+        register_text_read(&runtime.registry, &cwd);
         Ok(runtime)
     });
     params
@@ -928,9 +940,13 @@ mod tests {
 
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
+    use caudra_agent::agent::mention_preamble::test_support::pdf_bytes;
     use caudra_agent::tools::ToolRegistry;
     use caudra_providers::model::Model;
-    use caudra_providers::{ContentBlock, DOCUMENT_UNREADABLE_PREFIX, Message, PDF_MEDIA_TYPE};
+    use caudra_providers::pdf::PDF_PAGES_OVER_BUDGET;
+    use caudra_providers::{
+        ContentBlock, DOCUMENT_UNREADABLE_PREFIX, DocumentSource, Message, PDF_MEDIA_TYPE,
+    };
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SESSIONS_DB_LOCK_FILE, StoredOpenRun};
@@ -938,13 +954,15 @@ mod tests {
     use smol::{Timer, future};
     use tempfile::TempDir;
     use test_case::test_case;
+    use url::Url;
 
     use super::{
         Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models,
         OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
         SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response,
         isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
-        parse, prompt_params, script_for, stopping_slowly, titling, update_kind, updates,
+        parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
+        updates,
     };
     use crate::child_work::{
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
@@ -964,7 +982,7 @@ mod tests {
     };
     use crate::restore::replay_stored;
     use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
-    use crate::session::{BINARY_RESOURCE, PDF_PAGES_OVER_BUDGET};
+    use crate::session::BINARY_RESOURCE;
     use crate::test_support::{
         CANCELLED, CountingGuard, FAST_SPEC, GUARD_PANICKED, GUARD_REFUSED, HeldStarts,
         OFFLINE_SPEC, PDF_DATA, PDF_NAME, PDF_QUESTION, PanickingGuard, RefusingGuard,
@@ -1009,6 +1027,10 @@ mod tests {
     /// number of three-byte groups, so their encodings join into a PDF's.
     const PDF_HEADER_BASE64: &str = "JVBERi0xLjcK";
     const PAGE_OBJECT_BASE64: &str = "PDwgL1R5cGUgL1BhZ2UgPj4K";
+    const LINKED_PDF: &str = "spec.pdf";
+    const LINKED_PDF_PAGES: usize = 2;
+    /// The block types a rewound prompt that linked a PDF comes back as.
+    const REWOUND_LINKED_PDF: [&str; 3] = ["text", "resource_link", "resource"];
     const USER_TITLE: &str = "Renaming foo across the tree";
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
@@ -2497,6 +2519,79 @@ mod tests {
                 })
                 .expect("a note in place of the PDF");
             assert!(note.contains(PDF_NAME), "{note}");
+        });
+    }
+
+    /// A resource link to a PDF in the session's directory reaches a model
+    /// that reads PDFs as the PDF, and a load shows it by its stored hash. A
+    /// rewind hands it back as the link and the PDF, and sending that again
+    /// attaches the PDF once.
+    #[test]
+    fn a_linked_pdf_reaches_the_model_once_through_a_rewind() {
+        isolated_with(&[(ANTHROPIC_KEY_ENV, FAKE_API_KEY)], || {
+            let reading = |models: &Models| reading_files(params(FAST_SPEC, models));
+            let structured = json!({"_meta": {STRUCTURED_OUTPUT: 1}});
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, reading);
+            let mut client = host.connect_as(&structured);
+            let (cwd, script) = client.project(PROJECT);
+            let pdf = pdf_bytes(LINKED_PDF_PAGES);
+            fs::write(cwd.join(LINKED_PDF), &pdf).unwrap();
+            let link = Url::from_file_path(cwd.canonicalize().unwrap().join(LINKED_PDF)).unwrap();
+            let (sid, _) = client.open(&cwd);
+            let message = CaudraId::generate().to_string();
+            script.reply(Reply::Text(REPLY));
+            let id = client.request(
+                methods::SESSION_PROMPT,
+                json!({
+                    "sessionId": sid,
+                    "prompt": [
+                        {"type": "text", "text": PDF_QUESTION},
+                        {"type": "resource_link", "name": LINKED_PDF, "uri": link.as_str()},
+                    ],
+                    "_meta": {"caudra": {"messageId": message}},
+                }),
+            );
+            client.until_response(id);
+            let sent = script.last_sent();
+            let rewind = client.request(
+                methods::SESSION_REWIND,
+                json!({"sessionId": sid, "messageId": message}),
+            );
+            let mut rewound = client.response(rewind);
+            let prompt = rewound["result"]["prompt"].take();
+            script.reply(Reply::Text(RETRIED_REPLY));
+            let resend = client.request(
+                methods::SESSION_PROMPT,
+                json!({
+                    "sessionId": sid,
+                    "prompt": prompt,
+                    "_meta": {"caudra": {"messageId": CaudraId::generate().to_string()}},
+                }),
+            );
+            client.until_response(resend);
+            let resent = script.last_sent();
+            until_stored(&sid, &cwd, &[RETRIED_REPLY]);
+            host.shutdown();
+
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, reading);
+            script_for(&host.models, &cwd);
+            let loaded = host.connect_as(&structured).load(&sid, &cwd);
+            host.shutdown();
+
+            let encoded = DocumentSource::attached_bytes(LINKED_PDF, &pdf)
+                .unwrap()
+                .data;
+            assert_eq!(sent_pdfs(&sent), [encoded.as_deref()]);
+            let kinds: Vec<_> = prompt
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|block| block["type"].as_str())
+                .collect();
+            assert_eq!(kinds, REWOUND_LINKED_PDF.map(Some));
+            assert_eq!(prompt[2]["resource"]["blob"].as_str(), encoded.as_deref());
+            assert_eq!(sent_pdfs(&resent), [encoded.as_deref()]);
+            assert_eq!(shown_pdfs(&loaded).len(), 1, "{loaded:#?}");
         });
     }
 

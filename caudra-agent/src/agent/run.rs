@@ -19,10 +19,10 @@ use caudra_providers::calibration;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
-    AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE, HistoryItem,
-    HistoryItemKind, Message, Model, ModelError, ModelPurpose, ReasoningSource, RequestOptions,
-    Role, StandingReminderKind, StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage,
-    UserOrigin, estimate_tokens_cached,
+    AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
+    DocumentSource, HistoryItem, HistoryItemKind, Message, Model, ModelError, ModelPurpose,
+    ReasoningSource, RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse,
+    ThinkingConfig, Timeouts, TokenUsage, UserOrigin, estimate_tokens_cached,
 };
 
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
@@ -1393,7 +1393,11 @@ impl<'h> Agent<'h> {
         let mut arrivals = Vec::new();
         for input in &mut inputs {
             arrivals.append(&mut input.preamble);
-            standing.append(&mut self.mention_preamble(&input.mentions, &mut budget).await);
+            standing.append(
+                &mut self
+                    .mention_preamble(&input.mentions, &mut input.documents, &mut budget)
+                    .await,
+            );
             standing.append(&mut self.commit_preamble(&input.commits, &mut budget).await);
         }
         let media = self.media_store();
@@ -1453,7 +1457,15 @@ impl<'h> Agent<'h> {
     /// throwaway file tracker because Workcell records every successful read
     /// against the tracker it is given, and seeing 20 lines must not clear a
     /// later edit's staleness check on the whole file.
-    async fn mention_preamble(&self, mentions: &[Mention], budget: &mut usize) -> Vec<Message> {
+    ///
+    /// A mentioned PDF joins the prompt's `documents`, so it travels with the
+    /// user's message the way an attached one does.
+    async fn mention_preamble(
+        &self,
+        mentions: &[Mention],
+        documents: &mut Vec<DocumentSource>,
+        budget: &mut usize,
+    ) -> Vec<Message> {
         if mentions.is_empty() {
             return Vec::new();
         }
@@ -1461,7 +1473,7 @@ impl<'h> Agent<'h> {
             file_tracker: FileReadTracker::fresh(),
             ..self.tool_context()
         };
-        mention_preamble::build(
+        let mut messages = mention_preamble::build_beside(
             mentions,
             mention_preamble::Resolution {
                 root: &self.permissions.project_cwd(),
@@ -1472,8 +1484,13 @@ impl<'h> Agent<'h> {
                 remote_context: self.remote_project_context.as_ref(),
             },
             budget,
+            documents,
         )
-        .await
+        .await;
+        for message in &mut messages {
+            documents.append(&mut message.documents);
+        }
+        messages
     }
 
     /// Resolves the caller's commit references into hidden context. Unlike a
@@ -5649,15 +5666,20 @@ mod tests {
     include!("peer_tests.rs");
     include!("question_nudge_tests.rs");
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use caudra_providers::TokenScale;
     use std::collections::{HashMap, VecDeque};
+    use std::fs;
     use std::slice;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use caudra_config::decisions::DecisionsConfig;
     use caudra_config::steering::SteeringConfig;
-    use caudra_config::{CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS};
+    use caudra_config::{
+        CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS, DefaultEffect, PermissionsConfig,
+    };
     use caudra_decision::{
         ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer,
         Usage,
@@ -5667,7 +5689,7 @@ mod tests {
         AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, ContentBlock, ImageMediaType,
         ImageSource, InvalidToolInput, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
         Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse, TaskEventOrigin,
-        TokenUsage, WorkflowEventOrigin, invalid_tool_input,
+        TokenUsage, WorkflowEventOrigin, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
@@ -5685,11 +5707,13 @@ mod tests {
     use crate::agent::RefreshedContext;
     use crate::agent::SettingsChange;
     use crate::agent::goal_progress::MAX_STALLED_TURNS;
+    use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
     use crate::mcp::tool_names;
+    use crate::media::load_stored_media;
     use crate::memory::relevance::RECALL_OPEN;
     use crate::memory::relevance::tests::{
         NoteEngine, RELEVANT, assert_effects, note_decisions, note_store,
@@ -5697,6 +5721,7 @@ mod tests {
     use crate::permissions::{PermissionManager, PermissionMode};
     use crate::remote_project_context::{RemoteAssetIdentity, RemoteSkill};
     use crate::restart::{StopCause, nudge};
+    use crate::session_fork::before_prompt;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers;
     use crate::tools::native::tests::tempdir;
@@ -7147,6 +7172,11 @@ mod tests {
     const FAVORITES_LISTED: &str = "<system-reminder>\n# Model favorites\n\n- `anthropic/claude-opus-5-5`: lane Best\n</system-reminder>";
     const MCP_SERVERS_LISTED: &str = "<system-reminder>\n# MCP servers\n\n## github\n- list_issues(owner: str)\n</system-reminder>";
     const MENTION_BODY: &str = "<file path=\"a.rs\">fn main() {}</file>";
+    const MENTIONED_PDF: &str = "spec.pdf";
+    const MENTIONED_PDF_PAGES: usize = 2;
+    const PDF_PROMPT: &str = "summarize @spec.pdf";
+    const EXPECT_PDF_ON_PROMPT: &str = "a mentioned PDF rides on the user's message";
+    const EXPECT_PDF_BY_REFERENCE: &str = "a saved session names the PDF by its stored hash";
     /// Standing, not per turn: the block stays in the transcript and the
     /// contract says the most recent one is the one in force.
     const EXPECTED_MODE_ANNOUNCEMENTS: usize = 1;
@@ -10545,6 +10575,88 @@ mod tests {
                     .any(|message| message.first_text_content() == Some(MENTION_BODY)),
                 "the mention body must still reach the model"
             );
+        });
+    }
+
+    /// A mentioned PDF reaches the model on the prompt, as an attached one
+    /// does, so the saved session keeps it by reference: a reload loads its
+    /// bytes back and a rewind hands it back with the prompt.
+    #[test]
+    fn a_mentioned_pdf_rides_on_the_prompt_through_a_reload_and_a_rewind() {
+        smol::block_on(async {
+            let project = tempdir();
+            let state = tempdir();
+            let pdf = pdf_bytes(MENTIONED_PDF_PAGES);
+            fs::write(project.path().join(MENTIONED_PDF), &pdf).unwrap();
+            let encoded = BASE64.encode(&pdf);
+            let provider = MockProvider::new(vec![text_response(StopReason::EndTurn)]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _event_rx) = make_agent_configured(provider, &mut history, |params| {
+                params.model.supports_pdf = true;
+                params.permissions = Arc::new(PermissionManager::new_nonpersistent(
+                    PermissionsConfig {
+                        default: DefaultEffect::Allow,
+                        ..Default::default()
+                    },
+                    project.path().to_path_buf(),
+                    Arc::default(),
+                ));
+                params.tool_output_store = Some(Arc::new(ToolOutputStore::new(
+                    StateDir::from_path(state.path().into()),
+                )));
+            });
+            register_text_read(&agent.registry, project.path());
+            let mut input = default_input();
+            input.message = PDF_PROMPT.into();
+            input.mentions = vec![Mention::new(MENTIONED_PDF, None)];
+
+            agent.run(input).await.unwrap();
+            drop(agent);
+
+            let sent = requests.lock().unwrap()[0].clone();
+            let carrying: Vec<&Message> = sent
+                .iter()
+                .filter(|message| !message.documents.is_empty())
+                .collect();
+            let [prompt] = carrying.as_slice() else {
+                panic!("{EXPECT_PDF_ON_PROMPT}: {sent:?}");
+            };
+            assert_eq!(
+                prompt.user_text(),
+                Some(PDF_PROMPT),
+                "{EXPECT_PDF_ON_PROMPT}"
+            );
+            assert_eq!(prompt.documents[0].data.as_deref(), Some(encoded.as_str()));
+
+            let saved = serde_json::to_string(&history.into_items()).unwrap();
+            assert!(!saved.contains(&encoded), "{EXPECT_PDF_BY_REFERENCE}");
+            let items: Vec<HistoryItem> = serde_json::from_str(&saved).unwrap();
+            let mut reloaded = project_messages(&items).unwrap();
+            let store = MediaStore::new(&StateDir::from_path(state.path().into()));
+            load_stored_media(&mut reloaded, &store).await;
+            let reloaded: Vec<_> = reloaded
+                .iter()
+                .flat_map(|message| &message.documents)
+                .map(|document| document.data.as_deref())
+                .collect();
+            assert_eq!(reloaded, [Some(encoded.as_str())]);
+
+            let group = items
+                .iter()
+                .find(|item| {
+                    matches!(&item.kind, HistoryItemKind::User { documents, .. } if !documents.is_empty())
+                })
+                .expect(EXPECT_PDF_ON_PROMPT)
+                .group_id;
+            let rewound = before_prompt(&items, group).unwrap();
+            assert_eq!(rewound.text, PDF_PROMPT);
+            let names: Vec<_> = rewound
+                .documents
+                .iter()
+                .map(|document| document.filename.as_deref())
+                .collect();
+            assert_eq!(names, [Some(MENTIONED_PDF)]);
         });
     }
 

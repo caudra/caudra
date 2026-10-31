@@ -29,6 +29,7 @@ use caudra_agent::{
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
+use caudra_providers::pdf::{MAX_PROMPT_PDF_BASE64, pdf_pages_over_budget, pdfs_too_large};
 use caudra_providers::{
     DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
 };
@@ -74,14 +75,6 @@ const FILE_SCHEME: &str = "file";
 /// binary unread, so a prompt carrying one is refused instead.
 pub(crate) const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
 const UNTYPED_BLOB: &str = "no MIME type";
-const MIB: usize = 1024 * 1024;
-/// What one prompt's PDFs may total, decoded, so a request that
-/// carries them stays well inside what providers accept.
-const MAX_PROMPT_PDF_BYTES: usize = 16 * MIB;
-const MAX_PROMPT_PDF_BASE64: usize = MAX_PROMPT_PDF_BYTES.div_ceil(3) * 4;
-pub(crate) const PDFS_TOO_LARGE: &str = "this prompt's PDFs are too large to send";
-pub(crate) const PDF_PAGES_OVER_BUDGET: &str =
-    "this prompt's PDFs have more pages than the model reads in one request";
 /// The runs the agent tags its work between turns with, which no stored turn
 /// holds.
 const BETWEEN_TURNS: [u64; 5] = [
@@ -1256,10 +1249,7 @@ fn extract_prompt_content(
                 {
                     pdf_base64 += blob.blob.len();
                     if pdf_base64 > MAX_PROMPT_PDF_BASE64 {
-                        return Err(invalid_params(&format!(
-                            "{PDFS_TOO_LARGE}: together they may total {} MiB",
-                            MAX_PROMPT_PDF_BYTES / MIB
-                        )));
+                        return Err(invalid_params(&pdfs_too_large()));
                     }
                     let document = DocumentSource::attached(&blob.uri, &blob.blob)
                         .map_err(|error| invalid_params(&format!("{}: {error}", blob.uri)))?;
@@ -1301,15 +1291,11 @@ fn unreadable(mime: Option<&str>) -> AcpError {
 /// request would otherwise cut to notes. A model that reads no PDF gets a
 /// note for each instead.
 fn check_page_budget(documents: &[DocumentSource], model: &Model) -> Result<(), AcpError> {
-    let pages: usize = documents.iter().map(|document| document.page_count).sum();
-    let budget = model.pdf_page_budget();
-    if model.supports_pdf && pages > budget {
-        return Err(invalid_params(&format!(
-            "{PDF_PAGES_OVER_BUDGET}: about {pages} pages, and {} reads at most {budget}",
-            model.id
-        )));
+    let pages = documents.iter().map(|document| document.page_count).sum();
+    match pdf_pages_over_budget(pages, model) {
+        Some(refusal) => Err(invalid_params(&refusal)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The file a `file:` link names, as a mention relative to `root`, which it
@@ -1359,7 +1345,7 @@ mod tests {
     use caudra_agent::types::{ToolDoneEvent, ToolStartEvent, TurnCompleteEvent};
     use caudra_agent::{DoneReason, History, SubagentInfo, steering_queue};
     use caudra_config::FeatureFlags;
-    use caudra_providers::pdf::AttachedPdfError;
+    use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
         Billing, ContentBlock as MsgBlock, Role, TokenUsage, expand_message_in,
     };
