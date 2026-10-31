@@ -13,6 +13,7 @@ import { MediaRow } from "@/media/row"
 import { documentMedia, mediaKey } from "@/media/model"
 import { EditPromptAction, RetryPromptAction } from "@/composer/prompt-actions"
 import { ForkButton } from "@/sessions/fork-button"
+import { TaskLink } from "@/orchestration/task-link"
 
 const THINKING_LINES = 8
 const THINKING_CHARS = 4096
@@ -148,6 +149,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
               !item.task.state || ["queued", "running", "cancelling"].includes(item.task.state)
             }
           />
+          <TaskLink taskId={item.task.taskId} />
         </section>
       )
     case "ask":

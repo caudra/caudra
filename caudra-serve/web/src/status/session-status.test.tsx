@@ -107,6 +107,7 @@ test("subagents list by name as text, and the ones not listed are counted", () =
   expect(markup).toContain("&lt;b&gt;explore&lt;/b&gt;")
   expect(markup).not.toContain(MARKUP_NAME)
   expect(markup).toContain(moreSubagents(NOT_LISTED))
+  expect(markup).toContain('href="/sessions/s1?panel=tasks&amp;task=t1"')
 })
 
 test("a session without subagents lists none", () => {

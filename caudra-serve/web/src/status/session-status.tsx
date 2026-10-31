@@ -4,6 +4,7 @@ import type { ReactNode } from "react"
 import { SidebarMenuSub, SidebarMenuSubItem } from "@/components/ui/sidebar"
 import type { PaneState, SessionStatus as Status } from "@/status/stream"
 import { useApp, type AppState } from "@/store"
+import { TaskLink } from "@/orchestration/task-link"
 
 export const IN_A_TERMINAL = "In a terminal"
 export const IN_TERMINAL = "in terminal"
@@ -132,7 +133,9 @@ export function SessionSubagents({ id }: { id: string }) {
           data-testid="subagent"
         >
           <LoaderCircleIcon aria-hidden className="size-3 shrink-0 animate-spin" />
-          <span className="truncate">{subagent.name}</span>
+          <TaskLink sessionId={id} taskId={subagent.id}>
+            <span className="truncate">{subagent.name}</span>
+          </TaskLink>
         </SidebarMenuSubItem>
       ))}
       {status.more > 0 && (

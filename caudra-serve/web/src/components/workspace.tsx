@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
-import { FileIcon, GitBranchIcon, GlobeIcon, MessageSquareIcon, PanelRightIcon, SquareTerminalIcon, ViewIcon, XIcon } from "lucide-react"
+import { FileIcon, GitBranchIcon, GlobeIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, SquareTerminalIcon, ViewIcon, XIcon } from "lucide-react"
 import type { GroupImperativeHandle } from "react-resizable-panels"
 
 import { AppSidebar } from "@/components/app-sidebar"
@@ -15,6 +15,7 @@ import { useApp } from "@/store"
 const TerminalTabs = lazy(() => import("@/terminal/terminal-tabs").then((module) => ({ default: module.TerminalTabs })))
 const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
 const PreviewPanel = lazy(() => import("@/media/preview-panel"))
+const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
 export const PANELS = {
   chat: { label: "Chat", icon: MessageSquareIcon },
   files: { label: "Files", icon: FileIcon },
@@ -22,8 +23,9 @@ export const PANELS = {
   browser: { label: "Browser", icon: GlobeIcon },
   terminal: { label: "Terminal", icon: SquareTerminalIcon },
   preview: { label: "Preview", icon: ViewIcon },
+  tasks: { label: "Tasks", icon: ListTreeIcon },
 } as const
-const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal"]
+const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal", "tasks"]
 
 export function PanelToggle() {
   const { panel, setPanel } = usePanel()
@@ -66,7 +68,8 @@ function RightPanel() {
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
     </div>}
     {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
-    {panel !== "chat" && panel !== "terminal" && panel !== "files" && panel !== "changes" && panel !== "preview" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
+    {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
+    {panel !== "chat" && panel !== "terminal" && panel !== "files" && panel !== "changes" && panel !== "preview" && panel !== "tasks" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
       <Icon className="mb-1 size-7 text-muted-foreground" />
       <h2 className="font-medium">{label}</h2>
       <p className="text-muted-foreground">Arrives in a later update</p>

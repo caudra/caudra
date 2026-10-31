@@ -13,6 +13,11 @@ test("preview links accept only lowercase SHA-256 selections", () => {
   for (const media of ["A".repeat(64), "../secret", "a".repeat(63), null, {}]) expect(panelSearch({ media })).toEqual({})
 })
 
+test("task selections are bounded and do not alter the selected session", () => {
+  expect(panelSearch({ panel: "tasks", task: "task-7", sessionId: "other" })).toEqual({ panel: "tasks", task: "task-7" })
+  expect(panelSearch({ panel: "tasks", task: "x".repeat(4097) })).toEqual({ panel: "tasks" })
+})
+
 test("layout preferences are isolated by session and partial writes retain widths", () => {
   const entries = new Map<string, string>()
   const storage = { getItem: (key: string) => entries.get(key) ?? null, setItem: (key: string, value: string) => { entries.set(key, value) }, removeItem: (key: string) => { entries.delete(key) } }

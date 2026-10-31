@@ -13,6 +13,7 @@ import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } fro
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { RenameParams } from "@/sessions/rename"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
+import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE } from "@/orchestration/model"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
@@ -65,6 +66,10 @@ export interface ChatDeps {
 }
 
 export interface ChatState {
+  listTasks: AcpChannel["listTasks"]
+  guideTask: AcpChannel["guideTask"]
+  taskTranscript: AcpChannel["taskTranscript"]
+  orchestrationRevision: Record<string, number>
   queuePrompt: (sessionId: string, content: ContentBlock[]) => boolean
   refreshQueue: (sessionId: string) => Promise<void>
   changeServerQueue: (sessionId: string, change: QueueChange) => Promise<void>
@@ -145,6 +150,30 @@ function message(error: unknown): string {
   }
   const why = error instanceof RequestError ? reason(error.data) : null
   return why === null || why === error.message ? error.message : `${error.message}: ${why}`
+}
+
+async function explained<T>(request: Promise<T>): Promise<T> {
+  try {
+    return await request
+  } catch (error) {
+    throw new Error(message(error))
+  }
+}
+
+/** Whether an event can change what the Tasks panel lists or shows. */
+function changesTasks(event: ChatEvent): boolean {
+  switch (event.type) {
+    case "subagent":
+    case "background-task":
+    case "turn-ended":
+      return true
+    case "structured":
+      return "type" in event.notification.event && event.notification.event.type === "task_guidance_queued"
+    case "update":
+      return event.update.sessionUpdate === "tool_call_update" && ["completed", "failed"].includes(event.update.status ?? "")
+    default:
+      return false
+  }
 }
 
 export function cancelAnswer(ask: Ask): AskAnswer {
@@ -253,13 +282,17 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
       }
       const sessions = { ...get().sessions }
+      const orchestrationRevision = { ...get().orchestrationRevision }
       for (const [sessionId, events] of grouped) {
         const session = sessions[sessionId]
         if (session) {
           sessions[sessionId] = reduce(session, events)
+          if (events.some(changesTasks)) {
+            orchestrationRevision[sessionId] = (orchestrationRevision[sessionId] ?? 0) + 1
+          }
         }
       }
-      set({ sessions })
+      set({ sessions, orchestrationRevision })
     }
 
     function enqueue(sessionId: string, event: ChatEvent) {
@@ -886,8 +919,24 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       stopChild: async (sessionId, id, kind) => {
         if (!channel || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
-        await channel.stopChild(sessionId, id, kind)
+        await explained(channel.stopChild(sessionId, id, kind))
       },
+      listTasks: async (sessionId) => {
+        if (!channel || !["ready", "held"].includes(get().sessions[sessionId]?.readiness)) throw new Error(NOT_CONNECTED)
+        if (!get().serverFeatures.includes(LIST_FEATURE)) throw new Error(NEWER_SERVER)
+        return explained(channel.listTasks(sessionId))
+      },
+      guideTask: async (sessionId, taskId, text, interrupt) => {
+        if (!channel || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
+        if (!get().serverFeatures.includes(GUIDE_FEATURE)) throw new Error(NEWER_SERVER)
+        return explained(channel.guideTask(sessionId, taskId, text, interrupt))
+      },
+      taskTranscript: async (sessionId, taskId, cursor) => {
+        if (!channel || !["ready", "held"].includes(get().sessions[sessionId]?.readiness)) throw new Error(NOT_CONNECTED)
+        if (!get().serverFeatures.includes(TRANSCRIPT_FEATURE)) throw new Error(NEWER_SERVER)
+        return explained(channel.taskTranscript(sessionId, taskId, cursor))
+      },
+      orchestrationRevision: {},
       chatConnection: "idle",
       sessions: {},
       activeSessionId: null,

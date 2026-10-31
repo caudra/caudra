@@ -26,6 +26,15 @@ export const MENTION_PROMPT = "Read the selected composer file context."
 export const MENTION_REPLY = "The selected file context reached the model."
 export const TIMELINE_PROMPT = "Exercise the structured timeline cards."
 export const CHILD_PROMPT = "Reply with the timeline child result."
+export const ORCHESTRATION_PROMPT = "Start a child for the browser orchestration check."
+export const ORCHESTRATION_CHILD = "Keep working until the browser guides this child."
+export const ORCHESTRATION_LABEL = "Check browser orchestration"
+export const ORCHESTRATION_GUIDE = "Read the fixture again using browser guidance."
+export const ORCHESTRATION_GUIDED = "The child followed the browser guidance."
+export const ORCHESTRATION_GUIDE_WAIT = "The guided child is still working."
+export const ORCHESTRATION_REPLACE = "Replace this child turn from the browser."
+export const ORCHESTRATION_REPLACED = "The child started the replacement turn."
+export const ORCHESTRATION_REPLACE_WAIT = "The replacement child is still working."
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
 export const LONG_PROMPT = "Replay the long timeline fixture."
 export const LONG_REPLY = "Long timeline stream finished."
@@ -72,6 +81,22 @@ export const SCENARIOS: Scenario[] = [{
     { text: SMOKE_REPLY },
   ],
 },
+  { prompt: ORCHESTRATION_PROMPT, turns: [
+    { tool: { name: "task", arguments: { description: ORCHESTRATION_LABEL, prompt: ORCHESTRATION_CHILD, background: true, model: "scripted/scripted" } } },
+    { text: "The orchestration child is running." },
+  ] },
+  { prompt: ORCHESTRATION_CHILD, turns: [
+    { text: "The child saved its first checkpoint.", tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: "The child is waiting for browser guidance.", hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  ] },
+  { prompt: ORCHESTRATION_GUIDE, turns: [
+    { text: ORCHESTRATION_GUIDED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_GUIDE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  ] },
+  { prompt: ORCHESTRATION_REPLACE, turns: [
+    { text: ORCHESTRATION_REPLACED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_REPLACE_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+  ] },
   { prompt: IMAGE_PROMPT, turns: [{ text: IMAGE_REPLY }] },
   { prompt: PREVIEWS_PROMPT, turns: [
     ...Object.entries({ "preview.csv": PREVIEW_CSV, "preview.svg": PREVIEW_SVG, "preview.md": PREVIEW_MARKDOWN, "preview.wav": previewWav().toString("latin1") })

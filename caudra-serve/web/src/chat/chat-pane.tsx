@@ -16,6 +16,7 @@ import { baseName } from "@/lib/paths"
 import { HeldBanner } from "@/sessions/held-banner"
 import { SessionTitle } from "@/sessions/session-title"
 import { terminalRefusal, useApp } from "@/store"
+import { TaskLink } from "@/orchestration/task-link"
 
 export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
 export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
@@ -62,7 +63,9 @@ function Subagents({ rows }: { rows: Subagent[] }) {
           <Badge variant={row.state === "failed" ? "destructive" : "secondary"}>
             {SUBAGENT_LABELS[row.state]}
           </Badge>
-          <span className="min-w-0 flex-1 truncate">{row.label}</span>
+          <span className="min-w-0 flex-1 truncate">
+            <TaskLink taskId={row.id}>{row.label}</TaskLink>
+          </span>
           {row.activity && row.state === "working" && (
             <span className="truncate text-muted-foreground">{row.activity}</span>
           )}
