@@ -1,19 +1,9 @@
 {
   "schema_version": 1,
   "path_base": "repository_root",
-  "scope": "Only explicitly requested missing-license package families. Packages are pinned by root Cargo.lock, except worker packages with a separate lockfile_evidence record. This collection does not select dependencies for any build target or assert complete distribution compliance.",
+  "scope": "Only explicitly requested missing-license package families. Packages are pinned by root Cargo.lock, or by the lockfile a package records. This collection does not select dependencies for any build target or assert complete distribution compliance.",
   "verification": "Cached .crate SHA-256 values match the applicable lockfile. Cached Cargo.toml, Cargo.toml.orig and .cargo_vcs_info.json match the archives. Original package manifests match the reported revision Git blobs, allowing only the recorded CRLF difference. Upstream license files match their Git blob hashes. Official linked license terms and source notice excerpts are identified separately, with any text extraction recorded.",
   "files": [
-    {
-      "path": "THIRD_PARTY_LICENSES/Monty.txt",
-      "kind": "license",
-      "sha256": "5841db47ee6e1f0becafe2d19ca43c08cbc6d2c0952822ccf88cbbf2bd0749bd",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/pydantic/monty/4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6/LICENSE",
-      "git_blob_sha1": "d30ac52dc1727d9b88cc1ce816a70ca66dc5df31"
-    },
     {
       "path": "THIRD_PARTY_LICENSES/dependencies/agent-client-protocol-schema-1.7.0/LICENSE",
       "kind": "license",
@@ -55,16 +45,6 @@
       "git_blob_sha1": "66f2fa32dff88afeceb8d5f9e3093f6b9b604f98"
     },
     {
-      "path": "THIRD_PARTY_LICENSES/dependencies/monty-typeshed-1.4.0/LICENSE-typeshed",
-      "kind": "embedded_component_license",
-      "sha256": "295f8538c94ae5c3043301cf7cff1c852dab6a786a8ddee471e061b40d5ecabe",
-      "repository": "https://github.com/python/typeshed",
-      "revision": "0e16ea31d2e188fdc126cb31e7c4fcc6b5a8da96",
-      "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/python/typeshed/0e16ea31d2e188fdc126cb31e7c4fcc6b5a8da96/LICENSE",
-      "git_blob_sha1": "13264487581f82433dadf18a99613a7d215fd448"
-    },
-    {
       "path": "THIRD_PARTY_LICENSES/dependencies/ratatui-termina-0.1.0/LICENSE",
       "kind": "license",
       "sha256": "50eb43e8d742c9c61a9391e42b2184fce54dbd1893a1bb1c85b8c9ee217ab1f5",
@@ -93,16 +73,6 @@
       "upstream_path": "LICENSE-MIT.txt",
       "url": "https://raw.githubusercontent.com/rhaiscript/rhai/b247dd730de3f2c97fa1e46f138a17f9d844de67/LICENSE-MIT.txt",
       "git_blob_sha1": "31aa79387f27e730e33d871925e152e35e428031"
-    },
-    {
-      "path": "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE",
-      "kind": "license",
-      "sha256": "2597d854122b77ddc71971564ca2350a37608575ce324adc5650a2b2051c8f18",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "upstream_path": "LICENSE",
-      "url": "https://raw.githubusercontent.com/astral-sh/ruff/62914c4b9b79a9e5004374a9c482ad2ed69290e1/LICENSE",
-      "git_blob_sha1": "655a0c76fc5539b2f8e63b673741a5fd0e0c5799"
     },
     {
       "path": "THIRD_PARTY_LICENSES/dependencies/selectors-0.38.0/LICENSE-MPL-2.0.txt",
@@ -266,6 +236,26 @@
       "upstream_path": "LICENSE",
       "url": "https://raw.githubusercontent.com/tlaplus-community/tree-sitter-tlaplus/8a8413f1d08e7ee40b347206d26eac4324db9fd9/LICENSE",
       "git_blob_sha1": "c6bed1148fb6175b30a56f41c42b905ca1f92e96"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE",
+      "kind": "license",
+      "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/bytecodealliance/wasmtime/c307ec81de02852d815e9849f7c89d955c03c30d/LICENSE",
+      "git_blob_sha1": "f9d81955f4bcb8f96a025e2ecc46f39ec536d465"
+    },
+    {
+      "path": "THIRD_PARTY_LICENSES/dependencies/rquickjs-0.14.0/LICENSE",
+      "kind": "license",
+      "sha256": "976ad3d07927343ab99b31510625acba89eac8e0e517c712925620ddeda91b70",
+      "repository": "https://github.com/DelSkayn/rquickjs",
+      "revision": "d7ef5eeae702fea24c03643064de454f1c1dd4b0",
+      "upstream_path": "LICENSE",
+      "url": "https://raw.githubusercontent.com/DelSkayn/rquickjs/d7ef5eeae702fea24c03643064de454f1c1dd4b0/LICENSE",
+      "git_blob_sha1": "3aa726b708598dbbf587e7ca2dcd0eff4987bef7"
     }
   ],
   "packages": [
@@ -413,483 +403,6 @@
       ]
     },
     {
-      "name": "monty",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b7d354901f6d6655e6bc3826f31c035417025253d7c3f7b3ef1519f681dd3469",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "9dee520a166090aec6243432f819e53b10f0047c",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      },
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build.",
-        "The new decimal implementation expressly ports CPython _pydecimal.py (src/types/decimal/mod.rs:1-15; upstream commit e6cdad73cb2be9b0aa64074d76f2441c316c8bee, PR #1119) and refers to libmpdec algorithms. The exact derivation revisions and complete third-party notices are not identified by the release. This decision removes the packaging gate; it does not establish that the third-party attribution question is resolved."
-      ],
-      "review_evidence": {
-        "tree_sha256": "cb2c847dd7b9ee14b7d48168dab5b5f40a9d4e05b7f8a96b62317ba413d3c0e8",
-        "file_count": 1647,
-        "original_manifest_sha256": "19c6422bd5fdd07c3d23516da00f2e93214539aa5c0593e778752e96cc9d4d61",
-        "cargo_1_99_1_vendor_manifest_sha256": "ef21945496ce1fabd3fa6fc61e5f031f099450ef2fbabab993e6496d07f9915e",
-        "decimal_port_statement_sha256": "ee14ba2229244cc4c799bf1efb6488180a122ffdeecbedfb0e345c7c009297d8"
-      }
-    },
-    {
-      "name": "monty-alloc",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "8ff806373965fb569766ac1ca771b416bd0ce09b3c52074d15459573fd845443",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-alloc",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-alloc"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "c8d3c8761da010324056cdc5f31e2fe9fab52e5b",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      },
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ]
-    },
-    {
-      "name": "monty-fs",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "7a1d749b13e001281bda7501de21cdf54511a6bd0d2cf0dccaccfaf1cfca8059",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-fs",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-fs"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "53959d77e15dfaf5f4f3a50f98bf2b6ab43b317c",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ],
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      }
-    },
-    {
-      "name": "monty-macros",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "eb48631728d292ef4fd0eb58a7bbe65047fc70beef3c3659d0d3288a71a28f3c",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-macros",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-macros"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "8099a65dc71a4ba6710ad2b5403c4ecb3c8f5485",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ],
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      }
-    },
-    {
-      "name": "monty-pool",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "8f445588f2d5cdb161fb7af20bf4fcce7a2331197a140dd6bb0f3d6bcdff2ca5",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-pool",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-pool"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "4c8a2e21685110ee422554258a7071d166c5139b",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ]
-    },
-    {
-      "name": "monty-proto",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "c6020d1f2c05d8ff41de8c5b0c5e97c610f2a1a9d9e1cdb737f1cd54b45fb8f4",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-proto",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-proto"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "e3a039a02a17b52d63cac3392388564f0dbc43ab",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ],
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      }
-    },
-    {
-      "name": "monty-runtime",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-runtime",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-runtime"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "7411d9b0ede8170f8fe8f177f0963d30490f0287",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      },
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ]
-    },
-    {
-      "name": "monty-type-checking",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "afc1311bb9d8e861c3844c65776e41773499190535fb418029f739c627934f08",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-type-checking",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-type-checking"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "78cd865bfba28db76a7ef7d1e5cfdb0caa9af946",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      },
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ]
-    },
-    {
-      "name": "monty-types",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "560e0f529ceb10575efb25dabc95d41e9de0f5036fbb46f02c2ac03d83dc89e3",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-types",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-types"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "c6aee2b192720c239040b8b5be8a26ce78b52d82",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build."
-      ],
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      }
-    },
-    {
-      "name": "monty-typeshed",
-      "version": "1.4.0",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "526e8922caf9d7f907be952cadb32a95ec7f67da8f634b2e7f353a16a0b50448",
-      "declared_license": "MIT",
-      "repository": "https://github.com/pydantic/monty",
-      "revision": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6",
-      "path_in_vcs": "crates/monty-typeshed",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "4b015dc4a1e08394b0a98e0255ed8c81de1fbbf6"
-        },
-        "path_in_vcs": "crates/monty-typeshed"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "33a1010d38dd57806a7d0bde35141745310af3b9",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/Monty.txt",
-        "THIRD_PARTY_LICENSES/dependencies/monty-typeshed-1.4.0/LICENSE-typeshed"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "lockfile_evidence": {
-        "package": "monty-runtime",
-        "version": "1.4.0",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
-        "archive_checksum": "c58ede27dc5cbbe5a44a3b8adda688dfd1dc74cceca2c6a707a6da9b45253208",
-        "path": "Cargo.lock",
-        "sha256": "7dab70c52e07baf80df678feaa46b7046dbefdf8f9f2b14b75aeaa37f4180dd4"
-      },
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "embedded_components": [
-        {
-          "name": "typeshed",
-          "path_in_package": "vendor/typeshed",
-          "repository": "https://github.com/python/typeshed",
-          "revision": "0e16ea31d2e188fdc126cb31e7c4fcc6b5a8da96",
-          "license_description": "Apache-2.0 with MIT-licensed portions, as specified by the complete upstream LICENSE.",
-          "license_files": [
-            "THIRD_PARTY_LICENSES/dependencies/monty-typeshed-1.4.0/LICENSE-typeshed"
-          ],
-          "revision_evidence": {
-            "package_path": "vendor/typeshed/source_commit.txt",
-            "upstream_path": "crates/monty-typeshed/vendor/typeshed/source_commit.txt",
-            "sha256": "83853a922c911705229bcdb52f510ae0b8f516433f6e9172cec36690ff684b43",
-            "git_blob_sha1": "b6bb86f7988833266ddfe21eb4d9362623e46bf8"
-          },
-          "derivation_evidence": {
-            "package_path": "README.md",
-            "source_line_ranges": [
-              [
-                3,
-                4
-              ],
-              [
-                14,
-                16
-              ],
-              [
-                20,
-                29
-              ]
-            ],
-            "sha256": "7713053dd464e3022e546de4d5cc1589be1bc182c0b9cb96b5b3bd248601523e",
-            "git_blob_sha1": "9936fc0ef89211a07bbd0929861adf460adb1b92"
-          }
-        }
-      ],
-      "notes": [
-        "The registry archive checksum matches the exact-version crates.io sparse-index record and the published monty-runtime 1.4.0 Cargo.lock. Its VCS record and original manifest match the pinned Git revision. The package omits license text; THIRD_PARTY_LICENSES/Monty.txt is byte-identical to that revision's root LICENSE. This is published source evidence, not evidence of a completed worker build.",
-        "The complete 1.3.0 to 1.4.0 package comparison adds custom/decimal.pyi and its identical vendor/typeshed/stdlib/decimal.pyi copy, explicitly derived from typeshed decimal.pyi with _decimal names inlined. No paths are removed. Apart from Cargo metadata, only update.py and vendor/typeshed/stdlib/VERSIONS change to include decimal. All prior stubs, source_commit.txt and README.md are byte-identical.",
-        "The typeshed revision remains 0e16ea31d2e188fdc126cb31e7c4fcc6b5a8da96. Its complete upstream LICENSE was fetched again and verified byte-for-byte against the preserved Apache-2.0 terms and MIT notice for Jukka Lehtosalo and contributors. No intermediate Ruff revision is asserted.",
-        "All 1647 tracked Monty 1.4.0 blobs and symlink targets were verified against the release Git revision. Its only license/notice file is the unchanged root LICENSE. This typeshed review does not clear the separate CPython-derived decimal runtime implementation recorded as blocked under monty@1.4.0."
-      ]
-    },
-    {
-      "name": "quote-use",
-      "version": "0.8.4",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "9619db1197b497a36178cfc736dc96b271fe918875fbf1344c436a7e93d0321e",
-      "declared_license": "MIT",
-      "repository": "https://github.com/ModProg/quote-use",
-      "revision": "05096f346f8b17fba8a57a235b958917ad9d99e0",
-      "path_in_vcs": "",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "05096f346f8b17fba8a57a235b958917ad9d99e0"
-        },
-        "path_in_vcs": ""
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "c613970704b51da7777a3c5bb278eb3761d501c9",
-      "manifest_match": "exact",
-      "license_files": [],
-      "notice_files": [],
-      "status": "unresolved",
-      "inspected_ancestor_legal_paths": [],
-      "inspected_recursive_tree_sha1": "05096f346f8b17fba8a57a235b958917ad9d99e0",
-      "inspected_recursive_tree_truncated": false,
-      "notes": [
-        "The checksum-verified published Cargo.toml declares MIT. Neither the published crate nor the complete pinned upstream tree contains a LICENSE, NOTICE, COPYING, or COPYRIGHT file. The cached source and README provide no copyright or license text. No copyright holder or replacement grant has been fabricated. Exact upstream license and copyright text remains unresolved."
-      ]
-    },
-    {
-      "name": "quote-use-macros",
-      "version": "0.8.4",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "82ebfb7faafadc06a7ab141a6f67bcfb24cb8beb158c6fe933f2f035afa99f35",
-      "declared_license": "MIT",
-      "repository": "https://github.com/ModProg/quote-use",
-      "revision": "05096f346f8b17fba8a57a235b958917ad9d99e0",
-      "path_in_vcs": "quote-use-macros",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "05096f346f8b17fba8a57a235b958917ad9d99e0"
-        },
-        "path_in_vcs": "quote-use-macros"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "e792f85db94df3de43112ea394c0d7bb8fb118bd",
-      "manifest_match": "exact",
-      "license_files": [],
-      "notice_files": [],
-      "status": "unresolved",
-      "inspected_ancestor_legal_paths": [],
-      "inspected_recursive_tree_sha1": "05096f346f8b17fba8a57a235b958917ad9d99e0",
-      "inspected_recursive_tree_truncated": false,
-      "notes": [
-        "The checksum-verified published Cargo.toml declares MIT. Neither the published crate nor the complete pinned upstream tree contains a LICENSE, NOTICE, COPYING, or COPYRIGHT file. The cached source and README provide no copyright or license text. No copyright holder or replacement grant has been fabricated. Exact upstream license and copyright text remains unresolved."
-      ]
-    },
-    {
       "name": "ratatui-termina",
       "version": "0.1.0",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -943,246 +456,6 @@
       "inspected_ancestor_legal_paths": [
         "LICENSE-APACHE.txt",
         "LICENSE-MIT.txt"
-      ]
-    },
-    {
-      "name": "ruff_python_ast",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "6aa1de604c478a790cfbcc9c1fef3060e619ed87dd776c6614862ed7e59dc461",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_ast",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_ast"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "88a6fd697688e915318d82621faa05159eeef2e2",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_python_codegen",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "61039f2c61869bdabf2e5448b561ab6546b787718926c78973ebfefe03f84298",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_codegen",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_codegen"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "c7b22059b9aa5f274eafd993d73cece60ef3d833",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_python_literal",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "3b6025882ae43876fda9867693e14d1d749acefb3db2763d81bfa32a8cd92682",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_literal",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_literal"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "4873ec2a0024551966e9b6262f2bd64cc04a22c3",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_python_parser",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "b44b423a842d5d2f10807189a260ba677d4eacdc98c5d0459b66bef67fb78d97",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_parser",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_parser"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "a89b5bdce24e978ba3c58bd6dfbdc8f9a6ace8f0",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_python_stdlib",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "ea8c1e6e69f7570e1f24c7a26ef93f6fd1475e2d76aa9ca4a78093c1f80523cb",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_stdlib",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_stdlib"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "cd860bb69003b26e1093f7687c16072ac7f039e6",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_python_trivia",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "990dadfad3aa3fd63040d98056112e5a377af8ada0c9c7659e8907a4b3c7cb34",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_python_trivia",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_python_trivia"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "45056758b488400889e6719b4c911cb007ed9d19",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_source_file",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "ed11e9366de40e79707c0e575afd8beffad58ec94c253577d516b8679cf98308",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_source_file",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_source_file"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "01048740ddb3f67d6dc91ec08bf4d4494f533538",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
-      ]
-    },
-    {
-      "name": "ruff_text_size",
-      "version": "0.0.14",
-      "source": "registry+https://github.com/rust-lang/crates.io-index",
-      "checksum": "5a4edc941f215495170a1bda0beeeb31db2fdcd67beecfe7f29d94b2663e1965",
-      "declared_license": "MIT",
-      "repository": "https://github.com/astral-sh/ruff",
-      "revision": "62914c4b9b79a9e5004374a9c482ad2ed69290e1",
-      "path_in_vcs": "crates/ruff_text_size",
-      "cargo_vcs_info": {
-        "git": {
-          "sha1": "62914c4b9b79a9e5004374a9c482ad2ed69290e1"
-        },
-        "path_in_vcs": "crates/ruff_text_size"
-      },
-      "archive_checksum_verified": true,
-      "manifest_git_blob_sha1": "e8e650b28e9c59ec1f053b803ed33d8975818868",
-      "manifest_match": "exact",
-      "license_files": [
-        "THIRD_PARTY_LICENSES/dependencies/ruff-0.0.14/LICENSE"
-      ],
-      "notice_files": [],
-      "status": "collected",
-      "inspected_ancestor_legal_paths": [
-        "LICENSE"
-      ],
-      "notes": [
-        "The complete upstream root LICENSE is preserved, including bundled third-party notices. No attempt was made to trim notices to an inferred dependency graph."
       ]
     },
     {
@@ -1821,6 +1094,331 @@
         "sha256": "766674381e88a468d55e07de3596987391cf0e8beebe51baf4fddf11078785b3",
         "preserved_path": "THIRD_PARTY_LICENSES/dependencies/selectors-0.38.0/NOTICE"
       }
+    },
+    {
+      "name": "cranelift-assembler-x64-meta",
+      "version": "0.137.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "7cf84b7e5f0aa42cb0d55cabf01c520fdb70a50d8b572a841ee875083589d643",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "cranelift/assembler-x64/meta",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "cranelift/assembler-x64/meta"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "2eb57bff8acc5c01c442c64b07676ed48e56c640",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-assembler-x64",
+      "version": "0.137.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "80552083a2db143c5d951debe9f59a7d9f22084c70abe450fed5220060fa26c3",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "cranelift/assembler-x64",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "cranelift/assembler-x64"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "1e878aa535a968b30f8d66546847e6eec8f2286f",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-bitset",
+      "version": "0.137.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "eebb94b54db96b26e387bc8c698823d83d9254d551a6ed846a60cebf62ed7135",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "cranelift/bitset",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "cranelift/bitset"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "24da38ba1ef23c96d3249a1f338cc4133cf25e22",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-isle",
+      "version": "0.137.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "a92e743f35915d55cd3d3178aab483661f78c2f9274aa704f29be69e3789c5bd",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "cranelift/isle/isle",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "cranelift/isle/isle"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "c462bd9f6c0870dbc2ce53d6193ec1a8e3bd4b2c",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "cranelift-srcgen",
+      "version": "0.137.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "6f34b169b8cbbaed2b4995205f1d02d7eac4b2771df5479255fe5483e1334a39",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "cranelift/srcgen",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "cranelift/srcgen"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "b5018d145791bad3787d7e0f3a47049fbb4273b3",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "pulley-interpreter",
+      "version": "50.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "64c66a82a3d48db9b7c2ba1307e06fcb81a35ba82952f58bc1bfb218321f7c0b",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "pulley",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "pulley"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "58ed092fa4e201552e7ac2a9397525348c4f3b12",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "pulley-macros",
+      "version": "50.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "138a9a5997d9cba5e54c7c3b836d7164f2bfe0852c7e98d5835e1708d6efdf36",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "pulley/macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "pulley/macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "78c8f9f8eb4f55efcc2bc84d55a492f1a18b6d96",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-component-util",
+      "version": "50.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "33c2836b127721e0abdc3490545cdc6d5269d1050a19a4057909901c16e1b781",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "crates/component-util",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "crates/component-util"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "7c7a4f1537940c432561dbf2d6fca97b2c58581e",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-core",
+      "version": "50.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "e765a08b721bf2b2e5cbd3e9365a71b497d57fc5e8b2cf73ddf12d85d502d7fa",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "crates/core",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "crates/core"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "b8573e2b3a1d645f3ee88f71820f19eda2def5f8",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-jit-icache-coherence",
+      "version": "50.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ac3e5f3cb3fdc12489163dc60741696dddb32c9ed0662ff59c8dfb177ffd7a07",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "crates/jit-icache-coherence",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "crates/jit-icache-coherence"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "81f2068e37870c984506495ad529fa5ad8e17d99",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "wasmtime-internal-versioned-export-macros",
+      "version": "50.0.1",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ce7c663ad018cc86ce824e21b35b8bed9877ee9ca6af8ef8672e28852450392e",
+      "declared_license": "Apache-2.0 WITH LLVM-exception",
+      "repository": "https://github.com/bytecodealliance/wasmtime",
+      "revision": "c307ec81de02852d815e9849f7c89d955c03c30d",
+      "path_in_vcs": "crates/versioned-export-macros",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "c307ec81de02852d815e9849f7c89d955c03c30d"
+        },
+        "path_in_vcs": "crates/versioned-export-macros"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "0cd6dc8eb617c750f3e6e3a8c289db9f03322671",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/wasmtime-50.0.1/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "rquickjs-core",
+      "version": "0.14.0",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "6657979a24d543e5fc66f32cef2f47ca82ce8eb55cec5f7d59a12b7b570bbf24",
+      "declared_license": "MIT",
+      "repository": "https://github.com/DelSkayn/rquickjs",
+      "revision": "d7ef5eeae702fea24c03643064de454f1c1dd4b0",
+      "path_in_vcs": "core",
+      "cargo_vcs_info": {
+        "git": {
+          "sha1": "d7ef5eeae702fea24c03643064de454f1c1dd4b0"
+        },
+        "path_in_vcs": "core"
+      },
+      "archive_checksum_verified": true,
+      "manifest_git_blob_sha1": "11878c36423cdeb0b925a06d11098f64bd565c2d",
+      "manifest_match": "exact",
+      "license_files": [
+        "THIRD_PARTY_LICENSES/dependencies/rquickjs-0.14.0/LICENSE"
+      ],
+      "notice_files": [],
+      "status": "collected",
+      "inspected_ancestor_legal_paths": [
+        "LICENSE"
+      ],
+      "lockfile": "workcell/crates/js-guest/Cargo.lock"
     }
   ]
 }

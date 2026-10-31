@@ -28,11 +28,13 @@ The bundled emil skills (`caudra-emil/upstream/`) are copied from [emilkowalski/
 
 The bundled model list (`models/bundled.json`, embedded through `caudra-providers`) includes data from [models.dev](https://github.com/anomalyco/models.dev) in its `catalog` section, copyright (c) 2025 models.dev, licensed under the MIT License. See `THIRD_PARTY_LICENSES/ModelsDev.txt`. The data is a reviewed import maintained in [github.com/caudra/models](https://github.com/caudra/models), which drops providers and fields Caudra does not use. Model lists that Caudra downloads from `models.caudra.ai` carry the same data under the same terms.
 
-The bundled Monty interpreter is copyright (c) Pydantic Services Inc., licensed under the MIT License. See `THIRD_PARTY_LICENSES/Monty.txt`.
+The `code` tool runs JavaScript on [QuickJS-NG](https://github.com/quickjs-ng/quickjs), copyright (c) 2017-2026 Fabrice Bellard, (c) 2017-2024 Charlie Gordon, (c) 2023-2026 Ben Noordhuis, and (c) 2023-2026 Saúl Ibarra Corretgé, licensed under the MIT License. Caudra compiles it to WebAssembly through [rquickjs](https://github.com/DelSkayn/rquickjs) and runs it in [Wasmtime](https://github.com/bytecodealliance/wasmtime), licensed under the Apache License, Version 2.0, with LLVM Exceptions. Release attribution bundles carry their license texts.
+
+The `code` tool type-checks snippets with the TypeScript compiler (`lib/typescript.js` from the npm package [typescript](https://github.com/microsoft/TypeScript) 5.9.3), copyright (c) Microsoft Corporation, licensed under the Apache License, Version 2.0. Caudra embeds the file unmodified, gzip-compressed. See `THIRD_PARTY_LICENSES/TypeScript.txt` and the notices for the material it includes in `THIRD_PARTY_LICENSES/TypeScriptThirdPartyNotices.txt`.
 
 The statechart model checker is [tla-checker](https://github.com/fabracht/tla-rs), built from Caudra's fork at [tensorninja/tla-rs](https://github.com/tensorninja/tla-rs), copyright (c) 2026 Fabrício Bracht, licensed under the MIT License or the Apache License, Version 2.0, at your option. Caudra uses it under the MIT License. See `THIRD_PARTY_LICENSES/TlaChecker.txt`.
 
-The file, shell, web, code, and Python tools are built on [Workcell](https://github.com/caudra/caudra/tree/main/workcell), copyright The Workcell MCP authors, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/Workcell.txt`.
+The file, shell, web, and code tools are built on [Workcell](https://github.com/caudra/caudra/tree/main/workcell), copyright The Workcell MCP authors, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/Workcell.txt`.
 
 The Workcell shell output filter includes declarative filter rules copied without modification from [RTK](https://github.com/rtk-ai/rtk) at revision `4ef8730cf3a0dea11c8d64a9b90bc0616fe52100` (tag `v1.0.1`), copyright 2026 RTK AI Labs, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/RTK.txt`.
 
