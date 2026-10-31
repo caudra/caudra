@@ -1,6 +1,6 @@
 # Triage automation prompt
 
-> Source material for the setup workflow. The `benny-triage` automation, the page `pstack/caudra/automations/benny-triage.rhai`, carries this intent in the message it sends its session, with each new report attached. Setup installs that script as written; use this page to check what each firing asks.
+> Source material for the setup workflow. The `benny-triage` automation, the page `pstack/caudra/automations/benny-triage.ts`, carries this intent in the message it sends its session, with each new report attached. Setup installs that script as written; use this page to check what each firing asks.
 
 Load `pstack/automations/benny/skills/triage-issue-reports/SKILL.md` with the `skill` tool and follow it for each attached report.
 
