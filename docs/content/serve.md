@@ -133,7 +133,24 @@ Below 768 pixels wide, the page shows one panel at a time. The bottom bar switch
 
 The **Theme** picker in the header selects **Light**, **Dark**, or **System**. The saved choice applies before the app loads. The UI uses system fonts and loads no fonts or scripts from another server.
 
-Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. `Ctrl+N` starts a session in the selected project or current session's directory. Without either, it opens the directory field. `Mod+B` toggles the sidebar and `Mod+Shift+B` toggles the right panel. Mod means Command on Mac and Ctrl elsewhere. These shortcuts leave text fields, terminals, and open dialogs alone. `Mod+P` opens a file picker and `Mod+Shift+F` searches project files, including while you type in the editor. `Mod+F` opens conversation search, including from the prompt field. None of the three takes keys from a terminal or an open dialog. `Mod+K` remains reserved for a command palette.
+Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. Mod means Command on Mac and Ctrl elsewhere.
+
+| Shortcut | Action |
+|---|---|
+| `Ctrl+N` | Open the new-session form |
+| `Mod+K` | Search sessions, messages, files, and actions |
+| `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous loaded session |
+| `Mod+B` | Toggle the sidebar |
+| `Mod+Shift+B` | Toggle the right panel |
+| `Mod+Z` | Undo the last change in this tab |
+| `Alt+Shift+ArrowUp` or `Alt+Shift+ArrowDown` | Move the focused pinned session |
+| `Mod+P` | Open a file picker |
+| `Mod+Shift+F` | Search project files |
+| `Mod+F` | Search the loaded conversation |
+
+Search shortcuts work while typing. Other shortcuts leave text fields and editors alone. Terminals and open dialogs keep their keys. Undo in a text field, editor, or terminal belongs to that control.
+
+The **Search everything** button opens the same palette as `Mod+K`. Its session results favor recent and frequent visits, recorded as layout data in this browser. **In messages** searches saved conversations across projects. **Files** searches names in the current worktree. Start a query with `>` to find an action. Arrow keys select a result and Enter opens it. On a phone, the palette fills the screen.
 
 The page asks the server for `/api/info` every two seconds. When the server stops, a banner says that it is unreachable within a few seconds, and it clears once the server answers again. A restarted server keeps the browser signed in. When the browser was signed out, the page asks you to open a fresh sign-in link.
 
@@ -157,9 +174,15 @@ Structured `Image` outputs use `source.sha256`. New generated `SavedImage` outpu
 
 ## Chat
 
-Type a project directory in the main pane and press **New session**. The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session: the page asks the server's session list where the session runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
+Choose a project and model in the main pane, then press **New session**. For a Git project, choose an existing worktree or **Create a new worktree**. A new worktree can use a named branch and a base branch. Leaving those choices empty generates a branch from the current `HEAD`. **Advanced directory** accepts an absolute directory on the server. The header's **New session** button opens the same form without leaving the current conversation. A worktree created successfully stays available if starting its session fails.
 
-The sidebar lists your sessions newest first, 100 at a time, each named by its first prompt. [Pinned](#pin-archive-and-rename) sessions come first, and archived sessions are left out. **Show more** below the list loads the next 100, older ones, of the same row. Above the list are the [projects](#projects-and-worktrees), each repository's linked worktrees under it. Pick a worktree to list the sessions that work in it, in any directory below it too, even one opened through a symlink. Pick a project to list the sessions of its main checkout and those in none of its worktrees. Pick **All projects** to list them all. Click a session to open it. The list refreshes when the page reconnects, when a session opens that the list does not show yet, and when you come back to the tab. The search box searches the conversations of the picked project, or of every project, as [Session search](#session-search) describes. Each match shows its title and the passage that matched, with the searched words marked.
+The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session. The page asks the server where it runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.
+
+The sidebar puts sessions awaiting an approval or answer in **Needs you**, followed by **Working**, **Pinned**, and **Recent**. A session appears in one section. A working pin moves back to **Pinned** when its turn ends. **Recent** groups sessions by project and worktree under collapsible headings. **Archived** starts collapsed and loads when opened. Lists load 100 sessions at a time, with **Show more** for the next page.
+
+Above the sessions are the [projects](#projects-and-worktrees), with each repository's linked worktrees. Pick a worktree to list sessions in it and its subdirectories, including sessions opened through a symlink. Pick a project to list its main checkout and directories outside its worktrees. **All projects** lists them all. The list refreshes when the page reconnects, opens an unlisted session, or returns to focus. The sidebar search stays within the selected project. Each match shows the passage that matched, with the searched words marked.
+
+A session row's action button or right-click menu offers pinning, renaming, archiving, forking, copying a link, and opening another tab. Drag a pinned row to reorder it, use its **Move pin up** and **Move pin down** actions, or focus it and press `Alt+Shift+ArrowUp` or `Alt+Shift+ArrowDown`. Pinning, reordering, archiving, and renaming offer **Undo**. `Mod+Z` undoes the latest change outside a text field, editor, terminal, or dialog. Undo history lasts until this page reloads. The pencil beside the conversation title also opens its rename field. A server without open-session rename support asks you to close the session first.
 
 Each open session shows what it does under its name, as [Session status](#session-status) describes. A session that another process, such as a TUI, has open is marked **in terminal**. Opening it shows what that process has saved so far, read-only, under a banner that names the process ID. While a TUI runs a turn in it, the page streams its prompts, each once, and the reply, thinking, and tool cards with their output, as they come and in the order the TUI shows them, also in a page opened mid-turn. When the same TUI reconnects to the running server, the page keeps the text and cards it already showed. A compaction or revert replaces the conversation with its saved copy, without repeating the messages the compaction copied. A TUI started before the server finds it within a few seconds. A page already streaming 16 such sessions, or a server already streaming 64, shows a further one as it was saved when you opened it, with a note that it does not update. It takes no prompt. Quit it in the other process, and the banner says it is no longer open there, then press **Open here** to open it in the browser, or [take it over](#take-over-a-session) from the follow view. When a session fails to load, the page names the directory it tried to open it in.
 
@@ -175,7 +198,7 @@ The experimental timeline follows new output until you scroll away. **Jump to la
 
 Prompts and replies render Markdown. Code blocks show syntax colors, a language label, **Copy**, and **Wrap**. Math renders locally with KaTeX, and Mermaid diagrams are sanitized before display. Large diagrams, custom diagram styles, and configuration directives stay as source. No renderer loads scripts or fonts from another server. Reasoning shows its newest lines in a bounded window, with duration when available. Expand **Reasoning** to read earlier text.
 
-Large structured tool results load their first page when you expand the card. **Load next page** fetches more. The browser limits a deferred result to 32 MiB. Reported token usage and cost appear at turn boundaries, with a **Usage** summary in the session header. Message actions currently copy text. Retrying, editing an earlier prompt, guiding or replacing a subagent, rewinding, and forking are not available from timeline controls.
+Large structured tool results load their first page when you expand the card. **Load next page** fetches more. The browser limits a deferred result to 32 MiB. Reported token usage and cost appear at turn boundaries, with a **Usage** summary in the session header. Message actions copy text. **Fork from here** on a saved user prompt opens a new session with the conversation before that prompt, leaving the original unchanged. Retrying, editing an earlier prompt, guiding or replacing a subagent, and rewinding are not available from timeline controls.
 
 Sessions run in the server, not in the page. Closing or reloading the tab does not stop a turn. When the page loses the server, it says it is reconnecting and tries again, waiting longer each time up to eight seconds. Once it is back, it loads every session it shows again, one after another, with the turn still running. A session whose worktree is still being removed loads once it has moved, and holds up none of the others meanwhile. Each session keeps showing what it showed until its new copy arrives. Until then, and when a session fails to load, you cannot send it a prompt, stop its turn, or change its model or modes, and what you type stays in the box. A reload tries a failed session again. When the server is still sending the page an earlier session, or is busy starting many other sessions, the session says `Catching up…` and the page tries again shortly. A new session the server is too busy to start opens once it can, and the page says why when the server stays busy. A reload does not bring back the rows of subagents that finished in an earlier turn; the transcript's card for each subagent still shows what it returned. Stopping the server ends the sessions' running turns.
 
@@ -271,7 +294,9 @@ Replacement uses search's ignore rules, confinement, and 2 MiB input file limit.
 
 ## Session status
 
-Every session that is open, in the server or in a TUI, shows a status line in the sidebar:
+Attention pills prioritize approvals, input, active work, failure, an unfinished plan, and an unread completion. **Plan ready** means the loaded conversation has pending plan steps and no running turn. Switching sessions keeps their streams attached. A background turn that finishes shows **Finished · unread** until you open it in this tab.
+
+The sidebar also shows where each open session runs, including sessions held by a TUI:
 
 | Status | Meaning |
 |---|---|

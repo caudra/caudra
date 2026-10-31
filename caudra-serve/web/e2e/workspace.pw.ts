@@ -30,8 +30,9 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   const link = stdout.match(/http:\/\/127\.0\.0\.1:\d+\/(#code=[A-Za-z0-9_-]+)/)
   expect(link).not.toBeNull()
   await page.goto(`/${link![1]}`)
-  await expect(page.getByTestId("cwd")).toBeVisible()
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
   await expect(page).not.toHaveURL(/code=/)
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()
@@ -131,6 +132,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   const firstSession = new URL(page.url()).pathname
   await page.getByRole("heading", { name: "Caudra", exact: true }).click()
   await page.keyboard.press("Control+n")
+  await page.getByRole("dialog", { name: "New session", exact: true }).getByTestId("new-session").click()
   await expect.poll(() => new URL(page.url()).pathname).not.toBe(firstSession)
   await page.goBack()
   await expect.poll(() => new URL(page.url()).pathname).toBe(firstSession)

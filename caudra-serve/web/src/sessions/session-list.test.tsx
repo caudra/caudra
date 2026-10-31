@@ -45,7 +45,12 @@ const SESSION_ROW = '[data-testid="session-row"]'
 const MATCH_ROW = '[data-testid="match"]'
 const GROUP_LABEL = '[data-sidebar="group-label"]'
 
-const listedIn = (id: string, cwd: string): ListedSession => ({ id, cwd, title: null, name: `session ${id}` })
+const listedIn = (id: string, cwd: string): ListedSession => ({
+  id,
+  cwd,
+  title: null,
+  name: `session ${id}`,
+})
 /** Newest first, as the server lists them. */
 const NEWEST_FIRST = [listedIn("s3", DOCS), listedIn("s2", APP), listedIn("s1", DOCS)]
 const onePage = (sessions: ListedSession[]): SessionPage => ({ sessions, nextCursor: null })
@@ -133,7 +138,9 @@ function click(element: Element | null) {
  * a page at a time from its sessions path. */
 function groupedUnderApp(count: number) {
   const cwds = [APP, `${APP}/src`, LINKED_APP]
-  const sessions = Array.from({ length: count }, (_, index) => listedIn(`g${index}`, cwds[index % cwds.length]!))
+  const sessions = Array.from({ length: count }, (_, index) =>
+    listedIn(`g${index}`, cwds[index % cwds.length]!)
+  )
   const answer: Answer = (path) => {
     const url = new URL(path, ORIGIN)
     if (url.pathname !== APP_GROUP.sessions) {
@@ -141,7 +148,10 @@ function groupedUnderApp(count: number) {
     }
     const start = Number(url.searchParams.get("cursor") ?? 0)
     const end = start + PAGE
-    return Response.json({ sessions: sessions.slice(start, end), nextCursor: end < sessions.length ? String(end) : null })
+    return Response.json({
+      sessions: sessions.slice(start, end),
+      nextCursor: end < sessions.length ? String(end) : null,
+    })
   }
   return { sessions, answer }
 }
@@ -156,7 +166,7 @@ async function landed() {
 const rowIds = (container: HTMLElement) =>
   [...container.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id"))
 
-test("the list keeps the server's newest-first order and marks held sessions", async () => {
+test("recent sessions group by project, keep newest-first order within groups and mark held sessions", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
 
   await store.getState().refreshSessions()
@@ -164,11 +174,13 @@ test("the list keeps the server's newest-first order and marks held sessions", a
   expect(store.getState().listed).toEqual(NEWEST_FIRST)
   expect(store.getState().held).toEqual({ s2: HOLDER_PID })
   const markup = sessionList(store)
-  const rows = [...markup.matchAll(/data-session-id="([^"]+)" data-held="(true|false)"/g)].map(([, id, held]) => [id, held])
+  const rows = [...markup.matchAll(/data-session-id="([^"]+)" data-held="(true|false)"/g)].map(
+    ([, id, held]) => [id, held]
+  )
   expect(rows).toEqual([
     ["s3", "false"],
-    ["s2", "true"],
     ["s1", "false"],
+    ["s2", "true"],
   ])
   expect(markup.split(IN_A_TERMINAL).length - 1).toBe(1)
   expect(markup).not.toContain(SHOW_MORE)
@@ -192,9 +204,13 @@ test("picking a row lists every session the server groups under it, below its ro
   await landed()
 
   expect(listSessions.mock.calls).toEqual([[undefined]])
-  expect(fetched.filter((path) => path.startsWith(APP_GROUP.sessions))).toEqual([APP_GROUP.sessions])
+  expect(fetched.filter((path) => path.startsWith(APP_GROUP.sessions))).toEqual([
+    APP_GROUP.sessions,
+  ])
   expect(store.getState().listed).toEqual(sessions)
-  expect(new Set(sessions.map((session) => session.cwd))).toEqual(new Set([APP, `${APP}/src`, LINKED_APP]))
+  expect(new Set(sessions.map((session) => session.cwd))).toEqual(
+    new Set([APP, `${APP}/src`, LINKED_APP])
+  )
 })
 
 test("a row with more sessions than a page lists one page, and Show more adds the next of the same row", async () => {
@@ -211,7 +227,10 @@ test("a row with more sessions than a page lists one page, and Show more adds th
 
   expect(listSessions).not.toHaveBeenCalled()
   const asked = fetched.filter((path) => path.startsWith(APP_GROUP.sessions))
-  expect(asked).toEqual([APP_GROUP.sessions, `${APP_GROUP.sessions}?${new URLSearchParams({ cursor: String(PAGE) })}`])
+  expect(asked).toEqual([
+    APP_GROUP.sessions,
+    `${APP_GROUP.sessions}?${new URLSearchParams({ cursor: String(PAGE) })}`,
+  ])
   expect(rowIds(container)).toEqual(sessions.map((session) => session.id))
   expect(container.querySelector(SHOW_MORE_BUTTON)).toBeNull()
 })
@@ -243,7 +262,10 @@ test("a search that matches nothing says so, within the picked project", async (
 })
 
 test("a search the server cannot answer says why", async () => {
-  const { store } = sessionsStore(() => new Response(SEARCH_FAILED, { status: SERVER_ERROR }), async () => onePage([]))
+  const { store } = sessionsStore(
+    () => new Response(SEARCH_FAILED, { status: SERVER_ERROR }),
+    async () => onePage([])
+  )
 
   await store.getState().searchSessions(UNMATCHED)
 
@@ -264,7 +286,7 @@ test("a search's matches show under their own label, and clearing it lists again
 
   expect(store.getState().search).toBeNull()
   expect(container.querySelector(GROUP_LABEL)?.textContent).toBe(SESSIONS_LABEL)
-  expect(rowIds(container)).toEqual(NEWEST_FIRST.map((session) => session.id))
+  expect(rowIds(container)).toEqual(["s3", "s1", "s2"])
 })
 
 test("clicking a listed session or a search match opens it in the directory it runs in", async () => {
@@ -278,11 +300,17 @@ test("clicking a listed session or a search match opens it in the directory it r
   await act(() => store.getState().searchSessions("build"))
   click(container.querySelector(MATCH_ROW))
 
-  expect(open.mock.calls).toEqual([[NEWEST_FIRST[0]!], [{ id: MATCH.id, cwd: APP, title: MATCH.title }]])
+  expect(open.mock.calls).toEqual([
+    [NEWEST_FIRST[0]!],
+    [{ id: MATCH.id, cwd: APP, title: MATCH.title }],
+  ])
 })
 
 test("a page that holds none of the project's sessions still offers the next one", async () => {
-  const { store } = sessionsStore(heldAnswer, async () => ({ sessions: [], nextCursor: String(PAGE) }))
+  const { store } = sessionsStore(heldAnswer, async () => ({
+    sessions: [],
+    nextCursor: String(PAGE),
+  }))
 
   await store.getState().refreshSessions()
   const markup = sessionList(store)

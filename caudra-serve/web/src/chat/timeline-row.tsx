@@ -9,6 +9,7 @@ import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { ForkButton } from "@/sessions/fork-button"
 
 const THINKING_LINES = 8
 const THINKING_CHARS = 4096
@@ -215,6 +216,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
           >
             {copied ? "Copied" : "Copy"}
           </Button>
+          {item.role === "user" && <ForkButton messageKey={item.key} />}
         </article>
       )
   }

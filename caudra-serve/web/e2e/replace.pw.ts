@@ -32,6 +32,8 @@ test("preview and replace saved files without losing drafts or stale edits", asy
   page.on("console", message => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(root)
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()

@@ -45,6 +45,7 @@ export const sessionArrangementSchema = z.strictObject({
   archivedAt: count.nullable(),
 })
 const arrangement = sessionArrangementSchema.shape
+export type SessionArrangement = z.infer<typeof sessionArrangementSchema>
 
 /** The body of `PATCH /api/sessions/{id}`; a field left out stays. */
 export const sessionChangeSchema = z.strictObject({

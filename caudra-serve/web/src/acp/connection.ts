@@ -15,6 +15,7 @@ import {
   type SessionNotification,
   type SetSessionConfigOptionResponse,
 } from "@agentclientprotocol/sdk"
+import { z } from "zod"
 
 import {
   closedNotice,
@@ -48,13 +49,18 @@ import type { Ask, RequestId } from "@/chat/types"
 import { readCatalog, type ModelCatalog } from "@/composer/catalog"
 import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
+import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 
 const CLIENT_NAME = "caudra-web"
 const CLIENT_TITLE = "Caudra web"
+const renamedSchema = z.object({ sessionId: z.string(), title: z.string() })
+const renameResultSchema = z.object({ title: z.string() })
+const forkedSchema = z.object({ sessionId: z.string() })
 const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
+  sessionRenamed?: (params: RenameParams) => void
   structured?: (notification: StructuredNotification) => void
   backgroundTask?: (notification: TaskReport) => void
   models: (catalog: ModelCatalog) => void
@@ -79,6 +85,10 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
 
 /** The requests the chat sends over one socket. */
 export interface AcpChannel {
+  forkSession: (params: ForkParams) => Promise<{ sessionId: string }>
+  renameSession: (params: RenameParams) => Promise<{ title: string }>
+  supportsSessionRename: () => boolean
+  supportsSessionArrangement: () => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number, limit: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<unknown>
   listModels: () => Promise<ModelCatalog | null>
@@ -87,7 +97,7 @@ export interface AcpChannel {
   loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
   /** The server's sessions, newest first, a page at a time; only those in
    * `cwd` when it is given. */
-  listSessions: (cursor?: string, cwd?: string) => Promise<ListSessionsResponse>
+  listSessions: (cursor?: string, cwd?: string, archived?: boolean) => Promise<ListSessionsResponse>
   /** Replays a stored session without opening it, so one another process
    * holds still shows, then follows what that process does with it; `cwd`
    * places a session that recorded no directory. */
@@ -113,6 +123,7 @@ function identity(params: unknown): unknown {
 }
 
 export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
+  let features: string[] = []
   const app = client({ name: CLIENT_NAME })
     .onNotification("_caudra/event", identity, ({ params }) => {
       const parsed = structuredEventNotificationSchema.safeParse(params)
@@ -189,9 +200,17 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (parsed.success) events.backgroundTask?.(parsed.data)
     })
   }
+  app.onNotification(RENAMED_NOTIFICATION, identity, ({ params }) => {
+    const parsed = renamedSchema.safeParse(params)
+    if (parsed.success) events.sessionRenamed?.(parsed.data)
+  })
   const connection = app.connect(socket.stream)
   const agent: ClientContext = connection.agent
   return {
+    forkSession: async (params) => forkedSchema.parse(await agent.request(params.messageId ? FORK_METHOD : "session/fork", params)),
+    renameSession: async (params) => renameResultSchema.parse(await agent.request(RENAME_METHOD, params)),
+    supportsSessionRename: () => features.includes(RENAME_FEATURE),
+    supportsSessionArrangement: () => features.includes(ARRANGEMENT_FEATURE),
     outputPage: async (sessionId, toolCallId, handle, offset, limit) =>
       outputPageSchema.parse(await agent.request("_caudra/tool/output", { sessionId, toolCallId, handle, offset, limit })),
     stopChild: (sessionId, id, kind) => kind === "subagent"
@@ -204,6 +223,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
         clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
       })
       const catalog = readCatalog(initialized._meta?.caudra)
+      features = sessionFeatures(initialized.agentCapabilities?._meta)
       if (catalog) events.models(catalog)
       return initialized
     },
@@ -211,7 +231,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     newSession: (cwd) => agent.request("session/new", { cwd, mcpServers: [] }),
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
-    listSessions: (cursor, cwd) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }) }),
+    listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),
     readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd, follow: true }),
     unfollow: (sessionId) => agent.request(SESSION_UNFOLLOW, { sessionId }),
     prompt: (sessionId, promptId, content, steer) =>

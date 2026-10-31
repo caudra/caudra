@@ -1,7 +1,17 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import { undoToast } from "@/lib/toast"
 import type { SessionGroup } from "@/projects/api"
-import { sessionsApi, type HeldSession, type ListedSession, type SessionMatch, type SessionPage } from "@/sessions/api"
+import {
+  sessionsApi,
+  type HeldSession,
+  type ListedSession,
+  type SessionMatch,
+  type SessionPage,
+  type SessionPatch,
+} from "@/sessions/api"
+import { pinOrder } from "@/sessions/organization"
+import { renameSession } from "@/sessions/rename"
 import type { AppState } from "@/store"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -13,6 +23,15 @@ export interface Search {
 }
 
 export interface SessionsState {
+  archived: ListedSession[] | null
+  archivedCursor: string | null
+  archiveLoading: boolean
+  archiveError: string | null
+  sessionActionBusy: boolean
+  showArchived: (more?: boolean) => Promise<void>
+  changeSession: (row: ListedSession, patch: SessionPatch, label: string) => Promise<void>
+  reorderPin: (id: string, before: string | null) => Promise<void>
+  sessionRenamed: (id: string, title: string) => void
   /** The project or worktree row the sidebar lists, or every project while
    * none is picked. */
   group: SessionGroup | null
@@ -53,6 +72,104 @@ export function createSessionsSlice(
     /** Counts the lists and pages shown, so a page appends only to the list
      * it continues. */
     let revision = 0
+    let archiveRequest = 0
+    let mutation: Promise<unknown> = Promise.resolve()
+    function serialize<T>(run: () => Promise<T>): Promise<T> {
+      const next = mutation
+        .catch(() => undefined)
+        .then(async () => {
+          set({ sessionActionBusy: true })
+          try {
+            return await run()
+          } finally {
+            set({ sessionActionBusy: false })
+          }
+        })
+      mutation = next
+      return next
+    }
+
+    async function apply(row: ListedSession, change: SessionPatch) {
+      if (change.title !== undefined) {
+        const title = await renameSession(
+          { sessionId: row.id, title: change.title },
+          api.patch,
+          get().sessions[row.id]?.readiness === "ready" ||
+            get().statuses[row.id]?.holder === "server",
+          () => get().canRenameSession(),
+          (params) => get().renameOpenSession(params)
+        )
+        get().sessionRenamed(row.id, title)
+        return
+      }
+      const group = get().group
+      const placement = await api.patch(row.id, change)
+      const updated = { ...row, ...placement }
+      const { listed, archived, search } = get()
+      const replace = (rows: ListedSession[] | null, belongs: boolean) => {
+        if (rows === null) return null
+        const next = rows.filter((item) => item.id !== row.id)
+        const inGroup =
+          get().group === null ||
+          rows.some((item) => item.id === row.id) ||
+          (get().group === group &&
+            group !== null &&
+            (row.cwd === group.root || row.cwd.startsWith(`${group.root}/`)))
+        if (belongs && inGroup) {
+          const index = rows.findIndex((item) => item.id === row.id)
+          next.splice(index < 0 ? 0 : index, 0, updated)
+        }
+        return next
+      }
+      answered = ++listing
+      showList({
+        listed: replace(listed, placement.archivedAt === null),
+        archived: replace(archived, placement.archivedAt !== null),
+        search: search
+          ? {
+              ...search,
+              matches:
+                search.matches?.flatMap((item) =>
+                  item.id === row.id
+                    ? placement.archivedAt === null
+                      ? [{ ...item, ...placement }]
+                      : []
+                    : [item]
+                ) ?? null,
+            }
+          : null,
+      })
+    }
+    function current(row: ListedSession): ListedSession {
+      return (
+        get().listed?.find((item) => item.id === row.id) ??
+        get().archived?.find((item) => item.id === row.id) ??
+        row
+      )
+    }
+    function inverse(row: ListedSession, change: SessionPatch): SessionPatch {
+      if (change.title !== undefined) return { title: row.title || row.name }
+      if (change.archived !== undefined) return { archived: row.archivedAt != null }
+      return row.pinned
+        ? { pinned: true, ...(row.pinOrder != null ? { pinOrder: row.pinOrder } : {}) }
+        : { pinned: false }
+    }
+
+    function sessionRenamed(id: string, title: string) {
+      const state = get()
+      const update = <T extends { id: string; title: string | null }>(row: T): T =>
+        row.id === id ? { ...row, title } : row
+      set({
+        listed: state.listed?.map(update) ?? null,
+        archived: state.archived?.map(update) ?? null,
+        search: state.search
+          ? { ...state.search, matches: state.search.matches?.map(update) ?? null }
+          : null,
+        ...(Object.hasOwn(state.sessions, id)
+          ? { sessions: { ...state.sessions, [id]: { ...state.sessions[id]!, title } } }
+          : {}),
+      })
+    }
 
     function showList(fields: Partial<SessionsState>) {
       revision++
@@ -60,8 +177,16 @@ export function createSessionsSlice(
     }
 
     /** Every session while no row is picked, else those the row groups. */
-    function listPage(group: SessionGroup | null, cursor?: string): Promise<SessionPage> {
-      return group === null ? get().listSessions(cursor) : api.grouped(group.sessions, cursor)
+    function listPage(
+      group: SessionGroup | null,
+      cursor?: string,
+      archived = false
+    ): Promise<SessionPage> {
+      return group === null
+        ? archived
+          ? get().listSessions(cursor, true)
+          : get().listSessions(cursor)
+        : api.grouped(group.sessions, cursor, archived)
     }
 
     async function refreshSessions() {
@@ -120,6 +245,70 @@ export function createSessionsSlice(
     }
 
     return {
+      archived: null,
+      archivedCursor: null,
+      archiveLoading: false,
+      archiveError: null,
+      sessionActionBusy: false,
+      sessionRenamed,
+      showArchived: async (more = false) => {
+        const { group, archived, archivedCursor } = get()
+        if (more && archivedCursor === null) return
+        const attempt = ++archiveRequest
+        set({ archiveLoading: true, archiveError: null })
+        try {
+          const page = await listPage(group, more ? archivedCursor! : undefined, true)
+          if (attempt === archiveRequest)
+            set({
+              archived: more
+                ? [
+                    ...(archived ?? []),
+                    ...page.sessions.filter((row) => !archived?.some((old) => old.id === row.id)),
+                  ]
+                : page.sessions,
+              archivedCursor: page.nextCursor,
+            })
+        } catch (error) {
+          if (attempt === archiveRequest) set({ archiveError: message(error) })
+        } finally {
+          if (attempt === archiveRequest) set({ archiveLoading: false })
+        }
+      },
+      changeSession: (row, change, label) =>
+        serialize(async () => {
+          const before = current(row)
+          const undo = inverse(before, change)
+          await apply(before, change)
+          undoToast(label, () => serialize(() => apply(current(before), undo)))
+        }),
+      reorderPin: (id, beforeId) =>
+        serialize(async () => {
+          const rows = (get().listed ?? []).filter((row) => row.pinned).sort(pinOrder)
+          const moved = rows.find((row) => row.id === id)
+          if (!moved || id === beforeId) return
+          const order = rows.filter((row) => row.id !== id)
+          const target =
+            beforeId === null ? order.length : order.findIndex((row) => row.id === beforeId)
+          if (target < 0) return
+          order.splice(target, 0, moved)
+          if (order.every((row, index) => row.id === rows[index]?.id)) return
+          const numbered = rows.every((row) => row.pinOrder != null)
+          const restore = async () => {
+            for (const [index, row] of rows.entries())
+              await apply(current(row), {
+                pinned: true,
+                pinOrder: numbered ? row.pinOrder! : index,
+              })
+          }
+          try {
+            for (const [index, row] of order.entries())
+              await apply(current(row), { pinned: true, pinOrder: index })
+          } catch (error) {
+            await restore()
+            throw error
+          }
+          undoToast("Pinned sessions reordered", () => serialize(restore))
+        }),
       group: null,
       listed: null,
       nextCursor: null,
@@ -127,7 +316,16 @@ export function createSessionsSlice(
       listError: null,
       search: null,
       pickProject: (group) => {
-        showList({ group, listed: null, nextCursor: null })
+        archiveRequest++
+        showList({
+          group,
+          listed: null,
+          nextCursor: null,
+          archived: null,
+          archivedCursor: null,
+          archiveLoading: false,
+          archiveError: null,
+        })
         void refreshSessions()
         const { search } = get()
         if (search !== null) {

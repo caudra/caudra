@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { baseName } from "@/lib/paths"
 import { HeldBanner } from "@/sessions/held-banner"
+import { SessionTitle } from "@/sessions/session-title"
 import { terminalRefusal, useApp } from "@/store"
 
 export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
@@ -184,9 +185,7 @@ function Session({ session }: { session: ChatSession }) {
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
       <header className="flex flex-wrap items-center gap-3 border-b px-4 py-2">
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium" data-testid="session-title">
-            {sessionTitle(session)}
-          </p>
+          <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
           <p className="truncate font-mono text-xs text-muted-foreground" data-testid="session-cwd">
             {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
           </p>

@@ -3,23 +3,46 @@ import type { SessionInfo } from "@agentclientprotocol/sdk"
 import { firstPrompt } from "@/acp/meta"
 import type { TakeOverWhen } from "@/chat/types"
 import { signedIn } from "@/lib/api"
+import {
+  sessionPlacementSchema,
+  type SessionArrangement,
+  type SessionPlacement,
+  type SessionChange,
+} from "@/sessions/meta"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 /** A session as the sidebar lists it, named by its first prompt. */
-export interface ListedSession {
+export interface ListedSession extends Partial<SessionArrangement> {
   id: string
   cwd: string
   title: string | null
   name: string
+  updatedAt?: string
 }
 
 export function listedSession(info: SessionInfo): ListedSession {
   const title = info.title ?? null
+  const raw = info._meta?.caudra
+  const fields: Record<string, unknown> =
+    raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const archivedAt =
+    typeof fields.archivedAt === "string" ? Date.parse(fields.archivedAt) / 1000 : null
   return {
     id: info.sessionId,
     cwd: info.cwd,
     title,
     name: firstPrompt(info._meta) ?? title ?? info.sessionId,
+    ...(info.updatedAt ? { updatedAt: info.updatedAt } : {}),
+    ...(typeof fields.pinned === "boolean"
+      ? {
+          pinned: fields.pinned,
+          pinOrder:
+            typeof fields.pinOrder === "number" && Number.isSafeInteger(fields.pinOrder)
+              ? fields.pinOrder
+              : null,
+          archivedAt: archivedAt !== null && Number.isFinite(archivedAt) ? archivedAt : null,
+        }
+      : {}),
   }
 }
 
@@ -55,7 +78,7 @@ export interface Segment {
 
 /** A search hit: the session, where it runs, and the part of it that
  * matched. */
-export interface SessionMatch {
+export interface SessionMatch extends Partial<SessionArrangement> {
   id: string
   title: string
   cwd: string
@@ -77,12 +100,15 @@ export interface SessionsApi {
   directory: (sessionId: string, signal?: AbortSignal) => Promise<SessionDirectory>
   /** A page of the sessions a project's or a worktree's row groups, newest
    * first, from where `cursor` says the last one ended. */
-  grouped: (path: string, cursor?: string) => Promise<SessionPage>
-  search: (words: string, project: string | null) => Promise<SessionMatch[]>
+  grouped: (path: string, cursor?: string, archived?: boolean) => Promise<SessionPage>
+  search: (words: string, project: string | null, archived?: boolean) => Promise<SessionMatch[]>
+  patch: (id: string, patch: SessionPatch) => Promise<SessionPlacement>
   /** Asks the terminal holding a session to let go of it as `when` says,
    * and waits until the server may load it. */
   takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
 }
+
+export type SessionPatch = SessionChange
 
 /** Reads the session routes beside the chat, as the signed-in browser. */
 export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
@@ -93,13 +119,30 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
   return {
     held: () => get(HELD_PATH),
     directory: (sessionId, signal) => get(sessionPath(sessionId), signal),
-    grouped: (path, cursor) => get(cursor === undefined ? path : `${path}?${new URLSearchParams({ cursor })}`),
-    search: (words, project) => {
+    grouped: (path, cursor, archived = false) => {
+      const query = new URLSearchParams()
+      if (cursor !== undefined) query.set("cursor", cursor)
+      if (archived) query.set("archived", "true")
+      return get(`${path}${query.size ? `?${query}` : ""}`)
+    },
+    search: (words, project, archived = false) => {
       const query = new URLSearchParams({ q: words })
       if (project !== null) {
         query.set("project", project)
       }
+      if (archived) query.set("archived", "true")
       return get(`${SEARCH_PATH}?${query}`)
+    },
+    patch: async (id, patch) => {
+      return sessionPlacementSchema.parse(
+        await (
+          await send(sessionPath(id), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patch),
+          })
+        ).json()
+      )
     },
     takeOver: async (sessionId, when) => {
       await send(takeOverPath(sessionId), {
