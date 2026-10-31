@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -17,8 +18,8 @@ use super::extract::{classify, full_text, index_body, item_id};
 use super::snippet::{Highlighter, window};
 use super::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryPage, HistoryQuery, HistoryRef, HistoryScope,
-    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, project_label,
-    source,
+    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, local_source,
+    project_label, source,
 };
 use crate::id::CaudraId;
 use crate::sessions::{
@@ -56,6 +57,8 @@ const ORDINAL_FIELD: &str = "history_search_docs.ordinal";
 const UPDATED_FIELD: &str = "sessions.updated_at";
 const COUNT_FIELD: &str = "sessions item count";
 const PAGE_FIELD: &str = "history page";
+/// Where `s.cwd` falls in [`HIT_COLUMNS`].
+const CWD_COLUMN: usize = 8;
 
 /// A match before its snippet is built.
 struct Candidate {
@@ -70,9 +73,10 @@ struct Candidate {
 }
 
 /// Takes matches in order, keeping each item once and each session under its
-/// cap, until the page and the match count are both full.
+/// cap, until the page is full, and the match count too when it is counted.
 struct Collector {
     wanted: usize,
+    count_matches: bool,
     per_session_cap: Option<usize>,
     seen: HashSet<CaudraId>,
     per_session: HashMap<CaudraId, usize>,
@@ -83,6 +87,7 @@ impl Collector {
     fn new(query: &HistoryQuery) -> Self {
         Self {
             wanted: query.offset.saturating_add(query.limit).saturating_add(1),
+            count_matches: query.count_matches,
             per_session_cap: query
                 .per_session_cap
                 .filter(|_| query.scope.spans_sessions()),
@@ -97,7 +102,7 @@ impl Collector {
     }
 
     fn satisfied(&self) -> bool {
-        self.full() && self.seen.len() >= MATCH_COUNT_CAP
+        self.full() && (!self.count_matches || self.seen.len() >= MATCH_COUNT_CAP)
     }
 
     fn offer(&mut self, candidate: Candidate) {
@@ -329,6 +334,11 @@ fn terms(text: &str) -> Vec<String> {
 fn filters(query: &HistoryQuery) -> Result<(String, Vec<SqlValue>), SessionError> {
     let (scope, mut values) = query.scope.filter();
     let mut clauses = vec![scope];
+    if query.listed_only {
+        let (local, anchor) = local_source();
+        clauses.push(local.to_owned());
+        values.push(anchor);
+    }
     if let Some(kinds) = &query.kinds {
         clauses.push(in_list("d.kind", kinds.len()));
         values.extend(kinds.iter().map(|kind| SqlValue::Integer(kind.code())));
@@ -399,6 +409,9 @@ fn scan(
     let mut rows = statement.query(params_from_iter(values))?;
     while !collector.satisfied() {
         let Some(row) = rows.next()? else { break };
+        if query.listed_only && !Path::new(&row.get::<_, String>(CWD_COLUMN)?).is_absolute() {
+            continue;
+        }
         collector.offer(candidate(row)?);
     }
     Ok(())
@@ -416,7 +429,11 @@ fn candidate(row: &Row<'_>) -> Result<Candidate, SessionError> {
         tool: row.get(5)?,
         at_ms: from_i64(row.get(6)?, AT_FIELD)?,
         session_title: row.get(7)?,
-        project: project_label(&row.get::<_, String>(9)?, row.get(8)?, row.get(10)?),
+        project: project_label(
+            &row.get::<_, String>(9)?,
+            row.get(CWD_COLUMN)?,
+            row.get(10)?,
+        ),
         score: row.get(11)?,
     })
 }
@@ -579,6 +596,8 @@ mod tests {
     const TITLE: &str = "Fix the Flaky Test";
     const HOUR_MS: u64 = 3_600_000;
     const PAGE_BYTES: usize = 10;
+    const RELATIVE_DIR: &str = "work/relative";
+    const REMOTE_SOURCE: &str = "https://sandbox.test";
 
     fn texts(page: &HistoryPage) -> Vec<String> {
         page.hits
@@ -630,6 +649,54 @@ mod tests {
         );
         assert_eq!(found[2..], [ONLY_RETRY]);
         assert_eq!(page.matched, 3);
+    }
+
+    /// Better matches in a remote session, or a local one saved in a
+    /// relative directory, never take the place of a listed session.
+    #[test]
+    fn listed_only_fills_its_page_with_listed_sessions() {
+        let (_temp, mut database) = database();
+        let remote = session_with(OTHER_PROJECT, TITLE, vec![user(RETRY_LOOP)]);
+        let relative = session_with(RELATIVE_DIR, TITLE, vec![user(LOOP_RETRY)]);
+        let listed = session_with(PROJECT, TITLE, vec![user(ONLY_RETRY)]);
+        for session in [&remote, &relative, &listed] {
+            database.save(session, None).unwrap();
+        }
+        database
+            .connection()
+            .execute(
+                "UPDATE sessions SET workspace_source = ?1 WHERE id = ?2",
+                params![REMOTE_SOURCE, remote.id.as_bytes().as_slice()],
+            )
+            .unwrap();
+        catch_up(&database, &HistoryScope::All);
+
+        let page = database
+            .search_history(&HistoryQuery {
+                limit: 1,
+                listed_only: true,
+                ..query("retry loop")
+            })
+            .unwrap();
+
+        let sessions: Vec<CaudraId> = page.hits.iter().map(|hit| hit.reference.session).collect();
+        assert_eq!(sessions, [listed.id]);
+    }
+
+    #[test_case(true, 3; "counted")]
+    #[test_case(false, 2; "stops_after_the_page")]
+    fn uncounted_scan_reads_no_further_than_the_page(count_matches: bool, matched: usize) {
+        let (_temp, database) = retry_corpus();
+        let page = database
+            .search_history(&HistoryQuery {
+                limit: 1,
+                count_matches,
+                ..query("retry")
+            })
+            .unwrap();
+        assert_eq!(page.hits.len(), 1);
+        assert!(page.more);
+        assert_eq!(page.matched, matched);
     }
 
     #[test_case("\"retry loop\"", &[RETRY_LOOP]; "phrase")]

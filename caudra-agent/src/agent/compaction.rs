@@ -141,6 +141,9 @@ impl PreparedCompaction {
         self.validate()?;
         let reminders = self.history.as_slice()[self.reminders_from..].to_vec();
         history.install(std::mem::take(&mut self.history));
+        event_tx.send(AgentEvent::CompactionDone {
+            rewrite_generation: history.rewrite_generation(),
+        })?;
         if let Some(completed) = self.completed.take() {
             event_tx.send(AgentEvent::TurnComplete(Box::new(completed)))?;
         }
@@ -1511,7 +1514,11 @@ mod tests {
                 .unwrap();
             assert_eq!(mirror.load().epoch, epoch);
             let events: Vec<_> = rx.drain().map(|envelope| envelope.event).collect();
-            assert!(matches!(events.first(), Some(AgentEvent::TurnComplete(_))));
+            assert!(matches!(
+                events.as_slice(),
+                [AgentEvent::CompactionDone { rewrite_generation }, AgentEvent::TurnComplete(_), ..]
+                    if *rewrite_generation == history.rewrite_generation()
+            ));
             let injected: Vec<_> = events
                 .iter()
                 .filter_map(|event| match event {

@@ -524,9 +524,11 @@ impl AgentLoop {
                     ToolFilter::All,
                 )
         });
+        let rewrite_generation = shared_history.load().rewrite_generation;
         let (history, history_restore_error) = match restored_history {
             Ok(history) => (
                 history
+                    .with_rewrite_generation(rewrite_generation)
                     .with_mirror(shared_history)
                     .with_archived(archived_history)
                     .with_todos(todos),
@@ -2077,6 +2079,7 @@ pub(super) mod tests {
                 })
             }),
             resume,
+            message_id: None,
         };
         assert_eq!(is_automatic_input(&input()), automatic);
         assert_eq!(is_peer_wake(from_ref(&input())), peer_wake);

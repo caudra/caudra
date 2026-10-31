@@ -29,7 +29,7 @@ use caudra_workflow::{
     AgentRosterEntry, LogLine, PhaseRecord, RosterState, RunSnapshot, RunStatus, RunUsage,
 };
 use caudra_workspace::LocalDocumentRef;
-use flume::Sender;
+use flume::{Sender, WeakSender};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
@@ -951,7 +951,7 @@ impl SourceCodeGraphRow {
     }
 }
 
-fn is_zero(value: &usize) -> bool {
+pub(crate) fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
@@ -3403,7 +3403,13 @@ pub enum AgentEvent {
         reason: DoneReason,
     },
     Compacting,
-    CompactionDone,
+    /// The history was swapped for its compaction, which carried it to
+    /// `rewrite_generation`. Every event sent before this one was produced in
+    /// an older generation.
+    CompactionDone {
+        #[serde(skip)]
+        rewrite_generation: u64,
+    },
     /// The project's memory changed outside a turn: the background summarizer
     /// stored a line. An open memory inspector reloads.
     MemoryChanged,
@@ -4338,6 +4344,37 @@ impl EventSender {
             workflow: self.workflow.clone(),
             task: self.task.clone(),
         }
+    }
+
+    /// The same run and provenance, without keeping the channel open.
+    pub fn downgrade(&self) -> WeakEventSender {
+        WeakEventSender {
+            tx: self.tx.downgrade(),
+            run_id: self.run_id,
+            workflow: self.workflow.clone(),
+            task: self.task.clone(),
+        }
+    }
+}
+
+/// An [`EventSender`] whose channel closes once every [`EventSender`] on it
+/// is gone, whatever this one still has to say.
+pub struct WeakEventSender {
+    tx: WeakSender<Envelope>,
+    run_id: u64,
+    workflow: Option<WorkflowProvenance>,
+    task: Option<Arc<TaskProvenance>>,
+}
+
+impl WeakEventSender {
+    /// `None` once the channel closed.
+    pub fn upgrade(self) -> Option<EventSender> {
+        Some(EventSender {
+            tx: self.tx.upgrade()?,
+            run_id: self.run_id,
+            workflow: self.workflow,
+            task: self.task,
+        })
     }
 }
 
@@ -6685,7 +6722,7 @@ mod tests {
         Some((RETRYING_LABEL, None))
         ; "retrying"
     )]
-    #[test_case(AgentEvent::CompactionDone, None ; "unrelated_event_leaves_it_unchanged")]
+    #[test_case(AgentEvent::CompactionDone { rewrite_generation: 1 }, None ; "unrelated_event_leaves_it_unchanged")]
     #[test_case(AgentEvent::Nudge { attempt: 1, limit: 3 }, None ; "nudge_leaves_it_unchanged")]
     fn activity_reads_the_childs_own_events(
         event: AgentEvent,

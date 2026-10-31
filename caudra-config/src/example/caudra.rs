@@ -10,8 +10,8 @@ use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
 use crate::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS,
     MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS, ProviderConfig, RetentionConfig,
-    SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
-    WebConfig, WorktreesConfig,
+    ServeConfig, SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 
 use super::{Document, Entry, Header, Table, code_list, global_location, preamble};
@@ -63,6 +63,10 @@ const AUTOPILOT_ABOUT: &str =
 const WEB_ABOUT: &str = "Private targets `webfetch` may reach in local sessions, besides the \
      public internet. A redirect may lead to a listed target only from another one. Only the \
      global caudra.toml may hold this table, and a change applies at once.";
+const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, besides \
+     localhost and the addresses it listens on. The web server needs `serve = true` under \
+     [experimental]. Only the global caudra.toml may hold this table, \
+     and a change applies when the server starts.";
 
 /// Every `caudra.toml` setting with its default, type, bounds, and
 /// environment variable.
@@ -166,6 +170,7 @@ fn tables() -> Vec<Table> {
         Table::of(Header::Fixed("autopilot".into()), AutopilotConfig::FIELDS)
             .about(AUTOPILOT_ABOUT),
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),
+        Table::of(Header::Fixed("serve".into()), ServeConfig::FIELDS).about(SERVE_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),
     ]);

@@ -1,0 +1,113 @@
+import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
+
+export const STATUS_PATH = "/api/status"
+export const SNAPSHOT_EVENT = "snapshot"
+export const STATUS_EVENT = "status"
+/** The last event of a stream the server ended at its age, to be opened
+ * again at once. */
+export const RENEW_EVENT = "renew"
+const EVENT_FIELD = "event:"
+const DATA_FIELD = "data:"
+const EVENT_END = /\r?\n\r?\n/
+
+export type BlockKind = "permission" | "question" | "auth"
+/** What a session does, as the terminal around a TUI is told: `done` and
+ * `error` are outcomes nobody looked at yet. */
+export type PaneState = "idle" | "working" | "done" | "error" | { blocked: BlockKind | null }
+export type Holder = "server" | "terminal"
+
+export interface Subagent {
+  id: string
+  name: string
+  started_at_ms: number
+}
+
+/** One session as the server tells it. `holder` is null once the session
+ * is open nowhere; `state` is null where its holder does not say. */
+export interface SessionStatus {
+  session: string
+  state: PaneState | null
+  subagents: Subagent[]
+  /** The subagents still running that are not listed. */
+  more: number
+  holder: Holder | null
+  /** The server closed the session, which has not stopped yet. */
+  stopping?: boolean
+}
+
+export type StatusEvent =
+  | { kind: typeof SNAPSHOT_EVENT; sessions: SessionStatus[] }
+  | { kind: typeof STATUS_EVENT; status: SessionStatus }
+  | { kind: typeof RENEW_EVENT }
+
+/** Splits server-sent events off the front of `text`, and what is left of
+ * an event still arriving. Comments, such as keep-alives, and events of
+ * other names are skipped. */
+export function parseEvents(text: string): { events: StatusEvent[]; rest: string } {
+  const blocks = text.split(EVENT_END)
+  const rest = blocks.pop() ?? ""
+  const events: StatusEvent[] = []
+  for (const block of blocks) {
+    let name = ""
+    const data: string[] = []
+    for (const line of block.split(/\r?\n/)) {
+      if (line.startsWith(EVENT_FIELD)) {
+        name = line.slice(EVENT_FIELD.length).trim()
+      } else if (line.startsWith(DATA_FIELD)) {
+        data.push(line.slice(DATA_FIELD.length).trimStart())
+      }
+    }
+    if (data.length === 0) {
+      continue
+    }
+    const value: unknown = JSON.parse(data.join("\n"))
+    if (name === SNAPSHOT_EVENT) {
+      events.push({ kind: SNAPSHOT_EVENT, sessions: value as SessionStatus[] })
+    } else if (name === STATUS_EVENT) {
+      events.push({ kind: STATUS_EVENT, status: value as SessionStatus })
+    } else if (name === RENEW_EVENT) {
+      events.push({ kind: RENEW_EVENT })
+    }
+  }
+  return { events, rest }
+}
+
+/** A stream refused before it opened, with the server's reason. */
+export class StatusRefused extends Error {
+  readonly status: number
+
+  constructor(status: number, reason: string) {
+    super(reason)
+    this.status = status
+  }
+}
+
+/** Reads `GET /api/status` as the signed-in browser until it ends or
+ * `signal` aborts, handing on each event. EventSource cannot send the
+ * device token, so the stream is read with fetch. */
+export async function readStatus(
+  fetch: Fetch,
+  storage: TokenStorage,
+  signal: AbortSignal,
+  onEvent: (event: StatusEvent) => void
+): Promise<void> {
+  const token = storage.getItem(DEVICE_TOKEN)
+  const response = await fetch(STATUS_PATH, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    signal,
+  })
+  if (!response.ok || response.body === null) {
+    throw new StatusRefused(response.status, (await response.text()) || response.statusText)
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let pending = ""
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      return
+    }
+    const { events, rest } = parseEvents(pending + value)
+    pending = rest
+    events.forEach(onEvent)
+  }
+}

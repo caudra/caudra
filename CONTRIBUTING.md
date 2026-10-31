@@ -30,11 +30,12 @@ Install these yourself:
 - clang with the WebAssembly backend, and `llvm-ar`, to build the QuickJS guest behind the `code` tool: `apt install clang llvm` or `brew install llvm`. On Windows, the LLVM installer's default location, `C:\Program Files\LLVM`, works.
 - GNU Make and Bash for the targets in the `Makefile`, and [cargo-nextest](https://nexte.st) for the tests.
 - Python 3, which runs the build helpers in `scripts/`, and [ripgrep](https://github.com/BurntSushi/ripgrep), which some tests call.
+- [bun](https://bun.sh) for the web UI that the Make targets embed. Pass `WEB_UI=0` to build without it.
 - [stylua](https://github.com/JohnnyMorganz/StyLua), [ruff](https://docs.astral.sh/ruff/), [ty](https://github.com/astral-sh/ty), and [cargo-machete](https://github.com/bnjbvr/cargo-machete) for the formatting and lint checks.
 
 On Windows, run Make from Git Bash and install GNU Make separately. CI provisions GNU Make explicitly. The Makefile uses `python3` by default. If your Python 3 executable is named `python`, use `make PYTHON=python <target>`.
 
-Build logic stays in Cargo and Python. Application development, native builds, and docs generation do not require Bun, Node.js, or a website checkout.
+Build logic stays in Cargo and Python. A plain `cargo build` and docs generation do not require Bun, Node.js, or a website checkout. The Make targets that compile Caudra embed the web UI, so they run bun unless `CAUDRA_WEB_UI_DIST` names a stamped prebuilt one, as [Web UI](README.md#web-ui) describes.
 
 ### First build
 

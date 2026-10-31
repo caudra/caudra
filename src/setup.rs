@@ -16,6 +16,7 @@ use caudra_storage::model::read_model;
 use caudra_storage::sessions::change_stores;
 use caudra_storage::sessions::{StoredMode, set_eager_load_limit};
 use caudra_workcell::LocalChangeStores;
+use tracing::field;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -27,6 +28,7 @@ const MAX_EAGER_LOAD_MB: &str = "CAUDRA_MAX_EAGER_LOAD_MB";
 const EVENT_STARTED: &str = "caudra_started";
 pub const MODE_TUI: &str = "tui";
 pub const MODE_ACP: &str = "acp";
+pub const MODE_SERVE: &str = "serve";
 /// Long enough for a queued burst to reach the disk, short enough that a
 /// wedged filesystem does not hold up exit.
 const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -262,15 +264,16 @@ fn file_filter(level: caudra_config::LogLevel) -> EnvFilter {
 }
 
 /// The first line of every run. Reading a log without knowing the version, the
-/// model, and the directory costs more time than writing it does.
-pub fn report_startup(mode: &'static str, model: &Model, cwd: &std::path::Path) {
+/// model, and the directory costs more time than writing it does. A server
+/// starts before any session picks a model.
+pub fn report_startup(mode: &'static str, model: Option<&Model>, cwd: &std::path::Path) {
     tracing::info!(
         target: caudra_storage::log::target::AGENT,
         event = EVENT_STARTED,
         version = env!("CARGO_PKG_VERSION"),
         mode,
-        model = %model.id,
-        provider = %model.provider,
+        model = model.map(|model| field::display(&model.id)),
+        provider = model.map(|model| field::display(&model.provider)),
         cwd = %cwd.display(),
         pid = std::process::id(),
         "caudra started"

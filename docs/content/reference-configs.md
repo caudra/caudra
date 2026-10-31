@@ -86,6 +86,10 @@ version = 6
 # Type: bool.
 # automations = false
 
+# Turn on `caudra serve` and its web UI.
+# Type: bool.
+# serve = false
+
 [ui]
 
 # Show splash animation on startup.
@@ -1288,6 +1292,24 @@ version = 6
 # resolves to must be inside one.
 # Type: string[].
 # allow_private_networks = []
+
+[serve]
+# More names and page origins `caudra serve` answers, besides localhost and the
+# addresses it listens on. The web server needs `serve = true` under
+# [experimental]. Only the global caudra.toml may hold this table, and a change
+# applies when the server starts.
+
+# More host names the web server answers to on any port, besides localhost and
+# the addresses it listens on, such as a Tailscale MagicDNS name
+# `"box.tailnet.ts.net"`. Any other name gets 421.
+# Type: string[].
+# allowed_hosts = []
+
+# Origins of pages that may send the web server requests that change something
+# and open its sockets, besides the server's own, such as a TLS proxy at
+# `"https://box.tailnet.ts.net"`. Any other origin gets 403.
+# Type: string[].
+# allowed_origins = []
 
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this

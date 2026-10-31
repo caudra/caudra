@@ -7,6 +7,7 @@
 //! both paths use the Subagent model purpose unless explicitly overridden.
 
 use std::env;
+use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -664,6 +665,7 @@ impl TurnSettings {
             thinking: self.thinking.clone(),
             fast: self.fast,
             prompt: None,
+            message_id: None,
         }
     }
 }
@@ -682,6 +684,30 @@ pub struct PromptResult {
 pub struct PromptFailure {
     pub error: String,
     pub partial: Option<String>,
+}
+
+/// Tells the parent how a run of the subagent ended once it is dropped,
+/// cancelled unless the run said otherwise, so a run dropped midway, such
+/// as an early call of an attempt thrown away, is not shown working forever.
+struct Ending {
+    events: EventSender,
+    end: SubagentEnd,
+}
+
+impl Ending {
+    fn cancelled(events: EventSender) -> Self {
+        Self {
+            events,
+            end: SubagentEnd::Cancelled { partial: None },
+        }
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        let end = mem::replace(&mut self.end, SubagentEnd::Cancelled { partial: None });
+        let _ = self.events.send(AgentEvent::SubagentFinished { end });
+    }
 }
 
 impl Subagent {
@@ -861,6 +887,7 @@ impl Subagent {
                 control: Some(self.control.clone()),
             });
         }
+        let ending = Ending::cancelled(self.sub_event_tx.clone());
 
         let mut input = AgentInput {
             resume,
@@ -893,7 +920,7 @@ impl Subagent {
                 ..self.turn_settings().input(replacement.message)
             };
         };
-        self.finish_prompt(result, text)
+        self.finish_prompt(result, text, ending)
     }
 
     /// Stops the background work this task started, leaving it free to start
@@ -987,6 +1014,7 @@ impl Subagent {
         &self,
         result: Result<DoneReason, AgentError>,
         text: String,
+        mut ending: Ending,
     ) -> Result<PromptResult, PromptFailure> {
         // A normal runtime exit can still leave the task unfinished. Only a
         // completed response may enter task-report validation or correction.
@@ -998,7 +1026,7 @@ impl Subagent {
             Ok(_) => None,
         };
         let partial = (!text.is_empty()).then(|| text.clone());
-        let end = match &cut_short {
+        ending.end = match &cut_short {
             None => SubagentEnd::Completed {
                 output: text.clone(),
             },
@@ -1010,7 +1038,7 @@ impl Subagent {
                 partial: partial.clone(),
             },
         };
-        let _ = self.sub_event_tx.send(AgentEvent::SubagentFinished { end });
+        drop(ending);
         if let Some(error) = cut_short {
             return Err(PromptFailure { error, partial });
         }

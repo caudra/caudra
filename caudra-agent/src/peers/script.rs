@@ -110,7 +110,9 @@ impl ScriptSender {
     async fn discover(&self) -> Result<Vec<PeerInfo>, String> {
         #[cfg(unix)]
         {
-            unix::discover(&self.directory).await
+            let mut peers = unix::discover(&self.directory).await?;
+            peers.retain(|peer| !peer.status_only);
+            Ok(peers)
         }
         #[cfg(not(unix))]
         Err(UNAVAILABLE.into())

@@ -1,0 +1,22 @@
+name: Prebuilt web UI
+description: Download the web UI the web-assets job built and stamped, and point CAUDRA_WEB_UI_DIST at it so builds with the web-ui feature embed it without bun
+inputs:
+  notices:
+    description: Also unpack the npm package manifests and license files that build-attribution.py --features web-ui reads
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@v8
+      with:
+        name: caudra-web-ui
+        path: ${{ runner.temp }}/caudra-web-ui
+    - if: inputs.notices == 'true'
+      uses: actions/download-artifact@v8
+      with:
+        name: caudra-web-ui-notices
+        path: caudra-serve/web/node_modules
+    - shell: bash
+      env:
+        WEB_UI_DIST: ${{ runner.temp }}/caudra-web-ui
+      run: echo "CAUDRA_WEB_UI_DIST=$WEB_UI_DIST" >> "$GITHUB_ENV"

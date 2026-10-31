@@ -6,7 +6,8 @@
 //! that admin directory names the checkout back. A directory can write what it
 //! likes into its own `.git` file but not into another repository's admin
 //! directories, so a crafted checkout cannot claim a repository, and with it
-//! that repository's state and trust.
+//! that repository's state and trust. A submodule's checkout is held to the
+//! same rule: its git directory's `core.worktree` has to name it back.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -25,6 +26,16 @@ const HEAD_FILE: &str = "HEAD";
 const COMMONDIR_FILE: &str = "commondir";
 const GITDIR_FILE: &str = "gitdir";
 const WORKTREES_DIR: &str = "worktrees";
+const CONFIG_FILE: &str = "config";
+const CORE_SECTION: &str = "core";
+const WORKTREE_KEY: &str = "worktree";
+const BARE_KEY: &str = "bare";
+const SECTION_START: char = '[';
+const SECTION_END: char = ']';
+const KEY_SEPARATOR: char = '=';
+const QUOTE: char = '"';
+/// What git reads as true in a boolean config value.
+const TRUE_VALUES: [&str; 4] = ["true", "yes", "on", "1"];
 
 /// A repository's identity: the canonical git common directory every checkout
 /// of it shares.
@@ -104,19 +115,35 @@ impl TrustSource {
 }
 
 /// The checkout `cwd` is in, found at the nearest `.git` above it, or `None`
-/// outside any. A `.git` file that does not verify as a linked worktree, such
-/// as a submodule's, makes a checkout of its own.
+/// outside any. A `.git` file that verifies as neither a linked worktree nor
+/// a submodule makes a checkout of its own.
 pub fn discover(cwd: &Path) -> Option<Checkout> {
     let cwd = cwd.canonicalize().ok()?;
     let root = cwd.ancestors().find(|dir| dir.join(GIT_MARKER).exists())?;
     let marker = root.join(GIT_MARKER).canonicalize().ok()?;
-    Some(linked(root, &marker).unwrap_or_else(|| Checkout {
-        root: root.to_path_buf(),
-        main_root: root.to_path_buf(),
-        branch: branch(&marker),
-        repository: RepositoryKey(marker),
-        linked: None,
-    }))
+    Some(
+        linked(root, &marker)
+            .or_else(|| submodule(root, &marker))
+            .unwrap_or_else(|| Checkout {
+                root: root.to_path_buf(),
+                main_root: root.to_path_buf(),
+                branch: branch(&marker),
+                repository: RepositoryKey(marker),
+                linked: None,
+            }),
+    )
+}
+
+/// The bare repository at `path`: a git directory with no checkout of its
+/// own, whose checkouts are all linked worktrees.
+pub fn bare_repository(path: &Path) -> Option<RepositoryKey> {
+    let path = path.canonicalize().ok()?;
+    let bare = core_value(&path, BARE_KEY).is_some_and(|value| {
+        TRUE_VALUES
+            .iter()
+            .any(|truth| value.eq_ignore_ascii_case(truth))
+    });
+    (bare && path.join(HEAD_FILE).is_file()).then_some(RepositoryKey(path))
 }
 
 /// Every checkout git records for `repository`: the main checkout first
@@ -125,13 +152,11 @@ pub fn discover(cwd: &Path) -> Option<Checkout> {
 /// prunable, at the root git recorded for it.
 pub fn members(repository: &RepositoryKey) -> Vec<CheckoutMember> {
     let common = repository.as_path();
-    let main = (common.is_dir() && common.file_name() == Some(OsStr::new(GIT_MARKER))).then(|| {
-        CheckoutMember {
-            root: main_root(common).to_path_buf(),
-            branch: branch(common),
-            admin: None,
-            prunable: false,
-        }
+    let main = main_checkout(common).map(|root| CheckoutMember {
+        root,
+        branch: branch(common),
+        admin: None,
+        prunable: false,
     });
     let mut linked: Vec<_> = fs::read_dir(common.join(WORKTREES_DIR))
         .into_iter()
@@ -200,10 +225,23 @@ fn linked(root: &Path, marker: &Path) -> Option<Checkout> {
     }
     Some(Checkout {
         root: root.to_path_buf(),
-        main_root: main_root(common).to_path_buf(),
+        main_root: main_checkout(common).unwrap_or_else(|| common.to_path_buf()),
         repository: RepositoryKey(common.to_path_buf()),
         linked: Some(admin.file_name()?.to_string_lossy().into_owned()),
         branch: branch(&admin),
+    })
+}
+
+/// The submodule checkout at `root`, when the git directory its `.git` file
+/// names has a `core.worktree` naming `root` back.
+fn submodule(root: &Path, marker: &Path) -> Option<Checkout> {
+    let git_dir = recorded_path(marker, GITDIR_PREFIX)?;
+    (main_checkout(&git_dir)? == root).then(|| Checkout {
+        root: root.to_path_buf(),
+        main_root: root.to_path_buf(),
+        branch: branch(&git_dir),
+        repository: RepositoryKey(git_dir),
+        linked: None,
     })
 }
 
@@ -241,13 +279,45 @@ fn recorded_path(file: &Path, prefix: &str) -> Option<PathBuf> {
     file.parent()?.join(recorded).canonicalize().ok()
 }
 
-/// The common directory's parent when it is a checkout's `.git`, otherwise the
-/// bare repository itself.
-fn main_root(common: &Path) -> &Path {
-    match common.parent() {
-        Some(parent) if common.file_name() == Some(OsStr::new(GIT_MARKER)) => parent,
-        _ => common,
+/// The main checkout of the repository whose git directory is `common`: the
+/// directory holding it when it is a checkout's `.git`, else the directory
+/// its `core.worktree` names, as a submodule's does, when that directory's
+/// `.git` file names `common` back. `None` for a bare repository.
+fn main_checkout(common: &Path) -> Option<PathBuf> {
+    if common.file_name() == Some(OsStr::new(GIT_MARKER)) {
+        return common
+            .parent()
+            .filter(|_| common.is_dir())
+            .map(Path::to_path_buf);
     }
+    let worktree = common
+        .join(core_value(common, WORKTREE_KEY)?)
+        .canonicalize()
+        .ok()?;
+    (recorded_path(&worktree.join(GIT_MARKER), GITDIR_PREFIX)? == common).then_some(worktree)
+}
+
+/// The last value `key` has in the `[core]` section of the config in
+/// `git_dir`, read the way git writes it: one key per line, unquoted or in
+/// plain double quotes.
+fn core_value(git_dir: &Path, key: &str) -> Option<String> {
+    let config = fs::read_to_string(git_dir.join(CONFIG_FILE)).ok()?;
+    let mut in_core = false;
+    let mut value = None;
+    for line in config.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix(SECTION_START) {
+            in_core = header
+                .split(SECTION_END)
+                .next()
+                .is_some_and(|section| section.trim().eq_ignore_ascii_case(CORE_SECTION));
+        } else if in_core
+            && let Some((name, rest)) = line.split_once(KEY_SEPARATOR)
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            value = Some(rest.trim().trim_matches(QUOTE).to_owned());
+        }
+    }
+    value
 }
 
 /// `None` when `HEAD` is detached or unreadable.
@@ -267,7 +337,8 @@ pub(crate) mod fixture {
     use tempfile::TempDir;
 
     use super::{
-        BRANCH_REF_PREFIX, COMMONDIR_FILE, GITDIR_FILE, GITDIR_PREFIX, HEAD_FILE, WORKTREES_DIR,
+        BARE_KEY, BRANCH_REF_PREFIX, COMMONDIR_FILE, CONFIG_FILE, GITDIR_FILE, GITDIR_PREFIX,
+        HEAD_FILE, WORKTREE_KEY, WORKTREES_DIR,
     };
     use crate::StateDir;
     use crate::projects::GIT_MARKER;
@@ -276,6 +347,9 @@ pub(crate) mod fixture {
     pub(crate) const ADMIN: &str = "login";
     pub(crate) const BRANCH: &str = "feature/login";
     const MAIN_DIR: &str = "repo";
+    const SUPER_DIR: &str = "super";
+    const SUB_DIR: &str = "sub";
+    const MODULES_DIR: &str = "modules/sub";
     const FORGED_DIR: &str = "forged";
     const STATE_DIR: &str = "state";
 
@@ -384,6 +458,36 @@ pub(crate) mod fixture {
         forged
     }
 
+    /// A submodule checkout `super/sub` whose git directory lives in the
+    /// superproject's `.git/modules/sub` and names the checkout back in
+    /// `core.worktree`, relative to itself as git writes it. Returns the
+    /// checkout and its git directory.
+    pub(crate) fn submodule(base: &Path) -> (PathBuf, PathBuf) {
+        let modules = main_checkout(&base.join(SUPER_DIR)).join(MODULES_DIR);
+        git_dir(&modules, MAIN_BRANCH);
+        let sub = base.join(SUPER_DIR).join(SUB_DIR);
+        fs::write(
+            modules.join(CONFIG_FILE),
+            format!(
+                "[core]\n\tbare = false\n\t{WORKTREE_KEY} = {}\n",
+                relative(&modules, &sub).display()
+            ),
+        )
+        .unwrap();
+        write_git_file(&sub, &modules);
+        (sub, modules)
+    }
+
+    /// A bare repository with `core.bare` set, as `git clone --bare` makes.
+    pub(crate) fn bare(path: &Path) {
+        git_dir(path, MAIN_BRANCH);
+        fs::write(
+            path.join(CONFIG_FILE),
+            format!("[core]\n\t{BARE_KEY} = true\n"),
+        )
+        .unwrap();
+    }
+
     pub(crate) fn write_git_file(root: &Path, git_dir: &Path) {
         fs::create_dir_all(root).unwrap();
         fs::write(
@@ -410,11 +514,17 @@ mod tests {
     use test_case::test_case;
 
     use super::fixture::{
-        ADMIN, BRANCH, Links, MAIN_BRANCH, canonical_tempdir, forged_worktree, git_dir,
-        linked_pair, linked_worktree, main_checkout, write_git_file,
+        ADMIN, BRANCH, Links, MAIN_BRANCH, bare, canonical_tempdir, forged_worktree, git_dir,
+        linked_pair, linked_worktree, main_checkout, submodule, write_git_file,
     };
     use super::*;
 
+    const BARE_DIR: &str = "app.git";
+    const CHECKOUT_DIR: &str = "repo";
+    const CLAIMING_DIR: &str = "claiming";
+    const NOT_BARE_CONFIG: &str = "[core]\n\tbare = false\n";
+    const ELSEWHERE_DIR: &str = "elsewhere.git";
+    const BARE_ELSEWHERE_CONFIG: &str = "[remote \"origin\"]\n\tbare = true\n";
     const OTHER_ADMIN: &str = "gone";
     const OTHER_BRANCH: &str = "feature/gone";
     const NESTED: &str = "crates/app";
@@ -491,6 +601,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_bare_repository_is_found_at_its_own_directory_and_nowhere_else() {
+        let (_temp, base) = canonical_tempdir();
+        let common = base.join(BARE_DIR);
+        bare(&common);
+        let checkout_git_dir = main_checkout(&base.join(CHECKOUT_DIR));
+        fs::write(checkout_git_dir.join(CONFIG_FILE), NOT_BARE_CONFIG).unwrap();
+
+        let elsewhere = base.join(ELSEWHERE_DIR);
+        bare(&elsewhere);
+        fs::write(elsewhere.join(CONFIG_FILE), BARE_ELSEWHERE_CONFIG).unwrap();
+
+        assert_eq!(bare_repository(&common), Some(RepositoryKey(common)));
+        assert_eq!(bare_repository(&checkout_git_dir), None);
+        assert_eq!(bare_repository(&elsewhere), None);
+        assert_eq!(bare_repository(&base), None);
+    }
+
+    #[test]
+    fn a_core_worktree_whose_checkout_does_not_name_it_back_is_no_main_checkout() {
+        let (_temp, base) = canonical_tempdir();
+        let (sub, modules) = submodule(&base);
+        write_git_file(&sub, &main_checkout(&base.join(CLAIMING_DIR)));
+        let worktree = base.join(ADMIN);
+        linked_worktree(&modules, ADMIN, &worktree, BRANCH, Links::Absolute);
+
+        let admins: Vec<_> = members(&RepositoryKey(modules.clone()))
+            .into_iter()
+            .map(|member| member.admin)
+            .collect();
+
+        assert_eq!(admins, [Some(ADMIN.to_owned())]);
+        assert_eq!(discover(&worktree).unwrap().main_root, modules);
+    }
+
+    #[test]
+    fn a_submodule_is_the_main_checkout_its_linked_worktrees_group_under() {
+        let (_temp, base) = canonical_tempdir();
+        let (sub, modules) = submodule(&base);
+        let worktree = base.join(ADMIN);
+        linked_worktree(&modules, ADMIN, &worktree, BRANCH, Links::Absolute);
+
+        let checkout = discover(&sub).unwrap();
+
+        assert_eq!(
+            checkout,
+            Checkout {
+                root: sub.clone(),
+                repository: RepositoryKey(modules),
+                main_root: sub.clone(),
+                linked: None,
+                branch: Some(MAIN_BRANCH.into()),
+            }
+        );
+        assert_eq!(discover(&worktree).unwrap().main_root, sub);
+        assert_eq!(
+            members(&checkout.repository)
+                .into_iter()
+                .map(|member| (member.root, member.admin))
+                .collect::<Vec<_>>(),
+            vec![(sub.clone(), None), (worktree.clone(), Some(ADMIN.into()))]
+        );
+        assert_eq!(sibling_roots(&sub), vec![worktree]);
+    }
+
     fn forged_back_link_layout(base: &Path) -> PathBuf {
         let (main, _) = linked_pair(base);
         forged_worktree(base, &main)
@@ -521,8 +696,18 @@ mod tests {
         root
     }
 
+    /// A `.git` file naming a submodule's git directory, whose `core.worktree`
+    /// names the submodule's own checkout instead.
+    fn claimed_submodule_layout(base: &Path) -> PathBuf {
+        let (_, modules) = submodule(base);
+        let claiming = base.join(CLAIMING_DIR);
+        write_git_file(&claiming, &modules);
+        claiming
+    }
+
     #[test_case(forged_back_link_layout ; "forged_back_link")]
-    #[test_case(submodule_layout ; "submodule")]
+    #[test_case(submodule_layout ; "submodule_without_core_worktree")]
+    #[test_case(claimed_submodule_layout ; "claimed_submodule")]
     #[test_case(foreign_commondir_layout ; "foreign_commondir")]
     fn an_unverifiable_git_file_is_a_checkout_of_its_own(layout: fn(&Path) -> PathBuf) {
         let (_temp, base) = canonical_tempdir();

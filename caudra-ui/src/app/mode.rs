@@ -461,6 +461,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 
@@ -477,6 +478,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 

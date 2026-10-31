@@ -246,7 +246,9 @@ use mouse::EDGE_SCROLL_LINES;
 pub(crate) use permission_editor::ConversationPermissions;
 pub(crate) use queue::{MODE_DECISION_ERR, MessageQueue, SubmitOutcome};
 use session::{MergedHistory, Sent};
-pub(crate) use session::{REVERT_BUSY_MSG, reachable_subagent_ids, session_has_content};
+pub(crate) use session::{
+    REVERT_BUSY_MSG, ResetReservation, reachable_subagent_ids, session_has_content,
+};
 use session_state::SessionState;
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -801,6 +803,13 @@ pub struct App {
     pub(crate) storage_slot: Arc<ArcSwapOption<StorageFetchState>>,
     decisions_slot: Arc<ArcSwapOption<DecisionsFetchState>>,
     pub(crate) shared_history: Option<SharedHistory>,
+    /// The rewrite generation the agent produces its events in: the one it
+    /// was spawned in, until a compaction it reports carries it on. Never
+    /// read off the mirror, which can run ahead of the events still queued.
+    pub(crate) agent_rewrite_generation: u64,
+    /// Cancels advance the run without replacing the agent. Its barriers
+    /// remain valid until a replacement starts at a later run.
+    pub(crate) agent_first_run_id: u64,
     pub(crate) btw_prompt: Option<crate::agent::SharedBtwPrompt>,
     /// Every finished task's transcript, which a `/btw` over a task reads once
     /// the task is no longer open.
@@ -1143,6 +1152,8 @@ impl App {
             storage_slot: Arc::new(ArcSwapOption::empty()),
             decisions_slot: Arc::new(ArcSwapOption::empty()),
             shared_history: None,
+            agent_rewrite_generation: 0,
+            agent_first_run_id: 0,
             btw_prompt: None,
             subagent_history: None,
             btw: btw::Btw::default(),
@@ -4498,6 +4509,7 @@ impl App {
             fast: self.state.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         };
         let pending = self
             .pending_subagent_steers
@@ -7302,6 +7314,32 @@ impl App {
     /// What keeps this session from closing or changing, read the way its
     /// notifications do.
     pub(crate) fn lifecycle_blocker(&self) -> Option<Cow<'static, str>> {
+        if let Some(blocker) = self.standing_blocker() {
+            return Some(blocker);
+        }
+        if let Some(attention) = self.attention() {
+            return Some(Cow::Owned(attention.message()));
+        }
+        [
+            (self.question_form_waits(), QUESTION_BLOCKER),
+            (self.login_picker.is_open(), LOGIN_BLOCKER),
+            (
+                self.mcp_picker.is_open() && self.mcp_picker.has_awaiting_trust(),
+                MCP_TRUST_BLOCKER,
+            ),
+            (
+                self.permissions_picker.is_open()
+                    && self.permissions.needs_project_permission_config_trust(),
+                PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(blocked, message)| blocked.then_some(Cow::Borrowed(message)))
+    }
+
+    /// What of [`Self::lifecycle_blocker`] no answer from the user and no
+    /// cancelled turn ends: work this session must finish first.
+    pub(crate) fn standing_blocker(&self) -> Option<Cow<'static, str>> {
         if self.sandbox_network_reconciliation_pending() {
             return Some(Cow::Borrowed(
                 "Wait for saved-network reconciliation to finish before closing this session; its results must be retained",
@@ -7325,24 +7363,7 @@ impl App {
                 "Waiting for durable permission acknowledgment",
             ));
         }
-        if let Some(attention) = self.attention() {
-            return Some(Cow::Owned(attention.message()));
-        }
-        [
-            (self.question_form_waits(), QUESTION_BLOCKER),
-            (self.login_picker.is_open(), LOGIN_BLOCKER),
-            (
-                self.mcp_picker.is_open() && self.mcp_picker.has_awaiting_trust(),
-                MCP_TRUST_BLOCKER,
-            ),
-            (
-                self.permissions_picker.is_open()
-                    && self.permissions.needs_project_permission_config_trust(),
-                PROJECT_PERMISSION_CONFIG_TRUST_BLOCKER,
-            ),
-        ]
-        .into_iter()
-        .find_map(|(blocked, message)| blocked.then_some(Cow::Borrowed(message)))
+        None
     }
 
     /// What the pane shows for this session. The user acting is the only way
@@ -8310,7 +8331,7 @@ impl App {
     }
 
     /// What a prompt draft opens on, with every folded paste spelled out.
-    fn active_input_text(&self) -> String {
+    pub(crate) fn active_input_text(&self) -> String {
         self.active_input_box().expanded_text()
     }
 

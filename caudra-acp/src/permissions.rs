@@ -33,6 +33,11 @@ pub fn permission_options() -> Vec<PermissionOption> {
     ]
 }
 
+/// Whether picking `option_id` rejects the call.
+pub fn rejects(option_id: &str) -> bool {
+    matches!(option_id, REJECT_ONCE_ID | REJECT_ALWAYS_ID)
+}
+
 pub fn outcome_to_answer(
     outcome: &RequestPermissionOutcome,
     exact_project_deny: bool,

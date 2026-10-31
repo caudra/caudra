@@ -1,7 +1,9 @@
+mod activity;
 mod asks;
 mod auth;
 mod catalog;
 mod child_work;
+mod claims;
 mod commands;
 #[cfg(test)]
 mod conformance;
@@ -10,6 +12,7 @@ mod dispatch;
 mod e2e;
 pub mod elicitation;
 mod errors;
+mod follow;
 mod lifecycle;
 mod listing;
 mod mcp_servers;
@@ -29,6 +32,9 @@ mod turn;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+#[cfg(test)]
+use agent_client_protocol_schema::v1::SessionId;
+use caudra_agent::follow::FollowHub;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::PromptProfileCatalog;
@@ -44,8 +50,17 @@ use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workspace::WorkspaceSession;
+#[cfg(test)]
+use flume::Sender;
 
+#[cfg(test)]
+use lifecycle::{StartHook, ThreadHook};
+
+pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
+pub use claims::{Activity, IdleClose, WorktreeClaim};
+pub use outbound::ConnectionId;
+pub use server::{AcpHost, host};
 
 pub struct AcpParams {
     /// The model a session opens on until a sign-in resolves it again.
@@ -57,6 +72,19 @@ pub struct AcpParams {
     pub model_policy: Arc<ModelPolicy>,
     pub runtime_resolver: AcpRuntimeResolver,
     pub accounts: Arc<dyn AcpAccounts>,
+    /// The tools a session registers, by name and kind, which show a stored
+    /// session read without starting it as a running session shows it.
+    pub stored_tools: Arc<ToolRegistry>,
+    /// What terminals stream of the sessions they hold, which a read that
+    /// follows a session shows live. `None` follows storage alone.
+    pub follow: Option<Arc<FollowHub>>,
+    #[cfg(test)]
+    pub(crate) start_steps: Option<StartHook>,
+    #[cfg(test)]
+    pub(crate) start_threads: Option<ThreadHook>,
+    /// Hears each session that was still stopping once its stop ended.
+    #[cfg(test)]
+    pub(crate) stopped: Option<Sender<SessionId>>,
 }
 
 pub type AcpRuntimeResolver = Arc<

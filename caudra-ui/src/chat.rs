@@ -396,7 +396,7 @@ impl Chat {
                     COMPACTION_BORDER_TEXT.into(),
                 ));
             }
-            AgentEvent::CompactionDone => {
+            AgentEvent::CompactionDone { .. } => {
                 self.messages_panel.flush();
             }
             AgentEvent::QueueItemConsumed { id, text, images } => {
@@ -4186,7 +4186,12 @@ mod tests {
         assert!(!chat.streaming_text_is_empty());
         assert!(!chat.streaming_thinking_is_empty());
 
-        chat.handle_event(AgentEvent::CompactionDone, None);
+        chat.handle_event(
+            AgentEvent::CompactionDone {
+                rewrite_generation: 1,
+            },
+            None,
+        );
         assert!(chat.streaming_text_is_empty());
         assert!(chat.streaming_thinking_is_empty());
         assert_eq!(chat.message_count(), 3);
@@ -4231,7 +4236,12 @@ mod tests {
 
         let kept = format!("{STREAMED}{APPENDED}");
         chat.handle_event(turn_complete(&kept, LedgerPurpose::Compaction), None);
-        chat.handle_event(AgentEvent::CompactionDone, None);
+        chat.handle_event(
+            AgentEvent::CompactionDone {
+                rewrite_generation: 1,
+            },
+            None,
+        );
 
         assert_eq!(chat.last_message_text(), kept);
     }
@@ -4248,7 +4258,12 @@ mod tests {
         text_delta(&mut chat, "something else entirely");
 
         chat.handle_event(turn_complete(KEPT, LedgerPurpose::Compaction), None);
-        chat.handle_event(AgentEvent::CompactionDone, None);
+        chat.handle_event(
+            AgentEvent::CompactionDone {
+                rewrite_generation: 1,
+            },
+            None,
+        );
 
         assert_eq!(chat.last_message_text(), KEPT);
     }

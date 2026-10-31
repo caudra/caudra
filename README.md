@@ -589,7 +589,24 @@ make install       # install from your checkout
 
 Cargo-compiling targets build the QuickJS guest behind the `code` tool automatically. `make js-guest` builds it alone. Pass extra flags with `ARGS='...'`, such as `make build ARGS='--release'`. To sign in from a debug build, use `make run ARGS='-- auth login'`.
 
-Canonical docs live in `docs/content/`, with navigation in `docs/navigation.json` and generated config examples in `docs/examples/`. The pages are compiled into the binary for `/docs`. The website is maintained separately and consumes these same sources. Application development and docs generation do not require JavaScript tooling.
+Canonical docs live in `docs/content/`, with navigation in `docs/navigation.json` and generated config examples in `docs/examples/`. The pages are compiled into the binary for `/docs`. The website is maintained separately and consumes these same sources. Docs generation and a plain `cargo build` do not require JavaScript tooling. The Make targets that compile Caudra embed the [web UI](#web-ui), which needs bun.
+
+### Web UI
+
+The web UI that `caudra serve` shows is a React app in `caudra-serve/web`. Release builds, the Nix package, and the Make targets that compile Caudra embed it through the `web-ui` feature. A feature build runs [bun](https://bun.sh) from `PATH`, unless `CAUDRA_WEB_UI_DIST` names a web UI already built from the same sources. A plain `cargo build` never runs bun and serves a placeholder page instead.
+
+```sh
+cargo build --features web-ui   # runs bun install --frozen-lockfile and bun run build
+make build WEB_UI=0             # a Make build without the web UI or bun
+make web                        # build and test the frontend
+make web-dev                    # hot reload against a running debug caudra serve
+```
+
+A feature build runs bun again only when `caudra-serve/web/src`, `index.html`, `package.json`, `bun.lock`, `vite.config.ts`, `tsconfig.json`, or `components.json` changed. It hands bun no `VITE_*` variable from its environment, and Vite reads no `.env` file, so nothing outside the sources reaches the bundle.
+
+`CAUDRA_WEB_UI_DIST` takes the absolute path of a built `dist` directory, as CI and Nix build it once for every target. `python3 scripts/web-ui-stamp.py <dist>` writes the hash of those sources into it as `caudra-web-ui.sha256`, and the build refuses a directory whose hash does not match the checkout.
+
+`make web-dev` serves the app at `http://localhost:5173` and forwards `/api` and `/auth` to the debug server at `127.0.0.1:22838`; set `CAUDRA_SERVE_URL` to reach another. Sign in by opening `http://localhost:5173/` with the `#code=` part of the link the server printed.
 
 ## Credits
 

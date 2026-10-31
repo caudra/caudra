@@ -1367,8 +1367,12 @@ pub fn builtin_provider(slug: &str) -> Option<&'static BuiltInProvider> {
         .find(|p| p.slug == slug)
 }
 
+/// In display-name order, so lists of providers do not change with the order
+/// the binary happened to link them in.
 pub fn all_builtins() -> Vec<&'static BuiltInProvider> {
-    inventory::iter::<BuiltInProvider>().collect()
+    let mut builtins: Vec<_> = inventory::iter::<BuiltInProvider>().collect();
+    builtins.sort_by_cached_key(|provider| provider.display_name.to_lowercase());
+    builtins
 }
 
 pub fn resolve_api_key_env(slug: &str, def: Option<&ProviderDef>) -> String {
@@ -1565,6 +1569,36 @@ context_window = 8192
     pub(super) fn parse_config(text: &str) -> Result<ProvidersConfig, TomlError> {
         let loaded = migration::upgrade_text(text.to_owned(), &PROVIDERS_FORMAT).unwrap();
         toml::from_str(&loaded.text)
+    }
+
+    macro_rules! submit_named {
+        ($slug:literal, $name:literal) => {
+            inventory::submit!(BuiltInProvider {
+                slug: $slug,
+                display_name: $name,
+                protocol: Protocol::Openai,
+                default_base_url: "",
+                default_api_key_env: "",
+                default_model: "",
+                plans: None,
+                login_url: None,
+                needs_url: false,
+            });
+        };
+    }
+
+    submit_named!("order-test-zeta", "zeta");
+    submit_named!("order-test-alpha", "Alpha");
+    submit_named!("order-test-beta", "beta");
+
+    #[test]
+    fn builtins_come_in_display_name_order_whatever_the_link_order() {
+        let names: Vec<_> = all_builtins()
+            .into_iter()
+            .map(|provider| provider.display_name)
+            .collect();
+
+        assert_eq!(names, ["Alpha", "beta", "zeta"]);
     }
 
     #[test_case("qwen3.8-27b-lora", Some(229_376) ; "exact_entry_inherits_what_it_omits")]

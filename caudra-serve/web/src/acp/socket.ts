@@ -1,0 +1,58 @@
+import type { AnyMessage, Stream } from "@agentclientprotocol/sdk"
+
+import { ACP_PATH, ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
+
+/** The code a socket closes with when the server had a frame too large to
+ * send it. */
+export const TOO_BIG_CLOSE = 1009
+
+/** One WebSocket to the server's ACP host: each text message is one frame. */
+export interface AcpSocket {
+  stream: Stream
+  /** Settles with its close code once the socket has closed, from either side. */
+  closed: Promise<number>
+  close: () => void
+}
+
+export type OpenSocket = (ticket: string) => Promise<AcpSocket>
+
+export function socketUrl(location: Pick<Location, "protocol" | "host">): string {
+  const scheme = location.protocol === "https:" ? "wss:" : "ws:"
+  return `${scheme}//${location.host}${ACP_PATH}`
+}
+
+/** Opens the socket with a one-time ticket, which never enters the URL. */
+export function openAcpSocket(url: string, ticket: string): Promise<AcpSocket> {
+  const socket = new WebSocket(url, [ACP_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
+  const closed = new Promise<number>((resolve) =>
+    socket.addEventListener("close", (event) => resolve(event.code))
+  )
+  const readable = new ReadableStream<AnyMessage>({
+    start(controller) {
+      socket.addEventListener("message", (event) => {
+        try {
+          controller.enqueue(JSON.parse(String(event.data)) as AnyMessage)
+        } catch (error) {
+          console.warn("Caudra sent a frame that is not JSON", error)
+        }
+      })
+      void closed.then(() => controller.close())
+    },
+  })
+  const writable = new WritableStream<AnyMessage>({
+    write(message) {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify(message))
+      }
+    },
+    close() {
+      socket.close()
+    },
+  })
+  return new Promise((resolve, reject) => {
+    socket.addEventListener("open", () =>
+      resolve({ stream: { readable, writable }, closed, close: () => socket.close() })
+    )
+    void closed.then(() => reject(new Error("The Caudra server refused the chat socket")))
+  })
+}

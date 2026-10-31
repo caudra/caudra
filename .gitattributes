@@ -5,3 +5,6 @@ docs/content/** text eol=lf
 docs/navigation.json text eol=lf
 docs/examples/** text eol=lf
 THIRD_PARTY_LICENSES/** -text
+# The web UI's sources feed the digest its build is stamped with, so a
+# Windows checkout (core.autocrlf) must hash the same bytes as the CI job.
+caudra-serve/web/** text eol=lf

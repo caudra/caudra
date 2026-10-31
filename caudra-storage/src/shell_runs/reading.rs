@@ -2,7 +2,8 @@
 //! command's shape, hashed labels of the programs it runs, and its pipelines as
 //! steps. Heredoc bodies and arguments other than flags never reach a label, and
 //! the command itself is never kept. The project is recorded beside the labels
-//! but is not one of them.
+//! but is not one of them, and so is what the call's session had just been
+//! doing.
 
 use std::collections::HashSet;
 use std::mem::take;
@@ -14,10 +15,12 @@ use super::lex;
 use crate::sessions::SessionError;
 
 pub const NUMBERS: usize = 13;
-pub const READING_VERSION: u8 = 2;
+pub const READING_VERSION: u8 = 3;
 /// Readings before [`Reading::project`], whose project token is one of the
 /// labels.
 const PROJECT_IN_TOKENS: u8 = 1;
+/// Readings before [`Reading::session`].
+const WITHOUT_SESSION: u8 = 2;
 const MAX_CHARS: usize = 8192;
 const MAX_STEP_KEY_CHARS: usize = 200;
 const MAX_SUB_CHARS: usize = 25;
@@ -110,9 +113,22 @@ pub struct Reading {
     /// it, and recorded to study again. `None` for an older reading whose
     /// project is still among its labels.
     pub project: Option<u64>,
+    /// Never set by [`read`]; the ETA model fills it in.
+    pub session: Option<SessionContext>,
     /// Each step is one pipeline's parts; `None` when loops or backgrounding
     /// make a sum of parts meaningless.
     pub steps: Option<Vec<Vec<Part>>>,
+}
+
+/// What the call's session had just been doing when the call started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionContext {
+    /// How long the session's most recently finished run took.
+    pub previous_ms: u64,
+    /// How long ago that run finished.
+    pub idle_ms: u64,
+    /// The longest of the session's last few finished runs.
+    pub longest_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,6 +181,7 @@ pub fn read(call: &Call) -> Reading {
         numbers: numbers(call, &segments, &loops, &heads, mains.len(), heredocs),
         tokens: tokens(&heads, &mains),
         project: Some(fnv1a(&[PROJECT_PREFIX, project(call)])),
+        session: None,
         steps: steps(&segments, &loops, &heads),
     }
 }
@@ -504,6 +521,15 @@ pub(crate) fn encode(reading: &Reading) -> Vec<u8> {
         }
         None => bytes.push(ABSENT),
     }
+    match &reading.session {
+        Some(session) => {
+            bytes.push(PRESENT);
+            for ms in [session.previous_ms, session.idle_ms, session.longest_ms] {
+                bytes.extend(ms.to_le_bytes());
+            }
+        }
+        None => bytes.push(ABSENT),
+    }
     let Some(steps) = &reading.steps else {
         bytes.push(ABSENT);
         return bytes;
@@ -530,9 +556,9 @@ fn count(len: usize) -> u16 {
 pub(crate) fn decode(bytes: &[u8]) -> Result<Reading, SessionError> {
     let mut reader = Reader(bytes);
     let [version] = reader.take::<1>()?;
-    if version != READING_VERSION && version != PROJECT_IN_TOKENS {
+    if ![READING_VERSION, WITHOUT_SESSION, PROJECT_IN_TOKENS].contains(&version) {
         return Err(corrupt(format!(
-            "version {version}, expected {READING_VERSION}"
+            "version {version}, expected {PROJECT_IN_TOKENS} to {READING_VERSION}"
         )));
     }
     let mut numbers = [0.0; NUMBERS];
@@ -540,14 +566,26 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Reading, SessionError> {
         *number = f32::from_le_bytes(reader.take()?);
     }
     let tokens = (0..reader.count()?)
-        .map(|_| reader.take().map(u64::from_le_bytes))
+        .map(|_| reader.number())
         .collect::<Result<_, _>>()?;
     let project = match version {
         PROJECT_IN_TOKENS => None,
         _ => match reader.take::<1>()? {
             [ABSENT] => None,
-            [PRESENT] => Some(u64::from_le_bytes(reader.take()?)),
+            [PRESENT] => Some(reader.number()?),
             [other] => return Err(corrupt(format!("project marker {other}"))),
+        },
+    };
+    let session = match version {
+        PROJECT_IN_TOKENS | WITHOUT_SESSION => None,
+        _ => match reader.take::<1>()? {
+            [ABSENT] => None,
+            [PRESENT] => Some(SessionContext {
+                previous_ms: reader.number()?,
+                idle_ms: reader.number()?,
+                longest_ms: reader.number()?,
+            }),
+            [other] => return Err(corrupt(format!("session marker {other}"))),
         },
     };
     let steps = match reader.take::<1>()? {
@@ -558,7 +596,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Reading, SessionError> {
                     (0..reader.count()?)
                         .map(|_| {
                             Ok(Part {
-                                key: u64::from_le_bytes(reader.take()?),
+                                key: reader.number()?,
                                 quick: reader.flag()?,
                             })
                         })
@@ -575,6 +613,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Reading, SessionError> {
         numbers,
         tokens,
         project,
+        session,
         steps,
     })
 }
@@ -603,9 +642,8 @@ pub(super) fn legacy(reading: &Reading) -> Vec<u8> {
     let mut tokens = reading.tokens.clone();
     tokens.extend(reading.project);
     tokens.sort_unstable();
-    let project_marker =
-        1 + NUMBERS * size_of::<f32>() + size_of::<u16>() + tokens.len() * size_of::<u64>();
-    let mut bytes = encode(&Reading {
+    let project_marker = project_marker(tokens.len());
+    let mut bytes = sessionless(&Reading {
         tokens,
         project: None,
         ..reading.clone()
@@ -613,6 +651,25 @@ pub(super) fn legacy(reading: &Reading) -> Vec<u8> {
     bytes[0] = PROJECT_IN_TOKENS;
     bytes.remove(project_marker);
     bytes
+}
+
+/// The bytes a build before [`Reading::session`] stored for this reading.
+#[cfg(test)]
+fn sessionless(reading: &Reading) -> Vec<u8> {
+    let tokens = usize::from(count(reading.tokens.len()));
+    let project = reading.project.map_or(0, |_| size_of::<u64>());
+    let mut bytes = encode(&Reading {
+        session: None,
+        ..reading.clone()
+    });
+    bytes[0] = WITHOUT_SESSION;
+    bytes.remove(project_marker(tokens) + 1 + project);
+    bytes
+}
+
+#[cfg(test)]
+fn project_marker(tokens: usize) -> usize {
+    1 + NUMBERS * size_of::<f32>() + size_of::<u16>() + tokens * size_of::<u64>()
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -629,6 +686,10 @@ impl Reader<'_> {
 
     fn count(&mut self) -> Result<u16, SessionError> {
         self.take().map(u16::from_le_bytes)
+    }
+
+    fn number(&mut self) -> Result<u64, SessionError> {
+        self.take().map(u64::from_le_bytes)
     }
 
     fn flag(&mut self) -> Result<bool, SessionError> {
@@ -652,8 +713,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Call, HEAD_PREFIX, NUMBERS, PROJECT_IN_TOKENS, Part, READING_VERSION, Reading, decode,
-        encode, fnv1a, legacy, read, separate_projects,
+        Call, HEAD_PREFIX, NUMBERS, PROJECT_IN_TOKENS, Part, READING_VERSION, Reading,
+        SessionContext, WITHOUT_SESSION, decode, encode, fnv1a, legacy, project_marker, read,
+        separate_projects, sessionless,
     };
 
     const PIPELINE: &str = "cd crate && cargo test -p core >out | tail -5; echo done";
@@ -662,6 +724,7 @@ mod tests {
     const PROJECT_LABEL: &str = "P:project";
     const OTHER_DIR: &str = "/work/other";
     const TIMEOUT_SECS: f64 = 7.0;
+    const CORRUPT_MARKER: u8 = 7;
 
     fn call(command: &str) -> Call<'_> {
         Call {
@@ -684,6 +747,17 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    fn in_session(command: &str) -> Reading {
+        Reading {
+            session: Some(SessionContext {
+                previous_ms: 1_500,
+                idle_ms: 40_000,
+                longest_ms: 180_000,
+            }),
+            ..read(&call(command))
+        }
     }
 
     fn hashed(labels: &[&str]) -> Vec<u64> {
@@ -800,11 +874,27 @@ mod tests {
         assert!(!reading.tokens.contains(&fnv1a(&[HEAD_PREFIX, "import"])));
     }
 
-    #[test_case(PIPELINE; "steps")]
-    #[test_case("for f in a; do b; done"; "no_steps")]
-    fn readings_round_trip(command: &str) {
-        let reading = read(&call(command));
+    #[test_case(read(&call(PIPELINE)); "steps")]
+    #[test_case(read(&call("for f in a; do b; done")); "no_steps")]
+    #[test_case(in_session(PIPELINE); "session")]
+    fn readings_round_trip(reading: Reading) {
         assert_eq!(decode(&encode(&reading)).unwrap(), reading);
+    }
+
+    #[test_case(read(&call(PIPELINE)); "project")]
+    #[test_case(Reading { project: None, ..read(&call(PIPELINE)) }; "no_project")]
+    fn a_reading_from_before_sessions_decodes_without_one(reading: Reading) {
+        let bytes = sessionless(&reading);
+        assert_eq!(bytes[0], WITHOUT_SESSION);
+        assert_eq!(decode(&bytes).unwrap(), reading);
+    }
+
+    #[test]
+    fn a_bad_session_marker_is_unreadable() {
+        let reading = read(&call(PIPELINE));
+        let mut bytes = encode(&reading);
+        bytes[project_marker(reading.tokens.len()) + 1 + size_of::<u64>()] = CORRUPT_MARKER;
+        assert!(decode(&bytes).is_err());
     }
 
     #[test]
@@ -826,6 +916,7 @@ mod tests {
             numbers: [0.0; NUMBERS],
             tokens: Vec::new(),
             project: None,
+            session: None,
             steps: None,
         });
         bytes.push(0);

@@ -91,6 +91,7 @@
             || (builtins.match ".*\\.(js|mjs|ts)" path != null)
             || (builtins.match ".*/workcell/.*/(queries|rules.*|fixtures|evals)/.*" path != null)
             || (builtins.match ".*/workcell/fixtures/.*" path != null)
+            || (builtins.match ".*/caudra-serve/(web|src/placeholder)/.*" path != null)
             || (builtins.match ".*/scripts/.*" path != null)
             || (builtins.match ".*/THIRD_PARTY_LICENSES/.*" path != null)
             || (builtins.match ".*/(LICENSE[^/]*|COPYING[^/]*|NOTICE[^/]*|THIRD_PARTY[^/]*)" path != null)
@@ -157,6 +158,15 @@
           stale entries (remove):
             ${lib.concatStringsSep "\n  " staleGitDepHashes}
         '';
+
+      webDir = ./caudra-serve/web;
+      webLock = webDir + "/bun.lock";
+      # The node_modules `bun install` fetches for the web UI, for every OS
+      # and CPU so one hash fits every system. The name carries the lock's
+      # own hash, so editing bun.lock changes the output path and the stale
+      # hash fails the build with the real one: set this to it.
+      webUiDepsHash = "sha256-QFwEPqjye57ZhuYSS3cEB1hfcS411YSQz/ItcsmzlKA=";
+      webUiFeatures = "--features caudra-serve/web-ui";
     in
     {
       packages = forEachSystem (
@@ -226,6 +236,66 @@
           };
           cargoVendorDir = pkgs.runCommandLocal "vendor-cargo-deps" { } (materializeVendor vendorDeps);
 
+          webUiDeps = pkgs.stdenvNoCC.mkDerivation {
+            pname = "caudra-web-ui-deps";
+            version = builtins.substring 0 16 (builtins.hashFile "sha256" webLock);
+            src = lib.fileset.toSource {
+              root = webDir;
+              fileset = lib.fileset.unions [
+                (webDir + "/package.json")
+                webLock
+                (webDir + "/bunfig.toml")
+              ];
+            };
+            nativeBuildInputs = [ pkgs.bun ];
+            impureEnvVars = lib.fetchers.proxyImpureEnvVars;
+            SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              bun --no-env-file install --frozen-lockfile --ignore-scripts --no-progress \
+                --cpu='*' --os='*'
+              runHook postBuild
+            '';
+            installPhase = ''
+              cp -r node_modules $out
+            '';
+            dontFixup = true;
+            outputHashMode = "recursive";
+            outputHash = webUiDepsHash;
+          };
+
+          webUi = pkgs.stdenvNoCC.mkDerivation {
+            pname = "caudra-web-ui";
+            inherit version;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                webDir
+                ./caudra-serve/src/stamp.rs
+                ./scripts/web-ui-stamp.py
+              ];
+            };
+            nativeBuildInputs = [
+              pkgs.bun
+              pkgs.python3
+            ];
+            dontConfigure = true;
+            buildPhase = ''
+              runHook preBuild
+              export HOME="$TMPDIR"
+              cp -r ${webUiDeps} caudra-serve/web/node_modules
+              chmod -R u+w caudra-serve/web/node_modules
+              (cd caudra-serve/web && bun --no-env-file --bun run build)
+              python3 scripts/web-ui-stamp.py caudra-serve/web/dist
+              runHook postBuild
+            '';
+            installPhase = ''
+              cp -r caudra-serve/web/dist $out
+            '';
+          };
+
           commonArgs = {
             nativeBuildInputs = with pkgs; [
               pkg-config
@@ -249,12 +319,14 @@
               pname = "${packageName}-deps";
               inherit version;
               dummySrc = mkWorkspaceDummySrc craneLib;
+              cargoExtraArgs = "--locked ${webUiFeatures}";
             }
           );
         in
         {
           js-guest = jsGuest;
           typescript-js = typescriptJs;
+          web-ui = webUi;
           default = craneLib.buildPackage (
             commonArgs
             // {
@@ -262,7 +334,8 @@
               inherit version;
               src = workspaceSrc;
               cargoArtifacts = cargoArtifacts;
-              cargoExtraArgs = "--locked --package ${packageName}";
+              cargoExtraArgs = "--locked --package ${packageName} ${webUiFeatures}";
+              CAUDRA_WEB_UI_DIST = "${webUi}";
               outputs = [
                 "out"
                 "debug"
@@ -271,8 +344,9 @@
               postBuild = ''
                 mkdir -p workcell/crates/js-guest/.cargo
                 cp ${jsGuestAttributionVendor}/config.toml workcell/crates/js-guest/.cargo/config.toml
+                ln -s ${webUiDeps} caudra-serve/web/node_modules
                 CARGO_NET_OFFLINE=true python3 scripts/build-attribution.py \
-                  --manifest-path Cargo.toml --package ${packageName} \
+                  --manifest-path Cargo.toml --package ${packageName} --features web-ui \
                   --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
                   --output-dir licenses
                 test -s licenses/manifest.json
@@ -309,6 +383,7 @@
                   printf '%s\n' "$smoke_output" >&2
                   exit 1
                 fi
+                python3 scripts/serve-smoke.py "$out/bin/caudra"
                 runHook postInstallCheck
               '';
             }

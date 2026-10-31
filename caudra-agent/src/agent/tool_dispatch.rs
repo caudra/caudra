@@ -45,6 +45,7 @@ use crate::{
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
+use caudra_storage::id::SessionRef;
 use caudra_storage::shell_runs::reading::Call;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 
@@ -1107,7 +1108,7 @@ async fn run_inner(
         let mut forecast = if name == SHELL_TOOL
             && matches!(entry.source, ToolSource::Native { trusted: true, .. })
         {
-            shell_forecast(invocation.as_ref(), input, ctx).await
+            shell_forecast(invocation.as_ref(), input, ctx)
         } else {
             None
         };
@@ -1384,9 +1385,7 @@ async fn run_inner(
             });
         }
         if let Some(observation) = observation {
-            observation
-                .finish(&result, execution_ctx.cancel.is_cancelled())
-                .await;
+            observation.finish(&result, execution_ctx.cancel.is_cancelled());
         }
         let done = finish_invocation(id, tool_id, &entry.source, result, started.elapsed());
         if let Some(tracked) = tracked {
@@ -1420,7 +1419,7 @@ async fn execute_owned_shell(
     let observation = forecast.map(Forecast::begin);
     let result = invocation.execute(ctx).await;
     if let Some(observation) = observation {
-        observation.finish(&result, ctx.cancel.is_cancelled()).await;
+        observation.finish(&result, ctx.cancel.is_cancelled());
     }
     result
 }
@@ -1533,9 +1532,7 @@ async fn promote_at_limit(
             .around(&owned, invocation.execute(&execution))
             .await;
         if let Some(observation) = observation {
-            observation
-                .finish(&result, execution.cancel.is_cancelled())
-                .await;
+            observation.finish(&result, execution.cancel.is_cancelled());
         }
         let done = finish_invocation(call_id, call_tool, &call_source, result, started.elapsed());
         tracked.finish(&done);
@@ -1652,11 +1649,11 @@ fn promotion_notice(
     }
 }
 
-/// Asked after the verdict, of the command that will run. The first call of
-/// a process waits for the model to be trained. Off when
+/// Asked after the verdict, of the command that will run. Never waits: until
+/// the model is trained, only a literal sleep gets an ETA. Off when
 /// `[agent] shell_eta` is, for a shell that runs elsewhere, and for a context
 /// with no state dir to learn from.
-async fn shell_forecast(
+fn shell_forecast(
     invocation: &dyn ToolInvocation,
     input: &Value,
     ctx: &ToolContext,
@@ -1673,11 +1670,12 @@ async fn shell_forecast(
         cwd: cwd.as_deref().and_then(Path::to_str),
         timeout_secs: input.get(SHELL_TIMEOUT_FIELD).and_then(Value::as_f64),
     };
-    ctx.cancel
-        .race(shell_eta.forecast(&call, invocation.shell_timeout(), ctx.deadline))
-        .await
-        .ok()
-        .flatten()
+    shell_eta.forecast(
+        &call,
+        ctx.session_id.as_ref().map(SessionRef::id),
+        invocation.shell_timeout(),
+        ctx.deadline,
+    )
 }
 
 fn finish_invocation(
@@ -2676,7 +2674,8 @@ mod tests {
             .await
         }
 
-        fn seed_runs(&self, elapsed_ms: u64) {
+        /// Records runs and trains the model on them before any shell call.
+        async fn seed_runs(&self, elapsed_ms: u64) {
             let runs = ShellRuns::open(&self.dir).unwrap();
             for _ in 0..SEEDED_RUNS {
                 runs.append(
@@ -2695,6 +2694,7 @@ mod tests {
                 )
                 .unwrap();
             }
+            ShellEta::shared(&self.dir).train_now().await;
         }
 
         fn recorded_runs(&self) -> Vec<ShellRun> {
@@ -2725,7 +2725,7 @@ mod tests {
         smol::block_on(async {
             let mut fixture = ShellDispatchFixture::named(None, Effect::Allow, SHELL_TOOL).await;
             fixture.ctx.config.shell_eta = enabled;
-            fixture.seed_runs(SEEDED_RUN_MS);
+            fixture.seed_runs(SEEDED_RUN_MS).await;
             fixture
                 .results
                 .send(ToolExecResult::from(Ok(shell_result(Some(0), None, false))))
@@ -2832,7 +2832,7 @@ mod tests {
     fn a_denied_shell_call_is_not_recorded() {
         smol::block_on(async {
             let fixture = ShellDispatchFixture::named(None, Effect::Deny, SHELL_TOOL).await;
-            fixture.seed_runs(SEEDED_RUN_MS);
+            fixture.seed_runs(SEEDED_RUN_MS).await;
             let done = fixture
                 .dispatch_input(SHELL_TOOL, &json!({"command": SHELL_COMMAND}))
                 .await;

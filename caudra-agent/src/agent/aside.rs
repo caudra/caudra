@@ -156,6 +156,7 @@ pub async fn run_aside(
     .with_user_response_rx(Arc::new(AsyncMutex::new(unanswered)));
     let input = AgentInput {
         message: question.text,
+        message_id: None,
         mode: AgentMode::ReadOnly,
         plan: None,
         images: question.images,

@@ -3,7 +3,8 @@
 //! agent reads before it carries on.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::mem;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use caudra_config::ResumeInterrupted;
@@ -323,6 +324,47 @@ impl InterruptedNotice {
                 .collect(),
             resumed,
         }
+    }
+}
+
+/// What a reopened session found cut off, open until a run starts and resumes
+/// or reports it, after which it no longer describes the session. The
+/// [`InterruptedNotice`] itself is told once, to the first host client that
+/// asks while it is open.
+#[derive(Debug, Clone, Default)]
+pub struct HeldNotice(Arc<Mutex<Held>>);
+
+#[derive(Debug, Default)]
+struct Held {
+    untold: Option<InterruptedNotice>,
+    open: bool,
+}
+
+impl HeldNotice {
+    pub fn new(notice: InterruptedNotice) -> Self {
+        Self(Arc::new(Mutex::new(Held {
+            untold: Some(notice),
+            open: true,
+        })))
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the notice is still open and, for a client that `tells`, the
+    /// notice itself if no client was told it yet.
+    pub fn read(&self, tells: bool) -> (bool, Option<InterruptedNotice>) {
+        let mut held = self.held();
+        let untold = tells.then(|| held.untold.take()).flatten();
+        (held.open, untold)
+    }
+
+    /// Closes the notice as a run starts, returning whether it was open.
+    pub fn close(&self) -> bool {
+        let mut held = self.held();
+        held.untold = None;
+        mem::take(&mut held.open)
     }
 }
 

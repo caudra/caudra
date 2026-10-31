@@ -1624,6 +1624,7 @@ impl PromptContext<'_> {
             fast: self.fast,
             prompt: None,
             resume: false,
+            message_id: None,
         }
     }
 }
@@ -3559,7 +3560,7 @@ impl EventPump {
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
             | AgentEvent::Compacting
-            | AgentEvent::CompactionDone
+            | AgentEvent::CompactionDone { .. }
             | AgentEvent::MemoryChanged
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::AuthRequired
@@ -4205,6 +4206,7 @@ mod tests {
             run_id: RUN,
             started: Instant::now(),
             automatic: false,
+            closes_interruption: false,
             task_event_ids: Vec::new(),
             workflow_events: Vec::new(),
             automation_events: Vec::new(),
@@ -4395,6 +4397,7 @@ mod tests {
             run_id: RUN,
             started: Instant::now(),
             automatic,
+            closes_interruption: false,
             task_event_ids: vec![EVENT.into()],
             workflow_events: vec![WorkflowEventOrigin {
                 run_id: WORKFLOW_RUN.into(),
@@ -6836,6 +6839,7 @@ mod tests {
                 run_id: RUN,
                 started: Instant::now(),
                 automatic: true,
+                closes_interruption: false,
                 task_event_ids: Vec::new(),
                 workflow_events: Vec::new(),
                 automation_events: vec![claim.clone()],

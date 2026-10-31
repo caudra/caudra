@@ -64,7 +64,7 @@ pub use runtime_pool::RuntimeDatabase;
 pub use source_code_rename::SOURCE_CODE_TOOL_RENAMES;
 
 use super::change_stores::{ChangeStores, registered_change_stores, release_everywhere};
-use super::lease::{SessionLease, held_sessions};
+use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
     ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session, SessionError, SessionListing,
@@ -221,6 +221,8 @@ const INVALID_PERMISSION_REPAIR: &str =
 const NO_NAMED_HOLDERS: &str =
     "another Caudra process, a storage command, or a reader has it open; close it and start again";
 const NAMED_HOLDERS: &str = "close these open sessions and start again:";
+const STOP_SERVER: &str = "stop the Caudra server";
+const START_AGAIN: &str = "and start again";
 const UNKNOWN_SESSION_TITLE: &str = "<untitled>";
 const UNKNOWN_PROJECT: &str = "-";
 const HOME_TILDE: &str = "~";
@@ -1481,6 +1483,14 @@ struct RewriteTargets {
 struct RowDigests {
     task_specs: HashMap<String, Option<RowDigest>>,
     auxiliary: Option<RowDigest>,
+}
+
+/// Where a stored session works, and whether that is a remote workspace,
+/// whose cwd is not a path on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredCwd {
+    pub cwd: String,
+    pub remote: bool,
 }
 
 #[derive(Debug)]
@@ -2877,6 +2887,21 @@ impl SessionDatabase {
         Ok(facts)
     }
 
+    /// What session `id` holds uncompressed, read without loading it: the
+    /// figure its next load weighs itself against.
+    pub fn logical_bytes(&self, id: CaudraId) -> Result<usize, SessionError> {
+        let bytes = self
+            .connection
+            .query_row(
+                "SELECT logical_bytes FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        from_i64_usize(bytes, "sessions.logical_bytes")
+    }
+
     /// Demotes a session to the transcript tier. The lease proves nobody has
     /// the session open, so the counters this rewrites cannot race a writer.
     pub fn trim(&mut self, lease: &SessionLease) -> Result<TrimReport, SessionError> {
@@ -3667,9 +3692,6 @@ impl SessionDatabase {
         request: &SessionRelocation,
         destination_tabs: &Option<WorkspaceTabs>,
     ) -> Result<SessionRelocationResult, SessionError> {
-        if self.state_dir.is_ephemeral() {
-            return Err(SessionError::RelocationUnavailable);
-        }
         validate_relocation_paths(request.source_cwd.as_deref(), &request.destination)?;
         if request.include_project_usage && request.source_cwd.is_none() {
             return Err(SessionError::ProjectUsageRequiresSource);
@@ -3922,6 +3944,15 @@ impl SessionDatabase {
         Ok(summaries)
     }
 
+    /// SQLite's `data_version`: it changes whenever another connection
+    /// commits to the database, so a reader polls it to learn of a write
+    /// without reading what changed.
+    pub fn data_version(&self) -> Result<i64, SessionError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     pub fn write_version(&self, id: CaudraId) -> Result<Option<i64>, SessionError> {
         Ok(self
             .connection
@@ -3936,13 +3967,27 @@ impl SessionDatabase {
     /// Where a local session works. `None` for a session bound to a remote
     /// workspace, whose cwd is not a path on this machine, or for no session.
     pub fn local_session_cwd(&self, id: CaudraId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .session_cwd(id)?
+            .filter(|stored| !stored.remote)
+            .map(|stored| stored.cwd))
+    }
+
+    /// Where a session works, and whether that is in a remote workspace.
+    /// `None` for no session.
+    pub fn session_cwd(&self, id: CaudraId) -> Result<Option<StoredCwd>, SessionError> {
         let local = StoredWorkspaceBinding::local_from_cwd("");
         Ok(self
             .connection
             .query_row(
-                "SELECT cwd FROM sessions WHERE id = ?1 AND workspace_source IN ('', ?2)",
+                "SELECT cwd, workspace_source NOT IN ('', ?2) FROM sessions WHERE id = ?1",
                 params![id.as_bytes().as_slice(), local.trust_anchor().as_str()],
-                |row| row.get(0),
+                |row| {
+                    Ok(StoredCwd {
+                        cwd: row.get(0)?,
+                        remote: row.get(1)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -6098,11 +6143,25 @@ fn home_relative(cwd: String, home: Option<&Path>) -> String {
 
 /// [`describe_migration_holders`] for whatever holds the instance lock on the
 /// persistent database of `state_dir`, for a command that refuses to rewrite
-/// a shared file while another Caudra runs.
+/// a shared file while another Caudra runs. A running `caudra serve` holds
+/// that lock without a session, so it is named first.
 pub fn describe_open_sessions(state_dir: &StateDir) -> String {
     let persistent = state_dir.for_class(StateClass::Persistent);
     let path = persistent.path().join(SESSIONS_DB_FILE);
-    describe_migration_holders(&persistent, &path)
+    let Some(server) = held_server(&persistent) else {
+        return describe_migration_holders(&persistent, &path);
+    };
+    let pid = server
+        .pid
+        .map_or_else(|| UNKNOWN_PID.to_owned(), |pid| pid.to_string());
+    if held_sessions(&persistent).is_empty() {
+        format!("{STOP_SERVER} (PID {pid}) {START_AGAIN}")
+    } else {
+        format!(
+            "{STOP_SERVER} (PID {pid}), then {}",
+            describe_migration_holders(&persistent, &path)
+        )
+    }
 }
 
 /// The title of every session in the persistent database of `state_dir`,
@@ -7816,6 +7875,8 @@ mod tests {
     use crate::secrets::session_secrets_dir;
     use crate::sessions::change_stores::fake::{FakeStore, FakeStores, REFUSED};
     use crate::sessions::sweep::LEGACY_SNAPSHOT_DIRS;
+    #[cfg(unix)]
+    use crate::sessions::try_serve_lock;
     use crate::sessions::{
         PermissionMode, RecordCoverage, Session, StoredSubagentOutcome, TitleSource,
     };
@@ -7861,6 +7922,8 @@ mod tests {
     const EAGER_LOAD_CONFIG_KEY: &str = "storage.max_eager_load_mb";
     const CEILING_REFUSED_AT_OR_BELOW: &str = "a session at or below the ceiling must still load";
     const CEILING_ADMITTED_ABOVE: &str = "a session above the ceiling must be refused";
+    /// Repeats [`ARTIFACT_NAME`] into a message zstd stores in far less.
+    const COMPRESSIBLE_REPEATS: usize = 64 * 1024;
     const REMEDY_MISSING: &str = "the refusal must name a way out of it";
     const FOREIGN_APPLICATION_ID: i64 = 1;
     const INITIALIZER_COUNT: usize = 2;
@@ -12084,6 +12147,36 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
+    fn session_cwd_tells_a_remote_session_from_a_local_one() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let local = TestSession::new(MODEL, CWD);
+        let remote = TestSession::new_with_workspace(
+            MODEL,
+            REMOTE_CWD,
+            remote_binding("origin-a", "principal-a", "project", "root"),
+        );
+        database.save(&local, None).unwrap();
+        database.save(&remote, None).unwrap();
+
+        assert_eq!(
+            database.session_cwd(local.id).unwrap(),
+            Some(StoredCwd {
+                cwd: CWD.to_owned(),
+                remote: false
+            })
+        );
+        assert_eq!(
+            database.session_cwd(remote.id).unwrap(),
+            Some(StoredCwd {
+                cwd: REMOTE_CWD.to_owned(),
+                remote: true
+            })
+        );
+        assert_eq!(database.session_cwd(CaudraId::generate()).unwrap(), None);
+    }
+
+    #[test]
     fn local_session_pages_run_newest_first_and_skip_remote_sessions() {
         const OTHER_CWD: &str = "/elsewhere";
         const PAGE: usize = 2;
@@ -13021,6 +13114,48 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             validate_json_depth(&nested),
             Err(SessionError::LimitExceeded { .. })
         ));
+    }
+
+    /// A session's stored size reads, without loading it, as the
+    /// uncompressed figure its load weighs itself against, not the
+    /// compressed bytes its rows hold.
+    #[test]
+    fn logical_bytes_reads_what_a_load_weighs_not_the_compressed_rows() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let message = ARTIFACT_NAME.repeat(COMPRESSIBLE_REPEATS);
+        session.push_message(TestMessage(message.clone()));
+        database.save(&session, None).unwrap();
+        let compressed: i64 = database
+            .connection
+            .query_row(
+                "SELECT sum(length(payload)) FROM main_history_items WHERE session_id = ?1",
+                params![session.id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let weighed = root_on(&database.connection, session.id)
+            .unwrap()
+            .logical_bytes;
+
+        let read = database.logical_bytes(session.id).unwrap();
+
+        assert_eq!(read, weighed);
+        assert!(read > message.len() && usize::try_from(compressed).unwrap() < message.len());
+    }
+
+    #[test]
+    fn logical_bytes_of_a_session_never_stored_is_not_found() {
+        let (_temp, state_dir) = state_dir();
+        let database = SessionDatabase::open(&state_dir).unwrap();
+        let missing = CaudraId::generate();
+
+        let read = database.logical_bytes(missing);
+
+        let not_found = matches!(&read, Err(SessionError::Storage(StorageError::NotFound(id)))
+            if *id == missing.to_string());
+        assert!(not_found, "{read:?}");
     }
 
     /// A session only grows through saves, which carry no budget of their own,
@@ -16711,6 +16846,18 @@ CREATE TABLE subagents (
 
         assert_eq!(table, expected);
         assert!(table.lines().all(|line| line == line.trim_end()), "{table}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_sessions_name_a_running_server_by_pid() {
+        let (_temp, state_dir) = state_dir();
+        let _server = try_serve_lock(&state_dir).unwrap().unwrap();
+
+        assert_eq!(
+            describe_open_sessions(&state_dir),
+            format!("{STOP_SERVER} (PID {}) {START_AGAIN}", process::id())
+        );
     }
 
     #[cfg(unix)]

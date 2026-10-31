@@ -1,0 +1,125 @@
+import type { StateCreator } from "zustand/vanilla"
+
+import {
+  readStatus,
+  RENEW_EVENT,
+  SNAPSHOT_EVENT,
+  STATUS_EVENT,
+  StatusRefused,
+  type SessionStatus,
+  type StatusEvent,
+} from "@/status/stream"
+import type { AppState } from "@/store"
+import { UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
+
+export const STATUS_RETRY_FIRST_MS = 1000
+export const STATUS_RETRY_MAX_MS = 15000
+
+export interface StatusDeps {
+  fetch: Fetch
+  storage: TokenStorage
+  /** Runs `run` after `ms`, unless the cancel it returns runs first. */
+  setTimeout: (run: () => void, ms: number) => () => void
+}
+
+export interface StatusState {
+  /** What each session open anywhere does, by session id. */
+  statuses: Record<string, SessionStatus>
+  /** Whether `statuses` is live, rather than what was last heard before the
+   * stream dropped. */
+  statusLive: boolean
+  /** Follows the status stream, reconnecting with backoff, until
+   * `stopStatus`. */
+  followStatus: () => void
+  stopStatus: () => void
+}
+
+function applied(statuses: Record<string, SessionStatus>, status: SessionStatus): Record<string, SessionStatus> {
+  const next = { ...statuses }
+  if (status.holder === null) {
+    delete next[status.session]
+  } else {
+    next[status.session] = status
+  }
+  return next
+}
+
+export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], [], StatusState> {
+  return (set) => {
+    let following: AbortController | null = null
+    let cancelRetry: (() => void) | null = null
+    let retryMs = STATUS_RETRY_FIRST_MS
+    /** The server ended the stream at its age, so the next opens at once and
+     * what was heard stays live until its snapshot replaces it. */
+    let renewed = false
+
+    function hear(event: StatusEvent) {
+      if (event.kind === SNAPSHOT_EVENT) {
+        retryMs = STATUS_RETRY_FIRST_MS
+        set({
+          statuses: Object.fromEntries(event.sessions.map((status) => [status.session, status])),
+          statusLive: true,
+        })
+      } else if (event.kind === STATUS_EVENT) {
+        set((state) => ({ statuses: applied(state.statuses, event.status) }))
+      } else if (event.kind === RENEW_EVENT) {
+        renewed = true
+      }
+    }
+
+    /** A signed-out browser waits for its next sign-in instead. */
+    function retry(error: unknown) {
+      if (error instanceof StatusRefused && error.status === UNAUTHORIZED) {
+        return
+      }
+      cancelRetry = deps.setTimeout(() => {
+        cancelRetry = null
+        followStatus()
+      }, retryMs)
+      retryMs = Math.min(retryMs * 2, STATUS_RETRY_MAX_MS)
+    }
+
+    function followStatus() {
+      if (following !== null || cancelRetry !== null) {
+        return
+      }
+      const attempt = new AbortController()
+      following = attempt
+      renewed = false
+      readStatus(deps.fetch, deps.storage, attempt.signal, hear).then(
+        () => settle(attempt, null),
+        (error: unknown) => settle(attempt, error)
+      )
+    }
+
+    function settle(attempt: AbortController, error: unknown) {
+      if (following !== attempt) {
+        return
+      }
+      following = null
+      if (error === null && renewed) {
+        followStatus()
+        return
+      }
+      set({ statusLive: false })
+      if (error !== null) {
+        console.debug("session status stream dropped", error)
+      }
+      retry(error)
+    }
+
+    return {
+      statuses: {},
+      statusLive: false,
+      followStatus,
+      stopStatus: () => {
+        following?.abort()
+        following = null
+        cancelRetry?.()
+        cancelRetry = null
+        retryMs = STATUS_RETRY_FIRST_MS
+        set({ statusLive: false })
+      },
+    }
+  }
+}

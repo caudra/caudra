@@ -1,7 +1,10 @@
 use std::collections::HashMap;
+use std::io::{self, Write};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
 use caudra_agent::AgentMode;
@@ -21,15 +24,20 @@ use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{SessionLease, StoredPlanTarget};
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
+use smol::{Timer, future};
 use tempfile::TempDir;
+use tracing::subscriber;
 
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::child_work::Children;
-use crate::outbound::{AskKind, Frame, Outbound, Pending, PendingState};
-use crate::server::{Incoming, Server, SessionSlot};
+use crate::claims::Claims;
+use crate::follow::Following;
+use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
+use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
+use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::SessionState;
 use crate::turn::{OwedPrompt, PromptIdentity};
-use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeResolver, locked};
+use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
 pub(crate) const UNKNOWN_ID: i64 = 1002;
@@ -54,6 +62,166 @@ pub(crate) const LEVELS: [&str; 3] = ["low", "medium", "high"];
 pub(crate) const LOGIN_MISSING: &str =
     "no saved credentials for 'openai' — run `caudra auth login openai`";
 const PROJECT: &str = "/project";
+/// How long a frame or a spawned task's report may take before the test
+/// fails instead of hanging.
+pub(crate) const FRAME_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an ask settled at once may take before the test fails instead
+/// of waiting on it for good.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
+#[cfg(unix)]
+pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
+
+/// What `settling` comes to, which `what` names, failing the test once
+/// [`SETTLE_TIMEOUT`] passes rather than waiting on it for good.
+pub(crate) async fn settled<T>(what: &str, settling: impl Future<Output = T>) -> T {
+    future::or(settling, async {
+        Timer::after(SETTLE_TIMEOUT).await;
+        panic!("{what} was not settled within {SETTLE_TIMEOUT:?}")
+    })
+    .await
+}
+
+/// Holds each start where `held` says, until the test lets it go on, and
+/// counts the starts that came to read a stored size and a conversation,
+/// and to launch.
+pub(crate) struct HeldStarts {
+    entered: Receiver<Held>,
+    sized: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    launches: Arc<AtomicUsize>,
+}
+
+/// A start held where it got to, which goes on once this is dropped.
+pub(crate) struct Held {
+    _release: Sender<()>,
+}
+
+impl HeldStarts {
+    pub(crate) fn hold(
+        params: &mut AcpParams,
+        held: impl Fn(CaudraId, StartStep) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let (entered_tx, entered) = flume::unbounded();
+        let sized = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let launches = Arc::new(AtomicUsize::new(0));
+        let counts = (
+            Arc::clone(&sized),
+            Arc::clone(&reads),
+            Arc::clone(&launches),
+        );
+        params.start_steps = Some(Arc::new(move |id, step| {
+            let reached = match step {
+                StartStep::Opening | StartStep::RecordedOpen => None,
+                StartStep::SizingStored => Some(&counts.0),
+                StartStep::ReadingHistory => Some(&counts.1),
+                StartStep::Launching => Some(&counts.2),
+            };
+            if let Some(reached) = reached {
+                reached.fetch_add(1, Ordering::SeqCst);
+            }
+            if held(id, step) {
+                let (release, released) = flume::unbounded::<()>();
+                let _ = entered_tx.send(Held { _release: release });
+                let _ = released.recv();
+            }
+        }));
+        Self {
+            entered,
+            sized,
+            reads,
+            launches,
+        }
+    }
+
+    /// Counts the starts without holding any.
+    pub(crate) fn count(params: &mut AcpParams) -> Self {
+        Self::hold(params, |_, _| false)
+    }
+
+    /// The next start held.
+    pub(crate) fn next(&self) -> Held {
+        self.entered
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("a start gets to where it is held within FRAME_TIMEOUT")
+    }
+
+    pub(crate) fn sized(&self) -> usize {
+        self.sized.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn launches(&self) -> usize {
+        self.launches.load(Ordering::SeqCst)
+    }
+}
+
+/// Everything logged through it, as written.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        locked(&self.0).extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn logged(during: impl FnOnce()) -> String {
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let logger = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    subscriber::with_default(logger, during);
+    String::from_utf8(locked(&logs.0).clone()).unwrap()
+}
+
+pub(crate) struct CountingGuard(pub(crate) Arc<AtomicUsize>);
+
+impl AcpRuntimeGuard for CountingGuard {
+    fn shutdown(&mut self) -> Result<(), String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// A runtime guard that never stops its runtime.
+pub(crate) struct RefusingGuard;
+
+impl AcpRuntimeGuard for RefusingGuard {
+    fn shutdown(&mut self) -> Result<(), String> {
+        Err(GUARD_REFUSED.into())
+    }
+}
+
+pub(crate) struct StopsInto(pub(crate) Sender<()>);
+
+impl AcpRuntimeGuard for StopsInto {
+    fn shutdown(&mut self) -> Result<(), String> {
+        let _ = self.0.send(());
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct PanickingGuard;
+
+#[cfg(unix)]
+impl AcpRuntimeGuard for PanickingGuard {
+    fn shutdown(&mut self) -> Result<(), String> {
+        panic!("{GUARD_PANICKED}")
+    }
+}
 
 /// A reasoning model declaring exactly `levels`, and the toggle that lets it
 /// stop reasoning when `toggle` is set.
@@ -77,9 +245,18 @@ pub(crate) fn effort_model(levels: &[&str], toggle: bool) -> Model {
 /// id would send it.
 pub(crate) fn owed(id: i64) -> OwedPrompt {
     OwedPrompt::new(
-        RequestId::Number(id),
+        caller(id),
         PromptIdentity::new(CaudraId::generate().to_string()),
+        Vec::new(),
     )
+}
+
+/// Request `id` on the one connection a test speaks for.
+pub(crate) fn caller(id: i64) -> Caller {
+    Caller {
+        connection: ConnectionId::TEST,
+        request: RequestId::Number(id),
+    }
 }
 
 /// The request id of the prompt `pending` owes an answer, if any.
@@ -87,7 +264,7 @@ pub(crate) fn owed_request(pending: &PendingState) -> Option<RequestId> {
     locked(pending)
         .prompt
         .as_ref()
-        .map(|owed| owed.request.clone())
+        .map(|owed| owed.request.request.clone())
 }
 
 /// A main loop that has already gone, for a pump nothing reroutes.
@@ -101,15 +278,19 @@ pub(crate) fn stored_local_plan(path: &Path) -> StoredPlanTarget {
     }
 }
 
-pub(crate) fn advisory_request(flag: EngineFlag, probability: f64) -> PermissionRequest {
-    let mut request = PermissionRequest::from_legacy(
+pub(crate) fn permission_request() -> PermissionRequest {
+    PermissionRequest::from_legacy(
         CAUDRA_REQUEST_ID.into(),
         caudra_config::ToolKey::native("shell"),
         vec!["git status".into()],
         json!({"command": "git status"}),
         Path::new(PROJECT),
         false,
-    );
+    )
+}
+
+pub(crate) fn advisory_request(flag: EngineFlag, probability: f64) -> PermissionRequest {
+    let mut request = permission_request();
     request
         .presentation
         .advisories
@@ -168,6 +349,15 @@ pub(crate) fn state_dir() -> StateDir {
     )
 }
 
+/// The directory every test session that starts runs in.
+pub(crate) fn project_dir() -> &'static str {
+    static DIR: OnceLock<TempDir> = OnceLock::new();
+    DIR.get_or_init(|| TempDir::new().unwrap())
+        .path()
+        .to_str()
+        .expect("a temporary directory with a UTF-8 path")
+}
+
 /// Accounts that are signed in or out as the test says, never the machine's.
 pub(crate) struct TestAccounts {
     signed_in: AtomicBool,
@@ -214,12 +404,57 @@ fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
         model_policy: Arc::new(ModelPolicy::default()),
         runtime_resolver: resolver,
         accounts,
+        stored_tools: Arc::default(),
+        follow: None,
+        start_steps: None,
+        start_threads: None,
+        stopped: None,
+    }
+}
+
+/// The server as its one connection speaks to it, and [`Self::outbound`]
+/// reaching that connection.
+pub(crate) struct Connected {
+    pub(crate) server: Server,
+    pub(crate) outbound: Outbound,
+}
+
+impl Connected {
+    pub(crate) fn handle_message(&mut self, raw: Value) {
+        self.server.handle_message(ConnectionId::TEST, raw);
+    }
+
+    pub(crate) fn handle_response(&self, raw: &Value) {
+        self.server.handle_response(ConnectionId::TEST, raw);
+    }
+
+    pub(crate) fn client(&mut self) -> &mut Option<ClientProfile> {
+        &mut self
+            .server
+            .connections
+            .get_mut(&ConnectionId::TEST)
+            .expect("the test connection")
+            .client
+    }
+}
+
+impl Deref for Connected {
+    type Target = Server;
+
+    fn deref(&self) -> &Server {
+        &self.server
+    }
+}
+
+impl DerefMut for Connected {
+    fn deref_mut(&mut self) -> &mut Server {
+        &mut self.server
     }
 }
 
 /// A server past `initialize`, its sessions built without an agent behind them.
 pub(crate) struct TestServer {
-    pub(crate) server: Server,
+    pub(crate) server: Connected,
     pub(crate) frames: Receiver<Frame>,
     pub(crate) answers: Receiver<String>,
     pub(crate) sid: SessionId,
@@ -244,19 +479,33 @@ impl TestServer {
         let (outbound, frames) = Outbound::channel();
         let (events, inbox) = flume::unbounded();
         let params = test_params(Arc::clone(&accounts));
+        let connection = Connection {
+            outbound: outbound.clone(),
+            client: Some(ClientProfile::default()),
+            io: None,
+            replaying: None,
+        };
         let server = Server {
-            outbound,
+            connections: HashMap::from([(ConnectionId::TEST, connection)]),
+            hosting: Hosting::Single,
             default_model: params.model.clone(),
             params: Arc::new(params),
             storage: state_dir(),
             model_specs: Vec::new(),
-            client: Some(ClientProfile::default()),
             sessions: HashMap::new(),
             failed: HashMap::new(),
+            stranded: Vec::new(),
+            claims: Claims::default(),
             events: events.downgrade(),
+            stopping: false,
+            stop_within: STOP_WITHIN,
+            incarnation: Incarnation::default(),
+            drained: None,
+            activity: None,
+            following: Following::new(None, state_dir(), events.downgrade()),
         };
         Self {
-            server,
+            server: Connected { server, outbound },
             frames,
             answers: flume::unbounded().1,
             sid: SessionId::from(String::new()),
@@ -274,6 +523,9 @@ impl TestServer {
         let mut test = Self::initialized();
         test.permissions = permissions;
         test.sid = test.add_session();
+        for &id in asks.keys() {
+            test.session().outbound.opened(id);
+        }
         locked(&test.session().pending).asks = asks;
         test
     }
@@ -313,7 +565,7 @@ impl TestServer {
             updates: ClientUpdates::default(),
             child_tier: self
                 .server
-                .client
+                .client()
                 .as_ref()
                 .map(|client| client.child_tier)
                 .unwrap_or_default(),
@@ -321,6 +573,7 @@ impl TestServer {
             announced: Vec::new(),
             commands: Vec::new(),
             pending: Arc::new(Mutex::new(Pending::default())),
+            outbound: self.server.outbound.session(),
             cwd: PathBuf::new(),
             remote: false,
             runtime: AcpRuntime::default(),
@@ -351,13 +604,69 @@ impl TestServer {
         }
     }
 
+    /// Connects another client, attached to no session, and returns what
+    /// reaches it.
+    pub(crate) fn connect(&mut self) -> (ConnectionId, Receiver<Frame>) {
+        self.connect_within(usize::MAX)
+    }
+
+    /// Connects another client, as [`Self::connect`] does, that is cut off
+    /// once it falls `budget` bytes behind.
+    pub(crate) fn connect_within(&mut self, budget: usize) -> (ConnectionId, Receiver<Frame>) {
+        self.connect_limited(budget, usize::MAX)
+    }
+
+    /// Connects another client, as [`Self::connect`] does, whose lines take
+    /// at most `max_line` bytes, as a browser's do.
+    pub(crate) fn connect_taking(&mut self, max_line: usize) -> (ConnectionId, Receiver<Frame>) {
+        self.connect_limited(usize::MAX, max_line)
+    }
+
+    fn connect_limited(
+        &mut self,
+        budget: usize,
+        max_line: usize,
+    ) -> (ConnectionId, Receiver<Frame>) {
+        let id = ConnectionId::next();
+        let (outbound, frames) = Outbound::connection(id, budget, max_line);
+        let connection = Connection {
+            outbound,
+            client: Some(ClientProfile::default()),
+            io: None,
+            replaying: None,
+        };
+        self.server.connections.insert(id, connection);
+        (id, frames.queue)
+    }
+
+    /// What a task the server spawned reports next.
+    fn next_report(&self) -> Incoming {
+        self.inbox
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("a spawned task reports back within FRAME_TIMEOUT")
+    }
+
     /// Hands the server what the next start or close it spawned reported.
     pub(crate) fn settle_next(&mut self) {
-        let incoming = self.inbox.recv().expect("a spawned task reports back");
+        let incoming = self.next_report();
         assert!(self.server.handle_incoming(incoming).is_continue());
     }
 
+    /// Hands the server what reaches it up to the next start it spawned
+    /// reporting, past what its running sessions report meanwhile.
+    #[cfg(unix)]
+    pub(crate) fn settle_start(&mut self) {
+        loop {
+            let incoming = self.next_report();
+            let started = matches!(incoming, Incoming::Started(_));
+            assert!(self.server.handle_incoming(incoming).is_continue());
+            if started {
+                return;
+            }
+        }
+    }
+
     pub(crate) fn next_message(&self) -> Value {
-        self.frames.try_recv().expect("a queued message").message
+        self.frames.try_recv().expect("a queued message").message()
     }
 }

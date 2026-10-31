@@ -6,6 +6,10 @@ CARGO ?= cargo
 PYTHON ?= python3
 ARGS ?=
 LUA_SOURCES := caudra-lua/lua caudra-lua/example caudra-lua/tests/lua
+WEB_DIR := caudra-serve/web
+BUN := bun --no-env-file
+WEB_UI ?= 1
+WEB_UI_FEATURES := $(if $(filter 1,$(WEB_UI)),--features caudra-serve/web-ui)
 
 include scripts/cargo-cache.mk
 
@@ -13,7 +17,7 @@ export WORKCELL_JS_GUEST_WASM := $(CURDIR)/target/js-guest/js-guest.wasm
 export WORKCELL_TYPESCRIPT_JS_GZ := $(CURDIR)/target/js-guest/typescript.js.gz
 JS_GUEST_MANIFEST := workcell/crates/js-guest/Cargo.toml
 
-.PHONY: help js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari ci
+.PHONY: help js-guest incremental-sweep install install-fast build check run test test-mcp-servers lint lint-fix fmt-check fmt pylint distribution-tests formats-lint formats-check gen-docs gen-docs-check sync-pstack sync-mattpocock sync-emil workcell-build workcell-run workcell-release workcell-check-native workcell-doc-test machete hakari web web-dev ci
 
 help:
 	@printf '%s\n' \
@@ -47,9 +51,12 @@ help:
 		'  make workcell-doc-test  Run Workcell doctests' \
 		'  make machete        Check unused dependencies' \
 		'  make hakari         Check the workspace-hack is current' \
+		'  make web            Build and test the web UI that Make builds embed (needs bun)' \
+		'  make web-dev        Serve the web UI with hot reload against a running caudra serve' \
 		'  make ci             Run local application CI checks' \
 		'Cargo flags: make build ARGS="--release"' \
 		'Program arguments: make run ARGS="-- auth login"' \
+		'Web UI: Make builds embed it with bun, or from CAUDRA_WEB_UI_DIST; opt out with WEB_UI=0' \
 		'Compiler cache: Cargo runs through sccache when installed; opt out with SCCACHE='
 
 js-guest:
@@ -59,22 +66,22 @@ incremental-sweep:
 	$(PYTHON) scripts/sweep-incremental.py
 
 install: js-guest incremental-sweep
-	$(CARGO) install --locked --path . --force
+	$(CARGO) install --locked --path . --force $(WEB_UI_FEATURES)
 
 install-fast: js-guest incremental-sweep
-	$(CARGO) install --locked --path . --force --profile release-fast
+	$(CARGO) install --locked --path . --force --profile release-fast $(WEB_UI_FEATURES)
 
 build: js-guest incremental-sweep
-	$(CARGO) build $(ARGS)
+	$(CARGO) build $(WEB_UI_FEATURES) $(ARGS)
 
 check: js-guest incremental-sweep
-	$(CARGO) check --workspace --tests $(ARGS)
+	$(CARGO) check --workspace --tests $(WEB_UI_FEATURES) $(ARGS)
 
 run: js-guest incremental-sweep
-	$(CARGO) run --package caudra $(ARGS)
+	$(CARGO) run --package caudra $(WEB_UI_FEATURES) $(ARGS)
 
 test: js-guest incremental-sweep
-	$(CARGO) nextest run --workspace $(ARGS)
+	$(CARGO) nextest run --workspace $(WEB_UI_FEATURES) $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
 test-mcp-servers: js-guest incremental-sweep
@@ -82,10 +89,10 @@ test-mcp-servers: js-guest incremental-sweep
 
 lint: js-guest incremental-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
-	$(CARGO) clippy --all --tests -- -D warnings
+	$(CARGO) clippy --all --tests $(WEB_UI_FEATURES) -- -D warnings
 
 lint-fix: js-guest incremental-sweep
-	$(CARGO) clippy --all --tests --fix
+	$(CARGO) clippy --all --tests --fix $(WEB_UI_FEATURES)
 
 fmt-check:
 	$(CARGO) fmt --all -- --check
@@ -113,6 +120,7 @@ distribution-tests:
 	$(PYTHON) scripts/test-install.py
 	$(PYTHON) scripts/test-release.py
 	$(PYTHON) scripts/test-persisted-formats.py
+	$(PYTHON) scripts/test-web-ui-stamp.py
 
 formats-lint:
 	$(PYTHON) scripts/persisted-formats.py lint
@@ -156,5 +164,11 @@ machete:
 hakari:
 	$(CARGO) hakari generate --diff
 	$(CARGO) hakari manage-deps --dry-run
+
+web:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run typecheck && $(BUN) run test && $(BUN) run build
+
+web-dev:
+	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run dev
 
 ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test workcell-doc-test gen-docs-check machete hakari

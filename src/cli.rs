@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
@@ -22,6 +23,7 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
 use caudra_config::{Feature, FeatureDisabled, FeatureFlags, is_disableable_tool};
 use caudra_providers::accounts::parse_account_override;
+use caudra_serve::{BUILD_PORT, LOCALHOST};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
 use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
@@ -46,6 +48,8 @@ const AUTOMATION_REPEATED: &str = "is given more than once";
 const AUTOMATION_NAME: &str = "automation name";
 const AUTOMATION_ARGS_UNREADABLE: &str = "cannot read the args file";
 const AUTOMATION_ARGS_INVALID: &str = "args are not valid JSON";
+const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
+const IPV4_MAPPED: &str = "is an IPv4 address written as IPv6; pass it as";
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -353,6 +357,7 @@ impl Cli {
             .mut_subcommand("message", |command| {
                 command.hide(off(Feature::CrossSessionMessaging))
             })
+            .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("auth", |auth| {
                 auth.mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
                     .mut_subcommand("workcell", |command| command.hide(direct_off))
@@ -463,6 +468,21 @@ fn parse_automation(value: &str) -> Result<ProfileArming, String> {
         name: name.to_owned(),
         args: args.map(automation_args).transpose()?,
     })
+}
+
+fn parse_bind(value: &str) -> Result<IpAddr, String> {
+    if value.eq_ignore_ascii_case(LOCALHOST) {
+        return Err(NAME_NOT_ADDRESS.to_owned());
+    }
+    let ip = value
+        .parse::<IpAddr>()
+        .map_err(|_| NAME_NOT_ADDRESS.to_owned())?;
+    match ip {
+        IpAddr::V6(mapped) if let Some(ipv4) = mapped.to_ipv4_mapped() => {
+            Err(format!("{ip} {IPV4_MAPPED} {ipv4}"))
+        }
+        ip => Ok(ip),
+    }
 }
 
 fn automation_args(given: &str) -> Result<Value, String> {
@@ -622,6 +642,23 @@ pub enum Command {
         #[arg(long)]
         login: bool,
     },
+    /// Start this user's Caudra web server, or show the one already running
+    #[command(args_conflicts_with_subcommands = true)]
+    Serve {
+        #[command(subcommand)]
+        action: Option<ServeAction>,
+        /// Port to listen on; 0 picks a free one
+        #[arg(long, default_value_t = BUILD_PORT)]
+        port: u16,
+        /// Address to listen on: loopback, one of this machine's addresses,
+        /// or 0.0.0.0 or :: for every one. Other devices sign in with
+        /// `caudra serve pair`
+        #[arg(long, value_name = "IP", default_value_t = IpAddr::V4(Ipv4Addr::LOCALHOST), value_parser = parse_bind)]
+        bind: IpAddr,
+        /// Stop the running server and start this one in its place
+        #[arg(long)]
+        replace: bool,
+    },
     /// Show the rendered system prompt or tool definitions
     Prompt {
         /// Prompt variant: system (default), research, general
@@ -750,6 +787,7 @@ impl Command {
             Self::Index { .. }
                 | Self::Models { .. }
                 | Self::Acp { .. }
+                | Self::Serve { .. }
                 | Self::Prompt { .. }
                 | Self::Tools { .. }
                 | Self::Skills { .. }
@@ -977,6 +1015,12 @@ pub struct MessageArgs {
     /// The message text; read from stdin when omitted
     #[arg(value_name = "TEXT")]
     pub text: Option<String>,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum ServeAction {
+    /// Print a one-time link that signs another device in to the running server
+    Pair,
 }
 
 #[derive(Subcommand)]
@@ -1667,6 +1711,8 @@ pub fn normalize_tool_name(name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv6Addr;
+
     use super::*;
     use caudra_agent::peers::script::INVALID_LABEL;
     use caudra_agent::peers::topics::INVALID_PATTERN;
@@ -1732,6 +1778,49 @@ mod tests {
                 .map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
+    }
+
+    #[test_case(&["caudra", "serve"], IpAddr::V4(Ipv4Addr::LOCALHOST), BUILD_PORT ; "defaults")]
+    #[test_case(&["caudra", "serve", "--bind", "::1", "--port", "0"], IpAddr::V6(Ipv6Addr::LOCALHOST), 0 ; "ipv6_loopback_any_port")]
+    #[test_case(&["caudra", "serve", "--bind", "0.0.0.0"], IpAddr::V4(Ipv4Addr::UNSPECIFIED), BUILD_PORT ; "every_ipv4_address")]
+    #[test_case(&["caudra", "serve", "--bind", "::"], IpAddr::V6(Ipv6Addr::UNSPECIFIED), BUILD_PORT ; "every_address")]
+    #[test_case(&["caudra", "serve", "--bind", "100.64.0.2"], IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)), BUILD_PORT ; "tailnet_address")]
+    fn serve_listens_on_the_address_given(args: &[&str], ip: IpAddr, expected_port: u16) {
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve { action: None, bind, port, replace: false }) if bind == ip && port == expected_port
+        ));
+    }
+
+    #[test]
+    fn serve_pair_asks_the_running_server() {
+        let cli = Cli::try_parse_from(["caudra", "serve", "pair"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Serve {
+                action: Some(ServeAction::Pair),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn serve_pair_takes_no_server_options() {
+        let error = Cli::try_parse_from(["caudra", "serve", "--port", "0", "pair"])
+            .err()
+            .expect("server options before pair are refused");
+        assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test_case("localhost", NAME_NOT_ADDRESS ; "name_for_loopback")]
+    #[test_case("box.tailnet.ts.net", NAME_NOT_ADDRESS ; "other_name")]
+    #[test_case("::ffff:127.0.0.1", IPV4_MAPPED ; "ipv4_mapped_loopback")]
+    fn serve_points_other_spellings_at_an_address(bind: &str, message: &str) {
+        let error = Cli::try_parse_from(["caudra", "serve", "--bind", bind])
+            .err()
+            .expect("the spelling is refused");
+        assert!(error.to_string().contains(message), "{error}");
     }
 
     #[test_case("stats"; "stats")]
@@ -2189,6 +2278,18 @@ mod tests {
         assert_eq!(
             command
                 .find_subcommand("message")
+                .map(ClapCommand::is_hide_set),
+            Some(hidden)
+        );
+    }
+
+    #[test_case(FeatureFlags::NONE, true; "experiment_off")]
+    #[test_case(FeatureFlags::NONE.with(Feature::Serve), false; "experiment_on")]
+    fn serve_command_is_hidden_until_enabled(features: FeatureFlags, hidden: bool) {
+        let command = Cli::command_for(features);
+        assert_eq!(
+            command
+                .find_subcommand("serve")
                 .map(ClapCommand::is_hide_set),
             Some(hidden)
         );

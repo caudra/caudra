@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
     AgentResponse, AuthMethod, AuthMethodAgent, AuthMethodTerminal, AuthenticateRequest,
-    AuthenticateResponse, Error as AcpError, Meta, RequestId,
+    AuthenticateResponse, Error as AcpError, Meta,
 };
 use caudra_providers::accounts::{invalidate, require_account};
 use caudra_providers::model::Model;
@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::errors::{SHUTTING_DOWN, auth_required, internal, invalid_target, parse_params};
+use crate::outbound::Caller;
 use crate::server::{Incoming, Server};
 
 pub(crate) const AUTHENTICATE: &str = "authenticate";
@@ -85,7 +86,7 @@ pub(crate) struct SignedIn {
 }
 
 pub(crate) struct AuthOutcome {
-    pub(crate) request_id: RequestId,
+    pub(crate) caller: Caller,
     pub(crate) result: Result<SignedIn, AcpError>,
 }
 
@@ -108,25 +109,22 @@ fn sign_in(accounts: &dyn AcpAccounts) -> Result<SignedIn, AcpError> {
 impl Server {
     /// Reading accounts blocks on storage and may run a provider's auth
     /// script, so it runs off the main loop and reports back.
-    pub(crate) fn authenticate(&mut self, id: RequestId, raw: &serde_json::Value) {
+    pub(crate) fn authenticate(&mut self, caller: Caller, raw: &serde_json::Value) {
         let request: AuthenticateRequest = match parse_params(raw) {
             Ok(request) => request,
-            Err(error) => return self.outbound.respond(id, Err(error)),
+            Err(error) => return self.respond(caller, Err(error)),
         };
         if request.method_id.0.as_ref() != AUTH_METHOD_ID {
             let error = invalid_target(&format!("{UNKNOWN_AUTH_METHOD}: {}", request.method_id));
-            return self.outbound.respond(id, Err(error));
+            return self.respond(caller, Err(error));
         }
         let Some(events) = self.events.upgrade() else {
-            return self.outbound.respond(id, Err(internal(SHUTTING_DOWN)));
+            return self.respond(caller, Err(internal(SHUTTING_DOWN)));
         };
         let accounts = Arc::clone(&self.params.accounts);
         smol::spawn(async move {
             let result = smol::unblock(move || sign_in(accounts.as_ref())).await;
-            let outcome = AuthOutcome {
-                request_id: id,
-                result,
-            };
+            let outcome = AuthOutcome { caller, result };
             let _ = events.send(Incoming::Authenticated(Box::new(outcome)));
         })
         .detach();
@@ -138,15 +136,15 @@ impl Server {
         match outcome.result {
             Ok(SignedIn { model, specs }) => {
                 self.default_model = model;
-                self.outbound.respond(
-                    outcome.request_id,
+                self.respond(
+                    outcome.caller,
                     Ok(AgentResponse::AuthenticateResponse(
                         AuthenticateResponse::new(),
                     )),
                 );
                 self.refresh_models(specs);
             }
-            Err(error) => self.outbound.respond(outcome.request_id, Err(error)),
+            Err(error) => self.respond(outcome.caller, Err(error)),
         }
     }
 }
