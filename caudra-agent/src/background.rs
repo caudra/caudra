@@ -50,6 +50,7 @@ use crate::{
         task_runner::{PreparedTask, TaskOutcome, TaskRequest},
     },
     background_reminder::{RuntimeHealth, RuntimeSnapshot},
+    code,
     restart::{self, DanglingCall, InterruptedJob, RestoredWork, StopCause},
     tools::{
         Deadline, ToolContext,
@@ -630,6 +631,7 @@ impl BackgroundTasks {
                     transcripts: HashMap::new(),
                     dangling: HashMap::new(),
                     recovered: Vec::new(),
+                    code_runs: Vec::new(),
                 };
                 for record in &mut records {
                     let retry = RuntimeRetry::new(None, &|| false);
@@ -694,6 +696,18 @@ impl BackgroundTasks {
                     db.save_background_task_runtime(session, record, &transcript_write, &retry)
                         .map_err(|error| error.to_string())?;
                 }
+                let task_calls: HashSet<&str> = restored
+                    .dangling
+                    .values()
+                    .flatten()
+                    .map(|call| call.call_id.as_str())
+                    .collect();
+                let code_runs = code::resume::interrupted_runs(&db, session, &task_calls)
+                    .unwrap_or_else(|error| {
+                        warn!(%session, %error, "could not read the code runs the previous process left running");
+                        Vec::new()
+                    });
+                restored.code_runs = code_runs;
                 let retry = RuntimeRetry::new(None, &|| false);
                 let mut resident = Vec::new();
                 for record in records {

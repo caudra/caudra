@@ -16,6 +16,7 @@ pub mod names;
 pub mod output;
 pub mod pstack;
 pub mod repeats;
+pub mod resume;
 pub mod runner;
 pub mod tool_module;
 pub mod types;

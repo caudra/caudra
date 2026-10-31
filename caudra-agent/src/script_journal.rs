@@ -67,19 +67,7 @@ impl StoredJournal {
         database: SessionDatabase,
         run_id: String,
     ) -> Result<(Self, Journal), ScriptJournalError> {
-        let row = database
-            .load_script_run(&run_id)?
-            .ok_or_else(|| ScriptJournalError::Missing(run_id.clone()))?;
-        let start =
-            serde_json::from_str(&row.start).map_err(|source| ScriptJournalError::StartRecord {
-                run_id: run_id.clone(),
-                source,
-            })?;
-        let entries = database
-            .load_script_calls(&run_id)?
-            .into_iter()
-            .map(|call| (CallId(call.call_id), entry(call)));
-        let journal = Journal::restore(start, entries)?;
+        let journal = load_journal(&database, &run_id)?;
         Ok((Self { database, run_id }, journal))
     }
 
@@ -137,6 +125,26 @@ impl JournalSink for StoredJournal {
     fn finish(&mut self, ending: &Ending) -> Result<(), SessionError> {
         self.finish_with_store(ending, None)
     }
+}
+
+/// The stored journal of run `run_id`, as a resume replays it.
+pub fn load_journal(
+    database: &SessionDatabase,
+    run_id: &str,
+) -> Result<Journal, ScriptJournalError> {
+    let row = database
+        .load_script_run(run_id)?
+        .ok_or_else(|| ScriptJournalError::Missing(run_id.to_owned()))?;
+    let start =
+        serde_json::from_str(&row.start).map_err(|source| ScriptJournalError::StartRecord {
+            run_id: run_id.to_owned(),
+            source,
+        })?;
+    let entries = database
+        .load_script_calls(run_id)?
+        .into_iter()
+        .map(|call| (CallId(call.call_id), entry(call)));
+    Ok(Journal::restore(start, entries)?)
 }
 
 fn stored_surface(surface: Surface) -> ScriptSurface {

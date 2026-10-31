@@ -37,7 +37,8 @@ use super::pstack::PstackModule;
 use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
     ReplLease, ReplNote, RunRecord, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost,
-    ScriptInvocation, ScriptName, ScriptOutput, ScriptReply, ScriptRun, ScriptStatus, installed,
+    ScriptInvocation, ScriptName, ScriptOutput, ScriptReply, ScriptResume, ScriptRun, ScriptStatus,
+    installed,
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
@@ -108,13 +109,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         lease.keep(None);
     }
     let Some(runner) = installed() else {
-        return CodeOutput {
-            code,
-            outcome: CodeOutcome::Unavailable {
-                message: NO_RUNNER.to_owned(),
-            },
-            ..CodeOutput::default()
-        };
+        return no_runner(code);
     };
     let gateway = Gateway::new(ctx.clone(), modules);
     let host: Arc<dyn ScriptHost> = Arc::new(gateway.clone());
@@ -145,14 +140,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
     .flatten()
     .collect();
     let mut output = match outcome.output {
-        Some(output) => {
-            let (printed_repeats, result_repeats) = gateway.repeats(&output);
-            CodeOutput {
-                printed_repeats,
-                result_repeats,
-                ..finished(code, gateway.with_rejection_hints(output))
-            }
-        }
+        Some(output) => gateway.ended(code, output),
         None => CodeOutput {
             code,
             outcome: match timed_out {
@@ -165,9 +153,63 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         },
     };
     output.calls = gateway.finish();
-    output.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    output.duration_ms = Some(elapsed_ms(started));
     output.state_note = (!notes.is_empty()).then(|| notes.join(" "));
     output
+}
+
+/// Resumes the stored `code` run `run_id` a crash cut off, from its journal, for the call `ctx`
+/// serves: `code` is the snippet that call was given. The journal holds the run's deadline.
+pub async fn resume(
+    ctx: &ToolContext,
+    state_dir: StateDir,
+    run_id: String,
+    code: String,
+) -> CodeOutput {
+    let started = Instant::now();
+    let Some(runner) = installed() else {
+        return no_runner(code);
+    };
+    let cancelled = |code| CodeOutput {
+        code,
+        outcome: CodeOutcome::Cancelled,
+        ..CodeOutput::default()
+    };
+    let Some(modules) = modules(ctx).await else {
+        return cancelled(code);
+    };
+    let gateway = Gateway::new(ctx.clone(), modules);
+    let outcome = runner
+        .resume(ScriptResume {
+            state_dir,
+            run_id,
+            code: code.clone(),
+            host: Arc::new(gateway.clone()),
+            cancel: gateway.cancel(),
+        })
+        .await;
+    gateway.close_record().await;
+    let mut output = match outcome.output {
+        Some(output) => gateway.ended(code, output),
+        None => cancelled(code),
+    };
+    output.calls = gateway.finish();
+    output.duration_ms = Some(elapsed_ms(started));
+    output
+}
+
+fn no_runner(code: String) -> CodeOutput {
+    CodeOutput {
+        code,
+        outcome: CodeOutcome::Unavailable {
+            message: NO_RUNNER.to_owned(),
+        },
+        ..CodeOutput::default()
+    }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The modules a run reaches, in the order its names resolve. A run started while MCP servers are
@@ -392,6 +434,16 @@ impl Gateway {
             .modules
             .iter()
             .find(|module| module.global(name).as_ref() == Some(kind))
+    }
+
+    /// What a run that ended on its own shows and says.
+    fn ended(&self, code: String, output: ScriptOutput) -> CodeOutput {
+        let (printed_repeats, result_repeats) = self.repeats(&output);
+        CodeOutput {
+            printed_repeats,
+            result_repeats,
+            ..finished(code, self.with_rejection_hints(output))
+        }
     }
 
     /// A rejected snippet's type errors, followed by what the modules can say about them.

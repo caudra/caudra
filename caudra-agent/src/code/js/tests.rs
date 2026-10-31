@@ -1,5 +1,6 @@
 //! Runs snippets on the real guest and type checker, against a fake host or the real gateway.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,13 +20,17 @@ use super::host::MAX_SAFE_INTEGER;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
+use crate::code::resume::{self, interrupted_runs, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
+use crate::restart::{DanglingCall, RestoredWork};
+use crate::tools::CODE_TOOL_NAME;
+use crate::tools::native::code::CODE_FIELD;
 use crate::tools::test_support::{stub_ctx, stub_ctx_with_permissions};
-use crate::{AgentMode, StoredSession};
+use crate::{AgentMode, SessionMailbox, StoredSession};
 
-const NAMESPACE: &str = "srv";
+const NAMESPACE: &str = "stub";
 const ECHO: &str = "echo";
 const REFUSE: &str = "refuse";
 const BIG: &str = "big";
@@ -35,7 +40,7 @@ const SECOND: &str = "second";
 const READ: &str = "read";
 const WRITE: &str = "write";
 const REFUSED: &str = "the user said no";
-const HELP_TEXT: &str = "srv: echo, refuse, big, gate, first, second, read, write";
+const HELP_TEXT: &str = "stub: echo, refuse, big, gate, first, second, read, write";
 const BIG_INTEGER: u64 = 1 << 60;
 const GATED_CALLS: usize = 20;
 const MODEL: &str = "test/model";
@@ -45,11 +50,15 @@ const TYPE_CHECKING: &str = "type-checking";
 const STRIPPING_TYPES: &str = "stripping types";
 const INITIALIZING_RUNTIME: &str = "initializing runtime";
 const DEADLINE: Duration = Duration::from_secs(120);
+const CRASHED_CALL: &str = "crashed";
+const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as Error).message]; }";
+const OTHER_SNIPPET: &str = "return 2;";
+const SOURCE_CHANGED: &str = "the script changed since this run started";
 const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
 declare function store(key: string, value: unknown): void;
 declare function load<T = unknown>(key: string): T | undefined;
 declare const console: { log(...values: unknown[]): void; warn(...values: unknown[]): void };
-declare const srv: {
+declare const stub: {
   echo<T>(value: T): Promise<T>;
   refuse(): Promise<void>;
   big(): Promise<string>;
@@ -61,7 +70,7 @@ declare const srv: {
 };
 "#;
 
-/// Answers `srv` calls: `read` and `write` never settle when `hanging`, and only `read` is safe to
+/// Answers `stub` calls: `read` and `write` never settle when `hanging`, and only `read` is safe to
 /// make again.
 struct FakeHost {
     hanging: bool,
@@ -288,7 +297,7 @@ fn crash(code: &str, stored: &Stored, hang: &str) -> String {
     let slot = ReplSlot::shared(false);
     let runner = JsRunner::default();
     let options = Options {
-        record: Some(stored.record("crashed", &["crashed"])),
+        record: Some(stored.record(CRASHED_CALL, &[CRASHED_CALL])),
         ..Options::default()
     };
     let crashed = smol::block_on(future::or(
@@ -304,13 +313,13 @@ fn crash(code: &str, stored: &Stored, hang: &str) -> String {
 
 fn resume(code: &str, stored: &Stored, run_id: String) -> (ScriptOutput, Vec<String>) {
     let (host, _controls) = FakeHost::new(false);
-    let outcome = smol::block_on(JsRunner::default().resume(
-        stored.state_dir.clone(),
+    let outcome = smol::block_on(JsRunner::default().resume(ScriptResume {
+        state_dir: stored.state_dir.clone(),
         run_id,
-        code.to_owned(),
-        host.clone(),
-        CancelToken::none(),
-    ));
+        code: code.to_owned(),
+        host: host.clone(),
+        cancel: CancelToken::none(),
+    }));
     (outcome.output.expect("not cancelled"), host.dispatched())
 }
 
@@ -318,20 +327,20 @@ fn resume(code: &str, stored: &Stored, run_id: String) -> (ScriptOutput, Vec<Str
 fn calls_start_when_made_even_unawaited() {
     let (host, _controls) = FakeHost::new(false);
     let output = run_with(
-        "srv.echo(1); srv.echo(2); return 0;",
+        "stub.echo(1); stub.echo(2); return 0;",
         &host,
         Options::default(),
     )
     .unwrap();
     assert_eq!(output.result, json!(0));
-    assert_eq!(host.dispatched(), ["srv.echo", "srv.echo"]);
+    assert_eq!(host.dispatched(), ["stub.echo", "stub.echo"]);
 }
 
 /// `second` settles before `first`, which waits for it.
 #[test]
 fn promise_all_keeps_the_order_the_calls_were_made_in() {
     assert_eq!(
-        completed("return await Promise.all([srv.first(), srv.second()]);"),
+        completed("return await Promise.all([stub.first(), stub.second()]);"),
         json!([FIRST, SECOND])
     );
 }
@@ -340,14 +349,14 @@ fn promise_all_keeps_the_order_the_calls_were_made_in() {
 fn a_refused_call_rejects_where_it_was_awaited_and_can_be_caught() {
     assert_eq!(
         completed(
-            "try { await srv.refuse(); return null; } catch (error) { return [(error as Error).name, (error as Error).message]; }"
+            "try { await stub.refuse(); return null; } catch (error) { return [(error as Error).name, (error as Error).message]; }"
         ),
         json!(["PermissionError", REFUSED])
     );
 }
 
-#[test_case("return [(srv as any).nope === undefined, await (srv as any).nope().catch((error: Error) => error.message)];", json!([false, "srv has no member nope"]) ; "an_unknown_member_rejects_with_the_hosts_reason")]
-#[test_case("try { return (globalThis as any).nothere; } catch (error) { return [(error as Error).name, (error as Error).message]; }", json!(["ReferenceError", "nothere is not defined; the host namespaces are srv, beside help, store, load and console"]) ; "an_unknown_global_names_the_namespaces")]
+#[test_case("return [(stub as any).nope === undefined, await (stub as any).nope().catch((error: Error) => error.message)];", json!([false, "stub has no member nope"]) ; "an_unknown_member_rejects_with_the_hosts_reason")]
+#[test_case("try { return (globalThis as any).nothere; } catch (error) { return [(error as Error).name, (error as Error).message]; }", json!(["ReferenceError", "nothere is not defined; the host namespaces are stub, beside help, store, load and console"]) ; "an_unknown_global_names_the_namespaces")]
 #[test_case("return await help();", json!(HELP_TEXT) ; "help_is_an_async_call")]
 fn names_resolve_to_what_the_host_offers(code: &str, expected: Value) {
     assert_eq!(completed(code), expected);
@@ -355,10 +364,10 @@ fn names_resolve_to_what_the_host_offers(code: &str, expected: Value) {
 
 #[test_case("return [NaN, Infinity, -Infinity, undefined, -0];", json!([null, null, null, null, 0]) ; "non_json_numbers_become_null")]
 #[test_case("return undefined;", Value::Null ; "undefined_is_no_result")]
-#[test_case("return await srv.big();", json!(BIG_INTEGER.to_string()) ; "an_unsafe_integer_arrives_as_a_string")]
-#[test_case("return await srv.echo(9007199254740991);", json!(MAX_SAFE_INTEGER) ; "a_safe_integer_stays_a_number")]
-#[test_case("return await srv.echo({ a: undefined, b: [undefined] });", json!({"b": [null]}) ; "undefined_members_drop_and_elements_become_null")]
-#[test_case("try { await srv.echo(1n); return null; } catch (error) { return (error as Error).name; }", json!("TypeError") ; "a_bigint_argument_is_a_type_error")]
+#[test_case("return await stub.big();", json!(BIG_INTEGER.to_string()) ; "an_unsafe_integer_arrives_as_a_string")]
+#[test_case("return await stub.echo(9007199254740991);", json!(MAX_SAFE_INTEGER) ; "a_safe_integer_stays_a_number")]
+#[test_case("return await stub.echo({ a: undefined, b: [undefined] });", json!({"b": [null]}) ; "undefined_members_drop_and_elements_become_null")]
+#[test_case("try { await stub.echo(1n); return null; } catch (error) { return (error as Error).name; }", json!("TypeError") ; "a_bigint_argument_is_a_type_error")]
 fn only_json_crosses(code: &str, expected: Value) {
     assert_eq!(completed(code), expected);
 }
@@ -391,7 +400,7 @@ fn a_run_reports_what_it_is_doing_loading_the_checker_only_once() {
     let runner = JsRunner::with_checker(checker);
     let (host, _controls) = FakeHost::new(false);
     let slot = ReplSlot::shared(false);
-    let code = "return await srv.echo(1);";
+    let code = "return await stub.echo(1);";
     smol::block_on(start(&runner, code, &host, &slot, Options::default()));
     let cold = host.statuses();
     smol::block_on(start(&runner, code, &host, &slot, Options::default()));
@@ -427,7 +436,7 @@ fn a_run_reports_what_it_is_doing_loading_the_checker_only_once() {
 fn no_more_calls_run_at_once_than_the_cap() {
     let (host, controls) = FakeHost::new(false);
     let code = format!(
-        "return (await Promise.all(Array.from({{ length: {GATED_CALLS} }}, () => srv.gate()))).length;"
+        "return (await Promise.all(Array.from({{ length: {GATED_CALLS} }}, () => stub.gate()))).length;"
     );
     let slot = ReplSlot::shared(false);
     let runner = JsRunner::default();
@@ -449,7 +458,7 @@ fn no_more_calls_run_at_once_than_the_cap() {
 #[test]
 fn a_call_past_the_cap_rejects_where_it_was_made() {
     let code = format!(
-        "let made = 0;\nawait help();\nfor (let i = 0; i <= {MAX_HOST_CALLS}; i++) {{\n  try {{ await srv.echo(i); made++; }} catch (error) {{ return [made, (error as Error).message]; }}\n}}\nreturn made;"
+        "let made = 0;\nawait help();\nfor (let i = 0; i <= {MAX_HOST_CALLS}; i++) {{\n  try {{ await stub.echo(i); made++; }} catch (error) {{ return [made, (error as Error).message]; }}\n}}\nreturn made;"
     );
     assert_eq!(completed(&code), json!([MAX_HOST_CALLS, CALL_CAP_MESSAGE]));
 }
@@ -494,7 +503,7 @@ fn a_cancelled_run_stops_uncatchably_and_records_its_end() {
     };
     let slot = ReplSlot::shared(false);
     let runner = JsRunner::default();
-    let code = "await srv.echo(1);\ntry { while (true) {} } catch { return \"caught\"; }";
+    let code = "await stub.echo(1);\ntry { while (true) {} } catch { return \"caught\"; }";
     let (outcome, ()) = smol::block_on(future::zip(
         start(&runner, code, &host, &slot, options),
         async {
@@ -587,7 +596,7 @@ fn a_run_that_throws_keeps_none_of_its_stores() {
 /// A safe call in flight at the crash is made once more; nothing settled is made again.
 #[test]
 fn a_resumed_run_returns_what_an_uninterrupted_one_does() {
-    let code = "const a = await srv.echo(1);\nconst b = await srv.read();\nreturn [a, b];";
+    let code = "const a = await stub.echo(1);\nconst b = await stub.read();\nreturn [a, b];";
     let expected = completed(code);
     let stored = Stored::new();
     let run_id = crash(code, &stored, READ);
@@ -598,17 +607,80 @@ fn a_resumed_run_returns_what_an_uninterrupted_one_does() {
 
 #[test]
 fn an_unsafe_call_in_flight_at_the_crash_rejects_as_interrupted() {
-    let code = "const a = await srv.echo(1);\ntry { return [a, await srv.write()]; } catch (error) { return [a, (error as Error).message]; }";
     let stored = Stored::new();
-    let run_id = crash(code, &stored, WRITE);
-    let (output, dispatched) = resume(code, &stored, run_id);
+    let run_id = crash(WRITE_IN_FLIGHT, &stored, WRITE);
+    let (output, dispatched) = resume(WRITE_IN_FLIGHT, &stored, run_id);
     assert_eq!(output.result, json!([1, INTERRUPTED]));
     assert!(dispatched.is_empty(), "{dispatched:?}");
 }
 
+/// Reopens the session of a run a crash cut off at `stub.write()`, whose open call says it was
+/// given `snippet`, as a load and its resume do, with `stub` an MCP server of the gateway: the
+/// reports the session received, and how many runs the next load still finds.
+fn reopen(snippet: &str) -> (Vec<String>, usize) {
+    let stored = Stored::new();
+    crash(WRITE_IN_FLIGHT, &stored, WRITE);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    let load = || interrupted_runs(&database, stored.session, &HashSet::new()).unwrap();
+    let work = RestoredWork {
+        code_runs: load(),
+        ..RestoredWork::default()
+    };
+    let open = DanglingCall {
+        call_id: CRASHED_CALL.to_owned(),
+        tool: CODE_TOOL_NAME.to_owned(),
+        input: json!({ (CODE_FIELD): snippet }),
+    };
+    let (resumes, abandoned) = plan(&work, &[open]);
+    assert!(abandoned.is_empty(), "{abandoned:?}");
+    install(Arc::new(JsRunner::default()));
+    let mailbox = SessionMailbox::register(stored.session);
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let tools = [ECHO, WRITE].map(|tool| (format!("{NAMESPACE}.{tool}"), String::new()));
+    let tools: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|(name, description)| (name.as_str(), description.as_str()))
+        .collect();
+    ctx.mcp = Some(stub_session_replying(&tools, None));
+    for code_resume in resumes {
+        smol::block_on(resume::resume(
+            &ctx,
+            stored.state_dir.clone(),
+            stored.session,
+            code_resume,
+        ));
+    }
+    let reports = mailbox
+        .drain()
+        .iter()
+        .filter_map(|report| report.first_text_content().map(str::to_owned))
+        .collect();
+    (reports, load().len())
+}
+
+/// A run a crash cut off resumes once its session loads, reports its result once, and leaves
+/// nothing for the next load.
+#[test]
+fn an_abandoned_run_resumes_on_load_and_reports_once() {
+    let (reports, left) = reopen(WRITE_IN_FLIGHT);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].contains(INTERRUPTED), "{reports:?}");
+    assert_eq!(left, 0);
+}
+
+/// A resume the runtime refuses, here because the snippet is not the one the run started on,
+/// still reports once and says why, and finishes the run.
+#[test]
+fn a_refused_resume_reports_why_and_finishes_the_run() {
+    let (reports, left) = reopen(OTHER_SNIPPET);
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert!(reports[0].contains(SOURCE_CHANGED), "{reports:?}");
+    assert_eq!(left, 0);
+}
+
 #[test]
 fn the_clock_reads_the_same_across_a_resume() {
-    let code = "const before = Date.now();\nawait srv.echo(1);\nconst after = Date.now();\nawait srv.read();\nreturn [before, after];";
+    let code = "const before = Date.now();\nawait stub.echo(1);\nconst after = Date.now();\nawait stub.read();\nreturn [before, after];";
     let stored = Stored::new();
     let run_id = crash(code, &stored, READ);
     let database = SessionDatabase::open(&stored.state_dir).unwrap();

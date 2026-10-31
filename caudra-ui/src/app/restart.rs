@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use caudra_agent::CancelToken;
 use caudra_agent::automation::clock::{Clock, SystemClock};
+use caudra_agent::code::resume::{self, CodeResume};
 use caudra_agent::restart::{DanglingCall, InterruptedJob, Interruption, MainState, RestoredWork};
 use caudra_automation::event::StartedBy;
 use caudra_config::ResumeInterrupted;
@@ -51,6 +52,8 @@ impl App {
             self.automatic_wakes_suppressed = false;
         }
         self.restore_interrupted_chats(&work);
+        let (code_resumes, strays) = resume::plan(&work, &dangling);
+        self.abandon_code_runs(strays);
         let open_run = self.state.session.meta.open_run.as_ref();
         let Some(interruption) =
             Interruption::new(work, dangling, open_run, self.state.session.updated_at)
@@ -77,6 +80,7 @@ impl App {
         );
         let wakes_main = interruption.main == MainState::AwaitingBackground;
         if choice == ResumeInterrupted::Off || !(interruption.resumable() || wakes_main) {
+            self.abandon_code_runs(code_resumes.into_iter().map(|run| run.run_id).collect());
             self.state.session_mut().meta.open_run = None;
             if let Some(nudge) = interruption.main_nudge(false) {
                 self.resume_preamble = Some(Message::synthetic(nudge));
@@ -111,6 +115,10 @@ impl App {
         let jobs: Vec<InterruptedJob> = interruption.work.resumable().cloned().collect();
         for job in &jobs {
             self.restart_task(job, interruption.task_nudge(job));
+        }
+        let (code_resumes, _) = resume::plan(&interruption.work, &interruption.dangling);
+        for code_resume in code_resumes {
+            self.resume_code_run(code_resume);
         }
         let nudge = interruption.main_nudge(true).map(Message::synthetic);
         let reminds = nudge.is_some();
@@ -275,6 +283,49 @@ impl App {
             }
         })
         .detach();
+    }
+
+    /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
+    /// chat as a report.
+    fn resume_code_run(&mut self, code_resume: CodeResume) {
+        let (Some(host), Some(events)) = (self.task_host.clone(), self.restore_event_tx.clone())
+        else {
+            warn!(run_id = %code_resume.run_id, "interrupted code run not resumed: background tasks are unavailable");
+            self.abandon_code_runs(vec![code_resume.run_id]);
+            return;
+        };
+        let plan = self.state.plan.target();
+        let workflow = self.workflow.runtime_handle();
+        let state_dir = self.storage.clone();
+        let session = self.state.session.id;
+        smol::spawn(async move {
+            let (_trigger, cancel) = CancelToken::new();
+            let context = crate::agent::task_context(
+                &host,
+                workflow.as_ref(),
+                cancel,
+                events,
+                &code_resume.call_id,
+            )
+            .await;
+            match context {
+                Ok(mut ctx) => {
+                    ctx.plan = plan;
+                    resume::resume(&ctx, state_dir, session, code_resume).await;
+                }
+                Err(error) => {
+                    warn!(run_id = %code_resume.run_id, %error, "interrupted code run did not resume");
+                    resume::abandon(state_dir, vec![code_resume.run_id]).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn abandon_code_runs(&self, run_ids: Vec<String>) {
+        if !run_ids.is_empty() {
+            smol::spawn(resume::abandon(self.storage.clone(), run_ids)).detach();
+        }
     }
 }
 

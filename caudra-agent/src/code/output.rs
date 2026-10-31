@@ -284,7 +284,7 @@ impl CodeOutcome {
     }
 
     /// Why the run failed, as the model reads it.
-    fn describe(&self) -> Option<String> {
+    pub fn describe(&self) -> Option<String> {
         match self {
             Self::Running | Self::Completed => None,
             Self::Raised { kind, message } => Some(format!("The snippet threw {kind}: {message}")),

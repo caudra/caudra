@@ -7,7 +7,7 @@
 use std::{
     any::Any,
     fmt,
-    future::Future,
+    future::{Future, ready},
     pin::Pin,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -19,6 +19,8 @@ use caudra_storage::id::CaudraId;
 use serde_json::{Map, Value};
 
 use crate::cancel::CancelToken;
+
+const NO_RESUME: &str = "this code runner keeps no journal to resume a run from";
 
 pub type ScriptReply = Result<Value, ScriptError>;
 /// A deferred call. It must do nothing until first polled: a call the snippet never awaits is
@@ -263,11 +265,29 @@ pub struct ScriptRun {
     pub record: Option<RunRecord>,
 }
 
+/// A stored run a crash left running, to pick back up from its journal.
+pub struct ScriptResume {
+    pub state_dir: StateDir,
+    pub run_id: String,
+    /// The snippet its `code` call was given.
+    pub code: String,
+    pub host: Arc<dyn ScriptHost>,
+    pub cancel: CancelToken,
+}
+
 pub trait ScriptRunner: Send + Sync {
     /// Runs one snippet. However the run ends, even dropped, the lease gets the session to keep
     /// before it is released, so a run that never started (invalid input, no worker) leaves the
     /// state it was given.
     fn run(&self, run: ScriptRun) -> RunFuture;
+
+    /// Resumes a stored run from its journal. A runner that keeps no journal cannot.
+    fn resume(&self, _resume: ScriptResume) -> RunFuture {
+        Box::pin(ready(ScriptOutcome {
+            output: Some(ScriptOutput::refused(ScriptStatus::Unavailable, NO_RESUME)),
+            note: None,
+        }))
+    }
 
     /// Why no snippet can run, when that is already known before one is tried.
     fn unavailable(&self) -> Option<String> {

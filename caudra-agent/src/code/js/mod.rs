@@ -21,7 +21,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_lock::OnceCell;
-use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::script_runs::ScriptSurface;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
@@ -39,7 +38,7 @@ use self::store::{CodeSink, Shared, SharedState, Store, lock};
 use super::runner::{
     ReplNote, ReplState, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
     ScriptException, ScriptHost, ScriptInvocation, ScriptOutcome, ScriptOutput, ScriptReply,
-    ScriptRun, ScriptRunner, ScriptStatus,
+    ScriptResume, ScriptRun, ScriptRunner, ScriptStatus,
 };
 use crate::cancel::CancelToken;
 use crate::script_journal::{ScriptJournalError, StoredJournal};
@@ -89,18 +88,17 @@ impl JsRunner {
         }
     }
 
-    /// Resumes the stored code run `run_id`, which a crash left running, from its journal:
-    /// `code` is the snippet its `code` call was given. Calls the run already settled are fed
-    /// back, not made again; one in flight at the crash is made again only when its module says
-    /// that is safe, and otherwise rejects where it was awaited.
-    pub async fn resume(
-        &self,
-        state_dir: StateDir,
-        run_id: String,
-        code: String,
-        host: Arc<dyn ScriptHost>,
-        cancel: CancelToken,
-    ) -> ScriptOutcome {
+    /// Resumes a stored code run, which a crash left running, from its journal. Calls the run
+    /// already settled are fed back, not made again; one in flight at the crash is made again only
+    /// when its module says that is safe, and otherwise rejects where it was awaited.
+    async fn pick_up(&self, resume: ScriptResume) -> ScriptOutcome {
+        let ScriptResume {
+            state_dir,
+            run_id,
+            code,
+            host,
+            cancel,
+        } = resume;
         let started = Instant::now();
         let status = Status::new(host.clone());
         let javascript = match self.strip(code, &status).await {
@@ -270,6 +268,13 @@ impl ScriptRunner for JsRunner {
             checker: self.checker,
         };
         Box::pin(async move { runner.execute(run).await })
+    }
+
+    fn resume(&self, resume: ScriptResume) -> RunFuture {
+        let runner = Self {
+            checker: self.checker,
+        };
+        Box::pin(async move { runner.pick_up(resume).await })
     }
 }
 

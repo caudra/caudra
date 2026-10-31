@@ -70,7 +70,7 @@ pub fn permission_contract() -> &'static str {
     &PERMISSION_CONTRACT
 }
 
-const CODE_FIELD: &str = "code";
+pub(crate) const CODE_FIELD: &str = "code";
 const RESET_FIELD: &str = "reset";
 const TIMEOUT_FIELD: &str = "timeoutSec";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;

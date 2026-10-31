@@ -89,6 +89,7 @@ use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopi
 use crate::background::{BackgroundTasks, BackgroundTransition, SessionWork};
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::code::CodeSession;
+use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::commits;
 use crate::learning::runner::Spend as LearnerSpend;
 use crate::learning::{Learner, LearnerDeps};
@@ -2676,11 +2677,12 @@ struct HeldResume {
     resume: bool,
 }
 
-/// What restarts the tasks the main chat started.
+/// What restarts the tasks the main chat started, and the `code` runs its open calls left running.
 struct TaskRestarter {
     background: BackgroundTasks,
     host: WorkflowHostContext,
     events: EventSender,
+    state_dir: StateDir,
 }
 
 impl TaskRestarter {
@@ -2715,6 +2717,36 @@ impl TaskRestarter {
         })
         .detach();
     }
+
+    /// Picks a `code` run a crash cut off back up from its journal, its result mailed to the main
+    /// chat as a report.
+    fn resume_code(&self, code_resume: CodeResume) {
+        let (host, events, state_dir, session) = (
+            self.host.clone(),
+            self.events.clone(),
+            self.state_dir.clone(),
+            self.background.session_id(),
+        );
+        smol::spawn(async move {
+            match host
+                .tool_context(CancelToken::none(), events, &code_resume.call_id)
+                .await
+            {
+                Ok(ctx) => interrupted_code::resume(&ctx, state_dir, session, code_resume).await,
+                Err(error) => {
+                    warn!(run_id = %code_resume.run_id, %error, "interrupted code run did not resume");
+                    interrupted_code::abandon(state_dir, vec![code_resume.run_id]).await;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn abandon_code(&self, run_ids: Vec<String>) {
+        if !run_ids.is_empty() {
+            smol::spawn(interrupted_code::abandon(self.state_dir.clone(), run_ids)).detach();
+        }
+    }
 }
 
 /// What a session reopened with interrupted work does as it starts. Under
@@ -2731,7 +2763,19 @@ fn start_interrupted(
         now_epoch(),
         false,
     );
-    let restarter = restarter.filter(|_| choice == ResumeInterrupted::Auto);
+    let auto = choice == ResumeInterrupted::Auto;
+    if let Some(restarter) = &restarter {
+        let (resumes, mut abandoned) =
+            interrupted_code::plan(&interruption.work, &interruption.dangling);
+        match auto {
+            true => resumes
+                .into_iter()
+                .for_each(|code_resume| restarter.resume_code(code_resume)),
+            false => abandoned.extend(resumes.into_iter().map(|code_resume| code_resume.run_id)),
+        }
+        restarter.abandon_code(abandoned);
+    }
+    let restarter = restarter.filter(|_| auto);
     info!(
         main = ?interruption.main,
         cause = ?interruption.cause,
@@ -4149,6 +4193,7 @@ async fn spawn_prepared_session(
                     Arc::clone(&base.subagent_cancels),
                 ),
                 events: EventSender::new(agent_tx.clone(), BACKGROUND_EVENT_RUN_ID),
+                state_dir: state_dir.clone(),
             });
             let (held, notice) = start_interrupted(&interruption, &params.config, restarter);
             (held, Some(notice))
