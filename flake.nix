@@ -80,6 +80,10 @@
             || (builtins.match ".*/decisions/questions/.*" path != null)
             || (builtins.match ".*/caudra-workflow/(builtins|skill)/.*" path != null)
             || (builtins.match ".*/caudra-automation/(skill|tests/examples)/.*" path != null)
+            || (
+              builtins.match ".*/caudra-(emil|mattpocock|pstack)/(upstream|translated|caudra|automations)/.*" path
+              != null
+            )
             || (builtins.match ".*/docs/(content|examples)/.*" path != null)
             || (lib.hasSuffix "/docs/navigation.json" path)
             || (lib.hasSuffix "/models/bundled.json" path)
