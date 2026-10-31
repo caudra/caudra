@@ -2031,7 +2031,7 @@ fn picture_body(output: &ToolOutput, width: u16) -> Option<ChildBody> {
 }
 
 /// Whether an opened child's body prints its summary row again. A shell or
-/// python call's summary is its script's first line, so the row and the script
+/// code call's summary is its script's first line, so the row and the script
 /// say the same thing.
 ///
 /// Compared rather than assumed from the tool name, because a `task` child's

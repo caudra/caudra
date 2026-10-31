@@ -5572,7 +5572,7 @@ mod tests {
     #[test_case(ToolOutput::Markdown, "webfetch", token_label(estimate_tokens(WEB_RESULT)) ; "a_fetched_page_counts_tokens")]
     #[test_case(ToolOutput::Plain, "webfetch", token_label(estimate_tokens(WEB_RESULT)) ; "a_page_fetched_as_text_counts_tokens")]
     #[test_case(ToolOutput::Markdown, "websearch", token_label(estimate_tokens(WEB_RESULT)) ; "search_results_count_tokens")]
-    #[test_case(ToolOutput::Plain, "code", format!("4 lines{CARD_ANNOTATION_SEPARATOR}{}", token_label(estimate_tokens(WEB_RESULT))) ; "a_python_result_counts_lines")]
+    #[test_case(ToolOutput::Plain, "code", format!("4 lines{CARD_ANNOTATION_SEPARATOR}{}", token_label(estimate_tokens(WEB_RESULT))) ; "a_code_result_counts_lines")]
     fn a_text_result_is_sized_by_its_kind(
         variant: fn(TextOutput) -> ToolOutput,
         kind: &str,

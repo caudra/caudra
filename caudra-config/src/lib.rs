@@ -96,9 +96,6 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
     (WORKFLOW_READ_ENTRY, "workflow"),
     (TASK_CONTROL_READ_ENTRY, "task_control"),
 ];
-/// Set only by the process that starts Caudra, never by a `.env` file, like
-/// every terminal host's pane variables.
-const PROCESS_ONLY_ENV_VARS: &[&str] = &["WORKCELL_MCP_CODE_WORKER"];
 static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
@@ -4549,7 +4546,7 @@ fn global_dir() -> Option<PathBuf> {
 }
 
 fn env_file_var_is_allowed(key: &str) -> bool {
-    !PROCESS_ONLY_ENV_VARS.contains(&key) && !PANE_ENVIRONMENT.contains(&key)
+    !PANE_ENVIRONMENT.contains(&key)
 }
 
 fn load_env_files_with_global(cwd: &Path, global: Option<&Path>) {
@@ -7687,7 +7684,6 @@ allow = [\"list_issues\"]
     #[test_case("ORCA_PANE_KEY", false ; "orca_pane_key_is_process_only")]
     #[test_case("ORCA_WORKTREE_ID", false ; "orca_worktree_id_is_process_only")]
     #[test_case("ORCA_CLI_COMMAND", false ; "orca_cli_command_is_process_only")]
-    #[test_case("WORKCELL_MCP_CODE_WORKER", false ; "workcell_worker_is_process_only")]
     #[test_case("TEST_CAUDRA_ENV_FILE_VAR", true ; "ordinary_env_file_var_is_allowed")]
     fn env_file_var_loading_policy(key: &str, expected: bool) {
         assert_eq!(env_file_var_is_allowed(key), expected);

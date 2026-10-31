@@ -115,7 +115,6 @@ members = [
   "workcell/crates/mcp-files",
   "workcell/crates/mcp-shell",
   "workcell/crates/mcp-web",
-  "workcell/crates/monty-worker",
   "workcell/crates/net",
   "workcell/crates/output-filter",
   "workcell/crates/snapshot-store",
@@ -189,7 +188,6 @@ workcell-mcp-source-code-graph = { path = "workcell/crates/mcp-source-code-graph
 workcell-mcp-files = { path = "workcell/crates/mcp-files", default-features = false }
 workcell-mcp-shell = { path = "workcell/crates/mcp-shell", default-features = false }
 workcell-mcp-web = { path = "workcell/crates/mcp-web", default-features = false }
-workcell-monty-worker = { path = "workcell/crates/monty-worker" }
 workcell-net = { path = "workcell/crates/net" }
 workcell-output-filter = { path = "workcell/crates/output-filter" }
 workcell-snapshot-store = { path = "workcell/crates/snapshot-store" }
@@ -345,12 +343,6 @@ futures-util = "0.3.32"
 http = "1.4.2"
 httpdate = "1.0.3"
 lru = "0.19.0"
-monty-pool = "=1.4.0"
-monty-types-registry = { package = "monty-types", version = "=1.4.0" }
-# The parser Monty runs snippets with: keep in lockstep with Monty's own `ruff_*` versions.
-ruff_python_ast = "=0.0.14"
-ruff_python_parser = "=0.0.14"
-ruff_text_size = "=0.0.14"
 notify-8 = { package = "notify", version = "8.2.0", default-features = false, features = ["macos_kqueue"] }
 pdf_oxide = { version = "0.3.74", default-features = false }
 proptest = "1.11.0"

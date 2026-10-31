@@ -1,4 +1,4 @@
-//! One console stream, kept up to a cap as Workcell's Monty runs keep theirs.
+//! One console stream, kept up to a cap.
 
 /// Bytes of one stream a run keeps; the rest is counted as cut.
 pub(super) const STREAM_CAPTURE_BYTES: usize = 256 * 1024;

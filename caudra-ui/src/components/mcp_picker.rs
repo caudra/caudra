@@ -904,20 +904,20 @@ mod tests {
         assert_eq!(picker.picker.error_text(), None);
     }
 
-    /// Without the code worker no server can be reached, so the banner says so first.
+    /// Without the code runner no server can be reached, so the banner says so first.
     #[test]
-    fn the_banner_leads_with_a_missing_code_worker() {
-        const NO_WORKER: &str = "MCP code mode needs the code worker";
+    fn the_banner_leads_with_an_unavailable_code_runner() {
+        const NO_RUNNER: &str = "MCP code mode needs the code runner";
         let broken = broken_config_errors();
         assert_eq!(banner(None, &no_errors()), None);
         assert_eq!(
-            banner(Some(NO_WORKER.to_owned()), &no_errors()).as_deref(),
-            Some(NO_WORKER)
+            banner(Some(NO_RUNNER.to_owned()), &no_errors()).as_deref(),
+            Some(NO_RUNNER)
         );
         assert_eq!(banner(None, &broken), Some(broken.to_string()));
-        let both = banner(Some(NO_WORKER.to_owned()), &broken).expect("banner");
+        let both = banner(Some(NO_RUNNER.to_owned()), &broken).expect("banner");
         assert!(
-            both.starts_with(NO_WORKER) && both.ends_with(&broken.to_string()),
+            both.starts_with(NO_RUNNER) && both.ends_with(&broken.to_string()),
             "{both}"
         );
     }

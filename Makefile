@@ -69,33 +69,33 @@ js-guest:
 incremental-sweep:
 	$(PYTHON) scripts/sweep-incremental.py
 
-install: code-worker js-guest incremental-sweep
+install: js-guest incremental-sweep
 	$(CARGO) install --locked --path . --force
 
-install-fast: code-worker js-guest incremental-sweep
+install-fast: js-guest incremental-sweep
 	$(CARGO) install --locked --path . --force --profile release-fast
 
-build: code-worker js-guest incremental-sweep
+build: js-guest incremental-sweep
 	$(CARGO) build $(ARGS)
 
-check: code-worker js-guest incremental-sweep
+check: js-guest incremental-sweep
 	$(CARGO) check --workspace --tests $(ARGS)
 
-run: code-worker js-guest incremental-sweep
+run: js-guest incremental-sweep
 	$(CARGO) run --package caudra $(ARGS)
 
-test: code-worker js-guest incremental-sweep
-	WORKCELL_REQUIRE_CODE_WORKER=1 $(CARGO) nextest run --workspace $(ARGS)
+test: js-guest incremental-sweep
+	$(CARGO) nextest run --workspace $(ARGS)
 
 test-mcp-servers: export CARGO := $(CARGO)
-test-mcp-servers: code-worker js-guest incremental-sweep
-	WORKCELL_REQUIRE_CODE_WORKER=1 $(PYTHON) scripts/mcp-servers.py test $(ARGS)
+test-mcp-servers: js-guest incremental-sweep
+	$(PYTHON) scripts/mcp-servers.py test $(ARGS)
 
-lint: code-worker js-guest incremental-sweep
+lint: js-guest incremental-sweep
 	$(PYTHON) scripts/build-js-guest.py --lint
 	$(CARGO) clippy --all --tests -- -D warnings
 
-lint-fix: code-worker js-guest incremental-sweep
+lint-fix: js-guest incremental-sweep
 	$(CARGO) clippy --all --tests --fix
 
 fmt-check:
@@ -132,10 +132,10 @@ formats-lint:
 formats-check:
 	$(PYTHON) scripts/persisted-formats.py check
 
-gen-docs: code-worker js-guest incremental-sweep
+gen-docs: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen
 
-gen-docs-check: code-worker js-guest incremental-sweep
+gen-docs-check: js-guest incremental-sweep
 	$(CARGO) run -p caudra-docgen -- --check
 
 sync-pstack:
@@ -147,19 +147,19 @@ sync-mattpocock:
 sync-emil:
 	$(PYTHON) scripts/sync-skillpack.py emil $(ARGS)
 
-workcell-build: code-worker js-guest incremental-sweep
+workcell-build: js-guest incremental-sweep
 	$(CARGO) build $(if $(filter --locked,$(ARGS)),,--locked) --package workcell-mcp $(ARGS)
 
-workcell-run: code-worker js-guest incremental-sweep
+workcell-run: js-guest incremental-sweep
 	$(CARGO) run --locked --package workcell-mcp -- $(ARGS)
 
-workcell-release: code-worker js-guest incremental-sweep
+workcell-release: js-guest incremental-sweep
 	$(CARGO) build --locked --release --package workcell-mcp
 
-workcell-check-native: code-worker js-guest incremental-sweep
+workcell-check-native: js-guest incremental-sweep
 	$(MAKE) -C workcell check-native
 
-workcell-doc-test: code-worker js-guest incremental-sweep
+workcell-doc-test: js-guest incremental-sweep
 	$(CARGO) test --locked --doc --package 'workcell*'
 
 machete:

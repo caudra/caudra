@@ -117,7 +117,6 @@ check-native:
 		printf '%s\n' "checking facade group: $$group"; \
 		$(CARGO) check --locked --package workcell --no-default-features --features "$$group" || exit 1; \
 	done
-	$(CARGO) check --locked --package workcell --no-default-features --features code-bundled
 	$(CARGO) check --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)"
 	@for crate in $(NATIVE_CRATES); do \
@@ -126,20 +125,12 @@ check-native:
 	done
 	$(CARGO) clippy --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)" -- -D warnings
-	$(CARGO) clippy --locked --package workcell --no-default-features \
-		--features code-bundled -- -D warnings
 	@# A non-optional rmcp dependency anywhere in the tool crates would silently pull a transport
 	@# into every native host. Assert its absence rather than trusting the feature declarations.
 	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
 		--features "$(NATIVE_FEATURES)" --prefix none) || exit 1; \
 	if printf '%s\n' "$$tree" | grep -q '^rmcp '; then \
 		printf '%s\n' 'rmcp is reachable from the protocol-neutral facade; an MCP dependency is no longer optional'; \
-		exit 2; \
-	fi
-	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
-		--features code-bundled --prefix none) || exit 1; \
-	if printf '%s\n' "$$tree" | grep -q '^rmcp '; then \
-		printf '%s\n' 'rmcp is reachable from the bundled native code facade'; \
 		exit 2; \
 	fi
 	@tree=$$($(CARGO) tree --locked --package workcell --no-default-features \
