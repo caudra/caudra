@@ -407,6 +407,7 @@ impl Chat {
             }
             AgentEvent::QueueDrained
             | AgentEvent::UserExchangeAdmitted { .. }
+            | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::MemoryChanged

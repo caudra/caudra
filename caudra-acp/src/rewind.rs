@@ -17,7 +17,7 @@ use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
 use crate::session::{SessionState, Submission, TurnOutput, mentions_in};
-use crate::translate::{documents_update, prompt_blocks, prompt_echo, user_blocks};
+use crate::translate::{prompt_blocks, prompt_echo, user_blocks};
 use crate::turn::{Echo, OwedPrompt, PromptDirective, TurnEnd};
 
 /// Takes a running session back to before one of its prompts, as the TUI's
@@ -259,9 +259,7 @@ impl Retry {
                     .message_id
                     .unwrap_or_else(CaudraId::generate)
                     .to_string();
-                let mut updates = user_blocks(blocks, &id);
-                updates.extend(documents_update(&input.documents, &id));
-                (input, updates)
+                (input, user_blocks(blocks, &id))
             }
         })
         .await;

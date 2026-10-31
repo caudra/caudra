@@ -1427,6 +1427,7 @@ impl<'h> Agent<'h> {
             } else {
                 Message::user_with_images(input.message, input.images)
             };
+            let documents = input.documents.clone();
             let message = Message {
                 documents: input.documents,
                 ..message
@@ -1437,6 +1438,12 @@ impl<'h> Agent<'h> {
                 let _ = self
                     .event_tx
                     .send(AgentEvent::UserExchangeAdmitted { group_id });
+                if !documents.is_empty() {
+                    let _ = self.event_tx.send(AgentEvent::UserDocumentsStored {
+                        group_id,
+                        documents,
+                    });
+                }
             }
         }
         if !telemetry.is_empty()

@@ -3556,6 +3556,7 @@ impl EventPump {
             | AgentEvent::QuestionClosed
             | AgentEvent::MessageStarted { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
+            | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::QueueItemConsumed { .. }
             | AgentEvent::QueueBatchConsumed { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
