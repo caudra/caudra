@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::{
     protocol::{Role, WebSocketConfig},
 };
 
-use super::{Access, Admission, ApiError, STOPPING, admit, run};
+use super::{Access, ApiError, run};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
 use crate::auth::Principal;
 use crate::routes::AppState;
@@ -124,7 +124,7 @@ struct Search {
     id: u64,
     run: Run,
     truncated: bool,
-    admission: Admission,
+    root: PathBuf,
 }
 
 pub(super) async fn ticket(
@@ -255,10 +255,11 @@ async fn search(socket: &mut Socket, state: &Arc<AppState>, id: &str) {
             }
             _ = ticks.tick(), if active.is_some() => {
                 let Some(search) = active.as_mut() else { continue; };
+                if state.projects.removals().is_removing(&search.root) || !search.root.is_dir() { return; }
                 for event in search.run.drain() {
                     let output = match event {
                         Event::Hit(hit) => {
-                            let Some(path) = hit.path.local().and_then(|path| path.strip_prefix(search.admission.root.path()).ok()).and_then(|path| path.to_str()) else { continue; };
+                            let Some(path) = hit.path.local().and_then(|path| path.strip_prefix(&search.root).ok()).and_then(|path| path.to_str()) else { continue; };
                             let path = path.replace('\\', "/");
                             if confined::validate(&path).is_err() { continue; }
                             Output::Hit { id: search.id, path, line: hit.line, text: hit.text, start: hit.range.0, end: hit.range.1 }
@@ -282,12 +283,7 @@ async fn search(socket: &mut Socket, state: &Arc<AppState>, id: &str) {
 }
 
 async fn start(state: Arc<AppState>, id: String, input: Input) -> Result<Search, ApiError> {
-    let change = state
-        .projects
-        .changing()
-        .start()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
-    task::spawn_blocking(move || {
+    run(state, id, Access::Read, move |root, _| {
         let Input::Search {
             id: request,
             query,
@@ -310,7 +306,6 @@ async fn start(state: Arc<AppState>, id: String, input: Input) -> Result<Search,
                 "Provide a nonempty query and filters of at most 4096 bytes each",
             ));
         }
-        let admission = admit(&state.projects, &id, Access::Read, change)?;
         let query = SearchQuery {
             text: query,
             include,
@@ -319,17 +314,18 @@ async fn start(state: Arc<AppState>, id: String, input: Input) -> Result<Search,
             whole_word,
             hidden: include_ignored,
         };
-        let run = Run::start_confined(admission.root.path(), &query, &exclude, include_ignored)
+        // Search reports file snapshots, not a worktree transaction. Retaining a
+        // read claim while a client drains results would block every save.
+        let run = Run::start_confined(root.path(), &query, &exclude, include_ignored)
             .map_err(ApiError::bad)?;
         Ok(Search {
             id: request,
             run,
             truncated: false,
-            admission,
+            root: root.path().to_path_buf(),
         })
     })
     .await
-    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
 async fn watch(socket: &mut Socket, state: &Arc<AppState>, root: PathBuf, include_ignored: bool) {

@@ -1,5 +1,6 @@
 mod files;
 mod git;
+mod replace;
 mod streams;
 #[cfg(test)]
 mod tests;
@@ -107,23 +108,29 @@ struct Admission {
     _change: Change,
 }
 
-fn admit(
-    projects: &Projects,
-    id: &str,
-    access: Access,
-    change: Change,
-) -> Result<Admission, ApiError> {
-    let (_, worktree) = projects.worktree(id)?;
-    let claim = projects
-        .removals()
+async fn admit(state: Arc<AppState>, id: String, access: Access) -> Result<Admission, ApiError> {
+    let change = state
+        .projects
+        .changing()
+        .start()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
+    let removals = state.projects.removals();
+    let (_, worktree) = task::spawn_blocking(move || state.projects.worktree(&id))
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))??;
+    let claim = removals
         .use_worktree(&worktree.root, access)
+        .await
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, BUSY))?;
-    let root = Root::new(&worktree.root)?;
-    Ok(Admission {
-        root,
-        _claim: claim,
-        _change: change,
+    task::spawn_blocking(move || {
+        Ok(Admission {
+            root: Root::new(&worktree.root)?,
+            _claim: claim,
+            _change: change,
+        })
     })
+    .await
+    .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
 async fn run<T: Send + 'static>(
@@ -132,14 +139,11 @@ async fn run<T: Send + 'static>(
     access: Access,
     work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let change = state
-        .projects
-        .changing()
-        .start()
-        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, STOPPING))?;
+    let admission = admit(Arc::clone(&state), id, access).await?;
     task::spawn_blocking(move || {
-        let admission = admit(&state.projects, &id, access, change)?;
-        work(&admission.root, &state.projects)
+        let result = work(&admission.root, &state.projects);
+        drop(admission);
+        result
     })
     .await
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
@@ -154,6 +158,11 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/worktrees/{id}/rename", post(files::rename))
         .route("/api/worktrees/{id}/delete", post(files::delete))
         .route("/api/worktrees/{id}/quick-open", get(files::quick_open))
+        .route(
+            "/api/worktrees/{id}/replace/preview",
+            post(replace::preview),
+        )
+        .route("/api/worktrees/{id}/replace/apply", post(replace::apply))
         .route("/api/worktrees/{id}/git/status", get(git::status))
         .route("/api/worktrees/{id}/git/log", get(git::log))
         .route("/api/worktrees/{id}/git/diff", get(git::diff))

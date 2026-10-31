@@ -31,6 +31,20 @@ export const commandSchema = z.strictObject({ stdout: z.string(), stderr: z.stri
 export const branchesSchema = z.strictObject({ current: z.string().nullable(), branches: z.array(z.string()) })
 export const ticketSchema = z.strictObject({ ticket: z.string().min(1) })
 export const errorSchema = z.strictObject({ error: z.string() })
+export const replacePreviewSchema = z.strictObject({
+  files: z.array(z.strictObject({ path: z.string(), hash, matches: z.array(z.strictObject({
+    line: z.number().int().positive(), column: z.number().int().positive(), before: z.string(), after: z.string(),
+  })) })),
+  limit: natural, byte_limit: natural, truncated: z.boolean(),
+})
+export const replaceApplySchema = z.strictObject({
+  files: z.array(z.discriminatedUnion("status", [
+    z.strictObject({ path: z.string(), status: z.literal("replaced"), hash, count: natural }),
+    z.strictObject({ path: z.string(), status: z.literal("stale") }),
+    z.strictObject({ path: z.string(), status: z.literal("skipped"), reason: z.enum(["binary", "too_large", "vanished", "ignored", "excluded", "no_matches", "unavailable"]) }),
+    z.strictObject({ path: z.string(), status: z.literal("failed"), error: z.string() }),
+  ])),
+})
 export const eventSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("ready") }),
   z.strictObject({ type: z.literal("hit"), id: natural, path: z.string(), line: natural, text: z.string(), start: natural, end: natural }),
@@ -57,6 +71,10 @@ export type SearchRequest = {
   include_ignored?: boolean
 }
 export type SearchInput = SearchRequest | { op: "cancel"; id: number }
+export type ReplaceRequest = Omit<SearchRequest, "op" | "id"> & { replacement: string }
+export type ReplaceApplyRequest = ReplaceRequest & { files: { path: string; expected_hash: string }[] }
+export type ReplacePreview = z.infer<typeof replacePreviewSchema>
+export type ReplaceApply = z.infer<typeof replaceApplySchema>
 export type DiffQuery = {
   path: string
   unified?: boolean
