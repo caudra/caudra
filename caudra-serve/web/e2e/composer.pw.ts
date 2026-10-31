@@ -326,8 +326,12 @@ test("composer shares its server queue, favourites, file context and rewind acro
   if (phone) {
     await page.setViewportSize({ width: 390, height: 500 })
     await input.focus()
-    const bounds = (await page.getByTestId("composer").boundingBox())!
-    expect(bounds.y + bounds.height).toBeLessThanOrEqual(500)
+    await expect
+      .poll(async () => {
+        const bounds = (await page.getByTestId("composer").boundingBox())!
+        return bounds.y + bounds.height
+      })
+      .toBeLessThanOrEqual(500)
     expect(
       await input.evaluate((element) => parseFloat(getComputedStyle(element).fontSize))
     ).toBeGreaterThanOrEqual(16)
