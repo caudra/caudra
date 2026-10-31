@@ -37,6 +37,9 @@ export const CLIENT_CAPABILITIES = {
 }
 
 export const MODEL_OPTION = "model"
+export const EFFORT_OPTION = "effort"
+export const MODELS_LIST = "_caudra/models/list"
+export const MODELS_CHANGED = "_caudra/models/changed"
 export const MODE_OPTION = "mode"
 export const PERMISSIONS_OPTION = "permissions"
 export const STEER_DELIVERY = "steer"

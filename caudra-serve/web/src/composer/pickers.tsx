@@ -1,0 +1,204 @@
+import type { SessionConfigOption } from "@agentclientprotocol/sdk"
+import { ChevronDownIcon, SlidersHorizontalIcon } from "lucide-react"
+import { useState } from "react"
+
+import { omittedCount } from "@/acp/meta"
+import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
+import { useApp } from "@/store"
+
+const PICKERS = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
+type SelectOption = Extract<SessionConfigOption, { type: "select" }>
+export const omittedNote = (count: number, groups: boolean) =>
+  `… ${count} more ${groups ? "groups " : ""}not shown in the browser`
+export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
+
+function Omitted({ meta, groups = false }: { meta: unknown; groups?: boolean }) {
+  const count = omittedCount(meta)
+  return (
+    count !== null && (
+      <SelectLabel className="text-muted-foreground" data-testid="picker-omitted">
+        {omittedNote(count, groups)}
+      </SelectLabel>
+    )
+  )
+}
+
+function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
+  const setOption = useApp((state) => state.setOption)
+  return (
+    <Select
+      value={option.currentValue}
+      disabled={!ready}
+      onValueChange={(value) => void setOption(option.id, value)}
+    >
+      <SelectTrigger
+        size="sm"
+        className="composer-picker"
+        aria-label={option.name}
+        data-testid={`picker-${option.id}`}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {option.options.map((entry) =>
+          "group" in entry ? (
+            <SelectGroup key={entry.group}>
+              {entry.options.map((choice) => (
+                <SelectItem key={choice.value} value={choice.value}>
+                  {choice.name}
+                </SelectItem>
+              ))}
+              <Omitted meta={entry._meta} />
+            </SelectGroup>
+          ) : (
+            <SelectItem key={entry.value} value={entry.value}>
+              {entry.name}
+            </SelectItem>
+          )
+        )}
+        {omittedCount(option._meta) !== null && (
+          <SelectGroup>
+            <Omitted meta={option._meta} groups={option.options.some((entry) => "group" in entry)} />
+          </SelectGroup>
+        )}
+      </SelectContent>
+    </Select>
+  )
+}
+
+function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }) {
+  const catalog = useApp((state) => state.modelCatalog)
+  const refreshModels = useApp((state) => state.refreshModels)
+  const setOption = useApp((state) => state.setOption)
+  const [open, setOpen] = useState(false)
+  const [search, setSearch] = useState("")
+  if (!catalog) return <Picker option={option} ready={ready} />
+  const current = catalog.models.find((model) => model.id === option.currentValue)
+  const models = catalog.models.filter((model) =>
+    `${model.name} ${model.provider}`.toLowerCase().includes(search.toLowerCase())
+  )
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={(value) => {
+        setOpen(value)
+        setSearch("")
+        if (value) void refreshModels()
+      }}
+    >
+      <DialogTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          className="composer-picker"
+          disabled={!ready}
+          aria-label="Model"
+          data-testid="picker-model"
+        >
+          <span className="truncate">{current?.name ?? option.currentValue}</span>
+          <ChevronDownIcon />
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="composer-dialog">
+        <DialogTitle>Choose a model</DialogTitle>
+        <DialogDescription>Models available on this server.</DialogDescription>
+        <Input
+          aria-label="Search models"
+          placeholder="Search models…"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+        />
+        <ul className="max-h-72 overflow-y-auto overscroll-contain" aria-label="Models">
+          {models.map((model) => (
+            <li key={model.id} className="flex min-w-0 items-center gap-1">
+              <Button
+                type="button"
+                variant={model.id === option.currentValue ? "secondary" : "ghost"}
+                className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
+                onClick={() => {
+                  void setOption(MODEL_OPTION, model.id)
+                  setOpen(false)
+                }}
+              >
+                <span className="min-w-0">
+                  <span className="block truncate">{model.name}</span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {model.provider} · {model.contextWindow.toLocaleString()} context
+                  </span>
+                </span>
+              </Button>
+            </li>
+          ))}
+          {models.length === 0 && <li className="p-3 text-sm text-muted-foreground">No matching models.</li>}
+        </ul>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function Options({ options, ready }: { options: SessionConfigOption[]; ready: boolean }) {
+  return PICKERS.flatMap((id) =>
+    options.filter((option): option is SelectOption => option.id === id && option.type === "select")
+  ).map((option) =>
+    option.id === MODEL_OPTION ? (
+      <ModelPicker key={option.id} option={option} ready={ready} />
+    ) : (
+      <Picker key={option.id} option={option} ready={ready} />
+    )
+  )
+}
+
+export function Pickers({
+  options,
+  omitted,
+  ready,
+}: {
+  options: SessionConfigOption[]
+  omitted: number | null
+  ready: boolean
+}) {
+  return (
+    <div className="min-w-0 flex-1">
+      <div className="composer-wide-settings">
+        <Options options={options} ready={ready} />
+      </div>
+      <Dialog>
+        <DialogTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            className="composer-compact-settings h-11"
+            aria-label="Session settings"
+          >
+            <SlidersHorizontalIcon />
+            <span className="composer-settings-label">Settings</span>
+          </Button>
+        </DialogTrigger>
+        <DialogContent className="composer-dialog">
+          <DialogTitle>Session settings</DialogTitle>
+          <DialogDescription>Changes apply to the next prompt.</DialogDescription>
+          <div className="flex flex-col gap-3">
+            <Options options={options} ready={ready} />
+          </div>
+        </DialogContent>
+      </Dialog>
+      {omitted !== null && (
+        <span className="text-xs text-muted-foreground" data-testid="settings-omitted">
+          {omittedSettingsNote(omitted)}
+        </span>
+      )}
+    </div>
+  )
+}

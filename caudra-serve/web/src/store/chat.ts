@@ -1,4 +1,4 @@
-import { RequestError, type SessionInfo } from "@agentclientprotocol/sdk"
+import { RequestError, type ContentBlock, type SessionInfo } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
@@ -69,6 +69,8 @@ export interface ChatState {
   /** Prompts the open session, or steers its running turn. False when the
    * session takes no prompt yet, so the text is not sent. */
   send: (text: string) => boolean
+  sendContent: (sessionId: string, text: string, content: ContentBlock[]) => boolean
+  refreshModels: () => Promise<void>
   stop: () => void
   setOption: (configId: string, value: string) => Promise<void>
   answer: (requestId: RequestId, answer: AskAnswer) => void
@@ -278,7 +280,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     const events: AcpEvents = {
+      models: (modelCatalog) => set({ modelCatalog }),
       update: ({ sessionId, update, _meta }) => {
+        if (update.sessionUpdate === "available_commands_update") {
+          set({ commands: { ...get().commands, [sessionId]: update.availableCommands } })
+        }
         const { reset, retire, markId, holder } = followMark(_meta)
         const applied = markId !== null && appliedMarks.get(sessionId) === markId
         if (markId !== null) {
@@ -315,8 +321,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }),
       turnStarted: ({ sessionId, promptId }) =>
         deliver(sessionId, { type: "turn-started", promptId }),
-      turnEnded: ({ sessionId, promptId, stopReason, error }) =>
-        deliver(sessionId, { type: "turn-ended", promptId, stopReason, error }),
+      turnEnded: ({ sessionId, promptId, stopReason, error }) => {
+        if (error || stopReason === "cancelled") get().pauseQueue(sessionId)
+        deliver(sessionId, { type: "turn-ended", promptId, stopReason, error })
+      },
       resolved: (requestId) => settle(requestId, null),
       subagent: (report) => deliver(report.sessionId, { type: "subagent", report }),
       sessionClosed: ({ sessionId, worktree }) => deliver(sessionId, { type: "closed", worktree }),
@@ -355,6 +363,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return
       }
       channel = null
+      for (const sessionId of Object.keys(get().queuedPrompts)) get().pauseQueue(sessionId)
       followed.clear()
       for (const ask of asks) {
         ask.abort()
@@ -729,17 +738,19 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
     }
 
-    async function prompt(through: AcpChannel, session: ChatSession, text: string) {
+    async function prompt(through: AcpChannel, session: ChatSession, text: string, content: ContentBlock[]) {
       const steer = session.turn !== null
       const promptId = deps.newPromptId()
       enqueue(session.id, { type: "prompt-sent", promptId, text, steer })
+      flush()
       try {
-        const answered = await through.prompt(session.id, promptId, text, steer)
+        const answered = await through.prompt(session.id, promptId, content, steer)
         if (!steer) {
           enqueue(session.id, { type: "turn-ended", promptId, stopReason: answered.stopReason, error: null })
         }
       } catch (error) {
         if (channel === through) {
+          get().pauseQueue(session.id)
           enqueue(session.id, { type: "turn-ended", promptId, stopReason: null, error: message(error) })
         }
       }
@@ -820,12 +831,29 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (open === null) {
           return false
         }
-        void prompt(open[1], open[0], text)
+        void prompt(open[1], open[0], text, [{ type: "text", text }])
         return true
+      },
+      sendContent: (sessionId, text, content) => {
+        const session = get().sessions[sessionId]
+        if (session?.readiness !== "ready" || channel === null || get().chatConnection !== "open") return false
+        void prompt(channel, session, text, content)
+        return true
+      },
+      refreshModels: async () => {
+        const through = channel
+        if (!through) return
+        try {
+          const modelCatalog = await through.listModels()
+          if (modelCatalog && channel === through) set({ modelCatalog })
+        } catch (error) {
+          if (channel === through) set({ chatError: shown(error) })
+        }
       },
       stop: () => {
         const open = ready()
         if (open !== null) {
+          get().pauseQueue(open[0].id)
           void open[1].cancel(open[0].id)
         }
       },

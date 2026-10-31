@@ -1,0 +1,83 @@
+.composer {
+  container-type: inline-size;
+  position: relative;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  background: var(--background);
+}
+
+.composer-input {
+  min-height: 64px;
+  max-height: min(12rem, 25dvh);
+  resize: none;
+  font-size: 16px;
+}
+
+.composer-wide-settings {
+  display: flex;
+  min-width: 0;
+  gap: 0.5rem;
+}
+.composer-compact-settings {
+  display: none;
+}
+.composer-picker {
+  min-height: 44px;
+  max-width: 13rem;
+  min-width: 0;
+}
+.composer button {
+  touch-action: manipulation;
+}
+
+.composer-popup {
+  position: absolute;
+  z-index: 40;
+  bottom: 100%;
+  left: 0.75rem;
+  right: 0.75rem;
+  max-height: min(18rem, 40dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 8px 24px #0002;
+}
+
+@container (max-width: 720px) {
+  .composer-wide-settings {
+    display: none;
+  }
+  .composer-compact-settings {
+    display: inline-flex;
+  }
+  .composer-popup {
+    left: 0;
+    right: 0;
+    border-radius: 0.75rem 0.75rem 0 0;
+  }
+}
+
+@container (max-width: 480px) {
+  .composer-settings-label {
+    display: none;
+  }
+  .composer-compact-settings {
+    width: 44px;
+    padding: 0;
+  }
+}
+
+@media (max-width: 767px) {
+  .composer-dialog {
+    top: calc(var(--viewport-top, 0px) + var(--viewport-height, 100dvh) / 2);
+    max-height: calc(var(--viewport-height, 100dvh) - 2rem);
+    overflow-y: auto;
+  }
+  .composer-dialog input,
+  .composer-dialog select {
+    font-size: 16px;
+  }
+}

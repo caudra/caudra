@@ -1,13 +1,8 @@
-import type {
-  PlanEntryStatus,
-  SessionConfigOption,
-  SessionConfigSelectOption,
-} from "@agentclientprotocol/sdk"
+import type { PlanEntryStatus } from "@agentclientprotocol/sdk"
 import { SquareTerminalIcon } from "lucide-react"
-import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { useState, type FormEvent, type ReactNode } from "react"
 
-import { omittedCount } from "@/acp/meta"
-import { MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
+import { Composer } from "@/composer/composer"
 import { AskCard } from "@/chat/ask-card"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
@@ -16,21 +11,12 @@ import type { ChatSession, Subagent } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import { Textarea } from "@/components/ui/textarea"
 import { baseName } from "@/lib/paths"
 import { HeldBanner } from "@/sessions/held-banner"
 import { terminalRefusal, useApp } from "@/store"
 
-const PICKERS = [MODEL_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
+export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
+export { omittedNote, omittedSettingsNote } from "@/composer/pickers"
 const PLAN_MARKS: Record<PlanEntryStatus, string> = {
   pending: "○",
   in_progress: "◐",
@@ -42,87 +28,8 @@ const SUBAGENT_LABELS: Record<Subagent["state"], string> = {
   failed: "Failed",
   stopped: "Stopped",
 }
-const PROMPT_PLACEHOLDER = "Ask Caudra. Enter sends, Shift+Enter adds a line."
-const STEER_PLACEHOLDER = "Steer the running turn. Enter sends."
-export const HELD_PLACEHOLDER = "Read-only while it is open in a terminal."
-export const CLOSED_PLACEHOLDER = "Closed. Reopen it to go on."
 const CWD_PLACEHOLDER = "/path/to/project"
 export const UNTITLED_SESSION = "New session"
-
-type SelectOption = Extract<SessionConfigOption, { type: "select" }>
-
-export const omittedNote = (count: number, groups: boolean) =>
-  `… ${count} more ${groups ? "groups " : ""}not shown in the browser`
-export const omittedSettingsNote = (count: number) => `${count} more settings not shown in the browser`
-
-function Choice({ choice }: { choice: SessionConfigSelectOption }) {
-  return <SelectItem value={choice.value}>{choice.name}</SelectItem>
-}
-
-/** What the host left out of a list, said where the list ends and never
- * offered as a choice. */
-function Omitted({ meta, groups = false }: { meta: unknown; groups?: boolean }) {
-  const count = omittedCount(meta)
-  return (
-    count !== null && (
-      <SelectLabel className="text-muted-foreground" data-testid="picker-omitted">
-        {omittedNote(count, groups)}
-      </SelectLabel>
-    )
-  )
-}
-
-function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
-  const setOption = useApp((state) => state.setOption)
-  return (
-    <Select
-      value={option.currentValue}
-      disabled={!ready}
-      onValueChange={(value) => void setOption(option.id, value)}
-    >
-      <SelectTrigger size="sm" aria-label={option.name} data-testid={`picker-${option.id}`}>
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        {option.options.map((entry) =>
-          "group" in entry ? (
-            <SelectGroup key={entry.group}>
-              {entry.options.map((choice) => (
-                <Choice key={choice.value} choice={choice} />
-              ))}
-              <Omitted meta={entry._meta} />
-            </SelectGroup>
-          ) : (
-            <Choice key={entry.value} choice={entry} />
-          )
-        )}
-        {omittedCount(option._meta) !== null && (
-          <SelectGroup>
-            <Omitted meta={option._meta} groups={option.options.some((entry) => "group" in entry)} />
-          </SelectGroup>
-        )}
-      </SelectContent>
-    </Select>
-  )
-}
-
-function Pickers({ options, omitted, ready }: { options: SessionConfigOption[]; omitted: number | null; ready: boolean }) {
-  const shown = PICKERS.flatMap((id) =>
-    options.filter((option): option is SelectOption => option.id === id && option.type === "select")
-  )
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      {shown.map((option) => (
-        <Picker key={option.id} option={option} ready={ready} />
-      ))}
-      {omitted !== null && (
-        <span className="text-xs text-muted-foreground" data-testid="settings-omitted">
-          {omittedSettingsNote(omitted)}
-        </span>
-      )}
-    </div>
-  )
-}
 
 function Plan({ session }: { session: ChatSession }) {
   if (session.plan.length === 0) {
@@ -161,72 +68,6 @@ function Subagents({ rows }: { rows: Subagent[] }) {
         </li>
       ))}
     </ul>
-  )
-}
-
-interface PromptBoxProps {
-  running: boolean
-  ready: boolean
-  /** Why the session takes no prompt at all: another process holds it, or
-   * the server closed it. */
-  locked: string | null
-}
-
-/** Why `session` takes no prompt until something changes, if it does not. */
-function lockedBecause(session: ChatSession): string | null {
-  switch (session.readiness) {
-    case "held":
-      return HELD_PLACEHOLDER
-    case "closed":
-      return CLOSED_PLACEHOLDER
-    default:
-      return null
-  }
-}
-
-function PromptBox({ running, ready, locked }: PromptBoxProps) {
-  const send = useApp((state) => state.send)
-  const stop = useApp((state) => state.stop)
-  const [text, setText] = useState("")
-  const submit = () => {
-    if (text.trim() !== "" && ready && send(text)) {
-      setText("")
-    }
-  }
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-      event.preventDefault()
-      submit()
-    }
-  }
-  return (
-    <form
-      className="sticky bottom-0 flex shrink-0 items-end gap-2 border-t bg-background p-3"
-      onSubmit={(event) => {
-        event.preventDefault()
-        submit()
-      }}
-    >
-      <Textarea
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        onKeyDown={onKeyDown}
-        disabled={locked !== null}
-        placeholder={locked ?? (running ? STEER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
-        className="max-h-48 min-h-10 flex-1 resize-none"
-        data-testid="prompt"
-        aria-label="Message"
-        enterKeyHint="send"
-      />
-      {running && locked === null && (
-        <Button type="button" variant="destructive" onClick={stop} disabled={!ready} data-testid="stop">
-          Stop
-        </Button>
-      )}
-      <Button type="submit" disabled={!ready || text.trim() === ""} data-testid="send">
-        {running ? "Steer" : "Send"}
-      </Button>
-    </form>
   )
 }
 
@@ -336,7 +177,6 @@ function Session({ session }: { session: ChatSession }) {
             {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
           </p>
         </div>
-        <Pickers options={session.configOptions} omitted={session.configOmitted} ready={ready} />
         <OpenInTerminal session={session} />
       </header>
       <MessageList items={session.items} />
@@ -363,7 +203,7 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         )}
       </div>
-      <PromptBox running={running} ready={ready} locked={lockedBecause(session)} />
+      <Composer key={session.id} session={session} ready={ready} />
     </div>
   )
 }

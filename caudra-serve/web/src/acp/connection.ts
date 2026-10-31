@@ -2,6 +2,7 @@ import {
   client,
   PROTOCOL_VERSION,
   type ClientContext,
+  type ContentBlock,
   type CreateElicitationResponse,
   type ElicitationFormMode,
   type ElicitationSessionScope,
@@ -31,6 +32,8 @@ import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
   INTERRUPTION_ENDED,
+  MODELS_LIST,
+  MODELS_CHANGED,
   REQUEST_RESOLVED,
   SESSION_CLOSE,
   SESSION_CLOSED,
@@ -42,6 +45,7 @@ import {
   TURN_STARTED,
 } from "@/acp/wire"
 import type { Ask, RequestId } from "@/chat/types"
+import { readCatalog, type ModelCatalog } from "@/composer/catalog"
 
 const CLIENT_NAME = "caudra-web"
 const CLIENT_TITLE = "Caudra web"
@@ -49,6 +53,7 @@ const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
+  models: (catalog: ModelCatalog) => void
   update: (notification: SessionNotification) => void
   /** Settles with the person's answer. `signal` aborts when the agent
    * withdraws the question. */
@@ -70,6 +75,7 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
 
 /** The requests the chat sends over one socket. */
 export interface AcpChannel {
+  listModels: () => Promise<ModelCatalog | null>
   initialize: () => Promise<InitializeResponse>
   newSession: (cwd: string) => Promise<NewSessionResponse>
   loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
@@ -82,7 +88,7 @@ export interface AcpChannel {
   readSession: (sessionId: string, cwd: string) => Promise<unknown>
   /** Stops following a session read here. */
   unfollow: (sessionId: string) => Promise<unknown>
-  prompt: (sessionId: string, promptId: string, text: string, steer: boolean) => Promise<PromptResponse>
+  prompt: (sessionId: string, promptId: string, content: ContentBlock[], steer: boolean) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
   /** Closes a session for every client, which lets go of its lease. */
   closeSession: (sessionId: string) => Promise<unknown>
@@ -102,6 +108,10 @@ function identity(params: unknown): unknown {
 
 export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   const app = client({ name: CLIENT_NAME })
+    .onNotification(MODELS_CHANGED, identity, ({ params }) => {
+      const catalog = readCatalog(params)
+      if (catalog) events.models(catalog)
+    })
     .onNotification("session/update", ({ params }) => events.update(params))
     .onRequest("session/request_permission", ({ params, requestId, signal }) =>
       events.ask(
@@ -166,22 +176,27 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   const connection = app.connect(socket.stream)
   const agent: ClientContext = connection.agent
   return {
-    initialize: () =>
-      agent.request("initialize", {
+    initialize: async () => {
+      const initialized: InitializeResponse = await agent.request("initialize", {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: CLIENT_CAPABILITIES,
         clientInfo: { name: CLIENT_NAME, title: CLIENT_TITLE, version: CLIENT_VERSION },
-      }),
+      })
+      const catalog = readCatalog(initialized._meta?.caudra)
+      if (catalog) events.models(catalog)
+      return initialized
+    },
+    listModels: async () => readCatalog(await agent.request(MODELS_LIST, {})),
     newSession: (cwd) => agent.request("session/new", { cwd, mcpServers: [] }),
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
     listSessions: (cursor, cwd) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }) }),
     readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd, follow: true }),
     unfollow: (sessionId) => agent.request(SESSION_UNFOLLOW, { sessionId }),
-    prompt: (sessionId, promptId, text, steer) =>
+    prompt: (sessionId, promptId, content, steer) =>
       agent.request("session/prompt", {
         sessionId,
-        prompt: [{ type: "text", text }],
+        prompt: content,
         _meta: steer ? { promptId, caudra: { delivery: STEER_DELIVERY } } : { promptId },
       }),
     cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),

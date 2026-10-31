@@ -81,7 +81,7 @@ function stop() {
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
 
 try {
-  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\n`)
+  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\nsupports_vision = true\n`)
   await writeFile(join(config, "caudra.toml"), `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n`)
   const server = child([BINARY, "serve", "--port", "0", "--yolo"], { env, cwd: project })
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })
@@ -99,7 +99,7 @@ try {
   if (!address || typeof address === "string") throw new Error("Vite did not bind a TCP port")
   const origin = `http://127.0.0.1:${address.port}`
   const runtime = join(ROOT, "runtime.json")
-  await writeFile(runtime, JSON.stringify({ binary: BINARY, env, project, origin }), { mode: 0o600 })
+  await writeFile(runtime, JSON.stringify({ binary: BINARY, env, project, origin, modelOrigin: `http://127.0.0.1:${model.port}` }), { mode: 0o600 })
   console.log(`Web e2e artifacts: ${ROOT}`)
   const tests = child([process.execPath, "x", "--no-install", "playwright", "test", ...process.argv.slice(2)], {
     cwd: WEB,
