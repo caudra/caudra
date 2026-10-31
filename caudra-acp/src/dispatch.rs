@@ -23,7 +23,7 @@ use tracing::{debug, warn};
 
 use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
-use crate::catalog::MODELS_LIST;
+use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
 use crate::child_work::{
     SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session, unknown_task,
 };
@@ -240,10 +240,8 @@ impl Server {
             }
             TASK_KILL => self.kill_task(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),
-            MODELS_LIST => {
-                let result = ext_response(&self.model_catalog());
-                self.respond(caller, result);
-            }
+            MODELS_LIST => self.list_models(caller),
+            MODELS_FAVORITE => self.mark_favorite(caller, &raw),
             _ => self.respond(caller, Err(AcpError::method_not_found())),
         }
     }
@@ -3567,7 +3565,7 @@ mod tests {
         test.server
             .handle_message(request(PROMPT_ID, MODELS_LIST, json!({})));
 
-        let listed = test.next_message();
+        let listed = test.awaited_message();
         assert_eq!(listed["id"], PROMPT_ID);
         let catalog = &listed["result"];
         assert_eq!(catalog["defaultModel"], test.server.default_model.spec());

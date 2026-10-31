@@ -492,6 +492,7 @@ impl TestServer {
             params: Arc::new(params),
             storage: state_dir(),
             model_specs: Vec::new(),
+            favorites: Vec::new(),
             sessions: HashMap::new(),
             failed: HashMap::new(),
             stranded: Vec::new(),
@@ -668,5 +669,13 @@ impl TestServer {
 
     pub(crate) fn next_message(&self) -> Value {
         self.frames.try_recv().expect("a queued message").message()
+    }
+
+    /// The next message, which a task the server spawned may still send.
+    pub(crate) fn awaited_message(&self) -> Value {
+        self.frames
+            .recv_timeout(FRAME_TIMEOUT)
+            .expect("a message within FRAME_TIMEOUT")
+            .message()
     }
 }

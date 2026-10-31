@@ -42,6 +42,7 @@ fn initialize_json_for(terminal_auth: bool) -> Value {
     let catalog = ModelCatalog::new(
         &[OFFLINE_SPEC.to_owned()],
         &Model::from_spec(SELECTED_SPEC).unwrap(),
+        &[],
     );
     to_json(&methods::initialize_response(
         auth_method(terminal_auth),
