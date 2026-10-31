@@ -123,6 +123,19 @@ fn top_level_await_and_return_are_accepted(snippet: &str) {
     assert_eq!(check(API, snippet), []);
 }
 
+#[test_case("const rows: any[] = JSON.parse(\"[]\");\nreturn rows.map((row) => row.title);" ; "callback_over_untyped_json")]
+#[test_case("function title(row) { return row.title; }\nreturn title({});" ; "unannotated_parameter")]
+#[test_case("try { JSON.parse(\"\"); } catch (error) { return error.message; }" ; "catch_binding")]
+fn untyped_values_need_no_annotations(snippet: &str) {
+    assert_eq!(check(API, snippet), []);
+}
+
+#[test]
+fn null_checks_stay_strict() {
+    let diagnostics = check(API, "const value: string = null;");
+    assert_eq!(located(&diagnostics), [(ASSIGNABILITY, 1, 7)]);
+}
+
 #[test_case("const s = \"\u{1F600}\"; const n: number = s;", ASSIGNABILITY, 1, 22 ; "columns_count_code_points")]
 #[test_case("const a = 1;\n\nconst b: string = a;", ASSIGNABILITY, 3, 7 ; "blank_lines_count")]
 #[test_case("if (true) {\n  return 1;", STATEMENT_EXPECTED, 2, 12 ; "wrapper_positions_clamp_to_the_end")]

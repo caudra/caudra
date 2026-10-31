@@ -16,7 +16,17 @@
   };
   const target = ts.ScriptTarget.ES2022;
   const module = ts.ModuleKind.ESNext;
-  const options = { strict: true, noLib: true, target, module, types: [] };
+  // Host replies are untyped JSON, so callbacks over them and `catch` bindings stay `any`
+  // rather than refusing the snippets models write most.
+  const options = {
+    strict: true,
+    noImplicitAny: false,
+    useUnknownInCatchVariables: false,
+    noLib: true,
+    target,
+    module,
+    types: [],
+  };
   const files = new Map([
     [LIB, lib],
     [DECLARATIONS, ""],
