@@ -189,7 +189,7 @@ Args are typed. A script declares each one as a `string`, `int`, `float`, `bool`
 
 Automations start turns while nobody watches, so limits apply to each firing, each automation, and each session.
 
-**Each firing** may use a compute budget of 2,000 interrupt polls, about ten million simple loop iterations, 64 MiB of memory, 16 MiB of arguments for calls that have not returned, 120 seconds of wall time including host calls, 32 actions, 64 log lines, 4 calls to `message` and `set_goal` together, and 4 `git_compare` queries. Reaching any of them stops it.
+**Each firing** may use a compute budget of 2,000 interrupt polls, about ten million simple loop iterations, 64 MiB of memory, 16 MiB of arguments for calls that have not returned, 120 seconds of wall time including host calls, 32 actions, 64 log lines, 4 calls to `message` and `set_goal` together, 4 `git_compare` queries, and 65,536 values or 16 MiB made by the methods of untrusted values. Reaching any of them stops it.
 
 **Each automation** takes `max_per_hour` and `cooldown` from the `limits` in its header. `max_per_hour` counts the firings that act per rolling hour, 12 by default and 600 at most. `cooldown` is the shortest gap between two of them, none by default and 24 hours at most. A firing counts against these rate limits when it calls a host function other than `now`, `git_compare`, `log`, `skip`, `release`, `done`, `pause_automations`, and the methods of untrusted values. Its first rate-limited action checks the limits, so a firing that only reads, logs, or skips costs nothing. When a limit refuses, the firing stops before acting and keeps no state. What happens to its event depends on the trigger:
 

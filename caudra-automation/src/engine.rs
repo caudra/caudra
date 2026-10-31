@@ -40,8 +40,8 @@ use crate::meta::{AutomationMeta, MetaError, TriggerKind, parse_script};
 use crate::schedule::resolve_timezone;
 use crate::state::{StateError, apply_merge_patch, check_state, merge_patch};
 use crate::untrusted::{
-    BROKEN_TOKEN, BrokenToken, HANDLE_TAG, Handles, MethodError, Resolved, StoreError,
-    UNTRUSTED_TAG, Untrusted, plain_text,
+    BROKEN_TOKEN, BrokenToken, DERIVED_EXCEEDED, HANDLE_TAG, Handles, MethodError, Resolved,
+    StoreError, UNTRUSTED_TAG, Untrusted, plain_text,
 };
 
 pub const DEFAULT_WALL_TIME: Duration = Duration::from_secs(120);
@@ -1227,6 +1227,9 @@ impl Shared {
             .map_err(|error| match error {
                 MethodError::Broken(broken) => broken.into(),
                 MethodError::Invalid(message) => Refusal::Invalid(message),
+                MethodError::Exhausted => {
+                    Refusal::Stop(StopKind::FiringLimit, DERIVED_EXCEEDED.to_owned())
+                }
             })
     }
 

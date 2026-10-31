@@ -37,6 +37,12 @@ pub const TOKEN_IN_KEY: &str = "an untrusted value cannot be a state key";
 pub const TEXT_ITERATION: &str = "untrusted text cannot be iterated: for...of walks an untrusted array's items or an \
      untrusted object's keys";
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Values the methods of untrusted values may make in one firing.
+pub const MAX_DERIVED_VALUES: usize = 65_536;
+/// Bytes of text and JSON the methods of untrusted values may make in one firing.
+pub const MAX_DERIVED_BYTES: usize = 16 * 1024 * 1024;
+pub const DERIVED_EXCEEDED: &str = "the firing exceeded its limit of untrusted values made by \
+    their methods: 65,536 values and 16 MiB";
 
 const TOKEN_SEPARATOR: char = ':';
 const NONCE_MIX: u64 = 0x5851_f42d_4c95_7f2d;
@@ -105,6 +111,9 @@ pub enum MethodError {
     /// A catchable `invalid_argument` failure.
     #[error("{0}")]
     Invalid(String),
+    /// The firing's methods made [`MAX_DERIVED_VALUES`] or [`MAX_DERIVED_BYTES`]; it stops.
+    #[error("{DERIVED_EXCEEDED}")]
+    Exhausted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -130,11 +139,22 @@ pub struct Handles {
     values: Vec<Untrusted>,
     /// Handles minted as a host failure's message, which keep the failure's kind when rethrown.
     failures: BTreeMap<usize, FailureKind>,
+    /// Handles the firing's method calls made, and their bytes.
+    derived: usize,
+    derived_bytes: usize,
 }
 
 impl Untrusted {
     pub fn text(text: impl Into<String>) -> Self {
         Self::Text(text.into())
+    }
+
+    /// What the value holds in memory: its text, or a structure's strings, keys and nodes.
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Json(value) => retained_bytes(value),
+        }
     }
 
     /// The text, or a structure's compact JSON.
@@ -262,6 +282,8 @@ impl Handles {
             nonce: format!("{mixed:016x}"),
             values: Vec::new(),
             failures: BTreeMap::new(),
+            derived: 0,
+            derived_bytes: 0,
         }
     }
 
@@ -561,12 +583,12 @@ impl Handles {
             IS_NULL => json!(matches!(value, Untrusted::Json(Value::Null))),
             KIND => json!(value.kind()),
             PARSE_JSON => match serde_json::from_str::<Value>(&text) {
-                Ok(parsed) => self.handle(Untrusted::Json(parsed)),
+                Ok(parsed) => self.derive(Untrusted::Json(parsed))?,
                 Err(_) => Value::Null,
             },
             TRIM => self.text_handle(text.trim())?,
-            TO_LOWER => self.text_handle(&text.to_lowercase())?,
-            TO_UPPER => self.text_handle(&text.to_uppercase())?,
+            TO_LOWER => self.text_handle(&cased(&text, char::to_lowercase, str::to_lowercase)?)?,
+            TO_UPPER => self.text_handle(&cased(&text, char::to_uppercase, str::to_uppercase)?)?,
             SLICE => {
                 let start = integer_arg(args.first());
                 let end = args
@@ -578,16 +600,17 @@ impl Handles {
             REPLACE => {
                 let from = text_arg(0)?.text;
                 let to = text_arg(1)?.text;
+                check_text_len(replaced_len(&text, &from, &to).ok_or_else(text_too_large)?)?;
                 self.text_handle(&text.replace(from.as_str(), &to))?
             }
             SPLIT => {
                 let separator = text_arg(0)?.text;
-                let pieces: Vec<String> =
-                    text.split(separator.as_str()).map(str::to_owned).collect();
-                pieces
-                    .into_iter()
-                    .map(|piece| self.handle(Untrusted::Text(piece)))
-                    .collect()
+                self.derived_after(text.split(separator.as_str()).count(), text.len())?;
+                let pieces = text
+                    .split(separator.as_str())
+                    .map(Untrusted::text)
+                    .collect();
+                self.derive_all(pieces)?
             }
             GET => {
                 let key = text_arg(0)?.text;
@@ -595,7 +618,7 @@ impl Handles {
                     Value::Object(entries) => entries.get(&key).cloned().unwrap_or(Value::Null),
                     _ => Value::Null,
                 };
-                self.handle(field.into())
+                self.derive(field.into())?
             }
             AT => {
                 let index = integer_arg(args.first());
@@ -605,24 +628,17 @@ impl Handles {
                         .unwrap_or(Value::Null),
                     _ => Value::Null,
                 };
-                self.handle(item.into())
+                self.derive(item.into())?
             }
-            KEYS => match value.as_json().into_owned() {
-                Value::Object(entries) => entries
-                    .into_iter()
-                    .map(|(key, _)| self.handle(Untrusted::Text(key)))
-                    .collect(),
+            KEYS => match value.as_json().as_ref() {
+                Value::Object(entries) => self.derive_all(keys(entries))?,
                 _ => Value::Array(Vec::new()),
             },
-            ITEMS => match value.as_json().into_owned() {
-                Value::Array(items) => items
-                    .into_iter()
-                    .map(|item| self.handle(item.into()))
-                    .collect(),
-                Value::Object(entries) => entries
-                    .into_iter()
-                    .map(|(key, _)| self.handle(Untrusted::Text(key)))
-                    .collect(),
+            ITEMS => match value.as_json().as_ref() {
+                Value::Array(items) => {
+                    self.derive_all(items.iter().cloned().map(Untrusted::from).collect())?
+                }
+                Value::Object(entries) => self.derive_all(keys(entries))?,
                 Value::Null => Value::Array(Vec::new()),
                 _ => return Err(MethodError::Invalid(TEXT_ITERATION.to_owned())),
             },
@@ -635,11 +651,83 @@ impl Handles {
     }
 
     fn text_handle(&mut self, text: &str) -> Result<Value, MethodError> {
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(MethodError::Invalid(TEXT_TOO_LARGE.to_owned()));
-        }
-        Ok(self.handle(Untrusted::text(text)))
+        check_text_len(text.len())?;
+        self.derive(Untrusted::text(text))
     }
+
+    /// What the firing's methods will have made after `count` more values of `bytes` in all,
+    /// unless that passes a limit.
+    fn derived_after(&self, count: usize, bytes: usize) -> Result<(usize, usize), MethodError> {
+        let derived = self
+            .derived
+            .checked_add(count)
+            .filter(|derived| *derived <= MAX_DERIVED_VALUES);
+        let derived_bytes = self
+            .derived_bytes
+            .checked_add(bytes)
+            .filter(|derived_bytes| *derived_bytes <= MAX_DERIVED_BYTES);
+        derived.zip(derived_bytes).ok_or(MethodError::Exhausted)
+    }
+
+    fn derive(&mut self, value: Untrusted) -> Result<Value, MethodError> {
+        (self.derived, self.derived_bytes) = self.derived_after(1, value.retained_bytes())?;
+        Ok(self.handle(value))
+    }
+
+    fn derive_all(&mut self, values: Vec<Untrusted>) -> Result<Value, MethodError> {
+        let bytes = values.iter().map(Untrusted::retained_bytes).sum();
+        (self.derived, self.derived_bytes) = self.derived_after(values.len(), bytes)?;
+        Ok(values.into_iter().map(|value| self.handle(value)).collect())
+    }
+}
+
+fn keys(entries: &Map<String, Value>) -> Vec<Untrusted> {
+    entries.keys().map(Untrusted::text).collect()
+}
+
+fn retained_bytes(value: &Value) -> usize {
+    let own = match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(retained_bytes).sum(),
+        Value::Object(entries) => entries
+            .iter()
+            .map(|(key, item)| key.len() + retained_bytes(item))
+            .sum(),
+        _ => 0,
+    };
+    size_of::<Value>() + own
+}
+
+/// `convert(text)`, unless its result, measured by mapping each character first, would be too
+/// large.
+fn cased<I: Iterator<Item = char>>(
+    text: &str,
+    map: fn(char) -> I,
+    convert: fn(&str) -> String,
+) -> Result<String, MethodError> {
+    check_text_len(text.chars().flat_map(map).map(char::len_utf8).sum())?;
+    Ok(convert(text))
+}
+
+fn text_too_large() -> MethodError {
+    MethodError::Invalid(TEXT_TOO_LARGE.to_owned())
+}
+
+fn check_text_len(len: usize) -> Result<(), MethodError> {
+    match len > MAX_TEXT_BYTES {
+        true => Err(text_too_large()),
+        false => Ok(()),
+    }
+}
+
+/// The length of `text.replace(from, to)`, or `None` past `usize`. An empty `from` matches
+/// before every character and at the end.
+fn replaced_len(text: &str, from: &str, to: &str) -> Option<usize> {
+    let count = match from.is_empty() {
+        true => text.chars().count() + 1,
+        false => text.matches(from).count(),
+    };
+    (text.len() - count * from.len()).checked_add(count.checked_mul(to.len())?)
 }
 
 fn integer_arg(value: Option<&Value>) -> i64 {

@@ -264,3 +264,62 @@ fn a_failure_message_remembers_its_kind_only_as_a_whole_token() {
     assert_eq!(handles.failure_kind(&token), Some(FailureKind::Refused));
     assert_eq!(handles.failure_kind(&format!("{token}!")), None);
 }
+
+/// Bytes of text and of its replacement whose naive product would allocate hundreds of MiB.
+const AMPLIFIED_BYTES: usize = 16 * 1024;
+/// Two bytes that upper-case to six.
+const TRIPLING_CHARACTER: char = 'ΐ';
+
+fn handle_of(text: String) -> (Handles, String) {
+    let mut handles = Handles::new(SEED);
+    let token = handles.adopt(Untrusted::text(text));
+    (handles, token)
+}
+
+fn too_large() -> Result<Value, MethodError> {
+    Err(MethodError::Invalid(TEXT_TOO_LARGE.to_owned()))
+}
+
+#[test_case("a".repeat(AMPLIFIED_BYTES), "replace", json!(["", "x".repeat(AMPLIFIED_BYTES)]) => too_large(); "replace_with_an_empty_pattern")]
+#[test_case("a".repeat(AMPLIFIED_BYTES), "replace", json!(["a", "x".repeat(AMPLIFIED_BYTES)]) => too_large(); "replace_with_a_long_replacement")]
+#[test_case(TRIPLING_CHARACTER.to_string().repeat(MAX_TEXT_BYTES / 4), "toUpperCase", json!([]) => too_large(); "upper_case_that_grows")]
+#[test_case("a".repeat(MAX_DERIVED_VALUES), "split", json!([""]) => Err(MethodError::Exhausted); "split_into_characters")]
+#[test_case(",".repeat(MAX_DERIVED_VALUES), "split", json!([","]) => Err(MethodError::Exhausted); "split_into_empty_pieces")]
+fn amplifying_methods_refuse_before_they_allocate(
+    text: String,
+    method: &str,
+    args: Value,
+) -> Result<Value, MethodError> {
+    let (mut handles, token) = handle_of(text);
+    let args = args.as_array().cloned().unwrap_or_default();
+    handles.call(&token, method, &args)
+}
+
+#[test]
+fn the_values_methods_make_are_bounded_in_count() {
+    let (mut handles, [_, _, padded]) = handles();
+    for _ in 0..MAX_DERIVED_VALUES {
+        handles
+            .call(&padded, "trim", &[])
+            .expect("within the limit");
+    }
+    assert_eq!(
+        handles.call(&padded, "trim", &[]),
+        Err(MethodError::Exhausted)
+    );
+}
+
+#[test]
+fn the_values_methods_make_are_bounded_in_bytes() {
+    let (mut handles, token) = handle_of("a".repeat(MAX_TEXT_BYTES));
+    for _ in 0..MAX_DERIVED_BYTES / MAX_TEXT_BYTES {
+        handles
+            .call(&token, "slice", &[json!(0)])
+            .expect("within the limit");
+    }
+    assert_eq!(
+        handles.call(&token, "slice", &[json!(0)]),
+        Err(MethodError::Exhausted)
+    );
+    assert_eq!(MethodError::Exhausted.to_string(), DERIVED_EXCEEDED);
+}
