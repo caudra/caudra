@@ -68,7 +68,7 @@ pstack's scripts are built into Caudra as `pstack` calls in the `code` tool. Eac
 | `scripts/worktree-audit.sh [-b <ref>] [repo]` | `await pstack.worktree_audit("-b", "origin/main")`. `LAST_CHAT` is the last Caudra session that worked in the worktree. |
 | `scripts/watch-pr/watch-pr <args>` | `await pstack.watch_pr("--pr", "123", "--status-only")`, same flags. A polling run streams its lines to the call's row and ends at the run's `timeoutSec`, at most 3600: raise `timeoutSec` for drive mode, or arm the `pstack-watch-pr` automation for a long wait. |
 | `orch <command> <args>` | `await pstack.orch("--store", store, "unit", "add", ...)`. Every call passes `--store`, `init` included. |
-| `node .../statechart.mjs <command> <args>` | `await pstack.statechart("from-spec", "Pay.tla", ...)`, same commands and flags, plus `compare` for `compare-charts.mjs`. It checks with tla-checker, so TLC, Java, and `TLA2TOOLS` go. A mapping is Rhai, `SPEC.map.rhai`, with snake_case names (`reader_actions`); `--png` is gone, and a chart is shown in a ```` ```mermaid ```` block. `from-spec` and `from-chart` write, so plan mode refuses them. |
+| `node .../statechart.mjs <command> <args>` | `await pstack.statechart("from-spec", "Pay.tla", ...)`, same commands and flags, plus `compare` for `compare-charts.mjs`. It checks with tla-checker, so TLC, Java, and `TLA2TOOLS` go. The mapping stays upstream's `SPEC.map.mjs`, run in a sandbox that refuses `import`; `--png` is gone, and a chart is shown in a ```` ```mermaid ```` block. `from-spec` and `from-chart` write, so plan mode refuses them. |
 | installing bun, node, Java, TLC, or a script's dependencies | drop the step |
 
 ## Paths and state

@@ -124,7 +124,7 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             returns: Type::Dict,
             replay_safe: false,
             read_first: false,
-            page: "`statechart/scripts/statechart.mjs`: `pstack.statechart(\"from-spec\", \"Pay.tla\")` checks a TLA+ spec with tla-checker and writes Mermaid charts of what the user sees, labelled by the Rhai mapping `Pay.map.rhai`, into `Pay-statechart/`; `from-chart` writes a spec from an agreed chart, and `compare` compares two charts. `pstack.statechart(\"--help\")` lists every flag.",
+            page: "`statechart/scripts/statechart.mjs`: `pstack.statechart(\"from-spec\", \"Pay.tla\")` checks a TLA+ spec with tla-checker and writes Mermaid charts of what the user sees, labelled by the JavaScript mapping `Pay.map.mjs`, into `Pay-statechart/`; `from-chart` writes a spec from an agreed chart, and `compare` compares two charts. `pstack.statechart(\"--help\")` lists every flag.",
         },
     ],
 };
