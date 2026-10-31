@@ -382,8 +382,7 @@ fn collect_tool_info(
 
 fn load_builtin_registry() -> Arc<ToolRegistry> {
     let registry = Arc::new(ToolRegistry::new());
-    let workcell =
-        caudra_workcell::WorkcellHost::new(repository_path(""), None).expect("Workcell host");
+    let workcell = caudra_workcell::WorkcellHost::new(repository_path("")).expect("Workcell host");
     workcell.register(&registry).expect("Workcell tools");
     caudra_agent::tools::native::register(&registry, FeatureFlags::all())
         .expect("native Caudra tools");

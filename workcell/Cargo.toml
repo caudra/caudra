@@ -33,7 +33,7 @@ workcell-host-contract.workspace = true
 workcell-workspace-scm.workspace = true
 workcell-workspace-snapshot.workspace = true
 workcell-environment = { workspace = true, features = ["mcp"] }
-workcell-mcp-code = { workspace = true, features = ["bundled-worker", "mcp"] }
+workcell-mcp-code = { workspace = true, features = ["mcp"] }
 workcell-mcp-source-code-graph = { workspace = true, features = ["git", "mcp"] }
 workcell-mcp-files = { workspace = true, features = ["index", "mcp"] }
 workcell-mcp-shell = { workspace = true, features = ["mcp"] }
@@ -45,7 +45,6 @@ reqwest.workspace = true
 tempfile.workspace = true
 test-case.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-workcell-mcp-code = { workspace = true, features = ["mcp"] }
 
 [lints]
 workspace = true

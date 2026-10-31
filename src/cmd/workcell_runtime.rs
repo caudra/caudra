@@ -359,7 +359,7 @@ impl WorkcellRuntime {
         registry: &ToolRegistry,
         features: FeatureFlags,
     ) -> Result<Self, WorkcellRuntimeError> {
-        let host = WorkcellHost::new(client_cwd, None).map_err(WorkcellRuntimeError::Embedded)?;
+        let host = WorkcellHost::new(client_cwd).map_err(WorkcellRuntimeError::Embedded)?;
         host.register(registry)
             .map_err(WorkcellRuntimeError::Registry)?;
         caudra_agent::tools::native::register(registry, features)

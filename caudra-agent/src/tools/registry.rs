@@ -51,7 +51,7 @@ const INVALID_INPUT_CODES: &[&str] = &[
     "source_code_invalid",
     "shell_preparation_failed",
     "web_preparation_failed",
-    "python_preparation_failed",
+    "code_preparation_failed",
 ];
 const EXAMPLES_HEADER: &str = "Examples:";
 const EXAMPLE_CODE_KEY: &str = "code";

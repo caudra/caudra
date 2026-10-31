@@ -928,7 +928,7 @@ mod tests {
             builder.permissions(Permissions::from_mode(PRIVATE_DIRECTORY_MODE));
             let root = builder.tempdir().unwrap();
             let project = root.path().canonicalize().unwrap();
-            let host = WorkcellHost::new(&project, None).unwrap();
+            let host = WorkcellHost::new(&project).unwrap();
             let registry = Arc::new(ToolRegistry::new());
             host.register(&registry).unwrap();
             let context = Arc::new(

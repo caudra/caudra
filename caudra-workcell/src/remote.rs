@@ -6924,7 +6924,7 @@ mod tests {
     #[test]
     fn embedded_and_remote_shell_descriptions_are_delivery_neutral() {
         let root = tempfile::tempdir().unwrap();
-        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let host = WorkcellHost::new(root.path()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint =
             WorkcellEndpoint::parse(&format!("http://{}/mcp", listener.local_addr().unwrap()))
@@ -6977,7 +6977,7 @@ mod tests {
         expected: Option<Duration>,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let host = WorkcellHost::new(root.path()).unwrap();
         let registry = ToolRegistry::new();
         host.register(&registry).unwrap();
         let local = registry.get(name).unwrap().tool.parse(&input);

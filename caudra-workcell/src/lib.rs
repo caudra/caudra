@@ -98,7 +98,8 @@ use smol::Timer;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 use url::Url;
-use workcell::code::{CodeConfiguration, CodeInput, CodePools, WorkerSource};
+use workcell::ExecutionEnvironment;
+use workcell::code::CodeInput;
 use workcell::environment::{
     ExecutionEnvironmentError, ExecutionEnvironmentResult, ToolGroupDisclosure,
 };
@@ -129,7 +130,6 @@ use workcell::web::{
     WebToolDependencies, WebToolGroup, WebfetchError, WebfetchInput, WebfetchOutput,
     WebsearchExecutionConfiguration, WebsearchInput, WebsearchOutput,
 };
-use workcell::{CodeToolGroup, ExecutionEnvironment};
 use workcell::{OwnedToolSpec, ToolSpec};
 
 pub const OWNER: &str = "workcell";
@@ -165,9 +165,6 @@ const NO_MATCH: &str = "no match";
 const NOTHING_SHOWN: &str = "none";
 const ANNOTATION_SEPARATOR: &str = " \u{b7} ";
 const REFS_DECLINED: &str = "same-name calls declined";
-const CODE_WORKER_WARNING: &str = "The code tool is unavailable";
-const CODE_WORKER_INIT_FAILED: &str = "code worker initialization failed";
-const CODE_WORKER_NO_CACHE: &str = "no cache directory for the code worker";
 const SHELL_CANCELLED: &str = "Shell execution cancelled";
 const MILLIS_PER_SEC: u64 = 1000;
 /// Shorter runs say nothing a model could plan around, so they leave the
@@ -315,7 +312,6 @@ struct HostInner {
     /// The `websearch` spec of the configuration revision it was built for.
     websearch_spec: Mutex<Option<(u64, ToolSpec)>>,
     websearch_fingerprint: Mutex<Option<[u8; 32]>>,
-    code: Option<Arc<CodeToolGroup>>,
 }
 
 impl HostInner {
@@ -434,31 +430,13 @@ impl HostInner {
     }
 }
 
-impl Drop for HostInner {
-    fn drop(&mut self) {
-        if let Some(code) = &self.code {
-            self.runtime.block_on(code.shutdown());
-        }
-    }
-}
-
 pub struct WorkcellHost {
     inner: Arc<HostInner>,
     warnings: Vec<String>,
 }
 
 impl WorkcellHost {
-    pub fn new(
-        project_cwd: impl AsRef<Path>,
-        worker_path: Option<&Path>,
-    ) -> Result<Self, HostError> {
-        Self::with_worker_source(project_cwd, worker_path.map(WorkerSource::Path))
-    }
-
-    fn with_worker_source(
-        project_cwd: impl AsRef<Path>,
-        worker_source: Option<WorkerSource<'_>>,
-    ) -> Result<Self, HostError> {
+    pub fn new(project_cwd: impl AsRef<Path>) -> Result<Self, HostError> {
         let runtime = Builder::new_multi_thread()
             .enable_all()
             .thread_name("caudra-workcell")
@@ -466,39 +444,17 @@ impl WorkcellHost {
             .map_err(HostError::Runtime)?;
         let project_cwd = std::fs::canonicalize(project_cwd.as_ref())
             .unwrap_or_else(|_| project_cwd.as_ref().to_path_buf());
-        let (files, shell, source_code, environment, code_result) = runtime.block_on(async {
+        let (files, shell, source_code, environment) = runtime.block_on(async {
             let files = FileToolGroup::new_unconfined(&project_cwd, ALLOW_WRITE, None).await;
             let shell = shell_group(&project_cwd).await;
             let source_code = source_code_graph_group(&project_cwd).await;
             let environment = ExecutionEnvironment::new(Some(&project_cwd)).await;
-            let code = if let Some(worker) = worker_source {
-                Some(
-                    CodeToolGroup::new(CodeConfiguration {
-                        worker,
-                        type_check: true,
-                        pools: CodePools::HostedOnly,
-                    })
-                    .await,
-                )
-            } else {
-                None
-            };
-            (files, shell, source_code, environment, code)
+            (files, shell, source_code, environment)
         });
         let files = files.map_err(|error| HostError::Files(error.to_string()))?;
         let shell = shell.map_err(HostError::Shell)?;
         let source_code = source_code.map_err(HostError::Files)?;
         let mut warnings = Vec::new();
-        let code = match code_result {
-            Some(Ok(code)) => Some(Arc::new(code)),
-            Some(Err(error)) => {
-                warnings.push(format!(
-                    "{CODE_WORKER_WARNING}: {CODE_WORKER_INIT_FAILED}: {error}"
-                ));
-                None
-            }
-            None => None,
-        };
         let proxy = ambient_proxy().unwrap_or_else(|error| {
             warnings.push(format!(
                 "Workcell web tools are dialling directly: the proxy environment is unusable ({error})"
@@ -525,35 +481,9 @@ impl WorkcellHost {
                 ),
                 websearch_spec: Mutex::new(None),
                 websearch_fingerprint: Mutex::new(None),
-                code,
             }),
             warnings,
         })
-    }
-
-    pub fn new_production(
-        project_cwd: impl AsRef<Path>,
-        configured_worker: Option<&Path>,
-    ) -> Result<Self, HostError> {
-        if let Some(worker) = configured_worker {
-            return Self::new(project_cwd, Some(worker));
-        }
-        match caudra_storage::paths::cache_dir() {
-            Ok(cache_root) => Self::with_worker_source(
-                project_cwd,
-                Some(WorkerSource::Bundled {
-                    cache_root: &cache_root,
-                }),
-            ),
-            Err(error) => {
-                let mut host = Self::new(project_cwd, None)?;
-                host.warnings.clear();
-                host.warnings.push(format!(
-                    "{CODE_WORKER_WARNING}: {CODE_WORKER_NO_CACHE}: {error}"
-                ));
-                Ok(host)
-            }
-        }
     }
 
     pub fn warnings(&self) -> &[String] {
@@ -1991,8 +1921,7 @@ fn bounded_remote_display(value: &str) -> String {
 }
 
 /// The host files a remote write names, spelled as the agent spelled them.
-/// Shell and python name none, as locally: what they touch is unknown until
-/// they run.
+/// Shell names none, as locally: what it touches is unknown until it runs.
 fn remote_write_paths(input: &Input) -> Vec<&str> {
     match input {
         Input::FileWrite(input) => vec![input.file_path.as_str()],
@@ -3332,7 +3261,8 @@ impl WorkcellInvocation {
                     files: true,
                     web: true,
                     shell: true,
-                    code: self.host.code.is_some(),
+                    // Caudra serves `code` itself, with its own runner, whatever this host holds.
+                    code: true,
                     source_code: true,
                 };
                 match self
@@ -6017,7 +5947,7 @@ mod tests {
     }
 
     fn host_and_registry(root: &Path) -> (WorkcellHost, Arc<ToolRegistry>) {
-        let host = WorkcellHost::new(root, None).expect("Workcell host");
+        let host = WorkcellHost::new(root).expect("Workcell host");
         let registry = Arc::new(ToolRegistry::new());
         host.register(&registry).expect("Workcell registration");
         (host, registry)
@@ -6235,14 +6165,11 @@ mod tests {
     }
 
     #[test]
-    fn default_public_constructors_start_embedded_workcell() {
+    fn the_public_constructor_starts_embedded_workcell() {
         let root = TempDir::new().expect("tempdir");
-        let development = WorkcellHost::new(root.path(), None).expect("development Workcell host");
-        let production =
-            WorkcellHost::new_production(root.path(), None).expect("production Workcell host");
+        let host = WorkcellHost::new(root.path()).expect("Workcell host");
 
-        assert_embedded_file_read(&development);
-        assert_embedded_file_read(&production);
+        assert_embedded_file_read(&host);
     }
 
     /// A future mtime stands in for another process touching the file, without
@@ -8776,7 +8703,7 @@ mod tests {
     #[test]
     fn catalog_preserves_canonical_order_contracts_and_effects() {
         let root = TempDir::new().expect("tempdir");
-        let host = WorkcellHost::new(root.path(), None).expect("Workcell host");
+        let host = WorkcellHost::new(root.path()).expect("Workcell host");
         let registry = ToolRegistry::new();
         host.register(&registry).expect("Workcell registration");
         let expected = [
@@ -8842,7 +8769,7 @@ mod tests {
     #[test]
     fn catalog_input_schema_contracts_are_stable() {
         let root = TempDir::new().expect("tempdir");
-        let host = WorkcellHost::new(root.path(), None).expect("Workcell host");
+        let host = WorkcellHost::new(root.path()).expect("Workcell host");
         let registry = ToolRegistry::new();
         host.register(&registry).expect("Workcell registration");
 
@@ -8856,7 +8783,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_without_a_worker_registers_every_tool_quietly() {
+    fn a_host_registers_every_tool_quietly() {
         let root = TempDir::new().expect("tempdir");
         let (host, registry) = host_and_registry(root.path());
 
@@ -8957,7 +8884,7 @@ mod tests {
     #[test]
     fn registering_workcell_twice_does_not_duplicate_index() {
         let root = TempDir::new().expect("tempdir");
-        let host = WorkcellHost::new(root.path(), None).unwrap();
+        let host = WorkcellHost::new(root.path()).unwrap();
         let registry = Arc::new(ToolRegistry::new());
         host.register(&registry).unwrap();
         let count = registry.iter().len();
@@ -9874,27 +9801,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn production_warns_that_code_is_unavailable_when_an_override_is_invalid() {
-        let root = TempDir::new().expect("tempdir");
-        let missing = root.path().join("missing-worker");
-        let host =
-            WorkcellHost::new_production(root.path(), Some(&missing)).expect("Workcell host");
-        let registry = Arc::new(ToolRegistry::new());
-        host.register(&registry).expect("Workcell registration");
-
-        assert_eq!(registry.iter().len(), NATIVE_TOOL_NAMES.len());
-        assert!(registry.get(UNREGISTERED_REMOTE_TOOL).is_none());
-        let failed = format!("{CODE_WORKER_WARNING}: {CODE_WORKER_INIT_FAILED}: ");
-        assert!(
-            host.warnings()
-                .iter()
-                .any(|warning| warning.starts_with(&failed)),
-            "{:?}",
-            host.warnings()
-        );
-    }
-
     /// A write asks for write access and names the file it would change, so
     /// the permission layer can prompt before anything is touched.
     #[test]
@@ -9982,8 +9888,7 @@ mod tests {
 
     /// A remote write is prepared against the file as the host sees it, so its
     /// keys name that file from the workspace root however a relative call
-    /// spells it. Shell, python and reads name nothing, exactly as they do
-    /// locally.
+    /// spells it. Shell and reads name nothing, exactly as they do locally.
     #[test_case(ToolKind::FileWrite, json!({"filePath": "src/lib.rs", "content": ""}), &[REMOTE_TARGET] ; "relative_write")]
     #[test_case(ToolKind::FileEdit, json!({"filePath": "./src/../src/lib.rs", "oldString": "a", "newString": "b"}), &[REMOTE_TARGET] ; "folded_edit")]
     #[test_case(ToolKind::FileEdit, json!({"filePath": REMOTE_ABSOLUTE, "oldString": "a", "newString": "b"}), &[REMOTE_ABSOLUTE] ; "absolute_edit_keeps_its_spelling")]

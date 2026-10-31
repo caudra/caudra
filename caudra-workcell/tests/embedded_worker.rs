@@ -26,9 +26,9 @@ const SNIPPET: &str = "return await srv.echo({text: 'hi'});";
 /// Plain computation runs through the `code` tool on the embedded JavaScript runtime, and
 /// Workcell's own isolated `code` is not registered in its place.
 #[cfg_attr(test, test)]
-pub fn production_host_computes_through_the_code_tool_with_the_embedded_worker() {
+pub fn production_host_computes_through_the_code_tool_with_the_embedded_runtime() {
     let root = TempDir::new().expect("tempdir");
-    let host = WorkcellHost::new(root.path(), None).expect("Workcell host");
+    let host = WorkcellHost::new(root.path()).expect("Workcell host");
     assert!(host.warnings().is_empty(), "{:?}", host.warnings());
     let registry = ToolRegistry::new();
     host.register(&registry).expect("Workcell registration");
@@ -75,7 +75,7 @@ impl ScriptHost for Echo {
 
 /// A snippet's host call reaches the host and its answer settles the awaited promise.
 #[cfg_attr(test, test)]
-pub fn production_host_runs_mcp_snippets_with_the_embedded_worker() {
+pub fn production_host_runs_mcp_snippets_with_the_embedded_runtime() {
     let repl = ReplSlot::shared(false);
     let outcome = smol::block_on(async {
         JsRunner::default()

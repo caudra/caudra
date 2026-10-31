@@ -2190,7 +2190,7 @@ async fn canonical_registry_regressions(client: &RemoteWorkcellClient, root: &Pa
         done.output.as_text()
     );
     eprintln!(
-        "PASS actual registry Python, read/write/unknown plan shell, large progress, stale edit asks for a re-read and leaves no record, definitive network denial"
+        "PASS actual registry code, read/write/unknown plan shell, large progress, stale edit asks for a re-read and leaves no record, definitive network denial"
     );
     let trace = PathBuf::from(env::var_os("WORKCELL_TEST_RPC_TRACE").unwrap());
     fs::write(&trace, "").unwrap();
@@ -3717,8 +3717,8 @@ fn authenticated_local() {
         drop(session);
         tool(&client, cursor, "file_index", json!({"path":"."})).await;
         tool(&client, cursor, "execution_environment", json!({})).await;
-        let python = tool(&client, cursor, "code", json!({"code":"1 + 1"})).await;
-        assert!(python.model_output.contains('2'));
+        let computed = tool(&client, cursor, "code", json!({"code":"return 1 + 1;"})).await;
+        assert!(computed.model_output.contains('2'));
         for nested in [false, true] {
             let resolved;
             let current = if nested {

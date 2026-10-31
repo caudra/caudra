@@ -14,10 +14,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::{
-    fmt::Write as _,
-    path::{Path, PathBuf},
-};
+use std::{fmt::Write as _, path::Path};
 use tempfile::TempDir;
 use test_case::test_case;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -40,7 +37,7 @@ use workcell_mcp::{
     server::{ServerBehavior, ToolConfiguration, WorkcellServer},
     transports::http::{HttpAuthentication, HttpConfiguration, HttpServer, ShutdownOutcome},
 };
-use workcell_mcp_code::{CodeConfiguration, CodePools, WorkerSource};
+use workcell_mcp_code::CodeConfiguration;
 use workcell_mcp_shell::ShellPermissionPolicy;
 use workcell_mcp_web::{ProxyConfiguration, WebsearchExecutionConfiguration};
 
@@ -107,17 +104,10 @@ async fn fixture_server_with_options(
             shell_output_filter,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
@@ -899,17 +889,10 @@ async fn authenticated_change_records_round_trip_every_method_and_use_the_common
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: Some(change_root.path()),
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
@@ -1216,17 +1199,10 @@ async fn authenticated_remote_mutation_is_prepared_once_replayed_and_released() 
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
@@ -1443,17 +1419,10 @@ async fn authenticated_scm_is_negotiated_structured_and_uses_the_common_ledger()
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
@@ -1656,17 +1625,10 @@ async fn authenticated_workspace_operations_bind_cursors_mutations_and_direct_ex
             shell_output_filter: false,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
@@ -2163,17 +2125,10 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
@@ -3098,41 +3053,10 @@ where
     serde_json::from_str(&line).expect("JSON-RPC response")
 }
 
-/// Locates the `monty` worker the way the server does, plus the in-repo build location so a
-/// developer who ran `make code-worker` needs no extra configuration.
-#[cfg(unix)]
-fn code_worker() -> Option<PathBuf> {
-    if let Some(configured) = std::env::var_os("WORKCELL_MCP_CODE_WORKER") {
-        return Some(configured.into());
-    }
-    let installed = option_env!("WORKCELL_BUNDLED_MONTY_WORKER")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../target/code-worker/bin")
-                .join(workcell_mcp_code::WORKER_FILE_NAME)
-        });
-    assert!(
-        installed.is_file()
-            || (std::env::var_os("WORKCELL_REQUIRE_CODE_WORKER").is_none()
-                && option_env!("WORKCELL_BUNDLED_MONTY_WORKER").is_none()),
-        "required monty worker is missing; run make code-worker"
-    );
-    installed.is_file().then_some(installed)
-}
-
 /// Exercises the full catalog, including the code group, over a real stdio session.
-///
-/// Local runs may skip without a worker; CI requires it with WORKCELL_REQUIRE_CODE_WORKER.
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_serves_the_full_catalog_including_code() {
-    let Some(worker) = code_worker() else {
-        eprintln!(
-            "skipping: no `monty` worker found. Run `make code-worker` or set WORKCELL_MCP_CODE_WORKER."
-        );
-        return;
-    };
     let root = tempfile::tempdir().expect("temporary root");
     let server = WorkcellServer::configured(
         Some(root.path()),
@@ -3157,19 +3081,14 @@ async fn stdio_serves_the_full_catalog_including_code() {
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Path(&worker),
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: None,
-            snapshot_exclusions: &[],
         },
     )
     .await
-    .expect("server with a code worker");
+    .expect("server with the code group");
 
     let (server_transport, client_transport) = tokio::io::duplex(64 * 1024);
     let server_task = tokio::spawn(async move {
@@ -3219,7 +3138,7 @@ async fn stdio_serves_the_full_catalog_including_code() {
         &mcp_request(
             3,
             "tools/call",
-            json!({"name": "code", "arguments": {"code": "sum([1, 2, 3, 4])"}}),
+            json!({"name": "code", "arguments": {"code": "return [1, 2, 3, 4].reduce((a, b) => a + b, 0);"}}),
         ),
     )
     .await;
@@ -3265,17 +3184,10 @@ async fn write_authority_decides_whether_mutation_tools_exist_at_all() {
                 shell_output_filter: true,
                 shell_environment: None,
                 honor_gitignore: true,
-                code: CodeConfiguration {
-                    worker: WorkerSource::Discover {
-                        bundled_cache_root: None,
-                    },
-                    type_check: true,
-                    pools: CodePools::All,
-                },
+                code: CodeConfiguration { type_check: true },
                 max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
                 snapshot_root: None,
                 transfer_root: None,
-                snapshot_exclusions: &[],
             },
         )
         .await
@@ -3363,17 +3275,10 @@ async fn transfer_server(root: &Path, private: Option<&Path>, allow_write: bool)
             shell_output_filter: true,
             shell_environment: None,
             honor_gitignore: true,
-            code: CodeConfiguration {
-                worker: WorkerSource::Discover {
-                    bundled_cache_root: None,
-                },
-                type_check: true,
-                pools: CodePools::All,
-            },
+            code: CodeConfiguration { type_check: true },
             max_transfer_bytes: workcell_mcp::cli::DEFAULT_MAX_TRANSFER_BYTES,
             snapshot_root: None,
             transfer_root: private,
-            snapshot_exclusions: &[],
         },
     )
     .await

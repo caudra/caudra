@@ -391,7 +391,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
 
     let registry = Arc::new(ToolRegistry::new());
     native::register(&registry, FeatureFlags::default()).expect("native tools");
-    let host = WorkcellHost::new(project.path(), None).expect("Workcell host");
+    let host = WorkcellHost::new(project.path()).expect("Workcell host");
     host.register(&registry).expect("Workcell tools");
     let model = Arc::new(ScriptedModel {
         turns: Mutex::new(VecDeque::from([

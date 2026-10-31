@@ -1199,7 +1199,7 @@ mod tests {
     }
 
     fn local_websearch(root: &TempDir) -> (WorkcellHost, Arc<Mutex<Option<String>>>) {
-        let host = WorkcellHost::new(root.path(), None).expect("workcell host");
+        let host = WorkcellHost::new(root.path()).expect("workcell host");
         (host, Arc::new(Mutex::new(None)))
     }
 

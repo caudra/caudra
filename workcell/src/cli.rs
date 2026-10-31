@@ -12,7 +12,6 @@ use crate::remote_host::RemoteHostConfiguration;
 use crate::shell_environment::{CEILING_ENV, parse_ceiling};
 
 pub const DEFAULT_PORT: u16 = 3001;
-const CODE_WORKER_CACHE_ENV: &str = "WORKCELL_MCP_CODE_WORKER_CACHE";
 
 /// Transfer bounds are independent of `FilesystemLimits::max_write_bytes`. That limit keeps a tool
 /// result inside the model's context budget; this one bounds a side channel the model never reads,
@@ -137,15 +136,7 @@ pub struct RawOptions {
     #[arg(long)]
     pub no_gitignore: bool,
 
-    /// Path to the `monty` worker binary used by the code tool group.
-    #[arg(long)]
-    pub code_worker: Option<PathBuf>,
-
-    /// Cache directory for an embedded `monty` worker.
-    #[arg(long)]
-    pub code_worker_cache: Option<PathBuf>,
-
-    /// Skip type checking code snippets before executing them.
+    /// Run code snippets as plain JavaScript, without type checking them as TypeScript first.
     #[arg(long)]
     pub no_code_type_check: bool,
 
@@ -230,8 +221,6 @@ pub struct CliOptions {
     /// `None` leaves forwarding off.
     pub shell_environment_ceiling: Option<Vec<EnvPattern>>,
     pub honor_gitignore: bool,
-    pub code_worker: Option<PathBuf>,
-    pub code_worker_cache: Option<PathBuf>,
     pub code_type_check: bool,
     pub env_file: Option<PathBuf>,
     pub transport: Transport,
@@ -271,14 +260,6 @@ impl fmt::Debug for CliOptions {
             .field("shell_output_filter", &self.shell_output_filter)
             .field("shell_environment_ceiling", &self.shell_environment_ceiling)
             .field("honor_gitignore", &self.honor_gitignore)
-            .field(
-                "code_worker",
-                &self.code_worker.as_ref().map(|_| "[CONFIGURED]"),
-            )
-            .field(
-                "code_worker_cache",
-                &self.code_worker_cache.as_ref().map(|_| "[CONFIGURED]"),
-            )
             .field("code_type_check", &self.code_type_check)
             .field("env_file", &self.env_file.as_ref().map(|_| "[CONFIGURED]"))
             .field("transport", &self.transport)
@@ -359,7 +340,7 @@ impl fmt::Display for CliError {
                 "--shell-policy, --yolo, --no-shell-output-filter, and --shell-env-ceiling require the shell tool group"
             }
             Self::CodeOptionRequiresCode => {
-                "--code-worker, --code-worker-cache, and --no-code-type-check require the code tool group"
+                "--no-code-type-check requires the code tool group"
             }
             Self::HttpOptionRequiresHttp => "HTTP options require --transport http",
             Self::InvalidAllowedHost => {
@@ -409,9 +390,6 @@ impl RawOptions {
             || self.yolo
             || self.no_shell_output_filter
             || self.shell_env_ceiling.is_some();
-        let explicit_code_options = self.code_worker.is_some()
-            || self.code_worker_cache.is_some()
-            || self.no_code_type_check;
         let max_transfer_bytes_env =
             match environment_value(environment, "WORKCELL_MCP_MAX_TRANSFER_BYTES")? {
                 Some(value) => Some(
@@ -558,14 +536,8 @@ impl RawOptions {
                 Some(_) => return Err(CliError::InvalidEnvironment),
             }
         };
-        let code_worker =
-            self.code_worker
-                .or(environment_value(environment, "WORKCELL_MCP_CODE_WORKER")?.map(PathBuf::from));
-        let code_worker_cache =
-            self.code_worker_cache
-                .or(environment_value(environment, CODE_WORKER_CACHE_ENV)?.map(PathBuf::from));
-        // Type checking is on by default: it turns an unsupported API into a diagnostic issued
-        // before the snippet runs, which is the difference between one wasted turn and several.
+        // Type checking is on by default: it turns a mistake into a diagnostic issued before the
+        // snippet runs, which is the difference between one wasted turn and several.
         let code_type_check = if self.no_code_type_check {
             false
         } else {
@@ -678,12 +650,7 @@ impl RawOptions {
         {
             return Err(CliError::ShellOptionRequiresShell);
         }
-        if !groups.contains(&ToolGroup::Code)
-            && (explicit_code_options
-                || code_worker.is_some()
-                || code_worker_cache.is_some()
-                || !code_type_check)
-        {
+        if !groups.contains(&ToolGroup::Code) && !code_type_check {
             return Err(CliError::CodeOptionRequiresCode);
         }
         if transport == Transport::Stdio && (explicit_http_options || http_token_file.is_some()) {
@@ -716,8 +683,6 @@ impl RawOptions {
             shell_output_filter,
             shell_environment_ceiling,
             honor_gitignore,
-            code_worker,
-            code_worker_cache: code_worker_cache.or_else(default_code_worker_cache),
             code_type_check,
             env_file: self.env_file,
             transport,
@@ -809,22 +774,6 @@ where
         }
     }
     Ok(None)
-}
-
-fn default_code_worker_cache() -> Option<PathBuf> {
-    #[cfg(windows)]
-    if let Some(path) = environment_path("LOCALAPPDATA") {
-        return Some(PathBuf::from(path).join("workcell-mcp"));
-    }
-    #[cfg(not(windows))]
-    if let Some(path) = environment_path("XDG_CACHE_HOME") {
-        return Some(PathBuf::from(path).join("workcell-mcp"));
-    }
-    environment_path("HOME").map(|path| PathBuf::from(path).join(".cache/workcell-mcp"))
-}
-
-fn environment_path(name: &str) -> Option<std::ffi::OsString> {
-    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
 fn environment_value(
@@ -1465,14 +1414,13 @@ mod tests {
     }
 
     #[test]
-    fn code_worker_cache_requires_python_and_is_redacted() {
+    fn turning_off_code_type_checking_requires_the_code_group() {
         let environment = StartupEnvironment::load(None).unwrap();
         let without_code = RawOptions::try_parse_from([
             "workcell-mcp",
             "--tool-group",
             "web",
-            "--code-worker-cache",
-            "/private/cache",
+            "--no-code-type-check",
         ])
         .unwrap();
         assert_eq!(
@@ -1484,25 +1432,19 @@ mod tests {
             "workcell-mcp",
             "--tool-group",
             "code",
-            "--code-worker-cache",
-            "/private/cache",
+            "--no-code-type-check",
         ])
         .unwrap()
         .resolve(&environment)
         .unwrap();
-        assert_eq!(
-            with_code.code_worker_cache,
-            Some(PathBuf::from("/private/cache"))
-        );
-        assert!(!format!("{with_code:?}").contains("/private/cache"));
+        assert!(!with_code.code_type_check);
     }
 
     #[test]
-    fn code_worker_cache_environment_requires_python() {
+    fn turning_off_code_type_checking_from_the_environment_requires_the_code_group() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("server.env");
-        std::fs::write(&path, "WORKCELL_MCP_CODE_WORKER_CACHE=/private/cache\n")
-            .expect("write environment");
+        std::fs::write(&path, "WORKCELL_MCP_CODE_TYPE_CHECK=false\n").expect("write environment");
         let environment = StartupEnvironment::load(Some(&path)).expect("load environment");
         let raw = RawOptions::try_parse_from(["workcell-mcp", "--tool-group", "web"]).unwrap();
 

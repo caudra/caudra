@@ -1150,7 +1150,7 @@ mod tests {
     }
 
     fn bound(workspace: &Path, state: &StateDir) -> Arc<dyn WorkspaceChangeService> {
-        WorkcellHost::new(workspace, None)
+        WorkcellHost::new(workspace)
             .unwrap()
             .change_service(workspace, state)
     }
@@ -1163,7 +1163,7 @@ mod tests {
         state: &Path,
         attempt: impl Fn() -> Boxed<Option<OpenFailure>> + Send + Sync + 'static,
     ) -> LocalChanges {
-        let host = Arc::clone(&WorkcellHost::new(workspace, None).unwrap().inner);
+        let host = Arc::clone(&WorkcellHost::new(workspace).unwrap().inner);
         let (opener_host, cwd, state) =
             (Arc::clone(&host), workspace.to_path_buf(), state_dir(state));
         let opener = move || {
@@ -1903,7 +1903,7 @@ mod tests {
         smol::block_on(async {
             let (base, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
             let cwd = base.path().join(SESSION_DIR);
-            let changes = WorkcellHost::new(base.path(), None)
+            let changes = WorkcellHost::new(base.path())
                 .unwrap()
                 .change_service(&cwd, &state_dir(state.path()));
             let request = request(RecordScope::Workspace, WORKSPACE_CALL);
