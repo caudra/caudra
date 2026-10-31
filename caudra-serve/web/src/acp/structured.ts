@@ -206,3 +206,12 @@ export type CardHints = z.infer<typeof cardHintsSchema>
 export type ToolPreview = z.infer<typeof toolPreviewSchema>
 export type DeferredOutput = z.infer<typeof deferredOutputSchema>
 export type StructuredEvent = z.infer<typeof structuredEventSchema>
+export type StructuredNotification = z.infer<typeof structuredEventNotificationSchema>
+export type StructuredTool = z.infer<typeof structuredToolSchema>
+export type OutputPage = z.infer<typeof outputPageSchema>
+const structuredMetaSchema = z.object({ caudra: structuredToolSchema })
+
+export function structuredTool(meta: unknown): StructuredTool | undefined {
+  const envelope = structuredMetaSchema.safeParse(meta)
+  return envelope.success ? envelope.data.caudra : undefined
+}

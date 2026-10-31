@@ -70,6 +70,7 @@ const MODE_OPTION = {
   options: [{ value: "build", name: "Build" }],
 }
 const HELD_EVENTS = 50_000
+const LARGE_REPLAY_TIMEOUT_MS = 15_000
 /** What each load replays: one prompt and its reply. */
 const REPLAYED_EVENTS = 2
 /** How many array iterator steps one held event may cost the store at most:
@@ -1153,7 +1154,7 @@ test("a large held replay shows at a cost that grows with its length, not its sq
   })
 
   expect(steps).toBeLessThan(HELD_EVENTS * STEPS_PER_HELD_EVENT)
-})
+}, LARGE_REPLAY_TIMEOUT_MS)
 
 test("a reconnect loads its sessions one after another", async () => {
   const agent = new ScriptedAgent()

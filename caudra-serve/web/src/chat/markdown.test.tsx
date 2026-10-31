@@ -94,7 +94,8 @@ describe("Markdown from the agent", () => {
 
     expect(markup).toContain("<strong>bold</strong>")
     expect(markup.match(/<li/g)?.length).toBe(2)
-    expect(markup).toMatch(/<pre[^>]*><code[^>]*>const answer = 42\n<\/code><\/pre>/)
+    expect(markup).toContain('data-testid="code-block"')
+    expect(markup).toContain("const answer = 42")
     expect(markup).not.toContain("javascript:")
     expect(markup).toContain("<span>click me</span>")
     expect(markup).toContain('href="https://caudra.ai/docs/" target="_blank" rel="noopener noreferrer"')
@@ -116,8 +117,9 @@ describe("Markdown from the agent", () => {
     expect(markup).not.toContain("data:image")
   })
 
-  test("a prompt shows exactly what the user typed", () => {
-    expect(said("user", REPLY)).toContain("Here is **bold** text.")
+  test("a prompt renders markdown with the same safety rules as a reply", () => {
+    expect(said("user", REPLY)).toContain("Here is <strong>bold</strong> text.")
+    expect(said("user", REPLY)).not.toContain("javascript:")
   })
 
   test("a huge reply is cut to a page before it is parsed", () => {
@@ -160,8 +162,8 @@ describe("Markdown from the agent", () => {
   test("a fragment link the agent wrote renders as text", () => {
     const markup = said("agent", FRAGMENT_LINKS)
 
-    expect(markup).not.toContain("<a")
-    expect(markup).not.toContain("<button")
+    expect(markup).not.toContain("<a ")
+    expect(markup).not.toContain('href="#')
     expect(markup).not.toContain("#code=abc")
     expect(markup).toContain("<span>Verify</span>")
     expect(markup).toContain("<span>the note</span>")
@@ -177,11 +179,11 @@ describe("Markdown from the agent", () => {
     expect(replies(NOTES.map(NOTED)).join("")).not.toContain('href="#')
   })
 
-  test("huge reasoning renders a page of it", () => {
+  test("huge reasoning renders a bounded tail", () => {
     const markup = said("thought", "r".repeat(HUGE_BYTES))
 
     expect(markup.length).toBeLessThan(SHOWN_CHARS + MARKUP_SLACK)
-    expect(markup).toContain("1 more line")
+    expect(markup).toContain("Earlier reasoning hidden")
   })
 })
 

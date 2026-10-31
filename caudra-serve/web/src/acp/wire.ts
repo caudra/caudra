@@ -33,7 +33,7 @@ export const CHILD_WORK_METHODS = [
  * questions as forms. */
 export const CLIENT_CAPABILITIES = {
   elicitation: { form: {} },
-  _meta: { "caudra/childWork": true },
+  _meta: { "caudra/childWork": true, "caudra/structuredOutput": 1 },
 }
 
 export const MODEL_OPTION = "model"

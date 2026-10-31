@@ -8,6 +8,7 @@ import { TICKET_PATH } from "@/acp/wire"
 import { emptySession, NOT_FOLLOWED_TEXT, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } from "@/chat/types"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
+import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
@@ -60,6 +61,8 @@ export interface ChatDeps {
 }
 
 export interface ChatState {
+  outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
+  stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<void>
   chatConnection: ChatConnection
   sessions: Record<string, ChatSession>
   activeSessionId: string | null
@@ -280,6 +283,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     const events: AcpEvents = {
+      structured: (notification) => deliver(notification.sessionId, { type: "structured", notification }),
+      backgroundTask: (report) => deliver(report.sessionId, { type: "background-task", report }),
       models: (modelCatalog) => set({ modelCatalog }),
       update: ({ sessionId, update, _meta }) => {
         if (update.sessionUpdate === "available_commands_update") {
@@ -803,6 +808,14 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     return {
+      outputPage: async (sessionId, toolCallId, handle, offset) => {
+        if (!channel) throw new Error(NOT_CONNECTED)
+        return channel.outputPage(sessionId, toolCallId, handle, offset, STRUCTURED_OUTPUT_PAGE_BYTES)
+      },
+      stopChild: async (sessionId, id, kind) => {
+        if (!channel || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
+        await channel.stopChild(sessionId, id, kind)
+      },
       chatConnection: "idle",
       sessions: {},
       activeSessionId: null,

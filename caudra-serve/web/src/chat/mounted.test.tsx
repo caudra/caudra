@@ -18,6 +18,8 @@ import {
 } from "@/chat/chat-pane"
 import { Markdown, WHOLE_PARSE_MS } from "@/chat/markdown"
 import { MessageList } from "@/chat/message-list"
+import { CardContext } from "@/chat/cards"
+import { DeferredBody } from "@/chat/deferred-output"
 import { emptySession } from "@/chat/reducer"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import { Refused } from "@/lib/api"
@@ -96,6 +98,33 @@ function click(element: Element | null | undefined) {
 function settle() {
   act(() => jest.advanceTimersByTime(WHOLE_PARSE_MS))
 }
+
+describe("deferred structured output", () => {
+  test("loads UTF-8 pages on demand and never displays partial JSON", async () => {
+    const text = JSON.stringify({ Plain: { text: "A complete result with a Unicode character λ." } })
+    const split = text.indexOf("λ") + 1
+    const first = text.slice(0, split)
+    const offset = new TextEncoder().encode(first).length
+    const bytes = new TextEncoder().encode(text).length
+    const outputPage = mock(async (_id: string, handle: string, start: number) => ({ handle, bytes, offset: start, nextOffset: start === 0 ? offset : null, text: start === 0 ? first : text.slice(split) }))
+    const { container } = mount(<CardContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes, handle: "output" }} /></CardContext>)
+    await act(async () => {})
+    expect(outputPage).toHaveBeenCalledTimes(1)
+    expect(container.textContent).not.toContain("A complete result")
+    await act(async () => { click(container.querySelector("button")) })
+    expect(outputPage.mock.calls[1]).toEqual(["call", "output", offset])
+    expect(container.textContent).toContain("A complete result with a Unicode character λ.")
+    expect(container.querySelector('[data-card-kind="Plain"]')).not.toBeNull()
+  })
+
+  test("a changed handle fails visibly instead of appending another call's output", async () => {
+    const outputPage = mock(async () => ({ handle: "other", bytes: 2, offset: 0, nextOffset: null, text: "{}" }))
+    const { container } = mount(<CardContext value={{ outputPage }}><DeferredBody id="call" deferred={{ deferred: true, bytes: 2, handle: "output" }} /></CardContext>)
+    await act(async () => {})
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("The output changed")
+    expect(container.querySelector('[data-card-kind]')).toBeNull()
+  })
+})
 
 beforeEach(() => {
   jest.useFakeTimers()

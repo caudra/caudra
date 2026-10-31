@@ -20,6 +20,11 @@ export const STEER_PROMPT = "Use this steering instruction in the active turn."
 export const STEER_REPLY = "The steering instruction reached the active turn."
 export const QUEUE_PROMPT = "Run the edited composer follow-up."
 export const QUEUE_REPLY = "The edited queue item ran in its own turn."
+export const TIMELINE_PROMPT = "Exercise the structured timeline cards."
+export const CHILD_PROMPT = "Reply with the timeline child result."
+export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
+export const LONG_PROMPT = "Replay the long timeline fixture."
+export const LONG_REPLY = "Long timeline stream finished."
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -31,6 +36,18 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
+  { prompt: TIMELINE_PROMPT, turns: [
+    { thinking: "I will write a fixture, patch it, read it, search it, and check the result.", tool: { name: "file_write", arguments: { filePath: "timeline.ts", content: "export const answer = 41\n" } } },
+    { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },
+    { tool: { name: "file_read", arguments: { filePath: "timeline.ts" } } },
+    { tool: { name: "file_grep", arguments: { pattern: "answer", include: "timeline.ts" } } },
+    { tool: { name: "shell", arguments: { command: "printf 'timeline shell output\\n'; printf 'timeline diagnostic\\n' >&2" } } },
+    { tool: { name: "todo_write", arguments: { todos: [{ content: "Verify the structured timeline", status: "completed", priority: "high" }] } } },
+    { tool: { name: "task", arguments: { description: "Check timeline child", prompt: CHILD_PROMPT, background: false, model: "scripted/scripted" } } },
+    { text: TIMELINE_REPLY },
+  ] },
+  { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
+  { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
 ]
 
 interface Message { role: string; content?: string | { text?: string; type?: string; image_url?: { url: string } }[]; tool_calls?: unknown[] }

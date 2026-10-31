@@ -1,13 +1,14 @@
 import type { PlanEntryStatus } from "@agentclientprotocol/sdk"
 import { SquareTerminalIcon } from "lucide-react"
-import { useState, type FormEvent, type ReactNode } from "react"
+import { useMemo, useState, type FormEvent, type ReactNode } from "react"
 
 import { Composer } from "@/composer/composer"
 import { AskCard } from "@/chat/ask-card"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
-import type { ChatSession, Subagent } from "@/chat/types"
+import { CardContext } from "@/chat/cards"
+import type { ChatSession, Subagent, ToolItem } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -166,6 +167,19 @@ export function sessionTitle({ title }: Pick<ChatSession, "title">): string {
 function Session({ session }: { session: ChatSession }) {
   const running = session.turn !== null
   const ready = useApp((state) => state.chatConnection === "open") && session.readiness === "ready"
+  const outputPage = useApp((state) => state.outputPage)
+  const stopChild = useApp((state) => state.stopChild)
+  const context = useMemo(() => {
+    const childTools = new Map<string, ToolItem[]>()
+    for (const item of session.items) {
+      if (item.type !== "tool" || !item.call.subagentId) continue
+      const tools = childTools.get(item.call.subagentId) ?? []
+      tools.push(item)
+      childTools.set(item.call.subagentId, tools)
+    }
+    return { sessionId: session.id, outputPage: (id: string, handle: string, offset: number) => outputPage(session.id, id, handle, offset), stopChild: ready ? (id: string, kind: "subagent" | "task") => stopChild(session.id, id, kind) : undefined, childTools }
+  }, [session.id, session.items, outputPage, stopChild, ready])
+  const totals = useMemo(() => session.items.reduce((sum, item) => item.type === "usage" ? { tokens: sum.tokens + item.event.usage.input_tokens + item.event.usage.output_tokens, cost: sum.cost + (item.event.costUsd ?? 0), priced: sum.priced + (item.event.costUsd === null ? 0 : 1), turns: sum.turns + 1 } : sum, { tokens: 0, cost: 0, priced: 0, turns: 0 }), [session.items])
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
       <header className="flex flex-wrap items-center gap-3 border-b px-4 py-2">
@@ -178,8 +192,9 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         </div>
         <OpenInTerminal session={session} />
+        {totals.turns > 0 && <details className="relative text-xs"><summary className="cursor-pointer py-2">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.turns} reported turns</p><p>{totals.tokens.toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.cost.toFixed(4)}`}</p>{totals.priced < totals.turns && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
       </header>
-      <MessageList items={session.items} />
+      <CardContext value={context}><MessageList key={session.id} items={session.items} sessionId={session.id} running={running} /></CardContext>
       <div className="flex flex-col gap-2 px-4 empty:hidden">
         {session.readiness === "held" && session.heldBy !== null && (
           <HeldBanner session={session} holder={session.heldBy} />
@@ -192,8 +207,8 @@ function Session({ session }: { session: ChatSession }) {
             Catching up…
           </p>
         )}
-        <Plan session={session} />
-        <Subagents rows={session.subagents} />
+        {!session.items.some((item) => item.type === "plan") && <Plan session={session} />}
+        {!session.items.some((item) => item.type === "subagent") && <Subagents rows={session.subagents} />}
         {session.asks.map((ask) => (
           <AskCard key={String(ask.requestId)} ask={ask} />
         ))}

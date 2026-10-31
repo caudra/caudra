@@ -181,6 +181,10 @@ export interface SubagentReport {
   tokens?: number
   activity?: string
   error?: string
+  output?: string
+  model?: string
+  durationMs?: number
+  toolCalls?: number
 }
 
 export function subagentReport(params: unknown): SubagentReport | null {
@@ -198,6 +202,10 @@ export function subagentReport(params: unknown): SubagentReport | null {
   const tokens = count(report?.tokensUsed)
   const activity = text(report?.activity)
   const error = text(report?.error)
+  const output = text(report?.output)
+  const model = text(report?.model)
+  const durationMs = count(report?.durationMs)
+  const toolCalls = count(report?.toolCalls ?? report?.toolCallCount)
   return {
     ...fields,
     ...(label === null ? {} : { label }),
@@ -206,5 +214,9 @@ export function subagentReport(params: unknown): SubagentReport | null {
     ...(tokens === null ? {} : { tokens }),
     ...(activity === null ? {} : { activity }),
     ...(error === null ? {} : { error }),
+    ...(output === null ? {} : { output }),
+    ...(model === null ? {} : { model }),
+    ...(durationMs === null ? {} : { durationMs }),
+    ...(toolCalls === null ? {} : { toolCalls }),
   }
 }

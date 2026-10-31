@@ -46,6 +46,8 @@ import {
 } from "@/acp/wire"
 import type { Ask, RequestId } from "@/chat/types"
 import { readCatalog, type ModelCatalog } from "@/composer/catalog"
+import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
+import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 
 const CLIENT_NAME = "caudra-web"
 const CLIENT_TITLE = "Caudra web"
@@ -53,6 +55,8 @@ const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
+  structured?: (notification: StructuredNotification) => void
+  backgroundTask?: (notification: TaskReport) => void
   models: (catalog: ModelCatalog) => void
   update: (notification: SessionNotification) => void
   /** Settles with the person's answer. `signal` aborts when the agent
@@ -75,6 +79,8 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
 
 /** The requests the chat sends over one socket. */
 export interface AcpChannel {
+  outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number, limit: number) => Promise<OutputPage>
+  stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<unknown>
   listModels: () => Promise<ModelCatalog | null>
   initialize: () => Promise<InitializeResponse>
   newSession: (cwd: string) => Promise<NewSessionResponse>
@@ -108,6 +114,10 @@ function identity(params: unknown): unknown {
 
 export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   const app = client({ name: CLIENT_NAME })
+    .onNotification("_caudra/event", identity, ({ params }) => {
+      const parsed = structuredEventNotificationSchema.safeParse(params)
+      if (parsed.success) events.structured?.(parsed.data)
+    })
     .onNotification(MODELS_CHANGED, identity, ({ params }) => {
       const catalog = readCatalog(params)
       if (catalog) events.models(catalog)
@@ -173,9 +183,20 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (report) events.subagent(report)
     })
   }
+  for (const method of TASK_METHODS) {
+    app.onNotification(method, identity, ({ params }) => {
+      const parsed = taskReportSchema.safeParse(params)
+      if (parsed.success) events.backgroundTask?.(parsed.data)
+    })
+  }
   const connection = app.connect(socket.stream)
   const agent: ClientContext = connection.agent
   return {
+    outputPage: async (sessionId, toolCallId, handle, offset, limit) =>
+      outputPageSchema.parse(await agent.request("_caudra/tool/output", { sessionId, toolCallId, handle, offset, limit })),
+    stopChild: (sessionId, id, kind) => kind === "subagent"
+      ? agent.request("_caudra/subagent/cancel", { sessionId, subagentId: id })
+      : agent.request("_caudra/task/kill", { sessionId, taskId: id }),
     initialize: async () => {
       const initialized: InitializeResponse = await agent.request("initialize", {
         protocolVersion: PROTOCOL_VERSION,
