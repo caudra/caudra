@@ -18,7 +18,8 @@ use serde_json::{Value as Json, json};
 use thiserror::Error;
 use tree_sitter::{Node, Parser};
 use workcell_js_runtime::{
-    CallId, Image, Limits, Progress, Run, RunOptions, Runtime, SourceKind, State, Stop, Termination,
+    CallId, Image, Limits, Progress, Run, RunOptions, Runtime, SourceKind, State, Stop,
+    Termination, script_position,
 };
 
 use super::model::Vars;
@@ -35,9 +36,6 @@ const RUN_OPTIONS: RunOptions = RunOptions {
     start_unix_ms: 0,
 };
 const STRICT: &str = "\"use strict\"; ";
-/// Where a stack frame of the mapping sits: line 1 of the mapping is line 2 of the run's source.
-const FRAME: &str = r"eval_script:(\d+):(\d+)";
-const WRAPPER_LINES: usize = 1;
 const STOPPED_ANSWERING: &str = "the mapping stopped answering";
 
 const STATE: &str = "state";
@@ -437,16 +435,10 @@ fn stopped(termination: &Termination) -> String {
 
 /// `message`, with the line and column of the mapping where `stack` says it was thrown.
 fn located(message: &str, stack: &str) -> String {
-    let frame = Regex::new(FRAME).expect("valid regex");
-    let Some(found) = frame.captures(stack) else {
-        return message.to_owned();
-    };
-    let line = found[1].parse::<usize>().unwrap_or_default();
-    format!(
-        "{message} (line {}, column {})",
-        line.saturating_sub(WRAPPER_LINES),
-        &found[2]
-    )
+    match script_position(stack) {
+        Some((line, column)) => format!("{message} (line {line}, column {column})"),
+        None => message.to_owned(),
+    }
 }
 
 /// The module as the body the run executes: strict, its `export` keywords blanked so every

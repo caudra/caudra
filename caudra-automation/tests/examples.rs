@@ -263,6 +263,10 @@ const SYNC_IDLE_LEAD: &str = "Sync this worktree with main: 1 commits arrived (n
 const SYNC_GUIDE_LEAD: &str = "main gained 1 commits (now 2222222222222222222222222222222222222222). Add the todo `Sync with main` right after your current item, and run it at the next safe point under the sync policy below. Do not stop running work for it.";
 const MS_PER_HOUR: i64 = 3_600_000;
 const MUST_READ: &str = "the example is readable";
+const MUST_CALL: &str = "the example makes the call";
+const SET_GOAL_CALL: &str = "set_goal(";
+const PUBLISH_CALL: &str = "publish(";
+const REPLY_CALL: &str = "reply(";
 const MUST_LIST: &str = "the examples directory is listable";
 const MUST_LOCK: &str = "the program cache lock is poisoned";
 const MUST_PARSE: &str = "the example type-checks";
@@ -433,6 +437,25 @@ impl Automation {
             args,
             state: json!({}),
         }
+    }
+
+    /// A firing that failed at the call that starts with `call`, the first in the script.
+    fn failed_at(&self, call: &str, kind: FailureKind, message: &str) -> FiringEnd {
+        let (line, column) = self
+            .source
+            .lines()
+            .zip(1..)
+            .find_map(|(text, line)| {
+                let at = text.find(call)?;
+                Some((line, u32::try_from(text[..at].chars().count()).ok()? + 1))
+            })
+            .expect(MUST_CALL);
+        FiringEnd::Failed(FiringError {
+            kind: ErrorKind::Failure(kind),
+            message: message.to_owned(),
+            line: Some(line),
+            column: Some(column),
+        })
     }
 
     /// Fires an event that a trigger routes here, keeps the state the firing commits, and
@@ -798,15 +821,6 @@ fn released(reason: &str) -> FiringEnd {
     }
 }
 
-fn failed(kind: FailureKind, message: &str) -> FiringEnd {
-    FiringEnd::Failed(FiringError {
-        kind: ErrorKind::Failure(kind),
-        message: message.to_owned(),
-        line: None,
-        column: None,
-    })
-}
-
 fn goal_set(condition: &str) -> Value {
     json!({
         "kind": "set_goal",
@@ -1127,7 +1141,7 @@ fn goal_chain_waits_out_a_goal_autopilot_owns() {
     assert_eq!(
         chain.fire(&armed(ArmedReason::Launch), &refusing),
         (
-            failed(FailureKind::GoalOwnedByAutopilot, GOAL_OWNED),
+            chain.failed_at(SET_GOAL_CALL, FailureKind::GoalOwnedByAutopilot, GOAL_OWNED),
             vec![goal_set(GOAL_A)]
         )
     );
@@ -1231,7 +1245,7 @@ fn ci_watch_publishes_each_failed_run_once() {
     assert_eq!(
         watch.fire(&scheduled(), &unrecorded),
         (
-            failed(FailureKind::Unavailable, HISTORY_UNAVAILABLE),
+            watch.failed_at(PUBLISH_CALL, FailureKind::Unavailable, HISTORY_UNAVAILABLE),
             failed_run(SECOND_RUN).1
         )
     );
@@ -1527,7 +1541,7 @@ fn status_beacon_publishes_each_status_change_once() {
     assert_eq!(
         beacon.fire(&holding, &unrecorded),
         (
-            failed(FailureKind::Unavailable, HISTORY_UNAVAILABLE),
+            beacon.failed_at(PUBLISH_CALL, FailureKind::Unavailable, HISTORY_UNAVAILABLE),
             vec![published(SWARM_STATUS, HOLDING_ANNOUNCEMENT)]
         )
     );
@@ -1577,7 +1591,7 @@ fn status_desk_answers_status_questions_and_releases_the_rest() {
     assert_eq!(
         desk.fire(&received(asked(STATUS_QUESTION)), &sender_left),
         (
-            failed(FailureKind::Unavailable, SENDER_LEFT),
+            desk.failed_at(REPLY_CALL, FailureKind::Unavailable, SENDER_LEFT),
             vec![replied(IDLE_STATUS)]
         )
     );

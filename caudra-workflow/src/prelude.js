@@ -6,6 +6,7 @@
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const freeze = Object.freeze;
+  const NativeError = Error;
 
   const bigint = function () {
     throw new TypeError("a BigInt cannot be passed as JSON; convert it with String() or Number() first");
@@ -23,24 +24,30 @@
 
   const syncJson = (name, args) => {
     const reply = parse(sync(name, stringify(args)));
-    if ("err" in reply) throw named(new Error(reply.err));
+    if ("err" in reply) throw named(new NativeError(reply.err));
     return reply.ok;
   };
 
-  const host = (name, args) => call(name, stringify(args)).then(undefined, (error) => {
-    throw named(error);
+  // The script's frames are gone once a call settles, so a failed call reports where it was made.
+  const host = (name, args, stack) => call(name, stringify(args)).then(undefined, (error) => {
+    const failed = named(error);
+    failed.stack = stack;
+    throw failed;
   });
 
   const deferred = (prepare) => {
     try {
-      return prepare();
+      return prepare(new NativeError().stack);
     } catch (error) {
       return Promise.reject(error);
     }
   };
 
-  const define = (name, value) =>
+  // A host function keeps its name, so a stack frame names the call the script made.
+  const define = (name, value) => {
+    if (typeof value === "function") Object.defineProperty(value, "name", { value: name });
     Object.defineProperty(g, name, { value, writable: false, enumerable: false, configurable: false });
+  };
 
   let issued = 0;
   let launchArgs;
@@ -64,27 +71,27 @@
     syncJson("pause", [kind, message]);
   });
   define("agent", (prompt, options) =>
-    deferred(() => {
+    deferred((stack) => {
       const request = syncJson("agent", [prompt, options ?? {}]);
       issued += 1;
-      return host("agent", [request]);
+      return host("agent", [request], stack);
     }));
   define("decide", (input, questions, options) =>
-    deferred(() => {
+    deferred((stack) => {
       const request = syncJson("decision", [input, questions, options ?? {}]);
-      return host("decide", [request]).then((result) => syncJson("answers", [questions, result]));
+      return host("decide", [request], stack).then((result) => syncJson("answers", [questions, result]));
     }));
   define("rerank", (query, candidates, options) =>
-    deferred(async () => {
+    deferred(async (stack) => {
       const plan = syncJson("rerank", [query, candidates, options ?? {}]);
       const results = [];
       for (const [index, request] of plan.batches.entries()) {
-        results.push(await host("decide", [request, { batch: index + 1, of: plan.batches.length, candidates: plan.candidates }]));
+        results.push(await host("decide", [request, { batch: index + 1, of: plan.batches.length, candidates: plan.candidates }], stack));
       }
       return syncJson("ranked", [plan, results]);
     }));
   define("write_scratch_file", (name, content) =>
-    deferred(() => host("write_scratch_file", [String(name), String(content)])));
+    deferred((stack) => host("write_scratch_file", [String(name), String(content)], stack)));
 
   return (json) => parse(json);
 })()

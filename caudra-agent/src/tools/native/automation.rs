@@ -1230,7 +1230,7 @@ mod tests {
             assert!(failed.contains(THROWN), "{listed}");
             assert!(!trace_is_error, "{trace}");
             let log = format!(
-                "#0 {} {}: {LOG_TEXT}",
+                "#0 {LINE_PREFIX}{LOG_LINE} {} {}: {LOG_TEXT}",
                 ActionKind::Log.as_str(),
                 ActionStatus::Done
             );

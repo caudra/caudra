@@ -1472,6 +1472,7 @@ impl Manager {
             replayed,
             event,
             entry,
+            source,
             program,
             trigger_index,
             args,
@@ -4786,7 +4787,7 @@ if (event.trigger === "idle") {{ throw "{FAILURE}"; }}"#
     }
 
     fn failing_body() -> String {
-        format!(r#"await message("{MESSAGE}"); throw "{FAILURE}";"#)
+        format!(r#"await message("{MESSAGE}"); throw new Error("{FAILURE}");"#)
     }
 
     /// Returns before acting on `goal_finished`. On `idle` it acts, then fails after a turn
@@ -8864,7 +8865,8 @@ state.report_bytes = event.report!.length;"#;
             "a dry run must wait for its turn off the actor, which serves on and shuts down";
         const LET_GO_ON_STOP: &str =
             "a dry run still waiting when its runtime stops must answer unavailable at once";
-        const FAILS_WITH_THE_EDIT: &str = "a failing dry run must fail as the script on disk does";
+        const POINTS_AT_THE_EDIT: &str =
+            "a failing dry run must point at the line of the script on disk";
 
         /// How a test comes by a firing a dry run refuses.
         enum Refused {
@@ -9271,7 +9273,7 @@ done("{DONE_REASON}");"#,
         }
 
         #[test]
-        fn a_failing_dry_run_fails_as_the_script_on_disk_does() {
+        fn a_failing_dry_run_points_at_the_line_of_the_script_on_disk() {
             smol::block_on(async {
                 let fixture = Fixture::new();
                 fixture.script(GREETER, &[ARMED], &[], RECORD_BODY);
@@ -9282,13 +9284,18 @@ done("{DONE_REASON}");"#,
                 let detail = replayed(&live, &original.fire_id).await;
 
                 let firing = &detail.trace.firing;
-                assert_eq!(firing.status, FiringStatus::Failed, "{FAILS_WITH_THE_EDIT}");
+                assert_eq!(firing.status, FiringStatus::Failed, "{POINTS_AT_THE_EDIT}");
                 assert!(
                     firing
                         .error
                         .as_ref()
                         .is_some_and(|error| error.message.contains(FAILURE)),
-                    "{FAILS_WITH_THE_EDIT}"
+                    "{POINTS_AT_THE_EDIT}"
+                );
+                assert_eq!(
+                    detail.trace.error_source,
+                    Some(failing_body()),
+                    "{POINTS_AT_THE_EDIT}"
                 );
                 live.stop().await;
             });

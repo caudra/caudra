@@ -105,6 +105,66 @@ pub(crate) fn render(diagnostics: &[Diagnostic]) -> String {
 pub struct Checked {
     pub diagnostics: Vec<Diagnostic>,
     pub javascript: Option<String>,
+    #[serde(default, rename = "sourceMap")]
+    pub source_map: SourceMap,
+}
+
+/// Where the emitted JavaScript came from in the snippet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct SourceMap {
+    /// `[line, column, snippet line, snippet column]`, sorted by emitted position.
+    marks: Vec<[u32; 4]>,
+    /// Calls of a name or a method in the snippet, outer calls before the calls in their
+    /// arguments.
+    calls: Vec<Call>,
+}
+
+/// A call of a name or a method: `[name, line, column, end line, end column]` in the snippet.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+struct Call(String, u32, u32, u32, u32);
+
+impl Call {
+    fn contains(&self, position: (u32, u32)) -> bool {
+        (self.1, self.2) <= position && position <= (self.3, self.4)
+    }
+}
+
+impl SourceMap {
+    /// The snippet position the emitted JavaScript's 1-based `line` and `column` came from: the
+    /// nearest mark at or before the column on that line, else the line's first.
+    pub fn original(&self, line: u32, column: u32) -> Option<Location> {
+        let after = self.marks.partition_point(|&[mark_line, mark_column, ..]| {
+            (mark_line, mark_column) <= (line, column)
+        });
+        let before = after.checked_sub(1).map(|index| &self.marks[index]);
+        let [_, _, line, column] = before
+            .filter(|mark| mark[0] == line)
+            .or_else(|| self.marks.get(after).filter(|mark| mark[0] == line))?;
+        Some(Location {
+            line: *line,
+            column: *column,
+        })
+    }
+
+    /// The snippet position of the innermost frame of `stack` in the script itself, such as a
+    /// run's rejection as [`crate::State::Rejected`] carries it. QuickJS places a call at the
+    /// last position its arguments recorded, so a frame that was calling a function reads as the
+    /// start of the innermost call of that name around it.
+    pub fn locate(&self, stack: &str) -> Option<Location> {
+        let frame = crate::run::script_frame(stack)?;
+        let location = self.original(frame.line, frame.column)?;
+        let position = (location.line, location.column);
+        let call = frame.callee.and_then(|callee| {
+            self.calls
+                .iter()
+                .rev()
+                .find(|call| call.0 == callee && call.contains(position))
+        });
+        Some(call.map_or(location, |call| Location {
+            line: call.1,
+            column: call.2,
+        }))
+    }
 }
 
 /// Checks snippets, which are async function bodies (top-level `await` and `return` allowed),

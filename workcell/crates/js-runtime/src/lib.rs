@@ -21,7 +21,7 @@ mod value;
 
 use std::time::Duration;
 
-pub use checker::{Category, Checked, Checker, Diagnostic, Location};
+pub use checker::{Category, Checked, Checker, Diagnostic, Location, SourceMap};
 pub use delivery::{Delivery, Divergence};
 pub use digest::{HEX_DIGEST_LEN, canonical_json, sha256_hex};
 pub use durable::{DurableError, DurableRun, Ending, INTERRUPTED, JournalSink, Step};
@@ -34,7 +34,7 @@ pub use journal::{
     MAX_JOURNAL_ENTRIES, Settlement, Signature, StartRecord, Surface, request_digest,
     source_digest,
 };
-pub use run::{Image, Run};
+pub use run::{Image, Run, script_position};
 pub use syntax::{SourceKind, SyntaxError};
 pub use value::{MAX_SAFE_INTEGER, safe_integers};
 

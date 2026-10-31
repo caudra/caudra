@@ -35,7 +35,7 @@ use super::manager::{
     Disposition, Topics, delivery_terms, disposition, end_error, end_reason, trigger_index,
 };
 use super::messaging::Outgoing;
-use super::store::{RecordedRun, error_view};
+use super::store::{RecordedRun, error_view, source_line};
 use crate::cancel::{CancelToken, CancelTrigger};
 
 /// Dry runs that run at once in one session; later ones wait their turn off the actor.
@@ -55,8 +55,9 @@ pub(super) struct DryRunJob {
     /// The firing it replays, as this session's journal keeps it.
     pub(super) replayed: FiringDetail,
     pub(super) event: Event,
-    /// The script on disk now, type-checked.
+    /// The script on disk now, its source, and the source type-checked.
     pub(super) entry: CatalogEntry,
+    pub(super) source: String,
     pub(super) program: Arc<Program>,
     /// The entry of the script's triggers the event runs under.
     pub(super) trigger_index: u32,
@@ -143,6 +144,7 @@ impl DryRunJob {
             replayed,
             event,
             entry,
+            source,
             program,
             trigger_index,
             args,
@@ -176,6 +178,10 @@ impl DryRunJob {
         });
         let end = &report.outcome.end;
         let error = end_error(end);
+        let error_source = error
+            .as_ref()
+            .and_then(|error| error.line)
+            .and_then(|line| source_line(&source, line));
         let status = match disposition(end, original.trigger) {
             Disposition::Finish(status) => status,
             Disposition::Defer(_) => FiringStatus::Deferred,
@@ -212,7 +218,7 @@ impl DryRunJob {
                 state_patch: report.outcome.state.map(|change| change.patch),
                 patch_cut: false,
                 actions,
-                error_source: None,
+                error_source,
             },
             answers: report.actions.iter().map(|action| action.answer).collect(),
             limited: report.limited,

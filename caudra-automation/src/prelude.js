@@ -6,6 +6,7 @@
   const stringify = JSON.stringify;
   const parse = JSON.parse;
   const freeze = Object.freeze;
+  const NativeError = Error;
   const OPEN = "\uE000";
   const OPEN_JSON = "\uE002";
   const HANDLE = "$u";
@@ -23,7 +24,7 @@
   const revive = (text) => parse(text, (_, value) => (isHandle(value) ? wrap(value[HANDLE]) : value));
 
   const failure = (err) => {
-    const error = new Error(String(err.message));
+    const error = new NativeError(String(err.message));
     error.name = "AutomationError";
     Object.defineProperty(error, "kind", { value: err.kind, enumerable: true });
     return error;
@@ -35,9 +36,13 @@
     return reply.ok;
   };
 
-  const host = (name, args) =>
+  // The script's frames are gone once a call settles, so a failed call reports where it was made.
+  const callerStack = () => new NativeError().stack;
+  const host = (name, args, stack) =>
     call(name, stringify(args)).then(undefined, (error) => {
-      throw failure(syncJson("failure", [error.message]));
+      const failed = failure(syncJson("failure", [error.message]));
+      failed.stack = stack;
+      throw failed;
     });
 
   const deferred = (prepare) => {
@@ -48,8 +53,11 @@
     }
   };
 
-  const define = (name, value) =>
+  // A host function keeps its name, so a stack frame names the call the script made.
+  const define = (name, value) => {
+    if (typeof value === "function") Object.defineProperty(value, "name", { value: name });
     Object.defineProperty(g, name, { value, writable: false, enumerable: false, configurable: false });
+  };
 
   const deepFreeze = (value) => {
     if (value !== null && typeof value === "object" && !(value instanceof Untrusted)) {
@@ -139,12 +147,13 @@
 
   const action = (name, args) =>
     deferred(() => {
-      const request = syncJson("check", [name, ...args]);
-      return host(name, [request]);
+      const stack = callerStack();
+      const request = syncJson("check", [name, stack, ...args]);
+      return host(name, [request], stack);
     });
   const ending = (kind) => (reason) => {
-    syncJson("end", [kind, reason ?? null, g.state]);
-    throw new Error(`${kind}() did not end the firing`);
+    syncJson("end", [kind, callerStack(), reason ?? null, g.state]);
+    throw new NativeError(`${kind}() did not end the firing`);
   };
 
   define("message", (text, options) => action("message", [text, options ?? null]));

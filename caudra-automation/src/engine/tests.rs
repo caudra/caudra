@@ -69,6 +69,12 @@ const SMALL_POLLS: u64 = 50;
 /// Long enough that preparing the runtime image under a loaded test run finishes inside it.
 const SHORT_WALL_TIME: Duration = Duration::from_secs(1);
 const THROWN: &str = "boom";
+/// Where `Error` starts in `throw new Error(...)`.
+const THROWN_COLUMN: u32 = 11;
+/// Where the called name starts in `await call(...)`.
+const CALL_COLUMN: u32 = 7;
+/// Where the called name starts in `  await call(...)`.
+const INDENTED_CALL_COLUMN: u32 = 9;
 const NO_OVERLAP: &str = "TS2367";
 const MUST_CHECK: &str = "the script type-checks";
 const MUST_RESOLVE: &str = "the args resolve";
@@ -141,6 +147,14 @@ impl Probe {
             .borrow()
             .iter()
             .map(|(_, request)| request.clone())
+            .collect()
+    }
+
+    fn sites(&self) -> Vec<(Option<u32>, Option<u32>)> {
+        self.requests
+            .borrow()
+            .iter()
+            .map(|(site, _)| (site.line, site.column))
             .collect()
     }
 
@@ -360,6 +374,13 @@ fn failure_of(outcome: &FiringOutcome) -> (FailureKind, &str) {
             message,
             ..
         }) => (*kind, message),
+        other => panic!("{EXPECTED_FAILURE}: {other:?}"),
+    }
+}
+
+fn location_of(outcome: &FiringOutcome) -> (Option<u32>, Option<u32>) {
+    match &outcome.end {
+        FiringEnd::Failed(error) | FiringEnd::Stopped(error) => (error.line, error.column),
         other => panic!("{EXPECTED_FAILURE}: {other:?}"),
     }
 }
@@ -731,9 +752,40 @@ fn a_script_error_fails_with_its_message() {
         FiringEnd::Failed(FiringError {
             kind: ErrorKind::Failure(FailureKind::Script),
             message: format!("Error: {THROWN}"),
-            line: None,
-            column: None,
+            line: body_line(2),
+            column: Some(THROWN_COLUMN),
         })
+    );
+}
+
+#[test]
+fn a_failed_call_fails_where_the_script_made_it() {
+    let outcome = run(
+        &failing(FailureKind::Unavailable),
+        "const ready = true;\nawait publish(\"swarm.status\", \"online\");",
+    );
+    assert_eq!(location_of(&outcome), (body_line(2), Some(CALL_COLUMN)));
+}
+
+#[test]
+fn a_stop_ends_where_the_script_made_the_call() {
+    let outcome = run(
+        &probe(),
+        "const ready = true;\nawait send(\"@stranger\", \"hi\");",
+    );
+    assert_eq!(location_of(&outcome), (body_line(2), Some(CALL_COLUMN)));
+}
+
+#[test]
+fn each_action_records_where_the_script_made_it() {
+    let probe = probe();
+    run(&probe, "await notify(\"one\");\n  await log(\"two\");");
+    assert_eq!(
+        probe.sites(),
+        [
+            (body_line(1), Some(CALL_COLUMN)),
+            (body_line(2), Some(INDENTED_CALL_COLUMN)),
+        ]
     );
 }
 

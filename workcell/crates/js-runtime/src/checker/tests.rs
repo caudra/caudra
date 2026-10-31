@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use async_lock::OnceCell;
 use test_case::test_case;
 
+use super::{Call, SourceMap};
 use crate::engine::initialized;
 use crate::{
     Category, Checker, Diagnostic, Error, Image, Limits, Location, Phase, PhaseSink, RunOptions,
@@ -173,6 +174,99 @@ fn stripped_javascript_runs_in_the_runtime() {
         progress.state,
         State::Fulfilled(Some(TYPED_RESULT.to_owned()))
     );
+}
+
+const THROWN_LATE: &str = r#"type Pair = {
+  left: number;
+  right: number;
+};
+const pair: Pair = { left: 1, right: 2 };
+await Promise.resolve();
+if (pair.left < pair.right) {
+  throw new TypeError("bad");
+}"#;
+const THROWN_IN_A_FUNCTION: &str = r#"interface Named { name: string }
+function fail(named: Named): never {
+  throw new RangeError(named.name);
+}
+const named: Named = { name: "x" };
+fail(named);"#;
+/// Frames on emitted line 2, column 30: snippet line 1 under the guest's wrapper line.
+const PUBLISH_FRAME: &str = "    at publish (prelude:4:1)\n    at <anonymous> (source:2:30)";
+const NOTIFY_FRAME: &str = "    at notify (native)\n    at <anonymous> (source:2:30)";
+const SCRIPT_FRAME: &str = "Error: x\n    at <anonymous> (source:2:30)";
+const THROWN_BY_A_CALL: &str = "const value = 1;\nconst parsed = JSON.parse(`${[value].join()}x`);";
+const THROWN_FROM_A_SAVED_SITE: &str = r#"const site: string | undefined = new Error().stack;
+await Promise.resolve();
+const late = new Error("late");
+late.stack = site;
+throw late;"#;
+
+#[test_case(THROWN_LATE, true, 8, 13 ; "after_an_await")]
+#[test_case(THROWN_LATE, false, 8, 13 ; "after_an_await_stripped_only")]
+#[test_case(THROWN_IN_A_FUNCTION, true, 3, 24 ; "innermost_frame")]
+#[test_case(THROWN_FROM_A_SAVED_SITE, true, 1, 38 ; "saved_site")]
+#[test_case(THROWN_BY_A_CALL, true, 2, 16 ; "the_call_that_threw")]
+fn a_rejection_locates_in_the_snippet(snippet: &str, check: bool, line: u32, column: u32) {
+    let checked = match check {
+        true => CHECKER.check_and_strip("", snippet, &quiet()),
+        false => CHECKER.strip(snippet, &quiet()),
+    }
+    .expect("strip");
+    let runtime = smol::block_on(Runtime::shared()).expect("compile the JavaScript guest");
+    let image = Image::prepare(&runtime, PRELUDE, Limits::default()).expect("prepare");
+    let options = RunOptions {
+        seed: 0,
+        start_unix_ms: 0,
+    };
+    let refuse = |name: &str, _: &str| -> Result<String, Stop> {
+        Err(Stop {
+            reason: name.to_owned(),
+        })
+    };
+    let mut run = image.instantiate(options, refuse).expect("instantiate");
+    let javascript = checked.javascript.expect("javascript");
+    let State::Rejected(thrown) = run.start(&javascript).expect("run").state else {
+        panic!("expected a rejection");
+    };
+    assert_eq!(
+        checked.source_map.locate(&thrown),
+        Some(Location { line, column }),
+        "{thrown}\n{javascript}"
+    );
+}
+
+#[test_case(2, 1 => Some((3, 1)) ; "before_the_first_mark")]
+#[test_case(2, 10 => Some((3, 7)) ; "nearest_mark_before")]
+#[test_case(3, 1 => None ; "unmapped_line")]
+fn a_position_maps_to_its_nearest_mark(line: u32, column: u32) -> Option<(u32, u32)> {
+    SourceMap {
+        marks: vec![[2, 5, 3, 1], [2, 9, 3, 7], [4, 1, 6, 1]],
+        calls: Vec::new(),
+    }
+    .original(line, column)
+    .map(|location| (location.line, location.column))
+}
+
+#[test_case(PUBLISH_FRAME => Some((1, 7)) ; "the_call_of_the_callee")]
+#[test_case(NOTIFY_FRAME => Some((1, 30)) ; "no_call_of_the_callee")]
+#[test_case(SCRIPT_FRAME => Some((1, 30)) ; "no_callee")]
+fn a_calling_frame_locates_at_its_call(stack: &str) -> Option<(u32, u32)> {
+    SourceMap {
+        marks: vec![[1, 1, 1, 1], [1, 30, 1, 30]],
+        calls: vec![
+            Call("publish".to_owned(), 1, 7, 1, 40),
+            Call("get".to_owned(), 1, 25, 1, 35),
+        ],
+    }
+    .locate(stack)
+    .map(|location| (location.line, location.column))
+}
+
+#[test_case("Error: x\n    at helper (eval_script:9:1)\n    at <anonymous> (source:4:2)" => Some((3, 2)) ; "prelude_frames_skipped")]
+#[test_case("Error: at f (source:4:2)" => None ; "message_is_not_a_frame")]
+fn the_script_frame_is_found(stack: &str) -> Option<(u32, u32)> {
+    crate::run::script_position(stack)
 }
 
 #[test]

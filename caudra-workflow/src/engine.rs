@@ -14,8 +14,8 @@ use async_lock::OnceCell;
 use serde_json::Value;
 use workcell_js_runtime::{
     CallId, Category, Checker, DurableError, DurableRun, Ending, Entry, HostCall, Image, Journal,
-    JournalSink, PhaseSink, Runtime, Settlement, StartRecord, State, Surface, Termination,
-    source_digest,
+    JournalSink, Location, PhaseSink, Runtime, Settlement, SourceMap, StartRecord, State, Surface,
+    Termination, source_digest,
 };
 
 use crate::host::{
@@ -96,6 +96,8 @@ pub struct RunParams<S> {
 pub struct Program {
     meta: WorkflowMeta,
     javascript: String,
+    /// Where the JavaScript came from in the script, whose lines and columns the body keeps.
+    source_map: SourceMap,
     image: &'static Image,
     limits: EngineLimits,
 }
@@ -121,10 +123,11 @@ impl Program {
         let (meta, body) = parse_script(source)?;
         let limits = EngineLimits::default();
         let image = image(&IMAGE, &**progress, &limits).await?;
-        let javascript = strip(body, progress, check).await?;
+        let (javascript, source_map) = strip(body, progress, check).await?;
         Ok(Self {
             meta,
             javascript,
+            source_map,
             image,
             limits,
         })
@@ -268,7 +271,7 @@ impl Program {
                 }
                 WorkflowOutcome::Completed(serde_json::from_str(&json).unwrap_or(Value::Null))
             }
-            State::Rejected(thrown) => WorkflowOutcome::Failed(thrown),
+            State::Rejected(thrown) => WorkflowOutcome::Failed(self.rejected(&thrown)),
             State::Pending => WorkflowOutcome::Failed(NEVER_SETTLES.to_owned()),
             State::Terminated(Termination::Cancelled) => WorkflowOutcome::Cancelled,
             State::Terminated(Termination::Host(reason)) => match lock(shared).halt.take() {
@@ -277,6 +280,16 @@ impl Program {
                 None => WorkflowOutcome::Failed(reason),
             },
             State::Terminated(termination) => WorkflowOutcome::Failed(self.limit(termination)),
+        }
+    }
+
+    /// A rejection as the run's failure: the error, placed at the innermost frame of its stack
+    /// in the script, or for a failed host call, at the call.
+    fn rejected(&self, thrown: &str) -> String {
+        let headline = thrown.lines().next().unwrap_or_default();
+        match self.source_map.locate(thrown) {
+            Some(Location { line, column }) => format!("{headline} (line {line}, column {column})"),
+            None => headline.to_owned(),
         }
     }
 
@@ -320,12 +333,13 @@ async fn image(
     .await
 }
 
-/// `body` as JavaScript, checked against [`DECLARATIONS`] first when `check` is set.
+/// `body` as JavaScript with where it came from, checked against [`DECLARATIONS`] first when
+/// `check` is set.
 async fn strip(
     body: String,
     progress: &Arc<dyn PhaseSink>,
     check: bool,
-) -> Result<String, EngineError> {
+) -> Result<(String, SourceMap), EngineError> {
     let unavailable =
         |error: workcell_js_runtime::Error| EngineError::Unavailable(error.to_string());
     let checker = Checker::shared(&**progress).await.map_err(unavailable)?;
@@ -343,7 +357,7 @@ async fn strip(
         .map(ToString::to_string)
         .collect();
     match checked.javascript {
-        Some(javascript) if errors.is_empty() => Ok(javascript),
+        Some(javascript) if errors.is_empty() => Ok((javascript, checked.source_map)),
         _ => Err(EngineError::Check(errors.join("\n"))),
     }
 }

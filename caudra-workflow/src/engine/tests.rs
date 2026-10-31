@@ -28,6 +28,10 @@ use crate::{DEEP_RESEARCH_SOURCE, REVIEW_CHANGES_SOURCE, ROOT_CAUSE_SOURCE};
 
 const META: &str = r#"export const meta = { name: "t", description: "d" };"#;
 const SEED: u64 = 7;
+/// Where `Error` starts in `throw new Error(...)`.
+const THROWN_COLUMN: u32 = 11;
+/// Where `agent` starts in `const found = await agent(...)`.
+const AGENT_COLUMN: u32 = 21;
 const START_UNIX_MS: u64 = 1_700_000_000_000;
 const SCRATCH_ROOT: &str = "/scratch";
 const PHASE_PREFIX: &str = "phase:";
@@ -446,6 +450,11 @@ fn failure_message(outcome: WorkflowOutcome) -> String {
         WorkflowOutcome::Failed(message) => message,
         other => panic!("expected Failed, got {other:?}"),
     }
+}
+
+/// How a failure names its line and column in the script.
+fn placed(line: u32, column: u32) -> String {
+    format!("(line {line}, column {column})")
 }
 
 fn caught_message(outcome: WorkflowOutcome) -> String {
@@ -1202,6 +1211,29 @@ fn agent_options_reach_the_host() {
             }
         )]
     );
+}
+
+#[test]
+fn a_script_error_fails_at_its_place_in_the_script() {
+    let outcome = run(
+        "const ready = true;\nthrow new Error(\"boom\");",
+        &Arc::new(FakeHost::echo()),
+    );
+    assert_eq!(
+        failure_message(outcome),
+        format!("Error: boom {}", placed(3, THROWN_COLUMN))
+    );
+}
+
+#[test]
+fn a_failed_call_fails_where_the_script_made_it() {
+    let host = Arc::new(FakeHost::failing(HostError::Failed("boom".into())));
+    let outcome = run(
+        "const ready = true;\nconst found = await agent(`p ${[1].join()}`,\n  {});",
+        &host,
+    );
+    let message = failure_message(outcome);
+    assert!(message.ends_with(&placed(3, AGENT_COLUMN)), "{message}");
 }
 
 #[test]

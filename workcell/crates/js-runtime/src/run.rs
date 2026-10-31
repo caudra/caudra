@@ -26,6 +26,13 @@ const PREPARE_SEED: u64 = 0;
 const PREPARE_CLOCK_MICROS: u64 = 0;
 const PREPARE_HOST_CALLS: u32 = 0;
 const COMPILE_POLLS: u64 = 0;
+const FRAME_PREFIX: &str = "at ";
+/// The name the guest gives the script it runs, as it appears in a stack frame.
+const SCRIPT_FRAME: &str = "(source:";
+/// What follows a function's name in a stack frame.
+const CALLEE_END: &str = " (";
+/// Lines the guest wraps above the script it runs.
+const WRAPPER_LINES: u32 = 1;
 
 struct Exports {
     alloc: TypedFunc<u32, u32>,
@@ -534,4 +541,48 @@ impl Run {
             state,
         })
     }
+}
+
+/// The innermost frame of a stack in the source [`Run::start`] ran.
+pub(crate) struct ScriptFrame<'a> {
+    pub line: u32,
+    pub column: u32,
+    /// The function the frame was calling, as the frame above it names it.
+    pub callee: Option<&'a str>,
+}
+
+/// The innermost frame of `stack` in the source [`Run::start`] ran, as the guest formats a
+/// frame: `at <function> (source:<line>:<column>)`.
+pub(crate) fn script_frame(stack: &str) -> Option<ScriptFrame<'_>> {
+    let mut callee = None;
+    for line in stack.lines() {
+        let Some(frame) = line.trim_start().strip_prefix(FRAME_PREFIX) else {
+            callee = None;
+            continue;
+        };
+        let Some((_, position)) = frame.split_once(SCRIPT_FRAME) else {
+            callee = frame.split_once(CALLEE_END).map(|(name, _)| name);
+            continue;
+        };
+        let parsed = position
+            .strip_suffix(')')
+            .and_then(|position| position.split_once(':'))
+            .and_then(|(line, column)| {
+                let line = line.parse::<u32>().ok()?.checked_sub(WRAPPER_LINES)?;
+                Some((line, column.parse().ok()?))
+            });
+        if let Some((line, column)) = parsed {
+            return Some(ScriptFrame {
+                line,
+                column,
+                callee,
+            });
+        }
+    }
+    None
+}
+
+/// The line and column of the innermost frame of `stack` in the source [`Run::start`] ran.
+pub fn script_position(stack: &str) -> Option<(u32, u32)> {
+    script_frame(stack).map(|frame| (frame.line, frame.column))
 }

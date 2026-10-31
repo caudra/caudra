@@ -26,6 +26,7 @@
     target,
     module,
     types: [],
+    sourceMap: true,
   };
   const files = new Map([
     [LIB, lib],
@@ -77,6 +78,49 @@
     };
   };
 
+  // Every call of a name or a method as [name, line, column, end line, end column] in the
+  // snippet, outer calls before the calls in their arguments.
+  const calls = (locate, file) => {
+    const found = [];
+    const callee = (expression) =>
+      ts.isIdentifier(expression)
+        ? expression.text
+        : ts.isPropertyAccessExpression(expression)
+          ? expression.name.text
+          : undefined;
+    const visit = (node) => {
+      const name = ts.isCallExpression(node) ? callee(node.expression) : undefined;
+      if (name !== undefined) {
+        const start = locate(file, node.getStart(file));
+        const end = locate(file, node.end);
+        found.push([name, start.line, start.column, end.line, end.column]);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(file);
+    return found;
+  };
+
+  // `marks` holds every mapped position of the emitted JavaScript as [line, column, snippet
+  // line, snippet column], all 1-based in code points, in emitted order.
+  const sourceMap = (snippet, file, javascript, map) => {
+    const locate = inSnippet(snippet);
+    const emitted = ts.computeLineStarts(javascript);
+    const marks = [];
+    const decoder = ts.decodeMappings(JSON.parse(map).mappings);
+    for (let next = decoder.next(); !next.done; next = decoder.next()) {
+      const mark = next.value;
+      if (mark.sourceLine === undefined) continue;
+      const start = emitted[mark.generatedLine];
+      const column = [...javascript.slice(start, start + mark.generatedCharacter)].length + 1;
+      const offset = file.getPositionOfLineAndCharacter(mark.sourceLine, mark.sourceCharacter);
+      const original = locate(file, offset);
+      marks.push([mark.generatedLine + 1, column, original.line, original.column]);
+    }
+    return { marks, calls: calls(locate, file) };
+  };
+  const MAP_COMMENT = /\/\/# sourceMappingURL=[^\n]*\n?$/;
+
   const describe = (locate) => (diagnostic) => ({
     code: diagnostic.code,
     category: CATEGORIES[diagnostic.category],
@@ -109,25 +153,32 @@
   };
 
   // Reuses the program, and so the type information, that `check` just built.
-  const emit = () => {
+  const emit = (snippet) => {
     const program = service.getProgram();
+    const file = program.getSourceFile(SNIPPET);
     let javascript;
-    const write = (_name, text) => {
-      javascript = text;
+    let map;
+    const write = (name, text) => {
+      if (name.endsWith(".map")) map = text;
+      else javascript = text.replace(MAP_COMMENT, "");
     };
-    program.emit(program.getSourceFile(SNIPPET), write, undefined, false, { after: [unwrap] });
-    return javascript;
+    program.emit(file, write, undefined, false, { after: [unwrap] });
+    return { javascript, sourceMap: sourceMap(snippet, file, javascript, map) };
   };
 
   const strip = (snippet) => {
-    const output = ts.transpileModule(PREFIX + snippet + SUFFIX, {
+    const text = PREFIX + snippet + SUFFIX;
+    const output = ts.transpileModule(text, {
       compilerOptions: options,
       fileName: SNIPPET,
       reportDiagnostics: true,
       transformers: { after: [unwrap] },
     });
     const diagnostics = output.diagnostics.map(describe(inSnippet(snippet)));
-    return failed(diagnostics) ? { diagnostics } : { diagnostics, javascript: output.outputText };
+    if (failed(diagnostics)) return { diagnostics };
+    const javascript = output.outputText.replace(MAP_COMMENT, "");
+    const file = ts.createSourceFile(SNIPPET, text, target);
+    return { diagnostics, javascript, sourceMap: sourceMap(snippet, file, javascript, output.sourceMapText) };
   };
 
   const checker = {
@@ -148,7 +199,7 @@
       const diagnostics = check(snippet);
       if (failed(diagnostics)) return { diagnostics };
       sync("phase", "[]");
-      return { diagnostics, javascript: emit() };
+      return { diagnostics, ...emit(snippet) };
     },
   };
   check("");

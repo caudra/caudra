@@ -22,8 +22,8 @@ use serde_json::{Map, Value, json};
 use url::Url;
 use workcell_js_runtime::{
     CallId, Category, Checker, DurableRun, Ending, Entry, HostCall, Image, Journal, JournalSink,
-    Limits, Phase, Runtime, Settlement, StartRecord, State, Stop, Surface, Termination,
-    source_digest,
+    Limits, Location, Phase, Runtime, Settlement, SourceMap, StartRecord, State, Stop, Surface,
+    Termination, source_digest,
 };
 
 use crate::args::type_declaration;
@@ -292,8 +292,16 @@ pub enum EngineError {
 pub struct Program {
     meta: AutomationMeta,
     javascript: String,
+    origin: Arc<Origin>,
     image: Image,
     limits: FiringLimits,
+}
+
+/// Where the JavaScript came from in the author's script. The body keeps its lines, and the
+/// inputs prefix shares line 1 with the header.
+struct Origin {
+    source_map: SourceMap,
+    prefix_chars: u32,
 }
 
 /// What a firing ends with from inside the script, beyond what the runtime reports.
@@ -356,6 +364,9 @@ struct Shared {
     deliveries: u32,
     git_queries: u32,
     halt: Option<Halt>,
+    origin: Arc<Origin>,
+    /// Where in the script the synchronous call being served was made.
+    site: Option<Location>,
 }
 
 /// The guest's synchronous calls.
@@ -430,6 +441,31 @@ impl FiringError {
 
     fn stop(kind: StopKind, message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Stop(kind), message)
+    }
+
+    fn at(self, location: Option<&Location>) -> Self {
+        Self {
+            line: location.map(|location| location.line),
+            column: location.map(|location| location.column),
+            ..self
+        }
+    }
+}
+
+impl Origin {
+    /// `location` in the snippet as the author's script has it.
+    fn authored(&self, mut location: Location) -> Location {
+        if location.line == 1 {
+            location.column = location.column.saturating_sub(self.prefix_chars).max(1);
+        }
+        location
+    }
+
+    /// Where in the script the innermost frame of `stack` is.
+    fn locate(&self, stack: &str) -> Option<Location> {
+        self.source_map
+            .locate(stack)
+            .map(|location| self.authored(location))
     }
 }
 
@@ -541,17 +577,18 @@ impl Program {
             smol::unblock(move || checker.check_and_strip(DECLARATIONS, &snippet, &progress))
                 .await
                 .map_err(unavailable)?;
-        let prefix_chars = u32::try_from(prefix.chars().count()).unwrap_or(u32::MAX);
+        let origin = Origin {
+            source_map: checked.source_map,
+            prefix_chars: u32::try_from(prefix.chars().count()).unwrap_or(u32::MAX),
+        };
         let errors: Vec<String> = checked
             .diagnostics
             .into_iter()
             .filter(|diagnostic| diagnostic.category == Category::Error)
             .map(|mut diagnostic| {
-                if let Some(location) = diagnostic.location.as_mut()
-                    && location.line == 1
-                {
-                    location.column = location.column.saturating_sub(prefix_chars).max(1);
-                }
+                diagnostic.location = diagnostic
+                    .location
+                    .map(|location| origin.authored(location));
                 diagnostic.to_string()
             })
             .collect();
@@ -559,6 +596,7 @@ impl Program {
             Some(javascript) if errors.is_empty() => Ok(Self {
                 meta,
                 javascript,
+                origin: Arc::new(origin),
                 image,
                 limits,
             }),
@@ -688,6 +726,8 @@ pub fn run_firing<S: JournalSink + 'static>(
         deliveries: 0,
         git_queries: 0,
         halt: None,
+        origin: Arc::clone(&program.origin),
+        site: None,
     }));
     let session = Session(Arc::clone(&shared));
     let opened = DurableRun::open(
@@ -925,7 +965,8 @@ impl Driver<'_> {
 
     /// A rejection as the firing's error: a host failure keeps its kind, even rethrown, and
     /// any other error is a script error. Tokens in the text read as what they stand for. The
-    /// stack is dropped: its lines are the emitted JavaScript's, not the script's.
+    /// stack places it: at the innermost frame in the script, or for a failed host call, at
+    /// the call.
     fn rejected(&self, thrown: &str) -> FiringError {
         let shared = lock(&self.shared);
         let headline = thrown.lines().next().unwrap_or_default();
@@ -942,6 +983,7 @@ impl Driver<'_> {
             .resolve(message)
             .map_or_else(|_| message.to_owned(), |resolved| resolved.text);
         FiringError::new(ErrorKind::Failure(kind), message)
+            .at(shared.origin.locate(thrown).as_ref())
     }
 }
 
@@ -1072,10 +1114,18 @@ fn plain_value(value: &Value) -> Value {
 
 impl Session {
     fn call(&self, name: &str, args: &str) -> Result<String, Stop> {
-        let args: Vec<Value> = serde_json::from_str(args).map_err(|error| Stop {
+        let mut args: Vec<Value> = serde_json::from_str(args).map_err(|error| Stop {
             reason: format!("the prelude sent {name} arguments that are not JSON: {error}"),
         })?;
         let mut shared = lock(&self.0);
+        let stack = match name {
+            SYNC_CHECK | SYNC_END if args.len() > 1 => Some(args.remove(1)),
+            _ => None,
+        };
+        shared.site = stack
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|stack| shared.origin.locate(stack));
         let reply = match name {
             SYNC_INPUTS => {
                 let event = shared.event.clone();
@@ -1107,7 +1157,8 @@ impl Session {
             Err(Refusal::Failure(kind, message)) => Ok(caught(&mut shared.handles, kind, &message)),
             Err(Refusal::Stop(kind, message)) => {
                 if shared.halt.is_none() {
-                    shared.halt = Some(Halt::Stop(FiringError::stop(kind, message.clone())));
+                    let error = FiringError::stop(kind, message.clone()).at(shared.site.as_ref());
+                    shared.halt = Some(Halt::Stop(error));
                 }
                 Err(Stop { reason: message })
             }
@@ -1596,8 +1647,8 @@ impl Shared {
     fn count(&mut self, kind: ActionKind) -> CallSite {
         let site = CallSite {
             seq: self.actions + self.logs,
-            line: None,
-            column: None,
+            line: self.site.as_ref().map(|site| site.line),
+            column: self.site.as_ref().map(|site| site.column),
         };
         if kind == ActionKind::Log {
             self.logs += 1;

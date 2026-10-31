@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 
+use rquickjs::context::EvalOptions;
 use rquickjs::context::intrinsic::{
     Date, Eval, Json, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp, RegExpCompiler,
     TypedArrays,
@@ -218,9 +219,11 @@ fn run(body: Option<&str>) -> i32 {
         return fail(NOT_UTF8);
     };
     let source = wrap_body(body);
+    let mut options = EvalOptions::default();
+    options.filename = Some(String::from_utf8_lossy(SOURCE_NAME.to_bytes()).into_owned());
     with_guest(|guest| {
         let main = guest.context.with(|ctx| -> rquickjs::Result<_> {
-            let promise = match ctx.eval::<Promise, _>(source) {
+            let promise = match ctx.eval_with_options::<Promise, _>(source, options) {
                 Ok(promise) => promise,
                 Err(_) if terminated() => return Ok(None),
                 Err(_) => {
