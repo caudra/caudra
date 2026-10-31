@@ -13,13 +13,10 @@ use crate::server::Server;
 use crate::session::{SessionState, Submission};
 use crate::turn::{Leftover, PromptDirective, PromptIdentity};
 
-/// Lists the prompts waiting in a session's queue.
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
-/// Replaces what a queued prompt says.
 pub(crate) const QUEUE_EDIT: &str = "_caudra/queue/edit";
 /// Takes a prompt out of the queue and answers it `cancelled`.
 pub(crate) const QUEUE_REMOVE: &str = "_caudra/queue/remove";
-/// Moves a queued prompt to another place in the queue.
 pub(crate) const QUEUE_MOVE: &str = "_caudra/queue/move";
 /// Tells every connection attached to a session what its queue holds now.
 const QUEUE_CHANGED: &str = "_caudra/queue/changed";
