@@ -10,14 +10,24 @@ use flate2::read::ZlibDecoder;
 use thiserror::Error;
 
 use crate::DocumentSource;
+use crate::model::Model;
 
+const MIB: usize = 1024 * 1024;
+/// What one prompt's PDFs may total, decoded, so a request that carries them
+/// stays well inside what providers accept.
+pub const MAX_PROMPT_PDF_BYTES: usize = 16 * MIB;
+/// [`MAX_PROMPT_PDF_BYTES`] as the base64 a prompt carries.
+pub const MAX_PROMPT_PDF_BASE64: usize = MAX_PROMPT_PDF_BYTES.div_ceil(3) * 4;
+pub const PDFS_TOO_LARGE: &str = "this prompt's PDFs are too large to send";
+pub const PDF_PAGES_OVER_BUDGET: &str =
+    "this prompt's PDFs have more pages than the model reads in one request";
+/// Readers find the header anywhere in a file's first kilobyte.
+pub const PDF_HEADER_WINDOW: usize = 1024;
 /// What a page is taken to weigh when the size alone estimates the count.
 /// Text pages usually weigh less, so the estimate errs high.
 const ESTIMATED_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ESTIMATED_PAGES: usize = 10_000;
 const PDF_MAGIC: &[u8] = b"%PDF-";
-/// Readers find the header anywhere in the first kilobyte.
-const HEADER_WINDOW: usize = 1024;
 /// Object stream bytes one estimate inflates at most.
 const MAX_INFLATED_BYTES: u64 = 8 * 1024 * 1024;
 const TYPE_KEY: &[u8] = b"/Type";
@@ -45,21 +55,61 @@ impl DocumentSource {
     /// from `uri`, named after the URI's last segment.
     pub fn attached(uri: &str, data: &str) -> Result<Self, AttachedPdfError> {
         let bytes = BASE64.decode(data)?;
-        let header = &bytes[..bytes.len().min(HEADER_WINDOW)];
-        if !header
-            .windows(PDF_MAGIC.len())
-            .any(|window| window == PDF_MAGIC)
-        {
+        Self::checked(uri, &bytes, || Arc::from(data))
+    }
+
+    /// The PDF `bytes` the user attached from `uri`, as [`Self::attached`]
+    /// takes one already encoded.
+    pub fn attached_bytes(uri: &str, bytes: &[u8]) -> Result<Self, AttachedPdfError> {
+        Self::checked(uri, bytes, || Arc::from(BASE64.encode(bytes)))
+    }
+
+    fn checked(
+        uri: &str,
+        bytes: &[u8],
+        data: impl FnOnce() -> Arc<str>,
+    ) -> Result<Self, AttachedPdfError> {
+        if !has_pdf_header(bytes) {
             return Err(AttachedPdfError::NotPdf);
         }
         Ok(Self {
             url: uri.to_owned(),
             filename: Some(file_name(uri)),
-            page_count: estimate_pages(&bytes),
+            page_count: estimate_pages(bytes),
             stored: None,
-            data: Some(Arc::from(data)),
+            data: Some(data()),
         })
     }
+}
+
+/// Whether `bytes`, a whole file or at least its first
+/// [`PDF_HEADER_WINDOW`] bytes, holds a PDF header.
+pub fn has_pdf_header(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(PDF_HEADER_WINDOW)]
+        .windows(PDF_MAGIC.len())
+        .any(|window| window == PDF_MAGIC)
+}
+
+/// Why a prompt cannot send PDFs that total more than
+/// [`MAX_PROMPT_PDF_BYTES`].
+pub fn pdfs_too_large() -> String {
+    format!(
+        "{PDFS_TOO_LARGE}: together they may total {} MiB",
+        MAX_PROMPT_PDF_BYTES / MIB
+    )
+}
+
+/// Why `model` cannot take a prompt's PDFs of about `pages` pages in one
+/// request, when it reads PDFs but fewer pages than that. A model that reads
+/// no PDF gets a note for each instead, so it refuses none.
+pub fn pdf_pages_over_budget(pages: usize, model: &Model) -> Option<String> {
+    let budget = model.pdf_page_budget();
+    (model.supports_pdf && pages > budget).then(|| {
+        format!(
+            "{PDF_PAGES_OVER_BUDGET}: about {pages} pages, and {} reads at most {budget}",
+            model.id
+        )
+    })
 }
 
 /// The pages `pdf` is taken to hold, erring high so a PDF too long for the

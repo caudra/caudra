@@ -62,9 +62,12 @@ A mention names a file, and optionally a line range:
 | `@src/main.rs:L42` | Line 42 |
 | `@src/main.rs:L42-L88` | Lines 42 to 88 |
 | `@src/` | A listing of the directory |
+| `@docs/spec.pdf` | The PDF, attached to your message |
 | `@"my notes.md"` | Quote a path that contains spaces |
 
 At send time Caudra reads each mentioned file and puts the contents in the request ahead of your message, so the model has them without spending a turn on `file_read`. The reading goes through `file_read` itself, so truncation limits, binary detection and line numbering match what the model sees when it calls the tool. An image lands as a real image when the model supports vision. A file that is missing, binary or past the per-turn budget is reported to the model as a short note rather than silently omitted.
+
+Caudra attaches a mentioned PDF to your message, so a model that reads PDFs reads the file itself. Any other model gets a note with the file's name and page count. Caudra attaches the whole file even when the mention names lines, and attaches a file you mention twice only once. A file counts as a PDF when its name ends in `.pdf` and it has a PDF header. Caudra reads a `.pdf` file without that header the way it reads any other file. The PDFs in one message may total 16 MiB, and their pages must fit what the model reads in one request. A PDF past either limit reaches the model as a note. In a [remote workspace](/docs/remote-workspaces/), Caudra reads a mentioned PDF like any other file and does not attach it.
 
 The transcript keeps the short `@src/main.rs:L42-L88` you typed. Contents are read once, when you send, so a later turn sees what the file said at that moment.
 
