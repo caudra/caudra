@@ -1,0 +1,269 @@
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test"
+import { act } from "react"
+import { createRoot, type Root } from "react-dom/client"
+import Screencast from "./screencast"
+import type { Frame } from "./client"
+import type { ClientMessage } from "./schema"
+
+const HEADER: Frame["header"] = {
+  seq: 1,
+  ts: 0,
+  width: 1280,
+  height: 800,
+  level: 0,
+  offsetTop: 0,
+  scrollX: 0,
+  scrollY: 0,
+  still: false
+}
+const FRAME: Frame = { header: HEADER, jpeg: new Uint8Array([1, 2, 3]) }
+const bitmapDescriptor = Object.getOwnPropertyDescriptor(globalThis, "createImageBitmap")
+const roots: Root[] = []
+const draw = mock(() => {})
+const closed = mock(() => {})
+let context: ReturnType<typeof spyOn>
+
+beforeEach(() => {
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  draw.mockClear()
+  closed.mockClear()
+  context = spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation((() => ({
+    drawImage: draw
+  })) as unknown as HTMLCanvasElement["getContext"])
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    writable: true,
+    value: async () => ({ width: 1280, height: 657, close: closed })
+  })
+})
+
+afterEach(() => {
+  for (const root of roots.splice(0)) act(() => root.unmount())
+  document.body.innerHTML = ""
+  context.mockRestore()
+  if (bitmapDescriptor) Object.defineProperty(globalThis, "createImageBitmap", bitmapDescriptor)
+  else Reflect.deleteProperty(globalThis, "createImageBitmap")
+})
+
+function mount(enabled = true) {
+  const sent: ClientMessage[] = []
+  let deliver: (frame: Frame) => void = () => {}
+  let subscribed = false
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  roots.push(root)
+  act(() =>
+    root.render(
+      <Screencast
+        enabled={enabled}
+        cursor={null}
+        selection="selected text"
+        send={(message) => {
+          sent.push(message)
+        }}
+        ack={(message) => {
+          sent.push(message)
+        }}
+        subscribe={(listener) => {
+          deliver = listener
+          subscribed = true
+          return () => {
+            subscribed = false
+          }
+        }}
+      />
+    )
+  )
+  const canvas = container.querySelector("canvas")!
+  const keyboard = container.querySelector("textarea")!
+  return {
+    container,
+    root,
+    canvas,
+    keyboard,
+    sent,
+    frame: (frame = FRAME) => deliver(frame),
+    subscribed: () => subscribed
+  }
+}
+
+test("uses header CSS geometry even when the first JPEG has a different height, and ACKs after drawing", async () => {
+  const view = mount()
+  view.frame()
+  expect(view.sent).toEqual([])
+  await act(async () => {})
+  expect(view.canvas.style.aspectRatio).toBe("1280 / 800")
+  expect(view.canvas.width).toBe(1280)
+  expect(view.canvas.height).toBe(657)
+  expect(draw).toHaveBeenCalledTimes(1)
+  expect(closed).toHaveBeenCalledTimes(1)
+  expect(view.sent).toEqual([{ type: "ack", seq: 1 }])
+})
+
+test("disposes a decoded bitmap without drawing or ACKing into an unmounted viewer", async () => {
+  const view = mount()
+  view.frame()
+  act(() => view.root.unmount())
+  roots.splice(roots.indexOf(view.root), 1)
+  await act(async () => {})
+  expect(view.subscribed()).toBe(false)
+  expect(draw).not.toHaveBeenCalled()
+  expect(closed).toHaveBeenCalledTimes(1)
+  expect(view.sent).toEqual([])
+})
+
+test("a bad image releases flow control and displays a decode failure", async () => {
+  Object.defineProperty(globalThis, "createImageBitmap", {
+    configurable: true,
+    value: async () => {
+      throw new Error("Invalid JPEG")
+    }
+  })
+  const view = mount()
+  await act(async () => {
+    view.frame()
+  })
+  expect(view.container.querySelector('[role="alert"]')?.textContent).toContain("Could not decode")
+  expect(view.sent).toContainEqual({ type: "ack", seq: 1 })
+})
+
+test("page shortcuts never reach the app, while toolbar keys retain native behavior", () => {
+  const view = mount()
+  const appKey = mock(() => {})
+  window.addEventListener("keydown", appKey)
+  try {
+    act(() =>
+      view.keyboard.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "k",
+          code: "KeyK",
+          ctrlKey: true,
+          bubbles: true,
+          cancelable: true
+        })
+      )
+    )
+    expect(appKey).not.toHaveBeenCalled()
+    expect(view.sent).toContainEqual(
+      expect.objectContaining({ type: "key", key: "k", modifiers: 2 })
+    )
+    const event = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+    view.container.querySelector("button")!.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(false)
+    expect(appKey).toHaveBeenCalledTimes(1)
+  } finally {
+    window.removeEventListener("keydown", appKey)
+  }
+})
+
+test("touch forwards both fingers with stable IDs rather than zooming the canvas", async () => {
+  const view = mount()
+  await act(async () => {
+    view.frame()
+  })
+  spyOn(view.canvas, "getBoundingClientRect").mockReturnValue({
+    left: 10,
+    top: 20,
+    width: 640,
+    height: 400
+  } as DOMRect)
+  const event = new Event("touchstart", { bubbles: true, cancelable: true })
+  Object.defineProperty(event, "touches", {
+    value: [
+      { clientX: 330, clientY: 220, identifier: 7 },
+      { clientX: 410, clientY: 260, identifier: 8 }
+    ]
+  })
+  act(() => view.canvas.dispatchEvent(event))
+  expect(event.defaultPrevented).toBe(true)
+  expect(view.sent).toContainEqual({
+    type: "touch",
+    event: "touchStart",
+    points: [
+      { x: 640, y: 400, id: 7 },
+      { x: 800, y: 480, id: 8 }
+    ]
+  })
+})
+
+test("an agent-owned view neither captures touch nor forwards keyboard input", () => {
+  const view = mount(false)
+  const touch = new Event("touchstart", { bubbles: true, cancelable: true })
+  act(() => {
+    view.canvas.dispatchEvent(touch)
+    view.keyboard.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true }))
+  })
+  expect(touch.defaultPrevented).toBe(false)
+  expect(view.sent).toEqual([])
+  expect(view.canvas.tabIndex).toBe(-1)
+})
+
+test("the keyboard relay can delete repeatedly without relying on physical key events", () => {
+  const view = mount()
+  for (let i = 0; i < 2; i++) {
+    expect(view.keyboard.value.length).toBeGreaterThan(0)
+    act(() => {
+      view.keyboard.value = ""
+      view.keyboard.dispatchEvent(
+        new InputEvent("input", { inputType: "deleteContentBackward", bubbles: true })
+      )
+    })
+  }
+  expect(
+    view.sent.map((message) => message.type === "key" && [message.event, message.key])
+  ).toEqual([
+    ["keyDown", "Backspace"],
+    ["keyUp", "Backspace"],
+    ["keyDown", "Backspace"],
+    ["keyUp", "Backspace"]
+  ])
+})
+
+test("text insertion strips the relay anchor and lets unidentified virtual keys edit locally", () => {
+  const view = mount()
+  const key = new KeyboardEvent("keydown", {
+    key: "Unidentified",
+    keyCode: 229,
+    bubbles: true,
+    cancelable: true
+  })
+  act(() => {
+    view.keyboard.dispatchEvent(key)
+    view.keyboard.value += "語"
+    view.keyboard.dispatchEvent(
+      new InputEvent("input", { inputType: "insertText", data: "語", bubbles: true })
+    )
+  })
+  expect(key.defaultPrevented).toBe(false)
+  expect(view.sent).toEqual([{ type: "insertText", text: "語" }])
+})
+
+test("leaving the browser keyboard releases held keys", () => {
+  const view = mount()
+  act(() => {
+    view.keyboard.focus()
+    view.keyboard.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Shift",
+        code: "ShiftLeft",
+        shiftKey: true,
+        bubbles: true
+      })
+    )
+    view.keyboard.blur()
+  })
+  expect(view.sent).toContainEqual(
+    expect.objectContaining({ type: "key", event: "keyUp", key: "Shift", modifiers: 0 })
+  )
+})
+
+test("keyboard controls stay mounted when focus leaves the page", () => {
+  const view = mount()
+  const buttons = [...view.container.querySelectorAll("button")]
+  act(() => view.canvas.focus())
+  expect([...view.container.querySelectorAll("button")]).toEqual(buttons)
+  act(() => view.canvas.blur())
+  expect([...view.container.querySelectorAll("button")]).toEqual(buttons)
+  expect(buttons.map((button) => button.textContent)).toEqual(["Keyboard", "Release keyboard"])
+})

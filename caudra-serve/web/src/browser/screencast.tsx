@@ -1,0 +1,367 @@
+import { useEffect, useRef, useState } from "react"
+import { flushSync } from "react-dom"
+import type { Frame } from "./client"
+import {
+  keyMessage,
+  modifiers,
+  mouseButton,
+  point,
+  resizeMessage,
+  touchPoints,
+  wheelDelta
+} from "./input"
+import type { ClientMessage, ServerMessage } from "./schema"
+
+const ESCAPE_WINDOW_MS = 600
+const TEXT_ANCHOR = "\u200b"
+const TOUCH_EVENTS = {
+  touchstart: "touchStart",
+  touchmove: "touchMove",
+  touchend: "touchEnd",
+  touchcancel: "touchCancel"
+} as const
+type Cursor = Extract<ServerMessage, { type: "agentCursor" }>
+export type BrowserViewProps = {
+  subscribe: (listener: (frame: Frame) => void) => () => void
+  send: (message: ClientMessage) => void
+  ack: (message: ClientMessage) => void
+  enabled: boolean
+  cursor: Cursor | null
+  selection: string
+}
+
+export default function Screencast({
+  subscribe,
+  send,
+  ack,
+  enabled,
+  cursor,
+  selection
+}: BrowserViewProps) {
+  const stage = useRef<HTMLDivElement>(null)
+  const canvas = useRef<HTMLCanvasElement>(null)
+  const keyboard = useRef<HTMLTextAreaElement>(null)
+  const [focused, setFocused] = useState(false)
+  const [mobileKeyboard, setMobileKeyboard] = useState(false)
+  const [frameError, setFrameError] = useState(false)
+  const viewport = useRef({ width: 1, height: 1 })
+  const composing = useRef(false)
+  const heldKeys = useRef(new Map<string, ReturnType<typeof keyMessage>>())
+  const escape = useRef(0)
+  const selectionRef = useRef(selection)
+  selectionRef.current = selection
+
+  useEffect(() => {
+    const element = canvas.current!
+    let disposed = false
+    let newest = -1
+    const unsubscribe = subscribe((frame) => {
+      const { header, jpeg } = frame
+      newest = header.seq
+      void createImageBitmap(new Blob([new Uint8Array(jpeg)], { type: "image/jpeg" }))
+        .then((bitmap) => {
+          try {
+            if (disposed || header.seq !== newest) return
+            element.width = bitmap.width
+            element.height = bitmap.height
+            element.style.aspectRatio = `${header.width} / ${header.height}`
+            viewport.current = { width: header.width, height: header.height }
+            element.getContext("2d")?.drawImage(bitmap, 0, 0)
+            element.dataset.frame = String(header.seq)
+            setFrameError(false)
+          } finally {
+            bitmap.close()
+          }
+        })
+        .catch(() => {
+          if (!disposed) setFrameError(true)
+        })
+        .finally(() => {
+          if (!disposed) ack({ type: "ack", seq: header.seq })
+        })
+    })
+    return () => {
+      disposed = true
+      unsubscribe()
+    }
+  }, [subscribe, ack])
+
+  useEffect(() => {
+    const element = stage.current!
+    let last = ""
+    const resize = () => {
+      const rect = element.getBoundingClientRect()
+      if (!rect.width || !rect.height) return
+      const message = resizeMessage(rect, devicePixelRatio, matchMedia("(pointer: coarse)").matches)
+      const next = JSON.stringify(message)
+      if (next !== last) {
+        last = next
+        ack(message)
+      }
+    }
+    const observer = new ResizeObserver(resize)
+    observer.observe(element)
+    window.addEventListener("resize", resize)
+    resize()
+    return () => {
+      observer.disconnect()
+      window.removeEventListener("resize", resize)
+    }
+  }, [ack])
+
+  useEffect(() => {
+    const element = canvas.current!
+    const wheel = (event: WheelEvent) => {
+      if (
+        !enabled ||
+        (document.activeElement !== element && document.activeElement !== keyboard.current)
+      )
+        return
+      event.preventDefault()
+      send({
+        type: "wheel",
+        ...point(event.clientX, event.clientY, element.getBoundingClientRect(), viewport.current),
+        ...wheelDelta(event, viewport.current.height),
+        modifiers: modifiers(event)
+      })
+    }
+    const touch = (event: TouchEvent) => {
+      if (!enabled) return
+      event.preventDefault()
+      if (event.type === "touchstart") element.focus({ preventScroll: true })
+      send({
+        type: "touch",
+        event: TOUCH_EVENTS[event.type as keyof typeof TOUCH_EVENTS],
+        points: touchPoints(
+          Array.from(event.touches),
+          element.getBoundingClientRect(),
+          viewport.current
+        )
+      })
+    }
+    element.addEventListener("wheel", wheel, { passive: false })
+    for (const type of Object.keys(TOUCH_EVENTS))
+      element.addEventListener(type, touch as EventListener, {
+        passive: false
+      })
+    return () => {
+      element.removeEventListener("wheel", wheel)
+      for (const type of Object.keys(TOUCH_EVENTS))
+        element.removeEventListener(type, touch as EventListener)
+    }
+  }, [send, enabled])
+
+  const releaseKeys = () => {
+    for (const key of heldKeys.current.values()) send(key)
+    heldKeys.current.clear()
+  }
+  const forwardKey = (event: React.KeyboardEvent, down: boolean, text = true) => {
+    const key = event.code || event.key
+    if (down) heldKeys.current.set(key, { ...keyMessage(event, false), modifiers: 0 })
+    else heldKeys.current.delete(key)
+    send(keyMessage(event, down, text))
+  }
+  const release = () => {
+    releaseKeys()
+    send({ type: "touch", event: "touchCancel", points: [] })
+    if (composing.current) send({ type: "ime", text: "", selStart: 0, selEnd: 0 })
+    composing.current = false
+    keyboard.current?.blur()
+    canvas.current?.blur()
+    setMobileKeyboard(false)
+    setFocused(false)
+  }
+  const handleKey = (event: React.KeyboardEvent, down: boolean) => {
+    if (event.target !== canvas.current && event.target !== keyboard.current) return
+    event.stopPropagation()
+    if (!enabled || event.nativeEvent.isComposing || composing.current) return
+    if (event.key === "Unidentified" || event.keyCode === 229) return
+    if (down && event.key === "Escape") {
+      const now = performance.now()
+      if (escape.current && now - escape.current < ESCAPE_WINDOW_MS) {
+        event.preventDefault()
+        release()
+        return
+      }
+      escape.current = now
+    }
+    if ((event.ctrlKey || event.metaKey) && ["v", "c", "x"].includes(event.key.toLowerCase())) {
+      return
+    }
+    if (
+      event.target === keyboard.current &&
+      event.key.length === 1 &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      forwardKey(event, down, false)
+      return
+    }
+    event.preventDefault()
+    forwardKey(event, down)
+  }
+  const mouse = (
+    event: React.PointerEvent<HTMLCanvasElement>,
+    kind: "mousePressed" | "mouseReleased" | "mouseMoved"
+  ) => {
+    if (event.pointerType === "touch" || !enabled) return
+    if (kind === "mousePressed") {
+      event.preventDefault()
+      keyboard.current?.focus({ preventScroll: true })
+      event.currentTarget.setPointerCapture(event.pointerId)
+    }
+    send({
+      type: "mouse",
+      event: kind,
+      ...point(
+        event.clientX,
+        event.clientY,
+        event.currentTarget.getBoundingClientRect(),
+        viewport.current
+      ),
+      button: kind === "mouseMoved" ? "none" : mouseButton(event.button),
+      buttons: event.buttons,
+      clickCount: Math.max(1, event.detail),
+      modifiers: modifiers(event)
+    })
+  }
+  return (
+    <div
+      className="browser-view"
+      onKeyDown={(event) => handleKey(event, true)}
+      onKeyUp={(event) => handleKey(event, false)}
+      onPaste={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        if (enabled)
+          send({
+            type: "paste",
+            text: event.clipboardData.getData("text/plain")
+          })
+      }}
+      onCopy={(event) => {
+        event.preventDefault()
+        event.stopPropagation()
+        event.clipboardData.setData("text/plain", selectionRef.current)
+      }}
+    >
+      <div className="browser-view-tools">
+        <span>
+          {focused
+            ? "Keyboard captured. Press Escape twice to release it."
+            : "Click the page to interact"}
+        </span>
+        <button
+          className="browser-button"
+          disabled={!enabled}
+          onClick={() => {
+            flushSync(() => setMobileKeyboard(true))
+            keyboard.current?.focus({ preventScroll: true })
+          }}
+        >
+          Keyboard
+        </button>
+        <button className="browser-button" disabled={!focused} onClick={release}>
+          Release keyboard
+        </button>
+      </div>
+      <div ref={stage} className="browser-stage">
+        <canvas
+          ref={canvas}
+          tabIndex={enabled ? 0 : -1}
+          aria-label="Browser page"
+          data-testid="browser-canvas"
+          className={enabled ? "browser-canvas" : "browser-canvas browser-readonly"}
+          onFocus={() => setFocused(true)}
+          onBlur={() => {
+            releaseKeys()
+            setFocused(false)
+          }}
+          onPointerDown={(event) => mouse(event, "mousePressed")}
+          onPointerUp={(event) => mouse(event, "mouseReleased")}
+          onPointerMove={(event) => mouse(event, "mouseMoved")}
+          onContextMenu={(event) => event.preventDefault()}
+        />
+        {cursor && (
+          <div className="browser-agent-action" role="status">
+            Agent: {cursor.action} at {Math.round(cursor.x)}, {Math.round(cursor.y)}
+          </div>
+        )}
+        {frameError && (
+          <p role="alert" className="browser-empty">
+            Could not decode the browser frame.
+          </p>
+        )}
+        <textarea
+          ref={keyboard}
+          aria-label="Type into browser page"
+          className={mobileKeyboard ? "browser-keyboard active" : "browser-keyboard"}
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          disabled={!enabled}
+          defaultValue={TEXT_ANCHOR}
+          tabIndex={mobileKeyboard ? 0 : -1}
+          onFocus={(event) => {
+            setFocused(true)
+            const end = event.currentTarget.value.length
+            event.currentTarget.setSelectionRange(end, end)
+          }}
+          onBlur={() => {
+            releaseKeys()
+            setFocused(false)
+            setMobileKeyboard(false)
+          }}
+          onCompositionStart={() => {
+            composing.current = true
+          }}
+          onCompositionUpdate={(event) =>
+            send({
+              type: "ime",
+              text: event.data,
+              selStart: event.data.length,
+              selEnd: event.data.length
+            })
+          }
+          onCompositionEnd={(event) => {
+            composing.current = false
+            send(
+              event.data
+                ? { type: "insertText", text: event.data }
+                : { type: "ime", text: "", selStart: 0, selEnd: 0 }
+            )
+            event.currentTarget.value = TEXT_ANCHOR
+          }}
+          onInput={(event) => {
+            if (composing.current) return
+            const native = event.nativeEvent as InputEvent
+            if (
+              native.inputType === "insertCompositionText" ||
+              native.inputType === "insertFromComposition"
+            )
+              return
+            if (native.inputType === "deleteContentBackward") {
+              const key = {
+                key: "Backspace",
+                code: "Backspace",
+                keyCode: 8,
+                location: 0,
+                repeat: false,
+                altKey: false,
+                ctrlKey: false,
+                metaKey: false,
+                shiftKey: false
+              }
+              send(keyMessage(key, true))
+              send(keyMessage(key, false))
+            } else {
+              const text = event.currentTarget.value.replace(/^\u200b/, "")
+              if (text) send({ type: "insertText", text })
+            }
+            event.currentTarget.value = TEXT_ANCHOR
+          }}
+        />
+      </div>
+    </div>
+  )
+}

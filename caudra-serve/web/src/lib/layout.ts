@@ -9,6 +9,7 @@ export interface PanelSearch {
   file?: string
   diff?: string
   browser?: string
+  tab?: string
   media?: string
 }
 export interface SessionLayout {
@@ -30,7 +31,7 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
   if (isPanel(search.panel)) result.panel = search.panel
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
-  for (const key of ["file", "diff", "browser"] as const) {
+  for (const key of ["file", "diff", "browser", "tab"] as const) {
     const value = search[key]
     if (typeof value === "string" && value.length <= MAX_LINK_VALUE) result[key] = value
   }

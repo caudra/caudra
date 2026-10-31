@@ -127,7 +127,7 @@ The server keeps each browser's record in `serve/devices.json` in the [state dir
 
 The experimental web UI has a sidebar for projects and sessions, a central [chat](#chat), and a collapsible right panel. Drag the dividers to resize the sidebar and right panel. The page remembers the widths and selected panel for each session in this browser.
 
-The right panel has **Files**, **Changes**, **Browser**, **Terminal**, and **Preview** tabs. **Files** and **Changes** open the [workbench](#files-and-changes-experimental). **Terminal** holds the [terminal tabs](#terminals). **Preview** opens [images, PDFs, and HTML pages](#media-and-html-previews-experimental). **Browser** shows **Arrives in a later update**. Closing the right panel offers an **Undo** button.
+The right panel has **Files**, **Changes**, **Browser**, **Terminal**, and **Preview** tabs. **Files** and **Changes** open the [workbench](#files-and-changes-experimental). **Terminal** holds the [terminal tabs](#terminals). **Preview** opens [images, PDFs, and HTML pages](#media-and-html-previews-experimental). **Browser** opens the project's [built-in browser](#built-in-browser-experimental). Closing the right panel offers an **Undo** button.
 
 Below 768 pixels wide, the page shows one panel at a time. The bottom bar switches between **Chat**, **Files**, **Changes**, **Browser**, and **Terminal**. The sidebar opens as a sheet. The composer follows the visible viewport when the keyboard opens, and the bottom bar leaves room for the phone's home indicator.
 
@@ -364,15 +364,23 @@ Each terminal streams over a WebSocket at `GET /api/terminals/<id>/connect?curso
 
 ## Built-in browser (experimental)
 
-The server runs one Chromium per project for the agent to use. The `browser` module of the `code` tool opens tabs, reads a page as an element list, clicks and types, runs JavaScript, and saves screenshots. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, and otherwise the module says to start `caudra serve`. The web UI panel that shows the tabs comes in a later update.
+The server runs one Chromium per project, shared by you and the agent. The `browser` module of the `code` tool opens tabs, reads a page as an element list, clicks and types, runs JavaScript, and saves screenshots. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, and otherwise the module says to start `caudra serve`.
+
+Open **Browser** in the right panel, or in the phone's bottom bar, to see the project's tabs. Enter a URL or choose **Local ports** to open a dev server on the machine running Caudra. Tabs show their title, loading state, and owner. Back, forward, reload, and stop work on the selected tab. Selecting a tab adds `?panel=browser&tab=<id>` to the session link. A reload reattaches to that tab while the server still has it.
+
+Each tab is **Agent**, **You**, or **Free**. An agent-controlled tab stays read-only until you choose **Take over**. **Hand back to agent** makes a user-controlled tab available again. While you control it, the agent cannot read or act on it. Agent-created tabs and title changes appear live. Hiding the panel or the browser window disconnects the viewer and leaves the project's browser running. When you return, the viewer reattaches without replaying earlier clicks or keystrokes.
+
+Click the page to send it mouse and keyboard input. Press Escape twice to release the keyboard. On a phone, touch input reaches the page. Choose **Keyboard** to type into its focused field. Text paste and IME composition work through the viewer. Page alerts, confirmations, prompts, and select menus appear as controls above the viewer. The download list shows transfers on the server. File upload is not available in this panel yet.
 
 The server looks for a browser in this order: `[browser] executable` in the global `caudra.toml`, the `CAUDRA_BROWSER`, `CHROME_PATH`, and `BROWSER_EXECUTABLE` variables, Chrome, Chromium, Edge, or Brave on `PATH` or in their usual install directories, then a Chrome for Testing or Playwright download. A project `caudra.toml` cannot set `[browser]`. The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
+
+When the server finds no browser, the panel offers the headless shell or full Chrome and downloads nothing until you choose **Download browser**. The download is 100 to 200 MB, depending on platform and version, and the panel shows its progress.
 
 Each project gets its own browser profile under the state directory. The browser starts with the first agent call or viewer. It stops when no viewer has been open and no agent call has come for 5 minutes. The agent may open `http`, `https`, `data:`, and `about:blank` URLs only. Every tab has an owner. A tab the agent opens is the agent's, and input from a viewer on an unclaimed tab makes it the user's. The agent's calls on a tab the user controls fail until the user hands it back. Page text, titles, and console lines reach the model marked as untrusted.
 
 A screenshot needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size. Reads such as `snapshot` and `console` ask for approval like other reads, and `open`, `act`, `evaluate`, and a screenshot ask like edits.
 
-DevTools needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
+**DevTools** opens the selected tab's tools inside the panel, through the server's scoped proxy. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. The panel draws streamed frames and raster favicons without loading the page's images or scripts into Caudra's own origin. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
 
 ## API
 
