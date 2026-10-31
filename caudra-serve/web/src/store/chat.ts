@@ -11,6 +11,7 @@ import { rewoundSession } from "@/composer/rewind"
 import { emptySession, NOT_FOLLOWED_TEXT, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
 import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } from "@/chat/types"
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
+import type { RenameParams } from "@/sessions/rename"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
@@ -70,6 +71,9 @@ export interface ChatState {
   favoriteModel: (modelId: string, favorite: boolean) => Promise<void>
   rewindPrompt: (sessionId: string, messageId: string) => Promise<void>
   retryPrompt: (sessionId: string) => Promise<void>
+  forkSession: (id: string, messageId?: string) => Promise<void>
+  renameOpenSession: (params: RenameParams) => Promise<{ title: string }>
+  canRenameSession: () => boolean
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<void>
   chatConnection: ChatConnection
@@ -105,7 +109,7 @@ export interface ChatState {
   takeOver: (sessionId: string, when: TakeOverWhen) => Promise<void>
   /** A page of the server's sessions, newest first: the newest page, or the
    * one `cursor` starts. */
-  listSessions: (cursor?: string) => Promise<SessionPage>
+  listSessions: (cursor?: string, archived?: boolean) => Promise<SessionPage>
 }
 
 /** A load's failure, naming where the session runs. */
@@ -302,6 +306,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (next) patch(sessionId, next)
         else if (channel) void load(channel, channelNumber, sessionId, false)
       },
+      sessionRenamed: ({ sessionId, title }) => get().sessionRenamed(sessionId, title),
       structured: (notification) => deliver(notification.sessionId, { type: "structured", notification }),
       backgroundTask: (report) => deliver(report.sessionId, { type: "background-task", report }),
       models: (modelCatalog) => set({ modelCatalog }),
@@ -866,6 +871,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!channel || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_CONNECTED)
         await channel.retry(sessionId)
       },
+      canRenameSession: () => channel?.supportsSessionRename() ?? false,
+      renameOpenSession: async (params) => (await connect()).renameSession(params),
+      forkSession: async (id, messageId) => {
+        const through = await connect()
+        const cwd = get().sessions[id]?.cwd ?? (await api.directory(id)).cwd
+        const forked = await through.forkSession({ sessionId: id, cwd, mcpServers: [], ...(messageId ? { messageId } : {}) })
+        get().open({ id: forked.sessionId, cwd, title: get().sessions[id]?.title ?? null })
+        void get().refreshSessions()
+      },
       outputPage: async (sessionId, toolCallId, handle, offset) => {
         if (!channel) throw new Error(NOT_CONNECTED)
         return channel.outputPage(sessionId, toolCallId, handle, offset, STRUCTURED_OUTPUT_PAGE_BYTES)
@@ -1024,9 +1038,10 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         const cwd = session.cwd ?? (await api.directory(sessionId)).cwd
         get().open({ id: sessionId, cwd, title: session.title })
       },
-      listSessions: async (cursor) => {
+      listSessions: async (cursor, archived) => {
         const through = await connect()
-        const listed = await through.listSessions(cursor)
+        if (archived && !through.supportsSessionArrangement()) throw new Error("Select a project to view archived sessions on this server")
+        const listed = await through.listSessions(cursor, undefined, archived)
         return { sessions: listed.sessions.map(listedSession), nextCursor: listed.nextCursor ?? null }
       },
     }

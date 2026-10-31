@@ -1,0 +1,256 @@
+import { expect, test, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import {
+  HOLD_PROMPT,
+  HOLD_STATUS,
+  IMAGE_PROMPT,
+  IMAGE_REPLY,
+  SMOKE_PROMPT,
+  SMOKE_REPLY,
+} from "./model"
+
+const exec = promisify(execFile)
+const SEARCH_WORD = "woven-saffron"
+const MAIN_BRANCH = "session-main"
+type TestWindow = Window & { sessionSocket?: WebSocket }
+
+async function rpc(page: Page, method: string, params: Record<string, unknown>) {
+  return page.evaluate(
+    ({ method, params }) =>
+      new Promise((resolve, reject) => {
+        const socket = (window as TestWindow).sessionSocket!
+        const id = `e2e-${crypto.randomUUID()}`
+        const timer = setTimeout(() => {
+          socket.removeEventListener("message", hear)
+          reject(new Error("ACP fixture request timed out"))
+        }, 15_000)
+        const hear = (event: MessageEvent) => {
+          const message = JSON.parse(event.data)
+          if (message.id !== id) return
+          clearTimeout(timer)
+          socket.removeEventListener("message", hear)
+          if (message.error) reject(new Error(JSON.stringify(message.error)))
+          else resolve(message.result)
+        }
+        socket.addEventListener("message", hear)
+        socket.send(JSON.stringify({ jsonrpc: "2.0", id, method, params }))
+      }),
+    { method, params }
+  )
+}
+
+test("manage conversations, search messages, fork and finish a background turn", async ({
+  page,
+}, info) => {
+  test.setTimeout(180_000)
+  page.setDefaultTimeout(15_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const root = join(runtime.project, `sessions-${info.project.name}`)
+  await mkdir(root)
+  await writeFile(join(root, "fixture.txt"), "Hello from the sessions fixture.\n")
+  const git = (...args: string[]) => exec("git", args, { cwd: root, env: runtime.env })
+  await git("init", "-b", MAIN_BRANCH)
+  await git("config", "user.name", "Session test")
+  await git("config", "user.email", "session@example.invalid")
+  await git("config", "commit.gpgsign", "false")
+  await git("add", ".")
+  await git("commit", "-m", "test: session fixture")
+  const errors: string[] = []
+  const forks: { sessionId: string; messageId: string }[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("console", (message) => {
+    if (message.type() === "error" && message.text().includes("Content Security Policy"))
+      errors.push(message.text())
+  })
+  page.on("websocket", (socket) =>
+    socket.on("framesent", ({ payload }) => {
+      const message = JSON.parse(payload.toString())
+      if (message.method === "_caudra/session/fork") forks.push(message.params)
+    })
+  )
+  await page.addInitScript(() => {
+    const Native = window.WebSocket
+    window.WebSocket = class extends Native {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols)
+        if (String(url).endsWith("/api/acp")) (window as TestWindow).sessionSocket = this
+      }
+    }
+  })
+  const { stdout } = await exec(runtime.binary, ["serve"], {
+    env: runtime.env,
+    cwd: runtime.project,
+  })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!(await page.getByTestId("cwd").isVisible()))
+    await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(root)
+  await page.getByTestId("new-session").click()
+  const input = page.getByTestId("prompt")
+  await expect(input).toBeVisible()
+  const first = new URL(page.url()).pathname.split("/").at(-1)!
+  await input.fill(`${SMOKE_PROMPT} ${SEARCH_WORD} ${info.project.name}`)
+  await input.press("Enter")
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await input.fill(IMAGE_PROMPT)
+  await input.press("Enter")
+  await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+
+  await page.getByRole("button", { name: "New session", exact: true }).click()
+  const flow = page.getByRole("dialog", { name: "New session", exact: true })
+  await flow
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: `sessions-${info.project.name}` })
+  await flow.getByTestId("new-session").click()
+  await expect(flow).not.toBeVisible()
+  await expect.poll(() => new URL(page.url()).pathname.split("/").at(-1)).not.toBe(first)
+  const second = new URL(page.url()).pathname.split("/").at(-1)!
+  await input.fill(IMAGE_PROMPT)
+  await input.press("Enter")
+  await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await rpc(page, "session/close", { sessionId: first })
+
+  const phone = info.project.name === "phone"
+  const sidebar = async () => {
+    if (!phone) return
+    const sheet = page.getByRole("dialog", { name: "Sidebar", exact: true })
+    if ((await sheet.evaluateAll((sheets) => sheets[0]?.getAttribute("data-state"))) === "open")
+      return
+    await expect(sheet).not.toBeVisible()
+    await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    await expect(sheet).toHaveAttribute("data-state", "open")
+  }
+  const hideSidebar = async () => {
+    if (phone) {
+      await page.keyboard.press("Escape")
+      await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
+    }
+  }
+  const row = (id: string) => page.locator(`[data-testid="session-row"][data-session-id="${id}"]`)
+  const action = async (id: string, label: string) => {
+    await row(id)
+      .locator("..")
+      .getByRole("button", { name: /^Actions for / })
+      .click()
+    await page.getByRole("menuitem", { name: label, exact: true }).click()
+  }
+  await sidebar()
+  await page
+    .getByTestId("project")
+    .filter({ hasText: `sessions-${info.project.name}` })
+    .click()
+  await expect(row(first)).toBeVisible()
+  await action(first, "Rename")
+  const title = `Research ${info.project.name}`
+  await page.getByRole("textbox", { name: "Session title", exact: true }).fill(title)
+  await page.getByRole("button", { name: "Save", exact: true }).click()
+  await expect(row(first)).toContainText(title)
+  await action(first, "Pin")
+  await action(second, "Pin")
+  const pins = page.locator('[data-section="pinned"] [data-testid="session-row"]')
+  await expect(pins).toHaveCount(2)
+  await action(second, "Move pin up")
+  await expect(pins.first()).toHaveAttribute("data-session-id", second)
+  await row(second).focus()
+  await page.keyboard.press("Alt+Shift+ArrowDown")
+  await expect(pins.first()).toHaveAttribute("data-session-id", first)
+  if (!phone) {
+    await row(second).locator("../..").dragTo(row(first).locator("../.."))
+    await expect(pins.first()).toHaveAttribute("data-session-id", second)
+  }
+  await action(first, "Archive")
+  await expect(row(first)).toHaveCount(0)
+  await page
+    .locator("[data-sonner-toast]")
+    .filter({ hasText: "Session archived" })
+    .getByRole("button", { name: "Undo", exact: true })
+    .click()
+  if (phone)
+    await expect(page.getByRole("dialog", { name: "Sidebar", exact: true })).not.toBeVisible()
+  await sidebar()
+  await expect(row(first)).toBeVisible()
+  await action(first, "Archive")
+  await page.getByText("Archived", { exact: true }).click()
+  await expect(row(first)).toBeVisible()
+  await action(first, "Unarchive")
+  await expect(pins.filter({ hasText: title })).toBeVisible()
+  await hideSidebar()
+
+  await page.getByRole("button", { name: "Search everything", exact: true }).click()
+  const palette = page.getByRole("dialog", { name: "Go to anything", exact: true })
+  await palette.getByRole("combobox").fill(SEARCH_WORD)
+  const match = palette
+    .getByRole("group", { name: "In messages", exact: true })
+    .getByRole("option")
+    .filter({ hasText: title })
+  await expect(match).toBeVisible()
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-palette.png`),
+    animations: "disabled",
+  })
+  await match.click()
+  await expect(page).toHaveURL(new RegExp(`/sessions/${first}`))
+  await page.reload()
+  await expect(page.getByTestId("prompt")).toBeEnabled()
+  await page.getByRole("button", { name: "Fork from here", exact: true }).last().click()
+  await expect.poll(() => new URL(page.url()).pathname.split("/").at(-1)).not.toBe(first)
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByText(IMAGE_REPLY, { exact: true })).not.toBeVisible()
+  expect(forks).toHaveLength(1)
+  expect(forks[0]?.sessionId).toBe(first)
+  expect(forks[0]?.messageId).toBeTruthy()
+  await sidebar()
+  await page
+    .getByTestId("project")
+    .filter({ hasText: `sessions-${info.project.name}` })
+    .click()
+  await row(first).click()
+  await input.fill(HOLD_PROMPT)
+  await input.press("Enter")
+  await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
+  await sidebar()
+  await row(second).click()
+  await sidebar()
+  await expect(row(first).getByTestId("attention-pill")).toHaveAttribute(
+    "data-attention",
+    "working"
+  )
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-sidebar.png`),
+    animations: "disabled",
+  })
+  await page.request.post(`${runtime.modelOrigin}/release`)
+  await expect(row(first).getByTestId("attention-pill")).toHaveAttribute("data-attention", "unseen")
+  await row(first).click()
+  await expect(page.getByText("The held turn has finished.", { exact: true })).toBeVisible()
+  await sidebar()
+  await expect(row(first).locator('[data-attention="unseen"]')).toHaveCount(0)
+  await hideSidebar()
+
+  await page.getByRole("button", { name: "New session", exact: true }).click()
+  await flow
+    .getByLabel("Project", { exact: true })
+    .selectOption({ label: `sessions-${info.project.name}` })
+  await flow
+    .getByLabel("Worktree", { exact: true })
+    .selectOption({ label: "Create a new worktree" })
+  await flow.getByLabel("New branch", { exact: true }).fill(`session-flow-${info.project.name}`)
+  await flow.getByLabel("Base branch", { exact: true }).selectOption(MAIN_BRANCH)
+  await flow.getByLabel("Model for new session", { exact: true }).selectOption("scripted/scripted")
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-sessions-new.png`),
+    animations: "disabled",
+  })
+  await flow.getByTestId("new-session").click()
+  await expect(flow).not.toBeVisible()
+  await expect(page.getByTestId("session-cwd")).not.toHaveText(root)
+  expect(errors).toEqual([])
+})

@@ -23,6 +23,8 @@ export interface StatusDeps {
 }
 
 export interface StatusState {
+  unseenSessions: Record<string, true>
+  seeSession: (id: string) => void
   /** What each session open anywhere does, by session id. */
   statuses: Record<string, SessionStatus>
   /** Whether `statuses` is live, rather than what was last heard before the
@@ -34,7 +36,10 @@ export interface StatusState {
   stopStatus: () => void
 }
 
-function applied(statuses: Record<string, SessionStatus>, status: SessionStatus): Record<string, SessionStatus> {
+function applied(
+  statuses: Record<string, SessionStatus>,
+  status: SessionStatus
+): Record<string, SessionStatus> {
   const next = { ...statuses }
   if (status.holder === null) {
     delete next[status.session]
@@ -45,7 +50,7 @@ function applied(statuses: Record<string, SessionStatus>, status: SessionStatus)
 }
 
 export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], [], StatusState> {
-  return (set) => {
+  return (set, get) => {
     let following: AbortController | null = null
     let cancelRetry: (() => void) | null = null
     let retryMs = STATUS_RETRY_FIRST_MS
@@ -61,7 +66,18 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
           statusLive: true,
         })
       } else if (event.kind === STATUS_EVENT) {
-        set((state) => ({ statuses: applied(state.statuses, event.status) }))
+        const state = get()
+        const previous = state.statuses[event.status.session]
+        const finished =
+          previous?.state === "working" &&
+          (event.status.state === "idle" || event.status.state === "done") &&
+          state.activeSessionId !== event.status.session
+        set({
+          statuses: applied(state.statuses, event.status),
+          ...(finished
+            ? { unseenSessions: { ...state.unseenSessions, [event.status.session]: true } }
+            : {}),
+        })
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }
@@ -109,6 +125,13 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     }
 
     return {
+      unseenSessions: {},
+      seeSession: (id) => {
+        if (!Object.hasOwn(get().unseenSessions, id)) return
+        const next = { ...get().unseenSessions }
+        delete next[id]
+        set({ unseenSessions: next })
+      },
       statuses: {},
       statusLive: false,
       followStatus,

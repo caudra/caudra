@@ -59,7 +59,7 @@ export interface ProjectsApi {
   list: () => Promise<Project[]>
   add: (path: string) => Promise<Project>
   /** A worktree on `branch`, or on a branch named for it when empty. */
-  createWorktree: (projectId: string, branch: string) => Promise<Worktree>
+  createWorktree: (projectId: string, branch: string, base?: string) => Promise<Worktree>
   removeWorktree: (worktreeId: string) => Promise<void>
 }
 
@@ -75,7 +75,7 @@ export function projectsApi(fetch: Fetch, storage: TokenStorage): ProjectsApi {
   return {
     list: async () => (await (await send(PROJECTS_PATH)).json()) as Project[],
     add: (path) => post(PROJECTS_PATH, { path }),
-    createWorktree: (projectId, branch) => post(projectWorktreesPath(projectId), { branch }),
+    createWorktree: (projectId, branch, base) => post(projectWorktreesPath(projectId), { branch, ...(base ? { base } : {}) }),
     removeWorktree: async (worktreeId) => {
       await send(worktreePath(worktreeId), { method: "DELETE" })
     },

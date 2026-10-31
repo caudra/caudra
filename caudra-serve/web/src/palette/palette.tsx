@@ -1,0 +1,254 @@
+import { useEffect, useMemo, useRef, useState } from "react"
+
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import { Input } from "@/components/ui/input"
+import { rankSessions, readVisits } from "@/palette/ranking"
+import { usePanel } from "@/router"
+import { sessionsApi, type ListedSession, type SessionMatch } from "@/sessions/api"
+import { Snippet } from "@/sessions/session-list"
+import { useApp } from "@/store"
+import { useWorkbenchClient, useWorktree } from "@/workbench/use-worktree"
+
+const SEARCH_DELAY = 180
+const GROUP_LIMIT = 20
+export interface PaletteAction {
+  id: string
+  label: string
+  run: () => void
+}
+type Result = { id: string; label: string; detail?: string; match?: SessionMatch; run: () => void }
+
+export default function Palette({
+  close,
+  actions,
+}: {
+  close: () => void
+  actions: PaletteAction[]
+}) {
+  const open = useApp((state) => state.open)
+  const listed = useApp((state) => state.listed)
+  const list = useApp((state) => state.listSessions)
+  const worktree = useWorktree()
+  const client = useWorkbenchClient(worktree?.id ?? "")
+  const { setPanel } = usePanel()
+  const [query, setQuery] = useState("")
+  const [selection, setSelection] = useState(0)
+  const [allSessions, setAllSessions] = useState<ListedSession[]>([])
+  const [matches, setMatches] = useState<SessionMatch[]>([])
+  const [paths, setPaths] = useState<string[]>([])
+  const [errors, setErrors] = useState<string[]>([])
+  const [searching, setSearching] = useState(false)
+  const results = useRef<HTMLDivElement>(null)
+  const visits = useMemo(() => readVisits(localStorage), [])
+  const api = useMemo(() => sessionsApi(fetch, localStorage), [])
+  const actionQuery = query.trimStart().startsWith(">")
+  useEffect(() => {
+    let disposed = false
+    void list()
+      .then((page) => {
+        if (!disposed) setAllSessions(page.sessions)
+      })
+      .catch((error) => {
+        if (!disposed) setErrors([String(error)])
+      })
+    return () => {
+      disposed = true
+    }
+  }, [list])
+  useEffect(() => {
+    let disposed = false
+    setMatches([])
+    setPaths([])
+    setErrors([])
+    setSelection(0)
+    setSearching(!actionQuery && query.trim().length > 0)
+    if (actionQuery) return
+    const timer = setTimeout(() => {
+      const requests = [
+        query.trim()
+          ? api.search(query.trim(), null).then((rows) => {
+              if (!disposed) setMatches(rows)
+            })
+          : Promise.resolve(),
+        worktree
+          ? client.quickOpen(query).then((files) => {
+              if (!disposed) setPaths(files.slice(0, GROUP_LIMIT))
+            })
+          : Promise.resolve(),
+      ]
+      void Promise.all(
+        requests.map((request) =>
+          request.catch((error) => {
+            if (!disposed) setErrors((previous) => [...previous, String(error)])
+          })
+        )
+      ).finally(() => {
+        if (!disposed) setSearching(false)
+      })
+    }, SEARCH_DELAY)
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+    }
+  }, [query, actionQuery, api, client, worktree?.id])
+  const merged = [
+    ...new Map([...allSessions, ...(listed ?? [])].map((row) => [row.id, row])).values(),
+  ]
+  const sessionResults: Result[] = rankSessions(merged, query, visits)
+    .slice(0, GROUP_LIMIT)
+    .map((row) => ({
+      id: `session-${row.id}`,
+      label: row.title || row.name,
+      detail: row.cwd,
+      run: () => open(row),
+    }))
+  const groups: { label: string; results: Result[] }[] = actionQuery
+    ? [
+        {
+          label: "Actions",
+          results: actions.filter((action) =>
+            action.label.toLowerCase().includes(query.trimStart().slice(1).trim().toLowerCase())
+          ),
+        },
+      ]
+    : [
+        { label: "Sessions", results: sessionResults },
+        {
+          label: "In messages",
+          results: matches.map((match) => ({
+            id: `message-${match.id}`,
+            label: match.title,
+            match,
+            run: () => open(match),
+          })),
+        },
+        {
+          label: "Files",
+          results: paths.map((path) => ({
+            id: `file-${path}`,
+            label: path,
+            run: () => setPanel("files", { file: `${path}:1` }),
+          })),
+        },
+      ]
+  const flat = groups.flatMap((group) => group.results)
+  const selected = flat[Math.min(selection, Math.max(0, flat.length - 1))]
+  const choose = (result?: Result) => {
+    if (result) {
+      close()
+      result.run()
+    }
+  }
+  useEffect(() => {
+    results.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" })
+  }, [selected?.id])
+  let index = 0
+  return (
+    <Dialog
+      open
+      onOpenChange={(value) => {
+        if (!value) close()
+      }}
+    >
+      <DialogContent className="flex max-h-[85dvh] flex-col sm:max-w-2xl max-sm:inset-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none max-sm:pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <DialogHeader>
+          <DialogTitle>Go to anything</DialogTitle>
+          <DialogDescription>
+            Sessions, messages and files. Start with &gt; for actions.
+          </DialogDescription>
+        </DialogHeader>
+        <Input
+          autoFocus
+          role="combobox"
+          aria-expanded
+          aria-controls="palette-results"
+          aria-activedescendant={selected?.id}
+          aria-autocomplete="list"
+          aria-label="Search everything"
+          placeholder="Search, or > for actions"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault()
+              setSelection((current) =>
+                Math.max(
+                  0,
+                  Math.min(flat.length - 1, current + (event.key === "ArrowDown" ? 1 : -1))
+                )
+              )
+            } else if (event.key === "Enter") {
+              event.preventDefault()
+              choose(selected)
+            }
+          }}
+        />
+        <div
+          ref={results}
+          id="palette-results"
+          role="listbox"
+          aria-label="Search results"
+          className="min-h-0 flex-1 overflow-auto overscroll-contain"
+        >
+          {groups
+            .filter((group) => group.results.length)
+            .map((group) => (
+              <div role="group" aria-label={group.label} key={group.label} className="mb-3">
+                <h3 className="sticky top-0 bg-popover px-2 py-2 text-xs font-medium text-muted-foreground">
+                  {group.label}
+                </h3>
+                {group.results.map((result) => {
+                  const position = index++
+                  return (
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={result.id === selected?.id}
+                      tabIndex={-1}
+                      id={result.id}
+                      key={result.id}
+                      className="flex min-h-11 w-full flex-col gap-1 rounded-md px-3 py-2 text-left text-sm aria-selected:bg-accent"
+                      onPointerMove={() => setSelection(position)}
+                      onClick={() => choose(result)}
+                    >
+                      <span className="w-full truncate">{result.label}</span>
+                      {result.detail && (
+                        <span className="w-full truncate text-xs text-muted-foreground">
+                          {result.detail}
+                        </span>
+                      )}
+                      {result.match && <Snippet segments={result.match.snippet} />}
+                    </button>
+                  )
+                })}
+              </div>
+            ))}
+          {flat.length === 0 && (
+            <p className="p-3 text-sm text-muted-foreground">
+              {searching ? "Searching…" : "No results. Try another search."}
+            </p>
+          )}
+        </div>
+        <div className="text-xs text-muted-foreground" role="status">
+          {searching ? "Searching messages…" : `${flat.length} results`}
+          {!worktree && !actionQuery && " · Open a session in a Git worktree to search files."}
+        </div>
+        {errors.map((error, index) => (
+          <p key={index} role="alert" className="text-xs text-destructive">
+            {error}
+          </p>
+        ))}
+      </DialogContent>
+    </Dialog>
+  )
+}

@@ -49,6 +49,8 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
     cwd: runtime.project
   })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(runtime.project)
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()

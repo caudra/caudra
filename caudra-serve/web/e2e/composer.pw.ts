@@ -64,6 +64,8 @@ test("composer shares its server queue, favourites, file context and rewind acro
   })
   const login = stdout.match(/#code=[A-Za-z0-9_-]+/)![0]
   await page.goto(`/${login}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(project)
   await page.getByTestId("new-session").click()
   const input = page.getByTestId("prompt")

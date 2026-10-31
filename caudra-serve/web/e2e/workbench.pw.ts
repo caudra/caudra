@@ -44,6 +44,8 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   page.on("request", request => { const url = new URL(request.url()); if (url.pathname.startsWith("/assets/")) assets.push(url.pathname); if (url.origin !== runtime.origin) external.push(url.origin) })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
   await page.getByTestId("cwd").fill(root)
   await page.getByTestId("new-session").click()
   await expect(page.getByTestId("prompt")).toBeVisible()
