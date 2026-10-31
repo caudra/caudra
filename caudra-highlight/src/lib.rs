@@ -524,8 +524,8 @@ mod tests {
     #[test_case("test.rs" => "Rust"; "rust_extension")]
     #[test_case("test.py" => "Python"; "python_extension")]
     #[test_case("test.go" => "Go"; "go_extension")]
-    #[test_case("automation.rhai" => "Rhai"; "rhai_extension")]
-    #[test_case("missing/directory/workflow.rhai" => "Rhai"; "rhai_without_local_file")]
+    #[test_case("script.rhai" => "Rhai"; "rhai_extension")]
+    #[test_case("missing/directory/script.rhai" => "Rhai"; "rhai_without_local_file")]
     #[test_case("Makefile" => "Makefile"; "makefile_no_ext")]
     #[test_case(TLA_PATH => TLA_NAME; "tla_extension")]
     #[test_case("specs/Counter.cfg" => INI_NAME; "cfg_stays_ini")]
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(syntax_for_token(token).name, "Rhai");
         assert!(ptr::eq(
             syntax_for_token(token),
-            syntax_for_path("automation.rhai")
+            syntax_for_path("script.rhai")
         ));
     }
 

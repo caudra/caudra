@@ -4836,7 +4836,7 @@ mod tests {
     const HISTORY_ROW_FOLDS: &str = "a history row rests folded";
     const HISTORY_ROW_OPENS_WHOLE: &str = "a click opens a history row whole";
     const DUMP_TARGET_MSG: &str = "a printed object rests as a root row that a click opens";
-    const RHAI_PATH: &str = "checkout.map.rhai";
+    const RHAI_PATH: &str = "checkout.rhai";
     const RHAI_CODE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"é\";";
     const RHAI_BEFORE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"old\";";
     const RHAI_PATCH: &str = "@@ -1,4 +1,4 @@\n /* comment\n let hidden = true;\n */\n-let message = \"old\";\n+let message = \"é\";\n";
