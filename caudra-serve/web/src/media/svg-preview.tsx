@@ -1,30 +1,37 @@
-import { useMemo, useState } from "react"
-import { getNonce } from "get-nonce"
-import { MinusIcon, PlusIcon } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { MinusIcon, PlusIcon, RotateCwIcon } from "lucide-react"
 
+import { mediaError, svgFrameTicket } from "./client"
+import { useMediaWorktree } from "./context"
 import { Download } from "./download"
-import type { FileMedia } from "./model"
-import { usePreviewText } from "./resource"
-import { svgDocument } from "./svg"
+import { mediaKey, type FileMedia } from "./model"
 
 const MAX_ZOOM = 8
 const ZOOM_STEP = 1.25
 
-export default function SvgPreview({ item, contents }: { item: FileMedia; contents?: string }) {
-  const { text, truncated, error } = usePreviewText(item, contents)
+export default function SvgPreview({ item }: { item: FileMedia }) {
+  const worktree = useMediaWorktree()
+  const [url, setUrl] = useState("")
+  const [error, setError] = useState("")
+  const [reload, setReload] = useState(0)
   const [zoom, setZoom] = useState(1)
-  const result = useMemo(() => {
-    if (text === undefined) return null
-    if (truncated)
-      return {
-        error: "This SVG exceeds the 2 MiB preview limit. Download it to view the whole image."
+  const key = mediaKey(item)
+  const source = useRef(item.source)
+  source.current = item.source
+  useEffect(() => {
+    const controller = new AbortController()
+    setUrl("")
+    setError("")
+    void svgFrameTicket(source.current, controller.signal, worktree()).then(
+      (frameUrl) => {
+        if (!controller.signal.aborted) setUrl(frameUrl)
+      },
+      (failure) => {
+        if (!controller.signal.aborted) setError(mediaError(failure))
       }
-    try {
-      return { document: svgDocument(text, getNonce() ?? "", zoom) }
-    } catch (error) {
-      return { error: error instanceof Error ? error.message : "Could not preview this SVG." }
-    }
-  }, [text, truncated, zoom])
+    )
+    return () => controller.abort()
+  }, [key, worktree, reload])
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label="SVG preview">
       <div className="media-toolbar">
@@ -48,27 +55,32 @@ export default function SvgPreview({ item, contents }: { item: FileMedia; conten
         <button className="media-action" onClick={() => setZoom(1)}>
           Fit
         </button>
+        <button
+          className="media-action"
+          aria-label="Reload preview"
+          onClick={() => setReload((value) => value + 1)}
+        >
+          <RotateCwIcon className="size-4" />
+        </button>
         <span className="flex-1" />
-        <Download source={item.source} title={item.title} contents={contents} />
+        <Download source={item.source} title={item.title} />
       </div>
-      <div className="relative min-h-0 flex-1 bg-muted/30">
-        {result?.document ? (
+      <div className="relative min-h-0 flex-1 overflow-auto bg-muted/30">
+        {url ? (
           <iframe
-            className="pointer-events-none absolute inset-0 h-full w-full border-0"
+            className="pointer-events-none absolute inset-0 h-full w-full origin-top-left border-0"
+            style={{ transform: `scale(${zoom})` }}
             title={item.title}
             sandbox=""
             referrerPolicy="no-referrer"
-            srcDoc={result.document}
+            src={url}
           />
         ) : (
           <p className="media-placeholder" role="status">
-            {error ?? result?.error ?? "Loading SVG…"}
+            {error || "Loading SVG…"}
           </p>
         )}
       </div>
-      <p className="shrink-0 border-t px-3 py-2 text-xs text-muted-foreground">
-        The preview omits scripts, inline styles, stylesheets, embedded HTML, and external images.
-      </p>
     </section>
   )
 }

@@ -36,13 +36,12 @@ async function checkPreview(scope: Locator, extension: string) {
   } else if (extension === "svg") {
     const frame = scope.locator("iframe")
     await expect(frame).toHaveAttribute("sandbox", "")
+    await expect(frame).not.toHaveAttribute("allow")
+    await expect(frame).not.toHaveAttribute("srcdoc")
     await expect(frame.contentFrame().locator("svg")).toBeVisible()
     await expect(
       frame.contentFrame().locator("text").filter({ hasText: "Local build results" })
     ).toBeVisible()
-    await expect(
-      frame.contentFrame().locator("script,image,foreignObject,iframe,a,[onload],[style]")
-    ).toHaveCount(0)
     await expect(frame.contentFrame().locator("#styled-bar")).toHaveCSS(
       "fill",
       "rgb(142, 210, 181)"
@@ -53,16 +52,36 @@ async function checkPreview(scope: Locator, extension: string) {
     )
     await scope.getByRole("button", { name: "Zoom in", exact: true }).click()
     await expect(scope).toContainText("125%")
+    expect(await frame.evaluate((element) => element.style.transform)).toBe("scale(1.25)")
     await scope.getByRole("button", { name: "Fit", exact: true }).click()
+    const original = await frame.getAttribute("src")
+    await scope.getByRole("button", { name: "Reload preview", exact: true }).click()
+    await expect(frame).not.toHaveAttribute("src", original!)
+    await expect(frame.contentFrame().locator("#styled-bar")).toHaveCSS(
+      "fill",
+      "rgb(142, 210, 181)"
+    )
   } else if (extension === "md") {
     await expect(scope.getByRole("heading", { name: "Preview notes", exact: true })).toBeVisible()
     await expect(scope.locator(".katex")).toBeVisible()
     await expect(scope.getByRole("img", { name: "Diagram", exact: true })).toBeVisible()
     await expect(scope.locator("img")).toHaveCount(0)
   } else {
-    await expect(scope.locator("audio")).toHaveAttribute("controls", "")
-    await expect(scope.locator("audio")).not.toHaveAttribute("src")
-    await expect(scope).toContainText("Playback is not available with this server.")
+    const audio = scope.locator("audio")
+    await expect(audio).toHaveAttribute("controls", "")
+    await expect(audio).toHaveAttribute("preload", "none")
+    await expect(audio).toHaveAttribute("src", /\/play\?.*ticket=/)
+    await audio.evaluate((element: HTMLAudioElement) => element.play())
+    await expect
+      .poll(() => audio.evaluate((element: HTMLAudioElement) => element.currentTime))
+      .toBeGreaterThan(0)
+    await audio.evaluate((element: HTMLAudioElement) => {
+      element.currentTime = 4
+    })
+    await expect
+      .poll(() => audio.evaluate((element: HTMLAudioElement) => element.currentTime))
+      .toBeGreaterThan(4)
+    await audio.evaluate((element: HTMLAudioElement) => element.pause())
   }
 }
 
@@ -70,13 +89,14 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   page,
   context
 }, info) => {
-  test.setTimeout(120_000)
+  test.setTimeout(240_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, `previews-${info.project.name}`)
   await mkdir(root)
   await exec("git", ["init", "-b", "preview-fixtures"], { cwd: root, env: runtime.env })
   const errors: string[] = []
   const external: string[] = []
+  const playbackRanges: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (/Content Security Policy|violates.*directive/i.test(message.text()))
@@ -85,10 +105,13 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   context.on("request", (request) => {
     if (new URL(request.url()).origin !== runtime.origin) external.push(request.url())
   })
-  await page.addInitScript(() => {
-    window.addEventListener("message", (event) => {
-      if (event.data === "svg-script-ran") throw new Error("SVG script ran")
-    })
+  page.on("response", (response) => {
+    if (
+      response.url().includes("/play?") &&
+      response.status() === 206 &&
+      response.request().headers().range
+    )
+      playbackRanges.push(response.url())
   })
   const { stdout } = await exec(runtime.binary, ["serve"], {
     env: runtime.env,
@@ -220,11 +243,11 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   await expect(
     page.getByTestId("media-panel").locator("iframe").contentFrame().locator("#theme")
   ).toHaveText(/theme$/)
-  expect(await page.locator("html").getAttribute("data-svg-script")).toBeNull()
+  expect(playbackRanges.length).toBeGreaterThan(0)
   expect(errors).toEqual([])
   expect(external).toEqual([])
   await writeFile(
     join(process.env.E2E_ARTIFACTS!, `${info.project.name}-preview-results.json`),
-    JSON.stringify({ errors, external })
+    JSON.stringify({ errors, external, playbackRanges: playbackRanges.length })
   )
 })

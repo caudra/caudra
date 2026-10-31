@@ -1,16 +1,136 @@
+import { useEffect, useRef, useState } from "react"
+
+import { mediaError, playTicket } from "./client"
+import { useMediaWorktree } from "./context"
 import { Download } from "./download"
-import type { FileMedia } from "./model"
+import { mediaKey, type FileMedia } from "./model"
+
+const PLAYBACK_ERROR = "Could not play this media. Retry or download the file."
+const MEDIA_ERR_NETWORK = 2
+const MEDIA_ERR_SRC_NOT_SUPPORTED = 4
+
+export function playbackSession(
+  player: HTMLMediaElement,
+  issue: (signal: AbortSignal) => Promise<{ url: string; expiresAt: string }>,
+  report: (error: string) => void
+) {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let pending = false
+  let retried = false
+  let playing = false
+  let resume: { time: number; playing: boolean } | null = null
+
+  const refresh = async () => {
+    if (pending || controller.signal.aborted) return
+    pending = true
+    clearTimeout(timer)
+    report("")
+    try {
+      const ticket = await issue(controller.signal)
+      if (controller.signal.aborted) return
+      const expires = Date.parse(ticket.expiresAt) - Date.now()
+      if (expires <= 0) throw new Error("The playback ticket has expired.")
+      if (player.hasAttribute("src")) resume ??= { time: player.currentTime, playing }
+      player.src = ticket.url
+      if (resume && (resume.playing || resume.time > 0)) {
+        player.preload = "metadata"
+        player.load()
+      }
+      timer = setTimeout(() => void refresh(), expires)
+    } catch (error) {
+      if (!controller.signal.aborted) report(mediaError(error))
+    } finally {
+      pending = false
+    }
+  }
+  const metadata = () => {
+    if (!resume) return
+    const previous = resume
+    resume = null
+    if (previous.time > 0) player.currentTime = previous.time
+    if (previous.playing)
+      void player.play().catch((error) => {
+        if (!controller.signal.aborted && error?.name !== "AbortError") report(mediaError(error))
+      })
+  }
+  const play = () => {
+    playing = true
+    if (resume) resume.playing = true
+  }
+  const pause = () => {
+    if (!resume && !player.error) playing = false
+  }
+  const loaded = () => {
+    retried = false
+  }
+  const failed = () => {
+    const code = player.error?.code
+    if (!retried && (code === MEDIA_ERR_NETWORK || code === MEDIA_ERR_SRC_NOT_SUPPORTED)) {
+      retried = true
+      void refresh()
+    } else report(PLAYBACK_ERROR)
+  }
+  player.addEventListener("loadedmetadata", metadata)
+  player.addEventListener("loadeddata", loaded)
+  player.addEventListener("play", play)
+  player.addEventListener("pause", pause)
+  player.addEventListener("error", failed)
+  void refresh()
+  return {
+    refresh,
+    dispose() {
+      controller.abort()
+      clearTimeout(timer)
+      player.removeEventListener("loadedmetadata", metadata)
+      player.removeEventListener("loadeddata", loaded)
+      player.removeEventListener("play", play)
+      player.removeEventListener("pause", pause)
+      player.removeEventListener("error", failed)
+      player.pause()
+      player.removeAttribute("src")
+      player.load()
+    }
+  }
+}
 
 export default function PlaybackPreview({ item }: { item: FileMedia }) {
+  const player = useRef<HTMLMediaElement | null>(null)
+  const session = useRef<ReturnType<typeof playbackSession> | null>(null)
+  const worktree = useMediaWorktree()
+  const [error, setError] = useState("")
+  const key = mediaKey(item)
+  const source = useRef(item.source)
+  source.current = item.source
+  const attachPlayer = (node: HTMLMediaElement | null) => {
+    player.current = node
+  }
+  useEffect(() => {
+    if (!player.current) return
+    const playback = playbackSession(
+      player.current,
+      (signal) => playTicket(source.current, signal, worktree()),
+      setError
+    )
+    session.current = playback
+    return () => playback.dispose()
+  }, [key, item.kind, worktree])
   return (
     <section
       className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-4"
       aria-label={`${item.kind === "audio" ? "Audio" : "Video"} preview`}
     >
       {item.kind === "audio" ? (
-        <audio controls preload="none" className="w-full max-w-lg" aria-label={item.title} />
+        <audio
+          ref={attachPlayer}
+          controls
+          preload="none"
+          className="w-full max-w-lg"
+          aria-label={item.title}
+        />
       ) : (
         <video
+          ref={attachPlayer}
           controls
           playsInline
           preload="none"
@@ -18,9 +138,16 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
           aria-label={item.title}
         />
       )}
-      <p className="max-w-md text-center text-sm text-muted-foreground">
-        Playback is not available with this server. Download the file to play it on your device.
-      </p>
+      {error && (
+        <>
+          <p role="status" className="max-w-md text-center text-sm text-destructive">
+            {error}
+          </p>
+          <button className="media-action" onClick={() => void session.current?.refresh()}>
+            Retry playback
+          </button>
+        </>
+      )}
       <Download source={item.source} title={item.title} />
     </section>
   )

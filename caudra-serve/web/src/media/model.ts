@@ -174,13 +174,16 @@ export function promptMedia(block: ContentBlock, meta?: unknown): MediaItem[] {
   const documents = documentMedia(
     metadata?.documents ?? mediaMetaSchema.safeParse(meta).data?.caudra.documents
   )
-  if (block.type !== "image") return documents
+  if (block.type !== "image" && block.type !== "audio") return documents
   const stored = storedMediaSchema.safeParse(metadata?.media)
+  const kind =
+    block.type === "audio" ? "audio" : block.mimeType === "image/svg+xml" ? "svg" : "image"
   if (stored.success)
     return [
-      { kind: "image", title: "Attached image", source: { type: "media", ...stored.data } },
+      { kind, title: `Attached ${kind}`, source: { type: "media", ...stored.data } },
       ...documents
     ]
+  if (block.type === "audio") return documents
   return block.data
     ? [
         {

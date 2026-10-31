@@ -74,13 +74,14 @@ export function EditorTabs({ workbench, client, path, line, shown, select, brows
       </div>
     </div>}
     {(document?.error || error) && <p role="alert" className="wb-error">{document?.error ?? error}</p>}
+    {document && media?.kind === "svg" && !sourceOpen && dirty(document) && <p role="status" className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">The SVG preview shows the saved file. Save to preview your edits.</p>}
     {!document && <p className="wb-empty">Open a file from the tree or use quick open.</p>}
     {document && !document.snapshot && !document.error && <p className="wb-empty">Loading file…</p>}
     {document?.snapshot?.kind === "binary" && (media ? <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
       <Preview key={`${document.path}:${document.snapshot.hash}`} item={media} />
     </Suspense> : <div className="wb-empty space-y-2"><h3 className="font-medium text-foreground">Binary or non-UTF-8 file</h3><p>{document.snapshot.bytes.toLocaleString()} bytes · {document.snapshot.contentType}</p><p>This file cannot be edited as text.</p></div>)}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
-      {comparison?.path === document.path ? <><div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div><DiffView path={document.path} old={comparison.contents} next={document.draft} /></> : media && (!sourceOpen || !textPreview) ? <Preview key={document.path} item={media} contents={document.draft} /> : <CodeEditor key={document.path} path={document.path} line={line} value={document.draft} onChange={draft => workbench.update(document.path, current => ({ ...current, draft }))} save={() => { void workbench.save(document.path) }} />}
+      {comparison?.path === document.path ? <><div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div><DiffView path={document.path} old={comparison.contents} next={document.draft} /></> : media && (!sourceOpen || !textPreview) ? <Preview key={media.kind === "svg" ? `${document.path}:${document.snapshot.hash}` : document.path} item={media} contents={document.draft} /> : <CodeEditor key={document.path} path={document.path} line={line} value={document.draft} onChange={draft => workbench.update(document.path, current => ({ ...current, draft }))} save={() => { void workbench.save(document.path) }} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </div>
