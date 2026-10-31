@@ -43,6 +43,7 @@ fastrand = { version = "2", features = ["js"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
 flume = { version = "0.12" }
 foldhash = { version = "0.2" }
+form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
 futures-io = { version = "0.3" }
@@ -143,6 +144,7 @@ fastrand = { version = "2", features = ["js"] }
 flate2 = { version = "1", features = ["zlib-rs"] }
 flume = { version = "0.12" }
 foldhash = { version = "0.2" }
+form_urlencoded = { version = "1" }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
 futures-io = { version = "0.3" }

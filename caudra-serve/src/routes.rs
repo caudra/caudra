@@ -117,6 +117,7 @@ pub(crate) fn router(state: AppState) -> Router {
             require_credential,
         ));
     let api = Router::new()
+        .merge(crate::workbench::routes())
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
         .route(SEARCH_PATH, get(sessions::search))
@@ -150,6 +151,7 @@ pub(crate) fn router(state: AppState) -> Router {
             require_credential,
         ));
     pages(Router::new())
+        .merge(crate::workbench::socket_routes())
         .route(
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),

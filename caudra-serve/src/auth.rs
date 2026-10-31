@@ -208,6 +208,7 @@ struct SignIn {
     login_codes: OneTimeCodes,
     tickets: OneTimeCodes<Principal>,
     terminal_tickets: OneTimeCodes<(TerminalId, Principal)>,
+    workbench_tickets: OneTimeCodes<(String, Principal)>,
 }
 
 /// Who sent a request to `/api`. A browser may read, but only the command
@@ -253,6 +254,7 @@ impl Auth {
                 login_codes: OneTimeCodes::new(LOGIN_CODE_LIFETIME),
                 tickets: OneTimeCodes::new(TICKET_LIFETIME),
                 terminal_tickets: OneTimeCodes::new(TERMINAL_TICKET_LIFETIME),
+                workbench_tickets: OneTimeCodes::new(TICKET_LIFETIME),
             }),
             devices,
         }
@@ -305,6 +307,7 @@ impl Auth {
         sign_in.login_codes.clear();
         sign_in.tickets.clear();
         sign_in.terminal_tickets.clear();
+        sign_in.workbench_tickets.clear();
         self.devices.sign_out_all()
     }
 
@@ -340,6 +343,30 @@ impl Auth {
             .terminal_tickets
             .mint(now, (id, holder))
             .map(Ticket)
+    }
+
+    pub(crate) fn mint_workbench_ticket(
+        &self,
+        scope: String,
+        holder: Principal,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in()
+            .workbench_tickets
+            .mint(now, (scope, holder))
+            .map(Ticket)
+    }
+
+    pub(crate) fn redeem_workbench_ticket(
+        &self,
+        ticket: &str,
+        scope: &str,
+        now: Instant,
+    ) -> Option<CancellationToken> {
+        let (minted_for, holder) = self.sign_in().workbench_tickets.redeem(ticket, now)?;
+        (minted_for == scope)
+            .then(|| self.closer(&holder))
+            .flatten()
     }
 
     pub(crate) fn redeem_terminal_ticket(

@@ -484,7 +484,7 @@ pub struct BackendDriver {
     child_counts: HashMap<WorkbenchPath, usize>,
     pinned: HashSet<WorkbenchPath>,
     pin_overflow: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     retained_limit: usize,
     sender: flume::Sender<Envelope>,
     events: flume::Receiver<Envelope>,
@@ -515,7 +515,7 @@ impl BackendDriver {
             child_counts: HashMap::new(),
             pinned: HashSet::new(),
             pin_overflow: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             retained_limit: MAX_RETAINED_ENTRIES,
             sender,
             events,
@@ -559,18 +559,18 @@ impl BackendDriver {
     }
 
     fn retained_limit(&self) -> usize {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.retained_limit
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-support")))]
         {
             MAX_RETAINED_ENTRIES
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_retained_limit(&mut self, limit: usize) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_retained_limit(&mut self, limit: usize) {
         self.retained_limit = limit.min(MAX_RETAINED_ENTRIES);
     }
 
@@ -2322,13 +2322,13 @@ fn local_error(error: std::io::Error) -> BackendError {
     BackendError::Local(error.to_string())
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use crate::fs::tree::Tree;
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use super::*;
     use caudra_workspace::{
         AuthenticatedPrincipalId, AuthorityIdentity, ByteContent, ByteRange, CancellationResult,
         CollectionRevision, CwdHandle, ListPage, MutationEntryResult, MutationKind, MutationResult,
@@ -2345,51 +2345,25 @@ pub(crate) mod tests {
         WorkspaceReadService, WorkspaceScmMutationService, WorkspaceScmReadService,
         WorkspaceSearchService, WorkspaceServices, WorkspaceWatchService,
     };
-    use tempfile::TempDir;
-    use test_case::test_case;
-
-    use super::*;
 
     const FILE: &str = "same-name.txt";
     const DIRECTORY: &str = "src";
-    const NESTED: &str = "src/lib.rs";
-    const RENAMED: &str = "src/main.rs";
     const ORIGINAL: &str = "one\ntwo\n";
-    const CHANGED: &str = "changed\n";
-    const WATCH_WAIT: &str = "an idle watch must await an event, not trigger a reconnect";
-    const LIST_RETAINED: &str = "partial or failed listings must retain valid rows";
-    const LIST_BOUNDED: &str = "listing must coalesce refreshes and bound pagination";
-    const WATCH_BOUNDED: &str = "watch retries must be bounded and stop on suspension";
-    const MUTATION_CONDITIONAL: &str =
-        "mutations must use a verified revision, never overwrite a conflict";
-    const DELTA_BOUNDED: &str = "pages must carry only bounded changes, not accumulated snapshots";
-    const ROTATING_GENERATIONS: usize = 3;
     const NOT_FOUND_ERROR_CODE: i64 = -32000;
-    const LARGE_TREE_DIRECTORIES: usize = 5_000;
-    const LEGACY_RETAINED_LIMIT: usize = 16_384;
-    const TARGETED_RETAINED_LIMIT: usize = 2;
-    const TREE_REACHABLE: &str = "every retained file must keep its complete directory ancestry";
-    pub(crate) const SCOPED_ROOT: &str = "sub";
-    pub(crate) const SCOPED_FILE: &str = "sub/a.rs";
-    pub(crate) const SHADOW_FILE: &str = "sub/sub/a.rs";
-    pub(crate) const SCOPED_CONTENTS: &str = "selected contents";
-    pub(crate) const SHADOW_CONTENTS: &str = "wrong nested contents";
-    const SCOPED_CREATED: &str = "sub/new.rs";
-    const SCOPED_DIRECTORY: &str = "sub/new-directory";
-    const SCOPED_RENAMED: &str = "sub/renamed.rs";
-    const OUTSIDE_FILE: &str = "outside.rs";
-    const CURSOR_EXACT: &str =
-        "project-relative paths must address the same resource under a non-root cursor";
-    const DEEP_ENTRY_PARTS: usize = 4;
+    pub const SCOPED_ROOT: &str = "sub";
+    pub const SCOPED_FILE: &str = "sub/a.rs";
+    pub const SHADOW_FILE: &str = "sub/sub/a.rs";
+    pub const SCOPED_CONTENTS: &str = "selected contents";
+    pub const SHADOW_CONTENTS: &str = "wrong nested contents";
 
-    pub(crate) struct ListCall {
-        pub(crate) request: ListRequest,
-        pub(crate) reply: flume::Sender<Result<(), WorkspaceError>>,
+    pub struct ListCall {
+        pub request: ListRequest,
+        pub reply: flume::Sender<Result<(), WorkspaceError>>,
     }
 
-    pub(crate) struct ReadCall {
-        pub(crate) path: WorkspacePath,
-        pub(crate) reply: flume::Sender<()>,
+    pub struct ReadCall {
+        pub path: WorkspacePath,
+        pub reply: flume::Sender<()>,
     }
 
     type WatchReply = flume::Sender<Result<(), WorkspaceError>>;
@@ -2430,28 +2404,28 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) struct RemoteControl(Arc<FakeWorkspace>);
+    pub struct RemoteControl(Arc<FakeWorkspace>);
 
     impl RemoteControl {
-        pub(crate) fn read_calls(&self) -> flume::Receiver<ReadCall> {
+        pub fn read_calls(&self) -> flume::Receiver<ReadCall> {
             let (sender, receiver) = flume::unbounded();
             *self.0.read_probe.lock().unwrap() = Some(sender);
             receiver
         }
-        pub(crate) fn remove(&self, path: &str) {
+        pub fn remove(&self, path: &str) {
             self.0
                 .files
                 .lock()
                 .unwrap()
                 .remove(&WorkspacePath::new(path).unwrap());
         }
-        pub(crate) fn watch_calls(&self) -> flume::Receiver<WatchReply> {
+        pub fn watch_calls(&self) -> flume::Receiver<WatchReply> {
             let (sender, receiver) = flume::unbounded();
             *self.0.watch_probe.lock().unwrap() = Some(sender);
             receiver
         }
 
-        pub(crate) fn set_kind(&self, path: &str, kind: ResourceKind) {
+        pub fn set_kind(&self, path: &str, kind: ResourceKind) {
             self.0
                 .files
                 .lock()
@@ -2461,17 +2435,17 @@ pub(crate) mod tests {
                 .kind = kind;
         }
 
-        pub(crate) fn list_calls(&self) -> flume::Receiver<ListCall> {
+        pub fn list_calls(&self) -> flume::Receiver<ListCall> {
             let (sender, receiver) = flume::unbounded();
             *self.0.list_probe.lock().unwrap() = Some(sender);
             receiver
         }
 
-        pub(crate) fn scm_error(&self, error: WorkspaceError) {
+        pub fn scm_error(&self, error: WorkspaceError) {
             *self.0.scm_error.lock().unwrap() = Some(error);
         }
 
-        pub(crate) fn replace(&self, path: &str, contents: &str) {
+        pub fn replace(&self, path: &str, contents: &str) {
             let path = WorkspacePath::new(path).unwrap();
             let mut files = self.0.files.lock().unwrap();
             let revision = FakeWorkspace::revision(999);
@@ -2480,7 +2454,7 @@ pub(crate) mod tests {
             file.revision = revision;
         }
 
-        pub(crate) fn insert(&self, path: &str, contents: &str) {
+        pub fn insert(&self, path: &str, contents: &str) {
             let mut files = self.0.files.lock().unwrap();
             let index = files.len();
             let revision = FakeWorkspace::next_revision(&files);
@@ -2495,7 +2469,7 @@ pub(crate) mod tests {
             );
         }
 
-        pub(crate) fn contents(&self, path: &str) -> String {
+        pub fn contents(&self, path: &str) -> String {
             let files = self.0.files.lock().unwrap();
             String::from_utf8(
                 files
@@ -2507,7 +2481,7 @@ pub(crate) mod tests {
             .unwrap()
         }
 
-        pub(crate) fn watch_change(&self, path: &str) {
+        pub fn watch_change(&self, path: &str) {
             self.0
                 .watch
                 .0
@@ -2528,7 +2502,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        pub(crate) fn watch_resync(&self) {
+        pub fn watch_resync(&self) {
             self.0
                 .watch
                 .0
@@ -2547,7 +2521,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
 
-        pub(crate) fn scm_calls(&self) -> usize {
+        pub fn scm_calls(&self) -> usize {
             self.0.scm_calls.load(Ordering::Relaxed)
         }
     }
@@ -3457,17 +3431,12 @@ pub(crate) mod tests {
         (session, fake)
     }
 
-    fn fixture() -> (WorkspaceFilesystem, Arc<FakeWorkspace>) {
-        let (session, fake) = session_fixture();
-        (WorkspaceFilesystem::new(session).unwrap(), fake)
-    }
-
-    pub(crate) fn widget_fixture() -> (WorkspaceSession, RemoteControl) {
+    pub fn widget_fixture() -> (WorkspaceSession, RemoteControl) {
         let (session, fake) = session_fixture();
         (session, RemoteControl(fake))
     }
 
-    pub(crate) fn scoped_widget_fixture() -> (WorkspaceSession, RemoteControl) {
+    pub fn scoped_widget_fixture() -> (WorkspaceSession, RemoteControl) {
         let (session, fake) = session_fixture_at(WorkspacePath::new(SCOPED_ROOT).unwrap());
         let control = RemoteControl(fake);
         control.insert(SCOPED_FILE, SCOPED_CONTENTS);
@@ -3475,1155 +3444,1217 @@ pub(crate) mod tests {
         (session, control)
     }
 
-    #[test]
-    fn non_root_cursor_normalizes_all_service_paths_without_touching_shadow_resources() {
-        smol::block_on(async {
-            let (session, control) = scoped_widget_fixture();
-            control.insert(OUTSIDE_FILE, SCOPED_CONTENTS);
-            let backend = WorkspaceFilesystem::new(session).unwrap();
-            let root = WorkbenchPath::Remote(WorkspacePath::root());
-            assert_eq!(
-                backend.list_root(&root).await.unwrap().display(),
-                SCOPED_ROOT
-            );
-            let page = backend.list(&root, false, None).await.unwrap();
-            let selected = &page.entries[0];
-            assert_eq!(selected.path.display(), SCOPED_FILE, "{CURSOR_EXACT}");
-            assert_eq!(
-                backend.read(selected).await.unwrap().lines,
-                [SCOPED_CONTENTS],
-                "{CURSOR_EXACT}"
-            );
-            let loaded = backend.read_path(&selected.path).await.unwrap();
-            assert_eq!(loaded.lines, [SCOPED_CONTENTS], "{CURSOR_EXACT}");
-            let hits = backend
-                .search(SCOPED_CONTENTS.to_owned(), None, None)
-                .await
-                .unwrap()
-                .hits;
-            assert_eq!(hits.len(), 1, "{CURSOR_EXACT}");
-            assert_eq!(hits[0].entry.path.display(), SCOPED_FILE, "{CURSOR_EXACT}");
-            let saved = backend
-                .write(&loaded.entry, CHANGED.to_owned())
-                .await
-                .unwrap();
-            assert_eq!(control.contents(SCOPED_FILE), CHANGED, "{CURSOR_EXACT}");
-            let created = backend
-                .create_file(&WorkbenchPath::Remote(
-                    WorkspacePath::new(SCOPED_CREATED).unwrap(),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(created.path.display(), SCOPED_CREATED, "{CURSOR_EXACT}");
-            let directory = backend
-                .create_dir(&WorkbenchPath::Remote(
-                    WorkspacePath::new(SCOPED_DIRECTORY).unwrap(),
-                ))
-                .await
-                .unwrap();
-            assert_eq!(directory.path.display(), SCOPED_DIRECTORY, "{CURSOR_EXACT}");
-            let renamed = backend
-                .rename(
-                    &saved,
-                    &WorkbenchPath::Remote(WorkspacePath::new(SCOPED_RENAMED).unwrap()),
-                )
-                .await
-                .unwrap();
-            assert_eq!(renamed.path.display(), SCOPED_RENAMED, "{CURSOR_EXACT}");
-            backend.delete(&renamed).await.unwrap();
-            assert!(matches!(
-                backend.read_path(&renamed.path).await,
-                Err(BackendError::NotFound)
-            ));
-            assert_eq!(
-                control.contents(SHADOW_FILE),
-                SHADOW_CONTENTS,
-                "{CURSOR_EXACT}"
-            );
-            assert_eq!(
-                control.contents(OUTSIDE_FILE),
-                SCOPED_CONTENTS,
-                "{CURSOR_EXACT}"
-            );
-            assert!(matches!(
-                backend
-                    .create_file(&WorkbenchPath::Remote(
-                        WorkspacePath::new(OUTSIDE_FILE).unwrap()
-                    ))
-                    .await,
-                Err(BackendError::WrongBackend)
-            ));
-        });
-    }
+    #[cfg(test)]
+    mod cases {
+        use std::collections::{HashMap, HashSet};
+        use std::fs;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
 
-    async fn drain_next(driver: &mut BackendDriver, now: Instant) -> Vec<BackendEvent> {
-        let envelope = driver.events.recv_async().await.unwrap();
-        driver.sender.send(envelope).unwrap();
-        driver.drain_at(now)
-    }
+        use tempfile::TempDir;
+        use test_case::test_case;
 
-    fn remote_driver(backend: WorkspaceFilesystem) -> BackendDriver {
-        BackendDriver::new(
-            WorkbenchBackend::custom(Arc::new(backend)),
-            WorkbenchPath::Remote(WorkspacePath::root()),
-        )
-    }
-
-    fn indexed_entry(index: usize) -> ResourceEntry {
-        ResourceEntry {
-            path: WorkbenchPath::Remote(WorkspacePath::new(format!("file-{index}")).unwrap()),
-            resource_id: None,
-            revision: None,
-            kind: ResourceKind::File,
-            size_bytes: None,
-        }
-    }
-
-    fn deep_page_fixture() -> (BackendDriver, flume::Receiver<ListCall>) {
-        let (backend, fake) = fixture();
-        fake.list_page_size
-            .store(PAGE_SIZE as usize, Ordering::Relaxed);
-        let control = RemoteControl(fake);
-        for index in 0..PAGE_SIZE {
-            control.insert(&format!("a-{index}/b/c/file"), ORIGINAL);
-        }
-        let calls = control.list_calls();
-        (remote_driver(backend), calls)
-    }
-
-    async fn install_first_deep_chunk(
-        driver: &mut BackendDriver,
-        calls: &flume::Receiver<ListCall>,
-    ) -> Vec<BackendEvent> {
-        driver.list(driver.root.clone(), true);
-        let shallow = calls.recv_async().await.unwrap();
-        assert!(!shallow.request.recursive);
-        shallow.reply.send(Ok(())).unwrap();
-        drain_next(driver, Instant::now()).await;
-        let recursive = calls.recv_async().await.unwrap();
-        assert!(recursive.request.recursive && recursive.request.continuation.is_none());
-        recursive.reply.send(Ok(())).unwrap();
-        drain_next(driver, Instant::now()).await
-    }
-
-    #[test]
-    fn children_first_page_streams_every_entry_in_bounded_chunks_before_advancing_cursor() {
-        smol::block_on(async {
-            let (mut driver, calls) = deep_page_fixture();
-            let first = install_first_deep_chunk(&mut driver, &calls).await;
-            assert!(
-                matches!(&first[..], [BackendEvent::Listed { complete: false, authoritative: false, result: Ok(page), .. }] if !page.incomplete && page.entries.len() == MAX_LIST_DELTA_ENTRIES),
-                "{DELTA_BOUNDED}"
-            );
-            assert!(calls.is_empty(), "{DELTA_BOUNDED}");
-            let listing = driver.listing.as_ref().unwrap();
-            assert!(
-                listing
-                    .pending_page
-                    .as_ref()
-                    .is_some_and(|page| page.entries.len() <= PAGE_SIZE as usize)
-            );
-            let pages = listing.pages;
-            let second = driver.drain();
-            assert!(
-                matches!(&second[..], [BackendEvent::Listed { complete: false, authoritative: false, result: Ok(page), .. }] if !page.incomplete && page.entries.len() == MAX_LIST_DELTA_ENTRIES),
-                "{DELTA_BOUNDED}"
-            );
-            assert_eq!(
-                driver.listing.as_ref().unwrap().pages,
-                pages,
-                "{DELTA_BOUNDED}"
-            );
-            assert!(driver.listing.as_ref().unwrap().pending_page.is_none());
-            let next = calls.recv_async().await.unwrap();
-            assert_eq!(
-                next.request.continuation.as_ref().unwrap().as_str(),
-                PAGE_SIZE.to_string()
-            );
-            next.reply.send(Ok(())).unwrap();
-            let final_page = drain_next(&mut driver, Instant::now()).await;
-            assert!(
-                matches!(&final_page[..], [BackendEvent::Listed { complete: true, authoritative: true, result: Ok(page), .. }] if !page.incomplete && page.entries.len() <= MAX_LIST_DELTA_ENTRIES)
-            );
-            for index in 0..PAGE_SIZE {
-                let path = WorkbenchPath::Remote(
-                    WorkspacePath::new(format!("a-{index}/b/c/file")).unwrap(),
-                );
-                assert!(driver.resource(&path).is_some(), "{DELTA_BOUNDED}");
-                for parent in driver.ancestors(&path).unwrap() {
-                    assert!(driver.resource(&parent).is_some(), "{TREE_REACHABLE}");
-                }
-            }
-            assert_eq!(
-                driver.resources.len(),
-                PAGE_SIZE as usize * DEEP_ENTRY_PARTS + [FILE, DIRECTORY].len()
-            );
-            assert!(driver.listing.is_none() && calls.is_empty());
-        });
-    }
-
-    enum ListingStop {
-        Cancel,
-        Suspend,
-        Rebind,
-    }
-
-    #[test_case(ListingStop::Cancel; "cancelled_chunk")]
-    #[test_case(ListingStop::Suspend; "suspended_chunk")]
-    #[test_case(ListingStop::Rebind; "rebound_chunk")]
-    fn stale_pending_page_chunks_cannot_install_after_the_listing_stops(stop: ListingStop) {
-        smol::block_on(async {
-            let (mut driver, calls) = deep_page_fixture();
-            install_first_deep_chunk(&mut driver, &calls).await;
-            assert!(driver.listing.as_ref().unwrap().pending_page.is_some());
-            match stop {
-                ListingStop::Cancel => {
-                    driver.cancel_listing();
-                }
-                ListingStop::Suspend => driver.suspend(),
-                ListingStop::Rebind => {
-                    let (backend, _) = fixture();
-                    driver.rebind(
-                        WorkbenchBackend::custom(Arc::new(backend)),
-                        driver.root.clone(),
-                    );
-                    driver.cache_entry(&indexed_entry(0));
-                }
-            }
-            let retained = driver.resources.clone();
-            assert!(driver.drain().is_empty(), "{LIST_RETAINED}");
-            assert_eq!(driver.resources, retained, "{LIST_RETAINED}");
-            assert!(driver.listing.is_none() && calls.is_empty());
-        });
-    }
-
-    fn seed_listing(driver: &mut BackendDriver, refresh: bool) {
-        driver.cancel_listing();
-        driver.listing = Some(Listing {
-            request: driver.request_id(),
-            parent: driver.root.clone(),
-            recursive: true,
-            indexing: true,
-            cursors: HashSet::new(),
-            paths: HashSet::new(),
-            pages: 0,
-            incomplete: false,
-            refresh,
-            pending_page: None,
-        });
-    }
-
-    #[test]
-    fn pages_emit_linear_deltas_and_enforce_a_generation_entry_bound() {
-        let (backend, _) = fixture();
-        let mut driver = remote_driver(backend);
-        seed_listing(&mut driver, false);
-        let mut emitted = 0;
-        for offset in (0..MAX_RETAINED_ENTRIES + PAGE_SIZE as usize).step_by(PAGE_SIZE as usize) {
-            let mut page = Ok(ListResult {
-                entries: (offset..offset + PAGE_SIZE as usize)
-                    .map(indexed_entry)
-                    .collect(),
-                continuation: Some(ContinuationToken::new(offset.to_string()).unwrap()),
-                incomplete: false,
-            });
-            let mut removed = Vec::new();
-            let mut authoritative = false;
-            let complete = driver.install_listing(&mut page, &mut removed, &mut authoritative);
-            let page = page.unwrap();
-            assert!(page.entries.len() <= PAGE_SIZE as usize, "{DELTA_BOUNDED}");
-            emitted += page.entries.len();
-            assert!(!authoritative && removed.is_empty());
-            assert_eq!(
-                complete,
-                offset + PAGE_SIZE as usize > MAX_RETAINED_ENTRIES,
-                "{LIST_BOUNDED}"
-            );
-            assert_eq!(page.incomplete, complete, "{LIST_BOUNDED}");
-            if complete {
-                break;
-            }
-        }
-        assert_eq!(emitted, MAX_RETAINED_ENTRIES, "{DELTA_BOUNDED}");
-        assert_eq!(
-            driver.resources.len(),
-            MAX_RETAINED_ENTRIES,
-            "{LIST_BOUNDED}"
-        );
-        assert!(driver.listing.is_none());
-    }
-
-    #[test]
-    fn rotating_partial_scans_bound_retained_rows_and_emit_evictions() {
-        let (backend, _) = fixture();
-        let mut driver = remote_driver(backend);
-        let mut presented = HashMap::new();
-        let total = MAX_RETAINED_ENTRIES * ROTATING_GENERATIONS;
-        for offset in (0..total).step_by(PAGE_SIZE as usize) {
-            seed_listing(&mut driver, false);
-            let mut result = Ok(ListResult {
-                entries: (offset..offset + PAGE_SIZE as usize)
-                    .map(indexed_entry)
-                    .collect(),
-                continuation: None,
-                incomplete: true,
-            });
-            let mut removed = Vec::new();
-            let mut authoritative = false;
-            assert!(driver.install_listing(&mut result, &mut removed, &mut authoritative));
-            for path in removed {
-                presented.remove(&path);
-            }
-            for entry in result.unwrap().entries {
-                presented.insert(entry.path.clone(), entry);
-            }
-            assert!(presented.len() <= MAX_RETAINED_ENTRIES, "{LIST_BOUNDED}");
-            assert_eq!(
-                driver.resource_order.len(),
-                driver.resources.len(),
-                "{LIST_BOUNDED}"
-            );
-            assert_eq!(presented.len(), driver.resources.len(), "{LIST_BOUNDED}");
-            assert!(!authoritative);
-        }
-        assert_eq!(presented, driver.resources);
-        assert!(presented.contains_key(&indexed_entry(total - 1).path));
-        assert!(!presented.contains_key(&indexed_entry(0).path));
-    }
-
-    fn large_tree_entry(directory: usize, file: Option<usize>) -> ResourceEntry {
-        let path = match file {
-            Some(file) => format!("dir-{directory}/file-{file}"),
-            None => format!("dir-{directory}"),
+        use super::{
+            BackendDriver, BackendError, BackendEvent, BackendRevision, ContinuationToken,
+            DIRECTORY, Envelope, FILE, FakeWorkspace, ListCall, ListResult, Listing,
+            MAX_LIST_DELTA_ENTRIES, MAX_LIST_PAGES, MAX_PINNED_PATHS, MAX_RETAINED_ENTRIES,
+            MAX_WATCH_RETRIES, MutationGate, ORIGINAL, PAGE_SIZE, RemoteControl, ResourceEntry,
+            ResourceKind, SCOPED_CONTENTS, SCOPED_FILE, SCOPED_ROOT, SHADOW_CONTENTS, SHADOW_FILE,
+            SequenceMetadata, TransportErrorKind, WATCH_RETRY_MAX_DELAY, WatchCursor,
+            WatchEventPage, WatchPollState, WatchResyncReason, WatchUpdate, WorkbenchBackend,
+            WorkbenchFilesystem, WorkbenchPath, WorkspaceError, WorkspaceEvent, WorkspaceEventKind,
+            WorkspaceFilesystem, WorkspacePath, scoped_widget_fixture, sequence, session_fixture,
         };
-        ResourceEntry {
-            path: WorkbenchPath::Remote(WorkspacePath::new(path).unwrap()),
-            resource_id: None,
-            revision: None,
-            kind: if file.is_some() {
-                ResourceKind::File
-            } else {
-                ResourceKind::Directory
-            },
-            size_bytes: None,
-        }
-    }
+        use crate::fs::tree::Tree;
 
-    #[test_case(MAX_RETAINED_ENTRIES, 4, false; "twenty_five_thousand_entries")]
-    #[test_case(MAX_RETAINED_ENTRIES, 9, false; "exactly_at_capacity")]
-    #[test_case(MAX_RETAINED_ENTRIES, 10, false; "above_capacity")]
-    #[test_case(LEGACY_RETAINED_LIMIT, 4, false; "legacy_capacity_directories_first")]
-    #[test_case(LEGACY_RETAINED_LIMIT, 4, true; "legacy_capacity_children_first")]
-    fn shallow_then_recursive_capacity_preserves_structural_closure(
-        limit: usize,
-        files: usize,
-        children_first: bool,
-    ) {
-        let (backend, _) = fixture();
-        let mut driver = remote_driver(backend);
-        driver.set_retained_limit(limit);
-        seed_listing(&mut driver, false);
-        driver.listing.as_mut().unwrap().indexing = false;
-        let pinned_directory = large_tree_entry(LARGE_TREE_DIRECTORIES - 1, None).path;
-        let pinned_file = large_tree_entry(0, Some(0)).path;
-        driver.set_pinned_paths([pinned_directory.clone(), pinned_file.clone()].into_iter());
-        let directories = (0..LARGE_TREE_DIRECTORIES)
-            .map(|dir| large_tree_entry(dir, None))
-            .collect::<Vec<_>>();
-        let children = (0..LARGE_TREE_DIRECTORIES)
-            .flat_map(|dir| (0..files).map(move |file| large_tree_entry(dir, Some(file))))
-            .collect::<Vec<_>>();
-        let recursive = if children_first {
-            children.iter().chain(&directories)
-        } else {
-            directories.iter().chain(&children)
+        const NESTED: &str = "src/lib.rs";
+        const RENAMED: &str = "src/main.rs";
+        const CHANGED: &str = "changed\n";
+        const WATCH_WAIT: &str = "an idle watch must await an event, not trigger a reconnect";
+        const LIST_RETAINED: &str = "partial or failed listings must retain valid rows";
+        const LIST_BOUNDED: &str = "listing must coalesce refreshes and bound pagination";
+        const WATCH_BOUNDED: &str = "watch retries must be bounded and stop on suspension";
+        const MUTATION_CONDITIONAL: &str =
+            "mutations must use a verified revision, never overwrite a conflict";
+        const DELTA_BOUNDED: &str =
+            "pages must carry only bounded changes, not accumulated snapshots";
+        const ROTATING_GENERATIONS: usize = 3;
+        const LARGE_TREE_DIRECTORIES: usize = 5_000;
+        const LEGACY_RETAINED_LIMIT: usize = 16_384;
+        const TARGETED_RETAINED_LIMIT: usize = 2;
+        const TREE_REACHABLE: &str =
+            "every retained file must keep its complete directory ancestry";
+        const SCOPED_CREATED: &str = "sub/new.rs";
+        const SCOPED_DIRECTORY: &str = "sub/new-directory";
+        const SCOPED_RENAMED: &str = "sub/renamed.rs";
+        const OUTSIDE_FILE: &str = "outside.rs";
+        const CURSOR_EXACT: &str =
+            "project-relative paths must address the same resource under a non-root cursor";
+        const DEEP_ENTRY_PARTS: usize = 4;
+
+        fn fixture() -> (WorkspaceFilesystem, Arc<FakeWorkspace>) {
+            let (session, fake) = session_fixture();
+            (WorkspaceFilesystem::new(session).unwrap(), fake)
         }
-        .cloned()
-        .collect::<Vec<_>>();
-        let mut presented = HashMap::new();
-        let mut incomplete = false;
-        for phase in [&directories, &recursive] {
-            for (index, page) in phase.chunks(PAGE_SIZE as usize).enumerate() {
-                let last = (index + 1) * PAGE_SIZE as usize >= phase.len();
-                let mut result = Ok(ListResult {
-                    entries: page.to_vec(),
-                    continuation: (!last)
-                        .then(|| ContinuationToken::new(index.to_string()).unwrap()),
+
+        #[test]
+        fn non_root_cursor_normalizes_all_service_paths_without_touching_shadow_resources() {
+            smol::block_on(async {
+                let (session, control) = scoped_widget_fixture();
+                control.insert(OUTSIDE_FILE, SCOPED_CONTENTS);
+                let backend = WorkspaceFilesystem::new(session).unwrap();
+                let root = WorkbenchPath::Remote(WorkspacePath::root());
+                assert_eq!(
+                    backend.list_root(&root).await.unwrap().display(),
+                    SCOPED_ROOT
+                );
+                let page = backend.list(&root, false, None).await.unwrap();
+                let selected = &page.entries[0];
+                assert_eq!(selected.path.display(), SCOPED_FILE, "{CURSOR_EXACT}");
+                assert_eq!(
+                    backend.read(selected).await.unwrap().lines,
+                    [SCOPED_CONTENTS],
+                    "{CURSOR_EXACT}"
+                );
+                let loaded = backend.read_path(&selected.path).await.unwrap();
+                assert_eq!(loaded.lines, [SCOPED_CONTENTS], "{CURSOR_EXACT}");
+                let hits = backend
+                    .search(SCOPED_CONTENTS.to_owned(), None, None)
+                    .await
+                    .unwrap()
+                    .hits;
+                assert_eq!(hits.len(), 1, "{CURSOR_EXACT}");
+                assert_eq!(hits[0].entry.path.display(), SCOPED_FILE, "{CURSOR_EXACT}");
+                let saved = backend
+                    .write(&loaded.entry, CHANGED.to_owned())
+                    .await
+                    .unwrap();
+                assert_eq!(control.contents(SCOPED_FILE), CHANGED, "{CURSOR_EXACT}");
+                let created = backend
+                    .create_file(&WorkbenchPath::Remote(
+                        WorkspacePath::new(SCOPED_CREATED).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(created.path.display(), SCOPED_CREATED, "{CURSOR_EXACT}");
+                let directory = backend
+                    .create_dir(&WorkbenchPath::Remote(
+                        WorkspacePath::new(SCOPED_DIRECTORY).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(directory.path.display(), SCOPED_DIRECTORY, "{CURSOR_EXACT}");
+                let renamed = backend
+                    .rename(
+                        &saved,
+                        &WorkbenchPath::Remote(WorkspacePath::new(SCOPED_RENAMED).unwrap()),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(renamed.path.display(), SCOPED_RENAMED, "{CURSOR_EXACT}");
+                backend.delete(&renamed).await.unwrap();
+                assert!(matches!(
+                    backend.read_path(&renamed.path).await,
+                    Err(BackendError::NotFound)
+                ));
+                assert_eq!(
+                    control.contents(SHADOW_FILE),
+                    SHADOW_CONTENTS,
+                    "{CURSOR_EXACT}"
+                );
+                assert_eq!(
+                    control.contents(OUTSIDE_FILE),
+                    SCOPED_CONTENTS,
+                    "{CURSOR_EXACT}"
+                );
+                assert!(matches!(
+                    backend
+                        .create_file(&WorkbenchPath::Remote(
+                            WorkspacePath::new(OUTSIDE_FILE).unwrap()
+                        ))
+                        .await,
+                    Err(BackendError::WrongBackend)
+                ));
+            });
+        }
+
+        async fn drain_next(driver: &mut BackendDriver, now: Instant) -> Vec<BackendEvent> {
+            let envelope = driver.events.recv_async().await.unwrap();
+            driver.sender.send(envelope).unwrap();
+            driver.drain_at(now)
+        }
+
+        fn remote_driver(backend: WorkspaceFilesystem) -> BackendDriver {
+            BackendDriver::new(
+                WorkbenchBackend::custom(Arc::new(backend)),
+                WorkbenchPath::Remote(WorkspacePath::root()),
+            )
+        }
+
+        fn indexed_entry(index: usize) -> ResourceEntry {
+            ResourceEntry {
+                path: WorkbenchPath::Remote(WorkspacePath::new(format!("file-{index}")).unwrap()),
+                resource_id: None,
+                revision: None,
+                kind: ResourceKind::File,
+                size_bytes: None,
+            }
+        }
+
+        fn deep_page_fixture() -> (BackendDriver, flume::Receiver<ListCall>) {
+            let (backend, fake) = fixture();
+            fake.list_page_size
+                .store(PAGE_SIZE as usize, Ordering::Relaxed);
+            let control = RemoteControl(fake);
+            for index in 0..PAGE_SIZE {
+                control.insert(&format!("a-{index}/b/c/file"), ORIGINAL);
+            }
+            let calls = control.list_calls();
+            (remote_driver(backend), calls)
+        }
+
+        async fn install_first_deep_chunk(
+            driver: &mut BackendDriver,
+            calls: &flume::Receiver<ListCall>,
+        ) -> Vec<BackendEvent> {
+            driver.list(driver.root.clone(), true);
+            let shallow = calls.recv_async().await.unwrap();
+            assert!(!shallow.request.recursive);
+            shallow.reply.send(Ok(())).unwrap();
+            drain_next(driver, Instant::now()).await;
+            let recursive = calls.recv_async().await.unwrap();
+            assert!(recursive.request.recursive && recursive.request.continuation.is_none());
+            recursive.reply.send(Ok(())).unwrap();
+            drain_next(driver, Instant::now()).await
+        }
+
+        #[test]
+        fn children_first_page_streams_every_entry_in_bounded_chunks_before_advancing_cursor() {
+            smol::block_on(async {
+                let (mut driver, calls) = deep_page_fixture();
+                let first = install_first_deep_chunk(&mut driver, &calls).await;
+                assert!(
+                    matches!(&first[..], [BackendEvent::Listed { complete: false, authoritative: false, result: Ok(page), .. }] if !page.incomplete && page.entries.len() == MAX_LIST_DELTA_ENTRIES),
+                    "{DELTA_BOUNDED}"
+                );
+                assert!(calls.is_empty(), "{DELTA_BOUNDED}");
+                let listing = driver.listing.as_ref().unwrap();
+                assert!(
+                    listing
+                        .pending_page
+                        .as_ref()
+                        .is_some_and(|page| page.entries.len() <= PAGE_SIZE as usize)
+                );
+                let pages = listing.pages;
+                let second = driver.drain();
+                assert!(
+                    matches!(&second[..], [BackendEvent::Listed { complete: false, authoritative: false, result: Ok(page), .. }] if !page.incomplete && page.entries.len() == MAX_LIST_DELTA_ENTRIES),
+                    "{DELTA_BOUNDED}"
+                );
+                assert_eq!(
+                    driver.listing.as_ref().unwrap().pages,
+                    pages,
+                    "{DELTA_BOUNDED}"
+                );
+                assert!(driver.listing.as_ref().unwrap().pending_page.is_none());
+                let next = calls.recv_async().await.unwrap();
+                assert_eq!(
+                    next.request.continuation.as_ref().unwrap().as_str(),
+                    PAGE_SIZE.to_string()
+                );
+                next.reply.send(Ok(())).unwrap();
+                let final_page = drain_next(&mut driver, Instant::now()).await;
+                assert!(
+                    matches!(&final_page[..], [BackendEvent::Listed { complete: true, authoritative: true, result: Ok(page), .. }] if !page.incomplete && page.entries.len() <= MAX_LIST_DELTA_ENTRIES)
+                );
+                for index in 0..PAGE_SIZE {
+                    let path = WorkbenchPath::Remote(
+                        WorkspacePath::new(format!("a-{index}/b/c/file")).unwrap(),
+                    );
+                    assert!(driver.resource(&path).is_some(), "{DELTA_BOUNDED}");
+                    for parent in driver.ancestors(&path).unwrap() {
+                        assert!(driver.resource(&parent).is_some(), "{TREE_REACHABLE}");
+                    }
+                }
+                assert_eq!(
+                    driver.resources.len(),
+                    PAGE_SIZE as usize * DEEP_ENTRY_PARTS + [FILE, DIRECTORY].len()
+                );
+                assert!(driver.listing.is_none() && calls.is_empty());
+            });
+        }
+
+        enum ListingStop {
+            Cancel,
+            Suspend,
+            Rebind,
+        }
+
+        #[test_case(ListingStop::Cancel; "cancelled_chunk")]
+        #[test_case(ListingStop::Suspend; "suspended_chunk")]
+        #[test_case(ListingStop::Rebind; "rebound_chunk")]
+        fn stale_pending_page_chunks_cannot_install_after_the_listing_stops(stop: ListingStop) {
+            smol::block_on(async {
+                let (mut driver, calls) = deep_page_fixture();
+                install_first_deep_chunk(&mut driver, &calls).await;
+                assert!(driver.listing.as_ref().unwrap().pending_page.is_some());
+                match stop {
+                    ListingStop::Cancel => {
+                        driver.cancel_listing();
+                    }
+                    ListingStop::Suspend => driver.suspend(),
+                    ListingStop::Rebind => {
+                        let (backend, _) = fixture();
+                        driver.rebind(
+                            WorkbenchBackend::custom(Arc::new(backend)),
+                            driver.root.clone(),
+                        );
+                        driver.cache_entry(&indexed_entry(0));
+                    }
+                }
+                let retained = driver.resources.clone();
+                assert!(driver.drain().is_empty(), "{LIST_RETAINED}");
+                assert_eq!(driver.resources, retained, "{LIST_RETAINED}");
+                assert!(driver.listing.is_none() && calls.is_empty());
+            });
+        }
+
+        fn seed_listing(driver: &mut BackendDriver, refresh: bool) {
+            driver.cancel_listing();
+            driver.listing = Some(Listing {
+                request: driver.request_id(),
+                parent: driver.root.clone(),
+                recursive: true,
+                indexing: true,
+                cursors: HashSet::new(),
+                paths: HashSet::new(),
+                pages: 0,
+                incomplete: false,
+                refresh,
+                pending_page: None,
+            });
+        }
+
+        #[test]
+        fn pages_emit_linear_deltas_and_enforce_a_generation_entry_bound() {
+            let (backend, _) = fixture();
+            let mut driver = remote_driver(backend);
+            seed_listing(&mut driver, false);
+            let mut emitted = 0;
+            for offset in (0..MAX_RETAINED_ENTRIES + PAGE_SIZE as usize).step_by(PAGE_SIZE as usize)
+            {
+                let mut page = Ok(ListResult {
+                    entries: (offset..offset + PAGE_SIZE as usize)
+                        .map(indexed_entry)
+                        .collect(),
+                    continuation: Some(ContinuationToken::new(offset.to_string()).unwrap()),
                     incomplete: false,
                 });
                 let mut removed = Vec::new();
                 let mut authoritative = false;
-                let complete =
-                    driver.install_listing(&mut result, &mut removed, &mut authoritative);
-                let result = result.unwrap();
-                assert!(
-                    result.entries.len() <= MAX_LIST_DELTA_ENTRIES,
-                    "{DELTA_BOUNDED}"
+                let complete = driver.install_listing(&mut page, &mut removed, &mut authoritative);
+                let page = page.unwrap();
+                assert!(page.entries.len() <= PAGE_SIZE as usize, "{DELTA_BOUNDED}");
+                emitted += page.entries.len();
+                assert!(!authoritative && removed.is_empty());
+                assert_eq!(
+                    complete,
+                    offset + PAGE_SIZE as usize > MAX_RETAINED_ENTRIES,
+                    "{LIST_BOUNDED}"
                 );
-                incomplete |= result.incomplete;
+                assert_eq!(page.incomplete, complete, "{LIST_BOUNDED}");
+                if complete {
+                    break;
+                }
+            }
+            assert_eq!(emitted, MAX_RETAINED_ENTRIES, "{DELTA_BOUNDED}");
+            assert_eq!(
+                driver.resources.len(),
+                MAX_RETAINED_ENTRIES,
+                "{LIST_BOUNDED}"
+            );
+            assert!(driver.listing.is_none());
+        }
+
+        #[test]
+        fn rotating_partial_scans_bound_retained_rows_and_emit_evictions() {
+            let (backend, _) = fixture();
+            let mut driver = remote_driver(backend);
+            let mut presented = HashMap::new();
+            let total = MAX_RETAINED_ENTRIES * ROTATING_GENERATIONS;
+            for offset in (0..total).step_by(PAGE_SIZE as usize) {
+                seed_listing(&mut driver, false);
+                let mut result = Ok(ListResult {
+                    entries: (offset..offset + PAGE_SIZE as usize)
+                        .map(indexed_entry)
+                        .collect(),
+                    continuation: None,
+                    incomplete: true,
+                });
+                let mut removed = Vec::new();
+                let mut authoritative = false;
+                assert!(driver.install_listing(&mut result, &mut removed, &mut authoritative));
                 for path in removed {
                     presented.remove(&path);
                 }
-                for entry in result.entries {
+                for entry in result.unwrap().entries {
                     presented.insert(entry.path.clone(), entry);
                 }
-                assert!(presented.len() <= limit, "{LIST_BOUNDED}");
+                assert!(presented.len() <= MAX_RETAINED_ENTRIES, "{LIST_BOUNDED}");
                 assert_eq!(
                     driver.resource_order.len(),
                     driver.resources.len(),
                     "{LIST_BOUNDED}"
                 );
-                assert!(
-                    driver.child_counts.len() <= driver.resources.len(),
-                    "{LIST_BOUNDED}"
-                );
-                if complete {
-                    break;
+                assert_eq!(presented.len(), driver.resources.len(), "{LIST_BOUNDED}");
+                assert!(!authoritative);
+            }
+            assert_eq!(presented, driver.resources);
+            assert!(presented.contains_key(&indexed_entry(total - 1).path));
+            assert!(!presented.contains_key(&indexed_entry(0).path));
+        }
+
+        fn large_tree_entry(directory: usize, file: Option<usize>) -> ResourceEntry {
+            let path = match file {
+                Some(file) => format!("dir-{directory}/file-{file}"),
+                None => format!("dir-{directory}"),
+            };
+            ResourceEntry {
+                path: WorkbenchPath::Remote(WorkspacePath::new(path).unwrap()),
+                resource_id: None,
+                revision: None,
+                kind: if file.is_some() {
+                    ResourceKind::File
+                } else {
+                    ResourceKind::Directory
+                },
+                size_bytes: None,
+            }
+        }
+
+        #[test_case(MAX_RETAINED_ENTRIES, 4, false; "twenty_five_thousand_entries")]
+        #[test_case(MAX_RETAINED_ENTRIES, 9, false; "exactly_at_capacity")]
+        #[test_case(MAX_RETAINED_ENTRIES, 10, false; "above_capacity")]
+        #[test_case(LEGACY_RETAINED_LIMIT, 4, false; "legacy_capacity_directories_first")]
+        #[test_case(LEGACY_RETAINED_LIMIT, 4, true; "legacy_capacity_children_first")]
+        fn shallow_then_recursive_capacity_preserves_structural_closure(
+            limit: usize,
+            files: usize,
+            children_first: bool,
+        ) {
+            let (backend, _) = fixture();
+            let mut driver = remote_driver(backend);
+            driver.set_retained_limit(limit);
+            seed_listing(&mut driver, false);
+            driver.listing.as_mut().unwrap().indexing = false;
+            let pinned_directory = large_tree_entry(LARGE_TREE_DIRECTORIES - 1, None).path;
+            let pinned_file = large_tree_entry(0, Some(0)).path;
+            driver.set_pinned_paths([pinned_directory.clone(), pinned_file.clone()].into_iter());
+            let directories = (0..LARGE_TREE_DIRECTORIES)
+                .map(|dir| large_tree_entry(dir, None))
+                .collect::<Vec<_>>();
+            let children = (0..LARGE_TREE_DIRECTORIES)
+                .flat_map(|dir| (0..files).map(move |file| large_tree_entry(dir, Some(file))))
+                .collect::<Vec<_>>();
+            let recursive = if children_first {
+                children.iter().chain(&directories)
+            } else {
+                directories.iter().chain(&children)
+            }
+            .cloned()
+            .collect::<Vec<_>>();
+            let mut presented = HashMap::new();
+            let mut incomplete = false;
+            for phase in [&directories, &recursive] {
+                for (index, page) in phase.chunks(PAGE_SIZE as usize).enumerate() {
+                    let last = (index + 1) * PAGE_SIZE as usize >= phase.len();
+                    let mut result = Ok(ListResult {
+                        entries: page.to_vec(),
+                        continuation: (!last)
+                            .then(|| ContinuationToken::new(index.to_string()).unwrap()),
+                        incomplete: false,
+                    });
+                    let mut removed = Vec::new();
+                    let mut authoritative = false;
+                    let complete =
+                        driver.install_listing(&mut result, &mut removed, &mut authoritative);
+                    let result = result.unwrap();
+                    assert!(
+                        result.entries.len() <= MAX_LIST_DELTA_ENTRIES,
+                        "{DELTA_BOUNDED}"
+                    );
+                    incomplete |= result.incomplete;
+                    for path in removed {
+                        presented.remove(&path);
+                    }
+                    for entry in result.entries {
+                        presented.insert(entry.path.clone(), entry);
+                    }
+                    assert!(presented.len() <= limit, "{LIST_BOUNDED}");
+                    assert_eq!(
+                        driver.resource_order.len(),
+                        driver.resources.len(),
+                        "{LIST_BOUNDED}"
+                    );
+                    assert!(
+                        driver.child_counts.len() <= driver.resources.len(),
+                        "{LIST_BOUNDED}"
+                    );
+                    if complete {
+                        break;
+                    }
                 }
             }
-        }
-        assert_eq!(incomplete, directories.len() + children.len() > limit);
-        assert_eq!(presented, driver.resources);
-        assert!(
-            presented.contains_key(&pinned_directory),
-            "{TREE_REACHABLE}"
-        );
-        assert!(presented.contains_key(&pinned_file), "{TREE_REACHABLE}");
-        for entry in presented.values() {
-            for parent in driver.ancestors(&entry.path).unwrap() {
-                assert!(
-                    presented
-                        .get(&parent)
-                        .is_some_and(|entry| entry.kind == ResourceKind::Directory),
-                    "{TREE_REACHABLE}"
-                );
+            assert_eq!(incomplete, directories.len() + children.len() > limit);
+            assert_eq!(presented, driver.resources);
+            assert!(
+                presented.contains_key(&pinned_directory),
+                "{TREE_REACHABLE}"
+            );
+            assert!(presented.contains_key(&pinned_file), "{TREE_REACHABLE}");
+            for entry in presented.values() {
+                for parent in driver.ancestors(&entry.path).unwrap() {
+                    assert!(
+                        presented
+                            .get(&parent)
+                            .is_some_and(|entry| entry.kind == ResourceKind::Directory),
+                        "{TREE_REACHABLE}"
+                    );
+                }
             }
+            let mut tree = Tree::remote(driver.root.clone(), false);
+            tree.update_remote(&presented.into_values().collect::<Vec<_>>(), &[]);
+            tree.reveal_workbench_path(&pinned_file);
+            assert_eq!(
+                tree.selected().unwrap().path,
+                pinned_file,
+                "{TREE_REACHABLE}"
+            );
         }
-        let mut tree = Tree::remote(driver.root.clone(), false);
-        tree.update_remote(&presented.into_values().collect::<Vec<_>>(), &[]);
-        tree.reveal_workbench_path(&pinned_file);
-        assert_eq!(
-            tree.selected().unwrap().path,
-            pinned_file,
-            "{TREE_REACHABLE}"
-        );
-    }
 
-    #[test]
-    fn capped_scan_runs_one_coalesced_followup_after_an_already_processed_file_changes() {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let control = RemoteControl(fake);
-            control.insert(NESTED, ORIGINAL);
-            let calls = control.list_calls();
+        #[test]
+        fn capped_scan_runs_one_coalesced_followup_after_an_already_processed_file_changes() {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let control = RemoteControl(fake);
+                control.insert(NESTED, ORIGINAL);
+                let calls = control.list_calls();
+                let mut driver = remote_driver(backend);
+                driver.set_retained_limit(TARGETED_RETAINED_LIMIT);
+                let request = driver.list(driver.root.clone(), true);
+                for _ in [FILE, DIRECTORY] {
+                    let call = calls.recv_async().await.unwrap();
+                    assert!(!call.request.recursive);
+                    call.reply.send(Ok(())).unwrap();
+                    drain_next(&mut driver, Instant::now()).await;
+                }
+                let first = calls.recv_async().await.unwrap();
+                assert!(first.request.recursive && first.request.continuation.is_none());
+                first.reply.send(Ok(())).unwrap();
+                drain_next(&mut driver, Instant::now()).await;
+                control.replace(FILE, CHANGED);
+                assert_eq!(driver.list(driver.root.clone(), true), request);
+                for _ in [DIRECTORY, NESTED] {
+                    calls
+                        .recv_async()
+                        .await
+                        .unwrap()
+                        .reply
+                        .send(Ok(()))
+                        .unwrap();
+                    drain_next(&mut driver, Instant::now()).await;
+                }
+                let followup = calls.recv_async().await.unwrap();
+                assert!(
+                    followup.request.recursive && followup.request.continuation.is_none(),
+                    "{LIST_BOUNDED}"
+                );
+                followup.reply.send(Ok(())).unwrap();
+                drain_next(&mut driver, Instant::now()).await;
+                let path = WorkbenchPath::Remote(WorkspacePath::new(FILE).unwrap());
+                assert_eq!(
+                    driver.resource(&path).unwrap().size_bytes,
+                    Some(CHANGED.len() as u64)
+                );
+                for _ in [DIRECTORY, NESTED] {
+                    calls
+                        .recv_async()
+                        .await
+                        .unwrap()
+                        .reply
+                        .send(Ok(()))
+                        .unwrap();
+                    drain_next(&mut driver, Instant::now()).await;
+                }
+                assert!(driver.listing.is_none(), "{LIST_BOUNDED}");
+                assert!(calls.is_empty(), "{LIST_BOUNDED}");
+            });
+        }
+
+        #[test]
+        fn pinned_path_overflow_preserves_retained_targets_without_an_unbounded_pin_set() {
+            let (backend, _) = fixture();
             let mut driver = remote_driver(backend);
             driver.set_retained_limit(TARGETED_RETAINED_LIMIT);
-            let request = driver.list(driver.root.clone(), true);
-            for _ in [FILE, DIRECTORY] {
-                let call = calls.recv_async().await.unwrap();
-                assert!(!call.request.recursive);
-                call.reply.send(Ok(())).unwrap();
-                drain_next(&mut driver, Instant::now()).await;
-            }
-            let first = calls.recv_async().await.unwrap();
-            assert!(first.request.recursive && first.request.continuation.is_none());
-            first.reply.send(Ok(())).unwrap();
-            drain_next(&mut driver, Instant::now()).await;
-            control.replace(FILE, CHANGED);
-            assert_eq!(driver.list(driver.root.clone(), true), request);
-            for _ in [DIRECTORY, NESTED] {
-                calls
-                    .recv_async()
-                    .await
-                    .unwrap()
-                    .reply
-                    .send(Ok(()))
-                    .unwrap();
-                drain_next(&mut driver, Instant::now()).await;
-            }
-            let followup = calls.recv_async().await.unwrap();
+            driver.cache_entry(&indexed_entry(0));
+            driver.cache_entry(&indexed_entry(1));
+            driver.set_pinned_paths(
+                (TARGETED_RETAINED_LIMIT..MAX_PINNED_PATHS + TARGETED_RETAINED_LIMIT + 1)
+                    .map(|index| indexed_entry(index).path),
+            );
+            assert_eq!(driver.pinned.len(), MAX_PINNED_PATHS, "{LIST_BOUNDED}");
+            seed_listing(&mut driver, false);
+            let mut result = Ok(ListResult {
+                entries: vec![indexed_entry(TARGETED_RETAINED_LIMIT)],
+                continuation: None,
+                incomplete: false,
+            });
+            let mut removed = Vec::new();
+            let mut authoritative = false;
+            assert!(driver.install_listing(&mut result, &mut removed, &mut authoritative));
+            assert!(result.unwrap().incomplete);
+            assert!(removed.is_empty());
+            assert!(!authoritative);
             assert!(
-                followup.request.recursive && followup.request.continuation.is_none(),
-                "{LIST_BOUNDED}"
+                driver.resources.contains_key(&indexed_entry(0).path),
+                "{TREE_REACHABLE}"
             );
-            followup.reply.send(Ok(())).unwrap();
-            drain_next(&mut driver, Instant::now()).await;
-            let path = WorkbenchPath::Remote(WorkspacePath::new(FILE).unwrap());
-            assert_eq!(
-                driver.resource(&path).unwrap().size_bytes,
-                Some(CHANGED.len() as u64)
+            assert!(
+                driver.resources.contains_key(&indexed_entry(1).path),
+                "{TREE_REACHABLE}"
             );
-            for _ in [DIRECTORY, NESTED] {
-                calls
-                    .recv_async()
-                    .await
-                    .unwrap()
-                    .reply
-                    .send(Ok(()))
-                    .unwrap();
-                drain_next(&mut driver, Instant::now()).await;
-            }
-            assert!(driver.listing.is_none(), "{LIST_BOUNDED}");
-            assert!(calls.is_empty(), "{LIST_BOUNDED}");
-        });
-    }
+        }
 
-    #[test]
-    fn pinned_path_overflow_preserves_retained_targets_without_an_unbounded_pin_set() {
-        let (backend, _) = fixture();
-        let mut driver = remote_driver(backend);
-        driver.set_retained_limit(TARGETED_RETAINED_LIMIT);
-        driver.cache_entry(&indexed_entry(0));
-        driver.cache_entry(&indexed_entry(1));
-        driver.set_pinned_paths(
-            (TARGETED_RETAINED_LIMIT..MAX_PINNED_PATHS + TARGETED_RETAINED_LIMIT + 1)
-                .map(|index| indexed_entry(index).path),
-        );
-        assert_eq!(driver.pinned.len(), MAX_PINNED_PATHS, "{LIST_BOUNDED}");
-        seed_listing(&mut driver, false);
-        let mut result = Ok(ListResult {
-            entries: vec![indexed_entry(TARGETED_RETAINED_LIMIT)],
-            continuation: None,
-            incomplete: false,
-        });
-        let mut removed = Vec::new();
-        let mut authoritative = false;
-        assert!(driver.install_listing(&mut result, &mut removed, &mut authoritative));
-        assert!(result.unwrap().incomplete);
-        assert!(removed.is_empty());
-        assert!(!authoritative);
-        assert!(
-            driver.resources.contains_key(&indexed_entry(0).path),
-            "{TREE_REACHABLE}"
-        );
-        assert!(
-            driver.resources.contains_key(&indexed_entry(1).path),
-            "{TREE_REACHABLE}"
-        );
-    }
-
-    #[test]
-    fn completed_scan_reconciles_with_a_refresh_already_queued() {
-        let (backend, _) = fixture();
-        let mut driver = remote_driver(backend);
-        let old = indexed_entry(0);
-        let fresh = indexed_entry(1);
-        driver.cache_entry(&old);
-        seed_listing(&mut driver, true);
-        let mut result = Ok(ListResult {
-            entries: vec![fresh.clone()],
-            continuation: None,
-            incomplete: false,
-        });
-        let mut removed = Vec::new();
-        let mut authoritative = false;
-        assert!(!driver.install_listing(&mut result, &mut removed, &mut authoritative));
-        assert!(authoritative, "{LIST_RETAINED}");
-        assert_eq!(removed, [old.path], "{LIST_RETAINED}");
-        assert_eq!(driver.resources.len(), 1);
-        assert_eq!(driver.resource(&fresh.path), Some(&fresh));
-        assert!(driver.listing.is_some());
-    }
-
-    #[test_case(false; "late_failure")]
-    #[test_case(true; "queued_refresh_after_failure")]
-    fn shallow_pages_are_installed_before_later_pages_and_keep_previous_rows(refresh: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let control = RemoteControl(fake.clone());
-            control.insert(NESTED, ORIGINAL);
-            let old = backend
-                .resolve_entry(&WorkspacePath::new(NESTED).unwrap())
-                .await
-                .unwrap();
-            let calls = control.list_calls();
+        #[test]
+        fn completed_scan_reconciles_with_a_refresh_already_queued() {
+            let (backend, _) = fixture();
             let mut driver = remote_driver(backend);
+            let old = indexed_entry(0);
+            let fresh = indexed_entry(1);
             driver.cache_entry(&old);
-            let request = driver.list(driver.root.clone(), true);
-            let first = calls.recv_async().await.unwrap();
-            assert!(!first.request.recursive, "{LIST_BOUNDED}");
-            first.reply.send(Ok(())).unwrap();
-            let events = drain_next(&mut driver, Instant::now()).await;
-            assert!(
-                matches!(&events[..], [BackendEvent::Listed { complete: false, result: Ok(page), .. }] if page.entries.len() == 1),
-                "{LIST_RETAINED}"
-            );
-            let later = calls.recv_async().await.unwrap();
-            assert!(later.request.continuation.is_some(), "{LIST_BOUNDED}");
-            assert!(driver.resource(&old.path).is_some(), "{LIST_RETAINED}");
-            if refresh {
-                assert_eq!(
-                    driver.list(driver.root.clone(), true),
-                    request,
-                    "{LIST_BOUNDED}"
-                );
-                assert_eq!(
-                    driver.list(driver.root.clone(), true),
-                    request,
-                    "{LIST_BOUNDED}"
-                );
-            }
-            later.reply.send(Err(WorkspaceError::Unavailable)).unwrap();
-            let events = drain_next(&mut driver, Instant::now()).await;
-            assert!(
-                matches!(&events[..], [BackendEvent::Listed { complete, result: Err(_), .. }] if *complete != refresh)
-            );
-            assert!(driver.resource(&old.path).is_some(), "{LIST_RETAINED}");
-            assert_eq!(driver.resources.len(), 2, "{LIST_RETAINED}");
-            if !refresh {
-                assert_ne!(driver.list(driver.root.clone(), true), request);
-            }
-            let retry = calls.recv_async().await.unwrap();
-            assert!(retry.request.continuation.is_none(), "{LIST_BOUNDED}");
-            driver.suspend();
-        });
-    }
+            seed_listing(&mut driver, true);
+            let mut result = Ok(ListResult {
+                entries: vec![fresh.clone()],
+                continuation: None,
+                incomplete: false,
+            });
+            let mut removed = Vec::new();
+            let mut authoritative = false;
+            assert!(!driver.install_listing(&mut result, &mut removed, &mut authoritative));
+            assert!(authoritative, "{LIST_RETAINED}");
+            assert_eq!(removed, [old.path], "{LIST_RETAINED}");
+            assert_eq!(driver.resources.len(), 1);
+            assert_eq!(driver.resource(&fresh.path), Some(&fresh));
+            assert!(driver.listing.is_some());
+        }
 
-    #[test_case(false, false; "incomplete")]
-    #[test_case(true, false; "repeated_cursor")]
-    #[test_case(false, true; "page_ceiling")]
-    fn incomplete_listings_deduplicate_without_removing_old_entries(repeated: bool, ceiling: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let old = backend
-                .resolve_entry(&WorkspacePath::new(DIRECTORY).unwrap())
-                .await
-                .unwrap();
-            let entry = backend
-                .resolve_entry(&WorkspacePath::new(FILE).unwrap())
-                .await
-                .unwrap();
-            let calls = RemoteControl(fake).list_calls();
-            let mut driver = remote_driver(backend);
-            driver.cache_entry(&old);
-            let request = driver.list(driver.root.clone(), false);
-            let _blocked = calls.recv_async().await.unwrap();
-            let token = ContinuationToken::new("next").unwrap();
-            if repeated {
-                driver
-                    .listing
-                    .as_mut()
-                    .unwrap()
-                    .cursors
-                    .insert(token.clone());
-            }
-            if ceiling {
-                driver.listing.as_mut().unwrap().pages = MAX_LIST_PAGES - 1;
-            }
-            driver
-                .sender
-                .send(Envelope {
-                    generation: driver.generation,
-                    event: BackendEvent::Listed {
+        #[test_case(false; "late_failure")]
+        #[test_case(true; "queued_refresh_after_failure")]
+        fn shallow_pages_are_installed_before_later_pages_and_keep_previous_rows(refresh: bool) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let control = RemoteControl(fake.clone());
+                control.insert(NESTED, ORIGINAL);
+                let old = backend
+                    .resolve_entry(&WorkspacePath::new(NESTED).unwrap())
+                    .await
+                    .unwrap();
+                let calls = control.list_calls();
+                let mut driver = remote_driver(backend);
+                driver.cache_entry(&old);
+                let request = driver.list(driver.root.clone(), true);
+                let first = calls.recv_async().await.unwrap();
+                assert!(!first.request.recursive, "{LIST_BOUNDED}");
+                first.reply.send(Ok(())).unwrap();
+                let events = drain_next(&mut driver, Instant::now()).await;
+                assert!(
+                    matches!(&events[..], [BackendEvent::Listed { complete: false, result: Ok(page), .. }] if page.entries.len() == 1),
+                    "{LIST_RETAINED}"
+                );
+                let later = calls.recv_async().await.unwrap();
+                assert!(later.request.continuation.is_some(), "{LIST_BOUNDED}");
+                assert!(driver.resource(&old.path).is_some(), "{LIST_RETAINED}");
+                if refresh {
+                    assert_eq!(
+                        driver.list(driver.root.clone(), true),
                         request,
-                        parent: driver.root.clone(),
-                        complete: false,
-                        authoritative: false,
-                        removed: Vec::new(),
-                        result: Ok(ListResult {
-                            entries: vec![entry.clone(), entry],
-                            continuation: (repeated || ceiling).then_some(token),
-                            incomplete: !repeated && !ceiling,
-                        }),
-                    },
-                })
-                .unwrap();
-            let events = driver.drain();
-            assert!(
-                matches!(&events[..], [BackendEvent::Listed { complete: true, result: Ok(page), .. }] if page.incomplete && page.entries.len() == 1),
-                "{LIST_RETAINED}"
-            );
-            assert!(driver.resource(&old.path).is_some(), "{LIST_RETAINED}");
-            assert!(driver.listing.is_none(), "{LIST_BOUNDED}");
-        });
-    }
-
-    #[test_case(false; "cancelled_request")]
-    #[test_case(true; "suspended_generation")]
-    fn stale_listing_responses_cannot_replace_new_rows(suspend: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let calls = RemoteControl(fake).list_calls();
-            let mut driver = remote_driver(backend);
-            let request = driver.list(driver.root.clone(), false);
-            let _old_call = calls.recv_async().await.unwrap();
-            let generation = driver.generation;
-            if suspend {
+                        "{LIST_BOUNDED}"
+                    );
+                    assert_eq!(
+                        driver.list(driver.root.clone(), true),
+                        request,
+                        "{LIST_BOUNDED}"
+                    );
+                }
+                later.reply.send(Err(WorkspaceError::Unavailable)).unwrap();
+                let events = drain_next(&mut driver, Instant::now()).await;
+                assert!(
+                    matches!(&events[..], [BackendEvent::Listed { complete, result: Err(_), .. }] if *complete != refresh)
+                );
+                assert!(driver.resource(&old.path).is_some(), "{LIST_RETAINED}");
+                assert_eq!(driver.resources.len(), 2, "{LIST_RETAINED}");
+                if !refresh {
+                    assert_ne!(driver.list(driver.root.clone(), true), request);
+                }
+                let retry = calls.recv_async().await.unwrap();
+                assert!(retry.request.continuation.is_none(), "{LIST_BOUNDED}");
                 driver.suspend();
-            } else {
-                driver.cancel(request);
-            }
-            let fresh = driver.list(driver.root.clone(), false);
-            let first = calls.recv_async().await.unwrap();
-            first.reply.send(Ok(())).unwrap();
-            drain_next(&mut driver, Instant::now()).await;
-            let second = calls.recv_async().await.unwrap();
-            second.reply.send(Ok(())).unwrap();
-            drain_next(&mut driver, Instant::now()).await;
-            driver
+            });
+        }
+
+        #[test_case(false, false; "incomplete")]
+        #[test_case(true, false; "repeated_cursor")]
+        #[test_case(false, true; "page_ceiling")]
+        fn incomplete_listings_deduplicate_without_removing_old_entries(
+            repeated: bool,
+            ceiling: bool,
+        ) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let old = backend
+                    .resolve_entry(&WorkspacePath::new(DIRECTORY).unwrap())
+                    .await
+                    .unwrap();
+                let entry = backend
+                    .resolve_entry(&WorkspacePath::new(FILE).unwrap())
+                    .await
+                    .unwrap();
+                let calls = RemoteControl(fake).list_calls();
+                let mut driver = remote_driver(backend);
+                driver.cache_entry(&old);
+                let request = driver.list(driver.root.clone(), false);
+                let _blocked = calls.recv_async().await.unwrap();
+                let token = ContinuationToken::new("next").unwrap();
+                if repeated {
+                    driver
+                        .listing
+                        .as_mut()
+                        .unwrap()
+                        .cursors
+                        .insert(token.clone());
+                }
+                if ceiling {
+                    driver.listing.as_mut().unwrap().pages = MAX_LIST_PAGES - 1;
+                }
+                driver
+                    .sender
+                    .send(Envelope {
+                        generation: driver.generation,
+                        event: BackendEvent::Listed {
+                            request,
+                            parent: driver.root.clone(),
+                            complete: false,
+                            authoritative: false,
+                            removed: Vec::new(),
+                            result: Ok(ListResult {
+                                entries: vec![entry.clone(), entry],
+                                continuation: (repeated || ceiling).then_some(token),
+                                incomplete: !repeated && !ceiling,
+                            }),
+                        },
+                    })
+                    .unwrap();
+                let events = driver.drain();
+                assert!(
+                    matches!(&events[..], [BackendEvent::Listed { complete: true, result: Ok(page), .. }] if page.incomplete && page.entries.len() == 1),
+                    "{LIST_RETAINED}"
+                );
+                assert!(driver.resource(&old.path).is_some(), "{LIST_RETAINED}");
+                assert!(driver.listing.is_none(), "{LIST_BOUNDED}");
+            });
+        }
+
+        #[test_case(false; "cancelled_request")]
+        #[test_case(true; "suspended_generation")]
+        fn stale_listing_responses_cannot_replace_new_rows(suspend: bool) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let calls = RemoteControl(fake).list_calls();
+                let mut driver = remote_driver(backend);
+                let request = driver.list(driver.root.clone(), false);
+                let _old_call = calls.recv_async().await.unwrap();
+                let generation = driver.generation;
+                if suspend {
+                    driver.suspend();
+                } else {
+                    driver.cancel(request);
+                }
+                let fresh = driver.list(driver.root.clone(), false);
+                let first = calls.recv_async().await.unwrap();
+                first.reply.send(Ok(())).unwrap();
+                drain_next(&mut driver, Instant::now()).await;
+                let second = calls.recv_async().await.unwrap();
+                second.reply.send(Ok(())).unwrap();
+                drain_next(&mut driver, Instant::now()).await;
+                driver
+                    .sender
+                    .send(Envelope {
+                        generation,
+                        event: BackendEvent::Listed {
+                            request,
+                            parent: driver.root.clone(),
+                            complete: true,
+                            authoritative: true,
+                            removed: Vec::new(),
+                            result: Ok(ListResult {
+                                entries: Vec::new(),
+                                continuation: None,
+                                incomplete: false,
+                            }),
+                        },
+                    })
+                    .unwrap();
+                assert_ne!(request, fresh);
+                assert!(driver.drain().is_empty(), "{LIST_RETAINED}");
+                assert_eq!(driver.resources.len(), 2, "{LIST_RETAINED}");
+            });
+        }
+
+        #[test_case(false, false, false; "unrevisioned_delete")]
+        #[test_case(true, false, false; "unrevisioned_rename")]
+        #[test_case(false, true, false; "revisioned_delete")]
+        #[test_case(true, true, false; "revisioned_rename")]
+        #[test_case(false, false, true; "delete_stat_race")]
+        #[test_case(true, false, true; "rename_stat_race")]
+        fn directory_mutations_stat_only_when_needed_and_remain_conditional(
+            rename: bool,
+            revisioned: bool,
+            conflict: bool,
+        ) {
+            smol::block_on(async {
+                let (mut backend, fake) = fixture();
+                let path = WorkspacePath::new(DIRECTORY).unwrap();
+                let mut entry = backend.resolve_entry(&path).await.unwrap();
+                if !revisioned {
+                    entry.revision = None;
+                }
+                if conflict {
+                    let fake = fake.clone();
+                    backend.gate = MutationGate::new(move || {
+                        let fake = fake.clone();
+                        Box::pin(async move {
+                            RemoteControl(fake).replace(DIRECTORY, CHANGED);
+                            Ok(())
+                        })
+                    });
+                }
+                let destination = WorkbenchPath::Remote(WorkspacePath::new(RENAMED).unwrap());
+                let result = if rename {
+                    backend.rename(&entry, &destination).await.map(|_| ())
+                } else {
+                    backend.delete(&entry).await
+                };
+                assert_eq!(
+                    fake.stat_calls.load(Ordering::Relaxed),
+                    usize::from(!revisioned),
+                    "{MUTATION_CONDITIONAL}"
+                );
+                if conflict {
+                    assert!(
+                        matches!(result, Err(BackendError::Conflict)),
+                        "{MUTATION_CONDITIONAL}"
+                    );
+                    assert!(
+                        fake.files.lock().unwrap().contains_key(&path),
+                        "{MUTATION_CONDITIONAL}"
+                    );
+                } else {
+                    result.unwrap();
+                    assert!(
+                        !fake.files.lock().unwrap().contains_key(&path),
+                        "{MUTATION_CONDITIONAL}"
+                    );
+                }
+            });
+        }
+
+        #[test_case(WorkspaceError::WatchUnavailable, true; "watch_unavailable")]
+        #[test_case(WorkspaceError::Transport { kind: TransportErrorKind::Timeout }, true; "timeout")]
+        #[test_case(WorkspaceError::IdentityMismatch, false; "identity")]
+        #[test_case(WorkspaceError::PermissionDenied, false; "permission")]
+        #[test_case(WorkspaceError::PolicyDenied, false; "policy")]
+        fn watch_failures_retry_with_injected_time_and_warn_once(
+            error: WorkspaceError,
+            retry: bool,
+        ) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let (sender, calls) = flume::unbounded();
+                *fake.watch_probe.lock().unwrap() = Some(sender);
+                let mut driver = remote_driver(backend);
+                let now = Instant::now();
+                driver.open_watch();
+                let first = calls.recv_async().await.unwrap();
+                let next_request = driver.next_request;
+                driver.open_watch();
+                assert_eq!(driver.next_request, next_request, "{WATCH_BOUNDED}");
+                first.send(Err(error.clone())).unwrap();
+                assert_eq!(
+                    drain_next(&mut driver, now).await.len(),
+                    1,
+                    "{WATCH_BOUNDED}"
+                );
+                assert_eq!(driver.watch_retry.is_some(), retry, "{WATCH_BOUNDED}");
+                assert!(driver.listing.is_none(), "{WATCH_BOUNDED}");
+                if retry {
+                    driver.drain_at(now);
+                    assert_eq!(driver.next_request, next_request, "{WATCH_BOUNDED}");
+                    for _ in 0..MAX_WATCH_RETRIES {
+                        let deadline = driver.watch_retry.unwrap();
+                        driver.drain_at(deadline);
+                        calls
+                            .recv_async()
+                            .await
+                            .unwrap()
+                            .send(Err(error.clone()))
+                            .unwrap();
+                        assert!(
+                            drain_next(&mut driver, deadline).await.is_empty(),
+                            "{WATCH_BOUNDED}"
+                        );
+                    }
+                    assert!(driver.watch_retry.is_none(), "{WATCH_BOUNDED}");
+                }
+                driver.suspend();
+                let next_request = driver.next_request;
+                driver.drain_at(now + WATCH_RETRY_MAX_DELAY * MAX_WATCH_RETRIES);
+                assert_eq!(driver.next_request, next_request, "{WATCH_BOUNDED}");
+            });
+        }
+
+        #[test_case(false, false; "pending_open_suspend")]
+        #[test_case(true, false; "queued_open_suspend")]
+        #[test_case(false, true; "pending_open_rebind")]
+        #[test_case(true, true; "queued_open_rebind")]
+        fn stopped_watches_close_even_when_open_response_is_pending(queued: bool, rebind: bool) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let (sender, calls) = flume::unbounded();
+                *fake.watch_probe.lock().unwrap() = Some(sender);
+                let mut driver = remote_driver(backend);
+                driver.open_watch();
+                let pending = calls.recv_async().await.unwrap();
+                if queued {
+                    pending.send(Ok(())).unwrap();
+                    let envelope = driver.events.recv_async().await.unwrap();
+                    driver.sender.send(envelope).unwrap();
+                }
+                if rebind {
+                    let (replacement, _) = fixture();
+                    driver.rebind(
+                        WorkbenchBackend::custom(Arc::new(replacement)),
+                        driver.root.clone(),
+                    );
+                } else {
+                    driver.suspend();
+                }
+                if !queued {
+                    pending.send(Ok(())).unwrap();
+                }
+                fake.watch_closed.1.recv_async().await.unwrap();
+                assert!(driver.drain().is_empty(), "{WATCH_BOUNDED}");
+                assert!(fake.watch_closed.1.is_empty(), "{WATCH_BOUNDED}");
+            });
+        }
+
+        #[test_case(false; "open_failure")]
+        #[test_case(true; "poll_failure")]
+        fn watch_recovery_rescans_once_then_suspension_closes_the_subscription(poll: bool) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let control = RemoteControl(fake.clone());
+                let calls = control.watch_calls();
+                let listings = control.list_calls();
+                if poll {
+                    *fake.watch_poll_error.lock().unwrap() = Some(WorkspaceError::WatchUnavailable);
+                }
+                let mut driver = remote_driver(backend);
+                let now = Instant::now();
+                driver.open_watch();
+                let first = calls.recv_async().await.unwrap();
+                first
+                    .send(if poll {
+                        Ok(())
+                    } else {
+                        Err(WorkspaceError::WatchUnavailable)
+                    })
+                    .unwrap();
+                drain_next(&mut driver, now).await;
+                if poll {
+                    drain_next(&mut driver, now).await;
+                    fake.watch_closed.1.recv_async().await.unwrap();
+                }
+                assert_eq!(driver.listing.is_some(), poll, "{WATCH_BOUNDED}");
+                let deadline = driver.watch_retry.unwrap();
+                driver.drain_at(deadline);
+                calls.recv_async().await.unwrap().send(Ok(())).unwrap();
+                let events = drain_next(&mut driver, deadline).await;
+                assert!(
+                    matches!(
+                        &events[..],
+                        [BackendEvent::WatchOpened {
+                            result: Ok(Some(_)),
+                            ..
+                        }]
+                    ),
+                    "{WATCH_BOUNDED}"
+                );
+                let _listing = listings.recv_async().await.unwrap();
+                assert!(driver.watch_retry.is_none(), "{WATCH_BOUNDED}");
+                driver.suspend();
+                fake.watch_closed.1.recv_async().await.unwrap();
+                let request = driver.next_request;
+                driver.drain_at(deadline + WATCH_RETRY_MAX_DELAY);
+                assert_eq!(driver.next_request, request, "{WATCH_BOUNDED}");
+                assert!(listings.is_empty(), "{WATCH_BOUNDED}");
+            });
+        }
+
+        #[test_case(false; "suspend")]
+        #[test_case(true; "rebind")]
+        fn suspension_cancels_scheduled_watch_retry(rebind: bool) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let calls = RemoteControl(fake).watch_calls();
+                let mut driver = remote_driver(backend);
+                let now = Instant::now();
+                driver.open_watch();
+                calls
+                    .recv_async()
+                    .await
+                    .unwrap()
+                    .send(Err(WorkspaceError::WatchUnavailable))
+                    .unwrap();
+                drain_next(&mut driver, now).await;
+                assert!(driver.watch_retry.is_some(), "{WATCH_BOUNDED}");
+                if rebind {
+                    let (backend, _) = fixture();
+                    driver.rebind(
+                        WorkbenchBackend::custom(Arc::new(backend)),
+                        driver.root.clone(),
+                    );
+                } else {
+                    driver.suspend();
+                }
+                let request = driver.next_request;
+                driver.drain_at(now + WATCH_RETRY_MAX_DELAY);
+                assert_eq!(driver.next_request, request, "{WATCH_BOUNDED}");
+                assert!(driver.watch_retry.is_none(), "{WATCH_BOUNDED}");
+            });
+        }
+
+        #[test]
+        fn remote_tree_editor_mutations_search_and_local_canary_are_isolated() {
+            smol::block_on(async {
+                let canary = TempDir::new().unwrap();
+                let canary_path = canary.path().join(FILE);
+                fs::write(&canary_path, "local canary").unwrap();
+                let (backend, fake) = fixture();
+                let root = WorkbenchPath::Remote(WorkspacePath::root());
+                let first = backend.list(&root, false, None).await.unwrap();
+                assert_eq!(first.entries.len(), 1);
+                let second = backend
+                    .list(&root, false, first.continuation)
+                    .await
+                    .unwrap();
+                assert_eq!(second.entries.len(), 1);
+
+                let file = backend
+                    .resolve_entry(&WorkspacePath::new(FILE).unwrap())
+                    .await
+                    .unwrap();
+                let loaded = backend.read(&file).await.unwrap();
+                assert_eq!(loaded.lines, ["one", "two"]);
+                let saved = backend.write(&loaded.entry, CHANGED.into()).await.unwrap();
+                assert!(matches!(saved.revision, Some(BackendRevision::Remote(_))));
+
+                let stale = loaded.entry;
+                let unsaved = "my unsaved buffer".to_owned();
+                assert!(matches!(
+                    backend.write(&stale, unsaved.clone()).await,
+                    Err(BackendError::Conflict)
+                ));
+                assert_eq!(unsaved, "my unsaved buffer");
+
+                let nested = WorkbenchPath::Remote(WorkspacePath::new(NESTED).unwrap());
+                let created = backend.create_file(&nested).await.unwrap();
+                let renamed_path = WorkbenchPath::Remote(WorkspacePath::new(RENAMED).unwrap());
+                let renamed = backend.rename(&created, &renamed_path).await.unwrap();
+                assert_eq!(backend.count(&root).await.unwrap(), 3);
+                let search = backend.search("changed".into(), None, None).await.unwrap();
+                assert_eq!(search.hits.len(), 1);
+                backend.delete(&renamed).await.unwrap();
+                assert_eq!(backend.count(&root).await.unwrap(), 2);
+                assert_eq!(fs::read_to_string(canary_path).unwrap(), "local canary");
+                assert!(
+                    !fake
+                        .files
+                        .lock()
+                        .unwrap()
+                        .contains_key(&WorkspacePath::new(RENAMED).unwrap())
+                );
+            });
+        }
+
+        #[test_case(WatchResyncReason::RetentionLost; "overflow")]
+        #[test_case(WatchResyncReason::SubscriptionExpired; "expired_subscription")]
+        fn remote_watch_validates_order_and_requests_resync_without_sleeping(
+            reason: WatchResyncReason,
+        ) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let handle = backend.watch_open().await.unwrap().unwrap();
+                let mut pending = Box::pin(backend.watch_poll(handle.clone()));
+                assert!(
+                    smol::future::poll_once(pending.as_mut()).await.is_none(),
+                    "{WATCH_WAIT}"
+                );
+                fake.watch
+                    .0
+                    .send(WatchEventPage {
+                        subscription_id: handle.subscription_id.clone(),
+                        state: WatchPollState::Current {
+                            next_cursor: WatchCursor::new("cursor-1").unwrap(),
+                            expires_at_unix_ms: 2,
+                        },
+                        sequence: sequence(2),
+                        events: vec![WorkspaceEvent {
+                            sequence: 1,
+                            kind: WorkspaceEventKind::Changed,
+                            path: WorkspacePath::new(FILE).unwrap(),
+                            previous_path: None,
+                        }],
+                    })
+                    .unwrap();
+                let current = pending.await.unwrap();
+                assert!(matches!(current.update, WatchUpdate::Events(_)));
+
+                fake.watch
+                    .0
+                    .send(WatchEventPage {
+                        subscription_id: current.handle.subscription_id.clone(),
+                        state: WatchPollState::Current {
+                            next_cursor: WatchCursor::new("cursor-2").unwrap(),
+                            expires_at_unix_ms: 3,
+                        },
+                        sequence: sequence(4),
+                        events: vec![WorkspaceEvent {
+                            sequence: 3,
+                            kind: WorkspaceEventKind::Changed,
+                            path: WorkspacePath::new(FILE).unwrap(),
+                            previous_path: None,
+                        }],
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    backend.watch_poll(current.handle.clone()).await,
+                    Err(BackendError::InvalidResponse)
+                ));
+
+                fake.watch
+                    .0
+                    .send(WatchEventPage {
+                        subscription_id: current.handle.subscription_id.clone(),
+                        state: WatchPollState::FullResync { reason },
+                        sequence: SequenceMetadata {
+                            first_retained_sequence: Some(9),
+                            next_sequence: 9,
+                            gap_before_first: true,
+                        },
+                        events: Vec::new(),
+                    })
+                    .unwrap();
+                let resync = backend.watch_poll(current.handle).await.unwrap();
+                assert_eq!(resync.update, WatchUpdate::Resync);
+                backend.watch_close(resync.handle).await.unwrap();
+            });
+        }
+
+        #[test_case::test_case(false; "cancel")]
+        #[test_case::test_case(true; "suspend")]
+        fn search_cancellation_drops_active_pagination_request(suspend: bool) {
+            smol::block_on(async {
+                let (backend, fake) = fixture();
+                let (started_tx, started_rx) = flume::unbounded();
+                let (dropped_tx, dropped_rx) = flume::unbounded();
+                *fake.search_probe.lock().unwrap() = Some((started_tx, dropped_tx));
+                let directory = TempDir::new().unwrap();
+                let root = WorkbenchPath::Local(directory.path().to_path_buf());
+                let mut driver = BackendDriver::new(
+                    WorkbenchBackend::local(directory.path().to_path_buf(), false),
+                    root,
+                );
+                driver.backend = Arc::new(backend);
+                let request = driver.search(ORIGINAL.into(), None);
+                started_rx.recv_async().await.unwrap();
+                if suspend {
+                    driver.suspend();
+                } else {
+                    driver.cancel(request);
+                }
+                dropped_rx.recv_async().await.unwrap();
+                assert!(driver.drain().is_empty());
+            });
+        }
+
+        #[test]
+        fn driver_rebind_cancellation_and_instances_reject_cross_talk() {
+            let first_dir = TempDir::new().unwrap();
+            let second_dir = TempDir::new().unwrap();
+            let first_root = WorkbenchPath::Local(first_dir.path().to_path_buf());
+            let second_root = WorkbenchPath::Local(second_dir.path().to_path_buf());
+            let first_backend = WorkbenchBackend::local(first_dir.path().to_path_buf(), false);
+            let second_backend = WorkbenchBackend::local(second_dir.path().to_path_buf(), false);
+            let mut first = BackendDriver::new(first_backend.clone(), first_root.clone());
+            let mut second = BackendDriver::new(second_backend.clone(), second_root.clone());
+            let stale_entry = ResourceEntry {
+                path: WorkbenchPath::Local(first_dir.path().join(FILE)),
+                resource_id: None,
+                revision: Some(BackendRevision::Local(None)),
+                kind: ResourceKind::File,
+                size_bytes: Some(0),
+            };
+            first
                 .sender
                 .send(Envelope {
-                    generation,
+                    generation: first.generation,
                     event: BackendEvent::Listed {
-                        request,
-                        parent: driver.root.clone(),
+                        request: 41,
+                        parent: first_root,
                         complete: true,
                         authoritative: true,
                         removed: Vec::new(),
                         result: Ok(ListResult {
-                            entries: Vec::new(),
+                            entries: vec![stale_entry.clone()],
                             continuation: None,
                             incomplete: false,
                         }),
                     },
                 })
                 .unwrap();
-            assert_ne!(request, fresh);
-            assert!(driver.drain().is_empty(), "{LIST_RETAINED}");
-            assert_eq!(driver.resources.len(), 2, "{LIST_RETAINED}");
-        });
-    }
-
-    #[test_case(false, false, false; "unrevisioned_delete")]
-    #[test_case(true, false, false; "unrevisioned_rename")]
-    #[test_case(false, true, false; "revisioned_delete")]
-    #[test_case(true, true, false; "revisioned_rename")]
-    #[test_case(false, false, true; "delete_stat_race")]
-    #[test_case(true, false, true; "rename_stat_race")]
-    fn directory_mutations_stat_only_when_needed_and_remain_conditional(
-        rename: bool,
-        revisioned: bool,
-        conflict: bool,
-    ) {
-        smol::block_on(async {
-            let (mut backend, fake) = fixture();
-            let path = WorkspacePath::new(DIRECTORY).unwrap();
-            let mut entry = backend.resolve_entry(&path).await.unwrap();
-            if !revisioned {
-                entry.revision = None;
-            }
-            if conflict {
-                let fake = fake.clone();
-                backend.gate = MutationGate::new(move || {
-                    let fake = fake.clone();
-                    Box::pin(async move {
-                        RemoteControl(fake).replace(DIRECTORY, CHANGED);
-                        Ok(())
-                    })
-                });
-            }
-            let destination = WorkbenchPath::Remote(WorkspacePath::new(RENAMED).unwrap());
-            let result = if rename {
-                backend.rename(&entry, &destination).await.map(|_| ())
-            } else {
-                backend.delete(&entry).await
-            };
-            assert_eq!(
-                fake.stat_calls.load(Ordering::Relaxed),
-                usize::from(!revisioned),
-                "{MUTATION_CONDITIONAL}"
-            );
-            if conflict {
-                assert!(
-                    matches!(result, Err(BackendError::Conflict)),
-                    "{MUTATION_CONDITIONAL}"
-                );
-                assert!(
-                    fake.files.lock().unwrap().contains_key(&path),
-                    "{MUTATION_CONDITIONAL}"
-                );
-            } else {
-                result.unwrap();
-                assert!(
-                    !fake.files.lock().unwrap().contains_key(&path),
-                    "{MUTATION_CONDITIONAL}"
-                );
-            }
-        });
-    }
-
-    #[test_case(WorkspaceError::WatchUnavailable, true; "watch_unavailable")]
-    #[test_case(WorkspaceError::Transport { kind: TransportErrorKind::Timeout }, true; "timeout")]
-    #[test_case(WorkspaceError::IdentityMismatch, false; "identity")]
-    #[test_case(WorkspaceError::PermissionDenied, false; "permission")]
-    #[test_case(WorkspaceError::PolicyDenied, false; "policy")]
-    fn watch_failures_retry_with_injected_time_and_warn_once(error: WorkspaceError, retry: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let (sender, calls) = flume::unbounded();
-            *fake.watch_probe.lock().unwrap() = Some(sender);
-            let mut driver = remote_driver(backend);
-            let now = Instant::now();
-            driver.open_watch();
-            let first = calls.recv_async().await.unwrap();
-            let next_request = driver.next_request;
-            driver.open_watch();
-            assert_eq!(driver.next_request, next_request, "{WATCH_BOUNDED}");
-            first.send(Err(error.clone())).unwrap();
-            assert_eq!(
-                drain_next(&mut driver, now).await.len(),
-                1,
-                "{WATCH_BOUNDED}"
-            );
-            assert_eq!(driver.watch_retry.is_some(), retry, "{WATCH_BOUNDED}");
-            assert!(driver.listing.is_none(), "{WATCH_BOUNDED}");
-            if retry {
-                driver.drain_at(now);
-                assert_eq!(driver.next_request, next_request, "{WATCH_BOUNDED}");
-                for _ in 0..MAX_WATCH_RETRIES {
-                    let deadline = driver.watch_retry.unwrap();
-                    driver.drain_at(deadline);
-                    calls
-                        .recv_async()
-                        .await
-                        .unwrap()
-                        .send(Err(error.clone()))
-                        .unwrap();
-                    assert!(
-                        drain_next(&mut driver, deadline).await.is_empty(),
-                        "{WATCH_BOUNDED}"
-                    );
-                }
-                assert!(driver.watch_retry.is_none(), "{WATCH_BOUNDED}");
-            }
-            driver.suspend();
-            let next_request = driver.next_request;
-            driver.drain_at(now + WATCH_RETRY_MAX_DELAY * MAX_WATCH_RETRIES);
-            assert_eq!(driver.next_request, next_request, "{WATCH_BOUNDED}");
-        });
-    }
-
-    #[test_case(false, false; "pending_open_suspend")]
-    #[test_case(true, false; "queued_open_suspend")]
-    #[test_case(false, true; "pending_open_rebind")]
-    #[test_case(true, true; "queued_open_rebind")]
-    fn stopped_watches_close_even_when_open_response_is_pending(queued: bool, rebind: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let (sender, calls) = flume::unbounded();
-            *fake.watch_probe.lock().unwrap() = Some(sender);
-            let mut driver = remote_driver(backend);
-            driver.open_watch();
-            let pending = calls.recv_async().await.unwrap();
-            if queued {
-                pending.send(Ok(())).unwrap();
-                let envelope = driver.events.recv_async().await.unwrap();
-                driver.sender.send(envelope).unwrap();
-            }
-            if rebind {
-                let (replacement, _) = fixture();
-                driver.rebind(
-                    WorkbenchBackend::custom(Arc::new(replacement)),
-                    driver.root.clone(),
-                );
-            } else {
-                driver.suspend();
-            }
-            if !queued {
-                pending.send(Ok(())).unwrap();
-            }
-            fake.watch_closed.1.recv_async().await.unwrap();
-            assert!(driver.drain().is_empty(), "{WATCH_BOUNDED}");
-            assert!(fake.watch_closed.1.is_empty(), "{WATCH_BOUNDED}");
-        });
-    }
-
-    #[test_case(false; "open_failure")]
-    #[test_case(true; "poll_failure")]
-    fn watch_recovery_rescans_once_then_suspension_closes_the_subscription(poll: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let control = RemoteControl(fake.clone());
-            let calls = control.watch_calls();
-            let listings = control.list_calls();
-            if poll {
-                *fake.watch_poll_error.lock().unwrap() = Some(WorkspaceError::WatchUnavailable);
-            }
-            let mut driver = remote_driver(backend);
-            let now = Instant::now();
-            driver.open_watch();
-            let first = calls.recv_async().await.unwrap();
-            first
-                .send(if poll {
-                    Ok(())
-                } else {
-                    Err(WorkspaceError::WatchUnavailable)
-                })
-                .unwrap();
-            drain_next(&mut driver, now).await;
-            if poll {
-                drain_next(&mut driver, now).await;
-                fake.watch_closed.1.recv_async().await.unwrap();
-            }
-            assert_eq!(driver.listing.is_some(), poll, "{WATCH_BOUNDED}");
-            let deadline = driver.watch_retry.unwrap();
-            driver.drain_at(deadline);
-            calls.recv_async().await.unwrap().send(Ok(())).unwrap();
-            let events = drain_next(&mut driver, deadline).await;
+            first.rebind(second_backend, second_root);
             assert!(
-                matches!(
-                    &events[..],
-                    [BackendEvent::WatchOpened {
-                        result: Ok(Some(_)),
-                        ..
-                    }]
-                ),
-                "{WATCH_BOUNDED}"
+                !first
+                    .drain()
+                    .iter()
+                    .any(|event| matches!(event, BackendEvent::Listed { request: 41, .. }))
             );
-            let _listing = listings.recv_async().await.unwrap();
-            assert!(driver.watch_retry.is_none(), "{WATCH_BOUNDED}");
-            driver.suspend();
-            fake.watch_closed.1.recv_async().await.unwrap();
-            let request = driver.next_request;
-            driver.drain_at(deadline + WATCH_RETRY_MAX_DELAY);
-            assert_eq!(driver.next_request, request, "{WATCH_BOUNDED}");
-            assert!(listings.is_empty(), "{WATCH_BOUNDED}");
-        });
-    }
+            assert!(first.resource(&stale_entry.path).is_none());
 
-    #[test_case(false; "suspend")]
-    #[test_case(true; "rebind")]
-    fn suspension_cancels_scheduled_watch_retry(rebind: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let calls = RemoteControl(fake).watch_calls();
-            let mut driver = remote_driver(backend);
-            let now = Instant::now();
-            driver.open_watch();
-            calls
-                .recv_async()
-                .await
-                .unwrap()
-                .send(Err(WorkspaceError::WatchUnavailable))
-                .unwrap();
-            drain_next(&mut driver, now).await;
-            assert!(driver.watch_retry.is_some(), "{WATCH_BOUNDED}");
-            if rebind {
-                let (backend, _) = fixture();
-                driver.rebind(
-                    WorkbenchBackend::custom(Arc::new(backend)),
-                    driver.root.clone(),
-                );
-            } else {
-                driver.suspend();
-            }
-            let request = driver.next_request;
-            driver.drain_at(now + WATCH_RETRY_MAX_DELAY);
-            assert_eq!(driver.next_request, request, "{WATCH_BOUNDED}");
-            assert!(driver.watch_retry.is_none(), "{WATCH_BOUNDED}");
-        });
-    }
-
-    #[test]
-    fn remote_tree_editor_mutations_search_and_local_canary_are_isolated() {
-        smol::block_on(async {
-            let canary = TempDir::new().unwrap();
-            let canary_path = canary.path().join(FILE);
-            fs::write(&canary_path, "local canary").unwrap();
-            let (backend, fake) = fixture();
-            let root = WorkbenchPath::Remote(WorkspacePath::root());
-            let first = backend.list(&root, false, None).await.unwrap();
-            assert_eq!(first.entries.len(), 1);
-            let second = backend
-                .list(&root, false, first.continuation)
-                .await
-                .unwrap();
-            assert_eq!(second.entries.len(), 1);
-
-            let file = backend
-                .resolve_entry(&WorkspacePath::new(FILE).unwrap())
-                .await
-                .unwrap();
-            let loaded = backend.read(&file).await.unwrap();
-            assert_eq!(loaded.lines, ["one", "two"]);
-            let saved = backend.write(&loaded.entry, CHANGED.into()).await.unwrap();
-            assert!(matches!(saved.revision, Some(BackendRevision::Remote(_))));
-
-            let stale = loaded.entry;
-            let unsaved = "my unsaved buffer".to_owned();
-            assert!(matches!(
-                backend.write(&stale, unsaved.clone()).await,
-                Err(BackendError::Conflict)
-            ));
-            assert_eq!(unsaved, "my unsaved buffer");
-
-            let nested = WorkbenchPath::Remote(WorkspacePath::new(NESTED).unwrap());
-            let created = backend.create_file(&nested).await.unwrap();
-            let renamed_path = WorkbenchPath::Remote(WorkspacePath::new(RENAMED).unwrap());
-            let renamed = backend.rename(&created, &renamed_path).await.unwrap();
-            assert_eq!(backend.count(&root).await.unwrap(), 3);
-            let search = backend.search("changed".into(), None, None).await.unwrap();
-            assert_eq!(search.hits.len(), 1);
-            backend.delete(&renamed).await.unwrap();
-            assert_eq!(backend.count(&root).await.unwrap(), 2);
-            assert_eq!(fs::read_to_string(canary_path).unwrap(), "local canary");
-            assert!(
-                !fake
-                    .files
-                    .lock()
-                    .unwrap()
-                    .contains_key(&WorkspacePath::new(RENAMED).unwrap())
-            );
-        });
-    }
-
-    #[test_case(WatchResyncReason::RetentionLost; "overflow")]
-    #[test_case(WatchResyncReason::SubscriptionExpired; "expired_subscription")]
-    fn remote_watch_validates_order_and_requests_resync_without_sleeping(
-        reason: WatchResyncReason,
-    ) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let handle = backend.watch_open().await.unwrap().unwrap();
-            let mut pending = Box::pin(backend.watch_poll(handle.clone()));
-            assert!(
-                smol::future::poll_once(pending.as_mut()).await.is_none(),
-                "{WATCH_WAIT}"
-            );
-            fake.watch
-                .0
-                .send(WatchEventPage {
-                    subscription_id: handle.subscription_id.clone(),
-                    state: WatchPollState::Current {
-                        next_cursor: WatchCursor::new("cursor-1").unwrap(),
-                        expires_at_unix_ms: 2,
+            second.cancel(42);
+            second
+                .sender
+                .send(Envelope {
+                    generation: second.generation,
+                    event: BackendEvent::Opened {
+                        request: 42,
+                        result: Err(BackendError::Conflict),
                     },
-                    sequence: sequence(2),
-                    events: vec![WorkspaceEvent {
-                        sequence: 1,
-                        kind: WorkspaceEventKind::Changed,
-                        path: WorkspacePath::new(FILE).unwrap(),
-                        previous_path: None,
-                    }],
                 })
                 .unwrap();
-            let current = pending.await.unwrap();
-            assert!(matches!(current.update, WatchUpdate::Events(_)));
-
-            fake.watch
-                .0
-                .send(WatchEventPage {
-                    subscription_id: current.handle.subscription_id.clone(),
-                    state: WatchPollState::Current {
-                        next_cursor: WatchCursor::new("cursor-2").unwrap(),
-                        expires_at_unix_ms: 3,
-                    },
-                    sequence: sequence(4),
-                    events: vec![WorkspaceEvent {
-                        sequence: 3,
-                        kind: WorkspaceEventKind::Changed,
-                        path: WorkspacePath::new(FILE).unwrap(),
-                        previous_path: None,
-                    }],
-                })
-                .unwrap();
-            assert!(matches!(
-                backend.watch_poll(current.handle.clone()).await,
-                Err(BackendError::InvalidResponse)
-            ));
-
-            fake.watch
-                .0
-                .send(WatchEventPage {
-                    subscription_id: current.handle.subscription_id.clone(),
-                    state: WatchPollState::FullResync { reason },
-                    sequence: SequenceMetadata {
-                        first_retained_sequence: Some(9),
-                        next_sequence: 9,
-                        gap_before_first: true,
-                    },
-                    events: Vec::new(),
-                })
-                .unwrap();
-            let resync = backend.watch_poll(current.handle).await.unwrap();
-            assert_eq!(resync.update, WatchUpdate::Resync);
-            backend.watch_close(resync.handle).await.unwrap();
-        });
-    }
-
-    #[test_case::test_case(false; "cancel")]
-    #[test_case::test_case(true; "suspend")]
-    fn search_cancellation_drops_active_pagination_request(suspend: bool) {
-        smol::block_on(async {
-            let (backend, fake) = fixture();
-            let (started_tx, started_rx) = flume::unbounded();
-            let (dropped_tx, dropped_rx) = flume::unbounded();
-            *fake.search_probe.lock().unwrap() = Some((started_tx, dropped_tx));
-            let directory = TempDir::new().unwrap();
-            let root = WorkbenchPath::Local(directory.path().to_path_buf());
-            let mut driver = BackendDriver::new(
-                WorkbenchBackend::local(directory.path().to_path_buf(), false),
-                root,
-            );
-            driver.backend = Arc::new(backend);
-            let request = driver.search(ORIGINAL.into(), None);
-            started_rx.recv_async().await.unwrap();
-            if suspend {
-                driver.suspend();
-            } else {
-                driver.cancel(request);
-            }
-            dropped_rx.recv_async().await.unwrap();
-            assert!(driver.drain().is_empty());
-        });
-    }
-
-    #[test]
-    fn driver_rebind_cancellation_and_instances_reject_cross_talk() {
-        let first_dir = TempDir::new().unwrap();
-        let second_dir = TempDir::new().unwrap();
-        let first_root = WorkbenchPath::Local(first_dir.path().to_path_buf());
-        let second_root = WorkbenchPath::Local(second_dir.path().to_path_buf());
-        let first_backend = WorkbenchBackend::local(first_dir.path().to_path_buf(), false);
-        let second_backend = WorkbenchBackend::local(second_dir.path().to_path_buf(), false);
-        let mut first = BackendDriver::new(first_backend.clone(), first_root.clone());
-        let mut second = BackendDriver::new(second_backend.clone(), second_root.clone());
-        let stale_entry = ResourceEntry {
-            path: WorkbenchPath::Local(first_dir.path().join(FILE)),
-            resource_id: None,
-            revision: Some(BackendRevision::Local(None)),
-            kind: ResourceKind::File,
-            size_bytes: Some(0),
-        };
-        first
-            .sender
-            .send(Envelope {
-                generation: first.generation,
-                event: BackendEvent::Listed {
-                    request: 41,
-                    parent: first_root,
-                    complete: true,
-                    authoritative: true,
-                    removed: Vec::new(),
-                    result: Ok(ListResult {
-                        entries: vec![stale_entry.clone()],
-                        continuation: None,
-                        incomplete: false,
-                    }),
-                },
-            })
-            .unwrap();
-        first.rebind(second_backend, second_root);
-        assert!(
-            !first
-                .drain()
-                .iter()
-                .any(|event| matches!(event, BackendEvent::Listed { request: 41, .. }))
-        );
-        assert!(first.resource(&stale_entry.path).is_none());
-
-        second.cancel(42);
-        second
-            .sender
-            .send(Envelope {
-                generation: second.generation,
-                event: BackendEvent::Opened {
-                    request: 42,
-                    result: Err(BackendError::Conflict),
-                },
-            })
-            .unwrap();
-        assert!(second.drain().is_empty());
-        assert!(first.resource(&stale_entry.path).is_none());
+            assert!(second.drain().is_empty());
+            assert!(first.resource(&stale_entry.path).is_none());
+        }
     }
 }

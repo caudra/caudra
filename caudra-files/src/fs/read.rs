@@ -17,10 +17,10 @@ use std::str;
 use std::time::SystemTime;
 
 #[cfg(unix)]
-pub(crate) use anchored::Source;
+pub use anchored::Source;
 use memchr::memchr;
 #[cfg(not(unix))]
-pub(crate) type Source = ();
+pub type Source = ();
 
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
 const MAX_EDITABLE_BYTES: u64 = 8 * 1024 * 1024;
@@ -169,7 +169,7 @@ pub fn modified(path: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-pub(crate) fn load_local_source(
+pub fn load_local_source(
     path: &Path,
     verify: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<(Loaded, Source), LocalSourceError> {
@@ -213,7 +213,7 @@ pub(crate) fn load_local_source(
     }
 }
 
-pub(crate) fn reload_local_source(source: &Source, path: &Path) -> Result<Loaded, LoadError> {
+pub fn reload_local_source(source: &Source, path: &Path) -> Result<Loaded, LoadError> {
     #[cfg(unix)]
     {
         source
@@ -230,7 +230,7 @@ pub(crate) fn reload_local_source(source: &Source, path: &Path) -> Result<Loaded
     }
 }
 
-pub(crate) fn save_local_source(
+pub fn save_local_source(
     source: &mut Source,
     path: &Path,
     contents: &str,
@@ -246,7 +246,7 @@ pub(crate) fn save_local_source(
     }
 }
 
-pub(crate) fn save_snapshot(
+pub fn save_snapshot(
     path: &Path,
     contents: &str,
     expected: &str,
@@ -292,7 +292,7 @@ fn rejected(read_only: ReadOnly, modified: Option<SystemTime>) -> Loaded {
 
 /// A file's dominant line ending wins, so a stray `\n` in a CRLF file does not
 /// rewrite every line on the next save.
-pub(crate) fn decode(text: &str, modified: Option<SystemTime>) -> Loaded {
+pub fn decode(text: &str, modified: Option<SystemTime>) -> Loaded {
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count();
     let line_ending = if crlf * 2 > lf {
@@ -410,7 +410,7 @@ mod anchored {
     }
 
     #[derive(Debug)]
-    pub(crate) struct Source {
+    pub struct Source {
         path: PathBuf,
         parent: Parent,
         file: File,

@@ -162,7 +162,7 @@ pub(crate) enum ProjectError {
 }
 
 impl ProjectError {
-    fn status(&self) -> StatusCode {
+    pub(crate) fn status(&self) -> StatusCode {
         match self {
             Self::Session(_)
             | Self::Storage(_)
@@ -191,7 +191,7 @@ impl ProjectError {
 
     /// The message on one line, with nothing a name put in it that a
     /// terminal would act on.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         plain(&self.to_string())
     }
 }
@@ -484,7 +484,6 @@ impl Changing {
         self.processes.stop_within(within)
     }
 
-    #[cfg(all(test, unix))]
     pub(crate) fn processes(&self) -> &ProcessGroups {
         &self.processes
     }
@@ -717,8 +716,6 @@ impl Projects {
         }
     }
 
-    /// The removals running, which a test claims a worktree in.
-    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn removals(&self) -> Arc<Removals> {
         Arc::clone(&self.removals)
     }
@@ -1006,7 +1003,7 @@ impl Projects {
     }
 
     /// The listed worktree `id` names, and its project.
-    fn worktree(&self, id: &str) -> Result<(Project, Worktree), ProjectError> {
+    pub(crate) fn worktree(&self, id: &str) -> Result<(Project, Worktree), ProjectError> {
         self.list()?
             .into_iter()
             .find_map(|mut project| {

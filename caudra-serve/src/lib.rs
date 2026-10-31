@@ -23,6 +23,7 @@ pub mod stamp;
 mod status;
 mod take_over;
 mod terminal;
+mod workbench;
 #[cfg(test)]
 mod test_server;
 

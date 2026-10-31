@@ -11,6 +11,8 @@ web-ui = ["dep:include_dir"]
 
 [dependencies]
 caudra-agent = { workspace = true }
+caudra-diff = { workspace = true }
+caudra-files = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 axum = { workspace = true }

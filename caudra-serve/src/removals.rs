@@ -6,6 +6,7 @@
 //! back, the same as under `caudra worktree remove`; it moves out once that
 //! process closes it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -52,6 +53,7 @@ impl Drop for Waiting<'_> {
 #[derive(Default)]
 struct Running {
     removing: Vec<Claimed>,
+    using: HashMap<PathBuf, Use>,
     ended: u64,
 }
 
@@ -85,6 +87,23 @@ pub(crate) struct Working {
 pub(crate) struct Removing {
     removals: Arc<Removals>,
     root: PathBuf,
+}
+
+#[must_use]
+pub(crate) struct Using {
+    removals: Arc<Removals>,
+    root: PathBuf,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    Write,
+}
+
+enum Use {
+    Readers(usize),
+    Writer,
 }
 
 /// The host refusing its new starts inside a worktree, until dropped.
@@ -150,7 +169,9 @@ impl Removals {
     pub(crate) fn claim(self: &Arc<Self>, root: &Path) -> Option<Removing> {
         let resolved = judged(root);
         let mut running = self.running();
-        if running.removing.iter().any(|claimed| claimed.root == root) {
+        if running.removing.iter().any(|claimed| claimed.root == root)
+            || running.using.keys().any(|used| overlaps(used, &resolved))
+        {
             return None;
         }
         running.removing.push(Claimed {
@@ -162,6 +183,44 @@ impl Removals {
             removals: Arc::clone(self),
             root: root.to_path_buf(),
         })
+    }
+
+    pub(crate) fn use_worktree(self: &Arc<Self>, root: &Path, access: Access) -> Option<Using> {
+        let root = judged(root);
+        let mut running = self.running();
+        if running
+            .removing
+            .iter()
+            .any(|claimed| overlaps(&root, &claimed.resolved))
+            || running.using.iter().any(|(used, usage)| {
+                overlaps(used, &root) && (access == Access::Write || matches!(usage, Use::Writer))
+            })
+        {
+            return None;
+        }
+        running
+            .using
+            .entry(root.clone())
+            .and_modify(|usage| {
+                if let Use::Readers(count) = usage {
+                    *count += 1;
+                }
+            })
+            .or_insert(match access {
+                Access::Read => Use::Readers(1),
+                Access::Write => Use::Writer,
+            });
+        Some(Using {
+            removals: Arc::clone(self),
+            root,
+        })
+    }
+
+    pub(crate) fn is_removing(&self, root: &Path) -> bool {
+        self.running()
+            .removing
+            .iter()
+            .any(|claimed| overlaps(root, &claimed.resolved))
     }
 
     /// Where `read` answers `session` works once no removal is moving it,
@@ -251,6 +310,23 @@ impl Drop for Removing {
         drop(running);
         self.removals.ended.notify_waiters();
     }
+}
+
+impl Drop for Using {
+    fn drop(&mut self) {
+        let mut running = self.removals.running();
+        if let Some(Use::Readers(count)) = running.using.get_mut(&self.root)
+            && *count > 1
+        {
+            *count -= 1;
+        } else {
+            running.using.remove(&self.root);
+        }
+    }
+}
+
+fn overlaps(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
 }
 
 impl HostClaim {

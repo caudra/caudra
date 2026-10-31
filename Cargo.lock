@@ -508,6 +508,7 @@ checksum = "31b698c5f9a010f6573133b09e0de5408834d0c82f8d7475a89fc1867a71cd90"
 dependencies = [
  "axum-core",
  "bytes",
+ "form_urlencoded",
  "futures-util",
  "http",
  "http-body",
@@ -523,6 +524,7 @@ dependencies = [
  "serde_core",
  "serde_json",
  "serde_path_to_error",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tower",
@@ -1153,6 +1155,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "caudra-files"
+version = "0.2.0-preview.17"
+dependencies = [
+ "async-trait",
+ "caudra-workspace",
+ "flume",
+ "getrandom 0.4.3",
+ "gix",
+ "globset",
+ "grep-matcher",
+ "grep-regex",
+ "grep-searcher",
+ "ignore",
+ "memchr",
+ "notify 9.0.0-rc.6",
+ "nucleo",
+ "rustix",
+ "serde",
+ "smol",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tracing",
+ "workspace-hack",
+]
+
+[[package]]
 name = "caudra-grab"
 version = "0.2.0-preview.17"
 dependencies = [
@@ -1454,6 +1483,8 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "caudra-agent",
+ "caudra-diff",
+ "caudra-files",
  "caudra-storage",
  "caudra-terminal-host",
  "futures-lite",
@@ -1630,24 +1661,15 @@ version = "0.2.0-preview.17"
 dependencies = [
  "async-trait",
  "caudra-diff",
+ "caudra-files",
  "caudra-grab",
  "caudra-highlight",
  "caudra-workspace",
  "crossterm",
  "flume",
- "getrandom 0.4.3",
  "gix",
- "globset",
- "grep-matcher",
- "grep-regex",
- "grep-searcher",
- "ignore",
  "jiff",
- "memchr",
- "notify 9.0.0-rc.6",
- "nucleo",
  "ratatui",
- "rustix",
  "serde",
  "smol",
  "tempfile",
@@ -8206,6 +8228,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_urlencoded"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3491c14715ca2294c4d6a88f15e84739788c1d030eed8c110436aafdaa2f3fd"
+dependencies = [
+ "form_urlencoded",
+ "itoa",
+ "ryu",
+ "serde",
+]
+
+[[package]]
 name = "serde_with"
 version = "3.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11321,6 +11355,7 @@ dependencies = [
  "flate2",
  "flume",
  "foldhash 0.2.0",
+ "form_urlencoded",
  "futures-channel",
  "futures-core",
  "futures-io",

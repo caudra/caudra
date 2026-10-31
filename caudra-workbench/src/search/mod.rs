@@ -5,7 +5,7 @@
 //! that can be reasoned about without a thread: what was typed, what came back,
 //! and where the cursor is in it.
 
-pub mod engine;
+pub use caudra_files::search::engine;
 
 use std::path::Path;
 

@@ -1,0 +1,39 @@
+[package]
+name = "caudra-files"
+description = "UI-neutral filesystem, source control, and search backends for Caudra."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+async-trait.workspace = true
+caudra-workspace.workspace = true
+flume.workspace = true
+gix.workspace = true
+globset.workspace = true
+grep-matcher.workspace = true
+grep-regex.workspace = true
+grep-searcher.workspace = true
+ignore.workspace = true
+memchr.workspace = true
+notify.workspace = true
+nucleo.workspace = true
+serde.workspace = true
+smol.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+workspace-hack.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+getrandom.workspace = true
+rustix = { workspace = true, features = ["fs", "std"] }
+
+[dev-dependencies]
+test-case.workspace = true

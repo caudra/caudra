@@ -10,11 +10,10 @@
 //! sessions are populated by the asynchronous structured backend and never
 //! inspect the client host repository.
 
-pub mod backend;
+pub use caudra_files::scm::{backend, repo};
 pub mod commit;
 pub mod diff;
 pub mod graph;
-pub mod repo;
 pub mod tree;
 
 use std::collections::{HashMap, HashSet};

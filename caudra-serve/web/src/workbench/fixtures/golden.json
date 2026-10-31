@@ -1,0 +1,100 @@
+{
+  "tree": {
+    "entries": [
+      {
+        "path": "hello.txt",
+        "kind": "file",
+        "symlink": false,
+        "bytes": 16
+      }
+    ],
+    "truncated": false
+  },
+  "hash": {
+    "hash": "58967db10e4491d6ba34a2032f293d910a7fe4ed8ea485c1809e6e391172edfe"
+  },
+  "quick": [
+    "hello.txt"
+  ],
+  "status": {
+    "branch": "main",
+    "staged": [
+      {
+        "path": "hello.txt",
+        "status": "M"
+      }
+    ],
+    "unstaged": [],
+    "untracked": [],
+    "truncated": false
+  },
+  "log": {
+    "commits": [
+      {
+        "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "summary": "initial",
+        "body": null,
+        "author": "Test",
+        "email": "test@example.invalid",
+        "committed": 1,
+        "parents": []
+      }
+    ],
+    "next_offset": null
+  },
+  "diff": {
+    "path": "hello.txt",
+    "old": "hello workbench\n",
+    "new": "edited workbench\n",
+    "binary": false,
+    "unified": null
+  },
+  "command": {
+    "stdout": "committed",
+    "stderr": "",
+    "truncated": false
+  },
+  "branches": {
+    "current": "main",
+    "branches": [
+      "main"
+    ]
+  },
+  "error": {
+    "error": "hook rejected this commit"
+  },
+  "events": [
+    {
+      "type": "ready"
+    },
+    {
+      "type": "hit",
+      "id": 1,
+      "path": "hello.txt",
+      "line": 1,
+      "text": "hello workbench\n",
+      "start": 6,
+      "end": 15
+    },
+    {
+      "type": "done",
+      "id": 1,
+      "truncated": false,
+      "cancelled": false
+    },
+    {
+      "type": "changes",
+      "sequence": 1,
+      "paths": [
+        "hello.txt"
+      ],
+      "structural": false,
+      "git": true,
+      "resync": false
+    },
+    {
+      "type": "error",
+      "error": "hook rejected this commit"
+    }
+  ]
+}
