@@ -102,7 +102,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 50;
+const SCHEMA_VERSION: i64 = 51;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1022,6 +1022,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 50,
         sql: crate::automation::DROP_RHAI_AUTOMATIONS,
     },
+    Migration {
+        from: 50,
+        to: 51,
+        sql: crate::script_runs::REPORTS_TABLE,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1300,7 +1305,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{}{}{}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -1326,7 +1331,8 @@ fn full_schema() -> String {
         crate::shell_runs::HOST_COLUMN,
         crate::memory_nudges::TABLES,
         crate::script_runs::TABLES,
-        crate::script_runs::STORE_COLUMNS
+        crate::script_runs::STORE_COLUMNS,
+        crate::script_runs::REPORTS_TABLE
     )
 }
 
@@ -7963,6 +7969,8 @@ mod tests {
     const WORKFLOW_CHILD_TABLES: [&str; 3] =
         ["workflow_calls", "workflow_run_events", "workflow_receipts"];
     const RHAI_AUTOMATIONS_PREVIOUS_SCHEMA: i64 = 49;
+    const SCRIPT_REPORTS_PREVIOUS_SCHEMA: i64 = 50;
+    const SCRIPT_REPORTS_DOWNGRADE: &str = "DROP TABLE script_reports;";
     const RHAI_AUTOMATION: &str = "rhai-automation";
     const AUTOMATION_TABLES: [&str; 4] = [
         "automation_bindings",
@@ -15250,6 +15258,31 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         )))
         .unwrap();
         assert_eq!(automation_rows(&backup), [1; 4], "{BACKUP_KEEPS_ORIGIN}");
+    }
+
+    #[test]
+    fn script_reports_migration_adds_the_table() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(SCRIPT_REPORTS_DOWNGRADE)
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", SCRIPT_REPORTS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(schema_objects(&migrated), schema_objects(&fresh));
     }
 
     #[test]

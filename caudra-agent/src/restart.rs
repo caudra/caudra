@@ -83,6 +83,15 @@ pub struct RestoredWork {
     pub recovered: Vec<String>,
     /// The `code` runs a call of the main transcript may have left running.
     pub code_runs: Vec<InterruptedCodeRun>,
+    /// Reports resumed `code` runs owe the main chat, which an earlier process never delivered.
+    pub code_reports: Vec<OwedCodeReport>,
+}
+
+/// A report a resumed `code` run owes its session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedCodeReport {
+    pub run_id: String,
+    pub report: String,
 }
 
 /// A `code` run the previous process left running, by the call it served.

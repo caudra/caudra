@@ -632,6 +632,7 @@ impl BackgroundTasks {
                     dangling: HashMap::new(),
                     recovered: Vec::new(),
                     code_runs: Vec::new(),
+                    code_reports: Vec::new(),
                 };
                 for record in &mut records {
                     let retry = RuntimeRetry::new(None, &|| false);
@@ -708,6 +709,11 @@ impl BackgroundTasks {
                         Vec::new()
                     });
                 restored.code_runs = code_runs;
+                restored.code_reports = code::resume::owed_reports(&db, session)
+                    .unwrap_or_else(|error| {
+                        warn!(%session, %error, "could not read the code run reports still owed");
+                        Vec::new()
+                    });
                 let retry = RuntimeRetry::new(None, &|| false);
                 let mut resident = Vec::new();
                 for record in records {

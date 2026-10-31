@@ -2,6 +2,7 @@
 //! that says what was cut off, and the resume that picks the main turn and the
 //! tasks it started back up, at once or on `/continue`.
 
+use std::mem;
 use std::sync::Arc;
 
 use caudra_agent::CancelToken;
@@ -32,11 +33,20 @@ impl App {
     /// `resume_max_age_hours`.
     pub(crate) fn restore_interruption(
         &mut self,
-        work: RestoredWork,
+        mut work: RestoredWork,
         dangling: Vec<DanglingCall>,
         configured: ResumeInterrupted,
         max_age_hours: u64,
     ) {
+        let code_reports = mem::take(&mut work.code_reports);
+        if !code_reports.is_empty() {
+            smol::spawn(resume::redeliver(
+                self.storage.clone(),
+                self.state.session.id,
+                code_reports,
+            ))
+            .detach();
+        }
         self.interrupted = None;
         self.resume_due = false;
         self.resume_preamble = None;

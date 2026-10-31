@@ -100,9 +100,9 @@ Caudra writes each call a snippet makes to the session database before it makes 
 3. A call that was still running is made again only when it is safe to repeat: a read such as `history.search`, `help`, `mcp.search`, `host.environment`, or an MCP tool its server marks read-only. Any other call throws an `Error` saying it was interrupted, where the snippet awaits it.
 4. After the last recorded answer, the run continues as a normal run.
 
-The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. While recorded answers are fed back, the card notes `replaying 3 of 7`.
+The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. If Caudra stops again before the report arrives, the next load of the session delivers it. While recorded answers are fed back, the card notes `replaying 3 of 7`.
 
-Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted.
+Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted and leaves the store as it found it.
 
 ## The JavaScript runtime
 

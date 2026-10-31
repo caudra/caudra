@@ -5,7 +5,7 @@
 
 use caudra_storage::id::CaudraId;
 use caudra_storage::script_runs::{
-    ScriptCall, ScriptRunStart, ScriptRunStatus, ScriptSettlement, ScriptSurface,
+    ScriptCall, ScriptRunRow, ScriptRunStart, ScriptRunStatus, ScriptSettlement, ScriptSurface,
 };
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use workcell_js_runtime::{
@@ -135,16 +135,20 @@ pub fn load_journal(
     let row = database
         .load_script_run(run_id)?
         .ok_or_else(|| ScriptJournalError::Missing(run_id.to_owned()))?;
-    let start =
-        serde_json::from_str(&row.start).map_err(|source| ScriptJournalError::StartRecord {
-            run_id: run_id.to_owned(),
-            source,
-        })?;
+    let start = start_record(&row)?;
     let entries = database
         .load_script_calls(run_id)?
         .into_iter()
         .map(|call| (CallId(call.call_id), entry(call)));
     Ok(Journal::restore(start, entries)?)
+}
+
+/// The start record `row` holds.
+pub fn start_record(row: &ScriptRunRow) -> Result<StartRecord, ScriptJournalError> {
+    serde_json::from_str(&row.start).map_err(|source| ScriptJournalError::StartRecord {
+        run_id: row.run_id.clone(),
+        source,
+    })
 }
 
 fn stored_surface(surface: Surface) -> ScriptSurface {

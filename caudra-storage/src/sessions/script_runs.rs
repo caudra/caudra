@@ -8,7 +8,8 @@
 //! always one a resume can replay. Each owner keeps its newest finished runs.
 //!
 //! A run made for a tool call names it, and a finished one keeps the store
-//! it ended on, so the next run of that conversation starts from it.
+//! it ended on, so the next run of that conversation starts from it. A run
+//! resumed after a crash owes its session a report, kept until delivered.
 
 use std::fmt;
 use std::io;
@@ -33,6 +34,7 @@ pub const SCRIPT_CALL_ALREADY_SETTLED: &str = "script call already settled";
 pub const SCRIPT_CALL_SETTLED_AT_ISSUE: &str = "a script call must be issued before it settles";
 const RUN_COLUMNS: &str = "run_id, session_id, surface, owner, start, status, detail, created_at, \
      updated_at, tool_use_id";
+const RUN_COLUMN_COUNT: usize = 10;
 const CALL_COLUMNS: &str = "call_id, name, request, replay_safe, seq, ok, result, at_us";
 
 /// Idempotent, because tests that replay older migrations keep the tables.
@@ -80,6 +82,16 @@ pub(crate) const STORE_COLUMNS: &str = "
 ALTER TABLE script_runs ADD COLUMN tool_use_id TEXT;
 ALTER TABLE script_runs ADD COLUMN end_store TEXT CHECK(end_store IS NULL OR json_valid(end_store));
 ";
+
+/// Schema 51: the report a resumed run owes its session, from before the
+/// resume starts until the session has it. `report` is `NULL` until the run's
+/// report is written. Idempotent, as [`TABLES`] is.
+pub(crate) const REPORTS_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS script_reports (
+    run_id TEXT PRIMARY KEY REFERENCES script_runs(run_id) ON DELETE CASCADE,
+    report TEXT
+) STRICT, WITHOUT ROWID;
+"#;
 
 /// Undoes [`STORE_COLUMNS`] for tests that seed a schema before 48.
 #[cfg(test)]
@@ -141,6 +153,35 @@ pub struct ScriptRunRow {
     pub created_at: u64,
     pub updated_at: u64,
     pub tool_use_id: Option<String>,
+}
+
+/// How a run ended: its status, why, and the store it ended on when it keeps one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRunEnd<'a> {
+    pub status: ScriptRunStatus,
+    pub detail: Option<&'a str>,
+    pub end_store: Option<&'a str>,
+}
+
+impl ScriptRunEnd<'_> {
+    fn validate(&self) -> Result<(), SessionError> {
+        if let Some(detail) = self.detail {
+            SessionDatabase::validate_len("script run detail", detail.len(), MAX_RESULT_BYTES)?;
+        }
+        if let Some(end_store) = self.end_store {
+            SessionDatabase::validate_len("script run store", end_store.len(), MAX_RESULT_BYTES)?;
+            SessionDatabase::validate_payload_json("script run store", end_store)?;
+        }
+        Ok(())
+    }
+}
+
+/// A report a finished run owes its session. `None` when the run ended before
+/// its report was written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwedScriptReport {
+    pub run: ScriptRunRow,
+    pub report: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,44 +317,15 @@ impl SessionDatabase {
         detail: Option<&str>,
         end_store: Option<&str>,
     ) -> Result<(), SessionError> {
-        if let Some(detail) = detail {
-            SessionDatabase::validate_len("script run detail", detail.len(), MAX_RESULT_BYTES)?;
-        }
-        if let Some(end_store) = end_store {
-            SessionDatabase::validate_len("script run store", end_store.len(), MAX_RESULT_BYTES)?;
-            SessionDatabase::validate_payload_json("script run store", end_store)?;
-        }
+        let end = ScriptRunEnd {
+            status,
+            detail,
+            end_store,
+        };
+        end.validate()?;
         let transaction =
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
-        let owner = transaction
-            .query_row(
-                "UPDATE script_runs SET status = ?2, detail = ?3, end_store = ?4, \
-                     updated_at = unixepoch() \
-                 WHERE run_id = ?1 RETURNING session_id, surface, owner",
-                params![run_id, status.as_str(), detail, end_store],
-                |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| StorageError::NotFound(format!("script run {run_id}")))?;
-        let (session_id, surface, owner) = owner;
-        transaction.execute(
-            "DELETE FROM script_runs WHERE run_id IN ( \
-                 SELECT run_id FROM script_runs \
-                 WHERE session_id = ?1 AND surface = ?2 AND owner IS ?3 AND status <> 'running' \
-                 ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?4)",
-            params![
-                session_id,
-                surface,
-                owner,
-                to_i64(MAX_FINISHED_SCRIPT_RUNS, "script run retention")?
-            ],
-        )?;
+        finish_in(&transaction, run_id, &end)?;
         transaction.commit()?;
         Ok(())
     }
@@ -349,8 +361,9 @@ impl SessionDatabase {
     }
 
     /// The store the newest finished `surface` run of `session_id` ended on,
-    /// among the runs serving one of `tool_use_ids`. `None` when no such run
-    /// is kept or it ended on no store.
+    /// among the runs serving one of `tool_use_ids` that kept one. A run that
+    /// ended on no store hands on the one before it. `None` when no such run
+    /// is kept.
     pub fn newest_script_store(
         &self,
         session_id: CaudraId,
@@ -363,13 +376,91 @@ impl SessionDatabase {
             .query_row(
                 "SELECT end_store FROM script_runs \
                  WHERE session_id = ?1 AND surface = ?2 AND status <> 'running' \
+                     AND end_store IS NOT NULL \
                      AND tool_use_id IN (SELECT value FROM json_each(?3)) \
                  ORDER BY updated_at DESC, rowid DESC LIMIT 1",
                 params![session_id.as_bytes().as_slice(), surface.as_str(), ids],
-                |row| row.get::<_, Option<String>>(0),
+                |row| row.get::<_, String>(0),
             )
             .optional()?;
-        Ok(store.flatten())
+        Ok(store)
+    }
+
+    /// Records that run `run_id` owes its session a report, before the run
+    /// that writes it starts, so a crash before the report is delivered
+    /// leaves the debt for the next load.
+    pub fn owe_script_report(&self, run_id: &str) -> Result<(), SessionError> {
+        self.connection().execute(
+            "INSERT OR IGNORE INTO script_reports (run_id) VALUES (?1)",
+            params![run_id],
+        )?;
+        Ok(())
+    }
+
+    /// Keeps `report` as what run `run_id` owes its session and, when the run
+    /// is still running, finishes it as [`Self::finish_script_run`] does, in
+    /// one commit.
+    pub fn finish_script_run_reporting(
+        &self,
+        run_id: &str,
+        report: &str,
+        unfinished: &ScriptRunEnd<'_>,
+    ) -> Result<(), SessionError> {
+        SessionDatabase::validate_len("script run report", report.len(), MAX_RESULT_BYTES)?;
+        unfinished.validate()?;
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let running = transaction
+            .query_row(
+                "SELECT status = 'running' FROM script_runs WHERE run_id = ?1",
+                params![run_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("script run {run_id}")))?;
+        if running {
+            finish_in(&transaction, run_id, unfinished)?;
+        }
+        transaction.execute(
+            "INSERT INTO script_reports (run_id, report) VALUES (?1, ?2) \
+             ON CONFLICT(run_id) DO UPDATE SET report = excluded.report",
+            params![run_id, report],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The reports finished runs of `session_id` still owe it, oldest run
+    /// first, each with its run.
+    pub fn owed_script_reports(
+        &self,
+        session_id: CaudraId,
+    ) -> Result<Vec<OwedScriptReport>, SessionError> {
+        let mut statement = self.connection().prepare(&format!(
+            "SELECT {RUN_COLUMNS}, \
+                 (SELECT report FROM script_reports AS owed WHERE owed.run_id = script_runs.run_id) \
+             FROM script_runs \
+             WHERE session_id = ?1 AND status <> 'running' \
+                 AND run_id IN (SELECT run_id FROM script_reports) \
+             ORDER BY created_at, rowid"
+        ))?;
+        statement
+            .query_and_then(params![session_id.as_bytes().as_slice()], |row| {
+                Ok(OwedScriptReport {
+                    run: read_run(row)?,
+                    report: row.get(RUN_COLUMN_COUNT)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// Settles the report run `run_id` owed once its session has it.
+    pub fn delivered_script_report(&self, run_id: &str) -> Result<(), SessionError> {
+        self.connection().execute(
+            "DELETE FROM script_reports WHERE run_id = ?1",
+            params![run_id],
+        )?;
+        Ok(())
     }
 
     /// The journal of one run in call order. A journal past the runtime's
@@ -404,6 +495,44 @@ pub(crate) fn trim_script_runs(
     connection.execute(
         "DELETE FROM script_runs WHERE session_id = ?1",
         params![session_id.as_bytes().as_slice()],
+    )?;
+    Ok(())
+}
+
+/// Records how run `run_id` ended and prunes its owner's finished runs past
+/// [`MAX_FINISHED_SCRIPT_RUNS`], inside the caller's transaction.
+fn finish_in(
+    transaction: &Transaction<'_>,
+    run_id: &str,
+    end: &ScriptRunEnd<'_>,
+) -> Result<(), SessionError> {
+    let (session_id, surface, owner) = transaction
+        .query_row(
+            "UPDATE script_runs SET status = ?2, detail = ?3, end_store = ?4, \
+                 updated_at = unixepoch() \
+             WHERE run_id = ?1 RETURNING session_id, surface, owner",
+            params![run_id, end.status.as_str(), end.detail, end.end_store],
+            |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| StorageError::NotFound(format!("script run {run_id}")))?;
+    transaction.execute(
+        "DELETE FROM script_runs WHERE run_id IN ( \
+             SELECT run_id FROM script_runs \
+             WHERE session_id = ?1 AND surface = ?2 AND owner IS ?3 AND status <> 'running' \
+             ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?4)",
+        params![
+            session_id,
+            surface,
+            owner,
+            to_i64(MAX_FINISHED_SCRIPT_RUNS, "script run retention")?
+        ],
     )?;
     Ok(())
 }
@@ -489,6 +618,8 @@ mod tests {
     const OLDER_STORE: &str = r#"{"a":1}"#;
     const NEWER_STORE: &str = r#"{"a":2}"#;
     const DROPPED_STORE: &str = r#"{"a":3}"#;
+    const REPORT: &str = "the resumed run returned 1";
+    const OWED_WHILE_RUNNING: &str = "a running run's report is not listed yet";
 
     type TestSession = Session<Value, Value, Value>;
 
@@ -727,6 +858,105 @@ mod tests {
                 .newest_script_store(session_id, ScriptSurface::Workflow, &live)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn a_run_that_kept_no_store_hands_on_the_one_before() {
+        let (_temp, _state, database, session_id) = open();
+        finished_code_run(&database, session_id, OLDER_USE, Some(OLDER_STORE));
+        finished_code_run(&database, session_id, NEWER_USE, None);
+        let live = [OLDER_USE.to_owned(), NEWER_USE.to_owned()];
+        assert_eq!(
+            database
+                .newest_script_store(session_id, ScriptSurface::Code, &live)
+                .unwrap()
+                .as_deref(),
+            Some(OLDER_STORE)
+        );
+    }
+
+    fn owed(database: &SessionDatabase, session_id: CaudraId) -> Vec<(String, Option<String>)> {
+        database
+            .owed_script_reports(session_id)
+            .unwrap()
+            .into_iter()
+            .map(|owed| (owed.run.run_id, owed.report))
+            .collect()
+    }
+
+    /// A report is owed from before its run resumes until it is delivered, and listed only once
+    /// the run has finished, with or without the report written.
+    #[test_case(Some(REPORT); "written_with_the_ending")]
+    #[test_case(None; "the_run_ended_before_its_report")]
+    fn a_finished_run_owes_its_report_until_it_is_delivered(report: Option<&str>) {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database.owe_script_report(RUN_ID).unwrap();
+        assert!(
+            owed(&database, session_id).is_empty(),
+            "{OWED_WHILE_RUNNING}"
+        );
+        let end = ScriptRunEnd {
+            status: ScriptRunStatus::Terminated,
+            detail: Some(RESULT_DETAIL),
+            end_store: Some(OLDER_STORE),
+        };
+        match report {
+            Some(report) => database
+                .finish_script_run_reporting(RUN_ID, report, &end)
+                .unwrap(),
+            None => database
+                .finish_script_run(RUN_ID, ScriptRunStatus::Fulfilled, None, None)
+                .unwrap(),
+        }
+
+        assert_eq!(
+            owed(&database, session_id),
+            [(RUN_ID.to_owned(), report.map(str::to_owned))]
+        );
+        let row = database.load_script_run(RUN_ID).unwrap().unwrap();
+        let expected_status = match report {
+            Some(_) => ScriptRunStatus::Terminated,
+            None => ScriptRunStatus::Fulfilled,
+        };
+        assert_eq!(row.status, expected_status);
+        database.delivered_script_report(RUN_ID).unwrap();
+        assert!(owed(&database, session_id).is_empty());
+    }
+
+    #[test]
+    fn a_report_keeps_the_ending_a_finished_run_already_has() {
+        let (_temp, _state, database, session_id) = open();
+        database
+            .insert_script_run(&run(session_id, RUN_ID, None))
+            .unwrap();
+        database
+            .finish_script_run(
+                RUN_ID,
+                ScriptRunStatus::Fulfilled,
+                Some(RESULT_DETAIL),
+                None,
+            )
+            .unwrap();
+        let end = ScriptRunEnd {
+            status: ScriptRunStatus::Terminated,
+            detail: None,
+            end_store: None,
+        };
+        database
+            .finish_script_run_reporting(RUN_ID, REPORT, &end)
+            .unwrap();
+        let row = database.load_script_run(RUN_ID).unwrap().unwrap();
+        assert_eq!(
+            (row.status, row.detail.as_deref()),
+            (ScriptRunStatus::Fulfilled, Some(RESULT_DETAIL))
+        );
+        assert_eq!(
+            owed(&database, session_id),
+            [(RUN_ID.to_owned(), Some(REPORT.to_owned()))]
         );
     }
 

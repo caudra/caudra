@@ -21,7 +21,7 @@ use super::capture::STREAM_CAPTURE_BYTES;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
-use crate::code::resume::{self, interrupted_runs, plan};
+use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
@@ -305,13 +305,17 @@ fn completed(code: &str) -> Value {
 
 /// Runs `code` until the fake host starts `hang`, then drops the run as a crash would.
 fn crash(code: &str, stored: &Stored, hang: &str) -> String {
-    let (host, controls) = FakeHost::new(true);
-    let slot = ReplSlot::shared(false);
-    let runner = JsRunner::default();
     let options = Options {
         record: Some(stored.record(CRASHED_CALL, &[CRASHED_CALL])),
         ..Options::default()
     };
+    crash_with(code, stored, hang, options)
+}
+
+fn crash_with(code: &str, stored: &Stored, hang: &str, options: Options) -> String {
+    let (host, controls) = FakeHost::new(true);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
     let crashed = smol::block_on(future::or(
         async { Some(start(&runner, code, &host, &slot, options).await) },
         async {
@@ -655,6 +659,44 @@ fn stores_reach_later_runs_of_the_conversation_only() {
     );
 }
 
+/// Run `a` stores 1. Run `b`, a crash cut off and nothing resumed, hands on the store it started
+/// from to run `c`: `a`'s, or the empty store of a reset.
+#[test_case(false, json!(1) ; "the_store_before_it")]
+#[test_case(true, Value::Null ; "the_empty_store_of_a_reset")]
+fn an_abandoned_run_hands_on_the_store_it_started_from(reset: bool, expected: Value) {
+    let stored = Stored::new();
+    let (host, _controls) = FakeHost::new(false);
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let step = |call: &str, conversation: &[&str], code: &str| {
+        let options = Options {
+            record: Some(stored.record(call, conversation)),
+            ..Options::default()
+        };
+        smol::block_on(start(&runner, code, &host, &slot, options))
+            .output
+            .unwrap()
+            .result
+    };
+    step("a", &["a"], "store(\"n\", 1); return null;");
+    let options = Options {
+        record: Some(stored.record("b", &["a", "b"])),
+        reset,
+        ..Options::default()
+    };
+    let run_id = crash_with(
+        "store(\"n\", 2);\nawait stub.write();",
+        &stored,
+        WRITE,
+        options,
+    );
+    smol::block_on(resume::abandon(stored.state_dir.clone(), vec![run_id]));
+    assert_eq!(
+        step("c", &["a", "b", "c"], "return load(\"n\") ?? null;"),
+        expected
+    );
+}
+
 #[test]
 fn a_run_that_throws_keeps_none_of_its_stores() {
     let (host, _controls) = FakeHost::new(false);
@@ -736,6 +778,11 @@ fn reopen(snippet: &str) -> (Vec<String>, usize) {
         .iter()
         .filter_map(|report| report.first_text_content().map(str::to_owned))
         .collect();
+    let owed = owed_reports(&database, stored.session).unwrap();
+    assert!(
+        owed.is_empty(),
+        "a delivered report is owed again: {owed:?}"
+    );
     (reports, load().len())
 }
 

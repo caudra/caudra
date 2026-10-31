@@ -3805,10 +3805,11 @@ async fn spawn_prepared_session(
     } else {
         None
     };
-    let restored = background
+    let mut restored = background
         .as_ref()
         .map(BackgroundTasks::take_restored)
         .unwrap_or_default();
+    let code_reports = std::mem::take(&mut restored.code_reports);
     let dangling = restart::close_interrupted_items(&mut items, &restored);
     let mut history = History::restored(items)
         .map_err(|error| InteractiveStartError(format!("Failed to restore history: {error}")))?
@@ -4177,6 +4178,14 @@ async fn spawn_prepared_session(
         workflow: workflow.clone(),
         ..base
     };
+    if !code_reports.is_empty() {
+        smol::spawn(interrupted_code::redeliver(
+            state_dir.clone(),
+            session_id,
+            code_reports,
+        ))
+        .detach();
+    }
     let (mut held_resume, interrupted) = match interruption {
         Some(interruption) => {
             let restarter = background.as_ref().map(|background| TaskRestarter {

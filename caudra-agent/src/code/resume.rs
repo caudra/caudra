@@ -1,19 +1,21 @@
 //! A `code` run a crash cut off. Loading its session answers its call, and the session's next
-//! process picks it back up from its journal and mails the result to the session as a report.
+//! process picks it back up from its journal and mails the result to the session as a report. The
+//! report stays owed in the database until the session has it, so a load delivers one that a
+//! crash or a closed session kept back.
 
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::script_runs::{ScriptRunStatus, ScriptSurface};
+use caudra_storage::script_runs::{ScriptRunEnd, ScriptRunRow, ScriptRunStatus, ScriptSurface};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::{info, warn};
 
 use super::gateway;
 use crate::mailbox::SessionMailbox;
-use crate::restart::{DanglingCall, InterruptedCodeRun, RestoredWork};
-use crate::script_journal::load_journal;
+use crate::restart::{DanglingCall, InterruptedCodeRun, OwedCodeReport, RestoredWork};
+use crate::script_journal::{load_journal, start_record};
 use crate::tools::native::code::CODE_FIELD;
 use crate::tools::{CODE_TOOL_NAME, ToolContext};
 
@@ -49,9 +51,10 @@ pub fn interrupted_runs(
         }
         let Some(call_id) = row
             .tool_use_id
+            .clone()
             .filter(|call| !skipped.contains(call.as_str()))
         else {
-            finish(database, &row.run_id, INTERRUPTED_DETAIL)?;
+            finish(database, &row, INTERRUPTED_DETAIL)?;
             continue;
         };
         let refused = match load_journal(database, &row.run_id) {
@@ -67,11 +70,7 @@ pub fn interrupted_runs(
             Err(error) => Some(error.to_string()),
         };
         if let Some(why) = &refused {
-            finish(
-                database,
-                &row.run_id,
-                &format!("{INTERRUPTED_DETAIL}, and {why}"),
-            )?;
+            finish(database, &row, &format!("{INTERRUPTED_DETAIL}, and {why}"))?;
         }
         found.push(InterruptedCodeRun {
             call_id,
@@ -104,40 +103,115 @@ pub fn plan(work: &RestoredWork, dangling: &[DanglingCall]) -> (Vec<CodeResume>,
     (resumes, abandoned)
 }
 
-/// Resumes `resume` under `ctx`, then mails what it came to to `session` as a report. A run the
-/// runner refused before it opened its journal is finished here, so no later load finds it.
+/// The reports resumed runs of `session` still owe it, as a load finds them: one a crash or a
+/// closed session kept from reaching it. A run that ended before its report was written owes one
+/// built from how it ended.
+pub fn owed_reports(
+    database: &SessionDatabase,
+    session: CaudraId,
+) -> Result<Vec<OwedCodeReport>, SessionError> {
+    Ok(database
+        .owed_script_reports(session)?
+        .into_iter()
+        .map(|owed| OwedCodeReport {
+            report: owed.report.unwrap_or_else(|| unreported(&owed.run)),
+            run_id: owed.run.run_id,
+        })
+        .collect())
+}
+
+/// Mails each of `reports` to `session`, once, as a resume would have.
+pub async fn redeliver(state_dir: StateDir, session: CaudraId, reports: Vec<OwedCodeReport>) {
+    for OwedCodeReport { run_id, report } in reports {
+        deliver(state_dir.clone(), session, run_id, report).await;
+    }
+}
+
+/// Resumes `resume` under `ctx`, then mails what it came to to `session` as a report. The run owes
+/// the report from before it starts until the session has it, so a crash or a closed session in
+/// between leaves it to the next load. A run the runner refused before it opened its journal is
+/// finished here, so no later load finds it.
 pub async fn resume(ctx: &ToolContext, state_dir: StateDir, session: CaudraId, resume: CodeResume) {
     let CodeResume {
         call_id,
         run_id,
         code,
     } = resume;
+    let owed = {
+        let (state_dir, run_id) = (state_dir.clone(), run_id.clone());
+        smol::unblock(move || SessionDatabase::open(&state_dir)?.owe_script_report(&run_id)).await
+    };
+    if let Err(error) = owed {
+        warn!(%run_id, %error, "could not record the report a resumed code run owes");
+    }
     let output = gateway::resume(ctx, state_dir.clone(), run_id.clone(), code).await;
     let reason = output
         .outcome
         .describe()
         .unwrap_or_else(|| INTERRUPTED_DETAIL.to_owned());
-    finish_running(
-        state_dir,
-        vec![run_id.clone()],
-        format!("{INTERRUPTED_DETAIL}, and {reason}"),
-    )
-    .await;
-    let report = format!(
-        "The `code` call `{call_id}` that Caudra stopped resumed from its journal.\n\n{}",
-        output.model_text()
-    );
-    match SessionMailbox::notify(session, report, true) {
-        Ok(()) => info!(%run_id, %call_id, "interrupted code run resumed"),
-        Err(error) => {
-            warn!(%run_id, %call_id, %error, "the resumed code run's report found no live session")
-        }
+    let report = format!("{}\n\n{}", resumed_headline(&call_id), output.model_text());
+    let kept = {
+        let (state_dir, run_id, report) = (state_dir.clone(), run_id.clone(), report.clone());
+        let detail = format!("{INTERRUPTED_DETAIL}, and {reason}");
+        smol::unblock(move || -> Result<(), SessionError> {
+            let database = SessionDatabase::open(&state_dir)?;
+            let store = database
+                .load_script_run(&run_id)?
+                .as_ref()
+                .and_then(start_store);
+            let end = ScriptRunEnd {
+                status: ScriptRunStatus::Terminated,
+                detail: Some(&detail),
+                end_store: store.as_deref(),
+            };
+            database.finish_script_run_reporting(&run_id, &report, &end)
+        })
+        .await
+    };
+    if let Err(error) = kept {
+        warn!(%run_id, %error, "could not keep the report of a resumed code run");
     }
+    info!(%run_id, %call_id, "interrupted code run resumed");
+    deliver(state_dir, session, run_id, report).await;
 }
 
 /// Finishes `run_ids` as interrupted, for a session that does not resume them.
 pub async fn abandon(state_dir: StateDir, run_ids: Vec<String>) {
     finish_running(state_dir, run_ids, INTERRUPTED_DETAIL.to_owned()).await;
+}
+
+/// Mails `report` to `session` and settles what run `run_id` owed. A session that is not live
+/// leaves it owed for its next load.
+async fn deliver(state_dir: StateDir, session: CaudraId, run_id: String, report: String) {
+    if let Err(error) = SessionMailbox::notify(session, report, true) {
+        warn!(%run_id, %error, "a resumed code run's report found no live session; its next load delivers it");
+        return;
+    }
+    let delivered = {
+        let run_id = run_id.clone();
+        smol::unblock(move || SessionDatabase::open(&state_dir)?.delivered_script_report(&run_id))
+            .await
+    };
+    if let Err(error) = delivered {
+        warn!(%run_id, %error, "could not record that a resumed code run's report was delivered");
+    }
+}
+
+fn resumed_headline(call_id: &str) -> String {
+    format!("The `code` call `{call_id}` that Caudra stopped resumed from its journal.")
+}
+
+/// The report of a resumed run that ended before its report was written, from how it ended.
+fn unreported(run: &ScriptRunRow) -> String {
+    let call = run.tool_use_id.as_deref().unwrap_or_default();
+    let ended = match &run.detail {
+        Some(detail) => format!("{}: {detail}", run.status.as_str()),
+        None => run.status.as_str().to_owned(),
+    };
+    format!(
+        "{} Caudra stopped again before it reported the result, so only how the run ended was kept: {ended}",
+        resumed_headline(call)
+    )
 }
 
 /// Finishes those of `run_ids` still running, so no later load finds them.
@@ -148,11 +222,11 @@ async fn finish_running(state_dir: StateDir, run_ids: Vec<String>, detail: Strin
     let finished = smol::unblock(move || -> Result<(), SessionError> {
         let database = SessionDatabase::open(&state_dir)?;
         for run_id in &run_ids {
-            if database
+            if let Some(row) = database
                 .load_script_run(run_id)?
-                .is_some_and(|row| row.status == ScriptRunStatus::Running)
+                .filter(|row| row.status == ScriptRunStatus::Running)
             {
-                finish(&database, run_id, &detail)?;
+                finish(&database, &row, &detail)?;
             }
         }
         Ok(())
@@ -163,8 +237,24 @@ async fn finish_running(state_dir: StateDir, run_ids: Vec<String>, detail: Strin
     }
 }
 
-fn finish(database: &SessionDatabase, run_id: &str, detail: &str) -> Result<(), SessionError> {
-    database.finish_script_run(run_id, ScriptRunStatus::Terminated, Some(detail), None)
+/// Finishes `row` as interrupted. It hands on the store it started from, as any run that did not
+/// return does, so the next run of its conversation starts where it did.
+fn finish(
+    database: &SessionDatabase,
+    row: &ScriptRunRow,
+    detail: &str,
+) -> Result<(), SessionError> {
+    database.finish_script_run(
+        &row.run_id,
+        ScriptRunStatus::Terminated,
+        Some(detail),
+        start_store(row).as_deref(),
+    )
+}
+
+/// The store `row` started from, `None` when its start record cannot be read.
+fn start_store(row: &ScriptRunRow) -> Option<String> {
+    start_record(row).ok()?.store
 }
 
 #[cfg(test)]
@@ -189,6 +279,8 @@ mod tests {
     const NOT_A_START_RECORD: &str = "{}";
     const PAST_DEADLINE_MS: u64 = 1;
     const UNREADABLE: &str = "could not be read";
+    const REPORT: &str = "the resumed run returned 1";
+    const RESULT: &str = "[1,2]";
 
     struct Stored {
         _temp: TempDir,
@@ -266,8 +358,73 @@ mod tests {
                 refused: None,
             }]
         );
-        finish(&stored.database, RUN, INTERRUPTED_DETAIL).unwrap();
+        let row = stored.database.load_script_run(RUN).unwrap().unwrap();
+        finish(&stored.database, &row, INTERRUPTED_DETAIL).unwrap();
         assert!(stored.load(&[]).is_empty());
+    }
+
+    /// Finishes the run as a resume does, with its report written or before, then loads its
+    /// session twice, delivering what each load finds owed: the reports the session received.
+    fn reload_twice(stored: &Stored, report: Option<&str>) -> Vec<String> {
+        stored.begin(Some(CALL), None);
+        stored.database.owe_script_report(RUN).unwrap();
+        match report {
+            Some(report) => {
+                let end = ScriptRunEnd {
+                    status: ScriptRunStatus::Terminated,
+                    detail: Some(INTERRUPTED_DETAIL),
+                    end_store: None,
+                };
+                stored
+                    .database
+                    .finish_script_run_reporting(RUN, report, &end)
+                    .unwrap();
+            }
+            None => stored
+                .database
+                .finish_script_run(RUN, ScriptRunStatus::Fulfilled, Some(RESULT), None)
+                .unwrap(),
+        }
+        let mailbox = SessionMailbox::register(stored.session);
+        for _ in 0..2 {
+            let owed = owed_reports(&stored.database, stored.session).unwrap();
+            smol::block_on(redeliver(stored.state_dir.clone(), stored.session, owed));
+        }
+        mailbox
+            .drain()
+            .iter()
+            .filter_map(|report| report.first_text_content().map(str::to_owned))
+            .collect()
+    }
+
+    /// A crash after a resumed run finished, before its report reached the session, leaves the
+    /// report to the next load, which delivers it once.
+    #[test_case(Some(REPORT), REPORT ; "its_report_written")]
+    #[test_case(None, RESULT ; "before_its_report_was_written")]
+    fn a_report_a_crash_kept_back_reaches_the_next_load_once(report: Option<&str>, expected: &str) {
+        let stored = Stored::new();
+        let reports = reload_twice(&stored, report);
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].contains(expected), "{reports:?}");
+    }
+
+    #[test]
+    fn a_report_stays_owed_until_its_session_is_live() {
+        let stored = Stored::new();
+        stored.begin(Some(CALL), None);
+        stored.database.owe_script_report(RUN).unwrap();
+        stored
+            .database
+            .finish_script_run(RUN, ScriptRunStatus::Fulfilled, Some(RESULT), None)
+            .unwrap();
+        let owed = owed_reports(&stored.database, stored.session).unwrap();
+        smol::block_on(redeliver(stored.state_dir.clone(), stored.session, owed));
+        assert_eq!(
+            owed_reports(&stored.database, stored.session)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     /// A run with no call of the main transcript to answer is finished, and nothing lists it.
