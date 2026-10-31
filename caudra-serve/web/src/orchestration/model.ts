@@ -6,7 +6,8 @@ import type { Subagent } from "@/chat/types"
 import type {
   taskGuideResultSchema,
   taskListResultSchema,
-  taskTranscriptResultSchema
+  taskTranscriptResultSchema,
+  taskTranscriptSavedSchema
 } from "@/sessions/meta"
 
 export type TaskList = z.infer<typeof taskListResultSchema>
@@ -14,9 +15,12 @@ export type Task = TaskList["tasks"][number]
 export type Workflow = TaskList["workflows"][number]
 export type Guidance = z.infer<typeof taskGuideResultSchema>
 export type TranscriptPage = z.infer<typeof taskTranscriptResultSchema>
+export type TranscriptSaved = z.infer<typeof taskTranscriptSavedSchema>["event"]
+export type TranscriptPosition = number | "end"
 export const LIST_FEATURE = "task/list"
 export const GUIDE_FEATURE = "task/guide"
 export const TRANSCRIPT_FEATURE = "task/transcript"
+export const TRANSCRIPT_TAIL_FEATURE = "task/transcript/tail"
 export const TRANSCRIPT_PAGE_MESSAGES = 50
 export const MAX_GUIDANCE_BYTES = 128 * 1024
 export const ACTIVE_STATES = new Set(["queued", "running"])
@@ -80,12 +84,16 @@ export function guidanceReason(task: Task): string | null {
   return null
 }
 
+export function isTerminal(task: Task): boolean {
+  return !ACTIVE_STATES.has(task.state) && task.state !== "cancelling"
+}
+
 export function taskState(
   task: Task,
   agent: Subagent | undefined,
   cancelling: ReadonlySet<string>
 ): Task {
-  if (!ACTIVE_STATES.has(task.state) && task.state !== "cancelling") return task
+  if (isTerminal(task)) return task
   const state = agent && SETTLED_STATES[agent.state]
   if (state) return { ...task, state, duration_ms: agent?.durationMs ?? task.duration_ms }
   return cancelling.has(task.invocation_id) && ACTIVE_STATES.has(task.state)

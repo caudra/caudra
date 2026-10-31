@@ -13,7 +13,7 @@ import type { Ask, ChatEvent, ChatSession, Holder, RequestId, TakeOverWhen } fro
 import { listedSession, sessionsApi, type ListedSession, type SessionPage } from "@/sessions/api"
 import type { RenameParams } from "@/sessions/rename"
 import { STRUCTURED_OUTPUT_PAGE_BYTES, type OutputPage } from "@/acp/structured"
-import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE } from "@/orchestration/model"
+import { GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type TranscriptSaved } from "@/orchestration/model"
 import type { AppState } from "@/store"
 import { Refused } from "@/lib/api"
 import { DEVICE_TOKEN, SignedOut, UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
@@ -70,6 +70,7 @@ export interface ChatState {
   guideTask: AcpChannel["guideTask"]
   taskTranscript: AcpChannel["taskTranscript"]
   orchestrationRevision: Record<string, number>
+  taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   queuePrompt: (sessionId: string, content: ContentBlock[]) => boolean
   refreshQueue: (sessionId: string) => Promise<void>
   changeServerQueue: (sessionId: string, change: QueueChange) => Promise<void>
@@ -158,6 +159,12 @@ async function explained<T>(request: Promise<T>): Promise<T> {
   } catch (error) {
     throw new Error(message(error))
   }
+}
+
+function transcriptSave(event: ChatEvent): TranscriptSaved | null {
+  if (event.type !== "structured") return null
+  const saved = event.notification.event
+  return "type" in saved && saved.type === "task_transcript_saved" ? saved : null
 }
 
 /** Whether an event can change what the Tasks panel lists or shows. */
@@ -283,16 +290,28 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       }
       const sessions = { ...get().sessions }
       const orchestrationRevision = { ...get().orchestrationRevision }
+      const taskTranscriptSaves = { ...get().taskTranscriptSaves }
       for (const [sessionId, events] of grouped) {
         const session = sessions[sessionId]
         if (session) {
           sessions[sessionId] = reduce(session, events)
+          for (const event of events) {
+            const saved = transcriptSave(event)
+            if (!saved) continue
+            const previous = taskTranscriptSaves[sessionId]?.[saved.taskId]
+            if (previous?.invocationId === saved.invocationId) {
+              if (previous.messages >= saved.messages) continue
+            } else {
+              orchestrationRevision[sessionId] = (orchestrationRevision[sessionId] ?? 0) + 1
+            }
+            taskTranscriptSaves[sessionId] = { ...taskTranscriptSaves[sessionId], [saved.taskId]: saved }
+          }
           if (events.some(changesTasks)) {
             orchestrationRevision[sessionId] = (orchestrationRevision[sessionId] ?? 0) + 1
           }
         }
       }
-      set({ sessions, orchestrationRevision })
+      set({ sessions, orchestrationRevision, taskTranscriptSaves })
     }
 
     function enqueue(sessionId: string, event: ChatEvent) {
@@ -937,6 +956,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         return explained(channel.taskTranscript(sessionId, taskId, cursor))
       },
       orchestrationRevision: {},
+      taskTranscriptSaves: {},
       chatConnection: "idle",
       sessions: {},
       activeSessionId: null,

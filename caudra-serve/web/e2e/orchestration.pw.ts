@@ -12,7 +12,11 @@ import {
   ORCHESTRATION_GUIDE_WAIT,
   ORCHESTRATION_REPLACE,
   ORCHESTRATION_REPLACED,
-  ORCHESTRATION_REPLACE_WAIT
+  ORCHESTRATION_REPLACE_WAIT,
+  ORCHESTRATION_FIRST,
+  ORCHESTRATION_LATEST,
+  ORCHESTRATION_PAGE_MESSAGES,
+  ORCHESTRATION_WAIT
 } from "./model"
 
 test("guide, replace and cancel a real subagent through the Tasks panel", async ({
@@ -22,6 +26,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
   const errors: string[] = []
   const external: string[] = []
   const guidance: { text: string; interrupt: boolean }[] = []
+  const saves: { taskId: string; invocationId: string; messages: number }[] = []
   const requests: { method: string; params: Record<string, unknown> }[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
@@ -35,6 +40,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     socket.on("framereceived", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
       if (frame.params?.event?.type === "task_guidance_queued") guidance.push(frame.params.event)
+      if (frame.params?.event?.type === "task_transcript_saved") saves.push(frame.params.event)
     })
     socket.on("framesent", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
@@ -67,6 +73,8 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await expect(
       page.getByText("The orchestration child is running.", { exact: true })
     ).toBeVisible()
+    await modelReached(ORCHESTRATION_WAIT)
+    await expect.poll(() => saves.some((save) => save.messages > ORCHESTRATION_PAGE_MESSAGES)).toBe(true)
     if (info.project.name === "desktop")
       await page.getByRole("button", { name: "Open right panel" }).click()
     await page
@@ -90,6 +98,24 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     const selectedUrl = page.url()
     const transcript = panel.getByTestId("task-transcript")
     await expect(transcript).toBeVisible()
+    await expect(transcript).toContainText(ORCHESTRATION_LATEST)
+    await expect(transcript).not.toContainText(ORCHESTRATION_FIRST)
+    await expect(transcript.getByText(ORCHESTRATION_LATEST, { exact: true })).toBeInViewport()
+    const reads = () => requests.filter((frame) => frame.method === "_caudra/task/transcript")
+    expect(reads()[0].params.from).toBe("end")
+    expect(reads()[0].params.cursor).toBeUndefined()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-tail.png`), animations: "disabled" })
+    const anchor = transcript.locator("[data-transcript-row]").first()
+    await anchor.scrollIntoViewIfNeeded()
+    const anchorKey = await anchor.getAttribute("data-transcript-row")
+    const anchorTop = (await anchor.boundingBox())!.y
+    await transcript.getByRole("button", { name: "Load earlier", exact: true }).evaluate((button) => (button as HTMLButtonElement).click())
+    await expect(transcript).toContainText(ORCHESTRATION_FIRST)
+    const keptAnchor = transcript.locator(`[data-transcript-row=${JSON.stringify(anchorKey)}]`)
+    await expect.poll(async () => Math.abs((await keptAnchor.boundingBox())!.y - anchorTop)).toBeLessThanOrEqual(1)
+    expect(reads().at(-1)?.params.cursor).toBe(0)
+    await transcript.getByText(ORCHESTRATION_FIRST, { exact: true }).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-earlier.png`), animations: "disabled" })
     await expect(transcript.getByRole("button", { name: /Fork|Retry|Edit prompt/ })).toHaveCount(0)
     const input = panel.getByRole("textbox", { name: "Guide subagent", exact: true })
     await input.fill(ORCHESTRATION_GUIDE)
@@ -110,6 +136,9 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     )
     await request.post(`${runtime.modelOrigin}/release`)
     await modelReached(ORCHESTRATION_GUIDE_WAIT)
+    await expect(transcript).toContainText(ORCHESTRATION_GUIDED)
+    await transcript.getByText(ORCHESTRATION_GUIDED, { exact: true }).scrollIntoViewIfNeeded()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-live.png`), animations: "disabled" })
     await input.fill(ORCHESTRATION_REPLACE)
     await panel.getByRole("button", { name: "Replace…", exact: true }).click()
     await expect(panel.getByRole("group", { name: "Confirm replacement" })).toContainText(
@@ -122,18 +151,8 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     await panel.getByRole("button", { name: "Cancel subagent", exact: true }).click()
     await expect(panel.getByTestId("task-detail")).toContainText(/Cancelling|cancelled/)
     await expect(input).toBeDisabled()
-    await expect
-      .poll(async () => {
-        await panel.getByRole("button", { name: "Refresh tasks", exact: true }).click()
-        return panel.getByTestId("task-detail").textContent()
-      })
-      .toContain("cancelled")
-    await expect
-      .poll(async () => {
-        await panel.getByRole("button", { name: "Refresh transcript", exact: true }).click()
-        return transcript.textContent()
-      })
-      .toContain(ORCHESTRATION_REPLACED)
+    await expect(panel.getByTestId("task-detail")).toContainText("cancelled")
+    await expect(transcript).toContainText(ORCHESTRATION_REPLACED)
     await expect(transcript).toContainText(ORCHESTRATION_GUIDED)
     await transcript.scrollIntoViewIfNeeded()
     await page.screenshot({
@@ -161,7 +180,7 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
   } finally {
     await writeFile(
       join(process.env.E2E_ARTIFACTS!, `${info.project.name}-orchestration-errors.json`),
-      JSON.stringify({ errors, external, guidance, requests })
+      JSON.stringify({ errors, external, guidance, saves, requests })
     )
   }
 })

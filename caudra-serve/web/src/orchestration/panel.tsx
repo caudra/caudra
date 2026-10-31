@@ -12,8 +12,10 @@ import {
   GUIDE_FEATURE,
   LIST_FEATURE,
   TRANSCRIPT_FEATURE,
+  TRANSCRIPT_TAIL_FEATURE,
   agentBudget,
   elapsed,
+  isTerminal,
   lineage,
   taskState,
   taskAgent,
@@ -236,9 +238,15 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const tasks = useMemo(
     () =>
       data?.tasks.map((task) =>
-        taskState(task, taskAgent(task, session?.subagents ?? []), cancelling)
+        taskState(
+          task,
+          features.includes(TRANSCRIPT_TAIL_FEATURE)
+            ? undefined
+            : taskAgent(task, session?.subagents ?? []),
+          cancelling
+        )
       ) ?? [],
-    [data, cancelling, session?.subagents]
+    [data, cancelling, session?.subagents, features]
   )
   const rows = useMemo(() => flattened(lineage(tasks)), [tasks])
   const selected = tasks.find(
@@ -256,7 +264,11 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
           Refresh tasks
         </Button>
       </header>
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-3 pb-[max(1rem,env(safe-area-inset-bottom))]">
+      <div
+        data-task-scroll
+        data-testid="task-scroll"
+        className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+      >
         {readOnly && (
           <p role="status" className="text-sm text-muted-foreground">
             This session is read-only. You can inspect its tasks but not guide or stop them.
@@ -351,6 +363,8 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
                       key={selected.invocation_id}
                       sessionId={sessionId}
                       taskId={selected.task_id}
+                      invocationId={selected.invocation_id}
+                      terminal={isTerminal(selected)}
                       revision={JSON.stringify([revision, selected])}
                     />
                   ) : (
