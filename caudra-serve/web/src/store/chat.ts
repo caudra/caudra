@@ -746,7 +746,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     async function prompt(through: AcpChannel, session: ChatSession, text: string, content: ContentBlock[]) {
       const steer = session.turn !== null
       const promptId = deps.newPromptId()
-      enqueue(session.id, { type: "prompt-sent", promptId, text, steer })
+      enqueue(session.id, { type: "prompt-sent", promptId, text, steer, content })
       flush()
       try {
         const answered = await through.prompt(session.id, promptId, content, steer)

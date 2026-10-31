@@ -1,4 +1,5 @@
 import type {
+  ContentBlock,
   ElicitationSchema,
   PermissionOption,
   PlanEntry,
@@ -14,6 +15,7 @@ import type {
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { StructuredTool, StructuredEvent, StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
+import type { MediaItem } from "@/media/model"
 
 export type RequestId = string | number | null
 export type Role = "user" | "agent" | "thought"
@@ -23,6 +25,7 @@ export interface MessageItem {
   key: string
   role: Role
   text: string
+  media?: MediaItem[]
   durationMs?: number
 }
 
@@ -162,7 +165,7 @@ export type ChatEvent =
   | { type: "structured"; notification: StructuredNotification }
   | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
-  | { type: "prompt-sent"; promptId: string; text: string; steer: boolean }
+  | { type: "prompt-sent"; promptId: string; text: string; steer: boolean; content?: ContentBlock[] }
   | { type: "turn-started"; promptId: string | null }
   | {
       type: "turn-ended"

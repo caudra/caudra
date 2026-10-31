@@ -14,6 +14,7 @@ import { useApp } from "@/store"
 
 const TerminalTabs = lazy(() => import("@/terminal/terminal-tabs").then((module) => ({ default: module.TerminalTabs })))
 const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
+const PreviewPanel = lazy(() => import("@/media/preview-panel"))
 export const PANELS = {
   chat: { label: "Chat", icon: MessageSquareIcon },
   files: { label: "Files", icon: FileIcon },
@@ -64,7 +65,8 @@ function RightPanel() {
     {workbenchLoaded && <div className={panel === "files" || panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
     </div>}
-    {panel !== "chat" && panel !== "terminal" && panel !== "files" && panel !== "changes" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
+    {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
+    {panel !== "chat" && panel !== "terminal" && panel !== "files" && panel !== "changes" && panel !== "preview" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
       <Icon className="mb-1 size-7 text-muted-foreground" />
       <h2 className="font-medium">{label}</h2>
       <p className="text-muted-foreground">Arrives in a later update</p>

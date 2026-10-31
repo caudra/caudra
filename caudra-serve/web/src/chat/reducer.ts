@@ -6,6 +6,7 @@ import type {
 
 import { caudraMeta, omittedCount } from "@/acp/meta"
 import { structuredTool, type StructuredNotification } from "@/acp/structured"
+import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
 import type {
   ChatEvent,
   ChatItem,
@@ -85,8 +86,8 @@ function storedMessage(key: string): string {
 function retire(session: ChatSession, messageIds: readonly string[]) {
   const retired = new Set(messageIds)
   session.items.forEach((item, position) => {
-    if (item.type === "message" && item.text !== "" && retired.has(storedMessage(item.key))) {
-      session.items[position] = { ...item, text: "" }
+    if (item.type === "message" && retired.has(storedMessage(item.key))) {
+      session.items[position] = { ...item, text: "", ...(item.media ? { media: [] } : {}) }
     }
   })
 }
@@ -136,8 +137,8 @@ function upsert(session: ChatSession, item: ChatItem) {
   else session.items[position] = item
 }
 
-function appendText(session: ChatSession, role: Role, messageId: string | null, text: string) {
-  if (text === "") {
+function appendText(session: ChatSession, role: Role, messageId: string | null, text: string, media: MediaItem[] = []) {
+  if (text === "" && media.length === 0) {
     return
   }
   const last = session.items.at(-1)
@@ -149,11 +150,11 @@ function appendText(session: ChatSession, role: Role, messageId: string | null, 
       : `${role}:${messageId}`
   const position = session.positions[key]
   if (position === undefined) {
-    push(session, { type: "message", key, role, text })
+    push(session, { type: "message", key, role, text, ...(media.length ? { media } : {}) })
     return
   }
   const message = session.items[position] as MessageItem
-  session.items[position] = { ...message, text: message.text + text }
+  session.items[position] = { ...message, text: message.text + text, ...(media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}) }
 }
 
 function defined<T extends object>(fields: T): Partial<T> {
@@ -335,7 +336,8 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
             session,
             CHUNK_ROLES[update.sessionUpdate],
             update.messageId ?? null,
-            blockText(update.content)
+            blockText(update.content),
+            update.sessionUpdate === "user_message_chunk" ? promptMedia(update.content, update._meta) : []
           )
           return
         case "tool_call":
@@ -371,18 +373,21 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
           return
       }
     }
-    case "prompt-sent":
+    case "prompt-sent": {
+      const media = event.content?.flatMap(block => promptMedia(block)) ?? []
       push(session, {
         type: "message",
         key: `prompt:${event.promptId}`,
         role: "user",
         text: event.text,
+        ...(media.length ? { media } : {}),
       })
       if (!event.steer) {
         session.turn = { promptId: event.promptId }
         session.interrupted = null
       }
       return
+    }
     case "turn-started":
       session.turn = { promptId: event.promptId }
       session.interrupted = null

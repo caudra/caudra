@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 
 import type { TimelineRow } from "@/chat/timeline"
-import type { MessageItem } from "@/chat/types"
+import type { MessageItem, ToolItem } from "@/chat/types"
 import { Markdown } from "@/chat/markdown"
 import { BoundedText, ToolCard } from "@/chat/tool-card"
 import { ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
@@ -9,9 +9,15 @@ import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { MediaRow } from "@/media/row"
+import { documentMedia, mediaKey } from "@/media/model"
 
 const THINKING_LINES = 8
 const THINKING_CHARS = 4096
+
+function ToolWithDocuments({ item }: { item: ToolItem }) {
+  return <><ToolCard item={item} />{documentMedia(item.call.structured?.documents).map(document => <MediaRow key={mediaKey(document)} item={document} />)}</>
+}
 
 function Thinking({ item }: { item: MessageItem }) {
   const [expanded, setExpanded] = useState(false)
@@ -75,7 +81,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
         {open && (
           <div className="flex flex-col gap-2 border-t p-2">
             {row.tools.map((item) => (
-              <ToolCard key={item.key} item={item} />
+              <ToolWithDocuments key={item.key} item={item} />
             ))}
           </div>
         )}
@@ -85,7 +91,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
   const item = row.item
   switch (item.type) {
     case "tool":
-      return <ToolCard item={item} />
+      return <ToolWithDocuments item={item} />
     case "notice":
       return (
         <p className="text-center text-xs text-muted-foreground" data-testid="notice">
@@ -201,6 +207,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
           data-testid={item.role === "user" ? "user-message" : "agent-message"}
         >
           <Markdown text={item.text} />
+          {item.media?.map(media => <MediaRow key={mediaKey(media)} item={media} />)}
           <Button
             size="sm"
             variant="ghost"

@@ -8,6 +8,7 @@ import type { ChatItem } from "@/chat/types"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
+import { MediaProvider } from "@/media/context"
 import "@/chat/timeline.css"
 
 const NEAR_BOTTOM_PX = 80
@@ -188,7 +189,7 @@ export function MessageList({
     []
   )
   return (
-    <FollowOutput value={follow}>
+    <MediaProvider key={sessionId} items={items} sessionId={sessionId}><FollowOutput value={follow}>
       <div
         ref={root}
         className="relative flex min-h-0 flex-1 flex-col"
@@ -334,6 +335,6 @@ export function MessageList({
           </Button>
         )}
       </div>
-    </FollowOutput>
+    </FollowOutput></MediaProvider>
   )
 }
