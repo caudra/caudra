@@ -445,6 +445,7 @@ pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "automation",
     "batch",
     "code",
+    "html_render",
     "image_generate",
     "list_sessions",
     "memory",
@@ -492,6 +493,7 @@ pub const CODE_TOOL_NAME: &str = "code";
 /// own. They stay registered, so their permission keys, rules, ledger names and cards are the
 /// same as when the model called them.
 pub const CODE_HOSTED_TOOLS: &[&str] = &[
+    "html_render",
     "image_generate",
     "execution_environment",
     "workflow",

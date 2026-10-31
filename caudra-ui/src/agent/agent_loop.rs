@@ -17,6 +17,7 @@ use caudra_agent::agent::{
 use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::CodeSession;
+use caudra_agent::code::render::RenderHost;
 use caudra_agent::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMcpInventory, ContextPublisher,
     ContextReadiness, ContextSnapshot,
@@ -612,6 +613,10 @@ impl AgentLoop {
     }
 
     pub(super) async fn run(mut self) {
+        let _render_host = self
+            .session_id
+            .as_ref()
+            .map(|session| RenderHost::new(session.id(), || true));
         if let Some(error) = self.history_restore_error.take() {
             error!(%error, "failed to restore history");
             let _ = EventSender::new(self.agent_tx, self.min_run_id).send(AgentEvent::Error {

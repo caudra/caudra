@@ -554,6 +554,7 @@ pub(crate) mod tests {
             "hosted": {
                 "tool": HOSTED_TOOL,
                 "output": serde_json::to_value(ToolOutput::SavedImage {
+                    media: None,
                     path: SAVED_PATH.to_owned(),
                     text: String::new(),
                     generated: None,

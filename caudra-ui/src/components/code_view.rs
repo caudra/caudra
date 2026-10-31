@@ -30,6 +30,7 @@ use super::{
     memory_card, peer_card, task_card, workflow_card,
 };
 use caudra_agent::code::output::CodeOutput;
+use caudra_agent::tools::native::html_render;
 use caudra_agent::tools::timeout_annotation;
 use caudra_agent::types::{AnswerSheet, TodoItem, TodoStatus};
 use caudra_agent::{
@@ -44,12 +45,13 @@ use caudra_diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::TokenScale;
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde_json::Value;
 use syntect::parsing::SyntaxReference;
 use syntect::util::LinesWithEndings;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use url::Url;
 
 pub(crate) const MAX_INSTRUCTION_LINES: usize = 15;
 /// The child a card that is not a batch answers its own clicks as, so its trees fold by the same
@@ -3572,9 +3574,11 @@ pub(crate) fn rests_open(policy: &CardPolicy, entry: &BatchToolEntry) -> bool {
     returned_result(&entry.tool, entry.raw_input.as_ref()).is_some()
         || match &entry.output {
             Some(ToolOutput::Mcp(McpOutput { kind: Some(_), .. })) => true,
-            Some(ToolOutput::Image { .. } | ToolOutput::SavedImage { .. }) => {
-                entry.status == BatchToolStatus::Success
-            }
+            Some(
+                ToolOutput::Image { .. }
+                | ToolOutput::SavedImage { .. }
+                | ToolOutput::HtmlRender { .. },
+            ) => entry.status == BatchToolStatus::Success,
             _ => false,
         }
 }
@@ -4339,6 +4343,40 @@ pub fn render_tool_content(
             limits.width,
         ),
         Some(ToolOutput::TodoList(items)) => (render_todos(items), false),
+        Some(ToolOutput::HtmlRender {
+            media,
+            title,
+            bytes,
+        }) => {
+            let (mut lines, _) = plain_body(
+                &format!(
+                    "{}\n{bytes} bytes",
+                    title.as_deref().unwrap_or(html_render::DEFAULT_TITLE)
+                ),
+                limits.width,
+            );
+            output_links = LinkMap::none_for(&lines);
+            let link = html_render::local_preview(media).and_then(|path| {
+                Url::from_file_path(path)
+                    .map_err(|()| "The preview path cannot be opened".to_owned())
+            });
+            match link {
+                Ok(url) => {
+                    lines.push(Line::from(Span::styled(
+                        "Open sandboxed preview",
+                        theme::current().tool_dim.add_modifier(Modifier::UNDERLINED),
+                    )));
+                    output_links.rows.push(vec![Some(Arc::from(url.as_str()))]);
+                }
+                Err(error) => {
+                    let (notice, _) =
+                        plain_body(&format!("Preview unavailable. {error}"), limits.width);
+                    output_links.rows.extend(LinkMap::none_for(&notice).rows);
+                    lines.extend(notice);
+                }
+            }
+            (lines, false)
+        }
         Some(ToolOutput::Answers(sheet)) => render_answers(sheet, limits.bounded_budget()),
         Some(ToolOutput::WorkflowRun(card)) => {
             let (card_lines, rows) = workflow_card::render(card, limits.width);
@@ -4711,6 +4749,7 @@ mod tests {
         TextOutput,
     };
     use caudra_config::UiConfig;
+    use caudra_storage::media::{MediaHash, StoredMedia};
     use serde_json::json;
     use std::{slice::from_ref, time::Duration};
     use test_case::test_case;
@@ -4725,6 +4764,8 @@ mod tests {
     use ratatui::style::{Color, Modifier};
 
     const READ_MAX_LINES: usize = 5;
+    const HTML_PREVIEW_TITLE: &str = "Preview title";
+    const HTML_PREVIEW_BYTES: u64 = 27;
     const TASK_CONTROL_TOOL: &str = "task_control";
     const HISTORY_ROW_FOLDS: &str = "a history row rests folded";
     const HISTORY_ROW_OPENS_WHOLE: &str = "a click opens a history row whole";
@@ -4767,6 +4808,45 @@ mod tests {
                 styled_characters(&Line::from(fallback_span(code)))
             );
         }
+    }
+
+    #[test_case((); "html_preview_card")]
+    fn html_render_card_has_a_title_size_and_open_state(_: ()) {
+        let media = StoredMedia {
+            sha256: MediaHash::of(b"missing HTML preview fixture"),
+            bytes: HTML_PREVIEW_BYTES,
+            width: None,
+            height: None,
+        };
+        let output = ToolOutput::HtmlRender {
+            media,
+            title: Some(HTML_PREVIEW_TITLE.into()),
+            bytes: HTML_PREVIEW_BYTES,
+        };
+        let content = render_tool_content(
+            None,
+            Some(&output),
+            false,
+            RenderLimits {
+                width: 100,
+                ..RenderLimits::default()
+            },
+        );
+        let text = content
+            .lines
+            .iter()
+            .map(line_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains(HTML_PREVIEW_TITLE));
+        assert!(text.contains(&format!("{HTML_PREVIEW_BYTES} bytes")));
+        assert!(text.contains("Preview unavailable."));
+        let entry = BatchToolEntry {
+            effect: ToolEffect::Isolated,
+            output: Some(output),
+            ..batch_entry(html_render::NAME, 0)
+        };
+        assert!(rests_open(&CardPolicy::default(), &entry));
     }
 
     #[test_case(false; "code")]

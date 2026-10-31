@@ -15828,6 +15828,7 @@ fn copying_a_picture_card_names_the_file_instead_of_its_glyphs() {
     panel.tool_done(ToolDoneEvent {
         tool: IMAGE_GENERATE_TOOL_NAME.into(),
         output: ToolOutput::SavedImage {
+            media: None,
             path: path.display().to_string(),
             text: SAVED_CARD_TEXT.into(),
             generated: None,

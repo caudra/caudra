@@ -12,6 +12,7 @@ mod grouped;
 mod holder;
 mod instance;
 mod lifetime;
+mod media;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
 mod plain_text;
@@ -23,9 +24,9 @@ pub mod stamp;
 mod status;
 mod take_over;
 mod terminal;
-mod workbench;
 #[cfg(test)]
 mod test_server;
+mod workbench;
 
 use std::fmt::{self, Display};
 #[cfg(unix)]

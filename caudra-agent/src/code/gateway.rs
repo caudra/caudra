@@ -176,6 +176,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         mcp,
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
         Arc::new(ToolModule::image(ctx)),
+        Arc::new(ToolModule::render(ctx)),
         Arc::new(ToolModule::host(ctx)),
         Arc::new(ToolModule::workflow(ctx)),
         Arc::new(ToolModule::automation(ctx)),

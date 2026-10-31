@@ -14,6 +14,7 @@ pub mod module;
 pub mod names;
 pub mod output;
 pub mod pstack;
+pub mod render;
 pub mod repeats;
 pub mod runner;
 pub mod tool_module;
@@ -34,6 +35,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &crate::mcp::code::module::DOC,
     &decide::DOC,
     &tool_module::IMAGE_DOC,
+    &tool_module::RENDER_DOC,
     &tool_module::HOST_DOC,
     &tool_module::WORKFLOW_DOC,
     &tool_module::AUTOMATION_DOC,

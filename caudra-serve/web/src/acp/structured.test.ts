@@ -7,7 +7,7 @@ const fixtures = new URL("../chat/fixtures/structured/", import.meta.url)
 describe("Rust structured ACP contract", () => {
   const files = readdirSync(fixtures).filter((file) => file.endsWith(".json"))
   test("covers every output variant and every preview field", () => {
-    expect(files.filter((file) => /^[A-Z]/.test(file))).toHaveLength(25)
+    expect(files.filter((file) => /^[A-Z]/.test(file))).toHaveLength(26)
     expect(files.filter((file) => file.startsWith("preview-"))).toHaveLength(8)
   })
   for (const file of files) {

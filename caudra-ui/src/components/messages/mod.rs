@@ -1369,7 +1369,12 @@ impl MessagesPanel {
         let msg = &self.messages[msg_index];
         matches!(
             msg.tool_output.as_deref(),
-            Some(ToolOutput::Mcp(_) | ToolOutput::Image { .. } | ToolOutput::SavedImage { .. })
+            Some(
+                ToolOutput::Mcp(_)
+                    | ToolOutput::Image { .. }
+                    | ToolOutput::SavedImage { .. }
+                    | ToolOutput::HtmlRender { .. }
+            )
         ) || msg
             .role
             .tool_name()

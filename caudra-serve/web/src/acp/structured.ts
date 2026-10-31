@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { documentSchema, htmlRenderSchema, storedMediaSchema } from "../media/schema"
 
 export const STRUCTURED_OUTPUT_CAPABILITY = { "caudra/structuredOutput": 1 } as const
 export const STRUCTURED_OUTPUT_INLINE_BYTES = 256 * 1024
@@ -154,7 +155,8 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Batch: z.strictObject({ entries: z.array(batchEntrySchema), text: z.string() }) }),
   z.strictObject({ Instructions: z.strictObject({ blocks: instructions }) }),
   z.strictObject({ Image: z.strictObject({ source: imageSource, text: z.string() }) }),
-  z.strictObject({ SavedImage: z.strictObject({ path: z.string(), text: z.string(), generated: z.strictObject({ model: z.string(), cost: json }).optional() }) }),
+  z.strictObject({ SavedImage: z.strictObject({ path: z.string(), text: z.string(), media: storedMediaSchema.optional(), generated: z.strictObject({ model: z.string(), cost: json }).optional() }) }),
+  z.strictObject({ HtmlRender: htmlRenderSchema }),
   z.strictObject({ WorkflowRun: workflowRun }), z.strictObject({ Tasks: z.array(taskCard) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])
@@ -171,6 +173,7 @@ export const toolPreviewSchema = z.strictObject({
   complete: z.boolean(),
 })
 export const structuredToolSchema = z.looseObject({
+  documents: z.array(documentSchema).optional(),
   output: z.union([toolOutputSchema, deferredOutputSchema]).optional(),
   preview: z.union([toolPreviewSchema, deferredOutputSchema]).optional(), card: cardHintsSchema.optional(),
   annotation: z.string().nullable().optional(), toolName: z.string().optional(), structuredOnly: z.boolean().optional(),

@@ -23,6 +23,7 @@ use caudra_providers::images::{
 };
 use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
 use caudra_storage::StateDir;
+use caudra_storage::media::MediaStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_workspace::{
     Mutation, MutationCondition, MutationKind, MutationRequest, OperationState, ResourceId,
@@ -360,7 +361,8 @@ impl ImageGenerateCall {
             }
             _ => {
                 let requested = self.out.clone();
-                smol::unblock(move || save(&requested, &png, provenance, &note))
+                let store = crate::media::store_for(ctx.tool_output_store.as_deref());
+                smol::unblock(move || save(&requested, &png, provenance, &note, store.as_ref()))
                     .await
                     .map(|output| (output, None))
                     .map_err(ToolError::from)
@@ -673,6 +675,7 @@ fn save(
     bytes: &[u8],
     provenance: ImageProvenance,
     note: &str,
+    store: Option<&MediaStore>,
 ) -> Result<ToolOutput, String> {
     if let Some(parent) = Path::new(requested).parent() {
         std::fs::create_dir_all(parent)
@@ -689,6 +692,14 @@ fn save(
         ));
     }
     Ok(ToolOutput::SavedImage {
+        media: store.and_then(|store| {
+            store
+                .put(bytes)
+                .inspect_err(
+                    |error| tracing::warn!(%error, "generated image media snapshot unavailable"),
+                )
+                .ok()
+        }),
         path: saved,
         text: message,
         generated: Some(provenance),
@@ -1093,7 +1104,7 @@ mod tests {
         let nested = dir.path().join("a/b/art.png");
         let requested = nested.to_string_lossy().into_owned();
 
-        let output = save(&requested, &png(2, 2), provenance(), NOTE).unwrap();
+        let output = save(&requested, &png(2, 2), provenance(), NOTE, None).unwrap();
 
         assert!(nested.exists());
         assert!(saved_image(&output).1.contains(SAVED), "{output:?}");
@@ -1104,7 +1115,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = dir.path().join("art.png").to_string_lossy().into_owned();
 
-        let output = save(&requested, &png(2, 2), provenance(), NOTE).unwrap();
+        let output = save(&requested, &png(2, 2), provenance(), NOTE, None).unwrap();
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, requested);
@@ -1117,7 +1128,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = write(&dir, "art.png", &png(1, 1));
 
-        let output = save(&requested, &png(2, 2), provenance(), NOTE).unwrap();
+        let output = save(&requested, &png(2, 2), provenance(), NOTE, None).unwrap();
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, dir.path().join("art-v2.png").to_string_lossy());
@@ -1130,6 +1141,23 @@ mod tests {
     fn schema_requires_a_prompt_and_an_output_path() {
         let schema = to_json_schema(&SCHEMA);
         assert_eq!(schema["required"], serde_json::json!(["prompt", "out"]));
+    }
+
+    #[test_case((); "saved_image_media_survives_file_changes")]
+    fn generated_image_has_a_media_snapshot(_: ()) {
+        let dir = tempfile::tempdir().unwrap();
+        let requested = dir.path().join("art.png").to_string_lossy().into_owned();
+        let store = MediaStore::new(&StateDir::from_path(dir.path().join("state")));
+        let bytes = png(2, 2);
+        let output = save(&requested, &bytes, provenance(), NOTE, Some(&store)).unwrap();
+        let ToolOutput::SavedImage {
+            media: Some(media), ..
+        } = output
+        else {
+            panic!("missing generated image snapshot")
+        };
+        std::fs::write(&requested, png(1, 1)).unwrap();
+        assert_eq!(std::fs::read(store.path(&media.sha256)).unwrap(), bytes);
     }
 
     #[test_case(serde_json::json!({"out": "a.png"}), MSG_MISSING ; "missing_prompt")]

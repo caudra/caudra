@@ -161,7 +161,7 @@ fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
 
 /// A prompt as a replay of the stored conversation shows it: its text, then
 /// its images, under the id it is stored with.
-pub(crate) fn prompt_echo(input: &AgentInput) -> Vec<SessionUpdate> {
+pub(crate) fn prompt_echo(input: &AgentInput, store: &MediaStore) -> Vec<SessionUpdate> {
     let id = input
         .message_id
         .unwrap_or_else(CaudraId::generate)
@@ -170,15 +170,25 @@ pub(crate) fn prompt_echo(input: &AgentInput) -> Vec<SessionUpdate> {
     let text = (!message.is_empty()).then(|| ContentBlock::Text(TextContent::new(message)));
     let images = input.images.iter().filter_map(|image| {
         let data = image.data()?;
-        Some(ContentBlock::Image(ImageContent::new(
-            data.to_string(),
-            mime_type(&image.media_type),
-        )))
+        let mut source = image.clone();
+        let _ = source.store_in(store);
+        Some(image_content(&source, data))
     });
     text.into_iter()
         .chain(images)
         .map(|block| SessionUpdate::UserMessageChunk(chunk(block, &id)))
         .collect()
+}
+
+fn image_content(source: &ImageSource, data: &str) -> ContentBlock {
+    let mut content = ImageContent::new(data.to_owned(), mime_type(&source.media_type));
+    if let Some(media) = source.stored() {
+        content.meta = Some(Meta::from_iter([(
+            META_NAMESPACE.into(),
+            json!({"media": media}),
+        )]));
+    }
+    ContentBlock::Image(content)
 }
 
 /// The text of a user's prompt, as a replay shows it, under the id it is
@@ -727,10 +737,7 @@ impl<'a> Replay<'a> {
                 }
                 MsgBlock::Image { source } => {
                     let block = match self.image_data(source) {
-                        Some(data) => ContentBlock::Image(ImageContent::new(
-                            data.to_string(),
-                            mime_type(&source.media_type),
-                        )),
+                        Some(data) => image_content(source, &data),
                         None => ContentBlock::Text(TextContent::new(source.unavailable_note())),
                     };
                     self.updates
