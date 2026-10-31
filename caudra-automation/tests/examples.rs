@@ -460,9 +460,9 @@ impl Automation {
             Discard,
         );
         assert!(
-            outcome.operations * POLL_HEADROOM <= DEFAULT_POLLS,
+            outcome.polls * POLL_HEADROOM <= DEFAULT_POLLS,
             "{COMPUTE_EXCEEDED}: {} polls",
-            outcome.operations
+            outcome.polls
         );
         outcome
     }
@@ -961,7 +961,7 @@ fn every_example_fits_its_compute_budget() {
             let polls = report
                 .smoke
                 .iter()
-                .map(|smoke| smoke.run.outcome.operations)
+                .map(|smoke| smoke.run.outcome.polls)
                 .max()
                 .unwrap_or_default();
             (*name, polls)

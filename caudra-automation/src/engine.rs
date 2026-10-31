@@ -153,7 +153,7 @@ pub const NO_CONSUMED_MESSAGE: &str =
     "reply() and release() need a consumed message: a message_received trigger with consume: true";
 pub const NO_REPLY_TARGET: &str = "the consumed message came from a script, which takes no reply";
 pub const NO_REPLY_CAPABILITY: &str = "reply() needs messaging.reply: true in the header";
-pub const OPERATIONS_EXCEEDED: &str = "the firing used up its compute budget";
+pub const POLLS_EXCEEDED: &str = "the firing used up its compute budget";
 pub const WALL_TIME_EXCEEDED: &str = "the firing ran past its wall-time limit";
 pub const ACTIONS_EXCEEDED: &str = "the firing exceeded its limit of actions";
 pub const LOGS_EXCEEDED: &str = "the firing exceeded its limit of log lines";
@@ -204,7 +204,7 @@ pub struct FiringOutcome {
     /// Present only when the firing committed and changed the state.
     pub state: Option<StateChange>,
     /// QuickJS interrupt polls the firing used.
-    pub operations: u64,
+    pub polls: u64,
     /// Whether `admit` charged the firing as acting.
     pub charged: bool,
     /// Requests the host performed, logs aside.
@@ -765,7 +765,7 @@ fn ended(end: FiringEnd) -> FiringOutcome {
     FiringOutcome {
         end,
         state: None,
-        operations: 0,
+        polls: 0,
         charged: false,
         actions: 0,
         logs: 0,
@@ -855,7 +855,7 @@ impl Driver<'_> {
                 Some(Halt::Stop(error)) => (FiringEnd::Stopped(error), None),
                 None => (internal(reason), None),
             },
-            State::Terminated(Termination::PollBudget) => stopped(OPERATIONS_EXCEEDED.to_owned()),
+            State::Terminated(Termination::PollBudget) => stopped(POLLS_EXCEEDED.to_owned()),
             State::Terminated(Termination::WallTime) => stopped(WALL_TIME_EXCEEDED.to_owned()),
             State::Terminated(Termination::MemoryCap) => stopped(format!(
                 "the firing needed more than {} MiB of memory",
@@ -916,7 +916,7 @@ impl Driver<'_> {
         FiringOutcome {
             end,
             state,
-            operations: polls,
+            polls,
             charged: self.charged,
             actions: shared.actions,
             logs: shared.logs,

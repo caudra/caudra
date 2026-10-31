@@ -319,7 +319,7 @@ pub struct FiringSummary {
     /// How often a limit deferred it.
     pub attempts: u64,
     /// QuickJS interrupt polls the firing used.
-    pub operations: u64,
+    pub polls: u64,
     pub state_outcome: Option<StateOutcome>,
     pub queued_at: i64,
     pub deferred_until: Option<i64>,
@@ -650,7 +650,7 @@ mod tests {
             }),
             repeats: 1,
             attempts: 0,
-            operations: 42,
+            polls: 42,
             state_outcome: Some(StateOutcome::Conflict),
             queued_at: NOW - 2,
             deferred_until: None,

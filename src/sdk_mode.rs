@@ -6363,7 +6363,7 @@ mod tests {
     const TRIGGER_INDEX: u32 = 1;
     const FIRING_REPEATS: u64 = 2;
     const FIRING_ATTEMPTS: u64 = 1;
-    const FIRING_OPERATIONS: u64 = 4;
+    const FIRING_POLLS: u64 = 4;
     const FIRING_ACTIONS: u64 = 1;
     const FIRED_AT_MS: i64 = 1_790_000_000_000;
     const STATE_REVISION: u64 = 3;
@@ -6658,7 +6658,7 @@ mod tests {
                 }),
                 repeats: FIRING_REPEATS,
                 attempts: FIRING_ATTEMPTS,
-                operations: FIRING_OPERATIONS,
+                polls: FIRING_POLLS,
                 state_outcome: Some(StateOutcome::Conflict),
                 queued_at: FIRED_AT_MS,
                 deferred_until: Some(FIRED_AT_MS),
@@ -6729,7 +6729,7 @@ mod tests {
             },
             "repeats": FIRING_REPEATS,
             "attempts": FIRING_ATTEMPTS,
-            "operations": FIRING_OPERATIONS,
+            "polls": FIRING_POLLS,
             "state_outcome": "conflict",
             "queued_at": FIRED_AT_MS,
             "deferred_until": FIRED_AT_MS,

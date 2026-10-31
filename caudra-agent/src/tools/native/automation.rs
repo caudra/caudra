@@ -672,7 +672,7 @@ fn render_firing(detail: &FiringDetail) -> String {
     .map(|(label, at)| format!("{label}{}", time(at)))
     .collect();
     lines.push(timings.join(FIELD_SEPARATOR));
-    let mut effort = format!("{POLLS_LABEL}{}", firing.operations);
+    let mut effort = format!("{POLLS_LABEL}{}", firing.polls);
     if let Some(outcome) = firing.state_outcome {
         let _ = write!(effort, "{FIELD_SEPARATOR}{STATE_LABEL}{outcome}");
     }
@@ -1288,7 +1288,7 @@ mod tests {
             error: None,
             repeats: 1,
             attempts: 0,
-            operations: 0,
+            polls: 0,
             state_outcome: None,
             queued_at: QUEUED_AT,
             deferred_until: None,

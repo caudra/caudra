@@ -194,7 +194,7 @@ impl DryRunJob {
             error: error.map(error_view),
             repeats: 1,
             attempts: 0,
-            operations: report.outcome.operations,
+            polls: report.outcome.polls,
             state_outcome: None,
             queued_at: at,
             deferred_until: None,

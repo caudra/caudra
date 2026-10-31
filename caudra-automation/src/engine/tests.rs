@@ -986,7 +986,7 @@ fn reply_needs_the_reply_capability() {
 #[test_case(FiringLimits { max_logs: 1, ..FiringLimits::default() }, r#"await log("one"); await log("two");"# => (LOGS_EXCEEDED.to_owned(), 1); "log_lines")]
 #[test_case(FiringLimits { max_deliveries: 1, ..FiringLimits::default() }, r#"await message("one"); await set_goal("two");"# => (DELIVERIES_EXCEEDED.to_owned(), 1); "deliveries")]
 #[test_case(FiringLimits { wall_time: SHORT_WALL_TIME, polls: u64::MAX, ..FiringLimits::default() }, "while (true) {}" => (WALL_TIME_EXCEEDED.to_owned(), 0); "wall_time")]
-#[test_case(FiringLimits { polls: SMALL_POLLS, ..FiringLimits::default() }, "while (true) {}" => (OPERATIONS_EXCEEDED.to_owned(), 0); "compute")]
+#[test_case(FiringLimits { polls: SMALL_POLLS, ..FiringLimits::default() }, "while (true) {}" => (POLLS_EXCEEDED.to_owned(), 0); "compute")]
 fn per_firing_limits_stop_the_firing(limits: FiringLimits, body: &str) -> (String, usize) {
     let probe = probe();
     let body = format!("try {{ {body} }} catch {{ state.caught = true; }}");

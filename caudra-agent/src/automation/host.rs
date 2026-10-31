@@ -169,7 +169,7 @@ fn stopped_internally(message: String) -> FiringOutcome {
             column: None,
         }),
         state: None,
-        operations: 0,
+        polls: 0,
         charged: false,
         actions: 0,
         logs: 0,

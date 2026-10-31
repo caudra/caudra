@@ -1037,7 +1037,7 @@ mod tests {
             }),
             repeats: 1,
             attempts: 0,
-            operations: 0,
+            polls: 0,
             state_outcome: None,
             queued_at: NOW,
             deferred_until: None,

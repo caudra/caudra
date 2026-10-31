@@ -970,7 +970,7 @@ fn firing_summary(summary: AutomationFiringSummary) -> FiringSummary {
         error: summary.error.map(error_view),
         repeats: summary.repeats,
         attempts: summary.attempts,
-        operations: summary.operations,
+        polls: summary.polls,
         state_outcome: summary.state_outcome.map(StateOutcome::from_row),
         queued_at: millis(summary.queued_ms),
         deferred_until: summary.deferred_until_ms.map(millis),
@@ -1116,7 +1116,7 @@ mod tests {
     const ERROR_SHOWS_ITS_LINE: &str =
         "a failed firing's trace must quote the line its error points at";
     const SOURCE_COLUMN: u32 = 5;
-    const OPERATIONS: u64 = 2;
+    const POLLS: u64 = 2;
     const LIMIT: usize = 10;
     const TURN_COST: f64 = 0.25;
     const ACTED_AT: i64 = 1_700_000_000_000;
@@ -1210,7 +1210,7 @@ mod tests {
             status: status.to_row(),
             reason: None,
             error: None,
-            operations: OPERATIONS,
+            polls: POLLS,
             state_patch: None,
             commit: None,
             done_action: None,
@@ -1563,8 +1563,8 @@ mod tests {
                 "{TRACE_READS_BACK}"
             );
             assert_eq!(
-                (detail.firing.operations, detail.firing.first_action),
-                (OPERATIONS, Some(ActionKind::Message))
+                (detail.firing.polls, detail.firing.first_action),
+                (POLLS, Some(ActionKind::Message))
             );
             assert_eq!((&detail.event, detail.event_cut), (&event(), false));
             let row = &detail.actions[0];
