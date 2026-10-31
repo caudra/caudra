@@ -10,9 +10,11 @@ import {
   XIcon
 } from "lucide-react"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { usePanel } from "@/router"
 import { ADDING, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
+import { fallbackText } from "./dom-messages"
 import { installing, selectedProject } from "./model"
 import { Favicon } from "./favicon"
 import type { Flavor, InstallProgress, ListeningPort, Tab } from "./schema"
@@ -244,6 +246,16 @@ function ProjectBrowser({
             </button>
           </form>
           <div className="browser-toolbar">
+            <Tabs
+              value={browser.kind}
+              onValueChange={(value) => browser.chooseView(value === "dom" ? "dom" : "screencast")}
+              className="browser-view-choice"
+            >
+              <TabsList aria-label="Browser view">
+                <TabsTrigger value="screencast">Screencast</TabsTrigger>
+                <TabsTrigger value="dom">DOM (experimental)</TabsTrigger>
+              </TabsList>
+            </Tabs>
             <button
               className="browser-button"
               disabled={portsLoading}
@@ -277,6 +289,12 @@ function ProjectBrowser({
                   : "Paused"}
             </span>
           </div>
+          {browser.fallback && (
+            <p className="browser-dom-notice" role="status">
+              {fallbackText[browser.fallback]} The tab shows the screencast until you choose DOM
+              (experimental) again.
+            </p>
+          )}
           {current && (
             <div className="browser-ownership" data-owner={current.owner}>
               <span>
@@ -302,7 +320,7 @@ function ProjectBrowser({
           )}
           {current && live ? (
             <BrowserView
-              key={`${current.id}:${browser.connection}`}
+              key={`${current.id}:${browser.connection}:${browser.kind}`}
               kind={browser.kind}
               subscribe={browser.subscribe}
               send={send}
@@ -310,6 +328,7 @@ function ProjectBrowser({
               enabled={!controlled}
               cursor={browser.cursor?.tab === current.id ? browser.cursor : null}
               selection={browser.selection}
+              dom={browser.dom}
             />
           ) : (
             <div className="browser-empty">

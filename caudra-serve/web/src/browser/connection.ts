@@ -70,6 +70,9 @@ export function connectViewer(
       frame: (frame) => {
         if (!stopped && current === generation) events.frame(frame)
       },
+      region: (region) => {
+        if (!stopped && current === generation) events.region?.(region)
+      },
       closed
     }).then(
       (socket) => {

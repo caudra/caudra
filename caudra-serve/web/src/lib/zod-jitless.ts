@@ -1,6 +1,5 @@
 import { config } from "zod"
 
-/** The ACP SDK validates frames with zod, which probes for `eval` once and
- * compiles its parsers when it may. The page's CSP forbids `eval`, so the
- * probe only logs a violation: interpret instead. Import this before the SDK. */
+/** Vite keeps this in Zod's chunk so imported schemas see it before constructing parsers.
+ * Zod's caught eval probe still emits a CSP violation without this setting. */
 config({ jitless: true })

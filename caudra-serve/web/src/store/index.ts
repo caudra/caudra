@@ -3,6 +3,7 @@ import { useStore } from "zustand"
 import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
+import { createBrowserSlice, type BrowserState } from "@/store/browser"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
@@ -12,6 +13,7 @@ import { createStatusSlice, type StatusState } from "@/store/status"
 import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/store/terminals"
 
 export * from "@/store/chat"
+export * from "@/store/browser"
 export * from "@/store/composer"
 export * from "@/store/devices"
 export * from "@/store/projects"
@@ -25,6 +27,7 @@ export * from "@/store/terminals"
  * under, what each session does, the terminals beside the chat, and the
  * browsers signed in. */
 export type AppState = ShellState &
+  BrowserState &
   ComposerState &
   ChatState &
   SessionsState &
@@ -38,6 +41,7 @@ export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocke
 export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
+    ...createBrowserSlice(deps.storage)(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),
     ...createSessionsSlice(deps.fetch, deps.storage)(...slice),

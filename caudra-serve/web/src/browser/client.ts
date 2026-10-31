@@ -1,9 +1,10 @@
 import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
-  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, devtoolsTicketReplySchema, frameHeaderSchema,
-  installProgressSchema, portSchema, serverMessageSchema, statusSchema, ticketReplySchema,
-  type ClientMessage, type Flavor, type FrameHeader, type ServerMessage, type ViewerKind,
+  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, devtoolsTicketReplySchema, domFrameTicketReplySchema,
+  frameHeaderSchema, installProgressSchema, portSchema, regionHeaderSchema, serverMessageSchema,
+  statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
+  type RegionHeader, type ServerMessage, type ViewerKind,
 } from "./schema"
 
 export const VIEWER_PROTOCOL = "caudra.browser"
@@ -14,10 +15,12 @@ const BAD_MESSAGE = "The server sent an invalid browser message"
 const NEWER_SERVER = "The server speaks a newer browser protocol; reload the page"
 
 export type Frame = { header: FrameHeader; jpeg: Uint8Array }
+export type Region = { header: RegionHeader; jpeg: Uint8Array }
 
 export type ViewerEvents = {
   message: (message: ServerMessage) => void
   frame: (frame: Frame) => void
+  region?: (region: Region) => void
   closed: (code: number, reason: string) => void
 }
 
@@ -28,12 +31,20 @@ export type Viewer = {
 
 /** A binary viewer frame: a big-endian header length, the JSON header, then the JPEG. */
 export function decodeFrame(bytes: Uint8Array): Frame | null {
+  return decodeImage(bytes, frameHeaderSchema)
+}
+
+export function decodeRegion(bytes: Uint8Array): Region | null {
+  return decodeImage(bytes, regionHeaderSchema)
+}
+
+function decodeImage<T>(bytes: Uint8Array, schema: { parse: (value: unknown) => T }): { header: T; jpeg: Uint8Array } | null {
   if (bytes.length < HEADER_LENGTH_BYTES) return null
   const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
   const end = HEADER_LENGTH_BYTES + length
   if (end > bytes.length) return null
   try {
-    const header = frameHeaderSchema.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(HEADER_LENGTH_BYTES, end))))
+    const header = schema.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(HEADER_LENGTH_BYTES, end))))
     return { header, jpeg: bytes.subarray(end) }
   } catch {
     return null
@@ -70,6 +81,9 @@ export function browserClient(project: string, send: Send, location: Pick<Locati
       const reply = devtoolsTicketReplySchema.parse(await (await post(`${prefix}devtools-ticket`, { tab })).json())
       return `${reply.frontend}?${socketScheme(location)}=${location.host}${reply.socket}`
     },
+    async domFrame(capability: string) {
+      return domFrameTicketReplySchema.parse(await (await post(`${prefix}dom/frame-ticket`, { capability })).json()).url
+    },
     async connect(kind: ViewerKind, events: ViewerEvents): Promise<Viewer> {
       const { ticket } = ticketReplySchema.parse(await (await post(`${prefix}ticket`, { kind })).json())
       const url = `${socketScheme(location)}://${location.host}${prefix}viewer/${kind}`
@@ -77,6 +91,12 @@ export function browserClient(project: string, send: Send, location: Pick<Locati
       socket.binaryType = "arraybuffer"
       socket.addEventListener("message", event => {
         if (event.data instanceof ArrayBuffer) {
+          if (kind === "dom") {
+            const region = decodeRegion(new Uint8Array(event.data))
+            if (region) events.region?.(region)
+            else socket.close(INVALID_FRAME, BAD_MESSAGE)
+            return
+          }
           const frame = decodeFrame(new Uint8Array(event.data))
           if (frame) events.frame(frame)
           else socket.close(INVALID_FRAME, BAD_MESSAGE)

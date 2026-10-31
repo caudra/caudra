@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { signedIn } from "@/lib/api"
+import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import { browserClient, type Frame, type Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
+import type { DomMessage } from "./dom-messages"
 import { installing, ownership, selectTab } from "./model"
 import type { BrowserStatus, ClientMessage, ServerMessage, Tab, ViewerKind } from "./schema"
 
@@ -10,13 +12,18 @@ type Download = Extract<ServerMessage, { type: "download" }>["download"]
 const STATUS_INTERVAL_MS = 1500
 const MAX_DOWNLOADS = 30
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
+const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
 export function useBrowser(project: string, requested: string | undefined) {
   const client = useMemo(() => browserClient(project, signedIn(fetch, localStorage)), [project])
   const [visible, setVisible] = useState(!document.hidden)
   const [status, setStatus] = useState<BrowserStatus | null>(null)
   const [connection, setConnection] = useState<ConnectionState>("connecting")
-  const [kind, setKind] = useState<ViewerKind>("screencast")
+  const preferredKind = useApp((state) => state.browserView)
+  const fallbacks = useApp((state) => state.browserFallbacks)
+  const chooseView = useApp((state) => state.chooseBrowserView)
+  const recordFallback = useApp((state) => state.fallbackBrowserView)
+  const [capability, setCapability] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [tabs, setTabs] = useState<Tab[]>([])
   const [selected, setSelected] = useState<string | null>(requested ?? null)
@@ -27,14 +34,35 @@ export function useBrowser(project: string, requested: string | undefined) {
   const [retry, setRetry] = useState(0)
   const viewer = useRef<Viewer | null>(null)
   const frameListener = useRef<((frame: Frame) => void) | null>(null)
+  const domListener = useRef<((message: DomMessage) => void) | null>(null)
   const waitingForNewTab = useRef<Set<string> | null>(null)
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
   const current = tabs.find((tab) => tab.id === selected) ?? null
+  const tabKey = selected ? tabKeyOf(project, selected) : null
+  const fallback = tabKey ? fallbacks[tabKey] : undefined
+  const kind: ViewerKind = fallback ? "screencast" : preferredKind
   const currentRef = useRef(current)
   currentRef.current = current
 
   const rawSend = useCallback((message: ClientMessage) => viewer.current?.send(message), [])
+  const failDom = useCallback(
+    (reason: BrowserFallback) => {
+      const id = currentRef.current?.id
+      if (id) recordFallback(tabKeyOf(project, id), reason)
+    },
+    [project, recordFallback]
+  )
+  const subscribeDom = useCallback(
+    (listener: (message: DomMessage) => void) => {
+      domListener.current = listener
+      rawSend({ type: "domSnapshot" })
+      return () => {
+        if (domListener.current === listener) domListener.current = null
+      }
+    },
+    [rawSend]
+  )
   const send = useCallback(
     (message: ClientMessage) => {
       const tab = currentRef.current
@@ -92,7 +120,8 @@ export function useBrowser(project: string, requested: string | undefined) {
   const available = !!status?.executable
   useEffect(() => {
     if (!available || !visible) return
-    const socket = connectViewer((events) => client.connect("screencast", events), {
+    setCapability(null)
+    const socket = connectViewer((events) => client.connect(kind, events), {
       state: (state, reason) => {
         setConnection(state)
         setError(reason ?? null)
@@ -101,10 +130,18 @@ export function useBrowser(project: string, requested: string | undefined) {
         if (frameListener.current) frameListener.current(frame)
         else socket.send({ type: "ack", seq: frame.header.seq })
       },
+      region: (region) => domListener.current?.({ type: "region", region }),
       message: (message) => {
         switch (message.type) {
-          case "hello":
-            setKind(message.kind)
+          case "domSession":
+            setCapability(message.capability)
+            break
+          case "domBatch":
+          case "domInputResult":
+            domListener.current?.(message)
+            break
+          case "domFallback":
+            failDom(message.reason)
             break
           case "tabs": {
             const created =
@@ -158,7 +195,7 @@ export function useBrowser(project: string, requested: string | undefined) {
       viewer.current = null
       waitingForNewTab.current = null
     }
-  }, [client, available, visible, retry])
+  }, [client, available, visible, retry, kind, failDom])
   useEffect(() => {
     if (connection === "live" && selected) rawSend({ type: "attach", id: selected })
     setPicker(null)
@@ -171,6 +208,9 @@ export function useBrowser(project: string, requested: string | undefined) {
     status,
     connection,
     kind,
+    chooseView: (next: ViewerKind) => chooseView(next, tabKey),
+    fallback,
+    dom: { capability, frameTicket: client.domFrame, subscribe: subscribeDom, fallback: failDom },
     error,
     tabs,
     current,

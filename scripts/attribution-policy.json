@@ -18,6 +18,60 @@
     "THIRD_PARTY_LICENSES/additional/provenance.json"
   ],
   "packages": {
+    "@rrweb/replay@2.2.0": {
+      "reason": "The npm package omits LICENSE. Its published gitHead is e051ddbf36cc9abdecd33933511967ea055fe3a4 and declares MIT. Rrweb.txt is byte-identical to that revision's root LICENSE, including its contributor copyright notice.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Rrweb.txt",
+          "sha256": "e49e62397b603438476e0d6b5ca3b6e6d4f23a80594e596aff29ac04fa3e1b1c"
+        }
+      ]
+    },
+    "@rrweb/types@2.2.0": {
+      "reason": "The npm package omits LICENSE. Its published gitHead is e051ddbf36cc9abdecd33933511967ea055fe3a4 and declares MIT. Preserve the exact revision's root license and contributor notice.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Rrweb.txt",
+          "sha256": "e49e62397b603438476e0d6b5ca3b6e6d4f23a80594e596aff29ac04fa3e1b1c"
+        }
+      ]
+    },
+    "@rrweb/utils@2.2.0": {
+      "reason": "The npm package omits LICENSE. Its published gitHead is e051ddbf36cc9abdecd33933511967ea055fe3a4 and declares MIT. Preserve the exact revision's root license and contributor notice.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Rrweb.txt",
+          "sha256": "e49e62397b603438476e0d6b5ca3b6e6d4f23a80594e596aff29ac04fa3e1b1c"
+        }
+      ]
+    },
+    "rrdom@2.2.0": {
+      "reason": "The npm package omits LICENSE. Its published gitHead is e051ddbf36cc9abdecd33933511967ea055fe3a4 and declares MIT. Preserve the exact revision's root license and contributor notice.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Rrweb.txt",
+          "sha256": "e49e62397b603438476e0d6b5ca3b6e6d4f23a80594e596aff29ac04fa3e1b1c"
+        }
+      ]
+    },
+    "rrweb@2.2.0": {
+      "reason": "The npm package omits LICENSE. Its published gitHead is e051ddbf36cc9abdecd33933511967ea055fe3a4 and declares MIT. Preserve the exact revision's root license and contributor notice.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Rrweb.txt",
+          "sha256": "e49e62397b603438476e0d6b5ca3b6e6d4f23a80594e596aff29ac04fa3e1b1c"
+        }
+      ]
+    },
+    "rrweb-snapshot@2.2.0": {
+      "reason": "The npm package omits LICENSE. Its published gitHead is e051ddbf36cc9abdecd33933511967ea055fe3a4 and declares MIT. Preserve the exact revision's root license and contributor notice.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/Rrweb.txt",
+          "sha256": "e49e62397b603438476e0d6b5ca3b6e6d4f23a80594e596aff29ac04fa3e1b1c"
+        }
+      ]
+    },
     "clipboard-win@5.4.3": {
       "reason": "The published include list omits LICENSE. Preserve the complete BSL-1.0 text verbatim from the crate's exact reported upstream revision; do not infer copyright ownership from author metadata.",
       "provenance": {
