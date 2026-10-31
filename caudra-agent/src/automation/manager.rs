@@ -17,7 +17,8 @@ use std::time::Duration;
 use caudra_automation::args;
 use caudra_automation::catalog::{CatalogEntry, InvalidEntry, Trust};
 use caudra_automation::engine::{
-    DEFAULT_WALL_TIME, ErrorKind, FiringEnd, FiringOutcome, HOST_FUNCTIONS, StopKind,
+    DEFAULT_WALL_TIME, ErrorKind, FiringEnd, FiringOutcome, Program, StopKind,
+    called_host_functions, warm,
 };
 use caudra_automation::event::{
     ArmedReason, Event, EventDetail, IdleDetail, InputKind, MessageDetail, SessionView,
@@ -28,7 +29,7 @@ use caudra_automation::host::{
 };
 use caudra_automation::limits::{ActingMarks, LimitRefusal};
 use caudra_automation::matcher::{TopicMatcher, first_match};
-use caudra_automation::meta::{ArmMode, Trigger, TriggerKind, references};
+use caudra_automation::meta::{ArmMode, Trigger, TriggerKind};
 use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, DropTarget, ProfileArming,
     SessionSignal,
@@ -189,7 +190,7 @@ type Schedules = BTreeMap<usize, ScheduleMark>;
 
 struct Armed {
     entry: Arc<CatalogEntry>,
-    source: Arc<str>,
+    program: Arc<Program>,
     args: Arc<Map<String, Value>>,
     origin: ArmOrigin,
     limiter: ActingMarks,
@@ -314,6 +315,8 @@ struct Manager {
     catalog: Catalog,
     /// The host functions each script version calls, by digest.
     functions: HashMap<String, Vec<String>>,
+    /// Each armed script version type-checked, by digest.
+    programs: HashMap<String, Arc<Program>>,
     facts: SessionView,
     armed: BTreeMap<String, Armed>,
     /// The args of every binding of the session, armed or not.
@@ -463,6 +466,7 @@ impl Manager {
             frontend: deps.frontend,
             catalog: Catalog::default(),
             functions: HashMap::new(),
+            programs: HashMap::new(),
             facts: deps.facts,
             armed: BTreeMap::new(),
             args: HashMap::new(),
@@ -1066,6 +1070,7 @@ impl Manager {
             });
         }
         let (given, resolved_args) = self.args_for(name, args, &entry)?;
+        let program = self.program(name, &entry.digest, &source).await?;
         let store = self.shared.store.clone();
         let binding = BindingView {
             name: name.to_owned(),
@@ -1139,7 +1144,7 @@ impl Manager {
             name.to_owned(),
             Armed {
                 entry,
-                source: Arc::from(source),
+                program,
                 args: Arc::new(resolved_args),
                 origin,
                 limiter,
@@ -1163,6 +1168,30 @@ impl Manager {
         reminder.armed();
         reminder.note(format!("{} armed {cause}.", quoted(name)));
         Ok(())
+    }
+
+    /// The type-checked program of the script `name` whose source has `digest`, checked once per
+    /// version. A type error refuses the arming.
+    async fn program(
+        &mut self,
+        name: &str,
+        digest: &str,
+        source: &str,
+    ) -> Result<Arc<Program>, AutomationError> {
+        if let Some(program) = self.programs.get(digest) {
+            return Ok(Arc::clone(program));
+        }
+        warm();
+        let program = Program::check(source)
+            .await
+            .map(Arc::new)
+            .map_err(|error| AutomationError::Invalid {
+                name: name.to_owned(),
+                reason: error.to_string(),
+            })?;
+        self.programs
+            .insert(digest.to_owned(), Arc::clone(&program));
+        Ok(program)
     }
 
     /// `args`, or else the binding's, or else none, checked against the script's header: as
@@ -1368,8 +1397,9 @@ impl Manager {
             }
             Err(error) => return Err(catalog_error(error)),
         };
+        warm();
         let now = self.shared.clock.now_ms();
-        let (ok, report) = match smol::unblock(move || validate(&source, now)).await {
+        let (ok, report) = match validate(&source, now).await {
             Ok(report) => (true, validation_report(&report)),
             Err(error) => (false, error.to_string()),
         };
@@ -1423,6 +1453,7 @@ impl Manager {
             &event.detail,
         )?;
         let (_, args) = self.args_for(&name, None, &entry)?;
+        let program = self.program(&name, &entry.digest, &source).await?;
         let record = store.load_binding(name.clone()).await?;
         let admission = self
             .armed
@@ -1437,11 +1468,11 @@ impl Manager {
             |record| (record.state.value, record.state.revision),
         );
         Ok(DryRunJob {
-            journal: store.load_journal(fire_id).await?,
+            recorded: store.load_recorded(fire_id).await?,
             replayed,
             event,
             entry,
-            source,
+            program,
             trigger_index,
             args,
             state,
@@ -2068,8 +2099,8 @@ impl Manager {
         let Some(armed) = self.armed.get(&name) else {
             return;
         };
-        let (source, entry, args) = (
-            Arc::clone(&armed.source),
+        let (program, entry, args) = (
+            Arc::clone(&armed.program),
             Arc::clone(&armed.entry),
             Arc::clone(&armed.args),
         );
@@ -2098,11 +2129,13 @@ impl Manager {
             hold: self.hold.clone(),
         };
         let job = FiringJob {
-            source,
+            program,
             entry: Arc::clone(&entry),
             event: queued.event.clone(),
             state,
             args,
+            state_dir: self.state_dir.clone(),
+            session_id: self.shared.session_id,
         };
         let started = self.shared.clock.monotonic();
         if let Err(error) = spawn_firing(job, host) {
@@ -3432,13 +3465,9 @@ pub(crate) fn spelled(value: impl Serialize) -> String {
 }
 
 fn host_functions(source: &str) -> Vec<String> {
-    let Ok(references) = references(source) else {
-        return Vec::new();
-    };
-    HOST_FUNCTIONS
-        .iter()
-        .filter(|function| references.calls.contains(**function))
-        .map(|function| (*function).to_owned())
+    called_host_functions(source)
+        .into_iter()
+        .map(str::to_owned)
         .collect()
 }
 
@@ -3611,7 +3640,7 @@ mod tests {
     /// Where a project keeps its `automations`.
     const CAUDRA_DIR: &str = ".caudra";
     const AUTOMATIONS_DIR: &str = "automations";
-    const SCRIPT_EXTENSION: &str = "rhai";
+    const SCRIPT_EXTENSION: &str = "ts";
     const DESCRIPTION: &str = "Exercises the runtime";
     const SESSION_LABEL: &str = "session-1";
     const TITLE: &str = "Ship the release";
@@ -3660,20 +3689,21 @@ mod tests {
     const CLOCKED: &str = "clocked";
     const BRIEFED: &str = "briefed";
     const ROUTINE: &str = "routine";
-    const REVIEWED_BODY: &str = "state.reason = event.reason;";
+    const REVIEWED_BODY: &str = r#"const fired: { trigger: string; reason?: unknown } = event;
+state.reason = fired.reason ?? fired.trigger;"#;
 
-    const ARMED: &str = r#"#{ kind: "armed" }"#;
-    const IDLE: &str = r#"#{ kind: "idle" }"#;
-    const IDLE_AFTER: &str = r#"#{ kind: "idle", after: "2m" }"#;
+    const ARMED: &str = r#"{ kind: "armed" }"#;
+    const IDLE: &str = r#"{ kind: "idle" }"#;
+    const IDLE_AFTER: &str = r#"{ kind: "idle", after: "2m" }"#;
     const IDLE_DELAY: Duration = Duration::from_secs(2 * 60);
-    const GOAL_FINISHED: &str = r#"#{ kind: "goal_finished" }"#;
+    const GOAL_FINISHED: &str = r#"{ kind: "goal_finished" }"#;
     const NEEDS_PERMISSION: &str =
-        r#"#{ kind: "needs_input", inputs: ["permission"], after: "1m" }"#;
+        r#"{ kind: "needs_input", inputs: ["permission"], after: "1m" }"#;
     const INPUT_DELAY: Duration = Duration::from_secs(60);
-    const EVERY_HOUR: &str = r#"#{ kind: "schedule", every: "1h" }"#;
+    const EVERY_HOUR: &str = r#"{ kind: "schedule", every: "1h" }"#;
     const SCHEDULE_PERIOD: Duration = Duration::from_secs(60 * 60);
     const IN_UTC: &str = r#"timezone: "UTC""#;
-    const COOLDOWN: &str = r#"limits: #{ cooldown: "10m" }"#;
+    const COOLDOWN: &str = r#"limits: { cooldown: "10m" }"#;
     const COOLDOWN_DELAY: Duration = Duration::from_secs(10 * 60);
     const EXPIRES: &str = "1h";
     const EXPIRY: Duration = Duration::from_secs(60 * 60);
@@ -3689,25 +3719,26 @@ mod tests {
     const LATER: Duration = Duration::from_secs(10 * 60);
     const ALWAYS: &str = r#"arm: "always""#;
     /// Declares the string arg [`TOPIC_ARG`], with the default `arm: "always"` requires.
-    const TOPIC_ARGS: &str = r#"args: #{ topic: #{ type: "string", default_value: "unset" } }"#;
+    const TOPIC_ARGS: &str = r#"args: { topic: { type: "string", default_value: "unset" } }"#;
     const TOPIC_ARG: &str = "topic";
     const SEED: &str = "seeded by the profile";
     const EDITED: &str = "edited by the user";
     const GIVEN: &str = "given on the command line";
 
-    const HOLD_BODY: &str = r#"log("hold");"#;
-    const NOTIFY_BODY: &str = r#"notify("ping");"#;
+    const HOLD_BODY: &str = r#"await log("hold");"#;
+    const NOTIFY_BODY: &str = r#"await notify("ping");"#;
     const NOW_BODY: &str = "now();";
     /// Appends the tool of each `needs_input` event to `state.seen`.
     const TOOL_BODY: &str = r#"let seen = state.seen ?? [];
 seen.push(event.tool);
 state.seen = seen;"#;
-    const STEP_BODY: &str = r#"message("step " + event.trigger);"#;
+    const STEP_BODY: &str = r#"await message("step " + event.trigger);"#;
     const HOLD_AT_LAUNCH: &str =
-        r#"if event.trigger == "armed" && event.reason == "launch" { log("hold"); }"#;
+        r#"if (event.trigger === "armed" && event.reason === "launch") { await log("hold"); }"#;
     /// Appends the armed reason, or the trigger of any other event, to `state.seen`.
     const RECORD_BODY: &str = r#"let seen = state.seen ?? [];
-let entry = if event.trigger == "armed" { event.reason } else { event.trigger };
+const trigger: string = event.trigger;
+const entry = trigger === "armed" && "reason" in event ? event.reason : trigger;
 seen.push(entry);
 state.seen = seen;"#;
 
@@ -3790,7 +3821,7 @@ state.seen = seen;"#;
     const LOOPBACK_ORIGIN: &str = "http://127.0.0.1:8080";
     const LOOPBACK_URL: &str = "http://127.0.0.1:8080/health";
     /// A script's `query`, and the URL it encodes into.
-    const QUERY: &str = r#"#{ q: "a b&c", page: "2" }"#;
+    const QUERY: &str = r#"{ q: "a b&c", page: "2" }"#;
     const ENCODED_URL: &str = "https://api.example.com/v1/items?page=2&q=a+b%26c";
     const NOTE_HEADER: &str = "X-Note";
     const NOTE: &str = "plain";
@@ -3801,13 +3832,13 @@ state.seen = seen;"#;
     const CONTENT_TYPE: &str = "Content-Type";
     const USER_AGENT: &str = "User-Agent";
     const JSON_TYPE: &str = "application/json";
-    const JSON_PAYLOAD: &str = "json: #{ ok: true }";
+    const JSON_PAYLOAD: &str = "json: { ok: true }";
     const JSON_SENT: &str = r#"{"ok":true}"#;
     const TEXT_PAYLOAD: &str = r#"body: "ping""#;
     const TEXT_SENT: &str = "ping";
     /// Doubles `big` to 256 KiB of a control character, which JSON escapes to six bytes: a body
     /// past the limit from text within the script's own 1 MiB limit on the text one value holds.
-    const BIG_TEXT: &str = r#"let big = "\x01"; for i in 0..18 { big += big; }"#;
+    const BIG_TEXT: &str = r#"let big = "\x01"; for (let i = 0; i < 18; i++) { big += big; }"#;
     const BIG_PAYLOAD: &str = "json: big";
     const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
     const HTTP_TIMEOUT_TEXT: &str = "5s";
@@ -3863,17 +3894,17 @@ state.seen = seen;"#;
     const TAKER: &str = "taker";
     const RIVAL: &str = "understudy";
     const ONLOOKER: &str = "onlooker";
-    const CONSUMING: &str = r#"#{ kind: "message_received", consume: true }"#;
-    const OBSERVING: &str = r#"#{ kind: "message_received" }"#;
-    const ANY_ADMISSION: &str = r#"#{ kind: "message_received", admissions: ["held", "queued"] }"#;
+    const CONSUMING: &str = r#"{ kind: "message_received", consume: true }"#;
+    const OBSERVING: &str = r#"{ kind: "message_received" }"#;
+    const ANY_ADMISSION: &str = r#"{ kind: "message_received", admissions: ["held", "queued"] }"#;
     const TOPICS_ONLY: &str =
-        r#"#{ kind: "message_received", audiences: ["topic"], consume: true }"#;
+        r#"{ kind: "message_received", audiences: ["topic"], consume: true }"#;
     const FROM_SCRIPTS: &str =
-        r#"#{ kind: "message_received", scripts: ["nightly-ci"], consume: true }"#;
+        r#"{ kind: "message_received", scripts: ["nightly-ci"], consume: true }"#;
     const MESSAGING: &str =
-        r#"messaging: #{ reply: true, send: ["@lead"], publish: ["swarm.status", "broadcast"] }"#;
+        r#"messaging: { reply: true, send: ["@lead"], publish: ["swarm.status", "broadcast"] }"#;
     const NO_BROADCAST: &str =
-        r#"messaging: #{ reply: true, send: ["@lead"], publish: ["swarm.status"] }"#;
+        r#"messaging: { reply: true, send: ["@lead"], publish: ["swarm.status"] }"#;
     const SCRIPT_LABEL: &str = "nightly-ci";
     const OTHER_LABEL: &str = "deploy";
     const LEAD: &str = "@lead";
@@ -3884,11 +3915,11 @@ state.seen = seen;"#;
     const PEER_REASON: &str = "the recipient's own reason";
     const SKIP_BODY: &str = r#"skip("nothing to answer");"#;
     const RELEASE_BODY: &str = r#"release("not mine");"#;
-    const UNDECLARED_SEND: &str = r#"send("@other", "hi");"#;
-    const UNDECLARED_PUBLISH: &str = r#"publish("ci.failures", "hi");"#;
-    const UNDECLARED_BROADCAST: &str = r#"broadcast("hi");"#;
-    const BARE_REPLY: &str = r#"reply("hi");"#;
-    const PAUSED_REPLY: &str = r#"pause_automations("enough"); reply("hi");"#;
+    const UNDECLARED_SEND: &str = r#"await send("@other", "hi");"#;
+    const UNDECLARED_PUBLISH: &str = r#"await publish("ci.failures", "hi");"#;
+    const UNDECLARED_BROADCAST: &str = r#"await broadcast("hi");"#;
+    const BARE_REPLY: &str = r#"await reply("hi");"#;
+    const PAUSED_REPLY: &str = r#"await pause_automations("enough"); await reply("hi");"#;
     const CONSUMED_BODY: &str = "state.consumed = event.consumed;";
     const COUNT_BODY: &str = "state.count = (state.count ?? 0) + 1;";
     const CONSUMED_KEY: &str = "consumed";
@@ -4329,7 +4360,7 @@ state.seen = seen;"#;
         }
     }
 
-    /// Writes `<name>.rhai` into the `automations` directory under `root`.
+    /// Writes `<name>.ts` into the `automations` directory under `root`.
     fn write_script(root: &Path, name: &str, triggers: &[&str], fields: &[&str], body: &str) {
         let dir = root.join(AUTOMATIONS_DIR);
         fs::create_dir_all(&dir).unwrap();
@@ -4343,7 +4374,7 @@ state.seen = seen;"#;
     fn script_source(name: &str, triggers: &[&str], fields: &[&str], body: &str) -> String {
         let fields: String = fields.iter().map(|field| format!(", {field}")).collect();
         format!(
-            "let meta = #{{ name: \"{name}\", description: \"{DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
+            "export const meta = {{ name: \"{name}\", description: \"{DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
             triggers.join(", ")
         )
     }
@@ -4566,7 +4597,7 @@ state.seen = seen;"#;
             fixture.script(ROUTINE, &[IDLE], &[], "");
             let live = fixture.spawn(&[]).await;
             let path = live.snapshot(ROUTINE).path;
-            let target = fixture.temp.path().join("outside.rhai");
+            let target = fixture.temp.path().join("outside.ts");
             fs::rename(&path, &target).unwrap();
             symlink(&target, &path).unwrap();
             assert_eq!(
@@ -4740,31 +4771,31 @@ state.seen = seen;"#;
     fn failing_on_idle_body() -> String {
         format!(
             r#"{RECORD_BODY}
-if event.trigger == "idle" {{ throw "{FAILURE}"; }}"#
+if (event.trigger === "idle") {{ throw "{FAILURE}"; }}"#
         )
     }
 
     fn message_body() -> String {
-        format!(r#"message("{MESSAGE}");"#)
+        format!(r#"await message("{MESSAGE}");"#)
     }
 
     fn message_at_launch_body() -> String {
         format!(
-            r#"if event.reason == "launch" {{ message("{MESSAGE}", #{{ expires: "{EXPIRES}" }}); }}"#
+            r#"if (event.trigger === "armed" && event.reason === "launch") {{ await message("{MESSAGE}", {{ expires: "{EXPIRES}" }}); }}"#
         )
     }
 
     fn failing_body() -> String {
-        format!(r#"message("{MESSAGE}"); throw "{FAILURE}";"#)
+        format!(r#"await message("{MESSAGE}"); throw "{FAILURE}";"#)
     }
 
     /// Returns before acting on `goal_finished`. On `idle` it acts, then fails after a turn
     /// that ended in error.
     fn acting_body() -> String {
         format!(
-            r#"if event.trigger == "{goal_finished}" {{ return; }}
+            r#"if (event.trigger === "{goal_finished}") {{ return; }}
 {NOTIFY_BODY}
-if event.outcome == "{error}" {{ throw "{FAILURE}"; }}"#,
+if (event.trigger === "idle" && event.outcome === "{error}") {{ throw "{FAILURE}"; }}"#,
             goal_finished = spelled(TriggerKind::GoalFinished),
             error = spelled(TurnOutcome::Error),
         )
@@ -4774,7 +4805,7 @@ if event.outcome == "{error}" {{ throw "{FAILURE}"; }}"#,
     fn pausing_body() -> String {
         format!(
             r#"{RECORD_BODY}
-if event.trigger == "idle" {{ pause_automations("{PAUSE_REASON}"); }}"#
+if (event.trigger === "idle") {{ await pause_automations("{PAUSE_REASON}"); }}"#
         )
     }
 
@@ -4782,7 +4813,7 @@ if event.trigger == "idle" {{ pause_automations("{PAUSE_REASON}"); }}"#
     fn goal_body(replace: bool) -> String {
         format!(
             r#"let seen = state.seen ?? [];
-try {{ seen.push(set_goal("{GOAL}", #{{ replace: {replace} }}).condition); }} catch (failure) {{ seen.push(failure.kind); }}
+try {{ seen.push((await set_goal("{GOAL}", {{ replace: {replace} }})).condition); }} catch (failure) {{ seen.push((failure as AutomationError).kind); }}
 state.seen = seen;"#
         )
     }
@@ -5372,7 +5403,9 @@ state.seen = seen;"#
                 COURIER,
                 &[ARMED],
                 &[],
-                &format!(r#"message("{MESSAGE}", #{{ delivery: "guide" }}); {ending} {HOLD_BODY}"#),
+                &format!(
+                    r#"await message("{MESSAGE}", {{ delivery: "guide" }}); {HOLD_BODY} {ending}"#
+                ),
             );
             let live = fixture.spawn(&[COURIER]).await;
             live.held().await;
@@ -5623,7 +5656,7 @@ state.seen = seen;"#
                     .path()
                     .join(CONFIG_DIR)
                     .join(AUTOMATIONS_DIR)
-                    .join(format!("{COURIER}.rhai")),
+                    .join(format!("{COURIER}.ts")),
             )
             .unwrap();
 
@@ -5661,14 +5694,14 @@ state.seen = seen;"#
         });
     }
 
-    #[test_case("", FiringStatus::Completed; "runs_to_end")]
-    #[test_case("return;", FiringStatus::Completed; "returns")]
-    #[test_case(r#"skip("sent");"#, FiringStatus::Skipped; "skips")]
-    fn done_disarms_only_its_caller_and_keeps_deliveries(ending: &str, status: FiringStatus) {
+    #[test_case("", ""; "at_top_level")]
+    #[test_case("try { ", " } catch { state.caught = true; }"; "past_a_catch")]
+    #[test_case("try { ", " } finally { state.caught = true; }"; "past_a_finally")]
+    fn done_disarms_only_its_caller_and_keeps_deliveries(before: &str, after: &str) {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(COURIER, &[ARMED, GOAL_FINISHED, CONSUMING], &[], &format!(
-                r#"{RECORD_BODY} message("{MESSAGE}"); done("{DONE_REASON}"); {HOLD_BODY} {ending}"#
+                r#"{RECORD_BODY} await message("{MESSAGE}"); {HOLD_BODY} {before}done("{DONE_REASON}");{after}"#
             ));
             fixture.script(WORKER, &[IDLE], &[], RECORD_BODY);
             let live = fixture.spawn(&[COURIER, WORKER]).await;
@@ -5688,7 +5721,7 @@ state.seen = seen;"#
                 .find(|firing| firing.trigger == TriggerKind::GoalFinished)
                 .unwrap();
             live.release();
-            live.firing(COURIER, status).await;
+            live.firing(COURIER, FiringStatus::Completed).await;
             live.barrier().await;
             assert!(live.snapshot(COURIER).armed.is_none());
             assert!(live.snapshot(WORKER).armed.is_some());
@@ -5702,12 +5735,12 @@ state.seen = seen;"#
                 FiringStatus::Dropped
             );
             assert_eq!(
-                live.action_body(&fire_id, 1).await.request,
+                live.action_body(&fire_id, 2).await.request,
                 json!({
                     "kind": "done", "reason": DONE_REASON
                 })
             );
-            assert_eq!(live.trace(&fire_id).await[1].kind, ActionKind::Done);
+            assert_eq!(live.trace(&fire_id).await[2].kind, ActionKind::Done);
             assert!(
                 live.claim(DeliveryGate {
                     settled: false,
@@ -5746,7 +5779,7 @@ state.seen = seen;"#
             restored.held().await;
             assert!(restored.snapshot(COURIER).armed.is_some());
             restored.release();
-            restored.firing(COURIER, status).await;
+            restored.firing(COURIER, FiringStatus::Completed).await;
             assert_eq!(
                 restored.state_of(COURIER).await.value,
                 seen(&[spelled(ArmedReason::Launch), spelled(ArmedReason::Manual)])
@@ -5755,24 +5788,30 @@ state.seen = seen;"#
         });
     }
 
-    #[test_case(r#"throw "boom";"#; "script_failure")]
-    #[test_case("message(event.session.title);"; "stopped")]
-    #[test_case(r#"message("check CI", #{ delivery: "now" });"#; "message_failure")]
-    fn done_is_not_applied_after_a_failure(ending: &str) {
+    #[test_case(format!(r#"state.big = "x".repeat({MAX_STATE_BYTES}); done("{DONE_REASON}");"#), true; "state_not_committed")]
+    #[test_case("done(String(event.session.title).slice(0, 2));".to_owned(), false; "stopped")]
+    #[test_case(format!(r#"try {{ done(String(event.session.title).slice(0, 2)); }} catch {{ done("{DONE_REASON}"); }}"#), false; "stop_past_a_catch")]
+    fn done_is_not_applied_after_a_failure(ending: String, done_traced: bool) {
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(
                 COURIER,
                 &[ARMED],
                 &[],
-                &format!(r#"{RECORD_BODY} message("{MESSAGE}"); done("{DONE_REASON}"); {ending}"#),
+                &format!(r#"{RECORD_BODY} await message("{MESSAGE}"); {ending}"#),
             );
             let live = fixture.spawn(&[COURIER]).await;
             let firing = live.firing(COURIER, FiringStatus::Failed).await;
             live.barrier().await;
             assert!(live.snapshot(COURIER).armed.is_some());
             assert_eq!(live.state_of(COURIER).await.value, json!({}));
-            assert_eq!(live.trace(&firing.fire_id).await[1].kind, ActionKind::Done);
+            let kinds: Vec<ActionKind> = live
+                .trace(&firing.fire_id)
+                .await
+                .iter()
+                .map(|action| action.kind)
+                .collect();
+            assert_eq!(kinds.contains(&ActionKind::Done), done_traced, "{kinds:?}");
             let claim = live.claim(fixture.gate()).await.unwrap();
             assert_eq!(claim.text, MESSAGE);
             assert!(claim.done_reason.is_none());
@@ -5795,7 +5834,7 @@ state.seen = seen;"#
                 COURIER,
                 &[ARMED],
                 &[],
-                &format!(r#"{RECORD_BODY} done("{DONE_REASON}"); {HOLD_BODY}"#),
+                &format!(r#"{RECORD_BODY} {HOLD_BODY} done("{DONE_REASON}");"#),
             );
             let live = fixture.spawn(&[COURIER]).await;
             let fire_id = live.held().await;
@@ -5835,9 +5874,9 @@ state.seen = seen;"#
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(COURIER, &[ARMED, GOAL_FINISHED], &[COOLDOWN], &format!(
-                r#"if event.trigger != "armed" && !(state.{SEEN_KEY} ?? false) {{ done("{DONE_REASON}"); }}
+                r#"if (event.trigger !== "armed" && !(state.{SEEN_KEY} ?? false)) {{ void notify("ping"); done("{DONE_REASON}"); }}
 {NOTIFY_BODY}
-if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
+if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
             ));
             let live = fixture.spawn(&[COURIER]).await;
             live.firing(COURIER, FiringStatus::Completed).await;
@@ -5864,7 +5903,7 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
                     .iter()
                     .map(|action| action.kind)
                     .collect::<Vec<_>>(),
-                [ActionKind::Done, ActionKind::Notify, ActionKind::Message]
+                [ActionKind::Notify, ActionKind::Message]
             );
             let claim = live.claim(fixture.gate()).await.unwrap();
             assert_eq!(claim.text, MESSAGE);
@@ -6895,13 +6934,13 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
 
     /// Sends one GET to `url`.
     fn get_body(url: &str) -> String {
-        format!(r#"http(#{{ method: "GET", url: "{url}" }});"#)
+        format!(r#"await http({{ method: "GET", url: "{url}" }});"#)
     }
 
     /// Runs `request` and records the failure it throws in `state`.
     fn catching(request: &str) -> String {
         format!(
-            "try {{ {request}; }} catch (err) {{ state.kind = err.kind; state.message = err.message; }}"
+            "try {{ await {request}; }} catch (err) {{ const failure = err as AutomationError; state.kind = failure.kind; state.message = failure.message; }}"
         )
     }
 
@@ -6960,7 +6999,7 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
             set_env(SHAPE_KEY_VAR, SHAPE_KEY);
             let fixture = Fixture::new();
             let body = format!(
-                r#"http(#{{ method: "post", url: "{API_URL}", query: {QUERY}, headers: #{{ "{NOTE_HEADER}": "{NOTE}" }}, bearer_env: "{SHAPE_TOKEN_VAR}", secret_headers: #{{ "{KEY_HEADER}": "{SHAPE_KEY_VAR}" }}, {payload}, timeout: "{HTTP_TIMEOUT_TEXT}" }});"#
+                r#"await http({{ method: "post", url: "{API_URL}", query: {QUERY}, headers: {{ "{NOTE_HEADER}": "{NOTE}" }}, bearer_env: "{SHAPE_TOKEN_VAR}", secret_headers: {{ "{KEY_HEADER}": "{SHAPE_KEY_VAR}" }}, {payload}, timeout: "{HTTP_TIMEOUT_TEXT}" }});"#
             );
             fixture.fetcher(&[API_ORIGIN], &[SHAPE_TOKEN_VAR, SHAPE_KEY_VAR], &body);
             let (deps, requests) = fixture.fetching();
@@ -7001,7 +7040,8 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
         smol::block_on(async {
             set_env(DECLARED_URL_VAR, HOOK_URL);
             let fixture = Fixture::new();
-            let body = format!(r#"http(#{{ method: "GET", url_env: "{DECLARED_URL_VAR}" }});"#);
+            let body =
+                format!(r#"await http({{ method: "GET", url_env: "{DECLARED_URL_VAR}" }});"#);
             fixture.fetcher(&[HOOK_ORIGIN], &[DECLARED_URL_VAR], &body);
             let (deps, requests) = fixture.fetching();
             let live = boot(deps).await;
@@ -7022,7 +7062,8 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
         smol::block_on(async {
             set_env(UNDECLARED_URL_VAR, ELSEWHERE_URL);
             let fixture = Fixture::new();
-            let body = format!(r#"http(#{{ method: "GET", url_env: "{UNDECLARED_URL_VAR}" }});"#);
+            let body =
+                format!(r#"await http({{ method: "GET", url_env: "{UNDECLARED_URL_VAR}" }});"#);
             fixture.fetcher(&[HOOK_ORIGIN], &[UNDECLARED_URL_VAR], &body);
             let (deps, requests) = fixture.fetching();
             let live = boot(deps).await;
@@ -7077,8 +7118,8 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
     }
 
     #[test_case("", &format!(r#"bearer_env: "{UNSET_VAR}""#), FailureKind::Refused, &format!("{UNSET_VAR} {UNSET_SECRET}"); "an_unset_secret")]
-    #[test_case("", &format!(r#"headers: #{{ "{BAD_HEADER_NAME}": "{NOTE}" }}"#), FailureKind::InvalidArgument, &format!("{BAD_HEADER_NAME:?} {INVALID_HEADER_NAME}"); "an_invalid_header_name")]
-    #[test_case("", &format!(r#"headers: #{{ {AUTHORIZATION}: "{NOTE}" }}, bearer_env: "{CONFLICT_VAR}""#), FailureKind::InvalidArgument, BEARER_CONFLICT; "authorization_beside_bearer_env")]
+    #[test_case("", &format!(r#"headers: {{ "{BAD_HEADER_NAME}": "{NOTE}" }}"#), FailureKind::InvalidArgument, &format!("{BAD_HEADER_NAME:?} {INVALID_HEADER_NAME}"); "an_invalid_header_name")]
+    #[test_case("", &format!(r#"headers: {{ {AUTHORIZATION}: "{NOTE}" }}, bearer_env: "{CONFLICT_VAR}""#), FailureKind::InvalidArgument, BEARER_CONFLICT; "authorization_beside_bearer_env")]
     #[test_case(BIG_TEXT, BIG_PAYLOAD, FailureKind::InvalidArgument, &format!("{BODY_TOO_LARGE} {MAX_REQUEST_BODY_BYTES} bytes"); "a_body_past_its_limit")]
     fn a_request_the_host_cannot_send_fails_catchably_before_any_io(
         prelude: &str,
@@ -7088,7 +7129,7 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
     ) {
         smol::block_on(async {
             let fixture = Fixture::new();
-            let request = format!(r#"http(#{{ method: "POST", url: "{API_URL}", {options} }})"#);
+            let request = format!(r#"http({{ method: "POST", url: "{API_URL}", {options} }})"#);
             let body = format!("{prelude}\n{}", catching(&request));
             fixture.fetcher(&[API_ORIGIN], &[UNSET_VAR, CONFLICT_VAR], &body);
             let (deps, requests) = fixture.fetching();
@@ -7106,7 +7147,8 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
     fn any_status_reaches_the_script_and_the_journal_with_its_body_and_json() {
         smol::block_on(async {
             let fixture = Fixture::new();
-            let body = format!(r#"state.response = http(#{{ method: "GET", url: "{API_URL}" }});"#);
+            let body =
+                format!(r#"state.response = await http({{ method: "GET", url: "{API_URL}" }});"#);
             fixture.fetcher(&[API_ORIGIN], &[], &body);
             let (deps, requests) = fixture.fetching();
             let live = boot(deps).await;
@@ -7150,7 +7192,7 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
         smol::block_on(async {
             let fixture = Fixture::new();
             let request = format!(
-                r#"http(#{{ method: "GET", url: "{API_URL}", timeout: "{HTTP_TIMEOUT_TEXT}" }})"#
+                r#"http({{ method: "GET", url: "{API_URL}", timeout: "{HTTP_TIMEOUT_TEXT}" }})"#
             );
             fixture.fetcher(&[API_ORIGIN], &[], &catching(&request));
             let (deps, requests) = fixture.fetching();
@@ -7278,10 +7320,10 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
             set_env(LEAK_KEY_VAR, LEAK_KEY);
             let fixture = Fixture::new();
             let request = format!(
-                r#"http(#{{ method: "POST", url_env: "{LEAK_URL_VAR}", query: {QUERY}, bearer_env: "{LEAK_TOKEN_VAR}", secret_headers: #{{ "{KEY_HEADER}": "{LEAK_KEY_VAR}" }}, {JSON_PAYLOAD} }})"#
+                r#"http({{ method: "POST", url_env: "{LEAK_URL_VAR}", query: {QUERY}, bearer_env: "{LEAK_TOKEN_VAR}", secret_headers: {{ "{KEY_HEADER}": "{LEAK_KEY_VAR}" }}, {JSON_PAYLOAD} }})"#
             );
             let body = format!(
-                "let response = {request};\nstate.{ECHO_KEY} = response.body;\nstate.{PARSED_KEY} = response.json;\n{}",
+                "let response = await {request};\nstate.{ECHO_KEY} = response.body;\nstate.{PARSED_KEY} = response.json;\n{}",
                 catching(&request)
             );
             let variables = [LEAK_URL_VAR, LEAK_TOKEN_VAR, LEAK_KEY_VAR];
@@ -7825,10 +7867,10 @@ if event.trigger != "armed" {{ message("{MESSAGE}"); }}"#
         smol::block_on(async {
             let fixture = Fixture::new();
             let body = format!(
-                r#"state.{REPLIED_KEY} = reply("{ANSWER}");
-state.{SENT_KEY} = send(event.sender, "{ANSWER}", #{{ reply_to: event.message_id }});
-state.{PUBLISHED_KEY} = publish("{STATUS_TOPIC}", "{ANSWER}");
-state.{BROADCAST_KEY} = broadcast("{ANSWER}");"#
+                r#"state.{REPLIED_KEY} = await reply("{ANSWER}");
+state.{SENT_KEY} = await send(event.sender!, "{ANSWER}", {{ reply_to: event.message_id }});
+state.{PUBLISHED_KEY} = await publish("{STATUS_TOPIC}", "{ANSWER}");
+state.{BROADCAST_KEY} = await broadcast("{ANSWER}");"#
             );
             fixture.script(TAKER, &[CONSUMING], &[MESSAGING], &body);
             let live = fixture.spawn(&[TAKER]).await;
@@ -7902,8 +7944,8 @@ state.{BROADCAST_KEY} = broadcast("{ANSWER}");"#
     async fn receipts(send_status: &'static str, recipient_status: &str) -> Value {
         let fixture = Fixture::new();
         let body = format!(
-            r#"state.{SENT_KEY} = send("{LEAD}", "{ANSWER}");
-state.{PUBLISHED_KEY} = publish("{STATUS_TOPIC}", "{ANSWER}");"#
+            r#"state.{SENT_KEY} = await send("{LEAD}", "{ANSWER}");
+state.{PUBLISHED_KEY} = await publish("{STATUS_TOPIC}", "{ANSWER}");"#
         );
         fixture.script(TAKER, &[OBSERVING], &[MESSAGING], &body);
         let live = fixture.spawn(&[TAKER]).await;
@@ -8023,8 +8065,8 @@ state.{PUBLISHED_KEY} = publish("{STATUS_TOPIC}", "{ANSWER}");"#
         smol::block_on(async {
             let fixture = Fixture::new();
             let body = format!(
-                r#"state.{NO_SENDER_KEY} = event.sender == ();
-try {{ reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = err.kind; }}
+                r#"state.{NO_SENDER_KEY} = event.sender === null;
+try {{ await reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = (err as AutomationError).kind; }}
 {RELEASE_BODY}"#
             );
             fixture.script(TAKER, &[FROM_SCRIPTS], &[MESSAGING], &body);
@@ -8073,8 +8115,8 @@ try {{ reply("{ANSWER}"); }} catch (err) {{ state.{KIND_KEY} = err.kind; }}
             let fixture = Fixture::new();
             let over = DEFAULT_MAX_DELIVERIES + 1;
             let body = format!(
-                r#"for i in 0..{over} {{ send("{LEAD}", "{ANSWER}"); }}
-for i in 0..{over} {{ message("{MESSAGE}"); }}"#
+                r#"for (let i = 0; i < {over}; i++) {{ await send("{LEAD}", "{ANSWER}"); }}
+for (let i = 0; i < {over}; i++) {{ await message("{MESSAGE}"); }}"#
             );
             fixture.script(TAKER, &[OBSERVING], &[MESSAGING], &body);
             let live = fixture.spawn(&[TAKER]).await;
@@ -8121,22 +8163,23 @@ for i in 0..{over} {{ message("{MESSAGE}"); }}"#
         const SENTINEL_RUN_ID: &str = "run-9";
         const WORKFLOWS: &str = r#"workflows: ["review-changes"]"#;
         const START: &str =
-            r#"start_workflow("review-changes", #{ scope: "main" }, #{ agent_budget: 24 })"#;
+            r#"await start_workflow("review-changes", { scope: "main" }, { agent_budget: 24 })"#;
         const SCOPE: &str = "main";
         const AGENT_BUDGET: u32 = 24;
-        const FINISHED: &str = r#"#{ kind: "workflow_finished", workflows: ["review-changes"] }"#;
-        const FAILED_ONLY: &str = r#"#{ kind: "workflow_finished", workflows: ["review-changes"], statuses: ["failed"] }"#;
-        const ONE_PER_HOUR: &str = "limits: #{ max_per_hour: 1 }";
+        const FINISHED: &str = r#"{ kind: "workflow_finished", workflows: ["review-changes"] }"#;
+        const FAILED_ONLY: &str =
+            r#"{ kind: "workflow_finished", workflows: ["review-changes"], statuses: ["failed"] }"#;
+        const ONE_PER_HOUR: &str = "limits: { max_per_hour: 1 }";
         /// Appends what each `workflow_finished` event shows to `state.seen`.
         const SEEN_BODY: &str = r#"let seen = state.seen ?? [];
-seen.push(#{ run_id: event.run_id, name: event.name, workflow: event.workflow, status: event.status, report: event.report, result: event.result, error: event.error, scratch_dir: event.scratch_dir, agents: event.agents, tokens: event.tokens });
+seen.push({ run_id: event.run_id, name: event.name, workflow: event.workflow, status: event.status, report: event.report, result: event.result, error: event.error, scratch_dir: event.scratch_dir, agents: event.agents, tokens: event.tokens });
 state.seen = seen;"#;
         /// Appends the run id of each event to `state.runs`.
         const RUNS_BODY: &str = r#"let runs = state.runs ?? [];
 runs.push(event.run_id);
 state.runs = runs;"#;
-        const REPORT_LENGTH_BODY: &str = r#"log("hold");
-state.report_bytes = event.report.len();"#;
+        const REPORT_LENGTH_BODY: &str = r#"await log("hold");
+state.report_bytes = event.report!.length;"#;
         const REPORT: &str = "All green.";
         const VERDICT: &str = "verdict";
         const PASSED: &str = "passed";
@@ -8821,7 +8864,7 @@ state.report_bytes = event.report.len();"#;
             "a dry run must wait for its turn off the actor, which serves on and shuts down";
         const LET_GO_ON_STOP: &str =
             "a dry run still waiting when its runtime stops must answer unavailable at once";
-        const POINTS_AT_THE_EDIT: &str = "a failing dry run must point at the line it failed on";
+        const FAILS_WITH_THE_EDIT: &str = "a failing dry run must fail as the script on disk does";
 
         /// How a test comes by a firing a dry run refuses.
         enum Refused {
@@ -8880,17 +8923,17 @@ state.report_bytes = event.report.len();"#;
         fn everything_body() -> String {
             format!(
                 r#"{COUNT_BODY}
-message("{MESSAGE}");
-set_goal("{GOAL}");
+await message("{MESSAGE}");
+await set_goal("{GOAL}");
 {NOTIFY_BODY}
 {get}
-send("{LEAD}", "{QUESTION}");
-publish("{STATUS_TOPIC}", "{ANSWER}");
-broadcast("{ANSWER}");
-start_workflow("{WORKFLOW}", #{{}});
-pause_automations("{PAUSE_REASON}");
-done("{DONE_REASON}");
-{HOLD_BODY}"#,
+await send("{LEAD}", "{QUESTION}");
+await publish("{STATUS_TOPIC}", "{ANSWER}");
+await broadcast("{ANSWER}");
+await start_workflow("{WORKFLOW}", {{}});
+await pause_automations("{PAUSE_REASON}");
+{HOLD_BODY}
+done("{DONE_REASON}");"#,
                 get = get_body(API_URL),
             )
         }
@@ -8899,7 +8942,7 @@ done("{DONE_REASON}");
         /// throws.
         fn fetch_body(page: &str) -> String {
             catching(&format!(
-                r#"state.{STATUS_KEY} = http(#{{ method: "GET", url: "{API_URL}", query: #{{ {PAGE_PARAM}: "{page}" }} }}).status"#
+                r#"http({{ method: "GET", url: "{API_URL}", query: {{ {PAGE_PARAM}: "{page}" }} }}).then((response) => {{ state.{STATUS_KEY} = response.status; }})"#
             ))
         }
 
@@ -9102,8 +9145,8 @@ done("{DONE_REASON}");
                             Some(DRY_RUN_ID)
                         ),
                         (ActionKind::Pause, Answer::Recorded, None),
-                        (ActionKind::Done, Answer::Recorded, None),
                         (ActionKind::Log, Answer::Recorded, None),
+                        (ActionKind::Done, Answer::Recorded, None),
                     ],
                     "{ANSWERED}"
                 );
@@ -9122,7 +9165,7 @@ done("{DONE_REASON}");
 
         #[test_case(PAGE, Ok(0), Answer::Journal, Ok(NOT_FOUND); "a_matching_request_answers_from_the_journal")]
         #[test_case(OTHER_PAGE, Ok(0), Answer::Stubbed, Ok(STUB_STATUS); "a_changed_request_answers_with_the_stub")]
-        #[test_case(PAGE, Ok(MAX_RESULT_BYTES), Answer::Cut, Ok(STUB_STATUS); "a_result_too_large_to_keep_answers_with_the_stub")]
+        #[test_case(PAGE, Ok(MAX_RESULT_BYTES), Answer::Journal, Ok(NOT_FOUND); "a_result_past_the_action_preview_answers_from_the_journal")]
         #[test_case(PAGE, Err(HttpErrorKind::Transport), Answer::Journal, Err(FailureKind::Transport); "a_journaled_failure_fails_again")]
         fn http_answers_as_the_replayed_firings_journal_kept_its_answer(
             page: &str,
@@ -9228,7 +9271,7 @@ done("{DONE_REASON}");
         }
 
         #[test]
-        fn a_failing_dry_run_points_at_the_line_of_the_script_on_disk() {
+        fn a_failing_dry_run_fails_as_the_script_on_disk_does() {
             smol::block_on(async {
                 let fixture = Fixture::new();
                 fixture.script(GREETER, &[ARMED], &[], RECORD_BODY);
@@ -9239,18 +9282,13 @@ done("{DONE_REASON}");
                 let detail = replayed(&live, &original.fire_id).await;
 
                 let firing = &detail.trace.firing;
-                assert_eq!(firing.status, FiringStatus::Failed, "{POINTS_AT_THE_EDIT}");
+                assert_eq!(firing.status, FiringStatus::Failed, "{FAILS_WITH_THE_EDIT}");
                 assert!(
                     firing
                         .error
                         .as_ref()
                         .is_some_and(|error| error.message.contains(FAILURE)),
-                    "{POINTS_AT_THE_EDIT}"
-                );
-                assert_eq!(
-                    detail.trace.error_source,
-                    Some(failing_body()),
-                    "{POINTS_AT_THE_EDIT}"
+                    "{FAILS_WITH_THE_EDIT}"
                 );
                 live.stop().await;
             });
@@ -9292,19 +9330,13 @@ done("{DONE_REASON}");
                 fixture.script(CLOCKED, &[ARMED], &[], "");
                 let live = fixture.spawn(&[CLOCKED]).await;
                 let original = live.firing(CLOCKED, FiringStatus::Completed).await;
-                let started_at = live
-                    .detail(&original.fire_id)
-                    .await
-                    .firing
-                    .started_at
-                    .expect(PINNED);
                 let body = format!("{UNIX_BODY}\n{NOTIFY_BODY}");
                 fixture.script(CLOCKED, &[ARMED], &[], &body);
                 fixture.clock.advance(LATER);
 
                 let detail = replayed(&live, &original.fire_id).await;
 
-                let unix = started_at.div_euclid(MILLIS_PER_SECOND);
+                let unix = START_MS.div_euclid(MILLIS_PER_SECOND);
                 assert_eq!(
                     detail.trace.state_patch,
                     Some(json!({ UNIX_KEY: unix })),
@@ -9321,11 +9353,11 @@ done("{DONE_REASON}");
                         action.finished_at
                     ),
                     (
-                        started_at,
-                        Some(started_at),
-                        Some(started_at),
-                        started_at,
-                        Some(started_at)
+                        START_MS,
+                        Some(START_MS),
+                        Some(START_MS),
+                        START_MS,
+                        Some(START_MS)
                     ),
                     "{PINNED}"
                 );

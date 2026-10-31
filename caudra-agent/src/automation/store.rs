@@ -12,7 +12,7 @@ use caudra_automation::event::TurnOutcome;
 use caudra_automation::host::{ActionKind, DeliveryMode};
 use caudra_automation::limits::{ActingMarks, DeliveryBackoff, TurnWindow, UnattendedTurns};
 use caudra_automation::meta::TriggerKind;
-use caudra_automation::replay::{JournalEntry, StoredAction, journal_entry};
+use caudra_automation::replay::{JournalEntry, journal_entries};
 use caudra_automation::request::AutomationError;
 use caudra_automation::snapshot::{
     ActionBody, ActionRow, ActionStatus, ArmOrigin, AutomationDetail, AutomationHistoryEntry,
@@ -38,6 +38,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::peers::default_handle;
+use crate::script_journal::{ScriptJournalError, load_journal};
 
 const THREAD_NAME: &str = "automation-store";
 /// The refusals storage gives a firing or action that already moved past waiting.
@@ -84,6 +85,15 @@ pub struct BindingMarks {
     pub limiter: Option<ActingMarks>,
     pub schedule: Option<Value>,
     pub work_cursor: Option<Value>,
+}
+
+/// A firing's run as its journal kept it: the seed its tokens came from, the time it started at,
+/// and what its `http()` requests got, in call order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedRun {
+    pub seed: u64,
+    pub start_unix_ms: u64,
+    pub http: Vec<JournalEntry>,
 }
 
 /// A firing still waiting when its session stopped, with the event to queue again.
@@ -658,41 +668,22 @@ impl AutomationStore {
         .await
     }
 
-    /// What a firing's `http()` requests got, in call order, as a dry run of it answers them.
-    pub async fn load_journal(
+    /// What a dry run of a firing reads from its journal, or `None` when none is kept.
+    pub async fn load_recorded(
         &self,
         fire_id: String,
-    ) -> Result<Vec<JournalEntry>, AutomationError> {
-        self.call(move |worker| {
-            let Some(detail) = worker
-                .database
-                .load_automation_firing(&fire_id)
-                .map_err(storage)?
-            else {
-                return Ok(Vec::new());
-            };
-            detail
-                .actions
-                .into_iter()
-                .filter(|action| action.kind == AutomationActionKind::Http)
-                .map(|action| {
-                    let result = worker
-                        .database
-                        .load_automation_action(&fire_id, action.seq)
-                        .map_err(storage)?
-                        .and_then(|row| row.result);
-                    Ok(journal_entry(StoredAction {
-                        kind: ActionKind::from_row(action.kind),
-                        status: ActionStatus::from_row(action.status),
-                        request_hash: &action.request_hash,
-                        result: result.as_deref(),
-                        result_cut: action.result_cut,
-                        error: action.error.as_deref(),
-                    }))
-                })
-                .filter_map(Result::transpose)
-                .collect()
-        })
+    ) -> Result<Option<RecordedRun>, AutomationError> {
+        self.call(
+            move |worker| match load_journal(&worker.database, &fire_id) {
+                Ok(journal) => Ok(Some(RecordedRun {
+                    seed: journal.start().seed,
+                    start_unix_ms: journal.start().start_unix_ms,
+                    http: journal_entries(&journal),
+                })),
+                Err(ScriptJournalError::Missing(_)) => Ok(None),
+                Err(error) => Err(storage(error)),
+            },
+        )
         .await
     }
 
@@ -1039,7 +1030,7 @@ pub(super) fn error_view(error: FiringError) -> ErrorView {
     }
 }
 
-/// Line `line` of `source`, counted from 1 as Rhai counts it.
+/// Line `line` of `source`, counted from 1.
 pub(super) fn source_line(source: &str, line: u32) -> Option<String> {
     let index = usize::try_from(line).ok()?.checked_sub(1)?;
     source.lines().nth(index).map(str::to_owned)
@@ -1110,15 +1101,16 @@ mod tests {
     const SUPERSEDED_FIRE_ID: &str = "fire-superseded";
     const MISSING_FIRE_ID: &str = "fire-missing";
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-    const SOURCE: &str = "let meta = #{ triggers: [#{ on: \"idle\" }] };";
+    const SOURCE: &str = "export const meta = { triggers: [{ kind: \"idle\" }] };";
     const REQUEST_HASH: &str = "request-hash";
     const EVENT_KEY: &str = "delivery-1";
     const OTHER_EVENT_KEY: &str = "delivery-2";
     const MESSAGE_TEXT: &str = "look at CI";
     const PAUSE_REASON: &str = "Esc Esc";
     const SOURCE_LINE: u32 = 3;
-    const FAILING_SOURCE: &str = "let meta = #{};\nlet count = 1;\nlet ratio = count / 0;\n";
-    const FAILING_LINE: &str = "let ratio = count / 0;";
+    const FAILING_SOURCE: &str =
+        "export const meta = {};\nconst count = 1;\nthrow new Error(`count ${count}`);\n";
+    const FAILING_LINE: &str = "throw new Error(`count ${count}`);";
     const ERROR_KIND: &str = "script";
     const ERROR_MESSAGE: &str = "Division by zero";
     const ERROR_SHOWS_ITS_LINE: &str =

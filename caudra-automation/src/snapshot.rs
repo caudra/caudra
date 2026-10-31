@@ -287,7 +287,7 @@ pub struct AutomationSnapshot {
     pub shadowed: Vec<Scope>,
 }
 
-/// How a firing failed or was stopped, at the script position Rhai reported.
+/// How a firing failed or was stopped, at the script position the runtime reported.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorView {
     pub kind: String,
@@ -318,6 +318,7 @@ pub struct FiringSummary {
     pub repeats: u64,
     /// How often a limit deferred it.
     pub attempts: u64,
+    /// QuickJS interrupt polls the firing used.
     pub operations: u64,
     pub state_outcome: Option<StateOutcome>,
     pub queued_at: i64,
@@ -665,7 +666,7 @@ mod tests {
             name: name.into(),
             description: "Continues a goal chain".into(),
             scope: Scope::User,
-            path: PathBuf::from(format!("/home/user/.config/caudra/automations/{name}.rhai")),
+            path: PathBuf::from(format!("/home/user/.config/caudra/automations/{name}.ts")),
             digest: DIGEST.into(),
             trust: Trust::Location,
             availability: if armed.is_some() {

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::meta::{EMPTY_LIST, MetaError, References, entries, field, invalid, section};
+use crate::meta::{EMPTY_LIST, MetaError, entries, field, invalid, section};
 
 /// The constant a script reads its args from.
 pub const ARGS_VARIABLE: &str = "args";
@@ -43,8 +43,7 @@ pub struct ArgDecl {
 pub struct ArgSpec {
     #[serde(rename = "type")]
     pub kind: ArgType,
-    /// Without one, the arg is required. Named as the header names it, since `default` is
-    /// reserved in Rhai.
+    /// Without one, the arg is required. Named as the header names it.
     #[serde(rename = "default_value")]
     pub default: Option<Value>,
     /// Bounds on a number, or on a list's length.
@@ -186,14 +185,29 @@ pub fn smoke_args(decls: &[ArgDecl]) -> Map<String, Value> {
         .collect()
 }
 
-/// The args the script reads that `meta.args` does not declare, in name order.
-pub fn undeclared(decls: &[ArgDecl], references: &References) -> Vec<String> {
-    references
-        .args
+/// The TypeScript type of `args`: each declared arg, read-only, with its type, so reading an
+/// undeclared arg fails the type check.
+pub fn type_declaration(decls: &[ArgDecl]) -> String {
+    let fields: String = decls
         .iter()
-        .filter(|name| !decls.iter().any(|decl| &decl.name == *name))
-        .cloned()
-        .collect()
+        .map(|decl| {
+            let kind = match decl.spec.kind {
+                ArgType::String if !decl.spec.choices.is_empty() => decl
+                    .spec
+                    .choices
+                    .iter()
+                    .map(|choice| Value::String(choice.clone()).to_string())
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                ArgType::String => "string".to_owned(),
+                ArgType::Int | ArgType::Float => "number".to_owned(),
+                ArgType::Bool => "boolean".to_owned(),
+                ArgType::List => "readonly string[]".to_owned(),
+            };
+            format!(" readonly {}: {kind};", decl.name)
+        })
+        .collect();
+    format!("{{{fields} }}")
 }
 
 /// Parses `meta.args`, a map from arg name to spec, keeping declaration order.
@@ -440,19 +454,14 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::meta::{DUPLICATE_ENTRY, references};
+    use crate::meta::DUPLICATE_ENTRY;
 
     const ROOT: &str = "meta.args";
     const VALID_SPECS: &str = "the specs are valid";
     const INVALID_SPECS: &str = "the specs are invalid";
     const VALID_ARGS: &str = "the args resolve";
     const INVALID_ARGS: &str = "the args do not resolve";
-    const VALID_SOURCE: &str = "the source compiles";
     const BACKLOG: &str = "TODO.md";
-    const UNDECLARED_READS: &str = r#"let meta = #{ name: "probe" };
-message(args.file + args.typo);
-notify(args["other_typo"]);
-"#;
 
     fn parsed(specs: Value) -> Result<Vec<ArgDecl>, MetaError> {
         parse_decls(ROOT, specs.as_object().cloned().unwrap_or_default())
@@ -686,9 +695,18 @@ notify(args["other_typo"]);
     }
 
     #[test]
-    fn undeclared_lists_reads_without_a_declaration() {
-        let decls = decls(json!({ "file": { "type": "string", "default_value": BACKLOG } }));
-        let references = references(UNDECLARED_READS).expect(VALID_SOURCE);
-        assert_eq!(undeclared(&decls, &references), ["other_typo", "typo"]);
+    fn the_type_declaration_types_each_arg_read_only() {
+        let decls = decls(json!({
+            "file": { "type": "string", "default_value": BACKLOG },
+            "tone": { "type": "string", "choices": ["calm", "firm"], "default_value": "calm" },
+            "count": { "type": "int", "default_value": 1 },
+            "ratio": { "type": "float", "default_value": 0.5 },
+            "loud": { "type": "bool", "default_value": false },
+            "goals": { "type": "list", "default_value": [] },
+        }));
+        assert_eq!(
+            type_declaration(&decls),
+            r#"{ readonly file: string; readonly tone: "calm" | "firm"; readonly count: number; readonly ratio: number; readonly loud: boolean; readonly goals: readonly string[]; }"#
+        );
     }
 }

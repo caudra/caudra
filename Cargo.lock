@@ -950,16 +950,16 @@ dependencies = [
 name = "caudra-automation"
 version = "0.2.0-preview.17"
 dependencies = [
- "caudra-script",
  "humantime",
  "jiff",
  "regex",
- "rhai",
  "serde",
  "serde_json",
+ "smol",
  "test-case",
  "thiserror 2.0.21",
  "url",
+ "workcell-js-runtime",
  "workspace-hack",
 ]
 
@@ -1314,6 +1314,7 @@ dependencies = [
  "rhai",
  "serde",
  "serde_json",
+ "smol",
  "tempfile",
  "test-case",
  "thiserror 2.0.21",

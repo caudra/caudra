@@ -747,10 +747,9 @@ mod tests {
         }
     }
 
-    #[test_case(RHAI_SCRIPT; "multiline_script")]
-    #[test_case(include_str!("../../caudra-automation/tests/examples/goal-webhook.rhai"); "automation")]
-    fn rhai_scripts_parse_without_invalid_scopes(code: &str) {
-        assert_no_invalid_scopes(RHAI_TOKEN, code);
+    #[test]
+    fn rhai_scripts_parse_without_invalid_scopes() {
+        assert_no_invalid_scopes(RHAI_TOKEN, RHAI_SCRIPT);
     }
 
     #[test]

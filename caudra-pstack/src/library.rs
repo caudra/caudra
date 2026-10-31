@@ -35,7 +35,7 @@ const GUIDE: &str = "docs/guide/README.md";
 const BENNY: &str = "automations/benny/README.md";
 /// Where Caudra's ports of pstack's automations sit among the pages.
 const CAUDRA_AUTOMATIONS_DIR: &str = "caudra/automations";
-const AUTOMATION_EXTENSION: &str = "rhai";
+const AUTOMATION_EXTENSION: &str = "ts";
 
 /// A `principle-*` leaf, read from within other skills rather than run on its own.
 pub fn is_principle(skill: &Skill) -> bool {
@@ -338,7 +338,7 @@ mod tests {
     #[test_case("/docs/guide", "docs/guide/README.md" ; "directory_readme")]
     #[test_case("/deslop", "skills/deslop/SKILL.md" ; "team_kit_skill")]
     #[test_case("/agents/poteto-agent.md", "agents/poteto-agent.md" ; "agent")]
-    #[test_case("/caudra/automations/pstack-watch-pr.rhai", "caudra/automations/pstack-watch-pr.rhai" ; "caudra_automation")]
+    #[test_case("/caudra/automations/pstack-watch-pr.ts", "caudra/automations/pstack-watch-pr.ts" ; "caudra_automation")]
     fn an_address_loads_its_page(address: &str, path: &str) {
         let page = library().load(address, &roles()).unwrap();
         assert!(page.starts_with(&format!("Page `{NAME}/{path}`")), "{page}");
@@ -382,7 +382,7 @@ mod tests {
     }
 
     #[test_case("bugbot triage", "skills/poteto-mode/references/bugbot-triage.md" ; "terms_in_the_path_heading")]
-    #[test_case("lookback_hours", "caudra/automations/benny-reproduce.rhai" ; "script_without_headings")]
+    #[test_case("lookback_hours", "caudra/automations/benny-reproduce.ts" ; "script_without_headings")]
     fn a_search_lists_the_best_page_first(query: &str, path: &str) {
         let found = library().load(&format!("?{query}"), &roles()).unwrap();
         let first = found.lines().find(|line| line.starts_with(SEARCH_ENTRY));

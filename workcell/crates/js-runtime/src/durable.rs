@@ -173,6 +173,11 @@ impl<S: JournalSink> DurableRun<S> {
         self.run.stop_handle()
     }
 
+    /// QuickJS interrupt polls so far, the unit of [`crate::Limits::polls`].
+    pub fn polls(&self) -> u64 {
+        self.run.polls()
+    }
+
     /// Ends a run its caller stopped, such as one the user cancelled while it waited on host
     /// calls, so it is recorded as cancelled rather than left for a resume. A run that already
     /// ended keeps its ending.

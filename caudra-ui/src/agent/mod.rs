@@ -1254,12 +1254,12 @@ mod tests {
     const REVIEW_WORKFLOW: &str = "review-changes";
     const WORKFLOW_BUDGET: u32 = 1;
     const STARTER: &str = "starter";
-    const STARTER_FIELDS: &str = r#"triggers: [#{ kind: "armed" }], workflows: ["review-changes"]"#;
+    const STARTER_FIELDS: &str = r#"triggers: [{ kind: "armed" }], workflows: ["review-changes"]"#;
     const START_BODY: &str =
-        r#"start_workflow("review-changes", #{ scope: "main" }, #{ agent_budget: 1 });"#;
+        r#"await start_workflow("review-changes", { scope: "main" }, { agent_budget: 1 });"#;
     const WATCHER: &str = "watcher";
-    const WATCHER_FIELDS: &str = r#"triggers: [#{ kind: "workflow_finished", workflows: ["review-changes"], statuses: ["interrupted"] }]"#;
-    const WATCHER_BODY: &str = r#"notify("interrupted");"#;
+    const WATCHER_FIELDS: &str = r#"triggers: [{ kind: "workflow_finished", workflows: ["review-changes"], statuses: ["interrupted"] }]"#;
+    const WATCHER_BODY: &str = r#"await notify("interrupted");"#;
     const FIRING_LIMIT: usize = 16;
     const AUTOMATIONS_ON: &str = "the app enables automations";
     const AUTOMATIONS_STARTED: &str = "the automation runtime started";

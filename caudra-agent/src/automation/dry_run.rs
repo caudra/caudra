@@ -1,5 +1,6 @@
 //! Dry runs: a finished firing's event run again against the script on disk now, the session's
-//! args and a copy of its automation's state, with `now()` pinned to the firing's time. The actor
+//! args and a copy of its automation's state, with the seed, clock and `http()` answers its
+//! journal kept. The actor
 //! gathers what one needs; the run goes off the actor, one at a time per runtime, performs and
 //! stores nothing, and answers with a trace that renders like a real firing's, or `Unavailable`
 //! once the runtime stopped.
@@ -9,14 +10,14 @@ use std::sync::Arc;
 
 use async_lock::Semaphore;
 use caudra_automation::catalog::CatalogEntry;
-use caudra_automation::engine::FiringLimits;
+use caudra_automation::engine::Program;
 use caudra_automation::event::{Event, EventDetail};
-use caudra_automation::host::{ActionRequest, HttpRequest, HttpTarget, request_hash};
+use caudra_automation::host::{ActionRequest, HttpRequest, HttpTarget};
 use caudra_automation::limits::LimitRefusal;
 use caudra_automation::matcher::first_match;
 use caudra_automation::meta::Trigger;
 use caudra_automation::replay::{
-    Answer, DRY_RUN_ID, DryAction, DryRun, JournalEntry, JournalResult, dry_run,
+    Answer, DRY_RUN_ID, DryAction, DryRun, JournalEntry, dry_run, journal_digest,
 };
 use caudra_automation::request::{
     AutomationError, AutomationResponse, REPLAY_EVENT_CUT, REPLAY_EVENT_UNREADABLE,
@@ -34,7 +35,7 @@ use super::manager::{
     Disposition, Topics, delivery_terms, disposition, end_error, end_reason, trigger_index,
 };
 use super::messaging::Outgoing;
-use super::store::{error_view, source_line};
+use super::store::{RecordedRun, error_view};
 use crate::cancel::{CancelToken, CancelTrigger};
 
 /// Dry runs that run at once in one session; later ones wait their turn off the actor.
@@ -54,16 +55,17 @@ pub(super) struct DryRunJob {
     /// The firing it replays, as this session's journal keeps it.
     pub(super) replayed: FiringDetail,
     pub(super) event: Event,
-    /// The script on disk now, and its source.
+    /// The script on disk now, type-checked.
     pub(super) entry: CatalogEntry,
-    pub(super) source: String,
+    pub(super) program: Arc<Program>,
     /// The entry of the script's triggers the event runs under.
     pub(super) trigger_index: u32,
     pub(super) args: Map<String, Value>,
     /// A copy of the automation's state, and its revision.
     pub(super) state: Value,
     pub(super) revision: u64,
-    pub(super) journal: Vec<JournalEntry>,
+    /// The replayed firing's journal, when it is kept.
+    pub(super) recorded: Option<RecordedRun>,
     /// What the automation's limits answer now.
     pub(super) admission: Result<(), LimitRefusal>,
 }
@@ -141,33 +143,39 @@ impl DryRunJob {
             replayed,
             event,
             entry,
-            source,
+            program,
             trigger_index,
             args,
             state,
             revision,
-            journal,
+            recorded,
             admission,
         } = self;
         let original = replayed.firing;
-        let at = original.started_at.unwrap_or(original.queued_at);
+        let (seed, at, journal) = match recorded {
+            Some(run) => (
+                run.seed,
+                i64::try_from(run.start_unix_ms).unwrap_or(i64::MAX),
+                run.http,
+            ),
+            None => (
+                0,
+                original.started_at.unwrap_or(original.queued_at),
+                Vec::new(),
+            ),
+        };
         let report = dry_run(DryRun {
-            source: &source,
-            meta: &entry.meta,
+            program: &program,
             event: &event,
             state: &state,
             args: &args,
-            limits: &FiringLimits::default(),
+            seed,
             now_ms: at,
             journal: &journal,
             admission,
         });
         let end = &report.outcome.end;
         let error = end_error(end);
-        let error_source = error
-            .as_ref()
-            .and_then(|error| error.line)
-            .and_then(|line| source_line(&source, line));
         let status = match disposition(end, original.trigger) {
             Disposition::Finish(status) => status,
             Disposition::Defer(_) => FiringStatus::Deferred,
@@ -204,7 +212,7 @@ impl DryRunJob {
                 state_patch: report.outcome.state.map(|change| change.patch),
                 patch_cut: false,
                 actions,
-                error_source,
+                error_source: None,
             },
             answers: report.actions.iter().map(|action| action.answer).collect(),
             limited: report.limited,
@@ -243,7 +251,7 @@ fn action_rows(
         .map(|action| {
             let request = action.request.to_journal();
             let error = match action.answer {
-                Answer::Journal | Answer::Cut => journaled_failure(&mut unmatched, &request),
+                Answer::Journal => journaled_failure(&mut unmatched, &action.request),
                 Answer::Recorded | Answer::Stubbed => None,
             };
             let seq = u64::from(action.site.seq);
@@ -277,16 +285,19 @@ fn action_rows(
 }
 
 /// The failure the journal answered `request` with, taking the entry the dry run took: the
-/// first one left with the same request hash.
-fn journaled_failure(unmatched: &mut Vec<&JournalEntry>, request: &Value) -> Option<String> {
-    let hash = request_hash(request);
-    let index = unmatched
-        .iter()
-        .position(|entry| entry.request_hash == hash)?;
-    match &unmatched.remove(index).result {
-        JournalResult::Failure(failure) => Some(failure.to_string()),
-        JournalResult::Response(_) | JournalResult::Cut => None,
-    }
+/// first one left with the same request digest.
+fn journaled_failure(
+    unmatched: &mut Vec<&JournalEntry>,
+    request: &ActionRequest,
+) -> Option<String> {
+    let digest = journal_digest(request);
+    let index = unmatched.iter().position(|entry| entry.request == digest)?;
+    unmatched
+        .remove(index)
+        .result
+        .as_ref()
+        .err()
+        .map(ToString::to_string)
 }
 
 /// What a real row names as the action's target, with the placeholder for a run id: the run,

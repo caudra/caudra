@@ -300,8 +300,8 @@ Example: `const run = await workflow.start(\"review\", { args: { objective: \"re
 
 pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
     namespace: AUTOMATION_MODULE,
-    summary: "`automation`: inspect and manage this session's automations (Rhai scripts reacting to session events): `automation.list`, `.validate`, `.history`, `.arm`, `.disarm`, `.delete`.",
-    page: "automation: this session's automations, short Rhai scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. If `session_dir` is absent, report that instead of writing elsewhere. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
+    summary: "`automation`: inspect and manage this session's automations (TypeScript scripts reacting to session events): `automation.list`, `.validate`, `.history`, `.arm`, `.disarm`, `.delete`.",
+    page: "automation: this session's automations, short TypeScript scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. If `session_dir` is absent, report that instead of writing elsewhere. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
 Answers are the runtime's own records as objects.",
     members: &[
         MemberDoc {
@@ -318,7 +318,7 @@ Answers are the runtime's own records as objects.",
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Parses the header of `name`, compiles the script, checks the args its body reads, and runs the body once per trigger against a canned event, performing nothing. Returns `{ name, ok, report }`.",
+            page: "Reads the `meta` header of `name`, type-checks the script, and runs the body once per trigger against a canned event, performing nothing. Returns `{ name, ok, report }`. A type error in `report` gives its line and column, and an armed script must pass the same check.",
         },
         MemberDoc {
             name: "history",

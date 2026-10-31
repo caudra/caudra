@@ -22,7 +22,7 @@ const TOP_LEVEL: &str = "";
 /// Where `caudra-automation` keeps the examples its tests replay, from this
 /// crate's directory.
 const EXAMPLES_DIR: &str = "../caudra-automation/tests/examples";
-const EXAMPLE_EXTENSION: &str = "rhai";
+const EXAMPLE_EXTENSION: &str = "ts";
 /// Every example in [`EXAMPLES_DIR`], in teaching order: one session first,
 /// then unattended sessions and other services, then a swarm.
 const AUTOMATION_EXAMPLES: [&str; 18] = [
@@ -309,7 +309,7 @@ fn write_pattern(out: &mut String, name: &str, source: &str) {
     if !needs.is_empty() {
         writeln!(out, "Needs {}{SENTENCE_END}\n", needs.join(NEEDS_SEPARATOR)).unwrap();
     }
-    writeln!(out, "```rhai\n{}\n```\n", source.trim_end()).unwrap();
+    writeln!(out, "```ts\n{}\n```\n", source.trim_end()).unwrap();
 }
 
 #[cfg(test)]
@@ -346,20 +346,20 @@ mod tests {
         source: Source::Examples(&[]),
     };
     const NUDGE: &str = "nudge";
-    const NUDGE_SOURCE: &str = r#"let meta = #{
+    const NUDGE_SOURCE: &str = r#"export const meta = {
     name: "nudge",
     description: "Ask for the tests when a turn ends",
-    triggers: [#{ kind: "idle" }],
+    triggers: [{ kind: "idle" }],
 };
-message("Run the tests.");"#;
+await message("Run the tests.");"#;
     const DESK: &str = "desk";
-    const DESK_SOURCE: &str = r#"let meta = #{
+    const DESK_SOURCE: &str = r#"export const meta = {
     name: "desk",
     description: "Hand review requests to a workflow.",
-    triggers: [#{ kind: "message_received", consume: true }],
+    triggers: [{ kind: "message_received", consume: true }],
     workflows: ["review-changes"],
 };
-start_workflow("review-changes", #{ scope: "main" });
+await start_workflow("review-changes", { scope: "main" });
 "#;
 
     #[test]
@@ -465,10 +465,10 @@ start_workflow("review-changes", #{ scope: "main" });
         write_pattern(&mut out, NUDGE, NUDGE_SOURCE);
         write_pattern(&mut out, DESK, DESK_SOURCE);
         let expected = format!(
-            "### {NUDGE}\n\nAsk for the tests when a turn ends.\n\n```rhai\n{NUDGE_SOURCE}\n```\n\n\
+            "### {NUDGE}\n\nAsk for the tests when a turn ends.\n\n```ts\n{NUDGE_SOURCE}\n```\n\n\
              ### {DESK}\n\nHand review requests to a workflow.\n\n\
              Needs `experimental.cross_session_messaging` and `experimental.workflows`.\n\n\
-             ```rhai\n{}\n```\n\n",
+             ```ts\n{}\n```\n\n",
             DESK_SOURCE.trim_end()
         );
         assert_eq!(out, expected);

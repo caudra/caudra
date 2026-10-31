@@ -44,7 +44,7 @@ const CONFIG_DIR: &str = "config";
 const PROJECT_DIR: &str = "project";
 const CAUDRA_DIR: &str = ".caudra";
 const AUTOMATIONS_DIR: &str = "automations";
-const SCRIPT_EXTENSION: &str = "rhai";
+const SCRIPT_EXTENSION: &str = "ts";
 const TITLE: &str = "Automation fixture";
 const MODE: &str = "build";
 const SPAWNS: &str = "the fixture's runtime must spawn";
@@ -526,14 +526,14 @@ impl AutomationFixture {
         self.config_dir().join(AUTOMATIONS_DIR)
     }
 
-    /// `<name>.rhai` in `dir`: a header naming `name` and [`DESCRIPTION`] with `fields`, then
+    /// `<name>.ts` in `dir`: a header naming `name` and [`DESCRIPTION`] with `fields`, then
     /// `body` from line 2.
     pub fn script(&self, dir: &Path, name: &str, fields: &str, body: &str) -> PathBuf {
         self.write(
             dir,
             name,
             &format!(
-                "let meta = #{{ name: \"{name}\", description: \"{DESCRIPTION}\", {fields} }};\n{body}"
+                "export const meta = {{ name: \"{name}\", description: \"{DESCRIPTION}\", {fields} }};\n{body}"
             ),
         )
     }
@@ -628,16 +628,17 @@ mod tests {
     use super::{AutomationFixture, AutomationRuntime, fs, until};
 
     const NAME: &str = "git-probe";
-    const TRIGGERS: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const TRIGGERS: &str = r#"triggers: [{ kind: "armed" }]"#;
     const BODY: &str = r#"
+        let comparison: GitComparison | null;
         try {
-            let comparison = git_compare("main");
-            if comparison != () && comparison.behind == 0 { skip("current"); }
-            throw "wrong repository";
-        } catch (err) {
-            if err.kind == "unavailable" { skip("remote"); }
-            throw err;
+            comparison = await git_compare("main");
+        } catch (error) {
+            if ((error as AutomationError).kind === "unavailable") { skip("remote"); }
+            throw error;
         }
+        if (comparison !== null && comparison.behind === 0) { skip("current"); }
+        throw new Error("wrong repository");
     "#;
     const CURRENT: &str = "current";
     const REMOTE: &str = "remote";

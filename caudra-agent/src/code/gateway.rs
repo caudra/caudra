@@ -1272,7 +1272,7 @@ mod tests {
     const RESUME: &str = "resume";
     const AUTOMATION_NAME: &str = "reviewed-script";
     const AUTOMATION_ARM_SCOPE: &str = "arm:reviewed-script";
-    const AUTOMATION_FIELDS: &str = r#"triggers: [#{ kind: "idle" }], args: #{ count: #{ type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: #{ reply: true }, workflows: ["review"]"#;
+    const AUTOMATION_FIELDS: &str = r#"triggers: [{ kind: "idle" }], args: { count: { type: "int", default_value: 3 } }, network: ["https://example.com"], secrets: ["EXAMPLE_TOKEN"], messaging: { reply: true }, workflows: ["review"]"#;
     const AUTOMATION_PROMPT: &str = "the automation must wait for permission";
 
     #[derive(Debug, PartialEq)]

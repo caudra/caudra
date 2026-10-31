@@ -1,6 +1,6 @@
-//! Runtime-neutral automations: Rhai scripts whose triggers react to session events, whose
-//! conditions are ordinary Rhai, and whose actions go through a small host ABI. Pure: no I/O
-//! beyond reading the system time-zone database, and the caller supplies the clock.
+//! Automations: TypeScript scripts whose triggers react to session events and whose actions go
+//! through a small host ABI, run on the deterministic JavaScript runtime. No I/O beyond reading
+//! the system time-zone database; the caller supplies the clock and performs every action.
 
 #![forbid(unsafe_code)]
 

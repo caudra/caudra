@@ -30382,7 +30382,7 @@ pub(crate) mod automation_runtime {
     const NOTHING_CLAIMED: &str = "a turn that is not admitted must leave its item in the outbox";
     const STOPPING_IS_NO_FAILURE: &str =
         "a runtime that stopped keeps its items, which is no failure to show";
-    const ARMED_TRIGGER: &str = r#"triggers: [#{ kind: "armed" }]"#;
+    const ARMED_TRIGGER: &str = r#"triggers: [{ kind: "armed" }]"#;
     const STORED_ARMED: &str = "nightly";
     const GOAL: &str = "the tests pass";
     const OTHER_GOAL: &str = "the build is green";
@@ -30479,7 +30479,7 @@ pub(crate) mod automation_runtime {
             &fixture.user_scripts(),
             COURIER,
             ARMED_TRIGGER,
-            &format!(r#"message("{COURIER_MESSAGE}");"#),
+            &format!(r#"await message("{COURIER_MESSAGE}");"#),
         );
         fixture
     }

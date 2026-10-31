@@ -7318,7 +7318,7 @@ return { report: first.output };
 "#;
     const PROJECT_WORKFLOWS: &str = ".caudra/workflows";
     const WORKFLOW_EXTENSION: &str = "ts";
-    const SCRIPT_EXTENSION: &str = "rhai";
+    const AUTOMATION_EXTENSION: &str = "ts";
     const ANSWER: &str = "the worker's findings";
     const PROMPT: &str = "what did the workflow find?";
     const SECOND_PROMPT: &str = "and now?";
@@ -9397,11 +9397,11 @@ return { report: first.output };
     /// A tool no session offers, so a call to it fails and the run asks the model again.
     const UNOFFERED_TOOL: &str = "unoffered_tool";
     const UNOFFERED_CALL: &str = "unoffered-call";
-    const ARMED_TRIGGER: &str = r#"#{ kind: "armed" }"#;
-    const IDLE_TRIGGER: &str = r#"#{ kind: "idle" }"#;
-    const GOAL_FINISHED_TRIGGER: &str = r#"#{ kind: "goal_finished" }"#;
+    const ARMED_TRIGGER: &str = r#"{ kind: "armed" }"#;
+    const IDLE_TRIGGER: &str = r#"{ kind: "idle" }"#;
+    const GOAL_FINISHED_TRIGGER: &str = r#"{ kind: "goal_finished" }"#;
     const ARM_ALWAYS: &str = r#"arm: "always""#;
-    const LOG_BODY: &str = r#"log("seen");"#;
+    const LOG_BODY: &str = r#"await log("seen");"#;
     const FALLBACK_PLAN: &str = "fallback-plan.md";
     const AUTOMATION_START_MS: i64 = 1_790_000_000_000;
     const AUTOMATION_TITLE: &str = "Ship the release";
@@ -9489,14 +9489,14 @@ return { report: first.output };
         }
     }
 
-    /// `<name>.rhai` in `dir`, a user script, which needs no trust.
+    /// `<name>.ts` in `dir`, a user script, which needs no trust.
     fn write_script(dir: &Path, name: &str, triggers: &[&str], fields: &[&str], body: &str) {
         let fields: String = fields.iter().map(|field| format!(", {field}")).collect();
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
-            dir.join(format!("{name}.{SCRIPT_EXTENSION}")),
+            dir.join(format!("{name}.{AUTOMATION_EXTENSION}")),
             format!(
-                "let meta = #{{ name: \"{name}\", description: \"{AUTOMATION_DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
+                "export const meta = {{ name: \"{name}\", description: \"{AUTOMATION_DESCRIPTION}\", triggers: [{}]{fields} }};\n{body}",
                 triggers.join(", ")
             ),
         )
@@ -9504,15 +9504,15 @@ return { report: first.output };
     }
 
     fn message_body() -> String {
-        format!(r#"message("{AUTOMATION_MESSAGE}");"#)
+        format!(r#"await message("{AUTOMATION_MESSAGE}");"#)
     }
 
     fn goal_body() -> String {
-        format!(r#"set_goal("{GOAL}", #{{ replace: false }});"#)
+        format!(r#"await set_goal("{GOAL}", {{ replace: false }});"#)
     }
 
     fn guide_body() -> String {
-        format!(r#"message("{GUIDANCE}", #{{ delivery: "guide" }});"#)
+        format!(r#"await message("{GUIDANCE}", {{ delivery: "guide" }});"#)
     }
 
     fn unoffered_call() -> StreamResponse {

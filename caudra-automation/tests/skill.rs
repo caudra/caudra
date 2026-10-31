@@ -9,16 +9,16 @@ use caudra_automation::AUTOMATION_SKILL;
 use caudra_automation::meta::parse_meta;
 use caudra_automation::validate::validate;
 
-const RHAI_FENCE: &str = "```rhai\n";
+const TS_FENCE: &str = "```ts\n";
 const FENCE: &str = "```";
-const HEADER_START: &str = "let meta = #{";
+const HEADER_START: &str = "export const meta = {";
 const FRONTMATTER_OPEN: &str = "---\n";
 const FRONTMATTER_CLOSE: &str = "\n---\n";
 const NAME_LINE: &str = "name: caudra-automation-dev";
 const DESCRIPTION_KEY: &str = "description:";
 const HEADING: &str = "# Writing Caudra automations";
 const EXAMPLES_DIR: &str = "tests/examples";
-const EXAMPLE_EXTENSION: &str = "rhai";
+const EXAMPLE_EXTENSION: &str = "ts";
 /// The tested examples the guide embeds, in the order it shows them.
 const EMBEDDED_EXAMPLES: [&str; 14] = [
     "follow-up",
@@ -45,11 +45,11 @@ const UNNAMED_SKILL: &str = "the frontmatter names the skill";
 const UNDESCRIBED: &str = "the frontmatter describes the skill for the model to pick it by";
 const FRONTMATTER_LEAKED: &str = "the body starts at the heading, after the frontmatter";
 
-/// The fenced `rhai` blocks that hold a whole script, exactly as written. Fragments without a
+/// The fenced `ts` blocks that hold a whole script, exactly as written. Fragments without a
 /// header illustrate a point and are not run.
 fn complete_scripts() -> Vec<&'static str> {
     AUTOMATION_SKILL
-        .split(RHAI_FENCE)
+        .split(TS_FENCE)
         .skip(1)
         .filter_map(|rest| rest.split_once(FENCE).map(|(block, _)| block))
         .filter(|block| block.starts_with(HEADER_START))
@@ -72,7 +72,7 @@ fn every_complete_script_validates_and_smoke_runs() {
         "{TOO_FEW_SCRIPTS}"
     );
     for script in scripts {
-        if let Err(error) = validate(script, NOW_MS) {
+        if let Err(error) = smol::block_on(validate(script, NOW_MS)) {
             let name = parse_meta(script).map(|meta| meta.name);
             panic!("{name:?}: {error}");
         }
