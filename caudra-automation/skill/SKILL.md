@@ -571,7 +571,7 @@ Sets the session's pause latch, as Esc Esc does. Every automation in the session
 
 ### Per-firing limits
 
-A firing may use a compute budget of 2,000 interrupt polls, about ten million simple loop iterations, 64 MiB of memory, 120 seconds of wall time including host calls, 32 actions, 64 log lines, 4 calls to `message` and `set_goal` together, and 4 `git_compare` queries. Reaching any of them stops the firing. Time spent waiting on a host call costs no compute.
+A firing may use a compute budget of 2,000 interrupt polls, about ten million simple loop iterations, 64 MiB of memory, 16 MiB of arguments for calls that have not returned, 120 seconds of wall time including host calls, 32 actions, 64 log lines, 4 calls to `message` and `set_goal` together, 4 `git_compare` queries, and 65,536 values or 16 MiB made by the methods of untrusted values. Reaching any of them stops the firing. Time spent waiting on a host call costs no compute.
 
 ### Errors
 
