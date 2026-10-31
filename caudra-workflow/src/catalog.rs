@@ -14,7 +14,8 @@ pub const SCRIPT_EXTENSIONS: [&str; 2] = ["ts", "js"];
 /// The extension of the Rhai workflows earlier releases ran.
 pub const RHAI_EXTENSION: &str = "rhai";
 /// Why discovery refuses a `.rhai` file.
-pub const RHAI_REFUSED: &str = "Rhai workflows no longer run; rewrite this one in TypeScript, see https://caudra.ai/docs/workflows/#write-one";
+pub const RHAI_REFUSED: &str =
+    "Rhai workflows no longer run. Rewrite this one in TypeScript: https://caudra.ai/docs/workflows/#write-one";
 
 /// Whether `file_name` is where the script named `name` may live: `name.ts` or `name.js`.
 pub fn is_script_file_of(name: &str, file_name: &str) -> bool {

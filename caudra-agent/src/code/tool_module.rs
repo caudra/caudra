@@ -209,7 +209,7 @@ Example: `const env = await host.environment()`, then `env.commands.filter((c) =
 pub static WORKFLOW_DOC: ModuleDoc = ModuleDoc {
     namespace: WORKFLOW_MODULE,
     summary: "`workflow`: durable multi-agent workflows, scripted plans that launch subagents in phases: `workflow.list`, `.start`, `.status` and more.",
-    page: "workflow: durable, multi-agent workflows: scripted plans that launch subagents in phases, keep a journal, and can be paused and resumed. A run outlives the call that started it, so every call answers at once. Read progress back with `workflow.status`. A run's completion is reported to you later, so start it and carry on rather than wait: a snippet cannot sleep.\n\
+    page: "workflow: durable, multi-agent workflows: TypeScript or JavaScript scripts that launch subagents in phases, keep a journal, and can be paused and resumed. Load the `caudra-workflow-dev` skill before writing or debugging one. A run outlives the call that started it, so every call answers at once. Read progress back with `workflow.status`. A run's completion is reported to you later, so start it and carry on rather than wait: a snippet cannot sleep.\n\
 Answers are the runtime's own records as objects (`status` is `active`, `paused`, `budget_limited`, `interrupted`, `completed`, `cancelled` or `failed`).\n\
 Example: `const run = await workflow.start(\"review\", { args: { objective: \"review the open PR\" } })`, then later `await workflow.status({ run_id: run.run_id })`.",
     members: &[
@@ -227,7 +227,7 @@ Example: `const run = await workflow.start(\"review\", { args: { objective: \"re
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Parses, compiles and smoke-runs `name` against a canned host without launching agents. Returns `{ name, ok, report }`.",
+            page: "Reads the header of `name`, type-checks it, and smoke-runs it against a canned host without launching agents. Returns `{ name, ok, report }`, and a type error in `report` gives its line and column.",
         },
         MemberDoc {
             name: "start",
@@ -235,7 +235,7 @@ Example: `const run = await workflow.start(\"review\", { args: { objective: \"re
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Launches `name` and returns the run's snapshot at once, `run_id` included. The run continues in the background. The script reads `args` as `args`, and `objective` or `query` becomes the run's objective. `agent_budget` caps the agents it may launch. Only trusted definitions start: built-in and user scripts are trusted, and a project script must be approved in `/workflows` first.",
+            page: "Launches `name` and returns the run's snapshot at once, `run_id` included. The run continues in the background. The script reads `args` as `args`, and `objective` or `query` becomes the run's objective. `agent_budget` caps the agents it may launch. Only trusted definitions start: built-in and user scripts are trusted, and a project script must be approved in `/workflows` first. A script that fails the type check does not start.",
         },
         MemberDoc {
             name: "status",

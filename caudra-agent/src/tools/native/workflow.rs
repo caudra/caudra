@@ -25,12 +25,12 @@ use crate::tools::{DescriptionContext, ToolAudience, ToolContext, ToolLive};
 use crate::types::{TextOutput, ToolOutput, WorkflowRunCard, counted, format_live_duration};
 use crate::workflow::{Progress, WorkflowHandle};
 
-pub const DESCRIPTION: &str = "Run durable, multi-agent workflows: scripted plans that launch subagents in phases, keep a journal, and can be paused and resumed.
+pub const DESCRIPTION: &str = "Run durable, multi-agent workflows: TypeScript or JavaScript scripts that launch subagents in phases, keep a journal, and can be paused and resumed.
 
 Actions:
 - `list`: every workflow this session can launch, with its source, trust state, and description. Invalid scripts are listed with their error.
-- `validate`: parse, compile, and smoke-run `name` against a canned host without launching agents.
-- `start`: launch `name` with `args` (an object the script reads as `args`; `objective` or `query` becomes the run's objective) and an optional `agent_budget`. Only trusted definitions start: built-in and user scripts always are, a project script must be approved first via `/workflows`. Returns immediately with the run id; the run continues in the background and its agents' results are not returned here.
+- `validate`: read the header of `name`, type-check it, and smoke-run it against a canned host without launching agents.
+- `start`: launch `name` with `args` (an object the script reads as `args`; `objective` or `query` becomes the run's objective) and an optional `agent_budget`. Only trusted definitions start: built-in and user scripts always are, a project script must be approved first via `/workflows`. A script that fails the type check does not start. Returns immediately with the run id; the run continues in the background and its agents' results are not returned here.
 - `status`: the run named by `run_id`, or every run of the session when omitted. Poll it to see the current phase, the phases entered so far, the agent roster, usage, and, once the run has ended, its `result` or `error`.
 - `inspect`: one run in full, from any session: its snapshot, every journaled host call with timings and a bounded result or error, and its timeline of phases and log lines.
 - `history`: recent runs of earlier sessions, newest first, each with the title of the session that ran it. View only: a run resumes only in the session that started it.
