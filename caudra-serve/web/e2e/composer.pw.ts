@@ -19,7 +19,7 @@ import {
   STEER_REPLY
 } from "./model"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
-import { NEWER_SERVER, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
+import { NEWER_SERVER, PDF_FEATURE, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 
 const UNSENT = "Keep this per-session draft."
 const LARGE_TEXT = "Large pasted context.\n".repeat(1800)
@@ -94,7 +94,10 @@ test("composer shares its server queue, favourites, file context and rewind acro
       .getByRole("button", { name: "Close", exact: true })
       .click()
   await expect(page.getByRole("dialog", { name: "Session settings", exact: true })).not.toBeVisible()
-  await expect(page.getByRole("button", { name: `Attach PDF · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+  if (features.includes(PDF_FEATURE))
+    await expect(page.getByRole("button", { name: "Attach PDF", exact: true })).toBeEnabled()
+  else
+    await expect(page.getByRole("button", { name: `Attach PDF · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
 
   await input.click()
   await input.fill("/comp")
