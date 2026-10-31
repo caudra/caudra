@@ -2744,6 +2744,7 @@ impl ToolOutputLines {
                 "automation",
                 "batch",
                 "execution_environment",
+                "html_render",
                 "list_sessions",
                 "publish_message",
                 "question",
