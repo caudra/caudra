@@ -201,9 +201,9 @@ You add the `analytics` server of the [HTTP example](/docs/mcp/#http) to `~/.con
 Call these with the `code` tool: `await <server>.<tool>(...)`. This list is complete: do not guess other names.
 
 ## analytics (connected, 1 tool)
-- run_query(*, sql: str) -> Any: Run a read-only SQL query against the warehouse.
+- run_query(input: { sql: string }): Promise<any>: Run a read-only SQL query against the warehouse.
 ## github (connected, 1 tool)
-- list_issues(*, owner: str, repo: str) -> Any: List the open issues of a repository.
+- list_issues(input: { owner: string; repo: string }): Promise<any>: List the open issues of a repository.
 </system-reminder>
 ```
 
