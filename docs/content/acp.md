@@ -68,7 +68,7 @@ When no provider is signed in and neither `-m` nor `default_model` names a model
 - **Live tool calls.** Tool progress streams as it happens, including batched calls, with diffs, structured shell output, usage, and spend. See [Turn updates](#turn-updates).
 - **Permissions and questions.** Tool permission prompts and the `question` tool appear in the editor. See [Permissions and questions](#permissions-and-questions).
 - **Subagents and background tasks.** The editor sees what subagents do and which shell commands run in the background, in the richest form it supports. It can also send a running subagent guidance and read its transcript. See [Subagents and background tasks](#subagents-and-background-tasks).
-- **Images and context.** Prompts can include images, editor-attached text, and links to files in the session's directory. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).
+- **Images and context.** Prompts can include images, PDFs, editor-attached text, and links to files in the session's directory. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).
 - **MCP servers.** Servers from `mcp.toml` and the stdio and HTTP servers the editor passes. See [Sessions](#sessions).
 
 ## Sessions
@@ -110,7 +110,7 @@ A session can go back to before one of its prompts, named by the `messageId` its
 
 | Method | What it does |
 | --- | --- |
-| `_caudra/session/rewind` | Takes `sessionId` and `messageId`. Moves the conversation of a session this connection has open back to before that prompt, as a [conversation revert](/docs/sessions/#conversation-revert) in the TUI does, and answers `{"prompt": […]}`, the prompt as content blocks for the client to edit and send again. Text and images come back as they were sent. A line that only mentions a file in the session's directory comes back as a `resource_link` to that file |
+| `_caudra/session/rewind` | Takes `sessionId` and `messageId`. Moves the conversation of a session this connection has open back to before that prompt, as a [conversation revert](/docs/sessions/#conversation-revert) in the TUI does, and answers `{"prompt": […]}`, the prompt as content blocks for the client to edit and send again. Text, images, and PDFs come back as they were sent, each PDF read back from the media store. A line that only mentions a file in the session's directory comes back as a `resource_link` to that file |
 | `_caudra/session/retry` | Takes `sessionId`, and optionally `prompt` and `_meta`. Rewinds to before the last prompt you wrote and runs it again, or runs `prompt` in its place. `_meta` takes what a `session/prompt` takes, so `_meta.caudra.messageId` names the new message. Caudra answers it as it answers `session/prompt`, when the new turn ends |
 | `_caudra/session/fork` | Takes the `session/fork` params and `messageId`. Forks the stored session as `session/fork` does, and answers as it does, but the new session stops before that prompt, as [**Fork here**](/docs/sessions/#fork-boundaries) on a prompt does in the TUI |
 
@@ -172,7 +172,11 @@ Every prompt has an id. Caudra takes it from the request's `_meta.promptId` when
 
 A `resource_link` block whose `file://` URI names a file in the session's working directory reaches the agent as an [@ mention](/docs/context/#mention-a-file-with) of that file does in the TUI. Caudra reads the file when the prompt is sent and puts its contents in the request ahead of the prompt. A link to a file outside the working directory, or to one that does not exist, fails with `invalid_params` and `a file resource link must name a file in the session's directory: <uri>`. A link to a directory, or with another scheme, reaches the agent as the text `[Resource: <uri>]`.
 
-A prompt takes text, images, and embedded text resources. Caudra cannot pass an embedded binary resource to the model, such as a PDF in a `resource` block with a `blob`. A prompt that carries one fails with `invalid_params` and `Caudra cannot pass a binary resource to the model: <MIME type>`, and no turn starts.
+A prompt takes text, images, embedded text resources, and PDFs. Caudra cannot pass any other embedded binary resource to the model. A prompt that carries one fails with `invalid_params` and `Caudra cannot pass a binary resource to the model: <MIME type>`, and no turn starts.
+
+A PDF is a `resource` block whose `mimeType` is `application/pdf` and whose `blob` holds the file in base64. Caudra stores it in the media store and puts it in the request ahead of the prompt's text. A model that cannot read PDFs gets a note in its place with the file's name and page count. The PDFs in one prompt may total 16 MiB. A prompt over that fails with `invalid_params` and `this prompt's PDFs are too large to send`. The pages one request may carry depend on the model, as [`webfetch`](/docs/tools/#webfetch) describes, and fetched and attached PDFs share them. A prompt whose PDFs have more pages fails with `invalid_params` and `this prompt's PDFs have more pages than the model reads in one request`. Caudra counts a PDF's pages from the page objects in the file, or from its size when it cannot read them all, so the count can be higher than the real one.
+
+A client that opted into structured output sees a prompt's PDFs in its echo and in a `session/load` replay as one more `user_message_chunk` with empty text. Its `_meta.caudra.documents` lists each PDF with `url`, `filename`, `page_count`, and `stored`. `stored` holds the file's `sha256` and `bytes`, and the [media endpoints](/docs/serve/#media-and-html-previews-experimental) serve the file by that hash. Other clients do not receive that chunk.
 
 A second prompt to a busy session is refused with `invalid_request` (`-32600`), unless its turn was cancelled, or the prompt steers or waits in the [queue](#prompt-queue-experimental).
 
@@ -258,6 +262,7 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `task/guide` | `_caudra/task/guide` |
 | `task/list` | `_caudra/task/list` |
 | `task/transcript` | `_caudra/task/transcript` |
+| `prompt/pdf` | PDFs in prompts, as `application/pdf` blob resources |
 
 ### Bounded output pages
 

@@ -12,6 +12,7 @@
     "models/favorite",
     "task/guide",
     "task/list",
-    "task/transcript"
+    "task/transcript",
+    "prompt/pdf"
   ]
 }

@@ -505,6 +505,7 @@ fn prompt_media_stays_inline_only_for_plain_clients(replay: bool) {
         mode: AgentMode::Build,
         plan: None,
         images: vec![ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8="))],
+        documents: Vec::new(),
         mentions: Vec::new(),
         commits: Vec::new(),
         preamble: Vec::new(),

@@ -1617,6 +1617,7 @@ impl PromptContext<'_> {
             mode,
             plan: None,
             images,
+            documents: Vec::new(),
             mentions,
             commits,
             preamble: Vec::new(),

@@ -1356,7 +1356,10 @@ impl<'h> Agent<'h> {
         let mut standing = self.standing_reminders(self.history.as_slice()).await;
         if let Some(peers) = &self.peers {
             let human_input = inputs.iter().any(|input| {
-                !input.message.trim().is_empty() || !input.images.is_empty() || input.resume
+                !input.message.trim().is_empty()
+                    || !input.images.is_empty()
+                    || !input.documents.is_empty()
+                    || input.resume
             });
             let mut descriptor = peers.descriptor();
             descriptor.mode = self.mode.clone();
@@ -1401,11 +1404,16 @@ impl<'h> Agent<'h> {
 
         let mut telemetry = Vec::with_capacity(inputs.len());
         for mut input in inputs {
-            if input.message.trim().is_empty() && input.images.is_empty() {
+            if input.message.trim().is_empty()
+                && input.images.is_empty()
+                && input.documents.is_empty()
+            {
                 continue;
             }
             if let Some(store) = &media {
                 input.images = crate::media::stored_images(input.images, store.clone()).await;
+                input.documents =
+                    crate::media::stored_documents(input.documents, store.clone()).await;
             }
             telemetry.push(input.message.clone());
             let message = if queued {
@@ -1414,6 +1422,10 @@ impl<'h> Agent<'h> {
                 Message::user_display_with_images(wrapped, display, input.images)
             } else {
                 Message::user_with_images(input.message, input.images)
+            };
+            let message = Message {
+                documents: input.documents,
+                ..message
             };
             let group_id = input.message_id.unwrap_or_else(CaudraId::generate);
             self.history.push_in(message, group_id);
@@ -5533,7 +5545,7 @@ pub fn estimate_message_tokens(messages: &[Message]) -> u32 {
 /// with neither bytes nor a reference is never sent and costs nothing.
 fn document_tokens(message: &Message) -> u32 {
     let tokens: usize = message
-        .result_documents()
+        .all_documents()
         .filter(|document| document.data.is_some() || document.stored.is_some())
         .map(|document| document.page_count.saturating_mul(DOCUMENT_TOKENS_PER_PAGE))
         .sum();
@@ -8595,6 +8607,7 @@ mod tests {
             mode: AgentMode::Build,
             plan: None,
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),

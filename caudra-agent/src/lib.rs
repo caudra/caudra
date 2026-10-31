@@ -224,6 +224,8 @@ pub struct AgentInput {
     /// its own target, and that one wins while planning.
     pub plan: Option<PlanTarget>,
     pub images: Vec<ImageSource>,
+    /// PDFs the user attached, which the model reads before `message`.
+    pub documents: Vec<DocumentSource>,
     /// Files the caller asked to have inlined, declared rather than parsed out
     /// of `message`: `@` is too common in prose for a scan to be safe here, and
     /// the composer already knows which of them resolved to a real path.

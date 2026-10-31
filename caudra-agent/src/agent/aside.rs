@@ -160,6 +160,7 @@ pub async fn run_aside(
         mode: AgentMode::ReadOnly,
         plan: None,
         images: question.images,
+        documents: Vec::new(),
         mentions: question.mentions,
         commits: question.commits,
         preamble: Vec::new(),

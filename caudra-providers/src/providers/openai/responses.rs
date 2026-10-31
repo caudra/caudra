@@ -108,13 +108,7 @@ fn function_output(text: &str, documents: Option<&[DocumentSource]>) -> Value {
     let files: Vec<Value> = documents
         .unwrap_or_default()
         .iter()
-        .filter_map(|document| {
-            Some(json!({
-                "type": "input_file",
-                "filename": document.filename.as_deref().unwrap_or(UNNAMED_PDF),
-                "file_data": document.data_url()?,
-            }))
-        })
+        .filter_map(input_file)
         .collect();
     if files.is_empty() {
         return json!(text);
@@ -123,12 +117,25 @@ fn function_output(text: &str, documents: Option<&[DocumentSource]>) -> Value {
     Value::Array(text.into_iter().chain(files).collect())
 }
 
+/// `document` as an `input_file`, unless its bytes are not held.
+fn input_file(document: &DocumentSource) -> Option<Value> {
+    Some(json!({
+        "type": "input_file",
+        "filename": document.filename.as_deref().unwrap_or(UNNAMED_PDF),
+        "file_data": document.data_url()?,
+    }))
+}
+
 pub(crate) fn convert_input(messages: &[Message]) -> Value {
     let mut input = Vec::new();
 
     for msg in messages {
         match msg.role {
             Role::User => {
+                let files: Vec<Value> = msg.documents.iter().filter_map(input_file).collect();
+                if !files.is_empty() {
+                    input.push(json!({"type": "message", "role": "user", "content": files}));
+                }
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text } => {
@@ -948,10 +955,10 @@ mod tests {
     use super::*;
     use crate::invalid_tool_input;
     use crate::providers::test_support::{
-        DOCUMENT_DATA, DOCUMENT_NAME, DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT, assert_peer_framing,
-        automation_event_origin, document, fetch_exchange, fetched_document, pasted_image,
-        peer_message_origin, restored, task_event_origin, task_observation_with_output_refs,
-        unavailable_note, workflow_event_origin,
+        DOCUMENT_DATA, DOCUMENT_NAME, DOCUMENT_QUESTION, DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT,
+        assert_peer_framing, attached_document, automation_event_origin, document, fetch_exchange,
+        fetched_document, pasted_image, peer_message_origin, restored, task_event_origin,
+        task_observation_with_output_refs, unavailable_note, workflow_event_origin,
     };
     use crate::{PDF_DATA_URL_PREFIX, StandingReminderKind, SteeringKind};
     use futures_lite::io::Cursor;
@@ -1125,8 +1132,23 @@ mod tests {
         assert_eq!(wire[0]["output"], expected);
     }
 
+    #[test]
+    fn a_pdf_the_user_attached_leads_the_prompt() {
+        let wire = convert_input(&attached_document(document(Some(DOCUMENT_DATA))));
+        assert_eq!(
+            wire,
+            json!([
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_file", "filename": DOCUMENT_NAME, "file_data": format!("{PDF_DATA_URL_PREFIX}{DOCUMENT_DATA}")},
+                ]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": DOCUMENT_QUESTION}]},
+            ])
+        );
+    }
+
     #[test_case(pasted_image() ; "a_pasted_image")]
     #[test_case(fetch_exchange(document(Some(DOCUMENT_DATA))) ; "a_fetched_pdf")]
+    #[test_case(attached_document(document(Some(DOCUMENT_DATA))) ; "an_attached_pdf")]
     fn restored_media_reaches_the_wire_as_it_left_the_live_session(live: Vec<Message>) {
         let media = restored(live);
         assert_eq!(convert_input(&media.restored), convert_input(&media.live));
@@ -1142,12 +1164,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_pdf_whose_file_is_gone_reaches_the_wire_without_bytes() {
-        let media = restored(fetch_exchange(document(Some(DOCUMENT_DATA))));
+    #[test_case(fetch_exchange ; "a_fetched_pdf")]
+    #[test_case(attached_document ; "an_attached_pdf")]
+    fn a_pdf_whose_file_is_gone_reaches_the_wire_without_bytes(
+        exchange: fn(DocumentSource) -> Vec<Message>,
+    ) {
+        let media = restored(exchange(document(Some(DOCUMENT_DATA))));
         assert_eq!(
             convert_input(&media.missing),
-            convert_input(&fetch_exchange(document(None)))
+            convert_input(&exchange(document(None)))
         );
     }
 

@@ -574,6 +574,7 @@ mod tests {
             autopilot_event: None,
             standing_reminder: None,
             retained_output_refs: Vec::new(),
+            documents: Vec::new(),
         })
     }
 

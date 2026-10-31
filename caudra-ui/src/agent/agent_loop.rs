@@ -2072,6 +2072,7 @@ pub(super) mod tests {
             mode: AgentMode::Build,
             plan: None,
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: preamble.clone().into_iter().collect(),

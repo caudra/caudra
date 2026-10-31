@@ -69,6 +69,22 @@ fn initialize_names_its_features_to_structured_clients_only(structured: bool) {
     }
 }
 
+/// The web composer offers to attach a PDF only to a server that names this.
+#[test]
+fn initialize_names_pdf_prompts_and_takes_embedded_resources() {
+    let json = initialize_json_for(false, true);
+    let capabilities = &json["agentCapabilities"];
+
+    let features = capabilities["_meta"][translate::META_NAMESPACE][methods::META_FEATURES]
+        .as_array()
+        .unwrap();
+    assert!(features.contains(&json!(methods::PROMPT_PDF_FEATURE)));
+    assert_eq!(
+        capabilities["promptCapabilities"]["embeddedContext"],
+        json!(true)
+    );
+}
+
 #[test]
 fn initialize_advertises_protocol_version_one() {
     let json = initialize_json();

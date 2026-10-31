@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
-    CompactionId, CompactionStatus, CompactionUpdate, Content, ContentBlock, ContentChunk, Cost,
-    Diff, ImageContent, Meta, Notice, NoticeSeverity, Plan, PlanEntry, PlanEntryPriority,
-    PlanEntryStatus, PromptResponse, ResourceLink, SessionInfoUpdate, SessionUpdate, StopReason,
-    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
+    BlobResourceContents, CompactionId, CompactionStatus, CompactionUpdate, Content, ContentBlock,
+    ContentChunk, Cost, Diff, EmbeddedResource, EmbeddedResourceResource, ImageContent, Meta,
+    Notice, NoticeSeverity, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, PromptResponse,
+    ResourceLink, SessionInfoUpdate, SessionUpdate, StopReason, TextContent, ToolCall,
+    ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
 };
 use caudra_agent::mentions;
 use caudra_agent::tools::ToolRegistry;
@@ -18,14 +19,15 @@ use caudra_agent::types::{
 };
 use caudra_agent::{AgentInput, DoneReason, History};
 use caudra_providers::{
-    CaudraId, ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
-    TokenUsage, add_cost,
+    CaudraId, ContentBlock as MsgBlock, DocumentSource, ImageMediaType, ImageSource, Message,
+    PDF_MEDIA_TYPE, Role as MsgRole, TokenUsage, add_cost,
 };
 use caudra_storage::media::MediaStore;
 use serde_json::{Value, json};
 use tracing::warn;
 use url::Url;
 
+use crate::structured::STRUCTURED_ONLY;
 use crate::turn::{META_USAGE, PromptIdentity};
 
 /// Where Caudra's own fields live in an ACP `_meta`.
@@ -36,6 +38,8 @@ pub(crate) const META_DELAY_MS: &str = "delayMs";
 pub(crate) const RETRY_TITLE: &str = "Retrying request, attempt";
 /// The tool a call ran, which the title and kind only describe.
 pub(crate) const META_TOOL_NAME: &str = "toolName";
+/// The PDFs a user's message carried, under [`META_NAMESPACE`].
+pub(crate) const META_DOCUMENTS: &str = "documents";
 /// What a call still open when its turn ended reports.
 pub(crate) const CANCELLED_TOOL_TEXT: &str = "Cancelled";
 /// A thinking block's id is its message's id, this, and its position.
@@ -163,7 +167,7 @@ fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
 }
 
 /// A prompt as a replay of the stored conversation shows it: its text, then
-/// its images, under the id it is stored with.
+/// its images, then its PDFs, under the id it is stored with.
 pub(crate) fn prompt_echo(input: &AgentInput, store: &MediaStore) -> Vec<SessionUpdate> {
     let id = input
         .message_id
@@ -177,10 +181,38 @@ pub(crate) fn prompt_echo(input: &AgentInput, store: &MediaStore) -> Vec<Session
         let _ = source.store_in(store);
         Some(image_content(&source, data))
     });
+    let documents: Vec<_> = input
+        .documents
+        .iter()
+        .map(|document| {
+            let mut document = document.clone();
+            let _ = document.store_in(store);
+            document
+        })
+        .collect();
     text.into_iter()
         .chain(images)
         .map(|block| SessionUpdate::UserMessageChunk(chunk(block, &id)))
+        .chain(documents_update(&documents, &id))
         .collect()
+}
+
+/// The PDFs a user's message carried, as one empty chunk whose `_meta` lists
+/// them without their bytes, which a client fetches from the media store.
+/// Only a structured client reads that list, so no other is sent the chunk.
+pub(crate) fn documents_update(
+    documents: &[DocumentSource],
+    message_id: &str,
+) -> Option<SessionUpdate> {
+    (!documents.is_empty()).then(|| {
+        let meta = Meta::from_iter([(
+            META_NAMESPACE.to_owned(),
+            json!({ META_DOCUMENTS: documents, STRUCTURED_ONLY: true }),
+        )]);
+        SessionUpdate::UserMessageChunk(
+            chunk(ContentBlock::Text(TextContent::new("")), message_id).meta(meta),
+        )
+    })
 }
 
 fn image_content(source: &ImageSource, data: &str) -> ContentBlock {
@@ -721,12 +753,36 @@ fn image_block(source: &ImageSource, media: Option<&MediaStore>) -> ContentBlock
     }
 }
 
-/// A prompt handed back for its client to edit: its text, then its images.
-/// With a `root`, each line that is only an `@` mention of a whole file in
-/// it comes back as a resource link, the block that line was written from.
+/// `document` as the resource block it was attached as, read back from
+/// `media`; a note says so when it cannot be.
+fn document_block(document: &DocumentSource, media: &MediaStore) -> ContentBlock {
+    let data = document.data.clone().or_else(|| {
+        let stored = document.stored.as_ref()?;
+        media
+            .base64(&stored.sha256)
+            .inspect_err(|error| warn!(sha256 = %stored.sha256, %error, "stored PDF unreadable"))
+            .ok()
+            .flatten()
+    });
+    match data {
+        Some(data) => ContentBlock::Resource(EmbeddedResource::new(
+            EmbeddedResourceResource::BlobResourceContents(
+                BlobResourceContents::new(data.as_ref(), document.url.as_str())
+                    .mime_type(PDF_MEDIA_TYPE.to_owned()),
+            ),
+        )),
+        None => ContentBlock::Text(TextContent::new(document.unavailable_note())),
+    }
+}
+
+/// A prompt handed back for its client to edit: its text, then its images,
+/// then its PDFs. With a `root`, each line that is only an `@` mention of a
+/// whole file in it comes back as a resource link, the block that line was
+/// written from.
 pub(crate) fn prompt_blocks(
     text: &str,
     images: &[ImageSource],
+    documents: &[DocumentSource],
     media: &MediaStore,
     root: Option<&Path>,
 ) -> Vec<ContentBlock> {
@@ -740,6 +796,11 @@ pub(crate) fn prompt_blocks(
     }
     push_text(&mut blocks, &text[rest..]);
     blocks.extend(images.iter().map(|image| image_block(image, Some(media))));
+    blocks.extend(
+        documents
+            .iter()
+            .map(|document| document_block(document, media)),
+    );
     blocks
 }
 
@@ -805,6 +866,7 @@ impl<'a> Replay<'a> {
                 _ => {}
             }
         }
+        self.updates.extend(documents_update(&msg.documents, id));
     }
 
     fn assistant(&mut self, msg: &'a Message, id: String) {
@@ -883,15 +945,19 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 mod tests {
     use std::sync::Arc;
 
+    use caudra_agent::AgentMode;
     use caudra_agent::tools::{VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{ShellOutput, TodoItem};
     use caudra_config::FeatureFlags;
     use caudra_providers::{ImageSource, expand_message_in};
+    use caudra_storage::StateDir;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::test_support::{FIXTURE_MESSAGE_ID, PDF_DATA, PDF_QUESTION, PDF_URI, web_fixture};
 
     const CWD: &str = "/home/user/project";
     const HOME: &str = "/home/user";
@@ -1042,6 +1108,50 @@ mod tests {
         assert_eq!(json[0]["content"]["type"], "image");
         assert_eq!(json[0]["content"]["mimeType"], "image/png");
         assert_eq!(json[0]["content"]["data"], "b64data");
+    }
+
+    /// The web shows a prompt's PDF from `_meta.caudra.documents`, alike in
+    /// its echo and in a reload's replay, with the bytes left in the store.
+    #[test]
+    fn a_prompts_pdf_echoes_and_replays_as_the_web_reads_it() {
+        let temp = TempDir::new().unwrap();
+        let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
+        let message_id: CaudraId = FIXTURE_MESSAGE_ID.parse().unwrap();
+        let mut document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
+        let input = AgentInput {
+            message: PDF_QUESTION.into(),
+            message_id: Some(message_id),
+            mode: AgentMode::Build,
+            plan: None,
+            images: Vec::new(),
+            documents: vec![document.clone()],
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            preamble: Vec::new(),
+            thinking: Default::default(),
+            fast: false,
+            prompt: None,
+            resume: false,
+        };
+
+        let echo = json!(prompt_echo(&input, &store));
+
+        document.store_in(&store).unwrap();
+        let message = Message {
+            documents: vec![document],
+            ..Message::user(PDF_QUESTION.into())
+        };
+        let history = History::restored(expand_message_in(&message, None, message_id)).unwrap();
+        let replay = replay_history(
+            &ToolRegistry::default(),
+            &history,
+            Path::new(CWD),
+            None,
+            Some(&store),
+        );
+        assert_eq!(json!(replay), echo);
+        assert!(!echo.to_string().contains(PDF_DATA));
+        web_fixture("prompt-echo", &echo);
     }
 
     #[test_case("read", ToolKind::Read ; "read")]
