@@ -5,7 +5,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { MEDIA_PROMPT, MEDIA_REPLY } from "./model"
+import { MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
 
 interface MediaWindow extends Window {
   mediaSocket: WebSocket
@@ -65,6 +65,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   const external: string[] = []
   const ranges: string[] = []
   const tickets: string[] = []
+  const playbackRanges: string[] = []
   page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (
@@ -77,6 +78,10 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     if (new URL(request.url()).origin !== runtime.origin) external.push(request.url())
     if (request.headers().range) ranges.push(request.headers().range)
     if (request.url().includes("/frame?")) tickets.push(request.url())
+  })
+  page.on("response", (response) => {
+    if (response.url().includes("/play?") && response.status() === 206 && response.request().headers().range)
+      playbackRanges.push(response.url())
   })
   await page.addInitScript(() => {
     const NativeSocket = WebSocket
@@ -139,8 +144,13 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     .getByTestId("user-message")
     .getByRole("button", { name: "Open image: Attached image" })
     .first()
-  await expect(promptImage).toBeAttached()
-  await promptImage.click()
+  const openPromptImage = async () => {
+    await promptImage.scrollIntoViewIfNeeded()
+    await expect(promptImage.locator("canvas")).toBeVisible()
+    await expect(promptImage.locator(".media-placeholder")).toHaveCount(0)
+    await promptImage.click()
+  }
+  await openPromptImage()
   const dialog = page.getByRole("dialog", { name: "Attached image", exact: true })
   await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
   await dialog.getByRole("button", { name: "Zoom in", exact: true }).click()
@@ -243,6 +253,68 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await page.emulateMedia({ media: "screen" })
   await page.keyboard.press("Escape")
 
+  for (const [kind, bytes] of [["audio", previewWav()], ["svg", Buffer.from(PREVIEW_SVG)]] as const) {
+    const hash = createHash("sha256").update(bytes).digest("hex")
+    if (kind === "audio") {
+      let first = true
+      await page.route(`**/api/media/${hash}/play-ticket`, async (route) => {
+        const response = await route.fetch()
+        const ticket = await response.json()
+        if (first) ticket.expiresAt = new Date(Date.now() + 3_000).toISOString()
+        first = false
+        await route.fulfill({ response, json: ticket })
+      })
+    }
+    const fixture = join(process.env.E2E_ARTIFACTS!, `${info.project.name}-stored-${kind}`)
+    await writeFile(fixture, bytes)
+    await promisify(execFile)("python3", [
+      "-c",
+      `import json,pathlib,sqlite3,sys\nroot=pathlib.Path(sys.argv[1]); data=pathlib.Path(sys.argv[2]).read_bytes(); h=sys.argv[3]\ndb=next(root.rglob('caudra.db')); dest=db.parent/'media'/'sha256'/h[:2]/h[2:]; dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700); dest.write_bytes(data)\ncon=sqlite3.connect(db); con.execute("UPDATE sessions SET metadata=json_set(metadata,?,json(?))",('$.playback_fixture_'+sys.argv[4],json.dumps({'sha256':h,'bytes':len(data)},separators=(',',':')))); con.commit(); con.close()`,
+      runtime.env.XDG_STATE_HOME, fixture, hash, kind
+    ])
+    await page.evaluate(({ hash, bytes, kind }) => {
+      (window as unknown as MediaWindow).mediaSocket.dispatchEvent(new MessageEvent("message", {
+        data: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId: decodeURIComponent(location.pathname.split("/").at(-1)!),
+          update: { sessionUpdate: "user_message_chunk", messageId: `stored-${kind}`,
+            content: { type: kind === "audio" ? "audio" : "image", data: "", mimeType: kind === "audio" ? "audio/wav" : "image/svg+xml", _meta: { caudra: { media: { sha256: hash, bytes } } } }
+          }
+        } })
+      }))
+    }, { hash, bytes: bytes.length, kind })
+    await page.getByRole("button", { name: `Attached ${kind} ${kind.toUpperCase()}`, exact: true }).click()
+    const stored = page.getByRole("dialog", { name: `Attached ${kind}`, exact: true })
+    if (kind === "audio") {
+      const audio = stored.locator("audio")
+      await expect(audio).toHaveAttribute("src", new RegExp(`/api/media/${hash}/play\\?ticket=`))
+      await expect(audio).toHaveAttribute("preload", "none")
+      expect(playbackRanges).toHaveLength(0)
+      const original = await audio.getAttribute("src")
+      await audio.evaluate((player: HTMLAudioElement) => player.play())
+      await expect.poll(() => audio.evaluate((player: HTMLAudioElement) => player.currentTime)).toBeGreaterThan(0)
+      await audio.evaluate((player: HTMLAudioElement) => { player.currentTime = 4 })
+      await expect.poll(() => audio.evaluate((player: HTMLAudioElement) => player.currentTime)).toBeGreaterThan(4)
+      await expect(audio).not.toHaveAttribute("src", original!)
+      await expect.poll(() => audio.evaluate((player: HTMLAudioElement) => player.currentTime)).toBeGreaterThan(4)
+      await expect(audio).toHaveJSProperty("paused", false)
+      await audio.evaluate((player: HTMLAudioElement) => player.pause())
+      expect(playbackRanges.length).toBeGreaterThan(0)
+    } else {
+      const svg = stored.locator("iframe")
+      await expect(svg).toHaveAttribute("sandbox", "")
+      await expect(svg).not.toHaveAttribute("allow")
+      await expect(svg.contentFrame().locator("#styled-bar")).toHaveCSS("fill", "rgb(142, 210, 181)")
+      await expect(svg.contentFrame().locator("#classed-bar")).toHaveCSS("fill", "rgb(165, 188, 223)")
+    }
+    const tokenInUrl = await stored.evaluate((element) => {
+      const token = localStorage.getItem("caudra-device-token")!
+      return Array.from(element.querySelectorAll("[src],[href]")).some((node) => [node.getAttribute("src"), node.getAttribute("href")].some((url) => url?.includes(token)))
+    })
+    expect(tokenInUrl).toBe(false)
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-${kind}.png`) })
+    await page.keyboard.press("Escape")
+  }
+
   await expandMedia(page)
   const inline = page.getByTestId("html-preview").first()
   await inline.scrollIntoViewIfNeeded()
@@ -281,8 +353,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   await expect(page).toHaveURL(linked)
   await expect(panel.locator("iframe").contentFrame().locator("#status")).toHaveText("Script ran")
   await page.getByRole("button", { name: "Close panel", exact: true }).click()
-  await expect(promptImage).toBeAttached()
-  await promptImage.click()
+  await openPromptImage()
   await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
   await page.keyboard.press("Escape")
   await attachDocument()
@@ -298,6 +369,6 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   expect(external).toEqual([])
   await writeFile(
     join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-results.json`),
-    JSON.stringify({ errors, external, rangeRequests: ranges.length, frameLoads: tickets.length })
+    JSON.stringify({ errors, external, rangeRequests: ranges.length, playbackRanges: playbackRanges.length, frameLoads: tickets.length })
   )
 })

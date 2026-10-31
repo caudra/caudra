@@ -22,7 +22,7 @@ export default function Preview({ item, contents }: { item: MediaItem; contents?
       ) : item.kind === "csv" || item.kind === "tsv" ? (
         <TablePreview item={item} contents={contents} />
       ) : item.kind === "svg" ? (
-        <SvgPreview item={item} contents={contents} />
+        <SvgPreview item={item} />
       ) : item.kind === "markdown" ? (
         <MarkdownPreview item={item} contents={contents} />
       ) : (

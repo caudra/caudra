@@ -4,7 +4,6 @@ import { parseDelimited, TABLE_BYTES, TABLE_COLUMNS, TABLE_ROWS } from "./delimi
 import { frameHeight, frameThemeSchema, THEME_COLORS } from "./frame-messages"
 import { fileMedia, outputMedia, previewKind } from "./model"
 import { boundedBlob } from "./resource"
-import { inertSvg } from "./svg-markup"
 import { sourceUrl } from "./client"
 
 const HEIGHT = { type: "caudra:height", version: 1, height: 420 }
@@ -142,21 +141,4 @@ test("theme messages contain only the documented theme and color keys", () => {
   expect(
     frameThemeSchema.safeParse({ ...THEME, colors: { ...THEME.colors, token: "secret" } }).success
   ).toBe(false)
-})
-
-test("SVG's XML allow-list removes active content before browser parsing", () => {
-  const text = `<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(1)</script><style>rect{fill:red}</style><foreignObject><iframe src="/api/info"/></foreignObject><image href="https://external.invalid"/><a href="javascript:alert(1)"><text>Unsafe</text></a><rect id="safe" width="40" fill="#fff" style="fill:red"/><use href="/api/info"/><use href="#safe"/><path fill="url(https://external.invalid)"/><text>&lt;script&gt;</text></svg>`
-  expect(inertSvg(text)).toBe(
-    '<svg><rect id="safe" width="40" fill="#fff"></rect><use></use><use href="#safe"></use><path></path><text>&lt;script&gt;</text></svg>'
-  )
-})
-
-test.each([
-  "<svg><g></svg>",
-  "<!DOCTYPE svg><svg/>",
-  "<svg>&undefined;</svg>",
-  "<html/>",
-  `<svg>${"<g>".repeat(256)}${"</g>".repeat(256)}</svg>`
-])("refuses unsafe, malformed or over-complex XML", (text) => {
-  expect(() => inertSvg(text)).toThrow()
 })

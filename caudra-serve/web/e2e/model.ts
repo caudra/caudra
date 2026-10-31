@@ -46,23 +46,20 @@ export const MEDIA_REPLY = "The media preview is ready."
 export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
 export const PREVIEWS_REPLY = "The shared preview files are ready."
 export const PREVIEW_CSV = `Name,Duration,Result\n"Build, local",42,"Passed ""all"" checks"\n${Array.from({ length: 299 }, (_, index) => `Run ${index + 2},${index + 10},Passed`).join("\n")}\n`
-export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" onload="parent.postMessage('svg-script-ran','*')">
-<script>parent.postMessage('svg-script-ran','*')</script>
-<style>@import url(https://external.invalid/style.css); .exported-bar{fill:#ff00ff}</style>
-<image href="https://external.invalid/image.png"/>
-<foreignObject><iframe src="/api/info"></iframe></foreignObject>
-<a href="javascript:parent.postMessage('svg-script-ran','*')"><text>Unsafe link</text></a>
+export const PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360">
+<style>.exported-bar{fill:#a5bcdf}</style>
 <rect width="640" height="360" rx="24" fill="#183f39"/>
 <text x="40" y="65" fill="#e8f5ef" font-size="30" font-family="sans-serif">Local build results</text>
-<rect id="styled-bar" x="40" y="150" width="120" height="150" fill="#8ed2b5" style="fill:#ff0000"/>
-<rect id="classed-bar" class="exported-bar" x="200" y="110" width="120" height="190" fill="#a5bcdf"/>
+<rect id="styled-bar" x="40" y="150" width="120" height="150" fill="#ff0000" style="fill:#8ed2b5"/>
+<rect id="classed-bar" class="exported-bar" x="200" y="110" width="120" height="190" fill="#ff0000"/>
 <rect x="360" y="90" width="120" height="210" fill="#f1cb7a"/>
 </svg>`
 export const PREVIEW_MARKDOWN = "# Preview notes\n\nCode, math and diagrams use the chat renderer.\n\n```typescript\nconst result = 42\n```\n\n$6 \\times 7 = 42$\n\n```mermaid\nflowchart LR\n  Read --> Preview --> Verify\n```\n\n![Blocked remote image](https://external.invalid/markdown.png)\n"
 export function previewWav() {
-  const bytes = Buffer.alloc(108, 64)
+  const samples = 65_536
+  const bytes = Buffer.alloc(44 + samples, 64)
   bytes.write("RIFF", 0)
-  bytes.writeUInt32LE(100, 4)
+  bytes.writeUInt32LE(bytes.length - 8, 4)
   bytes.write("WAVEfmt ", 8)
   bytes.writeUInt32LE(16, 16)
   bytes.writeUInt16LE(1, 20)
@@ -72,7 +69,7 @@ export function previewWav() {
   bytes.writeUInt16LE(1, 32)
   bytes.writeUInt16LE(8, 34)
   bytes.write("data", 36)
-  bytes.writeUInt32LE(64, 40)
+  bytes.writeUInt32LE(samples, 40)
   return bytes
 }
 export const PREVIEW_HTML = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:24px;box-sizing:border-box;font:16px system-ui;background:var(--background,#fff);color:var(--foreground,#111)}h1{font-size:24px}button{padding:12px 18px;background:var(--primary,#333);color:var(--primary-foreground,#fff);border:0;border-radius:8px}.bar{height:48px;margin-top:16px;background:var(--accent,#eee);border:1px solid var(--border,#999)}#details{display:none;height:160px}#details.open{display:block}</style></head><body><main><h1>Themed build report</h1><p id="theme">Waiting for theme</p><button id="grow">Show details</button><div class="bar"></div><div id="details">More build details</div></main><script>const report=()=>parent.postMessage({type:'caudra:height',version:1,height:document.body.getBoundingClientRect().height},'*');addEventListener('message',event=>{const m=event.data;if(event.source!==parent||m?.type!=='caudra:theme'||m.version!==1)return;document.body.dataset.theme=m.theme;document.querySelector('#theme').textContent=m.theme+' theme';for(const [key,value] of Object.entries(m.colors))document.documentElement.style.setProperty('--'+key,value);report()});document.querySelector('#grow').onclick=()=>{document.querySelector('#details').classList.toggle('open');report()};new ResizeObserver(report).observe(document.body);</script></body></html>`

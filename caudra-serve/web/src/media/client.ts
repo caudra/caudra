@@ -1,6 +1,14 @@
+import type { z } from "zod"
+
 import { Refused, signedIn, type Send } from "@/lib/api"
 import { SignedOut } from "@/store/shell"
-import { frameTicketSchema, frameTicketUrl, mediaUrl } from "./schema"
+import {
+  frameTicketSchema,
+  frameTicketUrl,
+  mediaUrl,
+  playTicketSchema,
+  svgFrameTicketSchema
+} from "./schema"
 import { worktreeImageUrl, type ImageSource, type MediaSource } from "./model"
 
 export const UNAVAILABLE = "No longer available"
@@ -53,6 +61,56 @@ export async function frameTicket(
   if (!url.startsWith(`${mediaUrl(hash)}/frame?`))
     throw new Error("The preview ticket belongs to another media item.")
   return url
+}
+
+async function sourceTicket<T extends { url: string }>(
+  source: MediaSource,
+  kind: "play" | "svg-frame",
+  schema: z.ZodType<T>,
+  signal: AbortSignal,
+  tree: { id: string; root: string } | null,
+  send: Send
+): Promise<T> {
+  const sourcePath = new URL(sourceUrl(source, tree), location.origin)
+  const base =
+    source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
+  const path = sourcePath.searchParams.get("path")
+  const includeIgnored = source.type === "file" && !!source.includeIgnored
+  const response = await send(`${base}/${kind}-ticket`, {
+    method: "POST",
+    signal,
+    ...(source.type === "file" && {
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, include_ignored: includeIgnored })
+    })
+  })
+  const ticket = schema.parse(await response.json())
+  const url = new URL(ticket.url, location.origin)
+  if (
+    url.pathname !== `${base}/${kind}` ||
+    url.searchParams.get("path") !== path ||
+    (url.searchParams.get("include_ignored") === "true") !== includeIgnored
+  )
+    throw new Error("The preview ticket belongs to another media item.")
+  return ticket
+}
+
+export function playTicket(
+  source: MediaSource,
+  signal: AbortSignal,
+  tree: { id: string; root: string } | null = null,
+  send: Send = mediaRequest
+) {
+  return sourceTicket(source, "play", playTicketSchema, signal, tree, send)
+}
+
+export async function svgFrameTicket(
+  source: MediaSource,
+  signal: AbortSignal,
+  tree: { id: string; root: string } | null = null,
+  send: Send = mediaRequest
+) {
+  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send)).url
 }
 
 export async function imageBlob(

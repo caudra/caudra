@@ -58,6 +58,15 @@ test("media links are validated and contain no token", () => {
 })
 
 test.each([
+  ["audio", "audio/wav", "audio"],
+  ["image", "image/svg+xml", "svg"]
+] as const)("stored %s attachments select the %s viewer", (type, mimeType, kind) => {
+  expect(
+    promptMedia({ type, mimeType, data: "", _meta: { caudra: { media: MEDIA } } })[0]
+  ).toMatchObject({ kind, source: { type: "media", sha256: HASH } })
+})
+
+test.each([
   "../secret.png",
   "/elsewhere/image.png",
   "nested/../../secret.png",
