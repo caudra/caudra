@@ -300,7 +300,7 @@ struct State {
     terminals: HashMap<String, Terminal>,
     /// Transcripts of running tasks not yet written, by invocation.
     checkpoints: HashMap<String, HeldCheckpoint>,
-    /// The latest checkpoint each running invocation committed.
+    /// The latest transcript each resident or recent invocation committed.
     transcript_saves: HashMap<String, TranscriptSave>,
     steering: Option<SharedSteering>,
     #[cfg(test)]
@@ -332,15 +332,17 @@ impl HeldCheckpoint {
     }
 }
 
-/// A running invocation's latest committed checkpoint, which a frontend
-/// compares with the one it last saw to know the saved transcript changed.
+/// An invocation's latest committed transcript, which a frontend compares
+/// with the one it last saw to know the saved transcript changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptSave {
     pub task_id: String,
-    /// How many checkpoints of the invocation committed, so two saves that
+    /// How many transcripts of the invocation committed, so two saves that
     /// hold as many messages still differ.
     pub saves: u64,
     pub messages: usize,
+    /// The invocation ended, so this save is its last.
+    pub ended: bool,
 }
 
 #[derive(Clone)]
@@ -428,6 +430,8 @@ impl From<SaveError> for String {
 struct Terminal {
     record: TaskRecord,
     transcript: TranscriptWrite,
+    /// How many messages `transcript` saves, when it saves one.
+    messages: Option<usize>,
     /// The complete outcome, until a save stores it as task output.
     output: Option<TerminalOutput>,
     /// Saves that found the database busy.
@@ -1016,6 +1020,18 @@ impl BackgroundTasks {
             index += 1;
             keep
         });
+        let State {
+            records,
+            recent,
+            transcript_saves,
+            ..
+        } = &mut *state;
+        transcript_saves.retain(|invocation, _| {
+            records.contains_key(invocation)
+                || recent
+                    .iter()
+                    .any(|record| &record.invocation_id == invocation)
+        });
         state.jobs.retain(|_, job| !job.is_finished());
         failure.map_or(Ok(()), Err)
     }
@@ -1109,7 +1125,7 @@ impl BackgroundTasks {
 
     async fn persist(&self, record: TaskRecord) -> Result<(), String> {
         Ok(self
-            .persist_record(record, None, TranscriptWrite::Keep)
+            .persist_record(record, None, TranscriptWrite::Keep, None)
             .await?)
     }
 
@@ -1233,8 +1249,8 @@ impl BackgroundTasks {
 
     /// Takes in records whose save committed, and forgets each held
     /// transcript it wrote unless a newer one replaced it meanwhile. A save
-    /// that wrote a checkpoint of `messages` messages is the invocation's
-    /// latest [`TranscriptSave`] while it runs.
+    /// that wrote a transcript of `messages` messages is the invocation's
+    /// latest [`TranscriptSave`], ended once its record is.
     fn adopt_saved(
         &self,
         saved: impl IntoIterator<Item = (TaskRecord, Option<Arc<Vec<HistoryItem>>>, Option<usize>)>,
@@ -1245,9 +1261,7 @@ impl BackgroundTasks {
                 if let Some(written) = written {
                     forget_checkpoint(&mut state, &record.invocation_id, &written);
                 }
-                if !record.active() {
-                    state.transcript_saves.remove(&record.invocation_id);
-                } else if let Some(messages) = messages {
+                if let Some(messages) = messages {
                     let save = state
                         .transcript_saves
                         .entry(record.invocation_id.clone())
@@ -1255,9 +1269,13 @@ impl BackgroundTasks {
                             task_id: record.task_id.clone(),
                             saves: 0,
                             messages,
+                            ended: false,
                         });
                     save.saves += 1;
                     save.messages = messages;
+                }
+                if let Some(save) = state.transcript_saves.get_mut(&record.invocation_id) {
+                    save.ended = !record.active();
                 }
                 *state.revisions.entry(record.owner.clone()).or_default() += 1;
                 state.records.insert(record.invocation_id.clone(), record);
@@ -1266,19 +1284,22 @@ impl BackgroundTasks {
         self.0.changed.notify(usize::MAX);
     }
 
-    /// The latest checkpoint of each running invocation, by invocation.
+    /// The latest transcript save of each resident or recent invocation, by
+    /// invocation.
     pub fn transcript_saves(&self) -> HashMap<String, TranscriptSave> {
         self.lock().transcript_saves.clone()
     }
 
     /// Saves `record`. A save that keeps its transcript writes the one held
     /// for it in the same transaction, since the record is what a restart
-    /// continues the run from.
+    /// continues the run from. `written` counts the messages a `transcript`
+    /// save holds.
     async fn persist_record(
         &self,
         mut record: TaskRecord,
         admission: Option<Admission>,
         transcript: TranscriptWrite,
+        written: Option<usize>,
     ) -> Result<(), SaveError> {
         record.updated_at = now_epoch();
         #[cfg(test)]
@@ -1308,7 +1329,7 @@ impl BackgroundTasks {
                     .map_or((TranscriptWrite::Keep, None), |(write, messages)| {
                         (write, Some(messages))
                     }),
-                write => (write, None),
+                write => (write, written),
             };
             let stage = if admission.is_some() {
                 "background admission save"
@@ -1533,7 +1554,7 @@ impl BackgroundTasks {
                     }
                     self.retry_busy(
                         &invocation,
-                        || self.persist_record(record.clone(), None, TranscriptWrite::Keep),
+                        || self.persist_record(record.clone(), None, TranscriptWrite::Keep, None),
                         |_| false,
                     )
                     .await
@@ -1718,8 +1739,13 @@ impl BackgroundTasks {
         if let Some(error) = self.lock().terminal_failures.pop_front() {
             return Err(SaveError::session(OUTCOME_SAVE, &error));
         }
-        self.persist_record(terminal.record.clone(), None, terminal.transcript.clone())
-            .await
+        self.persist_record(
+            terminal.record.clone(),
+            None,
+            terminal.transcript.clone(),
+            terminal.messages,
+        )
+        .await
     }
 
     async fn store_output(&self, output: TerminalOutput) -> Result<ToolOutputRef, SaveError> {
@@ -1876,6 +1902,7 @@ impl BackgroundTasks {
             self.stage_terminal(Terminal {
                 record,
                 transcript: TranscriptWrite::Remove,
+                messages: None,
                 output: Some(TerminalOutput {
                     text: output,
                     label: TASK_OUTPUT_LABEL.into(),
@@ -3065,7 +3092,7 @@ impl BackgroundTasks {
                 };
                 let card = TaskStatus::from(&record);
                 let admitted = tasks
-                    .persist_record(record, Some(admission.clone()), transcript)
+                    .persist_record(record, Some(admission.clone()), transcript, None)
                     .await
                     .map_err(String::from);
                 tasks.lock().admitting.remove(&driver_id);
@@ -3222,19 +3249,23 @@ impl BackgroundTasks {
         let terminal = outcome_text(&value);
         let max_stored = self.max_stored_transcript();
         let invocation_id = invocation.to_owned();
-        let (value, output, transcript) = smol::unblock(move || {
+        let (value, output, (transcript, saved)) = smol::unblock(move || {
             let output = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
-            let transcript = match messages.map(|messages| serde_json::to_string(&*messages)) {
-                None => TranscriptWrite::Keep,
-                Some(Ok(text)) => fit_transcript(&text, max_stored, &invocation_id)
-                    .map_or(TranscriptWrite::Remove, TranscriptWrite::Save),
+            let transcript = match messages.map(|messages| {
+                serde_json::to_string(&*messages).map(|text| (text, messages.len()))
+            }) {
+                None => (TranscriptWrite::Keep, None),
+                Some(Ok((text, count))) => fit_transcript(&text, max_stored, &invocation_id)
+                    .map_or((TranscriptWrite::Remove, Some(0)), |stored| {
+                        (TranscriptWrite::Save(stored), Some(count))
+                    }),
                 Some(Err(error)) => {
                     warn!(
                         invocation = invocation_id,
                         %error,
                         "task settled without its transcript: unreadable"
                     );
-                    TranscriptWrite::Remove
+                    (TranscriptWrite::Remove, Some(0))
                 }
             };
             Ok::<_, String>((value, output, transcript))
@@ -3266,6 +3297,7 @@ impl BackgroundTasks {
         self.stage_terminal(Terminal {
             record,
             transcript,
+            messages: saved,
             output: Some(TerminalOutput {
                 text: output,
                 label: TASK_OUTPUT_LABEL.into(),
@@ -4308,6 +4340,7 @@ mod tests {
             fixture.tasks.stage_terminal(Terminal {
                 record: staged,
                 transcript: TranscriptWrite::Keep,
+                messages: None,
                 output: None,
                 busy: 0,
             });
@@ -7455,9 +7488,11 @@ mod tests {
 
     /// Each checkpoint a running task commits, by either kind of write, is
     /// its latest save, and a record save that wrote none leaves it alone.
-    /// The save a task ends with is no running task's.
-    #[test]
-    fn each_committed_checkpoint_is_the_running_task_latest_save() {
+    /// The save a task ends with stays, marked ended, counting the transcript
+    /// it wrote if it wrote one.
+    #[test_case(false ; "an_end_that_writes_no_transcript")]
+    #[test_case(true ; "an_end_that_writes_its_transcript")]
+    fn each_committed_checkpoint_is_the_task_latest_save(writes_transcript: bool) {
         smol::block_on(async {
             let fixture = Fixture::new().await;
             let mut record = running_record(&fixture, TASK, INVOCATION);
@@ -7474,18 +7509,39 @@ mod tests {
 
             fixture.tasks.persist(record.clone()).await.unwrap();
 
-            let saved = TranscriptSave {
+            let mut saved = TranscriptSave {
                 task_id: TASK.into(),
                 saves: 2,
                 messages: longer.len(),
+                ended: false,
             };
+            assert_eq!(
+                fixture.tasks.transcript_saves(),
+                HashMap::from([(INVOCATION.to_owned(), saved.clone())])
+            );
+            record.state = SUCCEEDED.into();
+            let (transcript, written) = match writes_transcript {
+                true => {
+                    let text = serde_json::to_string(&messages).unwrap();
+                    let stored = StoredTranscript::new(&text).unwrap();
+                    (TranscriptWrite::Save(stored), Some(messages.len()))
+                }
+                false => (TranscriptWrite::Keep, None),
+            };
+            fixture
+                .tasks
+                .persist_record(record, None, transcript, written)
+                .await
+                .unwrap();
+            if writes_transcript {
+                saved.saves += 1;
+                saved.messages = messages.len();
+            }
+            saved.ended = true;
             assert_eq!(
                 fixture.tasks.transcript_saves(),
                 HashMap::from([(INVOCATION.to_owned(), saved)])
             );
-            record.state = SUCCEEDED.into();
-            fixture.tasks.persist(record).await.unwrap();
-            assert!(fixture.tasks.transcript_saves().is_empty());
             fixture.tasks.shutdown().await.unwrap();
         });
     }
@@ -7520,6 +7576,7 @@ mod tests {
                         StoredTranscript::new(&serde_json::to_string(&transcript).unwrap())
                             .unwrap(),
                     ),
+                    None,
                 )
                 .await
                 .unwrap();

@@ -298,7 +298,7 @@ Handles identify one snapshot. Live snapshots share a bounded cache of 64 entrie
 | Compaction | `{type: "compacting"}` at start and `{type: "compaction_done"}` after the history changes. Standard ACP compaction updates still require `session.compaction`. |
 | Queue consumption | `{type: "queue_item_consumed", id, text}`, `{type: "queue_batch_consumed", items}`, or `{type: "queue_drained"}`. |
 | Task guidance | `{type: "task_guidance_queued", task_id, id, text, interrupt, superseded}`. |
-| Task transcript saved | `{type: "task_transcript_saved", taskId, invocationId, messages}` after a running task saves its transcript, at most once a second for each run of the task. `messages` counts the saved messages, and `runId` is `null`. |
+| Task transcript saved | `{type: "task_transcript_saved", taskId, invocationId, messages}` after a running task saves its transcript, at most once a second for each run of the task. The last save of a run is always sent when the run ends, before its `_caudra/subagent/finished`. `messages` counts the saved messages, and `runId` is `null`. |
 | Batch progress | `{type: "batch_progress", id, index, entry}`. The entry replaces one child. |
 | Code progress | `{type: "code_progress", id, index, call}`. The call replaces one child. |
 

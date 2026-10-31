@@ -724,7 +724,7 @@ impl JobScope {
                 };
                 let admitted = scope
                     .tasks
-                    .persist_record(record, Some(admission.clone()), TranscriptWrite::Keep)
+                    .persist_record(record, Some(admission.clone()), TranscriptWrite::Keep, None)
                     .await;
                 scope.tasks.lock().admitting.remove(&driver_id);
                 if let Err(error) = admitted {
@@ -877,6 +877,7 @@ impl JobScope {
         self.tasks.stage_terminal(Terminal {
             record,
             transcript: TranscriptWrite::Keep,
+            messages: None,
             output,
             busy: 0,
         });

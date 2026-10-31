@@ -35,7 +35,8 @@ const TRANSCRIPT_PAGE_MESSAGES: usize = 50;
 pub(crate) const CURSOR_PAST_END: &str = "cursor is past the end of the task's transcript";
 pub(crate) const CURSOR_AND_END: &str = "name a cursor or read from the end, not both";
 /// A running task's transcript saves reach a structured client at most this
-/// often per invocation. A save inside the wait is told when it ends.
+/// often per invocation. A save inside the wait is told when it ends, or at
+/// once when the invocation does.
 pub(crate) const TRANSCRIPT_SAVED_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
@@ -165,11 +166,11 @@ struct TranscriptSaved<'a> {
     messages: usize,
 }
 
-/// The save each running invocation was last told as, and when, so no
-/// invocation is told more often than [`TRANSCRIPT_SAVED_INTERVAL`].
+/// When each invocation's save was last told, and which save that was, so
+/// no running invocation is told more often than [`TRANSCRIPT_SAVED_INTERVAL`].
 pub(crate) struct TranscriptSaves {
     parent: SessionId,
-    told: HashMap<String, (Instant, TranscriptSave)>,
+    told: HashMap<String, (Instant, u64)>,
 }
 
 impl TranscriptSaves {
@@ -192,12 +193,12 @@ impl TranscriptSaves {
         let mut notices = Vec::new();
         let mut due: Option<Instant> = None;
         for (invocation, save) in saves {
-            if let Some((at, told)) = self.told.get(invocation) {
-                if told == save {
+            if let Some(&(at, told)) = self.told.get(invocation) {
+                if told == save.saves {
                     continue;
                 }
-                let next = *at + TRANSCRIPT_SAVED_INTERVAL;
-                if now < next {
+                let next = at + TRANSCRIPT_SAVED_INTERVAL;
+                if !save.ended && now < next {
                     due = Some(due.map_or(next, |due| due.min(next)));
                     continue;
                 }
@@ -208,7 +209,7 @@ impl TranscriptSaves {
                 messages: save.messages,
             };
             notices.push(json!({ "sessionId": self.parent, "runId": null, "event": event }));
-            self.told.insert(invocation.clone(), (now, save.clone()));
+            self.told.insert(invocation.clone(), (now, save.saves));
         }
         (notices, due)
     }
@@ -561,12 +562,17 @@ mod tests {
     }
 
     fn save(saves: u64, messages: usize) -> HashMap<String, TranscriptSave> {
+        saved(saves, messages, false)
+    }
+
+    fn saved(saves: u64, messages: usize, ended: bool) -> HashMap<String, TranscriptSave> {
         HashMap::from([(
             INVOCATION.to_owned(),
             TranscriptSave {
                 task_id: TASK.into(),
                 saves,
                 messages,
+                ended,
             },
         )])
     }
@@ -601,6 +607,32 @@ mod tests {
         assert_eq!((still.0.len(), still.1), (0, Some(due)));
         assert_eq!(told_messages(&released.0), [&json!(7)]);
         assert_eq!((ended.0.len(), ended.1), (0, None));
+    }
+
+    /// Each `(saves, messages, ended)` is observed inside the interval of the
+    /// first, so only an end skips the wait, and only for a save not yet told.
+    #[test_case(&[(1, 3, false), (2, 5, false), (2, 5, true)], &[&[3], &[], &[5]] ; "a_save_held_in_the_wait_is_told_when_its_invocation_ends")]
+    #[test_case(&[(1, 3, false), (2, 6, true)], &[&[3], &[6]] ; "the_save_an_invocation_ends_with_is_told_at_once")]
+    #[test_case(&[(1, 3, false), (1, 3, true)], &[&[3], &[]] ; "an_end_already_told_is_not_told_again")]
+    fn an_ended_invocation_is_told_its_last_save_at_once(
+        observed: &[(u64, usize, bool)],
+        expected: &[&[u64]],
+    ) {
+        let mut saves = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
+        let now = Instant::now();
+
+        let told: Vec<Vec<u64>> = observed
+            .iter()
+            .map(|&(count, messages, ended)| {
+                let (notices, _) = saves.observe(&saved(count, messages, ended), now);
+                told_messages(&notices)
+                    .into_iter()
+                    .filter_map(Value::as_u64)
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(told, expected);
     }
 
     fn agent_card() -> TaskCard {
