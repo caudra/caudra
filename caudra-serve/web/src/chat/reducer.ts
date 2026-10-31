@@ -5,6 +5,7 @@ import type {
 } from "@agentclientprotocol/sdk"
 
 import { caudraMeta, omittedCount } from "@/acp/meta"
+import { structuredTool, type StructuredNotification } from "@/acp/structured"
 import type {
   ChatEvent,
   ChatItem,
@@ -21,6 +22,9 @@ export const UNSHOWN_TEXT = "Part of this turn was too long to show in the brows
 export const NOT_FOLLOWED_TEXT =
   "This shows what the session stored when it opened here: the server follows as many sessions as it can, so this one does not update as it runs."
 const UNSETTLED: ReadonlySet<ToolCardStatus> = new Set(["pending", "in_progress"])
+const STATUS_ORDER: Record<ToolCardStatus, number> = { pending: 0, in_progress: 1, completed: 2, failed: 2, interrupted: 2 }
+const MAX_PROGRESS_ENTRIES = 1024
+const SETTLED_CHILDREN = new Set(["Success", "Error", "Stopped", "success", "error"])
 const THOUGHT_INFIX = ":thought:"
 const CHUNK_ROLES = {
   user_message_chunk: "user",
@@ -126,6 +130,12 @@ function push(session: ChatSession, item: ChatItem) {
   session.items.push(item)
 }
 
+function upsert(session: ChatSession, item: ChatItem) {
+  const position = session.positions[item.key]
+  if (position === undefined) push(session, item)
+  else session.items[position] = item
+}
+
 function appendText(session: ChatSession, role: Role, messageId: string | null, text: string) {
   if (text === "") {
     return
@@ -155,6 +165,7 @@ function defined<T extends object>(fields: T): Partial<T> {
 function callFields(update: ToolCall | ToolCallUpdate, meta: unknown): Partial<ToolCallState> {
   const caudra = caudraMeta(meta)
   return defined({
+    structured: structuredTool(meta),
     title: update.title ?? undefined,
     kind: update.kind ?? undefined,
     status: update.status ?? undefined,
@@ -202,14 +213,94 @@ function applyTool(
     return
   }
   const item = session.items[position] as ToolItem
+  if (fields.status && STATUS_ORDER[fields.status] < STATUS_ORDER[item.call.status]) {
+    fields = { ...fields, status: item.call.status }
+  }
+  if (fields.structured) fields = { ...fields, structured: { ...item.call.structured, ...fields.structured } }
   session.items[position] =
     announces && item.early !== null
-      ? { ...item, early: null, call: { ...UNANNOUNCED, ...fields, ...item.early } }
+      ? { ...item, early: null, call: { ...UNANNOUNCED, ...fields, ...item.early, structured: fields.structured ?? item.early.structured } }
       : {
           ...item,
           early: item.early === null ? null : { ...item.early, ...fields },
           call: { ...item.call, ...fields },
         }
+}
+
+function structured(session: ChatSession, notification: StructuredNotification) {
+  const { event, runId } = notification
+  const turnKey = String(runId ?? session.turn?.promptId ?? "replay")
+  if ("deferred" in event) {
+    upsert(session, { type: "deferred-event", key: `event:${notification.eventId ?? event.handle}`, notification })
+    return
+  }
+  switch (event.type) {
+    case "shellOutput":
+      applyTool(session, event.toolCallId, { tail: event.tail }, false)
+      return
+    case "tool_annotation":
+      applyTool(session, event.id, { structured: { annotation: event.annotation } }, false)
+      return
+    case "turnUsage": {
+      const key = `usage:${turnKey}`
+      const previous = session.positions[key]
+      if (previous !== undefined) {
+        session.items.splice(previous, 1)
+        for (let index = previous; index < session.items.length; index++) session.positions[session.items[index].key] = index
+      }
+      push(session, { type: "usage", key, event })
+      return
+    }
+    case "thinkingDuration":
+      session.items.forEach((item, index) => {
+        if (item.type === "message" && item.role === "thought" && storedMessage(item.key) === event.messageId) {
+          session.items[index] = { ...item, durationMs: event.durationMs }
+        }
+      })
+      return
+    case "compacting":
+    case "compaction_done":
+      upsert(session, { type: "compaction", key: `compaction:${turnKey}`, complete: event.type === "compaction_done" })
+      return
+    case "decision":
+    case "decision_pending":
+    case "decision_settled": {
+      if (!("tool" in event.anchor)) return
+      const item = session.items[session.positions[`tool:${event.anchor.tool}`]]
+      const decisions = item?.type === "tool" ? item.call.decisions ?? [] : []
+      const next = decisions.filter((decision) => decision.feature !== event.feature)
+      if (event.type !== "decision_settled") next.push(event)
+      else next.push(...decisions.filter((decision) => decision.feature === event.feature && decision.type === "decision"))
+      applyTool(session, event.anchor.tool, { decisions: next }, false)
+      return
+    }
+    case "batch_progress":
+    case "code_progress": {
+      const item = session.items[session.positions[`tool:${event.id}`]]
+      if (item?.type === "tool" && !UNSETTLED.has(item.call.status)) return
+      if (event.index >= MAX_PROGRESS_ENTRIES) {
+        applyTool(session, event.id, { structured: { annotation: "Additional live calls omitted. The completed output includes the full result." } }, false)
+        return
+      }
+      const output = item?.type === "tool" ? item.call.structured?.output : undefined
+      if (event.type === "batch_progress") {
+        const entries = output && "Batch" in output ? output.Batch.entries.slice() : []
+        if (entries[event.index] && SETTLED_CHILDREN.has(entries[event.index].status) && !SETTLED_CHILDREN.has(event.entry.status)) return
+        entries[event.index] = event.entry
+        applyTool(session, event.id, { structured: { output: { Batch: { entries, text: "" } } } }, false)
+      } else {
+        const code = output && "Code" in output ? output.Code : { code: "", outcome: { status: "running" as const } }
+        const calls = code.calls?.slice() ?? []
+        if (calls[event.index] && SETTLED_CHILDREN.has(calls[event.index].status) && !SETTLED_CHILDREN.has(event.call.status)) return
+        calls[event.index] = event.call
+        applyTool(session, event.id, { structured: { output: { Code: { ...code, calls } } } }, false)
+      }
+      return
+    }
+    case "task_guidance_queued":
+      upsert(session, { type: "notice", key: `guidance:${event.task_id}:${event.id}`, text: `Guidance queued for ${event.task_id}.` })
+      return
+  }
 }
 
 /** Shows every call still pending or running whose maker `ended` names as
@@ -225,6 +316,15 @@ function interruptTools(session: ChatSession, ended: (subagentId: string | null)
 
 function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }>) {
   switch (event.type) {
+    case "background-task": {
+      const key = `task:${event.report.taskId}`
+      const previous = session.items[session.positions[key]]
+      upsert(session, { type: "task", key, task: { ...(previous?.type === "task" ? previous.task : {}), ...event.report } })
+      return
+    }
+    case "structured":
+      structured(session, event.notification)
+      return
     case "update": {
       const update = event.update
       switch (update.sessionUpdate) {
@@ -246,6 +346,7 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
           return
         case "plan":
           session.plan = update.entries
+          upsert(session, { type: "plan", key: `plan:${session.turn?.promptId ?? "session"}`, entries: update.entries })
           return
         case "config_option_update":
           session.configOptions = update.configOptions
@@ -292,6 +393,9 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       }
       session.turn = null
       session.asks = []
+      session.items.forEach((item, index) => {
+        if (item.type === "ask" && !item.settled) session.items[index] = { ...item, settled: true }
+      })
       const working = new Set(session.subagents.filter((row) => row.state === "working").map((row) => row.id))
       interruptTools(session, (subagentId) => subagentId === null || !working.has(subagentId))
       if (event.error !== null) {
@@ -303,24 +407,31 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     }
     case "ask":
       session.asks = [...session.asks.filter((ask) => ask.requestId !== event.ask.requestId), event.ask]
+      upsert(session, { type: "ask", key: `ask:${event.ask.requestId}`, ask: event.ask, settled: false })
       return
-    case "ask-settled":
+    case "ask-settled": {
       session.asks = session.asks.filter((ask) => ask.requestId !== event.requestId)
+      const item = session.items[session.positions[`ask:${event.requestId}`]]
+      if (item?.type === "ask") upsert(session, { ...item, settled: true })
       return
+    }
     case "subagent": {
       const { report } = event
       const known = session.subagents.find((row) => row.id === report.subagentId)
       const row = {
+        ...known,
         id: report.subagentId,
         label: report.label ?? known?.label ?? report.subagentId,
         state: report.state ?? known?.state ?? "working",
         tokens: report.tokens ?? known?.tokens ?? null,
         activity: report.activity ?? known?.activity ?? null,
         error: report.error ?? known?.error ?? null,
+        ...defined({ output: report.output, model: report.model, durationMs: report.durationMs, toolCalls: report.toolCalls, promptId: report.promptId }),
       }
       session.subagents = known
         ? session.subagents.map((existing) => (existing === known ? row : existing))
         : [...session.subagents, row]
+      upsert(session, { type: "subagent", key: `subagent:${row.id}`, subagent: row })
       if (row.state !== "working") {
         interruptTools(session, (subagentId) => subagentId === row.id)
       }

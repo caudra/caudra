@@ -1,0 +1,32 @@
+.dark .code-token {
+  color: var(--code-dark, inherit) !important;
+}
+.timeline-row {
+  overflow-anchor: none;
+}
+.timeline-row button {
+  min-height: 32px;
+}
+@media (pointer: coarse) {
+  .timeline-row button,
+  .timeline-row summary,
+  .timeline-find button {
+    min-height: 44px;
+  }
+}
+.timeline-row :focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+.timeline-row [data-hit="true"] {
+  background: var(--accent);
+}
+[data-testid="mermaid"] svg {
+  max-width: 100%;
+  height: auto;
+  color: var(--foreground);
+  font: inherit;
+}
+[data-testid="mermaid"] svg * {
+  animation: none !important;
+}

@@ -1,5 +1,9 @@
 import {
   memo,
+  lazy,
+  Suspense,
+  Children,
+  isValidElement,
   useContext,
   useEffect,
   useId,
@@ -11,6 +15,8 @@ import {
 } from "react"
 import ReactMarkdown, { type Components, type ExtraProps, type Options } from "react-markdown"
 import remarkGfm from "remark-gfm"
+import remarkMath from "remark-math"
+import { CodeBlock } from "@/chat/code-block"
 
 import { clipText } from "@/chat/budget"
 import { FollowOutput } from "@/chat/follow"
@@ -29,7 +35,19 @@ const DEFINITION = "]:"
  * enough to read along, seldom enough that the page keeps drawing. */
 export const WHOLE_PARSE_MS = 150
 const LINK_STYLE = "text-primary underline underline-offset-2"
-const REMARK_PLUGINS = [remarkGfm]
+const REMARK_PLUGINS = [remarkGfm, remarkMath]
+const Diagram = lazy(() => import("@/chat/mermaid"))
+const MathText = lazy(() => import("@/chat/math"))
+
+function Pre({ children }: { children?: ReactNode }) {
+  const child = Children.toArray(children)[0]
+  if (!isValidElement<{ className?: string; children?: ReactNode }>(child)) return <pre>{children}</pre>
+  const text = String(child.props.children ?? "").replace(/\n$/, "")
+  const language = /language-([^\s]+)/.exec(child.props.className ?? "")?.[1] ?? "text"
+  if (language === "mermaid") return <Suspense fallback={<CodeBlock text={text} language={language} />}><Diagram text={text} /></Suspense>
+  if (language === "math") return <Suspense fallback={<pre>{text}</pre>}><MathText text={text} display /></Suspense>
+  return <CodeBlock text={text} language={language} />
+}
 
 /** `href` as a link target when it is an absolute http(s) or mailto URL. */
 export function linkable(href: unknown): string | null {
@@ -110,12 +128,8 @@ const COMPONENTS: Components = {
   blockquote: ({ children }) => (
     <blockquote className="my-2 border-l-2 pl-3 text-muted-foreground">{children}</blockquote>
   ),
-  pre: ({ children }) => (
-    <pre className="my-2 overflow-x-auto rounded-md bg-muted p-2 font-mono text-xs leading-5 whitespace-pre-wrap break-words first:mt-0 last:mb-0 [&>code]:bg-transparent [&>code]:p-0">
-      {children}
-    </pre>
-  ),
-  code: ({ children, className }) => (
+  pre: Pre,
+  code: ({ children, className }) => className?.includes("math-inline") ? <Suspense fallback={<code>{children}</code>}><MathText text={String(children)} /></Suspense> : (
     <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[0.9em]", className)}>{children}</code>
   ),
   table: ({ children }) => (

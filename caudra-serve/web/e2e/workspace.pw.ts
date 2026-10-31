@@ -39,6 +39,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.getByTestId("prompt").fill(SMOKE_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible({ timeout: 40_000 })
+  await expect(page.getByTestId("work-group")).toBeVisible()
+  await page.getByTestId("work-group").getByRole("button").first().click()
   await expect(page.getByTestId("tool-card")).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
   const phone = info.project.name === "phone"

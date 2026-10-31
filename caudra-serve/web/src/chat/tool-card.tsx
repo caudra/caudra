@@ -14,6 +14,9 @@ import { Markdown } from "@/chat/markdown"
 import { More } from "@/chat/show-more"
 import type { ToolItem } from "@/chat/types"
 import { cn } from "@/lib/utils"
+import { StructuredOutput } from "@/chat/cards"
+import { CodeBlock } from "@/chat/code-block"
+import { DeferredBody } from "@/chat/deferred-output"
 
 const STATUS_LABELS = {
   pending: "Pending",
@@ -88,8 +91,14 @@ function summary({ title, toolName, rawInput }: ToolItem["call"]): string {
 
 /** A tool call, collapsed to its name, title, and status until opened. */
 export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
-  const [open, setOpen] = useState(false)
+  const [chosenOpen, setOpen] = useState<boolean | null>(null)
   const { call } = item
+  const hints = call.structured?.card
+  const open = chosenOpen ?? (hints ? hints.write || !hints.collapsed : false)
+  const output = call.structured?.output
+  const preview = call.structured?.preview
+  const live = call.status === "pending" || call.status === "in_progress"
+  const command = commandOf(call.rawInput)
   return (
     <Collapsible
       open={open}
@@ -99,20 +108,32 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
       data-tool={call.toolName ?? ""}
       data-status={call.status}
     >
-      <CollapsibleTrigger className="flex w-full items-center gap-2 px-3 py-2 text-left">
-        <ChevronRightIcon className={cn("size-4 shrink-0 transition-transform", open && "rotate-90")} />
+      <CollapsibleTrigger className="flex min-h-11 w-full items-center gap-2 px-3 py-2 text-left">
+        <ChevronRightIcon className={cn("size-4 shrink-0", open && "rotate-90")} />
         {call.toolName && <span className="font-mono text-xs font-medium">{call.toolName}</span>}
-        <span className="min-w-0 flex-1 truncate text-muted-foreground">{summary(call)}</span>
+        <span className="min-w-0 flex-1 truncate text-muted-foreground">{live && hints?.label ? hints.label : summary(call)}</span>
         <Badge variant={call.status === "failed" ? "destructive" : "secondary"}>
           {STATUS_LABELS[call.status]}
         </Badge>
       </CollapsibleTrigger>
+      {(call.structured?.annotation || call.decisions?.length) && <div className="flex flex-wrap items-center gap-2 px-3 pb-2 text-xs text-muted-foreground">
+        {call.structured?.annotation && <span>{call.structured.annotation}</span>}
+        {call.decisions?.map((decision) => <span key={decision.feature} title={decision.details?.join("\n")} className="rounded bg-muted px-2 py-0.5">{decision.type === "decision" ? decision.summary : `${decision.feature} · ${decision.phase ?? "queued"}`}</span>)}
+      </div>}
       <CollapsibleContent className="flex flex-col gap-2 border-t px-3 py-2">
-        {call.content.length === 0 ? (
+        {command && <CodeBlock text={command} language="shellscript" />}
+        {output ? "deferred" in output ? <DeferredBody key={output.handle} id={item.id} deferred={output} /> : <StructuredOutput output={output} />
+          : preview && "deferred" in preview ? <DeferredBody key={preview.handle} id={item.id} deferred={preview} />
+          : preview?.patch?.length ? <StructuredOutput output={{ Patch: { files: preview.patch } }} />
+          : preview?.todos ? <StructuredOutput output={{ TodoList: preview.todos }} />
+          : preview?.roster ? <StructuredOutput output={{ Batch: { entries: preview.roster, text: "" } }} />
+          : preview?.body ? hints?.live === "markdown" ? <Markdown text={preview.body} /> : <CodeBlock text={preview.body} language={call.toolName === "code" ? "python" : "shellscript"} />
+          : call.content.length === 0 ? (
           <p className="text-xs text-muted-foreground">No output yet.</p>
         ) : (
           call.content.map((content, index) => <ToolContent key={index} content={content} />)
         )}
+        {live && call.tail && <BoundedText text={call.tail} className="max-h-64 overflow-auto font-mono text-xs whitespace-pre-wrap" />}
       </CollapsibleContent>
     </Collapsible>
   )

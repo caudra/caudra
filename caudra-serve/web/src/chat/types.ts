@@ -12,6 +12,8 @@ import type {
 } from "@agentclientprotocol/sdk"
 
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
+import type { StructuredTool, StructuredEvent, StructuredNotification } from "@/acp/structured"
+import type { TaskReport } from "@/acp/tasks"
 
 export type RequestId = string | number | null
 export type Role = "user" | "agent" | "thought"
@@ -21,12 +23,16 @@ export interface MessageItem {
   key: string
   role: Role
   text: string
+  durationMs?: number
 }
 
 /** A call still pending or running when its turn ended is shown ended. */
 export type ToolCardStatus = ToolCallStatus | "interrupted"
 
 export interface ToolCallState {
+  structured?: StructuredTool
+  tail?: string
+  decisions?: Extract<StructuredEvent, { type: "decision" | "decision_pending" }>[]
   title: string
   toolName: string | null
   kind: ToolKind | null
@@ -52,7 +58,16 @@ export interface NoticeItem {
   text: string
 }
 
-export type ChatItem = MessageItem | ToolItem | NoticeItem
+export type TimelineEventItem =
+  | { type: "usage"; key: string; event: Extract<StructuredEvent, { type: "turnUsage" }> }
+  | { type: "compaction"; key: string; complete: boolean }
+  | { type: "plan"; key: string; entries: PlanEntry[] }
+  | { type: "ask"; key: string; ask: Ask; settled: boolean }
+  | { type: "subagent"; key: string; subagent: Subagent }
+  | { type: "task"; key: string; task: TaskReport }
+  | { type: "deferred-event"; key: string; notification: StructuredNotification }
+
+export type ChatItem = MessageItem | ToolItem | NoticeItem | TimelineEventItem
 
 export type Ask =
   | {
@@ -73,6 +88,11 @@ export type Ask =
     }
 
 export interface Subagent {
+  output?: string
+  model?: string
+  durationMs?: number
+  toolCalls?: number
+  promptId?: string
   id: string
   label: string
   state: SubagentState
@@ -139,6 +159,8 @@ export interface ChatSession {
 
 export type ChatEvent =
   | { type: "reset" }
+  | { type: "structured"; notification: StructuredNotification }
+  | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
   | { type: "prompt-sent"; promptId: string; text: string; steer: boolean }
   | { type: "turn-started"; promptId: string | null }
