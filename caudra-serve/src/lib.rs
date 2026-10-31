@@ -5,6 +5,7 @@ mod acp_socket;
 #[cfg(feature = "web-ui")]
 mod assets;
 mod auth;
+mod browser;
 mod client;
 mod devices;
 mod follow;
@@ -86,6 +87,7 @@ use take_over::TakeOvers;
 
 pub use acp_socket::{AcpConnector, AcpInput, AcpOutput, AcpStopError};
 pub use auth::{LOCALHOST, LOGIN_FRAGMENT};
+pub use browser::over_socket_reach;
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
@@ -461,6 +463,9 @@ impl Server {
             (serving, StopSignals::register()?, status)
         };
         let changing = projects.changing();
+        let browsers = projects.browsers();
+        runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
+        browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
         runtime.spawn(hear_stop_requests(
             signals,
             stop.clone(),
@@ -493,6 +498,7 @@ impl Server {
             .name(THREAD_NAME.to_owned())
             .spawn(move || {
                 let claim = runtime.block_on(serving.run(router));
+                runtime.block_on(browsers.stop_all());
                 let sessions = stop_sessions(acp);
                 terminals.close_every();
                 let runtime_stopped = match finish_worktree_changes(&changing) {

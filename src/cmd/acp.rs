@@ -9,7 +9,9 @@ use color_eyre::eyre::Context;
 
 use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::{FeatureFlags, ProviderConfig, ServeConfig, WorktreesConfig, load_permissions};
+use caudra_config::{
+    BrowserConfig, FeatureFlags, ProviderConfig, ServeConfig, WorktreesConfig, load_permissions,
+};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
@@ -203,6 +205,7 @@ pub(super) struct Served {
     pub guards: ServedGuards,
     /// Whom `caudra serve` answers besides its own addresses.
     pub serve: ServeConfig,
+    pub browser: BrowserConfig,
 }
 
 /// The ephemeral state root and the log sink, held for their `Drop`.
@@ -323,6 +326,7 @@ pub(super) fn prepare(
             logging,
         },
         serve: config.serve,
+        browser: config.agent.browser.clone(),
     })
 }
 

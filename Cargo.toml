@@ -80,6 +80,7 @@ members = [
   "caudra-acp",
   "caudra-agent",
   "caudra-automation",
+  "caudra-browser",
   "caudra-config",
   "caudra-decision",
   "caudra-sandbox",
@@ -155,6 +156,7 @@ quote = "1"
 proc-macro2 = "1"
 caudra-agent = { path = "caudra-agent" }
 caudra-acp = { path = "caudra-acp" }
+caudra-browser = { path = "caudra-browser" }
 caudra-config = { path = "caudra-config" }
 caudra-decision = { path = "caudra-decision" }
 caudra-sandbox = { path = "caudra-sandbox" }
@@ -381,6 +383,7 @@ tree-sitter-proto = "0.6.0"
 tree-sitter-tlaplus = "1.5.0"
 tree-sitter-xml = "0.7.0"
 wiremock = "0.6.5"
+zip = { version = "9.1.2", default-features = false, features = ["deflate"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

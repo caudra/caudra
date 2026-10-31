@@ -180,6 +180,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         Arc::new(ToolModule::host(ctx)),
         Arc::new(ToolModule::workflow(ctx)),
         Arc::new(ToolModule::automation(ctx)),
+        Arc::new(ToolModule::browser(ctx)),
     ];
     if ctx.config.builtin_skills.pstack {
         modules.push(Arc::new(PstackModule::for_session(ctx)));

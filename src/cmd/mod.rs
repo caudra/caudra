@@ -26,6 +26,7 @@ use color_eyre::Result;
 use color_eyre::eyre::Context;
 
 use caudra_agent::tools::ToolRegistry;
+use caudra_agent::tools::native::browser;
 use caudra_agent::tools::native::skill::{host_skill, install_builtin_skill};
 use caudra_config::config_file::{
     self, ConfigFileError, global_init_lua_path, project_init_lua_path,
@@ -35,6 +36,7 @@ use caudra_config::{Config, Feature, FeatureDisabled, FeatureFlags, RawConfig};
 use caudra_lua::PluginHost;
 use caudra_providers::accounts::{parse_account_overrides, set_process_selection};
 use caudra_storage::accounts::{AccountSelection, ensure_legacy_auth_migrated};
+use caudra_storage::paths;
 use caudra_storage::sessions::PermissionMode;
 use caudra_storage::{EphemeralRoot, StateDir};
 use caudra_ui::SettingsReloader;
@@ -421,6 +423,15 @@ fn configure_native_tools(config: &Config) {
     }
     caudra_agent::tools::native::task::set_max_concurrent(agent.task_max_concurrent);
     caudra_workcell::configure_web(&config.web);
+    if agent.features.enabled(Feature::Serve)
+        && let (Ok(storage), Ok(cache)) = (StateDir::resolve(), paths::cache_dir())
+    {
+        browser::install(caudra_serve::over_socket_reach(
+            storage,
+            agent.browser.executable.clone(),
+            cache,
+        ));
+    }
 }
 
 /// Points the temp-directory variables at Caudra's own scratch directory, so a

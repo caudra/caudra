@@ -232,6 +232,24 @@ path = "caudra-agent/src/follow.rs"
 const = "FOLLOW_PROTOCOL_VERSION"
 kind = "protocol"
 
+[[tracked]]
+name = "browser-stream-protocol"
+path = "caudra-browser/src/wire.rs"
+const = "STREAM_PROTOCOL_VERSION"
+kind = "protocol"
+
+[[tracked]]
+name = "browser-frame-format"
+path = "caudra-browser/src/wire.rs"
+const = "FRAME_FORMAT_VERSION"
+kind = "protocol"
+
+[[tracked]]
+name = "browser-agent-protocol"
+path = "caudra-browser/src/agent.rs"
+const = "AGENT_PROTOCOL_VERSION"
+kind = "protocol"
+
 [[exempt]]
 path = "caudra-serve/src/take_over.rs"
 const = "PROTOCOL_VERSION"

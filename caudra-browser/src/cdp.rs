@@ -1,0 +1,399 @@
+//! A Chrome DevTools Protocol client: one connection to the browser, flattened sessions, replies
+//! matched by id, events routed by session, and a raw passthrough for the DevTools frontend.
+
+use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+#[cfg(unix)]
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time;
+use tokio_util::sync::CancellationToken;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Messages kept for the log when the pipe closes: a crash usually follows what was sent last.
+const RECENT_SENT: usize = 40;
+const RECENT_CHARS: usize = 200;
+/// Events and replies without a `sessionId` belong to the browser target.
+pub(crate) const BROWSER_SESSION: &str = "";
+#[cfg(unix)]
+const READ_CHUNK: usize = 64 * 1024;
+#[cfg(unix)]
+const MESSAGE_END: u8 = 0;
+
+/// One CDP event as Chromium sent it, `sessionId` included.
+pub type Event = Arc<Value>;
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum CdpError {
+    #[error("the browser connection closed")]
+    Closed,
+    #[error("{0} timed out")]
+    Timeout(String),
+    #[error("{0}")]
+    Protocol(String),
+}
+
+enum Pending {
+    Ours(oneshot::Sender<Result<Value, CdpError>>),
+    /// A foreign client's call: its reply goes back on `reply` under the client's own `id`.
+    Foreign {
+        reply: mpsc::UnboundedSender<Event>,
+        id: Value,
+    },
+}
+
+pub(crate) struct Cdp {
+    outgoing: mpsc::UnboundedSender<String>,
+    next_id: AtomicU64,
+    pending: Mutex<HashMap<u64, Pending>>,
+    subscribers: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Event>>>>,
+    recent: Mutex<VecDeque<String>>,
+    closed: CancellationToken,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Cdp {
+    fn new() -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        let (outgoing, receiver) = mpsc::unbounded_channel();
+        let cdp = Arc::new(Self {
+            outgoing,
+            next_id: AtomicU64::new(1),
+            pending: Mutex::default(),
+            subscribers: Mutex::default(),
+            recent: Mutex::default(),
+            closed: CancellationToken::new(),
+        });
+        (cdp, receiver)
+    }
+
+    /// Chromium started with `--remote-debugging-pipe` reads NUL-terminated JSON on its fd 3 and
+    /// writes it on fd 4.
+    #[cfg(unix)]
+    pub(crate) fn over_pipe(
+        mut to_browser: impl Write + Send + 'static,
+        mut from_browser: impl Read + Send + 'static,
+    ) -> Arc<Self> {
+        let (cdp, mut outgoing) = Self::new();
+        thread::spawn(move || {
+            while let Some(message) = outgoing.blocking_recv() {
+                if to_browser.write_all(message.as_bytes()).is_err()
+                    || to_browser.write_all(&[MESSAGE_END]).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let reader = Arc::clone(&cdp);
+        thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let mut chunk = vec![0; READ_CHUNK];
+            while let Ok(read @ 1..) = from_browser.read(&mut chunk) {
+                buffer.extend_from_slice(&chunk[..read]);
+                let mut start = 0;
+                while let Some(end) = buffer[start..].iter().position(|byte| *byte == MESSAGE_END) {
+                    reader.dispatch(&buffer[start..start + end]);
+                    start += end + 1;
+                }
+                buffer.drain(..start);
+            }
+            reader.close();
+        });
+        cdp
+    }
+
+    /// The fallback where no pipe can be handed over: a WebSocket to the port Chromium wrote into
+    /// `DevToolsActivePort`. Any local process can reach that port while the browser runs.
+    #[cfg(windows)]
+    pub(crate) async fn over_websocket(url: &str) -> Result<Arc<Self>, CdpError> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+
+        const MAX_MESSAGE: usize = 256 << 20;
+        let address = url
+            .strip_prefix("ws://")
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(address, _)| address.to_owned())
+            .ok_or_else(|| CdpError::Protocol(format!("not a ws:// URL: {url}")))?;
+        let stream = TcpStream::connect(address)
+            .await
+            .map_err(|error| CdpError::Protocol(error.to_string()))?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE))
+            .max_frame_size(Some(MAX_MESSAGE));
+        let (socket, _) = tokio_tungstenite::client_async_with_config(url, stream, Some(config))
+            .await
+            .map_err(|error| CdpError::Protocol(error.to_string()))?;
+        let (mut sink, mut stream) = socket.split();
+        let (cdp, mut outgoing) = Self::new();
+        tokio::spawn(async move {
+            while let Some(message) = outgoing.recv().await {
+                if sink.send(Message::text(message)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let reader = Arc::clone(&cdp);
+        tokio::spawn(async move {
+            while let Some(Ok(message)) = stream.next().await {
+                if let Message::Text(text) = message {
+                    reader.dispatch(text.as_bytes());
+                }
+            }
+            reader.close();
+        });
+        Ok(cdp)
+    }
+
+    pub(crate) fn closed(&self) -> &CancellationToken {
+        &self.closed
+    }
+
+    fn close(&self) {
+        self.closed.cancel();
+        for (_, pending) in locked(&self.pending).drain() {
+            if let Pending::Ours(reply) = pending {
+                let _ = reply.send(Err(CdpError::Closed));
+            }
+        }
+        locked(&self.subscribers).clear();
+        let recent: Vec<String> = locked(&self.recent).drain(..).collect();
+        tracing::warn!(
+            last_sent = %recent.join("\n"),
+            "browser pipe closed"
+        );
+    }
+
+    fn send(&self, message: String) {
+        {
+            let mut recent = locked(&self.recent);
+            if recent.len() == RECENT_SENT {
+                recent.pop_front();
+            }
+            recent.push_back(message.chars().take(RECENT_CHARS).collect());
+        }
+        let _ = self.outgoing.send(message);
+    }
+
+    fn id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value, CdpError> {
+        self.call_within(method, params, session, CALL_TIMEOUT)
+            .await
+    }
+
+    /// [`Cdp::call`] with a deadline of its own, for a call Chromium may leave unanswered.
+    pub(crate) async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        deadline: Duration,
+    ) -> Result<Value, CdpError> {
+        let id = self.id();
+        let (reply, answer) = oneshot::channel();
+        locked(&self.pending).insert(id, Pending::Ours(reply));
+        if self.closed.is_cancelled() {
+            locked(&self.pending).remove(&id);
+            return Err(CdpError::Closed);
+        }
+        self.send(message(id, method, params, session));
+        match time::timeout(deadline, answer).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(CdpError::Closed),
+            Err(_) => {
+                locked(&self.pending).remove(&id);
+                Err(CdpError::Timeout(method.to_owned()))
+            }
+        }
+    }
+
+    /// Sends without waiting for the reply, for input and frame acks on the hot path.
+    pub(crate) fn notify(&self, method: &str, params: Value, session: Option<&str>) {
+        self.send(message(self.id(), method, params, session));
+    }
+
+    /// Passes a foreign client's message on under an id of ours.
+    pub(crate) fn forward(&self, mut message: Value, reply: mpsc::UnboundedSender<Event>) {
+        let id = self.id();
+        let original = message.get("id").cloned().unwrap_or(Value::Null);
+        locked(&self.pending).insert(
+            id,
+            Pending::Foreign {
+                reply,
+                id: original,
+            },
+        );
+        message["id"] = json!(id);
+        self.send(message.to_string());
+    }
+
+    pub(crate) fn subscribe(&self, session: &str) -> mpsc::UnboundedReceiver<Event> {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.subscribe_with(session, sender);
+        receiver
+    }
+
+    pub(crate) fn subscribe_with(&self, session: &str, sender: mpsc::UnboundedSender<Event>) {
+        if !self.closed.is_cancelled() {
+            locked(&self.subscribers)
+                .entry(session.to_owned())
+                .or_default()
+                .push(sender);
+        }
+    }
+
+    pub(crate) fn unsubscribe(&self, session: &str) {
+        locked(&self.subscribers).remove(session);
+    }
+
+    fn dispatch(&self, raw: &[u8]) {
+        let Ok(mut message) = serde_json::from_slice::<Value>(raw) else {
+            tracing::debug!(bytes = raw.len(), "unreadable CDP message");
+            return;
+        };
+        if let Some(id) = message.get("id").and_then(Value::as_u64) {
+            match locked(&self.pending).remove(&id) {
+                Some(Pending::Ours(reply)) => {
+                    let _ = reply.send(reply_of(&mut message));
+                }
+                Some(Pending::Foreign { reply, id }) => {
+                    message["id"] = id;
+                    let _ = reply.send(Arc::new(message));
+                }
+                None => {}
+            }
+            return;
+        }
+        let session = message
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or(BROWSER_SESSION)
+            .to_owned();
+        let event = Arc::new(message);
+        if let Some(subscribers) = locked(&self.subscribers).get_mut(&session) {
+            subscribers.retain(|subscriber| subscriber.send(Arc::clone(&event)).is_ok());
+        }
+    }
+}
+
+fn message(id: u64, method: &str, params: Value, session: Option<&str>) -> String {
+    let mut message = json!({ "id": id, "method": method, "params": params });
+    if let Some(session) = session {
+        message["sessionId"] = json!(session);
+    }
+    message.to_string()
+}
+
+fn reply_of(message: &mut Value) -> Result<Value, CdpError> {
+    match message.get("error") {
+        Some(error) => Err(CdpError::Protocol(
+            error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown CDP error")
+                .to_owned(),
+        )),
+        None => Ok(message
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or_default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = "S1";
+    const CAPTURE: &str = "Page.captureScreenshot";
+    const SHORT_DEADLINE: Duration = Duration::from_secs(3);
+
+    #[tokio::test]
+    async fn a_reply_reaches_its_caller_and_an_event_its_session() {
+        let (cdp, mut sent) = Cdp::new();
+        let mut events = cdp.subscribe(SESSION);
+        let caller = Arc::clone(&cdp);
+        let call =
+            tokio::spawn(
+                async move { caller.call("Page.navigate", json!({}), Some(SESSION)).await },
+            );
+        let request: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+        assert_eq!(request["sessionId"], SESSION);
+        cdp.dispatch(
+            json!({"method": "Page.loadEventFired", "sessionId": SESSION})
+                .to_string()
+                .as_bytes(),
+        );
+        cdp.dispatch(
+            json!({"id": request["id"], "result": {"frameId": "F"}})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(call.await.unwrap(), Ok(json!({"frameId": "F"})));
+        assert_eq!(
+            events.recv().await.unwrap()["method"],
+            "Page.loadEventFired"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_foreign_reply_keeps_the_foreign_id() {
+        let (cdp, mut sent) = Cdp::new();
+        let (reply, mut replies) = mpsc::unbounded_channel();
+        cdp.forward(json!({"id": 99, "method": "Runtime.evaluate"}), reply);
+        let request: Value = serde_json::from_str(&sent.recv().await.unwrap()).unwrap();
+        assert_ne!(request["id"], 99);
+        cdp.dispatch(
+            json!({"id": request["id"], "result": {}})
+                .to_string()
+                .as_bytes(),
+        );
+        assert_eq!(replies.recv().await.unwrap()["id"], 99);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_chromium_never_answers_gives_up_at_its_deadline() {
+        let (cdp, _sent) = Cdp::new();
+        let started = time::Instant::now();
+
+        let reply = cdp
+            .call_within(CAPTURE, json!({}), Some(SESSION), SHORT_DEADLINE)
+            .await;
+
+        assert_eq!(reply, Err(CdpError::Timeout(CAPTURE.to_owned())));
+        assert_eq!(started.elapsed(), SHORT_DEADLINE);
+        assert!(locked(&cdp.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_fails_every_waiting_call() {
+        let (cdp, _sent) = Cdp::new();
+        let caller = Arc::clone(&cdp);
+        let call =
+            tokio::spawn(async move { caller.call("Target.getTargets", json!({}), None).await });
+        while locked(&cdp.pending).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        cdp.close();
+        assert_eq!(call.await.unwrap(), Err(CdpError::Closed));
+        assert!(cdp.closed().is_cancelled());
+    }
+}

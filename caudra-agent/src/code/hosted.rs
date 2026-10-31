@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE, WORKFLOW_MODULE};
+use super::names::{
+    AUTOMATION_MODULE, BROWSER_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE, WORKFLOW_MODULE,
+};
 
 const DETAIL_FIELD: &str = "detail";
 
@@ -35,6 +37,7 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
         AUTOMATION_MODULE,
         "await automation.<action>(...)",
     ),
+    ("browser", BROWSER_MODULE, "await browser.<action>(...)"),
 ];
 
 /// One module call of a hosted tool, carried on the call's context: dispatch accepts the tool for

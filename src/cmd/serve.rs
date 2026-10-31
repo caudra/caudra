@@ -18,7 +18,7 @@ use caudra_serve::{
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
-use caudra_storage::{EphemeralRoot, StateDir, hold_instance};
+use caudra_storage::{EphemeralRoot, StateDir, hold_instance, paths};
 use color_eyre::Result;
 use color_eyre::eyre::Context;
 use smol::{Timer, future};
@@ -289,6 +289,7 @@ pub fn run(
             logging,
         },
         serve,
+        browser,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
     let follow = FollowHub::new();
@@ -299,6 +300,10 @@ pub fn run(
         storage,
         Backend::select(&worktrees, None),
         Arc::clone(&host) as Arc<dyn HostSessions>,
+    )
+    .browsing(
+        browser.executable,
+        paths::cache_dir().context("resolve the cache directory")?,
     );
 
     let access = Access {

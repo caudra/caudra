@@ -1,0 +1,51 @@
+//! The built-in browser of `caudra serve`: one headless Chromium per project over a CDP pipe, its
+//! tabs and who controls them, the viewers that stream them, Chrome's own DevTools, and the
+//! operations the agent drives the same tabs with.
+
+pub mod agent;
+mod cdp;
+pub mod devtools;
+pub mod discover;
+pub mod download;
+mod launch;
+pub mod ports;
+mod snapshot;
+pub mod supervisor;
+pub mod tabs;
+pub mod viewer;
+pub mod wire;
+
+pub use cdp::CdpError;
+pub use discover::{Flavor, Found, NotFound};
+pub use supervisor::{Launch, Supervisor};
+pub use tabs::Browser;
+
+pub const USER_CONTROLS: &str =
+    "tab is controlled by the user; ask them to hand it back or open a new tab";
+pub const NO_TAB_OPEN: &str = "no tab is open; open one with browser.open(url)";
+pub const NAVIGATED: &str = "the page navigated while it was being captured";
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum BrowserError {
+    #[error(transparent)]
+    Cdp(#[from] CdpError),
+    #[error(transparent)]
+    NotFound(#[from] NotFound),
+    #[error("could not start the browser: {0}")]
+    Launch(String),
+    #[error("no tab {0}; browser.status() lists the open tabs")]
+    NoTab(String),
+    #[error("{NO_TAB_OPEN}")]
+    NoTabOpen,
+    #[error("{USER_CONTROLS}")]
+    UserControls,
+    #[error("the agent controls this tab")]
+    AgentControls,
+    #[error("{NAVIGATED}")]
+    Navigated,
+    #[error("{0}")]
+    Refused(String),
+    /// An exception the page threw, in its own words: untrusted.
+    #[error("the page threw: {0}")]
+    Page(String),
+}

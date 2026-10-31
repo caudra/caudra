@@ -103,6 +103,7 @@ static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = M
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub mod atomic_file;
+pub mod browser;
 pub mod config_file;
 pub mod config_version;
 pub mod decision_features_file;
@@ -130,6 +131,7 @@ pub mod web;
 pub mod websearch;
 pub mod workcell;
 
+pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
@@ -444,6 +446,7 @@ pub const NATIVE_PLUGIN_OPTIONS: &[(&str, &[ConfigField])] = &[
 pub const CAUDRA_NATIVE_TOOL_NAMES: &[&str] = &[
     "automation",
     "batch",
+    "browser",
     "code",
     "html_render",
     "image_generate",
@@ -493,6 +496,7 @@ pub const CODE_TOOL_NAME: &str = "code";
 /// own. They stay registered, so their permission keys, rules, ledger names and cards are the
 /// same as when the model called them.
 pub const CODE_HOSTED_TOOLS: &[&str] = &[
+    "browser",
     "html_render",
     "image_generate",
     "execution_environment",
@@ -712,6 +716,10 @@ pub enum ConfigError {
     )]
     ProjectImages,
     #[error(
+        "invalid project config: [browser] is global-only because it names a program Caudra runs; move it to the global caudra.toml"
+    )]
+    ProjectBrowser,
+    #[error(
         "invalid project config: [agent.shell_env] is global-only; move it to the global caudra.toml"
     )]
     ProjectShellEnv,
@@ -882,6 +890,9 @@ pub struct RawConfig {
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_browser_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_shell_env_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -901,6 +912,9 @@ pub struct RawConfig {
     /// `Some` for any `[images]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub images: Option<ImagesConfig>,
+    /// `Some` for any `[browser]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub browser: Option<BrowserConfig>,
     /// `Some` for any `[automations]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub automations: Option<AutomationsFileConfig>,
@@ -936,6 +950,8 @@ impl RawConfig {
         self.project_serve_override |= overlay.project_serve_override || overlay.serve.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
+        self.project_browser_override |=
+            overlay.project_browser_override || overlay.browser.take().is_some();
         let holds_shell_env = overlay.agent.shell_env.take().is_some();
         self.project_shell_env_override |= overlay.project_shell_env_override || holds_shell_env;
         let holds_cache_warming = overlay.agent.cache_warming.take().is_some();
@@ -1001,6 +1017,7 @@ impl RawConfig {
         self.project_web_override |= overlay.project_web_override;
         self.project_serve_override |= overlay.project_serve_override;
         self.project_images_override |= overlay.project_images_override;
+        self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
@@ -1022,6 +1039,9 @@ impl RawConfig {
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
+        }
+        if let Some(browser) = overlay.browser.take() {
+            self.browser.get_or_insert_default().merge(browser);
         }
         self.decisions.overlay(mem::take(&mut overlay.decisions));
         self.merge_shared(overlay);
@@ -1067,6 +1087,9 @@ impl RawConfig {
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
         }
+        if self.project_browser_override {
+            return Err(ConfigError::ProjectBrowser);
+        }
         if self.project_shell_env_override {
             return Err(ConfigError::ProjectShellEnv);
         }
@@ -1097,6 +1120,7 @@ impl RawConfig {
             ui: UiConfig::from_file(self.ui),
             agent: AgentConfig {
                 images: self.images.take().unwrap_or_default(),
+                browser: self.browser.take().unwrap_or_default(),
                 ..AgentConfig::from_file(
                     self.agent,
                     no_rtk,
@@ -2743,7 +2767,9 @@ impl ToolOutputLines {
             &[
                 "automation",
                 "batch",
+                "browser",
                 "execution_environment",
+                "html_render",
                 "list_sessions",
                 "publish_message",
                 "question",
@@ -3058,6 +3084,10 @@ pub struct AgentConfig {
     #[config(skip, default = "ImagesConfig::default()")]
     pub images: ImagesConfig,
 
+    /// `[browser]`, which the `browser` tool reads through the agent config it is handed.
+    #[config(skip, default = "BrowserConfig::default()")]
+    pub browser: BrowserConfig,
+
     #[config(
         default = CacheWarmingMode::Off,
         ty = "string",
@@ -3202,6 +3232,7 @@ impl AgentConfig {
             shell_workdir_redirect: file.shell_workdir_redirect.unwrap_or(true),
             shell_native_redirect: file.shell_native_redirect.unwrap_or_default(),
             images: ImagesConfig::default(),
+            browser: BrowserConfig::default(),
             cache_warming: file.cache_warming.unwrap_or_default(),
             resume_interrupted: file.resume_interrupted.unwrap_or_default(),
             resume_max_age_hours: file
@@ -4931,6 +4962,8 @@ mod tests {
     const WEB_TABLE: &str = "[web]";
     const IMAGES_TABLE: &str = "[images]";
     const GLOBAL_IMAGE_MODEL: &str = "[images]\nmodel = \"chatgpt/gpt-image-2.5-sunburst\"\n";
+    const BROWSER_TABLE: &str = "[browser]";
+    const BROWSER_EXECUTABLE: &str = "[browser]\nexecutable = \"/opt/chrome/chrome\"\n";
     const PRIVATE_HOSTS_ENTRY: &str = "allow_private_hosts = ['localhost:3000']";
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
@@ -5834,6 +5867,25 @@ mod tests {
         global.merge(toml::from_str(project).unwrap());
         let error = global.into_config(false).err().unwrap();
         assert!(matches!(error, ConfigError::ProjectImages), "{error}");
+    }
+
+    #[test_case(BROWSER_EXECUTABLE ; "an_executable")]
+    #[test_case(BROWSER_TABLE ; "an_empty_table")]
+    fn a_project_browser_table_is_refused(project: &str) {
+        let mut global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();
+        global.merge(toml::from_str(project).unwrap());
+        let error = global.into_config(false).err().unwrap();
+        assert!(matches!(error, ConfigError::ProjectBrowser), "{error}");
+    }
+
+    #[test]
+    fn the_global_browser_executable_reaches_the_agent_config() {
+        let global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();
+        let config = global.into_config(false).unwrap();
+        assert_eq!(
+            config.agent.browser.executable,
+            Some(PathBuf::from("/opt/chrome/chrome"))
+        );
     }
 
     #[test]

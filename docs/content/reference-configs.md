@@ -19,7 +19,7 @@ description: "Every TOML config file in full, with each key commented out and de
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
 # [experimental], [automations], [agent.shell_env], [images], [web],
-# [websearch], and the ones marked global-only.
+# [websearch], [browser], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -294,10 +294,10 @@ version = 6
 # Type: usize, at least 1.
 # web = 3
 
-# Rows for `automation`, `batch`, `execution_environment`, `list_sessions`,
-# `publish_message`, `question`, `read_topic`, `request_secret`,
-# `send_message`, `skill`, `todo_write`, `tool_output`, `view_image`,
-# `work_assignment`, `workflow`.
+# Rows for `automation`, `batch`, `browser`, `execution_environment`,
+# `html_render`, `list_sessions`, `publish_message`, `question`, `read_topic`,
+# `request_secret`, `send_message`, `skill`, `todo_write`, `tool_output`,
+# `view_image`, `work_assignment`, `workflow`.
 # Type: usize, at least 1.
 # other = 3
 
@@ -1310,6 +1310,17 @@ version = 6
 # `"https://box.tailnet.ts.net"`. Any other origin gets 403.
 # Type: string[].
 # allowed_origins = []
+
+[browser]
+# The browser `caudra serve` runs for each project. Only the global caudra.toml
+# may hold this table, because it names a program Caudra runs, and a change
+# applies when the server starts.
+
+# Chrome or Chromium executable the built-in browser of `caudra serve` runs. A
+# full build includes DevTools; `chrome-headless-shell` does not.
+# Type: string. Default: the first Chrome, Chromium, Edge or Brave found on
+# this machine, then Chrome for Testing in Caudra's cache, then Playwright's.
+# executable = <string>
 
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
