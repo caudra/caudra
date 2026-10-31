@@ -1,7 +1,7 @@
 import { Refused, signedIn, type Send } from "@/lib/api"
 import { SignedOut } from "@/store/shell"
 import { frameTicketSchema, frameTicketUrl, mediaUrl } from "./schema"
-import { worktreeImageUrl, type ImageSource } from "./model"
+import { worktreeImageUrl, type ImageSource, type MediaSource } from "./model"
 
 export const UNAVAILABLE = "No longer available"
 const IMAGE_TYPES = new Set([
@@ -16,6 +16,19 @@ const MAX_BASE64_CHARS = 32 * 1024 * 1024
 
 export function mediaRequest(path: string, init?: RequestInit) {
   return signedIn(globalThis.fetch.bind(globalThis), localStorage)(path, init)
+}
+
+export function sourceUrl(
+  source: MediaSource,
+  tree: { id: string; root: string } | null = null
+): string {
+  if (source.type === "media") return mediaUrl(source.sha256)
+  const url = worktreeImageUrl(
+    source.path,
+    source.worktreeId ? { id: source.worktreeId, root: "" } : tree
+  )
+  if (!url) throw new Error("This file is outside the current worktree.")
+  return source.includeIgnored ? `${url}&include_ignored=true` : url
 }
 
 export function mediaError(error: unknown): string {
@@ -55,9 +68,7 @@ export async function imageBlob(
       type: source.media_type
     })
   } else {
-    const url =
-      source.type === "media" ? mediaUrl(source.sha256) : worktreeImageUrl(source.path, tree)
-    if (!url) throw new Error("This image is outside the current worktree.")
+    const url = sourceUrl(source, tree)
     blob = await (await mediaRequest(url, { signal })).blob()
   }
   if (!IMAGE_TYPES.has(blob.type.split(";")[0]))

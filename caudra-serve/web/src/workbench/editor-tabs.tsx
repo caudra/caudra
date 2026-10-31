@@ -3,6 +3,7 @@ import { XIcon } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { dispatchKey, keyContext } from "@/lib/keybindings"
+import { fileMedia, type PreviewKind } from "@/media/model"
 import type { workbenchClient } from "./client"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
 import { dirty, errorMessage, snapshot } from "./model"
@@ -10,15 +11,18 @@ import type { Workbench } from "./use-workbench"
 
 const CodeEditor = lazy(() => import("./code-editor"))
 const DiffView = lazy(() => import("./diff-view"))
-const MarkdownPreview = lazy(() => import("./markdown-preview"))
+const Preview = lazy(() => import("@/media/preview"))
+const TEXT_PREVIEWS: ReadonlySet<PreviewKind> = new Set(["csv", "tsv", "svg", "markdown"])
 
 export function EditorTabs({ workbench, client, path, line, shown, select, browse }: { workbench: Workbench; client: ReturnType<typeof workbenchClient>; path: string | null; line: number; shown: boolean; select: (path: string | null) => void; browse: () => void }) {
   const document = path && Object.hasOwn(workbench.documents, path) ? workbench.documents[path] : null
-  const [preview, setPreview] = useState(false)
+  const [sourceOpen, setSourceOpen] = useState(false)
+  const media = document?.snapshot ? fileMedia(document.path, { contentType: document.snapshot.kind === "binary" ? document.snapshot.contentType : undefined, worktreeId: client.worktreeId, includeIgnored: workbench.includeIgnored }) : null
+  const textPreview = media !== null && TEXT_PREVIEWS.has(media.kind)
   const [comparison, setComparison] = useState<{ path: string; contents: string } | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
   const [error, setError] = useState<string | null>(null)
-  useEffect(() => { setPreview(false); setComparison(null); setError(null) }, [path])
+  useEffect(() => { setSourceOpen(false); setComparison(null); setError(null) }, [path])
   useEffect(() => {
     if (!shown || !path) return
     const handle = (event: KeyboardEvent) => dispatchKey(event, [{ id: "save", keys: "mod+s", label: "Save file", when: context => !context.dialog && !context.terminal, run: () => { void workbench.save(path) } }], keyContext(event.target, true), /Mac|iPhone|iPad/.test(navigator.platform))
@@ -49,9 +53,9 @@ export function EditorTabs({ workbench, client, path, line, shown, select, brows
     </div>
     <div className="flex min-h-11 shrink-0 flex-wrap items-center border-b px-1">
       <button className="wb-action" onClick={browse}>Browse files</button>
-      {document?.snapshot?.kind === "text" && <>
+      {document?.snapshot?.kind === "text" && (!media || textPreview) && <>
         <button className="wb-action ml-auto" disabled={document.saving || !dirty(document)} onClick={() => { void workbench.save(document.path) }}>{document.saving ? "Saving…" : "Save"}</button>
-        {/\.mdx?$/i.test(document.path) && <button className="wb-action" aria-pressed={preview} onClick={() => setPreview(!preview)}>{preview ? "Edit" : "Preview Markdown"}</button>}
+        {textPreview && <button className="wb-action" aria-pressed={sourceOpen} onClick={() => setSourceOpen(!sourceOpen)}>{sourceOpen ? "Preview" : "Source"}</button>}
       </>}
     </div>
     {document && <div className="truncate border-b px-3 py-2 font-mono text-xs text-muted-foreground" title={document.path}>{document.path}</div>}
@@ -72,9 +76,11 @@ export function EditorTabs({ workbench, client, path, line, shown, select, brows
     {(document?.error || error) && <p role="alert" className="wb-error">{document?.error ?? error}</p>}
     {!document && <p className="wb-empty">Open a file from the tree or use quick open.</p>}
     {document && !document.snapshot && !document.error && <p className="wb-empty">Loading file…</p>}
-    {document?.snapshot?.kind === "binary" && <div className="wb-empty space-y-2"><h3 className="font-medium text-foreground">Binary or non-UTF-8 file</h3><p>{document.snapshot.bytes.toLocaleString()} bytes · {document.snapshot.contentType}</p><p>This file cannot be edited as text.</p></div>}
+    {document?.snapshot?.kind === "binary" && (media ? <Suspense fallback={<p className="wb-empty">Loading preview…</p>}>
+      <Preview key={`${document.path}:${document.snapshot.hash}`} item={media} />
+    </Suspense> : <div className="wb-empty space-y-2"><h3 className="font-medium text-foreground">Binary or non-UTF-8 file</h3><p>{document.snapshot.bytes.toLocaleString()} bytes · {document.snapshot.contentType}</p><p>This file cannot be edited as text.</p></div>)}
     {document?.snapshot?.kind === "text" && <Suspense fallback={<p className="wb-empty">Loading editor…</p>}>
-      {comparison?.path === document.path ? <><div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div><DiffView path={document.path} old={comparison.contents} next={document.draft} /></> : preview ? <MarkdownPreview contents={document.draft} /> : <CodeEditor key={document.path} path={document.path} line={line} value={document.draft} onChange={draft => workbench.update(document.path, current => ({ ...current, draft }))} save={() => { void workbench.save(document.path) }} />}
+      {comparison?.path === document.path ? <><div className="flex shrink-0 items-center justify-between border-b px-3 text-xs"><span>Disk compared with your draft</span><button className="wb-action" onClick={() => setComparison(null)}>Back to editor</button></div><DiffView path={document.path} old={comparison.contents} next={document.draft} /></> : media && (!sourceOpen || !textPreview) ? <Preview key={document.path} item={media} contents={document.draft} /> : <CodeEditor key={document.path} path={document.path} line={line} value={document.draft} onChange={draft => workbench.update(document.path, current => ({ ...current, draft }))} save={() => { void workbench.save(document.path) }} />}
     </Suspense>}
     {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
   </div>

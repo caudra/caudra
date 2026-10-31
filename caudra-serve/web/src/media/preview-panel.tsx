@@ -4,12 +4,9 @@ import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import type { ChatItem } from "@/chat/types"
 import { mediaError, mediaRequest } from "./client"
-import { sessionMedia, type MediaItem } from "./model"
+import { previewKind, sessionMedia, type MediaItem } from "./model"
 import { mediaUrl } from "./schema"
-import HtmlPreview from "./html-preview"
-
-const ImageViewer = lazy(() => import("./image-viewer"))
-const PdfViewer = lazy(() => import("./pdf-viewer"))
+const Preview = lazy(() => import("./preview"))
 const EMPTY_ITEMS: ChatItem[] = []
 
 export default function PreviewPanel() {
@@ -42,12 +39,11 @@ export default function PreviewPanel() {
           sha256: hash,
           bytes: Number(response.headers.get("content-length")) || 0
         }
-        let item: MediaItem
-        if (type === "text/html") item = { kind: "html", title: "HTML preview", source }
-        else if (type === "application/pdf")
-          item = { kind: "pdf", title: "PDF document", source, pages: 0 }
-        else if (type?.startsWith("image/")) item = { kind: "image", title: "Image", source }
-        else throw new Error("This media format cannot be previewed.")
+        const kind = previewKind({ contentType: type })
+        if (!kind) throw new Error("This media format cannot be previewed.")
+        const title = `${kind.toUpperCase()} preview`
+        const item: MediaItem =
+          kind === "pdf" ? { kind, title, source, pages: 0 } : { kind, title, source }
         if (!controller.signal.aborted) setResolved({ hash, item })
       })
       .catch((error) => {
@@ -59,11 +55,7 @@ export default function PreviewPanel() {
   const item = known ?? result?.item
   if (!online) return <p className="media-placeholder">Sign in to view media.</p>
   if (!search.media)
-    return (
-      <p className="media-placeholder">
-        Open an image, PDF, or HTML preview from the conversation.
-      </p>
-    )
+    return <p className="media-placeholder">Open media from the conversation to preview it here.</p>
   if (!item)
     return (
       <p className="media-placeholder" role="status">
@@ -73,13 +65,7 @@ export default function PreviewPanel() {
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel">
       <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
-        {item.kind === "html" ? (
-          <HtmlPreview key={search.media} item={item} panel />
-        ) : item.kind === "pdf" ? (
-          <PdfViewer key={search.media} item={item} />
-        ) : (
-          <ImageViewer key={search.media} item={item} />
-        )}
+        <Preview key={search.media} item={item} />
       </Suspense>
     </div>
   )

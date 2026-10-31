@@ -166,7 +166,32 @@ Click an image thumbnail to open a lightbox. Zoom with the controls, the mouse w
 
 Stored PDF attachments open in a PDF viewer with page navigation, text selection, document search, zoom, page thumbnails, and download. **Print current page** prints the page on screen. Large PDFs load byte ranges as needed and render only visible pages. The browser composer currently accepts images and text, not PDF uploads.
 
+CSV and TSV files open as tables with a fixed header and a row count. The preview reads at most 2 MiB and shows up to 10,000 data rows and 128 columns. The toolbar says when a preview reaches a limit. A quoted field stays in one cell, even when it contains separators or newlines. Markdown files use the chat renderer, with highlighted code, math, and sanitized diagrams. Markdown previews also read at most 2 MiB.
+
+SVG files open in an isolated, script-free viewer with zoom and download. It keeps SVG presentation attributes and omits inline styles, stylesheets, embedded HTML, and external images, so an exported image that relies on styles can look different. **Source** in Files shows the original text, and **Download** saves the original file. Audio and video offer a download instead of in-browser playback, because the browser's players cannot yet authenticate media requests under the app's content security policy. These viewers download at most 64 MiB. The server's 8 MiB read limit also applies to worktree files.
+
+Files and conversation media rows use the same viewers. Conversation rows include previewable files that an agent reads or writes. A file-backed row reads the current file in the session's worktree, so it shows the latest version rather than the version from when the agent read or wrote it.
+
 HTML results run inline when their rows are near the viewport. Drag the frame's bottom-right corner to resize it. The toolbar reloads the page, shows its source, copies a link, or opens it in **Preview** or a new tab. Each frame load requests a fresh, single-use ticket. Scrolling far away unloads the frame. On a phone, **Tap to interact** gives the frame touch input, and **Scroll chat** returns it to the conversation. Viewers fill the screen on phones. Media that the session no longer references shows **No longer available**.
+
+Render authors can follow the app's theme by listening for a message from `parent` with this shape:
+
+```javascript
+{
+  type: "caudra:theme",
+  version: 1,
+  theme: "light", // or "dark"
+  colors: {
+    background: "…", foreground: "…", muted: "…", "muted-foreground": "…",
+    primary: "…", "primary-foreground": "…", border: "…",
+    accent: "…", "accent-foreground": "…"
+  }
+}
+```
+
+The app sends this message when the frame loads and when the theme changes. It contains only theme data. Check `event.source === parent`, `event.data.type === "caudra:theme"`, and `event.data.version === 1`. The color values are CSS colors. A render can set `--background`, `--foreground`, and the other named variables on its root element, then use them in its styles. The frame has an opaque origin, so the app posts the message with `"*"` as the target origin.
+
+To fit its content, a render can call `parent.postMessage({type: "caudra:height", version: 1, height: 420}, "*")` on load and after content changes, for example from a `ResizeObserver` on its content wrapper. Send the content height in CSS pixels, without a minimum height based on the viewport. The app accepts only this exact shape, and only from that frame's window and opaque origin. It clamps finite positive heights to between 200 and 1200 pixels, and limits the displayed frame to 80% of the viewport height. A render that sends nothing stays at 360 pixels. Dragging the resize handle overrides automatic sizing until the frame reloads. The server injects no theme or resize script into a render.
 
 The `render` module of the `code` tool publishes HTML for charts, diagrams, mockups, and wide tables. It requires `[experimental] serve = true` and a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`. The module becomes unavailable when no capable client remains. The TUI card shows the title, byte count, and a link to a local sandboxed preview.
 
@@ -268,7 +293,7 @@ Open a file to edit it in a tab. **Browse files** returns to the tree without cl
 
 The browser tab backs up unsaved drafts in session storage, so a reload or a switch between desktop and phone layouts can restore them. Closing the browser tab clears that backup. If browser storage refuses a backup, the panel warns you to save before reloading or changing the window layout.
 
-Markdown files have a **Preview Markdown** toggle. Preview does not execute HTML or load images. Binary and non-UTF-8 files show their metadata instead of an editor. The server refuses reads above 8 MiB.
+Images, PDFs, CSV/TSV tables, SVG, and Markdown open in the same viewers as conversation media. Audio and video offer a download instead. For text formats with a viewer, **Source** opens the file in the editor, and **Preview** returns to the viewer, which shows unsaved edits. Markdown uses the chat renderer and does not execute HTML or load images. Other binary and non-UTF-8 files show their metadata instead of an editor. Binary files never open in the text editor. The server refuses reads above 8 MiB.
 
 **Quick open** or `Mod+P` finds files by name. **Search** or `Mod+Shift+F` searches file contents with optional regex, case, whole-word, include-glob, and exclude-glob filters. Results arrive grouped by file. Select a match to open its line. Search reports when it reaches its result limit, and **Cancel search** stops a running search.
 

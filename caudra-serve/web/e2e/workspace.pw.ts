@@ -66,10 +66,10 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     await expect(page.getByTestId("panel-empty")).toContainText("Arrives in a later update")
   }
   await tabs.getByRole("button", { name: "Preview", exact: true }).click()
-  await expect(page.getByText("Open an image, PDF, or HTML preview from the conversation.")).toBeVisible()
+  await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
   await page.getByRole("button", { name: "Close panel", exact: true }).click()
   await page.getByRole("button", { name: "Undo", exact: true }).click()
-  await expect(page.getByText("Open an image, PDF, or HTML preview from the conversation.")).toBeVisible()
+  await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
   await tabs.getByRole("button", { name: "Terminal", exact: true }).click()
   await expect(page.getByTestId("new-terminal")).toBeVisible()
   await expect(page).toHaveURL(/panel=terminal/)

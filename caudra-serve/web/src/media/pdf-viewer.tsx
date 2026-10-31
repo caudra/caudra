@@ -19,9 +19,9 @@ import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import "pdfjs-dist/web/pdf_viewer.css"
 
 import { DEVICE_TOKEN } from "@/store/shell"
-import { downloadBlob, mediaError, mediaRequest, UNAVAILABLE } from "./client"
+import { downloadBlob, mediaError, mediaRequest, sourceUrl, UNAVAILABLE } from "./client"
+import { useMediaWorktree } from "./context"
 import type { PdfMedia } from "./model"
-import { mediaUrl } from "./schema"
 import { useNearMedia } from "./visibility"
 import "./pdf.css"
 
@@ -157,19 +157,26 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
     scanning: false
   })
   const stage = useRef<HTMLDivElement>(null)
-  const hash = item.source?.sha256
+  const worktree = useMediaWorktree()
+  let url: string | null = null
+  let sourceError = UNAVAILABLE
+  try {
+    url = item.source ? sourceUrl(item.source, worktree()) : null
+  } catch (error) {
+    sourceError = mediaError(error)
+  }
   useEffect(() => {
     let active = true
     setDocument(null)
     setPage(1)
     setError(null)
-    if (!hash) {
-      setError(UNAVAILABLE)
+    if (!url) {
+      setError(sourceError)
       return
     }
     const token = localStorage.getItem(DEVICE_TOKEN)
     const loading = getDocument({
-      url: mediaUrl(hash),
+      url,
       httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
       withCredentials: false,
       disableStream: true,
@@ -196,7 +203,7 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
       active = false
       void loading.destroy()
     }
-  }, [hash])
+  }, [url, sourceError])
   useEffect(() => {
     if (!stage.current) return
     const observer = new ResizeObserver(([entry]) =>
@@ -312,11 +319,11 @@ export default function PdfViewer({ item }: { item: PdfMedia }) {
         <button
           className="media-action"
           aria-label="Download PDF"
-          disabled={!hash || downloading}
+          disabled={!url || downloading}
           onClick={() => {
-            if (!hash) return
+            if (!url) return
             setDownloading(true)
-            void mediaRequest(mediaUrl(hash))
+            void mediaRequest(url)
               .then((response) => response.blob())
               .then((blob) =>
                 downloadBlob(blob, item.title.endsWith(".pdf") ? item.title : `${item.title}.pdf`)
