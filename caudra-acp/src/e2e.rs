@@ -840,6 +840,13 @@ mod methods {
     pub(super) const SESSION_REWIND: &str = "_caudra/session/rewind";
     pub(super) const SESSION_REWOUND: &str = "_caudra/session/rewound";
     pub(super) const SESSION_FORK_BEFORE: &str = "_caudra/session/fork";
+    pub(super) const SESSION_RETRY: &str = "_caudra/session/retry";
+    pub(super) const SESSION_RENAME: &str = "_caudra/session/rename";
+    pub(super) const SESSION_RENAMED: &str = "_caudra/session/renamed";
+    pub(super) const TASK_GUIDE: &str = "_caudra/task/guide";
+    pub(super) const TASK_LIST: &str = "_caudra/task/list";
+    pub(super) const TASK_TRANSCRIPT: &str = "_caudra/task/transcript";
+    pub(super) const EVENT: &str = "_caudra/event";
 }
 
 mod updates {
@@ -974,6 +981,14 @@ mod tests {
     const PNG_MIME: &str = "image/png";
     const OTHER_REPLY: &str = "Nothing to rename.";
     const STEER: &str = "and rename baz too";
+    const EDITED: &str = "rename qux instead";
+    const RETRIED_REPLY: &str = "Renamed again.";
+    const USER_TITLE: &str = "Renaming foo across the tree";
+    const GUIDANCE: &str = "Skip the generated files.";
+    const GUIDANCE_QUEUED: &str = "queued";
+    const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
+    const STRUCTURED_OUTPUT: &str = "caudra/structuredOutput";
+    const AGENT_KIND: &str = "agent";
     /// Fields whose values differ from run to run.
     const VOLATILE_FIELDS: [&str; 6] = [
         "sessionId",
@@ -1921,7 +1936,7 @@ mod tests {
 
     /// Opens a session in `PROJECT` and runs two turns on it, the second
     /// prompt, [`STEER`], stored under the returned message id.
-    fn two_turns(opener: &mut Client) -> (Value, PathBuf, String) {
+    fn two_turns(opener: &mut Client) -> (Value, PathBuf, String, Script) {
         let (cwd, script) = opener.project(PROJECT);
         let (sid, _) = opener.open(&cwd);
         script.reply(Reply::Text(REPLY));
@@ -1933,7 +1948,7 @@ mod tests {
         second["_meta"] = json!({"caudra": {"messageId": message}});
         let second = opener.request(methods::SESSION_PROMPT, second);
         opener.until_response(second);
-        (sid, cwd, message)
+        (sid, cwd, message, script)
     }
 
     /// A rewind takes the session back to before one of its prompts: every
@@ -1945,7 +1960,7 @@ mod tests {
             let host = Host::start();
             let mut opener = host.connect();
             let mut observer = host.connect();
-            let (sid, cwd, message) = two_turns(&mut opener);
+            let (sid, cwd, message, _) = two_turns(&mut opener);
             observer.load(&sid, &cwd);
 
             let rewind = opener.request(
@@ -1971,13 +1986,177 @@ mod tests {
         });
     }
 
+    /// A retry runs the last prompt again, or the one sent in its place:
+    /// every connection hears of the rewind before it is shown the rerun
+    /// prompt, the retrying one too, and a load shows the rerun turn where
+    /// the one it replaced was.
+    #[test_case(None, STEER ; "the_same_prompt")]
+    #[test_case(Some(EDITED), EDITED ; "an_edited_prompt")]
+    fn a_retry_runs_the_last_prompt_again_in_its_place(edited: Option<&str>, rerun: &str) {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (sid, cwd, message, script) = two_turns(&mut opener);
+            observer.load(&sid, &cwd);
+            script.reply(Reply::Text(RETRIED_REPLY));
+            let mut retry = json!({"sessionId": sid});
+            if let Some(edited) = edited {
+                retry["prompt"] = json!([{"type": "text", "text": edited}]);
+            }
+
+            let id = opener.request(methods::SESSION_RETRY, retry);
+            let answered = opener.until_response(id);
+            let seen = observer
+                .until(|frame| frame["params"]["update"]["content"]["text"] == RETRIED_REPLY);
+            let replayed = host.connect().load(&sid, &cwd);
+            host.shutdown();
+
+            let rewound = json!({"sessionId": sid, "messageId": message});
+            for frames in [&answered, &seen] {
+                let told = frames
+                    .iter()
+                    .position(|frame| frame["method"] == methods::SESSION_REWOUND);
+                let shown = frames.iter().position(|frame| {
+                    update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK)
+                        && frame["params"]["update"]["content"]["text"] == rerun
+                });
+                assert!(told.is_some() && told < shown, "{frames:#?}");
+                assert_eq!(frames[told.unwrap()]["params"], rewound);
+            }
+            assert_eq!(answered.last().unwrap()["result"]["stopReason"], END_TURN);
+            assert_eq!(prompts(&replayed), [PROMPT, rerun]);
+            let replies: Vec<_> = replayed
+                .iter()
+                .filter(|frame| update_kind(frame) == Some(updates::AGENT_MESSAGE_CHUNK))
+                .map(|frame| &frame["params"]["update"]["content"]["text"])
+                .collect();
+            assert_eq!(replies, [REPLY, RETRIED_REPLY]);
+        });
+    }
+
+    /// A rename of an open session reaches every connection on it, as the
+    /// rename and as the session's info, and is the title a listing shows.
+    #[test]
+    fn a_rename_of_an_open_session_reaches_every_connection_and_the_listing() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (sid, cwd, _, _) = two_turns(&mut opener);
+            observer.load(&sid, &cwd);
+
+            let id = opener.request(
+                methods::SESSION_RENAME,
+                json!({"sessionId": sid, "title": format!(" {USER_TITLE}\n")}),
+            );
+            let answered = opener.until_response(id);
+            let heard = observer.until(|frame| {
+                update_kind(frame) == Some(updates::SESSION_INFO)
+                    && frame["params"]["update"]["title"] == USER_TITLE
+            });
+            let list = opener.request(methods::SESSION_LIST, json!({"cwd": cwd}));
+            let listed = opener.response(list);
+            host.shutdown();
+
+            let renamed = json!({"sessionId": sid, "title": USER_TITLE});
+            assert_eq!(
+                answered.last().unwrap()["result"],
+                json!({"title": USER_TITLE})
+            );
+            for frames in [&answered, &heard] {
+                let told = frames
+                    .iter()
+                    .find(|frame| frame["method"] == methods::SESSION_RENAMED);
+                assert_eq!(told.map(|frame| &frame["params"]), Some(&renamed));
+            }
+            assert_eq!(
+                heard.last().unwrap()["params"]["update"]["title"],
+                USER_TITLE
+            );
+            assert_eq!(listed["result"]["sessions"][0]["title"], USER_TITLE);
+        });
+    }
+
+    fn queued_guidance(frame: &Value) -> bool {
+        frame["method"] == methods::EVENT
+            && frame["params"]["event"]["type"] == GUIDANCE_QUEUED_EVENT
+    }
+
+    /// A subagent the session runs is listed while it works and takes the
+    /// client's guidance at its next step, which every structured client
+    /// sees queued. Its transcript shows the turn the guidance started.
+    #[test]
+    fn a_running_subagent_is_listed_takes_guidance_and_shows_its_transcript() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter = host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1}}));
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::Task { id: TASK_CALL_ID });
+            let id = prompter.prompt(&sid, PROMPT);
+            script.requested();
+            script.requested();
+
+            let list = prompter.request(methods::TASK_LIST, json!({"sessionId": sid}));
+            let listed = prompter.response(list)["result"].take();
+            let task_id = listed["tasks"][0]["task_id"].clone();
+            let guide = prompter.request(
+                methods::TASK_GUIDE,
+                json!({"sessionId": sid, "taskId": task_id, "message": GUIDANCE}),
+            );
+            let mut guided = prompter.until_response(guide);
+            if !guided.iter().any(queued_guidance) {
+                guided.extend(prompter.until(queued_guidance));
+            }
+            script.reply(Reply::Text(REPLY));
+            script.reply(Reply::Text(RETRIED_REPLY));
+            script.reply(Reply::Text(OTHER_REPLY));
+            prompter.turn(id, ALLOW_ONCE);
+            let read = prompter.request(
+                methods::TASK_TRANSCRIPT,
+                json!({"sessionId": sid, "taskId": task_id}),
+            );
+            let page = prompter.response(read)["result"].take();
+            host.shutdown();
+
+            assert_eq!(listed["tasks"][0]["kind"], AGENT_KIND, "{listed}");
+            assert_eq!(listed["tasks"][0]["state"], RUNNING, "{listed}");
+            let answer = guided.iter().find(|frame| is_response(frame, guide));
+            assert_eq!(
+                answer.map(|frame| &frame["result"]),
+                Some(&json!({"taskId": task_id, "state": RUNNING, "guidance": GUIDANCE_QUEUED}))
+            );
+            let queued = &guided.iter().find(|frame| queued_guidance(frame)).unwrap()["params"];
+            assert_eq!(queued["event"]["task_id"], task_id);
+            assert!(
+                queued["event"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(GUIDANCE)
+            );
+            assert_eq!(page["taskId"], task_id);
+            assert_eq!(page["nextCursor"], Value::Null);
+            let replies: Vec<&Value> = page["updates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|update| update["sessionUpdate"] == updates::AGENT_MESSAGE_CHUNK)
+                .map(|update| &update["content"]["text"])
+                .collect();
+            assert_eq!(replies, [REPLY, RETRIED_REPLY], "{page:#}");
+        });
+    }
+
     /// A fork before a prompt opens on what came before it alone.
     #[test]
     fn a_fork_before_a_prompt_opens_on_what_came_before_it() {
         isolated(|| {
             let host = Host::start();
             let mut opener = host.connect();
-            let (sid, cwd, message) = two_turns(&mut opener);
+            let (sid, cwd, message, _) = two_turns(&mut opener);
 
             let fork = opener.request(
                 methods::SESSION_FORK_BEFORE,
@@ -2553,10 +2732,11 @@ mod tests {
         });
     }
 
-    /// A prompt steered into a running turn reaches the other connections
-    /// once the turn takes it in, ahead of what answers it.
+    /// A prompt steered into a running turn reaches every connection, its
+    /// own prompter's too, once the turn takes it in, ahead of what answers
+    /// it. The prompt that started the turn is not shown back to its client.
     #[test]
-    fn a_steer_reaches_the_other_connections_when_the_turn_takes_it() {
+    fn a_steer_reaches_every_connection_when_the_turn_takes_it() {
         isolated(|| {
             let host = Host::start();
             let mut prompter = host.connect();
@@ -2580,7 +2760,7 @@ mod tests {
             frames.extend(prompter.until_response(steered));
             let seen = drained(&mut observer);
 
-            assert!(prompts_in(&frames).is_empty(), "{frames:#?}");
+            assert_eq!(prompts_in(&frames), [&json!(STEER)], "{frames:#?}");
             assert_eq!(prompts_in(&seen), [&json!(PROMPT), &json!(STEER)]);
             let steer = position(&seen, |frame| {
                 update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK)

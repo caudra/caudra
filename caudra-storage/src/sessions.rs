@@ -3,12 +3,13 @@
 //! The one exception is `archive/<id>/<seq>.jsonl`: a shrinking save exports
 //! the turns it is about to drop so compaction and rewind stay recoverable.
 
-use std::cmp::Reverse;
+use std::cmp::{self, Reverse};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
@@ -54,12 +55,12 @@ pub(crate) use database::{
 };
 pub use database::{
     CheckpointResult, HistoryReadLimits, HistoryReadReport, HistoryRecord,
-    HistorySessionReadReport, LedgerEntry, RuntimeDatabase, RuntimeRetry, SESSIONS_DB_FILE,
-    SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES, SessionCursor,
-    SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation, SessionStorageStats,
-    StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket, WAL_RETENTION_LIMIT_BYTES,
-    WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions, eager_load_limit,
-    persistent_session_titles, set_eager_load_limit,
+    HistorySessionReadReport, LedgerEntry, MAX_TITLE_BYTES, RuntimeDatabase, RuntimeRetry,
+    SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, SLOW_WRITE_THRESHOLD, SOURCE_CODE_TOOL_RENAMES,
+    SessionCursor, SessionDatabase, SessionOpenEvent, SessionOpenRetry, SessionRecreation,
+    SessionStorageStats, StoredCwd, ToolBucket, ToolLedgerEntry, TrimReport, UsageBucket,
+    WAL_RETENTION_LIMIT_BYTES, WORKSPACE_CHANGES_DIR, WalFrames, describe_open_sessions,
+    eager_load_limit, persistent_session_titles, set_eager_load_limit,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lease::hold_lease_catalog;
@@ -88,6 +89,8 @@ const ARCHIVE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 /// Unrecorded calls a session remembers. Past it the oldest are forgotten, so
 /// a file revert can only say how many at least ran unrecorded since then.
 pub const MAX_UNRECORDED_CALLS: usize = 512;
+const LISTING_CURSOR_SEPARATOR: char = '.';
+const LISTING_CURSOR_PARTS: usize = 3;
 
 /// Hands out the token that tags one append-only run of a message list.
 /// Process wide, so two runs never pick the same number.
@@ -959,7 +962,8 @@ pub struct SessionLocation {
     pub write_version: i64,
 }
 
-/// One row of a paged listing of local sessions, newest first.
+/// One row of a paged listing of local sessions: the pinned ones first in
+/// their order, then the rest newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionListing {
     pub id: CaudraId,
@@ -967,6 +971,96 @@ pub struct SessionListing {
     pub cwd: String,
     pub model: String,
     pub updated_at: u64,
+    pub arrangement: SessionArrangement,
+}
+
+impl SessionListing {
+    /// Where the page after this row starts.
+    pub fn key(&self) -> ListingKey {
+        ListingKey {
+            pin_order: self.arrangement.pin_order,
+            updated_at: self.updated_at,
+            id: self.id,
+        }
+    }
+}
+
+/// A row's place in the listing order, which a page goes on after: the
+/// pinned rows first by their place, then the rest, newest first among
+/// rows that tie. Spelt `<pin order>.<updated_at>.<id>` as a cursor, the
+/// pin order empty for an unpinned row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingKey {
+    pub pin_order: Option<i64>,
+    pub updated_at: u64,
+    pub id: CaudraId,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0} is no listing cursor")]
+pub struct InvalidListingCursor(String);
+
+impl ListingKey {
+    fn order(&self) -> (bool, i64, Reverse<u64>, Reverse<CaudraId>) {
+        (
+            self.pin_order.is_none(),
+            self.pin_order.unwrap_or_default(),
+            Reverse(self.updated_at),
+            Reverse(self.id),
+        )
+    }
+}
+
+impl Ord for ListingKey {
+    fn cmp(&self, other: &Self) -> cmp::Ordering {
+        self.order().cmp(&other.order())
+    }
+}
+
+impl PartialOrd for ListingKey {
+    fn partial_cmp(&self, other: &Self) -> Option<cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for ListingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(order) = self.pin_order {
+            write!(f, "{order}")?;
+        }
+        write!(
+            f,
+            "{LISTING_CURSOR_SEPARATOR}{}{LISTING_CURSOR_SEPARATOR}{}",
+            self.updated_at, self.id
+        )
+    }
+}
+
+impl FromStr for ListingKey {
+    type Err = InvalidListingCursor;
+
+    /// Refuses an `updated_at` past what storage keeps, so a cursor never
+    /// names a time no row has.
+    fn from_str(cursor: &str) -> Result<Self, Self::Err> {
+        let parse = || {
+            let parts: Vec<&str> = cursor
+                .splitn(LISTING_CURSOR_PARTS, LISTING_CURSOR_SEPARATOR)
+                .collect();
+            let [pin_order, updated_at, id] = parts[..] else {
+                return None;
+            };
+            let pin_order = match pin_order {
+                "" => None,
+                order => Some(order.parse().ok()?),
+            };
+            Some(Self {
+                pin_order,
+                updated_at: u64::try_from(updated_at.parse::<i64>().ok()?).ok()?,
+                id: id.parse().ok()?,
+            })
+        };
+        parse().ok_or_else(|| InvalidListingCursor(cursor.to_owned()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

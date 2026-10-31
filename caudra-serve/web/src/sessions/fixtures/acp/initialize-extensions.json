@@ -1,0 +1,17 @@
+{
+  "steering": true,
+  "childWork": true,
+  "features": [
+    "queue",
+    "queue/messageId",
+    "session/fork",
+    "session/rewind",
+    "session/retry",
+    "session/rename",
+    "session/list/arrangement",
+    "models/favorite",
+    "task/guide",
+    "task/list",
+    "task/transcript"
+  ]
+}

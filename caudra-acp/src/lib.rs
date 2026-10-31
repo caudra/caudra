@@ -21,11 +21,13 @@ mod outbound;
 pub mod permissions;
 mod plan_drafts;
 mod prompt_queue;
+mod rename;
 mod restore;
 mod rewind;
 mod server;
 mod session;
 mod structured;
+mod tasks;
 #[cfg(test)]
 mod test_support;
 pub mod translate;

@@ -1,0 +1,21 @@
+{
+  "sessions": [
+    {
+      "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+      "cwd": "/project",
+      "title": "rename foo to bar",
+      "updatedAt": "2023-11-14T22:13:20Z",
+      "_meta": {
+        "caudra": {
+          "model": "openai/gpt-5",
+          "firstPrompt": null,
+          "lastPrompt": null,
+          "pinned": true,
+          "pinOrder": 2,
+          "archivedAt": "2023-11-14T22:13:20Z"
+        }
+      }
+    }
+  ],
+  "nextCursor": "2.1700000000.4Qm8Mfo2VLLqDxkCzGtGv3"
+}

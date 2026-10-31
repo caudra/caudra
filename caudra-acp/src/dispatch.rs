@@ -46,9 +46,9 @@ use crate::outbound::{
 };
 use crate::prompt_queue::{QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE};
 use crate::restore::{read_stored, replay_stored, size_stored};
-use crate::rewind;
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
+use crate::{rename, rewind, tasks};
 
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -206,6 +206,8 @@ impl Server {
                     SESSION_UNFOLLOW,
                     rewind::SESSION_FORK_BEFORE,
                     rewind::SESSION_REWIND,
+                    rewind::SESSION_RETRY,
+                    rename::SESSION_RENAME,
                 ]
                 .contains(&method))
         {
@@ -219,6 +221,8 @@ impl Server {
             SESSION_FORK => self.fork_session(caller, raw, None),
             rewind::SESSION_FORK_BEFORE => self.fork_before(caller, raw),
             rewind::SESSION_REWIND => self.rewind(caller, &raw),
+            rewind::SESSION_RETRY => self.retry(caller, &raw),
+            rename::SESSION_RENAME => self.rename(caller, &raw),
             SESSION_LIST => self.list_stored_sessions(caller, &raw),
             SESSION_READ => self.read_session(caller, &raw),
             SESSION_UNFOLLOW => {
@@ -248,6 +252,9 @@ impl Server {
                 self.respond(caller, result);
             }
             TASK_KILL => self.kill_task(caller, &raw),
+            tasks::TASK_GUIDE => self.guide_task(caller, &raw),
+            tasks::TASK_LIST => self.list_tasks(caller, &raw),
+            tasks::TASK_TRANSCRIPT => self.task_transcript(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),
@@ -266,7 +273,11 @@ impl Server {
         let request: InitializeRequest = parse_params(raw)?;
         let client = ClientProfile::from_initialize(&request);
         let catalog = serde_json::to_value(self.model_catalog()).map_err(|e| internal(&e))?;
-        let response = methods::initialize_response(auth_method(client.terminal_auth), catalog);
+        let response = methods::initialize_response(
+            auth_method(client.terminal_auth),
+            catalog,
+            client.structured,
+        );
         if let Some(connection) = self.connections.get_mut(&connection) {
             connection.outbound.structured(client.structured);
             connection.outbound.renders(&client.ask_caps());
@@ -290,10 +301,10 @@ impl Server {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let cached = self
+        let session = self
             .active(&request.session_id)
             .ok()
-            .and_then(|state| state.outbound.output(&request));
+            .map(|state| state.outbound.clone());
         let Some(connection) = self.connections.get(&caller.connection) else {
             return;
         };
@@ -301,9 +312,18 @@ impl Server {
         let storage = self.storage.clone();
         smol::spawn(async move {
             let result = smol::unblock(move || {
+                let cached = session
+                    .as_ref()
+                    .and_then(|session| session.output(&request));
                 let text = match cached {
                     Some(text) => text,
-                    None => structured::stored_output(&storage, &request)?,
+                    None => {
+                        let text = structured::stored_output(&storage, &request)?;
+                        if let Some(session) = &session {
+                            session.keep_output(&request.tool_call_id, Arc::clone(&text));
+                        }
+                        text
+                    }
                 };
                 ext_response(&structured::page(&text, &request)?)
             })
@@ -1268,9 +1288,9 @@ mod tests {
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
         MCP_MESSAGE, MCP_TOOL_CALL, OFFLINE_SPEC, PLAN_FILE, PROMPT_ID, RefusingGuard,
-        SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, allow_once, caller,
-        effort_model, history_items, mcp_form, no_server, owed, owed_request, permission_manager,
-        project_dir, selected_permission, settled, state_dir,
+        SECOND_CAUDRA_REQUEST_ID, SECOND_PROMPT_ID, TestServer, UNKNOWN_ID, USER_MESSAGE_CHUNK,
+        allow_once, caller, effort_model, history_items, mcp_form, no_server, owed, owed_request,
+        permission_manager, project_dir, selected_permission, settled, state_dir,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_STEER, META_DELIVERY, META_PROMPT_ID, META_STEERED_INTO};
@@ -1835,6 +1855,20 @@ mod tests {
             .collect()
     }
 
+    /// The steer as its own client is shown it once a turn takes it up,
+    /// named by its prompt id, since that client waited for it to run.
+    fn assert_steer_echo(frame: &Value) {
+        assert_eq!(
+            frame["params"]["update"]["sessionUpdate"],
+            USER_MESSAGE_CHUNK
+        );
+        assert_eq!(frame["params"]["update"]["content"]["text"], STEER_TEXT);
+        assert_eq!(
+            frame["params"]["_meta"][META_NAMESPACE][META_PROMPT_ID],
+            STEER_PROMPT_ID
+        );
+    }
+
     /// A steer joins the running turn, and both prompts are answered once,
     /// with the turn's stop reason, when that turn ends.
     #[test]
@@ -1863,7 +1897,8 @@ mod tests {
             .send(turn_event(done(DoneReason::MaxTokens)))
             .unwrap();
 
-        let [prompted, steered] = answers(&test, 2).try_into().unwrap();
+        let [echoed, prompted, steered] = answers(&test, 3).try_into().unwrap();
+        assert_steer_echo(&echoed);
         assert_eq!(prompted["id"], PROMPT_ID);
         assert_eq!(steered["id"], SECOND_PROMPT_ID);
         for answer in [&prompted, &steered] {
@@ -1903,7 +1938,8 @@ mod tests {
             Some(RequestId::Number(SECOND_PROMPT_ID))
         );
         events.send(turn_event(done(DoneReason::EndTurn))).unwrap();
-        let [steered] = answers(&test, 1).try_into().unwrap();
+        let [echoed, steered] = answers(&test, 2).try_into().unwrap();
+        assert_steer_echo(&echoed);
         assert_eq!(steered["id"], SECOND_PROMPT_ID);
         assert_eq!(
             steered["result"]["_meta"][META_NAMESPACE][META_PROMPT_ID],
@@ -2236,6 +2272,12 @@ mod tests {
             params["offset"] = page["nextOffset"].clone();
         }
         assert_eq!(restored, text.as_ref());
+        let kept = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(
+            test.session().outbound.output(&kept).as_deref(),
+            Some(text.as_ref()),
+            "pages after the first read the session's cache"
+        );
         for (field, value) in [
             ("handle", json!("stale")),
             ("offset", json!(text.len() + 1)),
@@ -3035,7 +3077,10 @@ mod tests {
         test.server.handle_message(prompt(PROMPT_ID, &test.sid));
 
         let pending = locked(&test.session().pending);
-        assert_eq!(!pending.prompt.as_ref().unwrap().echo.is_empty(), beside);
+        assert_eq!(
+            !pending.prompt.as_ref().unwrap().echo.updates.is_empty(),
+            beside
+        );
     }
 
     #[test]

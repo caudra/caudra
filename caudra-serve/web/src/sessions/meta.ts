@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+import { taskCardSchema, workflowRunSchema } from "../acp/structured"
+
 /** `_meta.caudra.delivery` of a prompt sent while a turn runs: a steer joins
  * the turn, a queued prompt waits for a turn of its own. */
 export const DELIVERY_STEER = "steer"
@@ -14,6 +16,17 @@ export const QUEUE_CHANGED = "_caudra/queue/changed"
 export const SESSION_REWIND = "_caudra/session/rewind"
 export const SESSION_REWOUND = "_caudra/session/rewound"
 export const SESSION_FORK_BEFORE = "_caudra/session/fork"
+export const TASK_GUIDE = "_caudra/task/guide"
+export const TASK_LIST = "_caudra/task/list"
+export const TASK_TRANSCRIPT = "_caudra/task/transcript"
+
+/** The extensions `initialize` names to a client that negotiated
+ * `caudra/structuredOutput`. A server that names none predates them all. */
+export const FEATURES = [
+  "queue", "queue/messageId", "session/fork", "session/rewind", "session/retry", "session/rename",
+  "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript",
+] as const
+export type Feature = (typeof FEATURES)[number]
 
 const count = z.number().int().nonnegative()
 const extras = { annotations: z.json().optional(), _meta: z.record(z.string(), z.json()).optional() }
@@ -66,10 +79,39 @@ export const sessionPageSchema = z.strictObject({
   sessions: z.array(groupedSessionSchema), nextCursor: z.string().nullable(),
 })
 
+/** `params` of `session/list`: `_meta.caudra.archived: true` lists the
+ * archived sessions alone; without it they stay hidden. */
+export const sessionListRequestSchema = z.strictObject({
+  cwd: z.string().optional(),
+  cursor: z.string().optional(),
+  _meta: z.strictObject({ caudra: z.strictObject({ archived: z.boolean().optional() }) }).optional(),
+})
+
+/** One `session/list` entry: pinned sessions first by `pinOrder`, then the
+ * rest newest first. `archivedAt` is RFC 3339 here, unlike the REST rows. */
+export const listedSessionSchema = z.strictObject({
+  sessionId: z.string(), cwd: z.string(), title: z.string().nullish(), updatedAt: z.string().nullish(),
+  _meta: z.strictObject({
+    caudra: z.strictObject({
+      model: z.string(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(),
+      pinned: z.boolean(), pinOrder: z.number().int().nullable(), archivedAt: z.string().nullable(),
+    }),
+  }),
+})
+export const sessionListSchema = z.strictObject({
+  sessions: z.array(listedSessionSchema), nextCursor: z.string().nullish(),
+})
+
 export const sessionMatchSchema = z.strictObject({
   id: z.string(), title: z.string(), cwd: z.string(),
   snippet: z.array(z.strictObject({ text: z.string(), matched: z.boolean() })),
   time: z.string(), ...arrangement,
+})
+
+/** `agentCapabilities._meta.caudra` of the `initialize` answer. `features`
+ * keeps names this build does not know, for a newer server. */
+export const agentExtensionsSchema = z.strictObject({
+  steering: z.boolean(), childWork: z.boolean(), features: z.array(z.string()).optional(),
 })
 
 /** `_caudra/models/list` and `_caudra/models/changed`, where a model the user
@@ -94,7 +136,10 @@ export const promptMetaSchema = z.strictObject({
 })
 export const queuedPromptSchema = z.strictObject({ sessionId: z.string(), prompt, _meta: promptMetaSchema })
 
-export const queueEntrySchema = z.strictObject({ promptId: z.string(), prompt })
+/** A queued prompt; `messageId` is what its message is stored under once it
+ * runs, the one its client named or one the server picked, and the id the
+ * `user_message_chunk` echoing it to every connection carries. */
+export const queueEntrySchema = z.strictObject({ promptId: z.string(), messageId: z.string(), prompt })
 export type QueueEntry = z.infer<typeof queueEntrySchema>
 export const queueListSchema = z.strictObject({ items: z.array(queueEntrySchema) })
 export const queueChangedSchema = z.strictObject({ sessionId: z.string(), items: z.array(queueEntrySchema) })
@@ -102,11 +147,47 @@ export const queueEditSchema = z.strictObject({ sessionId: z.string(), promptId:
 export const queueMoveSchema = z.strictObject({ sessionId: z.string(), promptId: z.string(), index: count })
 export const queueRemoveSchema = z.strictObject({ sessionId: z.string(), promptId: z.string() })
 
+/** `_caudra/session/rename` of an open session as sent, and as
+ * `_caudra/session/renamed` tells every connection, its title as stored:
+ * whitespace runs folded to one space, refused when blank. */
+export const renameSchema = z.strictObject({ sessionId: z.string(), title: z.string() })
+export const renameResultSchema = z.strictObject({ title: z.string() })
+
 /** A rewind as sent, and as `_caudra/session/rewound` tells every connection. */
 export const rewindSchema = z.strictObject({ sessionId: z.string(), messageId: z.string() })
-/** The prompt a rewind took back, for the composer to edit. */
+/** The prompt a rewind took back, for the composer to edit. A line that only
+ * links a file in the session's directory comes back as a `resource_link`. */
 export const rewindResultSchema = z.strictObject({ prompt })
+/** `_caudra/session/retry`: the last prompt again, or `prompt` in its place.
+ * Answered as `session/prompt` is, once the rerun turn ends. */
+export const retrySchema = z.strictObject({
+  sessionId: z.string(), prompt: prompt.optional(), _meta: promptMetaSchema.optional(),
+})
 export const forkBeforeSchema = z.strictObject({
   sessionId: z.string(), cwd: z.string(), mcpServers: z.array(z.json()),
   additionalDirectories: z.array(z.string()).optional(), messageId: z.string(),
+})
+
+/** `_caudra/task/guide`: a message a running agent task reads at its next
+ * step, or with `interrupt` the turn that replaces its current one. Every
+ * structured connection hears it as a `task_guidance_queued` event. */
+export const taskGuideSchema = z.strictObject({
+  sessionId: z.string(), taskId: z.string(), message: z.string(), interrupt: z.boolean().optional(),
+})
+export const taskGuideResultSchema = z.strictObject({
+  taskId: z.string(), state: z.string(), guidance: z.enum(["queued", "replacing"]),
+})
+export const taskListSchema = z.strictObject({ sessionId: z.string() })
+/** A session's tasks, running and recently settled, and its workflow runs.
+ * A task a subagent started names that subagent's invocation in `owner`. */
+export const taskListResultSchema = z.strictObject({
+  tasks: z.array(taskCardSchema), workflows: z.array(workflowRunSchema),
+})
+/** `cursor` is the first message the page shows; the start when absent. */
+export const taskTranscriptSchema = z.strictObject({ sessionId: z.string(), taskId: z.string(), cursor: count.optional() })
+/** A page of a task's transcript as `session/update`s, as a load replays a
+ * conversation; `nextCursor` is null on the last page. */
+export const taskTranscriptResultSchema = z.strictObject({
+  taskId: z.string(), invocationId: z.string(),
+  updates: z.array(z.looseObject({ sessionUpdate: z.string() })), nextCursor: count.nullable(),
 })

@@ -4,8 +4,8 @@ use caudra_storage::background::{BackgroundCursor, JobOwner, MAX_HISTORY_PAGE};
 use serde_json::{Value, json};
 
 use crate::{
-    AgentEvent, TaskCard, ToolOutput,
-    background::{MAX_REQUEST_BYTES, guidance_text},
+    TaskCard, ToolOutput,
+    background::{MAX_REQUEST_BYTES, guidance_queued},
     tools::{
         DescriptionContext, ToolAudience, ToolContext,
         registry::{
@@ -203,13 +203,12 @@ impl ToolInvocation for ControlCall {
                     let message = self.message.as_deref().unwrap_or_default();
                     tasks.status_async(id).await.map_err(invisible)?;
                     let (card, queued) = tasks.guide(id, message, self.interrupt).await?;
-                    ctx.event_tx.try_send(AgentEvent::TaskGuidanceQueued {
-                        task_id: card.task_id.clone(),
-                        id: queued.id,
-                        text: guidance_text(message),
-                        interrupt: self.interrupt,
-                        superseded: queued.superseded,
-                    });
+                    ctx.event_tx.try_send(guidance_queued(
+                        card.task_id.clone(),
+                        queued,
+                        message,
+                        self.interrupt,
+                    ));
                     let guidance = match self.interrupt {
                         true => GUIDANCE_REPLACING,
                         false => GUIDANCE_QUEUED,

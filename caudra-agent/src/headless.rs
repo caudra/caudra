@@ -46,8 +46,8 @@ use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
 use caudra_storage::sessions::{
-    PendingConversationRevert, PermissionMode, SessionCursor, SessionDatabase, SessionError,
-    SessionLease, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
+    MAX_TITLE_BYTES, PendingConversationRevert, PermissionMode, SessionCursor, SessionDatabase,
+    SessionError, SessionLease, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
     StoredSubagentOutcome, add_cost,
 };
 use caudra_storage::tool_outputs::ToolOutputStore;
@@ -87,7 +87,9 @@ use crate::automation::manager::{AutomationRuntime, RuntimeDeps as AutomationDep
 use crate::automation::outbox::claim_message;
 use crate::automation::workflows::Workflows;
 use crate::autopilot::{AutopilotHandle, DecisionOutcome, EngagementSpend, autopilot_caveats};
-use crate::background::{BackgroundTasks, BackgroundTransition, SessionWork};
+use crate::background::{
+    BackgroundTasks, BackgroundTransition, MAX_REQUEST_BYTES, SessionWork, guidance_queued,
+};
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::code::CodeSession;
 use crate::commits;
@@ -108,7 +110,7 @@ use crate::remote_project_context::RemoteProjectContext;
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
-use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt};
+use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
@@ -116,7 +118,7 @@ use crate::tools::{
     ToolDefinitions, ToolFilter, ToolRegistry,
 };
 use crate::types::{
-    AUTOPILOT_EVENT_RUN_ID, AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry,
+    AutopilotEvent, BACKGROUND_EVENT_RUN_ID, BatchToolEntry, HOST_EVENT_RUN_ID,
     LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, TodoItem,
 };
 use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceRebind};
@@ -125,8 +127,8 @@ use crate::{
     BackgroundReminderContext, DoneReason, Envelope, EventSender, ExtractedCommand, GoalHandle,
     ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig, SessionMailbox,
     SteeringQueue, SteeringQueueReceiver, StoredSession, SubagentHistorySnapshot,
-    SubagentHistoryStore, ThinkingConfig, ToolOutput, ToolOutputLines, open_stored_session,
-    steering_queue,
+    SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines,
+    open_stored_session, steering_queue,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -778,8 +780,11 @@ impl SessionStore {
     fn rewind_before(
         &mut self,
         history: &mut History,
-        message: CaudraId,
+        message: Option<CaudraId>,
     ) -> Result<BeforePrompt, RewindError> {
+        let message = message
+            .or_else(|| last_prompt(history.active_items()))
+            .ok_or(RewindError::NoPrompt)?;
         let before = before_prompt(history.active_items(), message)
             .ok_or(RewindError::UnknownPrompt(message))?;
         let rewound =
@@ -821,6 +826,18 @@ impl SessionStore {
         }
         if killed {
             self.session.set_subagents(subagents);
+        }
+    }
+
+    /// A title the model proposed that the session kept none of, since its
+    /// user named it, goes on as no title, so no client shows it.
+    fn withhold_untaken_title(&self, event: &mut AgentEvent) {
+        if let AgentEvent::SessionTitle { title, .. } = event
+            && title
+                .as_deref()
+                .is_some_and(|title| title != self.session.title)
+        {
+            *title = None;
         }
     }
 
@@ -2339,8 +2356,9 @@ pub struct InteractiveHandle {
     pub automation_events: Receiver<AutomationEvent>,
     /// The session's autopilot, when `autopilot` asked for one.
     pub autopilot: Option<AutopilotHandle>,
-    /// Where an engagement change the host makes is announced; see [`announce_autopilot`].
-    autopilot_events: flume::WeakSender<Envelope>,
+    /// Where what the host does itself is announced, such as an engagement
+    /// change or guidance it sent a task; see [`announce_host`].
+    host_events: flume::WeakSender<Envelope>,
     /// Tells each engagement the host starts what it runs without.
     autopilot_check: Option<AutopilotCheck>,
     /// The session's record, which a goal the host changes reaches through
@@ -2615,12 +2633,12 @@ fn implement_message(seq: u32, written: &PlanWriteResult) -> Message {
     )
 }
 
-/// Sends what autopilot announced outside any agent into the session's event stream, so it
-/// is recorded and passed on as an agent's event is. The sender is weak, so the session's
+/// Sends what the host did outside any agent into the session's event stream, so it is
+/// recorded and passed on as an agent's event is. The sender is weak, so the session's
 /// forwarder still ends with its agents; past that the announcement has no one to reach.
-fn announce_autopilot(events: &flume::WeakSender<Envelope>, event: AutopilotEvent) {
+fn announce_host(events: &flume::WeakSender<Envelope>, event: impl Into<AgentEvent>) {
     if let Some(sender) = events.upgrade() {
-        EventSender::new(sender, AUTOPILOT_EVENT_RUN_ID).try_send(event);
+        EventSender::new(sender, HOST_EVENT_RUN_ID).try_send(event);
     }
 }
 
@@ -2647,7 +2665,7 @@ impl AutopilotCheck {
             )
             .await;
             for caveat in caveats {
-                announce_autopilot(&check.events, caveat);
+                announce_host(&check.events, caveat);
             }
         })
         .detach();
@@ -2658,7 +2676,7 @@ impl AutopilotCheck {
 /// never the run.
 fn count_autopilot_continuation(autopilot: &AutopilotHandle, events: &flume::WeakSender<Envelope>) {
     if let Err(ended) = autopilot.try_continue(&autopilot.limits()) {
-        announce_autopilot(events, ended);
+        announce_host(events, ended);
     }
 }
 
@@ -2685,7 +2703,7 @@ fn record_subagent_autopilot_spend(
         _ => return,
     };
     if let Some(ended) = autopilot.record_spend(cost, billing, &autopilot.limits()) {
-        announce_autopilot(events, ended);
+        announce_host(events, ended);
     }
 }
 
@@ -3324,9 +3342,36 @@ struct WorkspaceChangeRequest {
 }
 
 #[derive(Debug, thiserror::Error)]
+pub enum TitleError {
+    #[error("the session is no longer running")]
+    Ended,
+    #[error("the session stores no conversation to name")]
+    Unstored,
+    #[error("a title holds at most {MAX_TITLE_BYTES} bytes")]
+    TooLong,
+    #[error("save the session's title: {0}")]
+    Save(#[from] SessionError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GuideError {
+    #[error("guidance needs a message")]
+    Empty,
+    #[error("guidance message is too large")]
+    TooLarge,
+    #[error("unknown task {0}")]
+    UnknownTask(String),
+    /// The task cannot take guidance now, such as one that settled.
+    #[error("{0}")]
+    Refused(String),
+}
+
+#[derive(Debug, thiserror::Error)]
 pub enum RewindError {
     #[error("{0} is no prompt of the conversation")]
     UnknownPrompt(CaudraId),
+    #[error("the conversation has no prompt to go back to")]
+    NoPrompt,
     #[error("prompts are waiting to run")]
     PromptsWaiting,
     #[error("the session is no longer running")]
@@ -3340,7 +3385,7 @@ pub enum RewindError {
 }
 
 struct RewindRequest {
-    message: CaudraId,
+    message: Option<CaudraId>,
     response: flume::Sender<Result<BeforePrompt, RewindError>>,
 }
 
@@ -3398,7 +3443,7 @@ impl InteractiveHandle {
             automations: None,
             automation_events: flume::unbounded().1,
             autopilot: None,
-            autopilot_events: flume::unbounded().0.downgrade(),
+            host_events: flume::unbounded().0.downgrade(),
             autopilot_check: None,
             store: Weak::new(),
             mode_route: Arc::default(),
@@ -3476,7 +3521,7 @@ impl InteractiveHandle {
             .as_ref()
             .and_then(|autopilot| autopilot.engage(owns_goal, goal))
         {
-            announce_autopilot(&self.autopilot_events, engaged);
+            announce_host(&self.host_events, engaged);
             if let Some(check) = &self.autopilot_check {
                 check.spawn();
             }
@@ -3496,6 +3541,61 @@ impl InteractiveHandle {
         }
     }
 
+    /// Names the session `title` as its user does, so a title the model
+    /// proposes later never replaces it, and saves it at once.
+    pub fn set_title(
+        &self,
+        title: String,
+    ) -> impl Future<Output = Result<(), TitleError>> + Send + 'static + use<> {
+        let store = self.store.clone();
+        async move {
+            if title.len() > MAX_TITLE_BYTES {
+                return Err(TitleError::TooLong);
+            }
+            let store = store.upgrade().ok_or(TitleError::Ended)?;
+            let mut store = store.lock().await;
+            let store = store.as_mut().ok_or(TitleError::Unstored)?;
+            store.session.set_title(title);
+            Ok(store.save()?)
+        }
+    }
+
+    /// Sends `message` to the running agent task `task_id`, as the
+    /// `task_control` tool's guide does: the task reads it at its next step,
+    /// or with `interrupt` its current turn stops and the next runs on it.
+    /// The session's observers see it waiting, as they see the model's.
+    pub fn guide_task(
+        &self,
+        task_id: String,
+        message: String,
+        interrupt: bool,
+    ) -> impl Future<Output = Result<TaskCard, GuideError>> + Send + 'static + use<> {
+        let background = self.background.clone();
+        let events = self.host_events.clone();
+        async move {
+            if message.trim().is_empty() {
+                return Err(GuideError::Empty);
+            }
+            if message.len() > MAX_REQUEST_BYTES {
+                return Err(GuideError::TooLarge);
+            }
+            let tasks = background.ok_or_else(|| GuideError::UnknownTask(task_id.clone()))?;
+            tasks
+                .status_async(&task_id)
+                .await
+                .map_err(|_| GuideError::UnknownTask(task_id.clone()))?;
+            let (card, queued) = tasks
+                .guide(&task_id, &message, interrupt)
+                .await
+                .map_err(GuideError::Refused)?;
+            announce_host(
+                &events,
+                guidance_queued(card.task_id.clone(), queued, &message, interrupt),
+            );
+            Ok(card)
+        }
+    }
+
     /// Whether there was an engagement to end.
     pub fn end_autopilot(&self, by: AutopilotStopper) -> bool {
         let ended = self
@@ -3504,7 +3604,7 @@ impl InteractiveHandle {
             .and_then(|autopilot| autopilot.end(AutopilotEnd::Stopped { by }));
         let was_engaged = ended.is_some();
         if let Some(ended) = ended {
-            announce_autopilot(&self.autopilot_events, ended);
+            announce_host(&self.host_events, ended);
         }
         was_engaged
     }
@@ -3610,11 +3710,12 @@ impl InteractiveHandle {
     }
 
     /// Takes the conversation back to before the prompt committed as
-    /// `message` once no run is going, handing that prompt back. Refused
-    /// while prompts wait to run.
+    /// `message`, or the last one the user wrote when it is `None`, once no
+    /// run is going, handing that prompt back. Refused while prompts wait to
+    /// run.
     pub fn rewind(
         &self,
-        message: CaudraId,
+        message: Option<CaudraId>,
     ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
         let rewind_tx = self.rewind_tx.clone();
         async move {
@@ -3999,7 +4100,7 @@ async fn spawn_prepared_session(
     let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
     let (run_tx, run_rx) = flume::unbounded();
     let (agent_tx, agent_rx) = flume::unbounded::<Envelope>();
-    let autopilot_events = agent_tx.downgrade();
+    let host_events = agent_tx.downgrade();
     let (input_tx, input_rx) = flume::unbounded::<AgentInput>();
     let pending_inputs = PendingInputs::new(input_rx.clone());
     let (steering, steering_rx) = steering_queue();
@@ -4339,7 +4440,7 @@ async fn spawn_prepared_session(
         permissions: Arc::clone(&permissions),
         live_model: Arc::clone(&live_model),
         model_policy: Arc::clone(&params.model_policy),
-        events: autopilot_events.clone(),
+        events: host_events.clone(),
     });
     if let Some(check) = autopilot_check
         .as_ref()
@@ -4358,7 +4459,7 @@ async fn spawn_prepared_session(
         let goal = goal.clone();
         let automations = automations.clone();
         let autopilot = autopilot.clone();
-        let autopilot_events = autopilot_events.clone();
+        let host_events = host_events.clone();
         let pending_inputs = pending_inputs.clone();
         let run_notice = interrupted.clone();
         async move {
@@ -4372,10 +4473,10 @@ async fn spawn_prepared_session(
                 let goal_deferral = Arc::clone(&goal_deferral);
                 let automations = automations.clone();
                 let autopilot = autopilot.clone();
-                let autopilot_events = autopilot_events.clone();
+                let host_events = host_events.clone();
                 let plan_handoff = Arc::clone(&plan_handoff);
                 async move {
-                    while let Ok(envelope) = agent_rx.recv_async().await {
+                    while let Ok(mut envelope) = agent_rx.recv_async().await {
                         if (envelope.task.is_some() || envelope.run_id == BACKGROUND_EVENT_RUN_ID)
                             && !background
                                 .as_ref()
@@ -4385,11 +4486,7 @@ async fn spawn_prepared_session(
                         }
                         record_subagent_goal_usage(&goal, &envelope);
                         if let Some(autopilot) = &autopilot {
-                            record_subagent_autopilot_spend(
-                                autopilot,
-                                &envelope,
-                                &autopilot_events,
-                            );
+                            record_subagent_autopilot_spend(autopilot, &envelope, &host_events);
                         }
                         // Before the deferral wakes the implement watch, so it sees the choice.
                         plan_handoff.observe(&envelope);
@@ -4399,7 +4496,9 @@ async fn spawn_prepared_session(
                         }
                         goal_deferral.observe(&envelope);
                         let persistence_error = if let Some(store) = &mut *store.lock().await {
-                            store.record_event(&envelope).err()
+                            let error = store.record_event(&envelope).err();
+                            store.withhold_untaken_title(&mut envelope.event);
+                            error
                         } else {
                             None
                         };
@@ -5154,7 +5253,7 @@ async fn spawn_prepared_session(
                 }
                 resumed_checkin = false;
                 if autopilots_run && let Some(autopilot) = &autopilot {
-                    count_autopilot_continuation(autopilot, &autopilot_events);
+                    count_autopilot_continuation(autopilot, &host_events);
                 }
                 continuation.get_or_insert_with(|| {
                     (input.mode.clone(), input.thinking.clone(), input.fast)
@@ -5742,7 +5841,7 @@ async fn spawn_prepared_session(
         automations: automations.map(|automations| automations.handle.clone()),
         automation_events,
         autopilot,
-        autopilot_events,
+        host_events,
         autopilot_check,
         store: host_store,
         mode_route,
@@ -7471,6 +7570,7 @@ complete(#{ report: first.output });
     const TITLE_NEVER_ASKED: &str = "the title was never asked for";
     const TITLE_NEVER_ARRIVED: &str = "the title never arrived";
     const SESSION_NEVER_STOPPED: &str = "the session never stopped";
+    const USER_TITLE: &str = "Renaming foo across the tree";
 
     /// Answers every request with `ANSWER`, or parks forever once built to
     /// hang. Each request's messages are kept, and `started` fires per
@@ -8053,6 +8153,36 @@ complete(#{ report: first.output });
 
             let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
             assert_eq!(stored.title, titled);
+        });
+    }
+
+    /// A title the user gave holds against the one the model proposes for
+    /// the opening prompt, which reaches no client.
+    #[test]
+    fn a_title_the_user_gave_holds_against_the_models() {
+        smol::block_on(async {
+            let session = WorkflowSession {
+                titles: true,
+                ..WorkflowSession::new(false)
+            };
+            let handle = session.spawn(false).await;
+
+            handle.set_title(USER_TITLE.into()).await.unwrap();
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            let proposed = within(TITLE_NEVER_ARRIVED, async {
+                loop {
+                    let envelope = handle.event_rx.recv_async().await.expect(EVENTS_CLOSED);
+                    if let AgentEvent::SessionTitle { title, .. } = envelope.event {
+                        break title;
+                    }
+                }
+            })
+            .await;
+            within(SESSION_NEVER_STOPPED, shutdown_interactive(handle)).await;
+
+            assert_eq!(proposed, None);
+            let stored = StoredSession::load(session_id(), &session.state_dir).unwrap();
+            assert_eq!(stored.title, USER_TITLE);
         });
     }
 
@@ -9036,8 +9166,9 @@ complete(#{ report: first.output });
         }
     }
 
-    #[test]
-    fn a_rewind_leaves_the_prompt_and_what_followed_out_of_the_next_turn() {
+    #[test_case(true ; "named")]
+    #[test_case(false ; "the_last_one")]
+    fn a_rewind_leaves_the_prompt_and_what_followed_out_of_the_next_turn(named: bool) {
         smol::block_on(async {
             let session = WorkflowSession::new(false);
             let handle = session.spawn(false).await;
@@ -9051,10 +9182,11 @@ complete(#{ report: first.output });
             handle.input_tx.send(second).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
-            let before = handle.rewind(rewound).await.unwrap();
+            let before = handle.rewind(named.then_some(rewound)).await.unwrap();
             handle.input_tx.send(prompt(RETRIED_PROMPT)).unwrap();
             wait_for_turn(&handle.event_rx).await;
 
+            assert_eq!(before.message, rewound);
             assert_eq!(before.text, SECOND_PROMPT);
             let requests = session.provider.requests.lock().unwrap();
             let said: Vec<_> = requests
@@ -9078,12 +9210,24 @@ complete(#{ report: first.output });
             wait_for_turn(&handle.event_rx).await;
             let unknown = CaudraId::generate();
 
-            let refused = handle.rewind(unknown).await;
+            let refused = handle.rewind(Some(unknown)).await;
 
             assert!(
                 matches!(refused, Err(RewindError::UnknownPrompt(id)) if id == unknown),
                 "{refused:?}"
             );
+        });
+    }
+
+    #[test]
+    fn a_rewind_to_the_last_prompt_of_an_unprompted_conversation_is_refused() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+
+            let refused = handle.rewind(None).await;
+
+            assert!(matches!(refused, Err(RewindError::NoPrompt)), "{refused:?}");
         });
     }
 
@@ -11104,7 +11248,7 @@ complete(#{ report: first.output });
                 .record_event(&Envelope {
                     event: AgentEvent::Autopilot(event),
                     subagent: None,
-                    run_id: AUTOPILOT_EVENT_RUN_ID,
+                    run_id: HOST_EVENT_RUN_ID,
                     task: None,
                     workflow: None,
                 })

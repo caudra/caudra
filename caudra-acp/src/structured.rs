@@ -9,7 +9,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::card::{CardPolicy, Tense};
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
-use caudra_agent::{AgentEvent, History, StoredSession, ToolOutput};
+use caudra_agent::{AgentEvent, History, ToolOutput};
 use caudra_config::UiConfig;
 use caudra_config::config_file::{
     ConfigFileError, global_config_path, load_global_config, load_project_config,
@@ -151,17 +151,14 @@ pub(crate) fn stored_output(
         .0
         .parse::<SessionRef>()
         .map_err(|_| invalid_params(OUTPUT_UNAVAILABLE))?;
-    let session: StoredSession = SessionDatabase::open_read_only(storage)
-        .and_then(|db| db.load(id.id()))
+    let output: ToolOutput = SessionDatabase::open_read_only(storage)
+        .and_then(|db| db.tool_output(id.id(), &request.tool_call_id))
         .map_err(|error| match error {
             SessionError::Storage(StorageError::NotFound(_)) => invalid_params(OUTPUT_UNAVAILABLE),
             error => internal(&error),
-        })?;
-    let output = session
-        .tool_outputs()
-        .get(&request.tool_call_id)
+        })?
         .ok_or_else(|| invalid_params(OUTPUT_UNAVAILABLE))?;
-    serde_json::to_string(output)
+    serde_json::to_string(&output)
         .map(Arc::from)
         .map_err(|error| internal(&error))
 }

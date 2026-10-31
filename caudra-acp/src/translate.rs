@@ -1,14 +1,16 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
     CompactionId, CompactionStatus, CompactionUpdate, Content, ContentBlock, ContentChunk, Cost,
     Diff, ImageContent, Meta, Notice, NoticeSeverity, Plan, PlanEntry, PlanEntryPriority,
-    PlanEntryStatus, PromptResponse, SessionInfoUpdate, SessionUpdate, StopReason, TextContent,
-    ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
+    PlanEntryStatus, PromptResponse, ResourceLink, SessionInfoUpdate, SessionUpdate, StopReason,
+    TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, Usage, UsageUpdate,
 };
+use caudra_agent::mentions;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::{
     TodoItem, TodoPriority, TodoStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
@@ -22,6 +24,7 @@ use caudra_providers::{
 use caudra_storage::media::MediaStore;
 use serde_json::{Value, json};
 use tracing::warn;
+use url::Url;
 
 use crate::turn::{META_USAGE, PromptIdentity};
 
@@ -719,14 +722,58 @@ fn image_block(source: &ImageSource, media: Option<&MediaStore>) -> ContentBlock
 }
 
 /// A prompt handed back for its client to edit: its text, then its images.
+/// With a `root`, each line that is only an `@` mention of a whole file in
+/// it comes back as a resource link, the block that line was written from.
 pub(crate) fn prompt_blocks(
     text: &str,
     images: &[ImageSource],
     media: &MediaStore,
+    root: Option<&Path>,
 ) -> Vec<ContentBlock> {
-    let text = (!text.is_empty()).then(|| ContentBlock::Text(TextContent::new(text)));
-    text.into_iter()
-        .chain(images.iter().map(|image| image_block(image, Some(media))))
+    let mut blocks = Vec::new();
+    let mut rest = 0;
+    for (span, link) in root.map_or_else(Vec::new, |root| linked_files(text, root)) {
+        let before = &text[rest..span.start];
+        push_text(&mut blocks, before.strip_suffix('\n').unwrap_or(before));
+        blocks.push(ContentBlock::ResourceLink(link));
+        rest = (span.end + 1).min(text.len());
+    }
+    push_text(&mut blocks, &text[rest..]);
+    blocks.extend(images.iter().map(|image| image_block(image, Some(media))));
+    blocks
+}
+
+/// Each line of `text` that is only an `@` mention of a whole file in
+/// `root`: where it stands, and the link it reads as.
+fn linked_files(text: &str, root: &Path) -> Vec<(Range<usize>, ResourceLink)> {
+    let alone = |span: &Range<usize>| {
+        (span.start == 0 || text[..span.start].ends_with('\n'))
+            && (span.end == text.len() || text[span.end..].starts_with('\n'))
+    };
+    mentions::scan(text, |path| root.join(path).is_file())
+        .into_iter()
+        .filter(|(span, mention)| mention.lines.is_none() && alone(span))
+        .filter_map(|(span, mention)| {
+            let uri = Url::from_file_path(root.join(mention.local_path()?)).ok()?;
+            Some((
+                span,
+                ResourceLink::new(mention.display_path(), uri.to_string()),
+            ))
+        })
+        .collect()
+}
+
+fn push_text(blocks: &mut Vec<ContentBlock>, text: &str) {
+    if !text.is_empty() {
+        blocks.push(ContentBlock::Text(TextContent::new(text)));
+    }
+}
+
+/// `blocks` as the user's message `message_id` names.
+pub(crate) fn user_blocks(blocks: Vec<ContentBlock>, message_id: &str) -> Vec<SessionUpdate> {
+    blocks
+        .into_iter()
+        .map(|block| SessionUpdate::UserMessageChunk(chunk(block, message_id)))
         .collect()
 }
 

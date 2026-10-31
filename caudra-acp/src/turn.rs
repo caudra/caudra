@@ -9,7 +9,7 @@ use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Map, Value, json};
 
 use crate::errors::{invalid_target, session_ended};
-use crate::outbound::{Caller, Outbound};
+use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::translate::{META_NAMESPACE, TurnSpend};
 
 /// How long a cancelled turn may take to report its own end before the
@@ -121,6 +121,23 @@ impl PromptDirective {
     }
 }
 
+/// What shows a prompt to the session's connections once a run takes it
+/// up. It skips the prompter of a prompt that started its turn at once,
+/// whose client shows it already, and reaches the prompter of a steer or a
+/// queued prompt, whose client waits for it to run.
+#[derive(Default)]
+pub(crate) struct Echo {
+    pub(crate) updates: Vec<SessionUpdate>,
+    pub(crate) skips: Option<ConnectionId>,
+}
+
+impl Delivery {
+    /// The connection an echo of a prompt `prompter` sent this way skips.
+    pub(crate) fn echo_skips(self, prompter: ConnectionId) -> Option<ConnectionId> {
+        (self == Self::Start).then_some(prompter)
+    }
+}
+
 /// A prompt that joined a running turn through the agent's steering queue.
 pub(crate) struct Steer {
     pub(crate) request: Caller,
@@ -128,8 +145,8 @@ pub(crate) struct Steer {
     pub(crate) item: QueueItemId,
     /// Whether the turn took it in, as the agent reported.
     pub(crate) consumed: bool,
-    /// What the other connections are shown once the turn takes it in.
-    pub(crate) echo: Vec<SessionUpdate>,
+    /// What the connections are shown once the turn takes it in.
+    pub(crate) echo: Echo,
 }
 
 impl Steer {
@@ -150,7 +167,7 @@ pub(crate) struct Leftover {
     request: Caller,
     identity: PromptIdentity,
     input: AgentInput,
-    echo: Vec<SessionUpdate>,
+    echo: Echo,
 }
 
 impl Leftover {
@@ -158,7 +175,7 @@ impl Leftover {
         request: Caller,
         identity: PromptIdentity,
         input: AgentInput,
-        echo: Vec<SessionUpdate>,
+        echo: Echo,
     ) -> Self {
         Self {
             request,
@@ -206,13 +223,13 @@ pub(crate) struct OwedPrompt {
     pub(crate) steers: Vec<Steer>,
     /// A prompt sent after the cancel, which starts the next turn once this one ends.
     pub(crate) next: Option<Leftover>,
-    /// The prompt as a replay shows it, which every other connection is shown
-    /// once a run takes it up.
-    pub(crate) echo: Vec<SessionUpdate>,
+    /// The prompt as a replay shows it, which the connections are shown once
+    /// a run takes it up.
+    pub(crate) echo: Echo,
 }
 
 impl OwedPrompt {
-    pub(crate) fn new(request: Caller, identity: PromptIdentity, echo: Vec<SessionUpdate>) -> Self {
+    pub(crate) fn new(request: Caller, identity: PromptIdentity, echo: Echo) -> Self {
         Self {
             request,
             identity,

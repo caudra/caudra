@@ -4,10 +4,10 @@ use agent_client_protocol_schema::v1::{
     Error as AcpError, ListSessionsRequest, ListSessionsResponse, Meta, SessionId, SessionInfo,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{CaudraId, SessionRef};
-use caudra_storage::sessions::{SessionDatabase, SessionListing, SessionPreview};
+use caudra_storage::id::SessionRef;
+use caudra_storage::sessions::{ListingKey, SessionDatabase, SessionListing, SessionPreview};
 use jiff::Timestamp;
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing::warn;
 
 use crate::errors::{internal, invalid_params};
@@ -16,12 +16,16 @@ use crate::translate::META_NAMESPACE;
 const PAGE_SIZE: usize = 100;
 pub(crate) const RELATIVE_CWD: &str = "cwd must be an absolute path";
 const INVALID_CURSOR: &str = "cursor was not issued by session/list";
+const ARCHIVED_NOT_BOOLEAN: &str = "_meta.caudra.archived must be true or false";
 const UNTITLED: &str = "Untitled session";
-const CURSOR_SEPARATOR: char = '.';
+/// Asks a listing for the archived sessions alone.
+const META_ARCHIVED: &str = "archived";
 
-/// The local sessions a client may load, newest first, a page at a time.
-/// Sessions bound to a remote workspace have no host cwd to report, so only
-/// local ones with an absolute cwd are listed, as the TUI's picker does.
+/// The local sessions a client may load, a page at a time: the pinned ones
+/// first in their order, then the rest newest first, the archived ones only
+/// when `_meta.caudra.archived` asks for them alone. Sessions bound to a
+/// remote workspace have no host cwd to report, so only local ones with an
+/// absolute cwd are listed, as the TUI's picker does.
 pub(crate) fn list_sessions(
     storage: &StateDir,
     request: &ListSessionsRequest,
@@ -30,14 +34,23 @@ pub(crate) fn list_sessions(
         Some(cwd) if !cwd.is_absolute() => return Err(invalid_params(RELATIVE_CWD)),
         cwd => cwd.map(Path::to_string_lossy),
     };
-    let after = request.cursor.as_deref().map(decode_cursor).transpose()?;
+    let archived = archived_only(request.meta.as_ref())?;
+    let after = request
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            cursor
+                .parse::<ListingKey>()
+                .map_err(|_| invalid_params(INVALID_CURSOR))
+        })
+        .transpose()?;
     let database = SessionDatabase::open_state(storage).map_err(|error| internal(&error))?;
     let mut page = database
-        .local_session_page(cwd.as_deref(), after, PAGE_SIZE + 1)
+        .local_session_page(cwd.as_deref(), archived, after.as_ref(), PAGE_SIZE + 1)
         .map_err(|error| internal(&error))?;
     let next_cursor = if page.len() > PAGE_SIZE {
         page.truncate(PAGE_SIZE);
-        page.last().map(encode_cursor)
+        page.last().map(|row| row.key().to_string())
     } else {
         None
     };
@@ -62,12 +75,16 @@ fn session_info(database: &SessionDatabase, row: SessionListing) -> SessionInfo 
         row.title
     };
     let updated_at = rfc3339(row.updated_at);
+    let pin_order = row.arrangement.pin_order;
     let meta = Meta::from_iter([(
         META_NAMESPACE.to_owned(),
         json!({
             "model": row.model,
             "firstPrompt": preview.first_prompt,
             "lastPrompt": preview.last_prompt,
+            "pinned": pin_order.is_some(),
+            "pinOrder": pin_order,
+            "archivedAt": row.arrangement.archived_at.and_then(rfc3339),
         }),
     )]);
     SessionInfo::new(
@@ -87,18 +104,16 @@ pub(crate) fn rfc3339(seconds: u64) -> Option<String> {
         .map(|timestamp| timestamp.to_string())
 }
 
-fn encode_cursor(row: &SessionListing) -> String {
-    format!("{}{CURSOR_SEPARATOR}{}", row.updated_at, row.id)
-}
-
-fn decode_cursor(cursor: &str) -> Result<(u64, CaudraId), AcpError> {
-    cursor
-        .split_once(CURSOR_SEPARATOR)
-        .and_then(|(updated_at, id)| {
-            let updated_at = u64::try_from(updated_at.parse::<i64>().ok()?).ok()?;
-            Some((updated_at, id.parse().ok()?))
-        })
-        .ok_or_else(|| invalid_params(INVALID_CURSOR))
+/// Whether `_meta.caudra.archived` asks for the archived sessions alone.
+fn archived_only(meta: Option<&Meta>) -> Result<bool, AcpError> {
+    match meta
+        .and_then(|meta| meta.get(META_NAMESPACE))
+        .and_then(|caudra| caudra.get(META_ARCHIVED))
+    {
+        None => Ok(false),
+        Some(Value::Bool(archived)) => Ok(*archived),
+        Some(_) => Err(invalid_params(ARCHIVED_NOT_BOOLEAN)),
+    }
 }
 
 #[cfg(test)]
@@ -111,8 +126,11 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use caudra_storage::id::CaudraId;
+    use caudra_storage::sessions::{Pin, SessionArrangement};
+
     use super::*;
-    use crate::test_support::OFFLINE_SPEC;
+    use crate::test_support::{FIXTURE_SESSION_ID, OFFLINE_SPEC, web_fixture};
 
     const PROJECT: &str = "/project";
     const ELSEWHERE: &str = "/elsewhere";
@@ -121,6 +139,11 @@ mod tests {
     const UPDATED_AT_RFC3339: &str = "2023-11-14T22:13:20Z";
     const FIRST_PROMPT: &str = "find the flaky test";
     const LAST_PROMPT: &str = "now fix it";
+    const PINNED: &str = "pinned";
+    const PLAIN: &str = "plain";
+    const ARCHIVED: &str = "archived";
+    const PIN_PLACE: i64 = 2;
+    const CURSOR_SEPARATOR: char = '.';
 
     fn save(storage: &StateDir, cwd: &str, updated_at: u64, title: &str) -> SessionId {
         save_with(storage, cwd, updated_at, title, &[])
@@ -150,13 +173,122 @@ mod tests {
         SessionId::from(SessionRef::from(session.id).to_string())
     }
 
-    /// A cursor naming a fresh id at `updated_at`.
+    /// An unpinned cursor naming a fresh id at `updated_at`.
     fn cursor_at(updated_at: u64) -> String {
-        format!("{updated_at}{CURSOR_SEPARATOR}{}", CaudraId::generate())
+        ListingKey {
+            pin_order: None,
+            updated_at,
+            id: CaudraId::generate(),
+        }
+        .to_string()
     }
 
     fn listed(storage: &StateDir, request: ListSessionsRequest) -> ListSessionsResponse {
         list_sessions(storage, &request).unwrap()
+    }
+
+    fn arrange(storage: &StateDir, session: &SessionId, pin: Option<i64>, archived: bool) {
+        let database = SessionDatabase::open(storage).unwrap();
+        let id = session.0.parse::<SessionRef>().unwrap().id();
+        if let Some(order) = pin {
+            database.set_pin(id, Pin::At(order)).unwrap();
+        }
+        database.set_archived(id, archived).unwrap();
+    }
+
+    fn asking_archived(archived: Value) -> ListSessionsRequest {
+        ListSessionsRequest::new().meta(Meta::from_iter([(
+            META_NAMESPACE.to_owned(),
+            json!({ META_ARCHIVED: archived }),
+        )]))
+    }
+
+    /// The pinned session lists ahead of a newer one, and the archived one
+    /// only on its own.
+    #[test_case(ListSessionsRequest::new(), &[PINNED, PLAIN] ; "unarchived_by_default")]
+    #[test_case(asking_archived(json!(false)), &[PINNED, PLAIN] ; "unarchived_when_asked")]
+    #[test_case(asking_archived(json!(true)), &[ARCHIVED] ; "archived_alone")]
+    fn pinned_sessions_lead_and_archived_ones_list_apart(
+        request: ListSessionsRequest,
+        expected: &[&str],
+    ) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let pinned = save(&storage, PROJECT, UPDATED_AT, PINNED);
+        save(&storage, PROJECT, UPDATED_AT + 1, PLAIN);
+        let archived = save(&storage, PROJECT, UPDATED_AT + 2, ARCHIVED);
+        arrange(&storage, &pinned, Some(PIN_PLACE), false);
+        arrange(&storage, &archived, None, true);
+
+        let titles: Vec<_> = listed(&storage, request)
+            .sessions
+            .into_iter()
+            .map(|info| info.title.unwrap())
+            .collect();
+
+        assert_eq!(titles, expected);
+    }
+
+    #[test]
+    fn a_listed_session_reports_where_it_was_placed() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let pinned = save(&storage, PROJECT, UPDATED_AT, PINNED);
+        save(&storage, PROJECT, UPDATED_AT + 1, PLAIN);
+        arrange(&storage, &pinned, Some(PIN_PLACE), true);
+        let placement = |response: ListSessionsResponse| {
+            let wire = serde_json::to_value(&response.sessions[0]).unwrap();
+            let caudra = &wire["_meta"][META_NAMESPACE];
+            (
+                caudra["pinned"].clone(),
+                caudra["pinOrder"].clone(),
+                caudra["archivedAt"].is_string(),
+            )
+        };
+
+        assert_eq!(
+            placement(listed(&storage, ListSessionsRequest::new())),
+            (json!(false), Value::Null, false)
+        );
+        assert_eq!(
+            placement(listed(&storage, asking_archived(json!(true)))),
+            (json!(true), json!(PIN_PLACE), true)
+        );
+    }
+
+    /// What the web client parses: an archived listing it asks for, and a
+    /// page of sessions with where each sits.
+    #[test]
+    fn session_list_speaks_what_the_web_client_reads() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let request = asking_archived(json!(true))
+            .cwd(PathBuf::from(PROJECT))
+            .cursor(cursor_at(UPDATED_AT));
+        let row = SessionListing {
+            id: FIXTURE_SESSION_ID.parse::<SessionRef>().unwrap().id(),
+            title: TITLE.to_owned(),
+            cwd: PROJECT.to_owned(),
+            model: OFFLINE_SPEC.to_owned(),
+            updated_at: UPDATED_AT,
+            arrangement: SessionArrangement {
+                pin_order: Some(PIN_PLACE),
+                archived_at: Some(UPDATED_AT),
+            },
+        };
+        let next_cursor = row.key().to_string();
+        let database = SessionDatabase::open_state(&storage).unwrap();
+        let page = ListSessionsResponse::new(vec![session_info(&database, row)])
+            .next_cursor(Some(next_cursor.clone()));
+
+        web_fixture(
+            "session-list-request",
+            &json!({ "cwd": PROJECT, "_meta": request.meta }),
+        );
+        web_fixture("session-list", &json!(page));
+
+        assert!(list_sessions(&storage, &request).is_ok());
+        assert!(next_cursor.parse::<ListingKey>().is_ok());
     }
 
     #[test]
@@ -251,7 +383,11 @@ mod tests {
     #[test_case(ListSessionsRequest::new().cwd(PathBuf::from("relative/project")), RELATIVE_CWD ; "relative_cwd")]
     #[test_case(ListSessionsRequest::new().cursor("not-a-cursor".to_owned()), INVALID_CURSOR ; "foreign_cursor")]
     #[test_case(ListSessionsRequest::new().cursor(cursor_at(i64::MAX.unsigned_abs() + 1)), INVALID_CURSOR ; "cursor_past_the_stored_times")]
-    #[test_case(ListSessionsRequest::new().cursor(format!("-1{CURSOR_SEPARATOR}{}", CaudraId::generate())), INVALID_CURSOR ; "cursor_before_the_epoch")]
+    #[test_case(ListSessionsRequest::new().cursor(format!("{CURSOR_SEPARATOR}-1{CURSOR_SEPARATOR}{}", CaudraId::generate())), INVALID_CURSOR ; "cursor_before_the_epoch")]
+    #[test_case(ListSessionsRequest::new().cursor(format!("{UPDATED_AT}{CURSOR_SEPARATOR}{}", CaudraId::generate())), INVALID_CURSOR ; "cursor_without_a_pin_place")]
+    #[test_case(ListSessionsRequest::new().cursor(format!("first{}", cursor_at(UPDATED_AT))), INVALID_CURSOR ; "cursor_with_a_malformed_pin_place")]
+    #[test_case(asking_archived(json!("yes")), ARCHIVED_NOT_BOOLEAN ; "archived_not_a_boolean")]
+    #[test_case(asking_archived(Value::Null), ARCHIVED_NOT_BOOLEAN ; "archived_null")]
     fn a_malformed_request_is_invalid_params(request: ListSessionsRequest, detail: &str) {
         let temp = TempDir::new().unwrap();
         let storage = StateDir::from_path(temp.path().to_path_buf());

@@ -44,6 +44,23 @@ const FAST_DESCRIPTION: &str = "Faster output at premium rates";
 const PROVIDER_SEPARATOR: char = '/';
 const MODES: [(&str, &str); 2] = [(MODE_BUILD, "Build"), (MODE_PLAN, "Plan")];
 
+pub(crate) const META_FEATURES: &str = "features";
+/// The `_caudra` extensions a structured client can build controls on; a
+/// server that sends no list predates every one of them.
+pub(crate) const FEATURES: [&str; 11] = [
+    "queue",
+    "queue/messageId",
+    "session/fork",
+    "session/rewind",
+    "session/retry",
+    "session/rename",
+    "session/list/arrangement",
+    "models/favorite",
+    "task/guide",
+    "task/list",
+    "task/transcript",
+];
+
 struct PermissionChoice {
     mode: PermissionMode,
     id: &'static str,
@@ -74,8 +91,17 @@ const PERMISSION_MODES: [PermissionChoice; 3] = [
 ];
 
 /// `catalog` rides in `_meta.caudra`, so a client can offer models before it
-/// opens a session.
-pub fn initialize_response(auth_method: AuthMethod, catalog: Value) -> InitializeResponse {
+/// opens a session. Only a `structured` client is told [`FEATURES`], so the
+/// answer other clients read stays as it was.
+pub fn initialize_response(
+    auth_method: AuthMethod,
+    catalog: Value,
+    structured: bool,
+) -> InitializeResponse {
+    let mut extensions = json!({ META_STEERING: true, META_CHILD_WORK: true });
+    if structured {
+        extensions[META_FEATURES] = json!(FEATURES);
+    }
     InitializeResponse::new(ProtocolVersion::V1)
         .agent_capabilities(
             AgentCapabilities::new()
@@ -90,10 +116,7 @@ pub fn initialize_response(auth_method: AuthMethod, catalog: Value) -> Initializ
                         .delete(SessionDeleteCapabilities::new())
                         .fork(SessionForkCapabilities::new()),
                 )
-                .meta(Meta::from_iter([(
-                    META_NAMESPACE.to_owned(),
-                    json!({ META_STEERING: true, META_CHILD_WORK: true }),
-                )])),
+                .meta(Meta::from_iter([(META_NAMESPACE.to_owned(), extensions)])),
         )
         .auth_methods(vec![auth_method])
         .agent_info(Implementation::new(AGENT_NAME, VERSION).title(AGENT_TITLE.to_owned()))

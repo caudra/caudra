@@ -16,7 +16,7 @@ use test_case::test_case;
 use crate::auth::{AUTH_METHOD_ID, META_TERMINAL_AUTH, auth_method};
 use crate::catalog::ModelCatalog;
 use crate::methods::SessionSettings;
-use crate::test_support::{LEVELS, OFFLINE_SPEC, SELECTED_SPEC, effort_model};
+use crate::test_support::{LEVELS, OFFLINE_SPEC, SELECTED_SPEC, effort_model, web_fixture};
 use crate::turn::{META_DURATION_MS, META_PROMPT_ID, META_USAGE, PromptIdentity};
 use crate::{methods, permissions, translate};
 
@@ -38,7 +38,7 @@ fn to_json<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("protocol types must serialize")
 }
 
-fn initialize_json_for(terminal_auth: bool) -> Value {
+fn initialize_json_for(terminal_auth: bool, structured: bool) -> Value {
     let catalog = ModelCatalog::new(
         &[OFFLINE_SPEC.to_owned()],
         &Model::from_spec(SELECTED_SPEC).unwrap(),
@@ -47,11 +47,26 @@ fn initialize_json_for(terminal_auth: bool) -> Value {
     to_json(&methods::initialize_response(
         auth_method(terminal_auth),
         to_json(&catalog),
+        structured,
     ))
 }
 
 fn initialize_json() -> Value {
-    initialize_json_for(false)
+    initialize_json_for(false, false)
+}
+
+/// The web hides a control its server cannot serve by this list, and every
+/// other client keeps the answer it always parsed.
+#[test_case(true ; "structured_client")]
+#[test_case(false ; "plain_client")]
+fn initialize_names_its_features_to_structured_clients_only(structured: bool) {
+    let json = initialize_json_for(false, structured);
+    let extensions = &json["agentCapabilities"]["_meta"][translate::META_NAMESPACE];
+
+    assert_eq!(extensions[methods::META_FEATURES].is_array(), structured);
+    if structured {
+        web_fixture("initialize-extensions", extensions);
+    }
 }
 
 #[test]
@@ -68,7 +83,7 @@ fn initialize_advertises_protocol_version_one() {
 #[test_case(true ; "terminal_auth_client")]
 #[test_case(false ; "legacy_client")]
 fn initialize_offers_one_login_method(terminal: bool) {
-    let json = initialize_json_for(terminal);
+    let json = initialize_json_for(terminal, false);
     let methods = json["authMethods"]
         .as_array()
         .expect("authMethods is a list");

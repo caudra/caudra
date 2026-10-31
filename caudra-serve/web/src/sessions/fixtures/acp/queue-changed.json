@@ -3,6 +3,7 @@
   "items": [
     {
       "promptId": "then rename baz",
+      "messageId": "CUhBfhm2csHNXtpwnyEjF",
       "prompt": [
         {
           "type": "text",

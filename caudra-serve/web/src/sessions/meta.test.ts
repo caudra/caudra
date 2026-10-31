@@ -3,13 +3,17 @@ import { readdirSync, readFileSync } from "node:fs"
 import type { ZodType } from "zod"
 
 import {
-  favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptMetaSchema, queueChangedSchema,
-  queueEditSchema, queueListSchema, queueMoveSchema, queueRemoveSchema, queuedPromptSchema, rewindResultSchema,
-  rewindSchema, sessionChangeSchema, sessionMatchSchema, sessionPageSchema, sessionPlacementSchema,
+  FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema,
+  promptMetaSchema, queueChangedSchema, queueEditSchema, queueListSchema, queueMoveSchema, queueRemoveSchema,
+  queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
+  sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionMatchSchema, sessionPageSchema,
+  sessionPlacementSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
+  taskTranscriptResultSchema, taskTranscriptSchema,
 } from "./meta"
 
 const fixtures = new URL("./fixtures/", import.meta.url)
 const SCHEMAS: Record<string, ZodType> = {
+  "acp/initialize-extensions.json": agentExtensionsSchema,
   "acp/models-favorite.json": favoriteParamsSchema,
   "acp/models-list.json": favoriteCatalogSchema,
   "acp/prompt-queued.json": queuedPromptSchema,
@@ -19,8 +23,19 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/queue-move.json": queueMoveSchema,
   "acp/queue-remove.json": queueRemoveSchema,
   "acp/session-fork.json": forkBeforeSchema,
+  "acp/session-list-request.json": sessionListRequestSchema,
+  "acp/session-list.json": sessionListSchema,
   "acp/session-rewind-result.json": rewindResultSchema,
   "acp/session-rewind.json": rewindSchema,
+  "acp/session-rename-result.json": renameResultSchema,
+  "acp/session-rename.json": renameSchema,
+  "acp/session-retry.json": retrySchema,
+  "acp/task-guide-result.json": taskGuideResultSchema,
+  "acp/task-guide.json": taskGuideSchema,
+  "acp/task-list-result.json": taskListResultSchema,
+  "acp/task-list.json": taskListSchema,
+  "acp/task-transcript-result.json": taskTranscriptResultSchema,
+  "acp/task-transcript.json": taskTranscriptSchema,
   "serve/session-change.json": sessionChangeSchema,
   "serve/session-matches.json": sessionMatchSchema.array(),
   "serve/session-page.json": sessionPageSchema,
@@ -45,5 +60,12 @@ describe("Rust session payload contract", () => {
     expect(promptMetaSchema.safeParse({ caudra: { delivery: "later" } }).success).toBe(false)
     expect(queueMoveSchema.safeParse({ sessionId: "s", promptId: "p", index: -1 }).success).toBe(false)
     expect(sessionChangeSchema.safeParse({ colour: "red" }).success).toBe(false)
+    expect(sessionListRequestSchema.safeParse({ _meta: { caudra: { archived: "yes" } } }).success).toBe(false)
+    expect(taskGuideResultSchema.safeParse({ taskId: "t", state: "running", guidance: "later" }).success).toBe(false)
+  })
+  test("names the features the server advertises", () => {
+    const extensions = agentExtensionsSchema.parse(
+      JSON.parse(readFileSync(new URL("acp/initialize-extensions.json", fixtures), "utf8")))
+    expect(extensions.features).toEqual([...FEATURES])
   })
 })

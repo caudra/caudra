@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
@@ -20,7 +20,7 @@ use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
 use caudra_agent::types::{
-    AUTOPILOT_EVENT_RUN_ID, AgentEvent, BACKGROUND_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID,
+    AgentEvent, BACKGROUND_EVENT_RUN_ID, HOST_EVENT_RUN_ID, LEARNING_EVENT_RUN_ID,
     MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
@@ -53,12 +53,12 @@ use crate::errors::{
     invalid_params, invalid_request, invalid_target, session_ended,
 };
 use crate::methods::SessionSettings;
-use crate::outbound::{Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound, PendingState};
+use crate::outbound::{Caller, INTERRUPTION_ENDED_METHOD, Outbound, Pending, PendingState};
 use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
 use crate::turn::{
-    DRAIN_TIMEOUT, Delivery, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit,
+    DRAIN_TIMEOUT, Delivery, Echo, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit,
     resumes,
 };
 use crate::{AcpRuntime, locked, methods, structured, translate};
@@ -67,13 +67,17 @@ const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
     "a file resource link must name a file in the session's directory";
 const FILE_SCHEME: &str = "file";
+/// The agent reads a prompt's text and images and would drop any other
+/// binary unread, so a prompt carrying one is refused instead.
+const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
+const UNTYPED_BLOB: &str = "no MIME type";
 /// The runs the agent tags its work between turns with, which no stored turn
 /// holds.
 const BETWEEN_TURNS: [u64; 5] = [
     WORKFLOW_EVENT_RUN_ID,
     BACKGROUND_EVENT_RUN_ID,
     MEMORY_EVENT_RUN_ID,
-    AUTOPILOT_EVENT_RUN_ID,
+    HOST_EVENT_RUN_ID,
     LEARNING_EVENT_RUN_ID,
 ];
 
@@ -235,7 +239,7 @@ impl SessionState {
                 && let Submission::Turn(input) =
                     self.submission(&request.prompt, directive.message)?
             {
-                let echo = self.echo(&caller, &input);
+                let echo = self.echo(&caller, &input, directive.delivery);
                 owed.next = Some(Leftover::new(caller, directive.identity, *input, echo));
                 return Ok(());
             }
@@ -250,7 +254,7 @@ impl SessionState {
                 return Err(invalid_request(STEER_COMPACT));
             };
             owed.steers.push(Steer {
-                echo: self.echo(&caller, &input),
+                echo: self.echo(&caller, &input, Delivery::Steer),
                 request: caller,
                 identity: directive.identity,
                 item: self.handle.steering.push(*input),
@@ -260,10 +264,10 @@ impl SessionState {
         }
         let (sent, echo) = match self.submission(&request.prompt, directive.message)? {
             Submission::Turn(input) => {
-                let echo = self.echo(&caller, &input);
+                let echo = self.echo(&caller, &input, directive.delivery);
                 (self.handle.input_tx.send(*input).is_ok(), echo)
             }
-            Submission::Compact => (self.handle.compact_tx.send(()).is_ok(), Vec::new()),
+            Submission::Compact => (self.handle.compact_tx.send(()).is_ok(), Echo::default()),
         };
         if !sent {
             return Err(session_ended());
@@ -274,14 +278,16 @@ impl SessionState {
         Ok(())
     }
 
-    /// What shows `input` to the session's other connections, unless no
-    /// other could see it.
-    pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput) -> Vec<SessionUpdate> {
-        if self.outbound.reaches_beyond(prompter.connection) {
+    /// What shows `input`, sent as `delivery` asked, to the connections its
+    /// echo reaches, unless none could see it.
+    pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput, delivery: Delivery) -> Echo {
+        let skips = delivery.echo_skips(prompter.connection);
+        let updates = if skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped)) {
             translate::prompt_echo(input, &MediaStore::new(&self.handle.state_dir))
         } else {
             Vec::new()
-        }
+        };
+        Echo { updates, skips }
     }
 
     /// A prompt naming an offered slash command runs it as the TUI does;
@@ -338,30 +344,19 @@ impl SessionState {
         Ok(Submission::Turn(Box::new(input)))
     }
 
-    fn input(
+    pub(crate) fn input(
         &self,
         message: String,
         images: Vec<ImageSource>,
         message_id: Option<CaudraId>,
     ) -> AgentInput {
-        let mentions = if self.remote {
-            mentions::scan_remote(&message)
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect()
-        } else {
-            mentions::scan(&message, |path| self.cwd.join(path).exists())
-                .into_iter()
-                .map(|(_, mention)| mention)
-                .collect()
-        };
         AgentInput {
+            mentions: mentions_in(&message, &self.cwd, self.remote),
             message,
             message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
             mode: self.current_mode.clone(),
             plan: self.plan.clone(),
             images,
-            mentions,
             commits: Vec::new(),
             preamble: Vec::new(),
             thinking: self.thinking.clone(),
@@ -975,12 +970,12 @@ impl EventPump {
 
 /// Where the pump reports the owed prompt's turn: its updates carry the
 /// prompt's id, and its end answers the prompt and its steers.
-struct TurnOutput<'a> {
-    outbound: &'a Outbound,
-    sid: &'a SessionId,
-    pending: &'a PendingState,
-    steering: &'a SteeringQueue,
-    input: &'a WeakSender<AgentInput>,
+pub(crate) struct TurnOutput<'a> {
+    pub(crate) outbound: &'a Outbound,
+    pub(crate) sid: &'a SessionId,
+    pub(crate) pending: &'a PendingState,
+    pub(crate) steering: &'a SteeringQueue,
+    pub(crate) input: &'a WeakSender<AgentInput>,
 }
 
 impl TurnOutput<'_> {
@@ -1031,18 +1026,19 @@ impl TurnOutput<'_> {
         }
     }
 
-    /// Shows every other connection the owed prompt once `run` took it up.
+    /// Shows the connections its echo reaches the owed prompt once `run`
+    /// took it up.
     fn echo_prompt(&self, run: u64) {
-        let echo = locked(self.pending).prompt.as_mut().map(|owed| {
-            let meta = owed.identity.update_meta();
-            (mem::take(&mut owed.echo), owed.request.connection, meta)
-        });
-        if let Some((echo, prompter, meta)) = echo {
-            self.echo(echo, Some(run), &meta, prompter);
+        let echo = locked(self.pending)
+            .prompt
+            .as_mut()
+            .map(|owed| (mem::take(&mut owed.echo), owed.identity.update_meta()));
+        if let Some((echo, meta)) = echo {
+            self.echo(echo, Some(run), &meta);
         }
     }
 
-    /// Shows every other connection the steers the turn took in.
+    /// Shows the connections their echoes reach the steers the turn took in.
     fn consume_steers(&self, items: &[QueueItemId], run: Option<u64>) {
         let mut taken = Vec::new();
         if let Some(owed) = locked(self.pending).prompt.as_mut() {
@@ -1052,26 +1048,19 @@ impl TurnOutput<'_> {
                 .filter(|steer| items.contains(&steer.item))
             {
                 steer.consumed = true;
-                let echo = mem::take(&mut steer.echo);
-                taken.push((echo, steer.request.connection, steer.identity.update_meta()));
+                taken.push((mem::take(&mut steer.echo), steer.identity.update_meta()));
             }
         }
-        for (echo, prompter, meta) in taken {
-            self.echo(echo, run, &meta, prompter);
+        for (echo, meta) in taken {
+            self.echo(echo, run, &meta);
         }
     }
 
-    fn echo(
-        &self,
-        echo: Vec<SessionUpdate>,
-        run: Option<u64>,
-        meta: &Meta,
-        prompter: ConnectionId,
-    ) {
-        for update in echo {
+    fn echo(&self, echo: Echo, run: Option<u64>, meta: &Meta) {
+        for update in echo.updates {
             let meta = Some(meta.clone());
             self.outbound
-                .run_update(self.sid, run, update, meta, Some(prompter));
+                .run_update(self.sid, run, update, meta, echo.skips);
         }
     }
 
@@ -1081,7 +1070,47 @@ impl TurnOutput<'_> {
     /// the queue the same way, unless a prompt sent after the cancel runs
     /// next and the queue waits behind it.
     fn answer(&self, end: TurnEnd) {
+        self.settle(locked(self.pending), end);
+    }
+
+    /// [`Self::answer`], while the owed prompt is still `caller`'s.
+    pub(crate) fn answer_owed(&self, caller: &Caller, end: TurnEnd) {
+        let pending = locked(self.pending);
+        if pending
+            .prompt
+            .as_ref()
+            .is_some_and(|owed| owed.request == *caller)
+        {
+            self.settle(pending, end);
+        }
+    }
+
+    /// Hands the agent `input` as the turn `caller`'s owed prompt waits on,
+    /// unless the prompt was answered or cancelled meanwhile. `echo` shows it
+    /// once a run takes it up.
+    pub(crate) fn start_owed(&self, caller: &Caller, input: AgentInput, echo: Echo) {
         let mut pending = locked(self.pending);
+        let Some(owed) = pending
+            .prompt
+            .as_mut()
+            .filter(|owed| owed.request == *caller)
+        else {
+            return;
+        };
+        if owed.cancelled {
+            return self.settle(pending, TurnEnd::cancelled());
+        }
+        owed.echo = echo;
+        if !self
+            .input
+            .upgrade()
+            .is_some_and(|input_tx| input_tx.send(input).is_ok())
+        {
+            self.settle(pending, TurnEnd::Failed(session_ended()));
+        }
+    }
+
+    fn settle(&self, mut pending: MutexGuard<'_, Pending>, end: TurnEnd) {
         let Some(owed) = pending.prompt.take() else {
             return;
         };
@@ -1132,6 +1161,16 @@ fn interrupt(message: &mut Option<MessageCursor>) {
     }
 }
 
+/// The `@` mentions `message` names in `cwd`, or on the remote workspace.
+pub(crate) fn mentions_in(message: &str, cwd: &Path, remote: bool) -> Vec<Mention> {
+    let found = if remote {
+        mentions::scan_remote(message)
+    } else {
+        mentions::scan(message, |path| cwd.join(path).exists())
+    };
+    found.into_iter().map(|(_, mention)| mention).collect()
+}
+
 /// A prompt's text and images, and the files its resource links name in
 /// `root`, which the agent reads as it reads an `@` mention, the link
 /// written into the text as one.
@@ -1152,11 +1191,15 @@ fn extract_prompt_content(
                 image_media_type(mime_type),
                 Arc::from(data.as_str()),
             )),
-            ContentBlock::Resource(res) => {
-                if let EmbeddedResourceResource::TextResourceContents(trc) = &res.resource {
+            ContentBlock::Resource(res) => match &res.resource {
+                EmbeddedResourceResource::TextResourceContents(trc) => {
                     append(&mut text, &format!("--- {} ---\n{}", trc.uri, trc.text));
                 }
-            }
+                EmbeddedResourceResource::BlobResourceContents(blob) => {
+                    return Err(unreadable(blob.mime_type.as_deref()));
+                }
+                _ => return Err(unreadable(None)),
+            },
             ContentBlock::ResourceLink(link) => {
                 match root
                     .map(|root| linked_file(root, &link.uri))
@@ -1175,6 +1218,13 @@ fn extract_prompt_content(
     }
 
     Ok((text, images, linked))
+}
+
+fn unreadable(mime: Option<&str>) -> AcpError {
+    invalid_params(&format!(
+        "{BINARY_RESOURCE}: {}",
+        mime.unwrap_or(UNTYPED_BLOB)
+    ))
 }
 
 /// The file a `file:` link names, as a mention relative to `root`, which it
@@ -1240,7 +1290,7 @@ mod tests {
     use crate::asks::permission_scope_summary;
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
-    use crate::outbound::{AskKind, Frame};
+    use crate::outbound::{AskKind, ConnectionId, Frame};
     use crate::restore::{restored_mode, restored_plan};
     use crate::server::SessionSlot;
     use crate::test_support::{
@@ -1921,7 +1971,7 @@ mod tests {
         locked(&pending).prompt = Some(OwedPrompt::new(
             caller(PROMPT_ID),
             PromptIdentity::new(CLIENT_PROMPT_ID.into()),
-            Vec::new(),
+            Echo::default(),
         ));
         let frames = pump_frames(
             |pump| EventPump { pending, ..pump },
@@ -2198,7 +2248,7 @@ mod tests {
             locked(&pending).prompt = Some(OwedPrompt::new(
                 caller(PROMPT_ID),
                 PromptIdentity::new(CLIENT_PROMPT_ID.into()),
-                Vec::new(),
+                Echo::default(),
             ));
             EventPump {
                 pending,
@@ -2417,6 +2467,26 @@ mod tests {
         assert_eq!(
             refused.data,
             Some(json!(format!("{LINK_OUTSIDE_TREE}: {uri}")))
+        );
+    }
+
+    const PDF_MIME: &str = "application/pdf";
+
+    #[test_case(Some(PDF_MIME), PDF_MIME ; "pdf")]
+    #[test_case(None, UNTYPED_BLOB ; "untyped")]
+    fn a_binary_resource_is_refused_naming_its_type(mime: Option<&str>, named: &str) {
+        let blocks: Vec<ContentBlock> = serde_json::from_value(json!([
+            {"type": "text", "text": LINK_TEXT},
+            {"type": "resource", "resource": {"uri": WEB_LINK, "blob": "JVBERi0=", "mimeType": mime}},
+        ]))
+        .unwrap();
+
+        let refused = extract_prompt_content(&blocks, None).unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert_eq!(
+            refused.data,
+            Some(json!(format!("{BINARY_RESOURCE}: {named}")))
         );
     }
 }
