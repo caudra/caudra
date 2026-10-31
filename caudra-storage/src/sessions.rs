@@ -928,6 +928,28 @@ pub struct SessionSummary {
     pub updated_at: u64,
 }
 
+/// How the user arranged a session among the others, which no save of the
+/// session itself writes: pinned at a place among the pinned sessions,
+/// archived out of the listings, both, or neither.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionArrangement {
+    /// Its place among the pinned sessions, lowest first. `Some` exactly
+    /// while the session is pinned, which also keeps it from retention.
+    pub pin_order: Option<i64>,
+    /// Unix seconds, as `updated_at` counts them.
+    pub archived_at: Option<u64>,
+}
+
+/// What pinning asks of a session's place among the pinned ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pin {
+    Unpinned,
+    /// Pinned where it already is, or after every other pinned session.
+    Pinned,
+    /// Pinned at this place, which other pinned sessions may share.
+    At(i64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionLocation {
     pub id: CaudraId,
