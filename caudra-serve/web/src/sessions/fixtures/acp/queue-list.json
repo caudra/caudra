@@ -1,0 +1,13 @@
+{
+  "items": [
+    {
+      "promptId": "then rename baz",
+      "prompt": [
+        {
+          "type": "text",
+          "text": "then rename baz"
+        }
+      ]
+    }
+  ]
+}

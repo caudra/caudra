@@ -562,6 +562,7 @@ pub(crate) fn search_path(words: &str, project: Option<&str>) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::env;
+    use std::fs;
     use std::io::{self, BufRead, BufReader, Write};
     use std::ops::Range;
     use std::path::Path;
@@ -579,6 +580,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::SOCKET_LIMITS;
+    use crate::grouped::{GroupedSession, SessionPage};
     use crate::projects::SESSION_PATH;
     use crate::removals::IdleClose;
     use crate::test_server::{Echo, Reply, TestServer};
@@ -609,6 +611,14 @@ pub(crate) mod tests {
     const UNTIDY_RENAME: &str = "  Ship   the\nrelease ";
     const PIN_PLACE: i64 = 4;
     const UNKNOWN_FIELD_STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+    /// Where the web client's tests read the session rows the API answers.
+    const WEB_FIXTURES: &str = "web/src/sessions/fixtures/serve";
+    /// Set to `1`, rewrites the web client's fixtures instead of checking them.
+    const BLESS: &str = "CAUDRA_SERVE_BLESS";
+    const FIXTURE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+    const FIXTURE_CWD: &str = "/work/project";
+    const FIXTURE_TIME: i64 = 1_793_000_000;
+    const FIXTURE_ARCHIVED_AT: u64 = 1_793_000_600;
 
     /// A stored message the index reads as it reads the agent's own.
     #[derive(Clone, Serialize, Deserialize)]
@@ -706,6 +716,76 @@ pub(crate) mod tests {
             pin_order: Some(pin_order),
             archived_at: None,
         }
+    }
+
+    /// Checks `value` against the web client's fixture `name`, so its parsers
+    /// read what the API answers.
+    fn web_fixture(name: &str, value: &Value) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(WEB_FIXTURES)
+            .join(format!("{name}.json"));
+        let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+        if env::var(BLESS).as_deref() == Ok("1") {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &expected).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            expected,
+            "{} differs; {BLESS}=1 rewrites it",
+            path.display()
+        );
+    }
+
+    /// What the web client parses: the change it sends, where the change
+    /// left the session, and the rows a search and a sidebar page list.
+    #[test]
+    fn session_rows_speak_what_the_web_client_reads() {
+        let id: CaudraId = FIXTURE_ID.parse().unwrap();
+        let change =
+            json!({"pinned": true, "pinOrder": PIN_PLACE, "archived": false, "title": RENAMED});
+        web_fixture("session-change", &change);
+        assert!(serde_json::from_value::<SessionChange>(change).is_ok());
+        let placement = SessionPlacement {
+            id: SessionRef::from(id).to_string(),
+            title: Some(RENAMED.to_owned()),
+            arrangement: pinned_at(PIN_PLACE),
+        };
+        web_fixture("session-placement", &json!(placement));
+        let found = SessionMatch {
+            id,
+            title: RENAMED.to_owned(),
+            cwd: FIXTURE_CWD.to_owned(),
+            snippet: vec![
+                Segment {
+                    text: GOOD.to_owned(),
+                    matched: false,
+                },
+                Segment {
+                    text: SEARCHED.to_owned(),
+                    matched: true,
+                },
+            ],
+            time: Timestamp::from_second(FIXTURE_TIME).unwrap(),
+            arrangement: Arrangement {
+                pinned: false,
+                pin_order: None,
+                archived_at: Some(FIXTURE_ARCHIVED_AT),
+            },
+        };
+        web_fixture("session-matches", &json!([found]));
+        let page = SessionPage {
+            sessions: vec![GroupedSession {
+                id: SessionRef::from(id).to_string(),
+                cwd: FIXTURE_CWD.to_owned(),
+                title: RENAMED.to_owned(),
+                name: BEST.to_owned(),
+                arrangement: pinned_at(PIN_PLACE),
+            }],
+            next_cursor: None,
+        };
+
+        web_fixture("session-page", &json!(page));
     }
 
     #[test_case(json!({"pinned": true}), pinned_at(0) ; "pinned_goes_after_the_others")]

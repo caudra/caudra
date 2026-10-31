@@ -205,7 +205,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::{FAST_SPEC, OFFLINE_SPEC, PROMPT_ID, SELECTED_SPEC, TestServer};
+    use crate::test_support::{
+        FAST_SPEC, OFFLINE_SPEC, PROMPT_ID, SELECTED_SPEC, TestServer, web_fixture,
+    };
 
     const UNKNOWN_SPEC: &str = "nobody/no-model";
     const FAVORITE_FIELD: &str = "favorite";
@@ -263,6 +265,7 @@ mod tests {
         let listed = test.awaited_message();
         assert_eq!(favorites(&listed["result"]), [OFFLINE_SPEC]);
         assert!(listed["result"]["models"][0].get(FAVORITE_FIELD).is_none());
+        web_fixture("models-list", &listed["result"]);
         test.settle_next();
         assert_eq!(test.server.favorites, [OFFLINE_SPEC]);
     }
@@ -271,8 +274,10 @@ mod tests {
     fn a_favorite_is_stored_and_every_client_hears_of_it() {
         let (_temp, mut test) = listing_server();
         let (_other, other_frames) = test.connect();
+        let marking = favorite(OFFLINE_SPEC, true);
+        web_fixture("models-favorite", &marking["params"]);
 
-        test.server.handle_message(favorite(OFFLINE_SPEC, true));
+        test.server.handle_message(marking);
 
         let answer = test.awaited_message();
         assert_eq!(favorites(&answer["result"]), [OFFLINE_SPEC]);

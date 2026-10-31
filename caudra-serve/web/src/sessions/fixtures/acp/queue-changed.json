@@ -1,0 +1,14 @@
+{
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "items": [
+    {
+      "promptId": "then rename baz",
+      "prompt": [
+        {
+          "type": "text",
+          "text": "then rename baz"
+        }
+      ]
+    }
+  ]
+}

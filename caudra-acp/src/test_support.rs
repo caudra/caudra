@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,13 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 #[cfg(unix)]
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
+/// Where the web client's tests read the session payloads the server sends.
+const SESSION_FIXTURES: &str = "../caudra-serve/web/src/sessions/fixtures/acp";
+/// Set to `1`, rewrites the web client's fixtures instead of checking them.
+const BLESS: &str = "CAUDRA_ACP_BLESS";
+/// Stand for the ids every test makes up anew, in a fixture.
+pub(crate) const FIXTURE_SESSION_ID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
+pub(crate) const FIXTURE_MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
 
 /// What `settling` comes to, which `what` names, failing the test once
 /// [`SETTLE_TIMEOUT`] passes rather than waiting on it for good.
@@ -239,6 +247,25 @@ pub(crate) fn effort_model(levels: &[&str], toggle: bool) -> Model {
         thinking_override: Some(ThinkingSupport::Yes),
         ..Model::from_spec(SELECTED_SPEC).unwrap()
     }
+}
+
+/// Checks `value` against the web client's fixture `name`, so its parsers
+/// read what the server sends.
+pub(crate) fn web_fixture(name: &str, value: &Value) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(SESSION_FIXTURES)
+        .join(format!("{name}.json"));
+    let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+    if std::env::var(BLESS).as_deref() == Ok("1") {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &expected).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        expected,
+        "{} differs; {BLESS}=1 rewrites it",
+        path.display()
+    );
 }
 
 /// A prompt the session owes `id` an answer for, as a client without a prompt

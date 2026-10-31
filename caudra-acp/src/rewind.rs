@@ -29,7 +29,8 @@ struct BeforeMessage {
     message_id: CaudraId,
 }
 
-#[derive(Deserialize)]
+/// What a rewind names, and what every attached connection hears it did.
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RewindTarget {
     session_id: SessionId,
@@ -67,7 +68,7 @@ impl Server {
         let rewinding = state.handle.rewind(target.message_id);
         let outbound = state.outbound.clone();
         let media = MediaStore::new(&state.handle.state_dir);
-        let rewound = json!({ "sessionId": target.session_id, "messageId": target.message_id });
+        let rewound = json!(target);
         smol::spawn(async move {
             let result = match rewinding.await {
                 Ok(before) => {
@@ -96,18 +97,25 @@ fn refusal(error: &RewindError) -> AcpError {
 
 #[cfg(test)]
 mod tests {
-    use agent_client_protocol_schema::v1::ErrorCode;
-    use caudra_agent::{History, StoredSession};
+    use std::sync::Arc;
+
+    use agent_client_protocol_schema::v1::{ErrorCode, ForkSessionRequest};
+    use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
     use caudra_providers::Message;
     use caudra_storage::id::SessionRef;
     use serde_json::json;
 
     use super::*;
     use crate::outbound::AskKind;
-    use crate::test_support::{OFFLINE_SPEC, PROMPT_ID, TestServer, project_dir, state_dir};
+    use crate::test_support::{
+        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PROMPT_ID, TestServer, project_dir,
+        state_dir, web_fixture,
+    };
 
     const SESSION_PROMPT: &str = "session/prompt";
     const PROMPT_TEXT: &str = "rename foo to bar";
+    const IMAGE_DATA: &str = "aGVsbG8=";
+    const FIXTURE_CWD: &str = "/work/project";
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})
@@ -149,6 +157,37 @@ mod tests {
         let refused = test.next_message();
         assert_eq!(refused["error"]["code"], code(ErrorCode::InvalidParams));
         assert!(test.server.sessions.is_empty());
+    }
+
+    /// What the web client parses: the rewind it sends, which the session's
+    /// connections hear back, the prompt it answers, and the fork it sends.
+    #[test]
+    fn rewind_and_fork_speak_what_the_web_client_reads() {
+        let message_id = FIXTURE_MESSAGE_ID.parse().unwrap();
+        let target = RewindTarget {
+            session_id: SessionId::from(FIXTURE_SESSION_ID),
+            message_id,
+        };
+        web_fixture("session-rewind", &json!(target));
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
+        let media = MediaStore::new(&state_dir());
+        let prompt = prompt_blocks(PROMPT_TEXT, &[image], &media);
+        web_fixture("session-rewind-result", &json!(Rewound { prompt }));
+        let fork = json!({
+            "sessionId": FIXTURE_SESSION_ID,
+            "cwd": FIXTURE_CWD,
+            "mcpServers": [],
+            "messageId": FIXTURE_MESSAGE_ID,
+        });
+
+        web_fixture("session-fork", &fork);
+
+        let wrapped = json!({ "params": fork });
+        assert_eq!(
+            parse_params::<BeforeMessage>(&wrapped).unwrap().message_id,
+            message_id
+        );
+        assert!(parse_params::<ForkSessionRequest>(&wrapped).is_ok());
     }
 
     #[test]

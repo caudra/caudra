@@ -1,0 +1,16 @@
+{
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "prompt": [
+    {
+      "type": "text",
+      "text": "then rename baz"
+    }
+  ],
+  "_meta": {
+    "promptId": "then rename baz",
+    "caudra": {
+      "delivery": "queue",
+      "messageId": "CUhBfhm2csHNXtpwnyEjF"
+    }
+  }
+}

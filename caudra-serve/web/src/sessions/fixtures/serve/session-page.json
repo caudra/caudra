@@ -1,0 +1,14 @@
+{
+  "sessions": [
+    {
+      "id": "CUhBfhm2csHNXtpwnyEjF",
+      "cwd": "/work/project",
+      "title": "Ship the release",
+      "name": "rotate the deploy keys before the deploy",
+      "pinned": true,
+      "pinOrder": 4,
+      "archivedAt": null
+    }
+  ],
+  "nextCursor": null
+}

@@ -1,0 +1,49 @@
+import { describe, expect, test } from "bun:test"
+import { readdirSync, readFileSync } from "node:fs"
+import type { ZodType } from "zod"
+
+import {
+  favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptMetaSchema, queueChangedSchema,
+  queueEditSchema, queueListSchema, queueMoveSchema, queueRemoveSchema, queuedPromptSchema, rewindResultSchema,
+  rewindSchema, sessionChangeSchema, sessionMatchSchema, sessionPageSchema, sessionPlacementSchema,
+} from "./meta"
+
+const fixtures = new URL("./fixtures/", import.meta.url)
+const SCHEMAS: Record<string, ZodType> = {
+  "acp/models-favorite.json": favoriteParamsSchema,
+  "acp/models-list.json": favoriteCatalogSchema,
+  "acp/prompt-queued.json": queuedPromptSchema,
+  "acp/queue-changed.json": queueChangedSchema,
+  "acp/queue-edit.json": queueEditSchema,
+  "acp/queue-list.json": queueListSchema,
+  "acp/queue-move.json": queueMoveSchema,
+  "acp/queue-remove.json": queueRemoveSchema,
+  "acp/session-fork.json": forkBeforeSchema,
+  "acp/session-rewind-result.json": rewindResultSchema,
+  "acp/session-rewind.json": rewindSchema,
+  "serve/session-change.json": sessionChangeSchema,
+  "serve/session-matches.json": sessionMatchSchema.array(),
+  "serve/session-page.json": sessionPageSchema,
+  "serve/session-placement.json": sessionPlacementSchema,
+}
+
+describe("Rust session payload contract", () => {
+  test("every fixture has a schema", () => {
+    const files = ["acp", "serve"].flatMap((dir) =>
+      readdirSync(new URL(`${dir}/`, fixtures)).map((file) => `${dir}/${file}`))
+    expect(files.sort()).toEqual(Object.keys(SCHEMAS).sort())
+  })
+  for (const [file, schema] of Object.entries(SCHEMAS)) {
+    test(file, () => {
+      const value: unknown = JSON.parse(readFileSync(new URL(file, fixtures), "utf8"))
+      expect(schema.parse(value)).toEqual(value)
+    })
+  }
+  test("rejects what the server never sends or takes", () => {
+    const model = { id: "a/b", name: "b", provider: "a", contextWindow: 1, efforts: [], fast: false }
+    expect(favoriteCatalogSchema.safeParse({ defaultModel: "a/b", models: [{ ...model, favorite: false }] }).success).toBe(false)
+    expect(promptMetaSchema.safeParse({ caudra: { delivery: "later" } }).success).toBe(false)
+    expect(queueMoveSchema.safeParse({ sessionId: "s", promptId: "p", index: -1 }).success).toBe(false)
+    expect(sessionChangeSchema.safeParse({ colour: "red" }).success).toBe(false)
+  })
+})

@@ -294,10 +294,11 @@ mod tests {
     use crate::dispatch::SESSION_CANCEL;
     use crate::outbound::CANCEL_REQUEST_METHOD;
     use crate::test_support::{
-        CANCELLED, PROMPT_ID, SECOND_PROMPT_ID, TestServer, no_server, owed_request,
+        CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, SECOND_PROMPT_ID, TestServer,
+        no_server, owed_request, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
-    use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, META_PROMPT_ID};
+    use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, META_MESSAGE_ID, META_PROMPT_ID};
 
     const SESSION_PROMPT: &str = "session/prompt";
     const RUNNING: &str = "rename foo to bar";
@@ -611,6 +612,60 @@ mod tests {
             i32::from(ErrorCode::InvalidRequest)
         );
         assert_eq!(refused["error"]["message"], QUEUE_COMPACT);
+    }
+
+    /// Checks `params` against the web client's fixture `name` under the
+    /// fixture's session id, then readdresses them to the test session.
+    fn as_fixture(name: &str, params: &mut Value, sid: &SessionId) {
+        params["sessionId"] = json!(FIXTURE_SESSION_ID);
+        web_fixture(name, params);
+        params["sessionId"] = json!(sid);
+    }
+
+    /// What the web client parses: the prompt it queues, the queue as listed
+    /// and as announced, and how it edits, moves and removes a prompt.
+    #[test]
+    fn the_queue_speaks_what_the_web_client_reads() {
+        let (mut test, _inputs) = running();
+        let sid = test.sid.clone();
+        let mut sent = queued(SECOND_PROMPT_ID, &sid, FIRST);
+        sent["params"]["_meta"][META_NAMESPACE][META_MESSAGE_ID] = json!(FIXTURE_MESSAGE_ID);
+        as_fixture("prompt-queued", &mut sent["params"], &sid);
+
+        test.server.handle_message(sent);
+
+        let mut changed = test
+            .frames
+            .try_iter()
+            .map(|frame| frame.message())
+            .find(|message| message["method"] == QUEUE_CHANGED)
+            .expect("the queue is announced");
+        as_fixture("queue-changed", &mut changed["params"], &sid);
+        let listing = queue_request(&mut test, QUEUE_LIST, json!({}));
+        web_fixture("queue-list", &listing["result"]);
+        let changes = [
+            (
+                "queue-edit",
+                QUEUE_EDIT,
+                json!({"promptId": FIRST, "prompt": [{"type": "text", "text": EDITED}]}),
+            ),
+            (
+                "queue-move",
+                QUEUE_MOVE,
+                json!({"promptId": FIRST, "index": 0}),
+            ),
+            ("queue-remove", QUEUE_REMOVE, json!({"promptId": FIRST})),
+        ];
+        for (name, method, mut params) in changes {
+            as_fixture(name, &mut params, &sid);
+            test.server
+                .handle_message(request(QUEUE_REQUEST_ID, method, params));
+            assert_eq!(
+                reply(&test, QUEUE_REQUEST_ID)["result"],
+                json!({}),
+                "{name}"
+            );
+        }
     }
 
     #[test]

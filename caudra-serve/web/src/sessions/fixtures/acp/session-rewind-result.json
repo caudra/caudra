@@ -1,0 +1,13 @@
+{
+  "prompt": [
+    {
+      "type": "text",
+      "text": "rename foo to bar"
+    },
+    {
+      "type": "image",
+      "data": "aGVsbG8=",
+      "mimeType": "image/png"
+    }
+  ]
+}
