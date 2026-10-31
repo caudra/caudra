@@ -10,7 +10,7 @@ mod action;
 mod chrome;
 mod editor;
 mod explorer;
-mod fs;
+use caudra_files::fs;
 mod image_viewport;
 pub mod keys;
 mod menu;

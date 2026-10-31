@@ -6,6 +6,7 @@
 //! the list a user reads is the same one they would get from `git grep` rather
 //! than whatever order the threads happened to finish in.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +20,7 @@ use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkMatch}
 
 use crate::fs::backend::ResourceEntry;
 use crate::fs::backend::WorkbenchPath;
+use crate::fs::confined::Root;
 use crate::fs::tree::GIT_DIR;
 
 const MAX_HITS: usize = 5_000;
@@ -66,6 +68,8 @@ pub enum SearchError {
     Pattern(String, String),
     #[error("{0} is not a valid glob: {1}")]
     Glob(String, String),
+    #[error("cannot open search root: {0}")]
+    Root(String),
 }
 
 /// A search in flight. Dropping it stops the worker, so closing the pane or
@@ -78,6 +82,26 @@ pub struct Run {
 
 impl Run {
     pub fn start(root: &Path, query: &Query) -> Result<Self, SearchError> {
+        Self::start_with(root, query, None, "", false)
+    }
+
+    pub fn start_confined(
+        root: &Path,
+        query: &Query,
+        exclude: &str,
+        include_ignored: bool,
+    ) -> Result<Self, SearchError> {
+        let confined = Root::new(root).map_err(|error| SearchError::Root(error.to_string()))?;
+        Self::start_with(root, query, Some(confined), exclude, include_ignored)
+    }
+
+    fn start_with(
+        root: &Path,
+        query: &Query,
+        confined: Option<Root>,
+        exclude: &str,
+        include_ignored: bool,
+    ) -> Result<Self, SearchError> {
         let matcher = build_matcher(query)?;
         let include = build_globs(&query.include)?;
         // Unbounded so a worker never blocks on a pane that is not
@@ -89,6 +113,9 @@ impl Run {
             hidden: query.hidden,
             matcher,
             include,
+            exclude: build_globs(exclude)?,
+            confined,
+            include_ignored,
             sender,
             cancel: Arc::clone(&cancel),
         };
@@ -131,6 +158,9 @@ struct Worker {
     hidden: bool,
     matcher: RegexMatcher,
     include: Option<GlobSet>,
+    exclude: Option<GlobSet>,
+    confined: Option<Root>,
+    include_ignored: bool,
     sender: Sender<Event>,
     cancel: Arc<AtomicBool>,
 }
@@ -145,6 +175,10 @@ impl Worker {
 
         let walk = ignore::WalkBuilder::new(&self.root)
             .hidden(!self.hidden)
+            .ignore(!self.include_ignored)
+            .git_ignore(!self.include_ignored)
+            .git_global(!self.include_ignored)
+            .git_exclude(!self.include_ignored)
             .filter_entry(|entry| entry.file_name() != GIT_DIR)
             .sort_by_file_path(Path::cmp)
             .build();
@@ -172,7 +206,18 @@ impl Worker {
                 budget: &mut budget,
                 per_file: MAX_PER_FILE,
             };
-            let _ = searcher.search_path(&self.matcher, &path, &mut sink);
+            if let Some(root) = &self.confined {
+                let Some(relative) = path.strip_prefix(root.path()).ok().and_then(Path::to_str)
+                else {
+                    continue;
+                };
+                let Ok(file) = root.open(&relative.replace('\\', "/")) else {
+                    continue;
+                };
+                let _ = searcher.search_reader(&self.matcher, file.take(MAX_FILE_SIZE), &mut sink);
+            } else {
+                let _ = searcher.search_path(&self.matcher, &path, &mut sink);
+            }
             if budget == 0 {
                 let _ = self.sender.send(Event::Truncated);
                 break;
@@ -186,6 +231,13 @@ impl Worker {
     }
 
     fn wanted(&self, path: &Path) -> bool {
+        if self
+            .exclude
+            .as_ref()
+            .is_some_and(|globs| globs.is_match(path.strip_prefix(&self.root).unwrap_or(path)))
+        {
+            return false;
+        }
         if path.metadata().is_ok_and(|meta| meta.len() > MAX_FILE_SIZE) {
             return false;
         }

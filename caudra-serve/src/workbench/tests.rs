@@ -1,0 +1,927 @@
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
+
+use caudra_files::fs::confined::EntryKind;
+use caudra_files::scm::repo::Commit;
+use futures_util::{SinkExt, StreamExt};
+use http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use test_case::test_case;
+use tokio::net::TcpStream;
+use tokio::runtime::Builder;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::{Error as SocketError, Message, client::IntoClientRequest};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+use url::form_urlencoded;
+
+use super::ErrorReply;
+use super::files::{HashReply, TreeEntry, TreeReply, hash};
+use super::git::{BranchesReply, CommandReply, DiffReply, LogReply, StatusEntry, StatusReply};
+use super::streams::{Output, PROTOCOL};
+use crate::SERVE_LIMITS;
+use crate::removals::{Access, Removals};
+use crate::test_server::{Reply, TestServer, projects_of};
+
+const FILE: &str = "hello.txt";
+const ORIGINAL: &str = "hello workbench\n";
+const CHANGED: &str = "edited workbench\n";
+const HOOK_MESSAGE: &str = "hook rejected this commit";
+const GIT_FAILED: &str = "fixture git command failed";
+const SOCKET_DEADLINE: Duration = Duration::from_secs(10);
+const NO_CONFIG: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+const EXECUTABLE: u32 = 0o755;
+const FIXTURE_PATH: &str = "web/src/workbench/fixtures/golden.json";
+const CLOSED_SOCKET: &str = "The workbench socket did not close";
+const REFUSED_SOCKET: &str = "The workbench socket was not refused";
+const LINK: &str = "linked.txt";
+const NESTED_FILE: &str = "new-directory/nested.txt";
+const BINARY: &[u8] = b"binary\0contents";
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Fixture {
+    root: TempDir,
+    server: TestServer,
+    token: String,
+    id: String,
+    removals: Arc<Removals>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = TempDir::new().unwrap();
+        git(root.path(), &["init", "-b", "main"]);
+        for (key, value) in [
+            ("user.name", "Workbench Test"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgSign", "false"),
+        ] {
+            git(root.path(), &["config", key, value]);
+        }
+        git(
+            root.path(),
+            &[
+                "config",
+                "core.hooksPath",
+                root.path().join(".git/hooks").to_str().unwrap(),
+            ],
+        );
+        fs::write(root.path().join(FILE), ORIGINAL).unwrap();
+        git(root.path(), &["add", FILE]);
+        git(root.path(), &["commit", "-m", "initial"]);
+        let (sender, receiver) = mpsc::channel();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, move |state| {
+            let projects = projects_of(state);
+            sender.send(projects.removals()).unwrap();
+            projects
+        });
+        let removals = receiver.recv().unwrap();
+        let token = server.device_token();
+        let reply = server.send(Method::POST, "/api/projects", |request| {
+            request
+                .bearer_auth(&token)
+                .json(&json!({"path": root.path()}))
+        });
+        assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+        let project: Value = serde_json::from_str(&reply.body).unwrap();
+        let id = project["worktrees"][0]["id"].as_str().unwrap().to_owned();
+        Self {
+            root,
+            server,
+            token,
+            id,
+            removals,
+        }
+    }
+
+    fn url(&self, suffix: &str) -> String {
+        format!("/api/worktrees/{}/{suffix}", self.id)
+    }
+
+    fn get(&self, suffix: &str) -> Reply {
+        self.server.send(Method::GET, &self.url(suffix), |request| {
+            request.bearer_auth(&self.token)
+        })
+    }
+
+    fn post(&self, suffix: &str, body: Value) -> Reply {
+        self.server
+            .send(Method::POST, &self.url(suffix), |request| {
+                request.bearer_auth(&self.token).json(&body)
+            })
+    }
+
+    fn json(&self, suffix: &str) -> Value {
+        let reply = self.get(suffix);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn ticket(&self, stream: &str) -> String {
+        let reply = self.post(&format!("{stream}/ticket"), json!({}));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str::<Value>(&reply.body).unwrap()["ticket"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", NO_CONFIG)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{GIT_FAILED}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test_case("tree"; "tree")]
+#[test_case("read?path=hello.txt"; "read")]
+#[test_case("quick-open?q=hello"; "quick_open")]
+#[test_case("git/status"; "status")]
+#[test_case("git/log"; "log")]
+#[test_case("git/diff?path=hello.txt"; "diff")]
+#[test_case("git/branches"; "branches")]
+fn endpoints_require_a_credential(suffix: &str) {
+    let fixture = Fixture::new();
+    let reply = fixture
+        .server
+        .send(Method::GET, &fixture.url(suffix), |request| request);
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+#[test_case("../secret"; "parent")]
+#[test_case("/etc/passwd"; "absolute")]
+#[test_case(".git/config"; "git")]
+#[test_case("dir/../hello.txt"; "interior_parent")]
+#[test_case("C:\\Windows\\system.ini"; "windows_absolute")]
+fn files_refuse_unconfined_paths(path: &str) {
+    let fixture = Fixture::new();
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("path", path)
+        .finish();
+    let reply = fixture.get(&format!("read?{query}"));
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(
+        fixture.post("create", json!({"path": path})).status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(fixture.post("write", json!({"path": path, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())})).status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        fixture.post("delete", json!({"path": path})).status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fixture
+            .post("rename", json!({"from": FILE, "to": path}))
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    for action in ["stage", "unstage", "discard"] {
+        assert_eq!(
+            fixture
+                .post(&format!("git/{action}"), json!({"paths": [path]}))
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+}
+
+#[cfg(unix)]
+#[test_case(false; "file_link")]
+#[test_case(true; "directory_link")]
+fn symlink_escape_is_refused(directory: bool) {
+    let fixture = Fixture::new();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join(FILE), ORIGINAL).unwrap();
+    let target = if directory {
+        outside.path().to_owned()
+    } else {
+        outside.path().join(FILE)
+    };
+    symlink(target, fixture.root.path().join("link")).unwrap();
+    let path = if directory { "link/hello.txt" } else { "link" };
+    assert_eq!(
+        fixture.get(&format!("read?path={path}")).status,
+        StatusCode::FORBIDDEN
+    );
+    for action in ["stage", "discard"] {
+        assert_eq!(
+            fixture
+                .post(&format!("git/{action}"), json!({"paths": [path]}))
+                .status,
+            if directory {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::NO_CONTENT
+            }
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(outside.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+    let tree = fixture.json("tree");
+    assert!(
+        tree["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "link"
+                && entry["symlink"] == true
+                && entry["kind"] == "unknown")
+    );
+}
+
+#[cfg(unix)]
+#[test_case(false; "file_link")]
+#[test_case(true; "directory_link")]
+fn in_root_links_read_and_write_targets_but_delete_only_the_link(directory: bool) {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.root.path().join("src")).unwrap();
+    fs::write(fixture.root.path().join("src/file.txt"), ORIGINAL).unwrap();
+    let target = if directory { "src" } else { "src/file.txt" };
+    symlink(target, fixture.root.path().join("link")).unwrap();
+    let path = if directory { "link/file.txt" } else { "link" };
+    assert_eq!(fixture.get(&format!("read?path={path}")).body, ORIGINAL);
+    assert_eq!(fixture.post("write", json!({"path": path, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())})).status, StatusCode::OK);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("src/file.txt")).unwrap(),
+        CHANGED
+    );
+    let tree = fixture.json("tree");
+    let entry = tree["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "link")
+        .unwrap();
+    assert_eq!(entry["symlink"], true);
+    assert_eq!(entry["kind"], if directory { "directory" } else { "file" });
+    assert_eq!(
+        fixture
+            .post("rename", json!({"from": "link", "to": "renamed-link"}))
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(
+        fs::symlink_metadata(fixture.root.path().join("renamed-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fixture
+            .post("delete", json!({"path": "renamed-link"}))
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!fixture.root.path().join("renamed-link").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("src/file.txt")).unwrap(),
+        CHANGED
+    );
+}
+
+#[cfg(unix)]
+#[test_case("missing.txt", StatusCode::NOT_FOUND; "dangling")]
+#[test_case(".git/config", StatusCode::FORBIDDEN; "git_alias")]
+fn unreadable_links_can_be_removed_without_reading_the_target(target: &str, expected: StatusCode) {
+    let fixture = Fixture::new();
+    symlink(target, fixture.root.path().join("link")).unwrap();
+    assert_eq!(fixture.get("read?path=link").status, expected);
+    assert_eq!(
+        fixture.post("delete", json!({"path": "link"})).status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(fixture.root.path().join(".git/config").is_file());
+}
+
+#[test_case((); "file_lifecycle")]
+fn files_support_hashes_ranges_and_conditional_saves(_: ()) {
+    let fixture = Fixture::new();
+    let read = fixture.get("read?path=hello.txt");
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.body, ORIGINAL);
+    assert_eq!(read.headers["x-caudra-binary"], "false");
+    let etag = read.headers["etag"].clone();
+    let cached = fixture.server.send(
+        Method::GET,
+        &fixture.url("read?path=hello.txt"),
+        |request| {
+            request
+                .bearer_auth(&fixture.token)
+                .header("if-none-match", etag)
+        },
+    );
+    assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
+    let range = fixture.server.send(
+        Method::GET,
+        &fixture.url("read?path=hello.txt"),
+        |request| {
+            request
+                .bearer_auth(&fixture.token)
+                .header("range", "bytes=0-4")
+        },
+    );
+    assert_eq!(range.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(range.body, "hello");
+    let stale = fixture.post(
+        "write",
+        json!({"path": FILE, "contents": CHANGED, "expected_hash": "stale"}),
+    );
+    assert_eq!(stale.status, StatusCode::PRECONDITION_FAILED);
+    let saved = fixture.post(
+        "write",
+        json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}),
+    );
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(fixture.get("read?path=hello.txt").body, CHANGED);
+    assert_eq!(
+        fixture
+            .post("create", json!({"path": "src", "directory": true}))
+            .status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        fixture.post("create", json!({"path": "src/new.rs"})).status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        fixture.json("tree?path=src")["entries"][0]["path"],
+        "src/new.rs"
+    );
+    assert_eq!(
+        fixture
+            .post(
+                "rename",
+                json!({"from": "src/new.rs", "to": "src/moved.rs"})
+            )
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(fixture.json("quick-open?q=moved")[0], "src/moved.rs");
+    assert_eq!(
+        fixture.post("delete", json!({"path": "src"})).status,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture
+            .post("delete", json!({"path": "src/moved.rs"}))
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        fixture.post("delete", json!({"path": "src"})).status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[test_case((); "binary_ignore_caps")]
+fn binary_ignore_and_size_limits(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join("binary.bin"), [0, 1, 2]).unwrap();
+    let read = fixture.get("read?path=binary.bin");
+    assert_eq!(read.status, StatusCode::OK);
+    assert_eq!(read.headers["x-caudra-binary"], "true");
+    assert_eq!(read.headers["content-type"], "application/octet-stream");
+    fs::write(fixture.root.path().join(".gitignore"), "hidden.txt\n").unwrap();
+    fs::write(fixture.root.path().join("hidden.txt"), ORIGINAL).unwrap();
+    assert_eq!(
+        fixture.get("read?path=hidden.txt").status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fixture
+            .get("read?path=hidden.txt&include_ignored=true")
+            .body,
+        ORIGINAL
+    );
+    assert!(
+        !fixture.json("tree")["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "hidden.txt")
+    );
+    assert!(
+        fixture.json("tree?include_ignored=true")["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "hidden.txt")
+    );
+    let file = fs::File::create(fixture.root.path().join("large")).unwrap();
+    file.set_len(caudra_files::fs::confined::MAX_FILE_BYTES + 1)
+        .unwrap();
+    assert_eq!(
+        fixture.get("read?path=large").status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test_case((); "git_lifecycle")]
+fn git_status_mutations_diff_log_and_branches(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    fs::write(fixture.root.path().join("new.txt"), ORIGINAL).unwrap();
+    let status = fixture.json("git/status");
+    assert_eq!(status["unstaged"][0]["status"], "M");
+    assert_eq!(status["untracked"][0]["status"], "U");
+    assert_eq!(
+        fixture.post("git/stage", json!({"paths": [FILE]})).status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(fixture.json("git/status")["staged"][0]["path"], FILE);
+    let diff = fixture.json("git/diff?path=hello.txt&target=staged&unified=true");
+    assert_eq!(diff["old"], ORIGINAL);
+    assert_eq!(diff["new"], CHANGED);
+    assert!(
+        diff["unified"]
+            .as_str()
+            .unwrap()
+            .contains("+ edited workbench")
+    );
+    assert_eq!(
+        fixture.post("git/unstage", json!({"paths": [FILE]})).status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(fixture.json("git/diff?path=hello.txt")["new"], CHANGED);
+    assert_eq!(
+        fixture
+            .post("git/discard", json!({"paths": [FILE, "new.txt"]}))
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+    assert!(!fixture.root.path().join("new.txt").exists());
+    assert_eq!(fixture.json("git/branches")["branches"], json!(["main"]));
+    assert_eq!(
+        fixture.json("git/log?limit=1")["commits"][0]["summary"],
+        "initial"
+    );
+    assert_eq!(
+        fixture.json("git/diff?path=hello.txt&target=commit&revision=HEAD")["new"],
+        ORIGINAL
+    );
+    assert_eq!(
+        fixture.json("git/diff?path=hello.txt&target=branch&base=HEAD")["old"],
+        ORIGINAL
+    );
+}
+
+#[cfg(unix)]
+#[test_case(false; "regular_file")]
+#[test_case(true; "executable_file")]
+fn discard_restores_binary_contents_and_file_modes(executable: bool) {
+    let fixture = Fixture::new();
+    let path = fixture.root.path().join(NESTED_FILE);
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    fs::write(&path, BINARY).unwrap();
+    if executable {
+        fs::set_permissions(&path, fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+    }
+    assert_eq!(
+        fixture
+            .post("git/stage", json!({"paths": [NESTED_FILE]}))
+            .status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        fixture.json(&format!("git/diff?path={NESTED_FILE}&target=staged"))["binary"],
+        true
+    );
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(path.parent().unwrap()).unwrap();
+    let reply = fixture.post("git/discard", json!({"paths": [NESTED_FILE]}));
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert_eq!(fs::read(&path).unwrap(), BINARY);
+    assert_eq!(
+        fs::metadata(path).unwrap().permissions().mode() & 0o111 != 0,
+        executable
+    );
+    assert_eq!(fixture.json("git/status")["unstaged"], json!([]));
+}
+
+#[cfg(unix)]
+#[test_case(FILE; "internal_target")]
+#[test_case("missing"; "dangling_target")]
+#[test_case("../outside"; "escaping_target")]
+fn git_stages_and_discards_the_link_not_its_target(target: &str) {
+    let fixture = Fixture::new();
+    let link = fixture.root.path().join(LINK);
+    symlink(target, &link).unwrap();
+    let reply = fixture.post("git/stage", json!({"paths": [LINK]}));
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert_eq!(
+        fixture.json(&format!("git/diff?path={LINK}&target=staged"))["new"],
+        target
+    );
+    fs::remove_file(&link).unwrap();
+    fs::write(&link, CHANGED).unwrap();
+    let reply = fixture.post("git/discard", json!({"paths": [LINK]}));
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
+    assert_eq!(fs::read_link(link).unwrap(), Path::new(target));
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(fixture.json("git/status")["unstaged"], json!([]));
+}
+
+#[cfg(unix)]
+#[test_case(false; "hook_succeeds")]
+#[test_case(true; "hook_fails")]
+fn commit_runs_hooks_and_returns_their_errors(fail: bool) {
+    let fixture = Fixture::new();
+    let hook = fixture.root.path().join(".git/hooks/pre-commit");
+    fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nprintf ran > hook-ran\nprintf '%s' '{HOOK_MESSAGE}' >&2\nexit {}\n",
+            i32::from(fail)
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(hook, fs::Permissions::from_mode(EXECUTABLE)).unwrap();
+    fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+    fixture.post("git/stage", json!({"paths": [FILE]}));
+    let commit = fixture.post("git/commit", json!({"message": "web edit"}));
+    assert_eq!(
+        commit.status,
+        if fail {
+            StatusCode::UNPROCESSABLE_ENTITY
+        } else {
+            StatusCode::OK
+        },
+        "{}",
+        commit.body
+    );
+    assert!(fixture.root.path().join("hook-ran").is_file());
+    if fail {
+        assert!(commit.body.contains(HOOK_MESSAGE));
+    } else {
+        assert_eq!(fixture.json("git/log?limit=1")["next_offset"], 1);
+        assert_eq!(
+            fixture.json("git/log?offset=1&limit=1")["commits"][0]["summary"],
+            "initial"
+        );
+    }
+}
+
+#[test_case((); "local_remote")]
+fn push_and_pull_use_git(_: ()) {
+    let fixture = Fixture::new();
+    let remote = TempDir::new().unwrap();
+    git(remote.path(), &["init", "--bare", "-b", "main"]);
+    git(
+        fixture.root.path(),
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(
+        fixture.root.path(),
+        &["config", "branch.main.remote", "origin"],
+    );
+    git(
+        fixture.root.path(),
+        &["config", "branch.main.merge", "refs/heads/main"],
+    );
+    for action in ["push", "pull"] {
+        let reply = fixture.post(&format!("git/{action}"), json!({}));
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+}
+
+#[test_case("tree"; "read")]
+#[test_case("git/status"; "git")]
+fn active_removals_refuse_new_requests(endpoint: &str) {
+    let fixture = Fixture::new();
+    let _claim = fixture.removals.claim(fixture.root.path()).unwrap();
+    assert_eq!(fixture.get(endpoint).status, StatusCode::CONFLICT);
+    assert_eq!(fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())})).status, StatusCode::CONFLICT);
+    assert_eq!(
+        fixture.post("watch/ticket", json!({})).status,
+        StatusCode::CONFLICT
+    );
+}
+
+#[test_case((); "shared_reads_exclusive_writes")]
+fn requests_share_reads_but_exclude_writes_and_removals(_: ()) {
+    let fixture = Fixture::new();
+    let first = fixture
+        .removals
+        .use_worktree(fixture.root.path(), Access::Read)
+        .unwrap();
+    let second = fixture
+        .removals
+        .use_worktree(fixture.root.path(), Access::Read)
+        .unwrap();
+    for endpoint in [
+        "tree",
+        "git/status",
+        "read?path=hello.txt",
+        "quick-open?q=hello",
+    ] {
+        assert_eq!(fixture.get(endpoint).status, StatusCode::OK);
+    }
+    assert_eq!(
+        fixture
+            .post("create", json!({"path": "blocked.txt"}))
+            .status,
+        StatusCode::CONFLICT
+    );
+    assert!(!fixture.removals.is_removing(fixture.root.path()));
+    assert!(fixture.removals.claim(fixture.root.path()).is_none());
+    drop(first);
+    assert!(fixture.removals.claim(fixture.root.path()).is_none());
+    drop(second);
+    let writer = fixture
+        .removals
+        .use_worktree(fixture.root.path(), Access::Write)
+        .unwrap();
+    assert_eq!(fixture.get("tree").status, StatusCode::CONFLICT);
+    assert!(fixture.removals.claim(fixture.root.path()).is_none());
+    drop(writer);
+    assert!(fixture.removals.claim(fixture.root.path()).is_some());
+}
+
+fn socket_request(fixture: &Fixture, stream: &str, ticket: &str) -> Request<()> {
+    let url = format!(
+        "{}{}",
+        fixture
+            .server
+            .origin()
+            .replacen("http:", "ws:", 1)
+            .trim_end_matches('/'),
+        fixture.url(&format!("{stream}/connect"))
+    );
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", fixture.server.origin().parse().unwrap());
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        format!("{PROTOCOL}, caudra.ticket.{ticket}")
+            .parse()
+            .unwrap(),
+    );
+    request
+}
+
+async fn socket(fixture: &Fixture, stream: &str, ticket: &str) -> Socket {
+    connect_async(socket_request(fixture, stream, ticket))
+        .await
+        .unwrap()
+        .0
+}
+
+#[test_case("search", "watch"; "search_ticket_cannot_watch")]
+#[test_case("watch", "search"; "watch_ticket_cannot_search")]
+fn tickets_are_scoped_and_one_use(minted: &str, other: &str) {
+    let fixture = Fixture::new();
+    let ticket = fixture.ticket(minted);
+    let second = fixture.ticket(minted);
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let Err(SocketError::Http(response)) =
+            connect_async(socket_request(&fixture, other, &ticket)).await
+        else {
+            panic!("{REFUSED_SOCKET}")
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let ticket = second;
+        let mut connection = socket(&fixture, minted, &ticket).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        let Err(SocketError::Http(response)) =
+            connect_async(socket_request(&fixture, minted, &ticket)).await
+        else {
+            panic!("{REFUSED_SOCKET}")
+        };
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        connection.close(None).await.unwrap();
+    });
+}
+
+#[test_case("search", false; "search_revocation")]
+#[test_case("watch", false; "watch_revocation")]
+#[test_case("search", true; "search_shutdown")]
+#[test_case("watch", true; "watch_shutdown")]
+fn sockets_close_on_revocation_and_shutdown(stream: &str, shutdown: bool) {
+    let fixture = Fixture::new();
+    let ticket = fixture.ticket(stream);
+    let device = fixture.server.device_id(&fixture.token);
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    let mut connection = runtime.block_on(async {
+        let mut connection = socket(&fixture, stream, &ticket).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        connection
+    });
+    if shutdown {
+        fixture.server.server.stop().unwrap();
+    } else {
+        fixture.server.sign_out(&device);
+    }
+    runtime.block_on(async {
+        timeout(SOCKET_DEADLINE, async {
+            while let Some(Ok(message)) = connection.next().await {
+                if let Message::Close(_) = message {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect(CLOSED_SOCKET);
+    });
+}
+
+#[test_case((); "cancel_and_reuse")]
+fn search_acknowledges_cancellation_and_accepts_another_query(_: ()) {
+    let fixture = Fixture::new();
+    let ticket = fixture.ticket("search");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut connection = socket(&fixture, "search", &ticket).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        for input in [json!({"op": "search", "id": 1, "query": "workbench"}), json!({"op": "cancel", "id": 1})] {
+            connection.send(Message::Text(input.to_string().into())).await.unwrap();
+        }
+        loop {
+            let event = frame(&mut connection).await;
+            if event["type"] == "done" && event["cancelled"] == true { break; }
+        }
+        connection.send(Message::Text(json!({"op": "search", "id": 2, "query": "^hello", "regex": true, "case_sensitive": true}).to_string().into())).await.unwrap();
+        let hit = frame(&mut connection).await;
+        assert_eq!(hit["id"], 2);
+        assert_eq!(hit["path"], FILE);
+        assert_eq!(frame(&mut connection).await["type"], "done");
+        connection.close(None).await.unwrap();
+    });
+}
+
+async fn frame(socket: &mut Socket) -> Value {
+    timeout(SOCKET_DEADLINE, async {
+        loop {
+            match socket.next().await.unwrap().unwrap() {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Ping(bytes) => socket.send(Message::Pong(bytes)).await.unwrap(),
+                _ => (),
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[test_case((); "search_stream")]
+fn search_streams_hits_and_completes(_: ()) {
+    let fixture = Fixture::new();
+    let ticket = fixture.ticket("search");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut socket = socket(&fixture, "search", &ticket).await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        socket
+            .send(Message::Text(
+                json!({"op": "search", "id": 1, "query": "workbench", "include": "*.txt"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let hit = frame(&mut socket).await;
+        assert_eq!(hit["type"], "hit");
+        assert_eq!(hit["path"], FILE);
+        assert_eq!(hit["line"], 1);
+        assert_eq!(frame(&mut socket).await["type"], "done");
+        socket
+            .send(Message::Text(
+                json!({"op": "search", "id": 2, "query": "workbench", "exclude": "*.txt"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(frame(&mut socket).await["type"], "done");
+        socket.close(None).await.unwrap();
+    });
+}
+
+#[test_case((); "watch_stream")]
+fn watch_delivers_a_file_write_after_ready(_: ()) {
+    let fixture = Fixture::new();
+    let ticket = fixture.ticket("watch");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut socket = socket(&fixture, "watch", &ticket).await;
+        assert_eq!(frame(&mut socket).await["type"], "ready");
+        fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+        loop {
+            let event = frame(&mut socket).await;
+            if event["paths"]
+                .as_array()
+                .is_some_and(|paths| paths.contains(&json!(FILE)))
+            {
+                assert_eq!(event["type"], "changes");
+                break;
+            }
+        }
+        socket.close(None).await.unwrap();
+    });
+}
+
+#[test_case((); "new_directory_and_removal")]
+fn watch_reconnects_rescans_new_directories_and_closes_for_removal(_: ()) {
+    let fixture = Fixture::new();
+    let first = fixture.ticket("watch");
+    let second = fixture.ticket("watch");
+    let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let mut connection = socket(&fixture, "watch", &first).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        connection.close(None).await.unwrap();
+        let mut connection = socket(&fixture, "watch", &second).await;
+        assert_eq!(frame(&mut connection).await["type"], "ready");
+        let nested = fixture.root.path().join(NESTED_FILE);
+        fs::create_dir(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, ORIGINAL).unwrap();
+        let mut resync = false;
+        loop {
+            let event = frame(&mut connection).await;
+            resync |= event["resync"] == true;
+            if event["type"] == "ready" {
+                break;
+            }
+        }
+        assert!(resync);
+        fs::write(nested, CHANGED).unwrap();
+        loop {
+            let event = frame(&mut connection).await;
+            if event["paths"]
+                .as_array()
+                .is_some_and(|paths| paths.contains(&json!(NESTED_FILE)))
+            {
+                break;
+            }
+        }
+        let _removal = fixture.removals.claim(fixture.root.path()).unwrap();
+        timeout(SOCKET_DEADLINE, async {
+            while let Some(Ok(message)) = connection.next().await {
+                if let Message::Close(_) = message {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect(CLOSED_SOCKET);
+    });
+}
+
+#[test_case((); "golden_contract")]
+fn write_and_check_web_contract_fixture(_: ()) {
+    let value = json!({
+        "tree": TreeReply { entries: vec![TreeEntry { path: FILE.to_owned(), kind: EntryKind::File, symlink: false, bytes: ORIGINAL.len() as u64 }], truncated: false },
+        "hash": HashReply { hash: hash(ORIGINAL.as_bytes()) },
+        "quick": vec![FILE.to_owned()],
+        "status": StatusReply { branch: Some("main".to_owned()), staged: vec![StatusEntry { path: FILE.to_owned(), status: "M".to_owned() }], unstaged: vec![], untracked: vec![], truncated: false },
+        "log": LogReply { commits: vec![Commit { id: "a".repeat(40), summary: "initial".to_owned(), body: None, author: "Test".to_owned(), email: "test@example.invalid".to_owned(), committed: 1, parents: vec![] }], next_offset: None },
+        "diff": DiffReply { path: FILE.to_owned(), old: ORIGINAL.to_owned(), new: CHANGED.to_owned(), binary: false, unified: None },
+        "command": CommandReply { stdout: "committed".to_owned(), stderr: String::new(), truncated: false },
+        "branches": BranchesReply { current: Some("main".to_owned()), branches: vec!["main".to_owned()] },
+        "error": ErrorReply { error: HOOK_MESSAGE.to_owned() },
+        "events": [
+            Output::Ready,
+            Output::Hit { id: 1, path: FILE.to_owned(), line: 1, text: ORIGINAL.to_owned(), start: 6, end: 15 },
+            Output::Done { id: 1, truncated: false, cancelled: false },
+            Output::Changes { sequence: 1, paths: vec![FILE.to_owned()], structural: false, git: true, resync: false },
+            Output::Error { error: HOOK_MESSAGE.to_owned() },
+        ]
+    });
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_PATH);
+    if std::env::var_os("UPDATE_WORKBENCH_FIXTURES").is_some() {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &rendered).unwrap();
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), rendered);
+}

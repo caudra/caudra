@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::mem;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,7 @@ const REGISTER_THREAD_NAME: &str = "workbench-watch";
 const REFS_DIR: &str = "refs";
 const OBJECTS_DIR: &str = "objects";
 const LOGS_DIR: &str = "logs";
+const MAX_PENDING_EVENTS: usize = 4096;
 
 #[derive(Default)]
 struct GitMetadata {
@@ -178,6 +181,7 @@ impl Settle {
 /// thread holding kernel handles for a tree nobody is looking at.
 pub struct Watch {
     events: Receiver<Watched<Event>>,
+    overflow: Arc<AtomicBool>,
     settle: Settle,
     /// Held only to keep the watch alive; every event arrives on the channel.
     /// Empty until registration hands it over.
@@ -188,8 +192,19 @@ pub struct Watch {
 
 impl Watch {
     pub fn start(root: &Path) -> Option<Self> {
-        let (sender, events) = flume::unbounded();
-        let mut watcher = notify::recommended_watcher(sender).ok()?;
+        Self::start_with_ignored(root, false)
+    }
+
+    pub fn start_with_ignored(root: &Path, include_ignored: bool) -> Option<Self> {
+        let (sender, events) = flume::bounded(MAX_PENDING_EVENTS);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let overrun = Arc::clone(&overflow);
+        let mut watcher = notify::recommended_watcher(move |event: Watched<Event>| {
+            if event.is_err() || sender.try_send(event).is_err() {
+                overrun.store(true, Ordering::Release);
+            }
+        })
+        .ok()?;
         let (done, registered) = flume::bounded(1);
         let root = root.to_path_buf();
         thread::Builder::new()
@@ -202,7 +217,7 @@ impl Watch {
                 let shallow = watcher.watch(&root, RecursiveMode::NonRecursive).is_ok();
                 let git = GitMetadata::discover(&root);
                 let metadata_watched = git.register(&mut watcher);
-                let sources = source_watches(subtrees(&root), &git);
+                let sources = source_watches(subtrees_with_ignored(&root, include_ignored), &git);
                 let watched = sources
                     .iter()
                     .filter(|(dir, mode)| watcher.watch(dir, *mode).is_ok())
@@ -223,6 +238,7 @@ impl Watch {
             .ok()?;
         Some(Self {
             events,
+            overflow,
             settle: Settle::default(),
             watcher: None,
             git: GitMetadata::default(),
@@ -260,7 +276,12 @@ impl Watch {
             }
         });
         self.settle.absorb(fold(events, Some(&self.git)), now);
-        self.settle.take(now)
+        let mut changes = self.settle.take(now);
+        if self.overflow.swap(false, Ordering::AcqRel) {
+            changes.structural = true;
+            changes.git = true;
+        }
+        changes
     }
 }
 
@@ -375,9 +396,17 @@ fn place(watcher: &mut RecommendedWatcher, dir: &Path) -> Placement {
 /// reports every loose object git writes. `WalkBuilder`'s defaults already
 /// apply the ignore rules, the global excludes and the parents above the root.
 fn subtrees(root: &Path) -> Vec<PathBuf> {
+    subtrees_with_ignored(root, false)
+}
+
+fn subtrees_with_ignored(root: &Path, include_ignored: bool) -> Vec<PathBuf> {
     WalkBuilder::new(root)
         .max_depth(Some(1))
         .hidden(false)
+        .ignore(!include_ignored)
+        .git_ignore(!include_ignored)
+        .git_global(!include_ignored)
+        .git_exclude(!include_ignored)
         .filter_entry(|entry| entry.file_name() != GIT_DIR)
         .build()
         .filter_map(Result::ok)
@@ -751,6 +780,7 @@ mod tests {
         let (done, registered) = flume::bounded(1);
         let mut watch = Watch {
             events,
+            overflow: Default::default(),
             settle: Settle::default(),
             watcher: None,
             git: GitMetadata::default(),

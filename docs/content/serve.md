@@ -208,6 +208,18 @@ While a removal runs, the server opens no session and starts no terminal in the 
 
 The main checkout cannot be removed.
 
+### Workbench API (experimental)
+
+Authenticated clients can browse and edit a checkout through `/api/worktrees/<id>/`. The main checkout uses its listed worktree ID too. This API does not add Files or Changes panels to the web UI yet.
+
+`GET tree?path=` lists one directory, `GET read?path=` returns file bytes, and `GET quick-open?q=` ranks file paths. Reads support ETags and one byte range, with an 8 MiB file limit. The `x-caudra-content-hash` header supplies the SHA-256 hash for a later save. `POST write` takes `path`, UTF-8 `contents`, and `expected_hash`. A stale hash returns `412` without changing the file. Binary files cannot be edited as text. `POST create`, `rename`, and `delete` create entries, move them without replacing an existing entry, and remove files or empty directories.
+
+Paths stay inside the checkout. Absolute paths, `..`, and `.git` entries are refused. The tree marks symlinks and reports their target kind. Reads and writes follow links only to targets inside the checkout, while rename and delete affect the link itself. Dangling links and escaping targets cannot be read or written. Reads and listings respect ignore files unless `include_ignored=true`. Reads can run together, but a conflicting mutation or removal returns `409`. Mutations affect the files on the server directly, without an agent permission prompt.
+
+Under `git/`, `GET status`, `log`, `diff`, and `branches` return repository state. Status separates staged, unstaged, and untracked paths. Log pages take `offset` and `limit`, up to 100 commits. Diffs take a `path` and a `target` of `working`, `staged`, `commit`, or `branch`. A commit needs `revision`, and a branch comparison needs `base`. `POST stage`, `unstage`, and `discard` take a `paths` array. `POST commit` takes a `message` and runs git with its hooks and signing settings. Hook failures return `422` with the command output. `POST push` uses the configured upstream, and `POST pull` allows only fast-forward updates.
+
+Search and file changes use ticketed WebSockets. `POST search/ticket` or `POST watch/ticket` returns a one-use ticket for that worktree and stream. The matching `GET search/connect` or `GET watch/connect` takes the `caudra.workbench` and `caudra.ticket.<ticket>` subprotocols. Watch clients wait for `ready` before reading their initial state, then reload affected paths after each `changes` batch. Reconnects and batches with `resync=true` require a fresh read. Search requests carry `op: "search"`, a numeric `id`, and `query`, with optional `regex`, `case_sensitive`, `whole_word`, `include`, `exclude`, and `include_ignored` fields. Include and exclude filters are comma-separated globs. `op: "cancel"` cancels the matching `id`. Results end with `done`, which reports cancellation or truncation.
+
 ## Session status
 
 Every session that is open, in the server or in a TUI, shows a status line in the sidebar:

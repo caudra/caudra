@@ -15,7 +15,9 @@ use gix::index::entry::{Flags, Mode, Stage, Stat};
 use gix::object::tree::diff::{Action, Change as TreeChange};
 use gix::status::index_worktree::Item as WorktreeItem;
 use gix::status::tree_index::TrackRenames;
+use serde::Serialize;
 
+use crate::fs::confined::MAX_FILE_BYTES;
 use crate::fs::tree::GitMark;
 
 const LOG_LIMIT: usize = 200;
@@ -35,6 +37,8 @@ pub enum ScmError {
     Write(String),
     #[error("{0} is not tracked and has nothing to restore")]
     Untracked(String),
+    #[error("Git file exceeds the 8 MiB limit")]
+    TooLarge,
 }
 
 /// One path the repository has something to say about. A path modified both in
@@ -48,14 +52,10 @@ pub struct Change {
     pub mark: GitMark,
 }
 
-/// One commit of the walk. `parents` carries the same shortened hexadecimal as
-/// `id` so the graph can join a commit to its parents by looking no further
-/// than the window it is drawing.
-///
 /// The message is kept whole. A workspace session only ever learns a body from
 /// the log page it already asked for, so a body dropped here is one no later
 /// read can recover.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Commit {
     pub id: String,
     pub summary: String,
@@ -77,6 +77,17 @@ pub struct CommitFiles {
     pub files: Vec<CommitPath>,
     /// Set when [`COMMIT_DIFF_FILES`] cut the walk short.
     pub truncated: bool,
+}
+
+pub enum IndexKind {
+    File,
+    Executable,
+    Symlink,
+}
+
+pub struct IndexedFile {
+    pub bytes: Vec<u8>,
+    pub kind: IndexKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,6 +178,17 @@ impl Repo {
     }
 
     pub fn log(&self) -> Result<Vec<Commit>, ScmError> {
+        let mut commits = self.log_page(0, LOG_LIMIT)?;
+        for commit in &mut commits {
+            commit.id.truncate(ID_LENGTH);
+            for parent in &mut commit.parents {
+                parent.truncate(ID_LENGTH);
+            }
+        }
+        Ok(commits)
+    }
+
+    pub fn log_page(&self, offset: usize, limit: usize) -> Result<Vec<Commit>, ScmError> {
         let repo = self.open()?;
         let Ok(head) = repo.head_id() else {
             return Ok(Vec::new());
@@ -177,7 +199,7 @@ impl Repo {
             .map_err(|error| ScmError::Read(error.to_string()))?;
 
         let mut log = Vec::new();
-        for info in walk.take(LOG_LIMIT) {
+        for info in walk.skip(offset).take(limit.min(LOG_LIMIT)) {
             let info = info.map_err(|error| ScmError::Read(error.to_string()))?;
             let commit = repo
                 .find_commit(info.id)
@@ -187,7 +209,7 @@ impl Repo {
                 .map_err(|error| ScmError::Read(error.to_string()))?;
             let author = commit.author().ok();
             log.push(Commit {
-                id: short(info.id),
+                id: info.id.to_string(),
                 summary: message.summary().to_str_lossy().into_owned(),
                 // The raw remainder rather than `body()`, which parses trailers
                 // off the end: a `Signed-off-by` is part of what a reader came
@@ -200,7 +222,7 @@ impl Repo {
                     .map(|author| author.email.to_str_lossy().into_owned())
                     .unwrap_or_default(),
                 committed: author.map(|author| author.seconds()).unwrap_or_default(),
-                parents: commit.parent_ids().map(|id| short(id.detach())).collect(),
+                parents: commit.parent_ids().map(|id| id.to_string()).collect(),
             });
         }
         Ok(log)
@@ -305,13 +327,8 @@ impl Repo {
     pub fn stage(&self, relative: &str) -> Result<(), ScmError> {
         let repo = self.open()?;
         let path = self.workdir.join(relative);
-        let mut index = self.open_index(&repo)?;
-
-        match fs::symlink_metadata(&path) {
-            Err(_) => {
-                let name: &BStr = relative.into();
-                index.remove_entries(|_, entry, _| entry == name);
-            }
+        let file = match fs::symlink_metadata(&path) {
+            Err(_) => None,
             Ok(metadata) => {
                 let id = repo
                     .write_blob_stream(
@@ -324,7 +341,45 @@ impl Repo {
                     .ok()
                     .and_then(|meta| Stat::from_fs(&meta).ok())
                     .unwrap_or_default();
-                let mode = file_mode(&metadata);
+                Some((id, file_mode(&metadata), stat))
+            }
+        };
+        self.update_index(&repo, relative, file)
+    }
+
+    pub fn stage_bytes(&self, relative: &str, file: Option<IndexedFile>) -> Result<(), ScmError> {
+        let repo = self.open()?;
+        let file = file
+            .map(|file| {
+                let id = repo
+                    .write_blob(file.bytes)
+                    .map_err(|error| ScmError::Write(error.to_string()))?
+                    .detach();
+                let mode = match file.kind {
+                    IndexKind::File => Mode::FILE,
+                    IndexKind::Executable => Mode::FILE_EXECUTABLE,
+                    IndexKind::Symlink => Mode::SYMLINK,
+                };
+                Ok((id, mode, Stat::default()))
+            })
+            .transpose()?;
+        self.update_index(&repo, relative, file)
+    }
+
+    fn update_index(
+        &self,
+        repo: &Repository,
+        relative: &str,
+        file: Option<(ObjectId, Mode, Stat)>,
+    ) -> Result<(), ScmError> {
+        let mut index = self.open_index(repo)?;
+
+        match file {
+            None => {
+                let name: &BStr = relative.into();
+                index.remove_entries(|_, entry, _| entry == name);
+            }
+            Some((id, mode, stat)) => {
                 match index.entry_mut_by_path_and_stage(relative.into(), Stage::Unconflicted) {
                     Some(entry) => {
                         entry.id = id;
@@ -345,6 +400,75 @@ impl Repo {
             }
         }
         write_index(&mut index)
+    }
+
+    pub fn indexed_file(&self, relative: &str) -> Result<Option<IndexedFile>, ScmError> {
+        let repo = self.open()?;
+        let index = self.open_index(&repo)?;
+        index
+            .entry_by_path_and_stage(relative.into(), Stage::Unconflicted)
+            .map(|entry| {
+                let kind = match entry.mode {
+                    Mode::SYMLINK => IndexKind::Symlink,
+                    Mode::FILE_EXECUTABLE => IndexKind::Executable,
+                    _ => IndexKind::File,
+                };
+                Ok(IndexedFile {
+                    bytes: bounded_blob(&repo, Some(entry.id))?,
+                    kind,
+                })
+            })
+            .transpose()
+    }
+
+    pub fn head_bytes(&self, relative: &str) -> Result<Vec<u8>, ScmError> {
+        let repo = self.open()?;
+        bounded_blob(&repo, self.head_entry(&repo, relative)?.map(|(id, _)| id))
+    }
+
+    pub fn commit_bytes(
+        &self,
+        commit: &str,
+        relative: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
+        let repo = self.open()?;
+        let (mut new, mut old) = self.sides_of(&repo, commit)?;
+        let before = entry_id(&mut old, relative)?;
+        Ok((
+            bounded_blob(&repo, before)?,
+            bounded_blob(&repo, entry_id(&mut new, relative)?)?,
+        ))
+    }
+
+    pub fn branch_sides(
+        &self,
+        base: &str,
+        branch: &str,
+        relative: &str,
+    ) -> Result<(Vec<u8>, Vec<u8>), ScmError> {
+        let repo = self.open()?;
+        let (mut old, _) = self.sides_of(&repo, base)?;
+        let (mut new, _) = self.sides_of(&repo, branch)?;
+        Ok((
+            bounded_blob(&repo, entry_id(&mut old, relative)?)?,
+            bounded_blob(&repo, entry_id(&mut new, relative)?)?,
+        ))
+    }
+
+    pub fn branches(&self) -> Result<Vec<String>, ScmError> {
+        let repo = self.open()?;
+        let references = repo
+            .references()
+            .map_err(|error| ScmError::Read(error.to_string()))?;
+        references
+            .local_branches()
+            .map_err(|error| ScmError::Read(error.to_string()))?
+            .map(|reference| {
+                reference
+                    .map(|reference| reference.name().shorten().to_string())
+                    .map_err(|error| ScmError::Read(error.to_string()))
+            })
+            .collect()
     }
 
     pub fn unstage(&self, relative: &str) -> Result<(), ScmError> {
@@ -483,8 +607,22 @@ fn blob_text(repo: &Repository, id: Option<ObjectId>) -> Result<String, ScmError
     }
 }
 
-fn short(id: ObjectId) -> String {
-    id.to_hex_with_len(ID_LENGTH).to_string()
+fn bounded_blob(repo: &Repository, id: Option<ObjectId>) -> Result<Vec<u8>, ScmError> {
+    let Some(id) = id else {
+        return Ok(Vec::new());
+    };
+    if repo
+        .find_header(id)
+        .map_err(|error| ScmError::Read(error.to_string()))?
+        .size()
+        > MAX_FILE_BYTES
+    {
+        return Err(ScmError::TooLarge);
+    }
+    let blob = repo
+        .find_blob(id)
+        .map_err(|error| ScmError::Read(error.to_string()))?;
+    Ok(blob.data.to_vec())
 }
 
 fn text_of(repo: &Repository, id: gix::ObjectId) -> Result<String, ScmError> {
