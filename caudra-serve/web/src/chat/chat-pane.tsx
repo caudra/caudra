@@ -201,7 +201,7 @@ function PromptBox({ running, ready, locked }: PromptBoxProps) {
   }
   return (
     <form
-      className="flex items-end gap-2 border-t p-3"
+      className="sticky bottom-0 flex shrink-0 items-end gap-2 border-t bg-background p-3"
       onSubmit={(event) => {
         event.preventDefault()
         submit()
@@ -215,6 +215,8 @@ function PromptBox({ running, ready, locked }: PromptBoxProps) {
         placeholder={locked ?? (running ? STEER_PLACEHOLDER : PROMPT_PLACEHOLDER)}
         className="max-h-48 min-h-10 flex-1 resize-none"
         data-testid="prompt"
+        aria-label="Message"
+        enterKeyHint="send"
       />
       {running && locked === null && (
         <Button type="button" variant="destructive" onClick={stop} disabled={!ready} data-testid="stop">

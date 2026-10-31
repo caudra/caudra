@@ -1,4 +1,4 @@
-import { useEffect } from "react"
+import { useEffect, type ComponentProps } from "react"
 
 import {
   Sidebar,
@@ -54,12 +54,12 @@ function useListedSessions() {
   }, [online, refreshSessions, refreshProjects])
 }
 
-export function AppSidebar() {
+export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const version = useApp(serverVersion)
   const online = useApp((state) => state.connection === "online")
   useListedSessions()
   return (
-    <Sidebar>
+    <Sidebar {...props}>
       <SidebarHeader className="gap-2 px-3 py-3">
         <span className="px-1 text-sm font-semibold">Caudra</span>
         <SearchBox />

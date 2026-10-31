@@ -172,4 +172,8 @@ web:
 web-dev:
 	cd $(WEB_DIR) && $(BUN) install --frozen-lockfile && $(BUN) run dev
 
+.PHONY: web-e2e
+web-e2e:
+	cd $(WEB_DIR) && $(BUN) run build && $(BUN) e2e/run.ts
+
 ci: fmt-check lint pylint formats-lint distribution-tests workcell-check-native test workcell-doc-test gen-docs-check machete hakari

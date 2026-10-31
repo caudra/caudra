@@ -1,14 +1,15 @@
 import { PlusIcon, SquareTerminalIcon, XIcon } from "lucide-react"
-import { useEffect, type ReactNode } from "react"
+import { useEffect } from "react"
 
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { baseName } from "@/lib/paths"
-import { useApp, type AppState } from "@/store"
+import { useApp } from "@/store"
+import { newTerminalDirectory } from "@/lib/session-directory"
 import type { TerminalInfo } from "@/terminal/api"
 import { TerminalView } from "@/terminal/terminal-view"
 
-export const CHAT_TAB = "chat"
+const EMPTY_TAB = "empty"
 export const EXITED = "Exited"
 export const NO_DIRECTORY = "Pick a project or open a session first, so the terminal knows where to start."
 
@@ -16,20 +17,11 @@ export function terminalLabel({ cwd, command }: Pick<TerminalInfo, "cwd" | "comm
   return command ?? baseName(cwd)
 }
 
-/** Where a new terminal starts: the picked project or worktree, else where
- * the open session runs. */
-export function newTerminalDirectory(state: AppState): string | null {
-  const active = state.activeSessionId === null ? null : state.sessions[state.activeSessionId]
-  return state.group?.root ?? active?.cwd ?? null
-}
-
 function tabValue(id: number): string {
   return String(id)
 }
 
-/** The chat and the terminals beside it, one tab each. Every terminal stays
- * mounted, so a hidden one keeps streaming. */
-export function MainTabs({ chat }: { chat: ReactNode }) {
+export function TerminalTabs({ shown }: { shown: boolean }) {
   const terminals = useApp((state) => state.terminals)
   const view = useApp((state) => state.view)
   const error = useApp((state) => state.terminalError)
@@ -38,19 +30,15 @@ export function MainTabs({ chat }: { chat: ReactNode }) {
   const openTerminal = useApp((state) => state.openTerminal)
   const closeTerminal = useApp((state) => state.closeTerminal)
   const showTerminal = useApp((state) => state.showTerminal)
-  const showChat = useApp((state) => state.showChat)
   useEffect(() => {
     void refreshTerminals()
   }, [refreshTerminals])
-  const value = view.kind === "chat" ? CHAT_TAB : tabValue(view.id)
-  const pick = (picked: string) => (picked === CHAT_TAB ? showChat() : showTerminal(Number(picked)))
+  const value = view.kind === "chat" ? EMPTY_TAB : tabValue(view.id)
+  const pick = (picked: string) => showTerminal(Number(picked))
   return (
     <Tabs value={value} onValueChange={pick} activationMode="manual" className="min-h-0 min-w-0 flex-1 gap-0">
       <div className="flex items-center gap-1 overflow-x-auto border-b px-2" data-testid="main-tabs">
         <TabsList variant="line">
-          <TabsTrigger value={CHAT_TAB} data-testid="chat-tab">
-            Chat
-          </TabsTrigger>
           {terminals.map((terminal) => (
             <TabsTrigger
               key={terminal.id}
@@ -85,7 +73,7 @@ export function MainTabs({ chat }: { chat: ReactNode }) {
           data-testid="new-terminal"
         >
           <PlusIcon />
-          Terminal
+          New terminal
         </Button>
       </div>
       {error && (
@@ -93,8 +81,10 @@ export function MainTabs({ chat }: { chat: ReactNode }) {
           {error}
         </p>
       )}
-      <TabsContent value={CHAT_TAB} className="flex min-h-0 min-w-0 flex-col data-[state=inactive]:hidden">
-        {chat}
+      <TabsContent value={EMPTY_TAB} className="flex min-h-0 min-w-0 flex-col items-center justify-center gap-2 p-6 text-center text-sm data-[state=inactive]:hidden">
+        <SquareTerminalIcon className="size-6 text-muted-foreground" />
+        <p>{terminals.length ? "Choose a terminal above." : "No terminals open"}</p>
+        <p className="text-muted-foreground">{directory === null ? NO_DIRECTORY : "Start a terminal in this session's project."}</p>
       </TabsContent>
       {terminals.map((terminal) => (
         <TabsContent
@@ -104,7 +94,7 @@ export function MainTabs({ chat }: { chat: ReactNode }) {
           className="flex min-h-0 min-w-0 flex-col data-[state=inactive]:hidden"
           data-testid="terminal-pane"
         >
-          <TerminalView id={terminal.id} shown={value === tabValue(terminal.id)} />
+          <TerminalView id={terminal.id} shown={shown && value === tabValue(terminal.id)} />
         </TabsContent>
       ))}
     </Tabs>

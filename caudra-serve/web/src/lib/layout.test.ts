@@ -1,0 +1,28 @@
+import { expect, test } from "bun:test"
+
+import { DEFAULT_LAYOUT, panelSearch, readLayout, saveLayout } from "@/lib/layout"
+
+test("deep links accept only known panels and bounded string selections", () => {
+  expect(panelSearch({ panel: "terminal", file: "src/main.ts", diff: "working", browser: "tab-1", cwd: "/untrusted" }))
+    .toEqual({ panel: "terminal", file: "src/main.ts", diff: "working", browser: "tab-1" })
+  expect(panelSearch({ panel: "unknown", file: {}, diff: "x".repeat(4097) })).toEqual({})
+})
+
+test("layout preferences are isolated by session and partial writes retain widths", () => {
+  const entries = new Map<string, string>()
+  const storage = { getItem: (key: string) => entries.get(key) ?? null, setItem: (key: string, value: string) => { entries.set(key, value) }, removeItem: (key: string) => { entries.delete(key) } }
+  saveLayout(storage, "first", { right: 42, sidebar: 18 })
+  saveLayout(storage, "first", { panel: "terminal" })
+  expect(readLayout(storage, "first")).toEqual({ panel: "terminal", right: 42, sidebar: 18 })
+  expect(readLayout(storage, "second")).toEqual(DEFAULT_LAYOUT)
+})
+
+test.each(["null", "not json", '{"right":-1,"sidebar":1000,"panel":"invalid"}'])("invalid stored layout falls back safely: %s", (value) => {
+  expect(readLayout({ getItem: () => value }, "session")).toEqual(DEFAULT_LAYOUT)
+})
+
+test("storage refusal does not prevent reading or changing the layout", () => {
+  const refused = () => { throw new Error("Storage is disabled") }
+  expect(readLayout({ getItem: refused }, null)).toEqual(DEFAULT_LAYOUT)
+  expect(() => saveLayout({ getItem: refused, setItem: refused, removeItem: refused }, null, { panel: "files" })).not.toThrow()
+})

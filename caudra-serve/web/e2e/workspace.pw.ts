@@ -1,0 +1,174 @@
+import { test, expect } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+
+import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
+
+test("sign in, chat, navigate panels, and restore a deep link", async ({ page }, info) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const network: string[] = []
+  const external: string[] = []
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("websocket", (socket) => {
+    const url = new URL(socket.url())
+    network.push(url.pathname)
+    if (`http://${url.host}` !== runtime.origin) external.push(url.origin)
+  })
+  page.on("console", (message) => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
+  await page.route("**/*", async (route) => {
+    const url = new URL(route.request().url())
+    network.push(url.pathname)
+    if (url.origin !== runtime.origin) { external.push(url.origin); await route.abort(); return }
+    await route.continue()
+  })
+  await page.goto("/")
+  await expect(page.getByTestId("sign-in")).toBeVisible()
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  const link = stdout.match(/http:\/\/127\.0\.0\.1:\d+\/(#code=[A-Za-z0-9_-]+)/)
+  expect(link).not.toBeNull()
+  await page.goto(`/${link![1]}`)
+  await expect(page.getByTestId("cwd")).toBeVisible()
+  await expect(page).not.toHaveURL(/code=/)
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  await expect(page.getByTestId("prompt")).toBeVisible()
+  await expect(page).toHaveURL(/\/sessions\/[^/?]+/)
+  await page.getByTestId("prompt").fill(SMOKE_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible({ timeout: 40_000 })
+  await expect(page.getByTestId("tool-card")).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  const phone = info.project.name === "phone"
+  if (phone) {
+    await expect(page.getByRole("navigation", { name: "Workspace", exact: true })).toBeVisible()
+    await page.getByRole("button", { name: "Toggle Sidebar" }).click()
+    await expect(page.getByRole("dialog", { name: "Sidebar" })).toBeVisible()
+    await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, "phone-sidebar.png"), animations: "disabled" })
+    await page.keyboard.press("Escape")
+    await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Files", exact: true }).click()
+  } else {
+    await page.getByRole("button", { name: "Open right panel" }).click()
+  }
+  const tabs = page.getByRole("navigation", { name: "Right panel", exact: true })
+  for (const label of ["Files", "Changes", "Browser", "Preview"]) {
+    await tabs.getByRole("button", { name: label, exact: true }).click()
+    await expect(page.getByTestId("panel-empty")).toContainText(label)
+    await expect(page.getByTestId("panel-empty")).toContainText("Arrives in a later update")
+  }
+  await page.getByRole("button", { name: "Close panel", exact: true }).click()
+  await page.getByRole("button", { name: "Undo", exact: true }).click()
+  await expect(page.getByTestId("panel-empty")).toContainText("Preview")
+  await tabs.getByRole("button", { name: "Terminal", exact: true }).click()
+  await expect(page.getByTestId("new-terminal")).toBeVisible()
+  await expect(page).toHaveURL(/panel=terminal/)
+  let rightWidth: number | undefined
+  if (!phone) {
+    const right = page.locator('#right[data-panel]')
+    const before = (await right.boundingBox())!.width
+    const separator = page.getByRole("separator", { name: "Resize right panel" })
+    await separator.focus()
+    await separator.press("ArrowLeft")
+    await expect.poll(async () => (await right.boundingBox())!.width).toBeGreaterThan(before)
+    rightWidth = (await right.boundingBox())!.width
+  }
+  const deepLink = page.url()
+  await page.reload()
+  await expect(page.getByTestId("new-terminal")).toBeVisible()
+  await expect(page).toHaveURL(deepLink)
+  if (rightWidth !== undefined) {
+    await expect.poll(async () => Math.abs((await page.locator('#right[data-panel]').boundingBox())!.width - rightWidth!)).toBeLessThan(2)
+  }
+  await page.getByTestId("new-terminal").click()
+  const terminalInput = page.locator(".xterm-helper-textarea")
+  await expect(terminalInput).toBeFocused()
+  await terminalInput.press("Control+b")
+  await terminalInput.press("Control+n")
+  await expect(page).toHaveURL(deepLink)
+  await expect(page.getByRole("dialog", { name: "Sidebar" })).not.toBeVisible()
+  if (!phone) expect((await page.locator('#sidebar[data-panel]').boundingBox())!.width).toBeGreaterThan(0)
+  await page.getByTestId("close-terminal").click()
+  await expect(page.getByTestId("terminal-screen")).not.toBeVisible()
+  if (phone) await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button", { name: "Chat", exact: true }).click()
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await page.getByRole("combobox", { name: "Theme", exact: true }).click()
+  await page.getByRole("option", { name: "Dark", exact: true }).click()
+  await expect(page.locator("html")).toHaveClass("dark")
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}.png`), animations: "disabled" })
+  await page.getByTestId("prompt").focus()
+  await page.keyboard.type("?")
+  await page.keyboard.press("Control+n")
+  await expect(page.getByTestId("prompt")).toHaveValue("?")
+  await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).not.toBeVisible()
+  await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click()
+  await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await page.getByTestId("prompt").fill("")
+  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await page.keyboard.press("?")
+  await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
+  await page.keyboard.press("Escape")
+  if (phone) {
+    const targets = await page.getByRole("navigation", { name: "Workspace", exact: true }).getByRole("button").all()
+    for (const target of targets) {
+      const size = (await target.boundingBox())!
+      expect(size.width).toBeGreaterThanOrEqual(44)
+      expect(size.height).toBeGreaterThanOrEqual(44)
+    }
+    await page.setViewportSize({ width: 390, height: 500 })
+    await page.getByTestId("prompt").focus()
+    const composer = (await page.getByTestId("prompt").boundingBox())!
+    expect(composer.y + composer.height).toBeLessThan(500)
+  }
+  const firstSession = new URL(page.url()).pathname
+  await page.getByRole("heading", { name: "Caudra", exact: true }).click()
+  await page.keyboard.press("Control+n")
+  await expect.poll(() => new URL(page.url()).pathname).not.toBe(firstSession)
+  await page.goBack()
+  await expect.poll(() => new URL(page.url()).pathname).toBe(firstSession)
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  await page.goForward()
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).not.toBeVisible()
+  await page.goBack()
+  await expect(page.getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await writeFile(join(process.env.E2E_ARTIFACTS!, `${info.project.name}-network.json`), JSON.stringify({ network, external, errors }, null, 2))
+  expect(external).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test("theme applies before the app loads and text colors meet AA contrast", async ({ page }) => {
+  await page.goto("/")
+  const colors: { theme: string; contrast: number }[] = []
+  for (const theme of ["light", "dark"]) {
+    await page.evaluate((theme) => localStorage.setItem("caudra-theme", theme), theme)
+    await page.route(/\/assets\/.*\.js$/, (route) => route.abort())
+    await page.reload()
+    await expect(page.locator("html")).toHaveClass(theme === "dark" ? "dark" : "")
+    const contrast = await page.evaluate(() => {
+      const canvas = document.createElement("canvas")
+      const context = canvas.getContext("2d")!
+      const styles = getComputedStyle(document.documentElement)
+      const luminance = (token: string) => {
+        context.fillStyle = styles.getPropertyValue(token).trim()
+        context.fillRect(0, 0, 1, 1)
+        const rgb = [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map((channel) => {
+          const value = channel / 255
+          return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+        })
+        return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
+      }
+      return Math.min(...[["--foreground", "--background"], ["--muted-foreground", "--background"], ["--sidebar-foreground", "--sidebar"]].map(([fg, bg]) => {
+        const a = luminance(fg)
+        const b = luminance(bg)
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+      }))
+    })
+    colors.push({ theme, contrast })
+    expect(contrast).toBeGreaterThanOrEqual(4.5)
+    await page.unroute(/\/assets\/.*\.js$/)
+  }
+  await writeFile(join(process.env.E2E_ARTIFACTS!, "contrast.json"), JSON.stringify(colors, null, 2))
+})

@@ -4,16 +4,14 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { TERMINALS_PATH, type TerminalInfo } from "@/terminal/api"
-import { CHAT_TAB, EXITED, MainTabs, NO_DIRECTORY } from "@/terminal/terminal-tabs"
+import { EXITED, TerminalTabs, NO_DIRECTORY } from "@/terminal/terminal-tabs"
 
 const DIR = "/work/app"
 const RUNNING = 1
 const FINISHED = 2
-const CHAT_TEXT = "the chat"
 const TERMINAL_TAB = '[data-testid="terminal-tab"]'
 const TERMINAL_SCREEN = '[data-testid="terminal-screen"]'
 const NEW_TERMINAL = '[data-testid="new-terminal"]'
-const CHAT_TAB_BUTTON = '[data-testid="chat-tab"]'
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -55,7 +53,7 @@ async function mountTabs(store: AppStore): Promise<HTMLElement> {
   act(() =>
     root.render(
       <StoreContext.Provider value={store}>
-        <MainTabs chat={<p>{CHAT_TEXT}</p>} />
+        <TerminalTabs shown />
       </StoreContext.Provider>
     )
   )
@@ -83,11 +81,10 @@ test("every terminal stays mounted while another tab shows", async () => {
   act(() => store.getState().showChat())
 
   expect([whileTerminal, page.querySelectorAll(TERMINAL_SCREEN).length]).toEqual([2, 2])
-  expect(page.textContent).toContain(CHAT_TEXT)
 })
 
-test("picking a terminal's tab shows it, and the chat tab shows the chat again", async () => {
-  const store = serverStore([terminal(RUNNING)])
+test("picking a terminal's tab switches between terminals", async () => {
+  const store = serverStore([terminal(RUNNING), terminal(FINISHED)])
   const page = await mountTabs(store)
   const press = (element: Element | null) =>
     act(() => {
@@ -97,30 +94,29 @@ test("picking a terminal's tab shows it, and the chat tab shows the chat again",
 
   press(page.querySelector(TERMINAL_TAB))
   const shownTerminal = store.getState().view
-  press(page.querySelector(CHAT_TAB_BUTTON))
+  press(page.querySelectorAll(TERMINAL_TAB)[1])
 
-  expect([shownTerminal, store.getState().view]).toEqual([{ kind: "terminal", id: RUNNING }, { kind: CHAT_TAB }])
+  expect([shownTerminal, store.getState().view]).toEqual([{ kind: "terminal", id: RUNNING }, { kind: "terminal", id: FINISHED }])
 })
 
 test("the arrow keys move between tabs without switching, and Enter shows the tab", async () => {
-  const store = serverStore([terminal(RUNNING)])
+  const store = serverStore([terminal(RUNNING), terminal(FINISHED)])
   const page = await mountTabs(store)
-  const chat = page.querySelector<HTMLElement>(CHAT_TAB_BUTTON)!
-  const tab = page.querySelector<HTMLElement>(TERMINAL_TAB)!
+  const [first, tab] = [...page.querySelectorAll<HTMLElement>(TERMINAL_TAB)]
   const key = (element: HTMLElement, name: string) =>
     act(() => {
       element.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: name }))
     })
 
-  act(() => chat.focus())
-  key(chat, "ArrowRight")
+  act(() => first.focus())
+  key(first, "ArrowRight")
   await settle()
   const arrived = document.activeElement === tab
   const whileOnTab = store.getState().view
   key(tab, "Enter")
 
   expect(arrived).toBe(true)
-  expect([whileOnTab, store.getState().view]).toEqual([{ kind: CHAT_TAB }, { kind: "terminal", id: RUNNING }])
+  expect([whileOnTab, store.getState().view]).toEqual([{ kind: "chat" }, { kind: "terminal", id: FINISHED }])
 })
 
 const nextFrame = () => act(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())))

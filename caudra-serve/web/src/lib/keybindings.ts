@@ -1,0 +1,53 @@
+export interface KeyContext {
+  typing: boolean
+  terminal: boolean
+  dialog: boolean
+  online: boolean
+}
+
+export interface Keybinding {
+  id: string
+  keys: string
+  label: string
+  when: (context: KeyContext) => boolean
+  run?: () => void
+}
+
+export const SHELL_KEYS = { newSession: "ctrl+n", sidebar: "mod+b", panel: "mod+shift+b", help: "?" } as const
+export const RESERVED_KEYS = [
+  { id: "palette", keys: "mod+k", label: "Command palette" },
+  { id: "quick-open", keys: "mod+p", label: "Quick open" },
+  { id: "find", keys: "mod+f", label: "Find in conversation" },
+] as const
+
+export function shellContext(context: KeyContext) {
+  return !context.typing && !context.terminal && !context.dialog
+}
+
+export function keyContext(target: EventTarget | null, online: boolean): KeyContext {
+  const element = target instanceof Element ? target : null
+  return {
+    typing: !!element?.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'),
+    terminal: !!element?.closest('[data-testid="terminal-screen"], .xterm'),
+    dialog: document.querySelector('[role="dialog"], [role="alertdialog"]') !== null,
+    online,
+  }
+}
+
+export function matchesKey(event: KeyboardEvent, shortcut: string, mac: boolean): boolean {
+  const parts = shortcut.toLowerCase().split("+")
+  const key = parts.pop()!
+  const ctrl = parts.includes("ctrl") || (parts.includes("mod") && !mac)
+  const meta = parts.includes("meta") || (parts.includes("mod") && mac)
+  return event.key.toLowerCase() === key && event.ctrlKey === ctrl && event.metaKey === meta &&
+    event.altKey === parts.includes("alt") && (key === "?" || event.shiftKey === parts.includes("shift"))
+}
+
+export function dispatchKey(event: KeyboardEvent, bindings: readonly Keybinding[], context: KeyContext, mac: boolean) {
+  if (event.defaultPrevented || event.isComposing || event.repeat) return
+  const binding = bindings.find((binding) => binding.run && matchesKey(event, binding.keys, mac) && binding.when(context))
+  if (binding?.run) {
+    event.preventDefault()
+    binding.run()
+  }
+}

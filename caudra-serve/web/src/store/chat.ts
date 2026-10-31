@@ -847,6 +847,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       resume: () => {
         const sessionId = deps.route.read()
         if (sessionId === null || get().sessions[sessionId]) {
+          set({ activeSessionId: sessionId })
           return
         }
         set({
