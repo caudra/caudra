@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -17,6 +18,8 @@ use caudra_storage::paths::incremental_canonicalize;
 use caudra_storage::sessions::{OpenSession, StoredCwd};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout_at};
+
+pub(crate) const WORKTREE_WAIT: Duration = Duration::from_secs(5);
 
 /// Closes the given sessions, all at once unless one is busy.
 type CloseIdle = Box<dyn Fn(&[CaudraId]) -> IdleClose + Send>;
@@ -54,6 +57,7 @@ impl Drop for Waiting<'_> {
 struct Running {
     removing: Vec<Claimed>,
     using: HashMap<PathBuf, Use>,
+    queued: Vec<Arc<Request>>,
     ended: u64,
 }
 
@@ -104,6 +108,27 @@ pub(crate) enum Access {
 enum Use {
     Readers(usize),
     Writer,
+}
+
+struct Request {
+    root: PathBuf,
+    access: Access,
+    removed: AtomicBool,
+}
+
+struct Queued {
+    removals: Arc<Removals>,
+    request: Arc<Request>,
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.removals
+            .running()
+            .queued
+            .retain(|request| !Arc::ptr_eq(request, &self.request));
+        self.removals.ended.notify_waiters();
+    }
 }
 
 /// The host refusing its new starts inside a worktree, until dropped.
@@ -169,51 +194,97 @@ impl Removals {
     pub(crate) fn claim(self: &Arc<Self>, root: &Path) -> Option<Removing> {
         let resolved = judged(root);
         let mut running = self.running();
-        if running.removing.iter().any(|claimed| claimed.root == root)
+        if running
+            .removing
+            .iter()
+            .any(|claimed| overlaps(&claimed.resolved, &resolved))
             || running.using.keys().any(|used| overlaps(used, &resolved))
         {
             return None;
+        }
+        for request in &running.queued {
+            if overlaps(&request.root, &resolved) {
+                request.removed.store(true, Ordering::Relaxed);
+            }
         }
         running.removing.push(Claimed {
             root: root.to_path_buf(),
             resolved,
             moving: Vec::new(),
         });
+        drop(running);
+        self.ended.notify_waiters();
         Some(Removing {
             removals: Arc::clone(self),
             root: root.to_path_buf(),
         })
     }
 
-    pub(crate) fn use_worktree(self: &Arc<Self>, root: &Path, access: Access) -> Option<Using> {
-        let root = judged(root);
-        let mut running = self.running();
-        if running
-            .removing
-            .iter()
-            .any(|claimed| overlaps(&root, &claimed.resolved))
-            || running.using.iter().any(|(used, usage)| {
-                overlaps(used, &root) && (access == Access::Write || matches!(usage, Use::Writer))
-            })
-        {
-            return None;
-        }
-        running
-            .using
-            .entry(root.clone())
-            .and_modify(|usage| {
-                if let Use::Readers(count) = usage {
-                    *count += 1;
-                }
-            })
-            .or_insert(match access {
-                Access::Read => Use::Readers(1),
-                Access::Write => Use::Writer,
-            });
-        Some(Using {
+    pub(crate) async fn use_worktree(
+        self: &Arc<Self>,
+        root: &Path,
+        access: Access,
+    ) -> Option<Using> {
+        let deadline = Instant::now() + WORKTREE_WAIT;
+        let queued = Queued {
             removals: Arc::clone(self),
-            root,
-        })
+            request: Arc::new(Request {
+                root: judged(root),
+                access,
+                removed: AtomicBool::new(false),
+            }),
+        };
+        self.running().queued.push(Arc::clone(&queued.request));
+        self.ended.notify_waiters();
+        let request = &queued.request;
+        loop {
+            let mut woken = pin!(self.ended.notified());
+            woken.as_mut().enable();
+            {
+                let mut running = self.running();
+                if request.removed.load(Ordering::Relaxed)
+                    || running
+                        .removing
+                        .iter()
+                        .any(|claimed| overlaps(&request.root, &claimed.resolved))
+                    || Instant::now() >= deadline
+                {
+                    return None;
+                }
+                let busy = running.using.iter().any(|(used, usage)| {
+                    overlaps(used, &request.root)
+                        && (request.access == Access::Write || matches!(usage, Use::Writer))
+                });
+                let earlier = running
+                    .queued
+                    .iter()
+                    .take_while(|earlier| !Arc::ptr_eq(earlier, request))
+                    .any(|earlier| {
+                        !earlier.removed.load(Ordering::Relaxed)
+                            && overlaps(&earlier.root, &request.root)
+                            && (request.access == Access::Write || earlier.access == Access::Write)
+                    });
+                if !busy && !earlier {
+                    running
+                        .using
+                        .entry(request.root.clone())
+                        .and_modify(|usage| {
+                            if let Use::Readers(count) = usage {
+                                *count += 1;
+                            }
+                        })
+                        .or_insert(match request.access {
+                            Access::Read => Use::Readers(1),
+                            Access::Write => Use::Writer,
+                        });
+                    return Some(Using {
+                        removals: Arc::clone(self),
+                        root: request.root.clone(),
+                    });
+                }
+            }
+            timeout_at(deadline, woken).await.ok()?;
+        }
     }
 
     pub(crate) fn is_removing(&self, root: &Path) -> bool {
@@ -221,6 +292,24 @@ impl Removals {
             .removing
             .iter()
             .any(|claimed| overlaps(root, &claimed.resolved))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_writer(&self, root: &Path) {
+        let root = judged(root);
+        loop {
+            let mut woken = pin!(self.ended.notified());
+            woken.as_mut().enable();
+            if self
+                .running()
+                .queued
+                .iter()
+                .any(|request| request.root == root && request.access == Access::Write)
+            {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Where `read` answers `session` works once no removal is moving it,
@@ -322,6 +411,8 @@ impl Drop for Using {
         } else {
             running.using.remove(&self.root);
         }
+        drop(running);
+        self.removals.ended.notify_waiters();
     }
 }
 
@@ -404,7 +495,7 @@ mod tests {
     use test_case::test_case;
     use tokio::runtime::Builder;
 
-    use super::{Removals, Unsettled, Wait, inside};
+    use super::{Access, Removals, Unsettled, WORKTREE_WAIT, Wait, inside};
 
     const WORKTREE: &str = "worktree";
     const OUTSIDE: &str = "outside";
@@ -539,6 +630,116 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    #[test_case(Access::Read; "writer_waits_for_read")]
+    #[test_case(Access::Write; "reader_waits_for_write")]
+    fn worktree_access_waits_and_wakes(held: Access) {
+        let layout = layout();
+        let removals = Arc::new(Removals::default());
+        block_on(async {
+            let next = if held == Access::Read {
+                Access::Write
+            } else {
+                Access::Read
+            };
+            let claim = removals.use_worktree(&layout.worktree, held).await.unwrap();
+            let mut waiter = Box::pin(removals.use_worktree(&layout.worktree, next));
+            assert!(future::poll_once(&mut waiter).await.is_none());
+            drop(claim);
+            assert!(waiter.await.is_some());
+        });
+    }
+
+    #[test_case((); "writer_precedes_later_readers")]
+    fn waiting_writer_is_not_starved_by_reads(_: ()) {
+        let layout = layout();
+        let removals = Arc::new(Removals::default());
+        block_on(async {
+            let reader = removals
+                .use_worktree(&layout.worktree, Access::Read)
+                .await
+                .unwrap();
+            let mut writer = Box::pin(removals.use_worktree(&layout.worktree, Access::Write));
+            assert!(future::poll_once(&mut writer).await.is_none());
+            let mut readers = Vec::new();
+            for _ in 0..32 {
+                let mut reader = Box::pin(removals.use_worktree(&layout.worktree, Access::Read));
+                assert!(future::poll_once(&mut reader).await.is_none());
+                readers.push(reader);
+            }
+            assert!(
+                removals
+                    .use_worktree(&layout.outside, Access::Write)
+                    .await
+                    .is_some()
+            );
+            drop(reader);
+            let writer = writer.await.unwrap();
+            for reader in &mut readers {
+                assert!(future::poll_once(reader).await.is_none());
+            }
+            drop(writer);
+            for reader in readers {
+                assert!(reader.await.is_some());
+            }
+        });
+    }
+
+    #[test_case(false; "removal_remains_active")]
+    #[test_case(true; "removal_ends_before_waiter_wakes")]
+    fn removal_cancels_queued_access(finished: bool) {
+        let layout = layout();
+        let removals = Arc::new(Removals::default());
+        block_on(async {
+            let reader = removals
+                .use_worktree(&layout.worktree, Access::Read)
+                .await
+                .unwrap();
+            let mut writer = Box::pin(removals.use_worktree(&layout.worktree, Access::Write));
+            assert!(future::poll_once(&mut writer).await.is_none());
+            drop(reader);
+            let removing = removals.claim(&layout.worktree).unwrap();
+            let _removing = if finished {
+                drop(removing);
+                None
+            } else {
+                Some(removing)
+            };
+            assert!(writer.await.is_none());
+        });
+    }
+
+    #[test_case(false; "cancelled_writer_releases_readers")]
+    #[test_case(true; "deadline_releases_readers")]
+    fn abandoned_writer_does_not_block_new_reads(expired: bool) {
+        let layout = layout();
+        let removals = Arc::new(Removals::default());
+        Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                let _reader = removals
+                    .use_worktree(&layout.worktree, Access::Read)
+                    .await
+                    .unwrap();
+                let mut writer = Box::pin(removals.use_worktree(&layout.worktree, Access::Write));
+                assert!(future::poll_once(&mut writer).await.is_none());
+                if expired {
+                    tokio::time::advance(WORKTREE_WAIT).await;
+                    assert!(writer.await.is_none());
+                } else {
+                    drop(writer);
+                }
+                assert!(
+                    removals
+                        .use_worktree(&layout.worktree, Access::Read)
+                        .await
+                        .is_some()
+                );
+            });
     }
 
     /// Removals whose reads say on `waits` that they began to wait.

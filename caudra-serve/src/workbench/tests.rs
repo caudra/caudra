@@ -4,6 +4,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use caudra_files::fs::confined::EntryKind;
@@ -23,6 +24,7 @@ use url::form_urlencoded;
 use super::ErrorReply;
 use super::files::{HashReply, TreeEntry, TreeReply, hash};
 use super::git::{BranchesReply, CommandReply, DiffReply, LogReply, StatusEntry, StatusReply};
+use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
 use crate::removals::{Access, Removals};
@@ -42,6 +44,13 @@ const REFUSED_SOCKET: &str = "The workbench socket was not refused";
 const LINK: &str = "linked.txt";
 const NESTED_FILE: &str = "new-directory/nested.txt";
 const BINARY: &[u8] = b"binary\0contents";
+const REPLACE_FIXTURE: &str = "web/src/workbench/fixtures/replace.json";
+const REPLACE_TEXT: &str = "hello hello\r\nπ hello\n";
+const REPLACE_AFTER: &str = "edited edited\r\nπ edited\n";
+const REPLACE_BINARY: &str = "binary.bin";
+const REPLACE_LARGE: &str = "large.txt";
+const REPLACE_STALE: &str = "stale.txt";
+const REPLACE_MISSING: &str = "missing.txt";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -621,6 +630,10 @@ fn active_removals_refuse_new_requests(endpoint: &str) {
     assert_eq!(fixture.get(endpoint).status, StatusCode::CONFLICT);
     assert_eq!(fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())})).status, StatusCode::CONFLICT);
     assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+    assert_eq!(
         fixture.post("watch/ticket", json!({})).status,
         StatusCode::CONFLICT
     );
@@ -629,13 +642,20 @@ fn active_removals_refuse_new_requests(endpoint: &str) {
 #[test_case((); "shared_reads_exclusive_writes")]
 fn requests_share_reads_but_exclude_writes_and_removals(_: ()) {
     let fixture = Fixture::new();
-    let first = fixture
-        .removals
-        .use_worktree(fixture.root.path(), Access::Read)
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    let first = runtime
+        .block_on(
+            fixture
+                .removals
+                .use_worktree(fixture.root.path(), Access::Read),
+        )
         .unwrap();
-    let second = fixture
-        .removals
-        .use_worktree(fixture.root.path(), Access::Read)
+    let second = runtime
+        .block_on(
+            fixture
+                .removals
+                .use_worktree(fixture.root.path(), Access::Read),
+        )
         .unwrap();
     for endpoint in [
         "tree",
@@ -645,25 +665,283 @@ fn requests_share_reads_but_exclude_writes_and_removals(_: ()) {
     ] {
         assert_eq!(fixture.get(endpoint).status, StatusCode::OK);
     }
-    assert_eq!(
-        fixture
-            .post("create", json!({"path": "blocked.txt"}))
-            .status,
-        StatusCode::CONFLICT
-    );
     assert!(!fixture.removals.is_removing(fixture.root.path()));
     assert!(fixture.removals.claim(fixture.root.path()).is_none());
     drop(first);
     assert!(fixture.removals.claim(fixture.root.path()).is_none());
     drop(second);
-    let writer = fixture
-        .removals
-        .use_worktree(fixture.root.path(), Access::Write)
+    let writer = runtime
+        .block_on(
+            fixture
+                .removals
+                .use_worktree(fixture.root.path(), Access::Write),
+        )
         .unwrap();
-    assert_eq!(fixture.get("tree").status, StatusCode::CONFLICT);
     assert!(fixture.removals.claim(fixture.root.path()).is_none());
     drop(writer);
     assert!(fixture.removals.claim(fixture.root.path()).is_some());
+}
+
+#[test_case((); "save_waits_for_inflight_read")]
+fn save_waits_for_a_slow_read(_: ()) {
+    let fixture = Fixture::new();
+    let runtime = Builder::new_current_thread().enable_time().build().unwrap();
+    let reader = runtime
+        .block_on(
+            fixture
+                .removals
+                .use_worktree(fixture.root.path(), Access::Read),
+        )
+        .unwrap();
+    thread::scope(|scope| {
+        let save = scope.spawn(|| fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())})));
+        runtime
+            .block_on(async {
+                timeout(
+                    SOCKET_DEADLINE,
+                    fixture.removals.wait_for_writer(fixture.root.path()),
+                )
+                .await
+            })
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+            ORIGINAL
+        );
+        drop(reader);
+        let reply = save.join().unwrap();
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    });
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        CHANGED
+    );
+}
+
+#[test_case(false; "literal_replacement")]
+#[test_case(true; "regex_capture_replacement")]
+fn replacement_previews_and_applies_all_matches_in_selected_files(regex: bool) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), REPLACE_TEXT).unwrap();
+    let query = if regex { "h(ello)" } else { "hello" };
+    let replacement = if regex { "edit${1}" } else { "edited" };
+    let after = if regex {
+        "editello editello\r\nπ editello\n"
+    } else {
+        REPLACE_AFTER
+    };
+    let request = json!({"query": query, "replacement": replacement, "regex": regex});
+    let reply = fixture.post("replace/preview", request.clone());
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let preview: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(preview["truncated"], false);
+    assert_eq!(preview["files"][0]["path"], FILE);
+    assert_eq!(preview["files"][0]["hash"], hash(REPLACE_TEXT.as_bytes()));
+    assert_eq!(preview["files"][0]["matches"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        preview["files"][0]["matches"][2],
+        json!({"line": 2, "column": 3, "before": "hello", "after": if regex { "editello" } else { "edited" }})
+    );
+    let mut request = request;
+    request["files"] = json!([{ "path": FILE, "expected_hash": preview["files"][0]["hash"] }]);
+    let applied = fixture.post("replace/apply", request.clone());
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.body);
+    let applied: Value = serde_json::from_str(&applied.body).unwrap();
+    assert_eq!(
+        applied["files"],
+        json!([{ "path": FILE, "status": "replaced", "count": 3, "hash": hash(after.as_bytes()) }])
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        after
+    );
+    let retried = fixture.post("replace/apply", request);
+    assert_eq!(retried.status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&retried.body).unwrap()["files"][0]["status"],
+        "stale"
+    );
+}
+
+#[test_case((); "mixed_results_and_golden_contract")]
+fn replacement_reports_stale_binary_large_and_vanished_files(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(REPLACE_BINARY), BINARY).unwrap();
+    fs::write(fixture.root.path().join(REPLACE_STALE), CHANGED).unwrap();
+    fs::File::create(fixture.root.path().join(REPLACE_LARGE))
+        .unwrap()
+        .set_len(caudra_files::search::engine::MAX_FILE_SIZE + 1)
+        .unwrap();
+    let preview = fixture.post(
+        "replace/preview",
+        json!({"query": "hello", "replacement": "edited"}),
+    );
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.body);
+    let preview: Value = serde_json::from_str(&preview.body).unwrap();
+    assert_eq!(preview["files"].as_array().unwrap().len(), 1);
+    let files: Vec<_> = [
+        FILE,
+        REPLACE_STALE,
+        REPLACE_BINARY,
+        REPLACE_LARGE,
+        REPLACE_MISSING,
+    ]
+    .into_iter()
+    .map(|path| json!({"path": path, "expected_hash": hash(ORIGINAL.as_bytes())}))
+    .collect();
+    let reply = fixture.post(
+        "replace/apply",
+        json!({"query": "hello", "replacement": "edited", "files": files}),
+    );
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let apply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        apply["files"],
+        json!([
+            {"path": FILE, "status": "replaced", "hash": hash(CHANGED.as_bytes()), "count": 1},
+            {"path": REPLACE_STALE, "status": "stale"},
+            {"path": REPLACE_BINARY, "status": "skipped", "reason": "binary"},
+            {"path": REPLACE_LARGE, "status": "skipped", "reason": "too_large"},
+            {"path": REPLACE_MISSING, "status": "skipped", "reason": "vanished"},
+        ])
+    );
+    assert_eq!(
+        fs::read(fixture.root.path().join(REPLACE_BINARY)).unwrap(),
+        BINARY
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(REPLACE_STALE)).unwrap(),
+        CHANGED
+    );
+    let value = json!({"preview": preview, "apply": apply});
+    let rendered = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(REPLACE_FIXTURE);
+    if std::env::var_os("UPDATE_WORKBENCH_FIXTURES").is_some() {
+        fs::write(&path, &rendered).unwrap();
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), rendered);
+}
+
+#[test_case(MAX_PREVIEW_MATCHES, false; "exact_match_cap")]
+#[test_case(MAX_PREVIEW_MATCHES + 1, true; "truncated_match_cap")]
+fn replacement_preview_reports_its_cap(count: usize, truncated: bool) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(FILE), "hello ".repeat(count)).unwrap();
+    let reply = fixture.post(
+        "replace/preview",
+        json!({"query": "hello", "replacement": "edited"}),
+    );
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let reply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(reply["limit"], MAX_PREVIEW_MATCHES);
+    assert_eq!(
+        reply["files"][0]["matches"].as_array().unwrap().len(),
+        MAX_PREVIEW_MATCHES
+    );
+    assert_eq!(reply["truncated"], truncated);
+}
+
+#[test_case((); "preview_byte_cap")]
+fn replacement_preview_bounds_large_matches(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.root.path().join(FILE),
+        "a".repeat(MAX_PREVIEW_BYTES + 1),
+    )
+    .unwrap();
+    let reply = fixture.post(
+        "replace/preview",
+        json!({"query": "a+", "regex": true, "replacement": "b"}),
+    );
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    let reply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(reply["byte_limit"], MAX_PREVIEW_BYTES);
+    assert_eq!(reply["files"], json!([]));
+    assert_eq!(reply["truncated"], true);
+}
+
+#[test_case("../outside"; "parent")]
+#[test_case("/etc/passwd"; "absolute")]
+#[test_case(".git/config"; "git_metadata")]
+fn replacement_refuses_unconfined_paths_before_writing_any_file(path: &str) {
+    let fixture = Fixture::new();
+    let files: Vec<_> = [FILE, path]
+        .into_iter()
+        .map(|path| json!({"path": path, "expected_hash": hash(ORIGINAL.as_bytes())}))
+        .collect();
+    let reply = fixture.post(
+        "replace/apply",
+        json!({"query": "hello", "replacement": "edited", "files": files}),
+    );
+    assert_eq!(reply.status, StatusCode::FORBIDDEN, "{}", reply.body);
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+}
+
+#[cfg(unix)]
+#[test_case((); "escaping_symlink")]
+fn replacement_never_follows_escaping_links(_: ()) {
+    let fixture = Fixture::new();
+    let outside = TempDir::new().unwrap();
+    fs::write(outside.path().join(FILE), ORIGINAL).unwrap();
+    symlink(outside.path().join(FILE), fixture.root.path().join(LINK)).unwrap();
+    let preview = fixture.post(
+        "replace/preview",
+        json!({"query": "hello", "replacement": "edited"}),
+    );
+    assert_eq!(preview.status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&preview.body).unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let applied = fixture.post("replace/apply", json!({"query": "hello", "replacement": "edited", "files": [{"path": LINK, "expected_hash": hash(ORIGINAL.as_bytes())}]}));
+    assert_eq!(applied.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        fs::read_to_string(outside.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
+}
+
+#[test_case(false; "respect_ignored")]
+#[test_case(true; "include_ignored")]
+fn replacement_respects_search_filters(include_ignored: bool) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(".gitignore"), "ignored.txt\n").unwrap();
+    for path in ["ignored.txt", "excluded.txt", "other.rs"] {
+        fs::write(fixture.root.path().join(path), ORIGINAL).unwrap();
+    }
+    let mut request = json!({"query": "hello", "replacement": "edited", "include": "*.txt", "exclude": "excluded.*", "include_ignored": include_ignored});
+    let preview = fixture.post("replace/preview", request.clone());
+    assert_eq!(preview.status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Value>(&preview.body).unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        if include_ignored { 2 } else { 1 }
+    );
+    request["files"] = json!([{"path": "ignored.txt", "expected_hash": hash(ORIGINAL.as_bytes())}, {"path": "excluded.txt", "expected_hash": hash(ORIGINAL.as_bytes())}]);
+    let reply = fixture.post("replace/apply", request);
+    assert_eq!(reply.status, StatusCode::OK);
+    let reply: Value = serde_json::from_str(&reply.body).unwrap();
+    assert_eq!(
+        reply["files"][0]["status"],
+        if include_ignored {
+            "replaced"
+        } else {
+            "skipped"
+        }
+    );
+    assert_eq!(reply["files"][1]["reason"], "excluded");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join(FILE)).unwrap(),
+        ORIGINAL
+    );
 }
 
 fn socket_request(fixture: &Fixture, stream: &str, ticket: &str) -> Request<()> {
@@ -835,7 +1113,8 @@ fn watch_delivers_a_file_write_after_ready(_: ()) {
     runtime.block_on(async {
         let mut socket = socket(&fixture, "watch", &ticket).await;
         assert_eq!(frame(&mut socket).await["type"], "ready");
-        fs::write(fixture.root.path().join(FILE), CHANGED).unwrap();
+        let saved = thread::scope(|scope| scope.spawn(|| fixture.post("write", json!({"path": FILE, "contents": CHANGED, "expected_hash": hash(ORIGINAL.as_bytes())}))).join().unwrap());
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
         loop {
             let event = frame(&mut socket).await;
             if event["paths"]

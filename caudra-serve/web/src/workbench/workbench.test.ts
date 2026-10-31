@@ -3,7 +3,7 @@ import { z } from "zod"
 import { workbenchClient, WorkbenchError } from "./client"
 import {
   branchesSchema, commandSchema, diffSchema, errorSchema, eventSchema, hashSchema,
-  logSchema, quickOpenSchema, statusSchema, treeSchema,
+  logSchema, quickOpenSchema, replaceApplySchema, replacePreviewSchema, statusSchema, treeSchema,
 } from "./schema"
 
 const HASH = "d".repeat(64)
@@ -22,9 +22,17 @@ describe("workbench wire contracts", () => {
     expect(golden).toEqual(fixtureSchema.parse(golden))
   })
 
+  test("accepts replacement responses written by Rust endpoint tests", async () => {
+    const golden: unknown = await Bun.file(new URL("./fixtures/replace.json", import.meta.url)).json()
+    const schema = z.strictObject({ preview: replacePreviewSchema, apply: replaceApplySchema })
+    expect(golden).toEqual(schema.parse(golden))
+  })
+
   test("rejects changes that require a client update", () => {
     expect(eventSchema.safeParse({ type: "changes", sequence: 1, paths: [], git: false }).success).toBe(false)
     expect(hashSchema.safeParse({ hash: "not-a-hash" }).success).toBe(false)
+    expect(replaceApplySchema.safeParse({ files: [{ path: "a.txt", status: "replaced", count: 1 }] }).success).toBe(false)
+    expect(replaceApplySchema.safeParse({ files: [{ path: "a.txt", status: "skipped", reason: "unknown" }] }).success).toBe(false)
     expect(statusSchema.safeParse({ branch: "main", staged: [{ path: "a", status: "unknown" }], unstaged: [], untracked: [], truncated: false }).success).toBe(false)
   })
 })
@@ -85,7 +93,7 @@ describe("workbench client", () => {
     await expect(client.stage(["a.txt"])).rejects.toMatchObject({ status: 401 })
   })
 
-  test("retries a busy read but never repeats a mutation", async () => {
+  test("reports deadline and removal refusals without retrying", async () => {
     let reads = 0
     let writes = 0
     const client = workbenchClient("id", { token: () => TOKEN, fetch: async (_path, init) => {
@@ -93,25 +101,27 @@ describe("workbench client", () => {
       if (reads++ === 0) return Response.json({ error: REFUSAL }, { status: 409 })
       return Response.json({ entries: [], truncated: false })
     } })
-    await expect(client.tree()).resolves.toEqual({ entries: [], truncated: false })
-    expect(reads).toBe(2)
+    await expect(client.tree()).rejects.toMatchObject({ status: 409 })
+    expect(reads).toBe(1)
     await expect(client.stage(["a.txt"])).rejects.toMatchObject({ status: 409 })
     expect(writes).toBe(1)
   })
 
-  test("aborting a busy read also stops its pending retry", async () => {
+  test("passes cancellation to the request waiting on the server", async () => {
     const controller = new AbortController()
     let reads = 0
-    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => {
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (_path, init) => {
       reads++
+      expect(init?.signal).toBe(controller.signal)
       controller.abort()
-      return Response.json({ error: REFUSAL }, { status: 409 })
+      init?.signal?.throwIfAborted()
+      throw new Error("The request should have been aborted")
     } })
     await expect(client.read("a.txt", { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" })
     expect(reads).toBe(1)
   })
 
-  test("mutations wait for this client's readers and later reads wait for the mutation", async () => {
+  test("lets the server order reads and writes without a per-tab barrier", async () => {
     const reading = Promise.withResolvers<Response>()
     const writing = Promise.withResolvers<Response>()
     const startedRead = Promise.withResolvers<void>()
@@ -127,13 +137,30 @@ describe("workbench client", () => {
     await startedRead.promise
     const stage = client.stage(["a.txt"])
     const lastRead = client.tree("src")
-    expect(calls).toHaveLength(1)
+    await startedWrite.promise
+    expect(calls).toHaveLength(3)
     reading.resolve(Response.json({ entries: [], truncated: false }))
     await firstRead
-    await startedWrite.promise
-    expect(calls).toHaveLength(2)
     writing.resolve(new Response(null, { status: 204 }))
     await Promise.all([stage, lastRead])
     expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=&include_ignored=false", "git/stage", "tree?path=src&include_ignored=false"])
+  })
+
+  test("previews replacements and applies selected file hashes", async () => {
+    const golden = await Bun.file(new URL("./fixtures/replace.json", import.meta.url)).json()
+    const requests: { path: string; body: unknown }[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path, init) => {
+      requests.push({ path, body: JSON.parse(String(init?.body)) })
+      return Response.json(path.endsWith("preview") ? golden.preview : golden.apply)
+    } })
+    const request = { query: "hello", replacement: "$1", regex: true, exclude: "*.lock" }
+    const preview = await client.replacePreview(request)
+    const files = preview.files.map(file => ({ path: file.path, expected_hash: file.hash }))
+    const applied = await client.replaceApply({ ...request, files })
+    expect(requests).toEqual([
+      { path: "/api/worktrees/id/replace/preview", body: request },
+      { path: "/api/worktrees/id/replace/apply", body: { ...request, files } },
+    ])
+    expect(applied.files.map(file => file.status)).toEqual(["replaced", "stale", "skipped", "skipped", "skipped"])
   })
 })

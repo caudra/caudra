@@ -26,7 +26,7 @@ use crate::fs::tree::GIT_DIR;
 const MAX_HITS: usize = 5_000;
 const MAX_PER_FILE: usize = 100;
 const MAX_LINE_CHARS: usize = 400;
-const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024;
+pub const MAX_FILE_SIZE: u64 = 2 * 1024 * 1024;
 const GLOB_SEPARATOR: char = ',';
 
 /// What the pane is looking for. Everything a run needs, so a worker never
@@ -173,15 +173,7 @@ impl Worker {
             .build();
         let mut budget = MAX_HITS;
 
-        let walk = ignore::WalkBuilder::new(&self.root)
-            .hidden(!self.hidden)
-            .ignore(!self.include_ignored)
-            .git_ignore(!self.include_ignored)
-            .git_global(!self.include_ignored)
-            .git_exclude(!self.include_ignored)
-            .filter_entry(|entry| entry.file_name() != GIT_DIR)
-            .sort_by_file_path(Path::cmp)
-            .build();
+        let walk = walk(&self.root, self.hidden, self.include_ignored);
 
         for entry in walk {
             if self.cancelled() {
@@ -316,7 +308,7 @@ fn clamp(text: &str, range: (usize, usize)) -> (String, (usize, usize)) {
     (kept, (range.0 - start, (range.1 - start).min(last)))
 }
 
-fn build_matcher(query: &Query) -> Result<RegexMatcher, SearchError> {
+pub(super) fn build_matcher(query: &Query) -> Result<RegexMatcher, SearchError> {
     RegexMatcherBuilder::new()
         .fixed_strings(!query.regex)
         .case_insensitive(!query.case_sensitive)
@@ -326,7 +318,7 @@ fn build_matcher(query: &Query) -> Result<RegexMatcher, SearchError> {
         .map_err(|error| SearchError::Pattern(query.text.clone(), error.to_string()))
 }
 
-fn build_globs(include: &str) -> Result<Option<GlobSet>, SearchError> {
+pub(super) fn build_globs(include: &str) -> Result<Option<GlobSet>, SearchError> {
     let patterns: Vec<&str> = include
         .split(GLOB_SEPARATOR)
         .map(str::trim)
@@ -345,6 +337,18 @@ fn build_globs(include: &str) -> Result<Option<GlobSet>, SearchError> {
         .build()
         .map(Some)
         .map_err(|error| SearchError::Glob(include.to_owned(), error.to_string()))
+}
+
+pub(super) fn walk(root: &Path, hidden: bool, include_ignored: bool) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(!hidden)
+        .ignore(!include_ignored)
+        .git_ignore(!include_ignored)
+        .git_global(!include_ignored)
+        .git_exclude(!include_ignored)
+        .filter_entry(|entry| entry.file_name() != GIT_DIR)
+        .sort_by_file_path(Path::cmp)
+        .build()
 }
 
 #[cfg(test)]
