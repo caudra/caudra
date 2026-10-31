@@ -259,7 +259,7 @@ for later retrieval. Truncate in the producer only when loss is intentional.
     - `output_limits` (`table`) Host-enforced limits for this result.
       `max_lines` and `max_bytes` are required positive
       integers. Overrides the agent defaults.
-  - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
+  - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "research_sub", "general_sub", "all". Default: all audiences.
   - `effect` (`string`) Bundled-tool capability: "read_only", "isolated", "orchestrator", or "mutating". Unbundled claims are ignored.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.

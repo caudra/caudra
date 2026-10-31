@@ -20,7 +20,7 @@ use crate::tools::registry::{
     ToolInvocation,
 };
 use crate::tools::schema::{ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{DescriptionContext, ToolAudience, ToolContext, ToolEffect};
+use crate::tools::{DescriptionContext, ToolContext, ToolEffect};
 use crate::types::{
     BatchProgressEvent, BatchToolEntry, BatchToolStatus, ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
@@ -86,10 +86,6 @@ impl Tool for BatchTool {
 
     fn schema(&self) -> Value {
         to_json_schema(&SCHEMA)
-    }
-
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
 
     fn examples(&self) -> Option<Value> {

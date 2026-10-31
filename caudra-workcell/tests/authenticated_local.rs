@@ -16,7 +16,7 @@ use caudra_agent::code::runner::{
 };
 #[cfg(unix)]
 use caudra_agent::permissions::{PermissionSubject, PluginRuleStore};
-use caudra_agent::tools::{FileReadTracker, ToolRegistry, interpreter_ctx, stale_read_message};
+use caudra_agent::tools::{FileReadTracker, ToolRegistry, stale_read_message, standalone_tool_ctx};
 #[cfg(unix)]
 use caudra_agent::workspace_transfer::{
     CleanBufferLease, ComparisonKind, ExclusionReason, FileOutcome, LocalAccess, LocalRootIdentity,
@@ -1628,7 +1628,7 @@ async fn concurrent_registry_regressions(
         Arc::default(),
     ));
     let (tx, rx) = flume::unbounded();
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -1945,7 +1945,7 @@ async fn lapsed_preparation_regression(client: &RemoteWorkcellClient, root: &Pat
     ));
     let (tx, rx) = flume::unbounded();
     let (_response_tx, response_rx) = flume::unbounded();
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -2073,7 +2073,7 @@ async fn canonical_registry_regressions(client: &RemoteWorkcellClient, root: &Pa
         root.to_path_buf(),
         Arc::default(),
     ));
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::RemotePlan(caudra_workspace::PlanRef::new("fixture-plan").unwrap()),
         &EventSender::new(tx, 0),
         CancelToken::none(),
@@ -2435,7 +2435,7 @@ async fn remote_image_bytes(client: &RemoteWorkcellClient, root: &Path) {
         Arc::default(),
     ));
     let (tx, _events) = flume::unbounded();
-    let mut ctx = interpreter_ctx(
+    let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),

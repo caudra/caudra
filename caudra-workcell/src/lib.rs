@@ -778,16 +778,14 @@ impl ToolKind {
     }
 
     fn audience(self) -> ToolAudience {
-        let read = ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB;
         match self {
-            Self::Index | Self::SourceCodeContext | Self::SourceCodeRefs => ToolAudience::all(),
             Self::FileWrite | Self::FileEdit | Self::FileApplyPatch => {
                 ToolAudience::MAIN | ToolAudience::GENERAL_SUB
             }
             // Shell reaches a read-only agent too: dispatch refuses every call
             // that is not a confined read, and without it such an agent cannot
             // run `git diff`, which is most of what a reviewer needs to read.
-            _ => read,
+            _ => ToolAudience::all(),
         }
     }
 
@@ -4931,7 +4929,7 @@ mod tests {
     use caudra_agent::tools::execution::configure_declared;
     use caudra_agent::tools::{
         Deadline, FileReadTracker, PLAN_WRITE_RESTRICTED, READ_ONLY_TOOL_RESTRICTED,
-        STALE_READ_MSG, interpreter_ctx,
+        STALE_READ_MSG, standalone_tool_ctx,
     };
     use caudra_agent::{
         AgentMode, ContentBlock, Envelope, EventSender, History, Mention, Message, StoredSession,
@@ -5927,7 +5925,7 @@ mod tests {
             root.to_path_buf(),
             Arc::default(),
         );
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             &mode,
             &event_tx,
             cancel,
@@ -8859,7 +8857,6 @@ mod tests {
             ToolAudience::MAIN,
             ToolAudience::RESEARCH_SUB,
             ToolAudience::GENERAL_SUB,
-            ToolAudience::INTERPRETER,
         ] {
             let definitions = registry.definitions(
                 &caudra_agent::template::Vars::new(),
@@ -9236,7 +9233,7 @@ mod tests {
             root.path().to_path_buf(),
             Arc::default(),
         );
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             &mode,
             &event_tx,
             CancelToken::none(),
@@ -9330,7 +9327,7 @@ mod tests {
         permissions.set_seed_mode(permission_mode);
         let (tx, events) = flume::unbounded::<Envelope>();
         let (_responses, responses) = flume::unbounded();
-        let mut ctx = interpreter_ctx(
+        let mut ctx = standalone_tool_ctx(
             &mode,
             &EventSender::new(tx, 0),
             CancelToken::none(),

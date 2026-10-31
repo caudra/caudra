@@ -15,7 +15,7 @@ use crate::tools::registry::{
     ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolAudience, ToolContext};
+use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolContext};
 use crate::types::{ToolInput, ToolOutput};
 
 const SNIPPETS: &str = "Run JavaScript or TypeScript in an isolated runtime: compute, reshape data, and reach what the session connects it to.
@@ -114,11 +114,6 @@ impl Tool for CodeTool {
 
     fn schema(&self) -> Value {
         to_json_schema(&SCHEMA)
-    }
-
-    /// No interpreter audience: a snippet already running cannot start another.
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {

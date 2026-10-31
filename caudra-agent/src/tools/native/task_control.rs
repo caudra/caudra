@@ -7,7 +7,7 @@ use crate::{
     AgentEvent, TaskCard, ToolOutput,
     background::{MAX_REQUEST_BYTES, guidance_text},
     tools::{
-        DescriptionContext, ToolAudience, ToolContext,
+        DescriptionContext, ToolContext,
         registry::{
             ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolEffect, ToolError,
             ToolExecResult, ToolFailure, ToolInvocation,
@@ -78,9 +78,6 @@ impl Tool for TaskControl {
     }
     fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
         Cow::Owned(main_description())
-    }
-    fn audience(&self) -> ToolAudience {
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
     fn schema(&self) -> Value {
         schema(true)

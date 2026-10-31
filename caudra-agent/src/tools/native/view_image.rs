@@ -21,9 +21,7 @@ use crate::tools::registry::{
     ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{
-    BoxFuture, DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path,
-};
+use crate::tools::{BoxFuture, DescriptionContext, ToolContext, relative_path, resolve_path};
 use crate::types::ToolOutput;
 
 pub const DESCRIPTION: &str = "View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `file_read` for images.
@@ -55,12 +53,6 @@ impl Tool for ViewImage {
 
     fn schema(&self) -> Value {
         to_json_schema(&SCHEMA)
-    }
-
-    fn audience(&self) -> ToolAudience {
-        // No interpreter audience: the python_execution bridge flattens tool
-        // output to text, so the pixels could never reach the model from there.
-        ToolAudience::MAIN | ToolAudience::RESEARCH_SUB | ToolAudience::GENERAL_SUB
     }
 
     fn tool_kind(&self) -> Option<&str> {

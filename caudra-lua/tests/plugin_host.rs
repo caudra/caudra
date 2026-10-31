@@ -4194,7 +4194,7 @@ fn lua_model_suffix_reaches_parent_model_but_not_flattened_output(is_error: bool
     assert_eq!(done.is_error, is_error);
     assert_eq!(done.output.as_text(), VISIBLE_OUTPUT);
     assert_eq!(done.model_suffix(), Some(MODEL_SUFFIX));
-    let flattened = caudra_agent::tools::interpreter_bridge::flatten(&done);
+    let flattened = done.text_result();
     if is_error {
         assert_eq!(flattened.unwrap_err(), VISIBLE_OUTPUT);
     } else {
@@ -4463,7 +4463,7 @@ fn lua_tool_image_reply_maps_to_image_output() {
 
 #[test]
 fn call_tool_flattens_image_output_with_not_visible_note() {
-    use caudra_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE;
+    use caudra_agent::IMAGE_NOT_VISIBLE_NOTE;
 
     let reg = fresh_registry();
     let host = PluginHost::new(Arc::clone(&reg)).unwrap();
@@ -4497,11 +4497,8 @@ fn view_image_tool_returns_image_output() {
 
     let (reg, _host) = view_image_host();
 
-    // The python_execution bridge flattens output to text, so view_image is
-    // pointless from the interpreter.
     let audience = reg.get("view_image").unwrap().tool.audience();
     assert!(audience.contains(caudra_agent::tools::ToolAudience::MAIN));
-    assert!(!audience.contains(caudra_agent::tools::ToolAudience::INTERPRETER));
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.png");
@@ -4645,27 +4642,6 @@ fn view_image_small_gif_passes_through_unchanged() {
         decoded,
         std::fs::read(&path).unwrap(),
         "under-limit gif must ship byte-identical, not re-encoded"
-    );
-}
-
-#[test]
-fn interpreter_bridge_flattens_image_with_visibility_note() {
-    let reg = fresh_registry();
-    let host = PluginHost::new(Arc::clone(&reg)).unwrap();
-    load_img_tool(&host);
-
-    let mut ctx = caudra_agent::tools::test_support::stub_ctx(&caudra_agent::AgentMode::Build);
-    ctx.registry = Arc::clone(&reg);
-    let out = smol::block_on(caudra_agent::tools::interpreter_bridge::dispatch(
-        &ctx,
-        "img_probe",
-        &serde_json::json!({}),
-    ))
-    .unwrap();
-    assert!(out.starts_with("[image: test 1x1]"), "got: {out}");
-    assert!(
-        out.contains(caudra_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE),
-        "got: {out}"
     );
 }
 

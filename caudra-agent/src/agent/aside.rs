@@ -282,7 +282,7 @@ mod tests {
     use crate::tools::{
         DescriptionContext, EXECUTION_ENVIRONMENT_TOOL_NAME, FILE_EDIT_TOOL_NAME,
         FILE_WRITE_TOOL_NAME, FileReadTracker, READ_ONLY_TOOL_RESTRICTED, TASK_TOOL_NAME,
-        ToolEffect, interpreter_ctx,
+        ToolEffect, standalone_tool_ctx,
     };
     use crate::types::ToolOutput;
     use crate::{Envelope, EventSender};
@@ -534,7 +534,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            let ctx = interpreter_ctx(
+            let ctx = standalone_tool_ctx(
                 &AgentMode::Build,
                 &EventSender::new(tx, 0),
                 CancelToken::none(),

@@ -64,7 +64,6 @@ bitflags! {
         const MAIN         = 0b0000_0001;
         const RESEARCH_SUB = 0b0000_0010;
         const GENERAL_SUB  = 0b0000_0100;
-        const INTERPRETER  = 0b0000_1000;
     }
 }
 
@@ -78,7 +77,6 @@ pub const AUDIENCE_NAMES: &[(ToolAudience, &str)] = &[
     (ToolAudience::MAIN, "main"),
     (ToolAudience::RESEARCH_SUB, "research_sub"),
     (ToolAudience::GENERAL_SUB, "general_sub"),
-    (ToolAudience::INTERPRETER, "interpreter"),
 ];
 
 impl ToolAudience {
