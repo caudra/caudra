@@ -11,12 +11,14 @@ use caudra_agent::decisions::{
 };
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::{
-    AgentEvent, BatchProgressEvent, History, ImageMediaType, ImageSource, StoredSession, ToolOutput,
+    AgentEvent, AgentInput, AgentMode, BatchProgressEvent, History, ImageMediaType, ImageSource,
+    StoredSession, ToolOutput,
 };
 use caudra_config::UiConfig;
 use caudra_config::decisions::FeatureMode;
 use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
 use caudra_storage::StateDir;
+use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -27,7 +29,7 @@ use super::{
     stored_output,
 };
 use crate::asks::ClientProfile;
-use crate::outbound::{ConnectionId, Outbound};
+use crate::outbound::{ConnectionId, Frame, Outbound};
 use crate::{restore, translate};
 
 const CALL: &str = "structured-call";
@@ -65,6 +67,7 @@ pub(crate) fn outputs() -> Vec<ToolOutput> {
         json!({"Batch": {"entries": [{"tool": "file_read", "summary": "src/main.rs", "status": "Success", "effect": "read_only", "output": {"Plain": {"text": BODY}}}], "text": BODY}}),
         json!({"Instructions": {"blocks": [{"path": "AGENTS.md", "content": "Run tests."}]}}),
         json!({"SavedImage": {"path": "/project/image.png", "text": "Generated image"}}),
+        json!({"HtmlRender": {"media": {"sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", "bytes": 5}, "title": "Preview", "bytes": 5}}),
         json!({"WorkflowRun": {"run_id": "run-1", "display_name": "Check", "workflow_name": "check", "status": "completed", "agent_budget": 2, "created_at": 1, "updated_at": 2}}),
         json!({"Tasks": []}),
         json!({"Peers": {"kind": "sessions", "sessions": []}}),
@@ -107,6 +110,7 @@ pub(crate) fn variant(output: &ToolOutput) -> &'static str {
         ToolOutput::Instructions { .. } => "Instructions",
         ToolOutput::Image { .. } => "Image",
         ToolOutput::SavedImage { .. } => "SavedImage",
+        ToolOutput::HtmlRender { .. } => "HtmlRender",
         ToolOutput::WorkflowRun(_) => "WorkflowRun",
         ToolOutput::Tasks(_) => "Tasks",
         ToolOutput::Peers(_) => "Peers",
@@ -377,6 +381,7 @@ fn shared_sessions_project_for_each_connection(replay: bool) {
 #[test_case("ReadCode"; "read_code")]
 #[test_case("TodoList"; "todos")]
 #[test_case("Diff"; "diff")]
+#[test_case("HtmlRender"; "html_render")]
 fn saved_output_replays_with_the_same_structured_body(kind: &str) {
     let temp = TempDir::new().unwrap();
     let storage = StateDir::from_path(temp.path().into());
@@ -447,4 +452,52 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
             .pointer("/_meta/caudra/output")
             .is_none()
     }));
+}
+
+#[test_case(false; "live")]
+#[test_case(true; "replay")]
+fn prompt_media_stays_inline_only_for_plain_clients(replay: bool) {
+    let temp = TempDir::new().unwrap();
+    let store = MediaStore::new(&StateDir::from_path(temp.path().into()));
+    let input = AgentInput {
+        message: String::new(),
+        message_id: None,
+        mode: AgentMode::Build,
+        plan: None,
+        images: vec![ImageSource::new(ImageMediaType::Png, Arc::from("aGVsbG8="))],
+        mentions: Vec::new(),
+        commits: Vec::new(),
+        preamble: Vec::new(),
+        thinking: Default::default(),
+        fast: false,
+        prompt: None,
+        resume: false,
+    };
+    let updates = translate::prompt_echo(&input, &store);
+    let (plain, plain_frames) =
+        Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES);
+    let (rich, rich_frames) = Outbound::connection(ConnectionId::next(), usize::MAX, INLINE_BYTES);
+    rich.structured(true);
+    let sid = SessionId::new("media-session");
+    let session = plain.session();
+    if replay {
+        session
+            .attach_snapshot(&plain, &sid, updates.clone(), None)
+            .unwrap();
+        session.attach_snapshot(&rich, &sid, updates, None).unwrap();
+    } else {
+        session.join(&rich);
+        for update in updates {
+            session.session_update(&sid, update);
+        }
+    }
+    let image = |frame: Frame| frame.message().pointer("/params/update/content").cloned();
+    let plain = plain_frames.queue.try_iter().find_map(image).unwrap();
+    let rich = rich_frames.queue.try_iter().find_map(image).unwrap();
+    assert_eq!(plain["data"], "aGVsbG8=");
+    assert_eq!(rich["data"], "");
+    assert_eq!(
+        rich["_meta"]["caudra"]["media"]["sha256"],
+        MediaHash::of(b"hello").as_str()
+    );
 }

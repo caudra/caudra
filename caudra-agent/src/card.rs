@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::BatchToolStatus;
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
+use crate::tools::native::html_render;
 use crate::tools::native::peers::{
     LIST_NAME as LIST_SESSIONS_TOOL_NAME, PUBLISH_NAME as PUBLISH_MESSAGE_TOOL_NAME,
     READ_NAME as READ_TOPIC_TOOL_NAME, SEND_NAME as SEND_MESSAGE_TOOL_NAME,
@@ -571,7 +572,7 @@ impl ScrollWindow {
 /// The tools whose card is a row with its picture under it, folded and opened
 /// from that row the way a read's is, rather than a card that rests open with
 /// no row to fold back to.
-const PICTURE_ROW_TOOLS: &[&str] = &[VIEW_IMAGE_TOOL_NAME];
+const PICTURE_ROW_TOOLS: &[&str] = &[VIEW_IMAGE_TOOL_NAME, html_render::NAME];
 
 #[cfg(test)]
 mod tests {
@@ -580,6 +581,19 @@ mod tests {
 
     use super::{CardPolicy, Tense};
     use crate::tools::ToolEffect;
+
+    #[test_case((); "html_render_rests_open")]
+    fn renders_rest_open(_: ()) {
+        let hints = CardPolicy::default().hints(
+            super::html_render::NAME,
+            ToolEffect::Isolated,
+            "Preview",
+            Tense::Past,
+            false,
+        );
+        assert!(hints.row);
+        assert!(!hints.collapsed);
+    }
 
     #[test_case("file_read", ToolEffect::ReadOnly, "file_read", true, false; "configured_read")]
     #[test_case("file_read", ToolEffect::ReadOnly, "file_write", false, false; "unconfigured_read")]

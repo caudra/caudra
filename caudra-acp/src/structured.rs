@@ -37,7 +37,7 @@ pub(crate) const INLINE_BYTES: usize = 256 * 1024;
 pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
-const STRUCTURED_FIELDS: [&str; 4] = ["output", "card", "preview", "annotation"];
+const STRUCTURED_FIELDS: [&str; 5] = ["output", "card", "preview", "annotation", "documents"];
 pub(crate) const REQUIRED: &str =
     "Initialize with caudra/structuredOutput: 1 to read structured output";
 const INVALID_PAGE: &str =
@@ -218,6 +218,11 @@ pub(crate) fn replay(
     registry: &ToolRegistry,
     policy: &CardPolicy,
 ) {
+    let documents: HashMap<_, _> = history
+        .as_slice()
+        .iter()
+        .flat_map(|message| message.tool_result_documents.iter())
+        .collect();
     let mut calls: HashMap<_, _> = history
         .as_slice()
         .iter()
@@ -274,7 +279,11 @@ pub(crate) fn replay(
                 } else {
                     Tense::Past
                 };
-                json!({ "output": output, "card": policy.hints(name, *effect, title, tense, false) })
+                let mut fields = json!({ "output": output, "card": policy.hints(name, *effect, title, tense, false) });
+                if let Some(documents) = documents.get(&id) {
+                    fields["documents"] = json!(documents);
+                }
+                fields
             }
             _ => continue,
         };
@@ -401,6 +410,9 @@ impl Stream {
                 );
             }
             AgentEvent::ToolDone(done) => {
+                if !done.documents.is_empty() {
+                    fields.insert("documents".into(), json!(done.documents));
+                }
                 let (effect, header) = self
                     .calls
                     .remove(&done.id)
@@ -501,6 +513,21 @@ pub(crate) enum Legacy {
     Unchanged,
     Dropped,
     Stripped(Arc<str>),
+}
+
+pub(crate) fn media_projection(line: &str) -> Option<Arc<str>> {
+    if !line.contains("\"media\"") || !line.contains("\"image\"") {
+        return None;
+    }
+    let mut value: Value = serde_json::from_str(line).ok()?;
+    let content = value.pointer_mut("/params/update/content")?;
+    if content.get("type")?.as_str()? != "image"
+        || content.pointer("/_meta/caudra/media/sha256").is_none()
+    {
+        return None;
+    }
+    content["data"] = json!("");
+    Some(value.to_string().into())
 }
 
 pub(crate) fn legacy(line: &str) -> Legacy {

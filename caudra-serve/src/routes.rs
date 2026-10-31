@@ -117,6 +117,11 @@ pub(crate) fn router(state: AppState) -> Router {
             require_credential,
         ));
     let api = Router::new()
+        .route(crate::media::PATH, get(crate::media::get))
+        .route(
+            crate::media::FRAME_TICKET_PATH,
+            post(crate::media::frame_ticket),
+        )
         .merge(crate::workbench::routes())
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
@@ -151,6 +156,7 @@ pub(crate) fn router(state: AppState) -> Router {
             require_credential,
         ));
     pages(Router::new())
+        .route(crate::media::FRAME_PATH, get(crate::media::frame))
         .merge(crate::workbench::socket_routes())
         .route(
             LOGIN_PATH,
@@ -172,11 +178,19 @@ pub(crate) fn router(state: AppState) -> Router {
 /// Caching and the CSP default to the strictest values; only the web UI's
 /// own files set theirs.
 async fn harden_responses(request: Request, next: Next) -> Response {
+    let media = request.uri().path().starts_with(crate::media::PREFIX);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     for (name, value) in [
         (CACHE_CONTROL, NO_STORE),
-        (CONTENT_SECURITY_POLICY, ONLY_OWN_RESOURCES),
+        (
+            CONTENT_SECURITY_POLICY,
+            if media {
+                crate::media::CSP
+            } else {
+                ONLY_OWN_RESOURCES
+            },
+        ),
     ] {
         headers
             .entry(name)

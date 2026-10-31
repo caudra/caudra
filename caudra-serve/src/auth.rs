@@ -153,11 +153,16 @@ impl fmt::Debug for LoginCode {
 #[serde(transparent)]
 pub(crate) struct DeviceToken(String);
 
-/// Opens one WebSocket, once, within [`TICKET_LIFETIME`] of being minted,
-/// because a browser cannot send a bearer token when it opens one.
+/// Authorizes one scoped browser request that cannot carry a bearer header.
 #[derive(Serialize)]
 #[serde(transparent)]
 pub(crate) struct Ticket(String);
+
+impl Ticket {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
 
 impl fmt::Debug for Ticket {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

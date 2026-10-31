@@ -9678,6 +9678,7 @@ mod tests {
                 text: SAVED_TEXT.into(),
             },
             Shown::SavedFile | Shown::MissingFile => ToolOutput::SavedImage {
+                media: None,
                 path: path.display().to_string(),
                 text: SAVED_TEXT.into(),
                 generated: None,

@@ -9,6 +9,7 @@ pub const HISTORY_MODULE: &str = "history";
 pub const MCP_MODULE: &str = "mcp";
 pub const DECISIONS_MODULE: &str = "decisions";
 pub const IMAGE_MODULE: &str = "image";
+pub const RENDER_MODULE: &str = "render";
 pub const HOST_MODULE: &str = "host";
 pub const WORKFLOW_MODULE: &str = "workflow";
 pub const AUTOMATION_MODULE: &str = "automation";
@@ -273,6 +274,7 @@ mod tests {
                 "history.search",
                 "history.read",
                 "image.generate",
+                "render.html",
                 "workflow.start"
             ]
         );

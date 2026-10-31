@@ -12,6 +12,7 @@
 pub mod automation;
 pub mod batch;
 pub mod code;
+pub mod html_render;
 pub mod image_generate;
 pub mod memory;
 pub mod peers;
@@ -137,6 +138,13 @@ fn entries(
             workflow::WorkflowTool,
             ToolEffect::Orchestrator,
             workflow::DESCRIPTION,
+        ));
+    }
+    if features.enabled(Feature::Serve) {
+        entries.push(entry(
+            html_render::HtmlRender,
+            ToolEffect::Isolated,
+            html_render::DESCRIPTION,
         ));
     }
     if features.enabled(Feature::Automations) {

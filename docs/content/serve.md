@@ -143,6 +143,18 @@ Session links also select a panel, such as `/sessions/<id>?panel=terminal`. `pan
 
 The page may load only the server's own scripts, styles, images, and fonts, and connect only to the server, including WebSockets to the same host and port. Inline scripts are blocked. The only inline styles allowed are the ones the page adds itself, such as the scroll lock while the sidebar is open on a narrow screen. Those carry a nonce that changes on every load.
 
+## Media and HTML previews (experimental)
+
+The `render` module of the `code` tool publishes HTML for charts, diagrams, mockups, and wide tables. It requires `[experimental] serve = true` and a session open in the TUI or attached to an ACP client with `caudra/structuredOutput: 1`. The module becomes unavailable when no capable client remains. The TUI card shows the title, byte count, and a link to a local sandboxed preview.
+
+The agent calls `await render.html(html, title=None)`. HTML is limited to 2 MiB. The result contains `media`, `url`, and `title`. `media.sha256` identifies the stored page, and `url` is `/api/media/<sha256>`. Pages allow scripts inside a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked. Do not include secrets in a page.
+
+`GET /api/media/{sha256}` requires the same bearer token as other API requests. It serves only hashes referenced by current sessions in the server's state directory. Unknown or unreferenced hashes return `404`. Responses sniff the content type from bytes, use a safe inline filename, and carry a sandbox CSP and `X-Content-Type-Options: nosniff`. ETags support `If-None-Match`, and one byte range supports `Range` and `If-Range`. The direct endpoint disables scripts.
+
+HTML previews use a separate document so the app keeps its strict CSP. An authenticated `POST /api/media/{sha256}/frame-ticket` returns `{url}` for a stored `HtmlRender` page. The client sets that relative URL as an iframe's `src` with `sandbox="allow-scripts"`, never `allow-same-origin`. The ticket expires after 30 seconds and works once. Reloading the frame requires a fresh ticket. The frame response enforces the sandbox and allows only same-origin ancestors. It cannot access the parent page's storage or make fetch requests. Do not use `srcdoc`, which inherits the app's stricter CSP and blocks preview scripts.
+
+Structured `Image` outputs use `source.sha256`. New generated `SavedImage` outputs use `media.sha256`, so the preview survives changes to the saved file. Older path-only outputs use the worktree read endpoint when `path` is inside that worktree. Prompt images use `content._meta.caudra.media.sha256` and leave `data` empty for structured clients. Other clients keep inline image data. PDF attachments appear in `_meta.caudra.documents`, with `stored.sha256` when their bytes are available. Fetch these hashes through the media endpoint, then use a browser object URL where an image or document viewer cannot send an authorization header. Never put bearer tokens in URLs.
+
 ## Chat
 
 Type a project directory in the main pane and press **New session**. The session opens at `/sessions/<id>`, so a reload or a copy of the link in another tab opens the same session. The address names only the session: the page asks the server's session list where the session runs and loads it there, so a link cannot choose the directory. When the server does not list the session, the page asks you for the project directory.

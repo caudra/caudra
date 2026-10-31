@@ -321,6 +321,10 @@ impl Queue {
         self.load.structured.store(enabled, Ordering::Relaxed);
     }
 
+    pub(super) fn renders_html(&self) -> bool {
+        self.load.structured.load(Ordering::Relaxed) && !self.cut_off()
+    }
+
     /// Whether its lines are limited, as every connection's but stdio's are.
     pub(super) fn limited(&self) -> bool {
         self.max_line != UNLIMITED_LINE_BYTES
@@ -345,6 +349,9 @@ impl Queue {
     /// where even that takes more than its budget.
     pub(super) fn push(&self, shaped: &Shaped<'_>, flush: bool) -> Pushed {
         if self.load.structured.load(Ordering::Relaxed) {
+            if let Some(line) = structured::media_projection(shaped.line) {
+                return self.push_shaped(&Shaped::live(&line, [self]), flush);
+            }
             return self.push_shaped(shaped, flush);
         }
         match structured::legacy(shaped.line) {
@@ -431,7 +438,14 @@ impl Queue {
 
     fn replay_projection(&self, replay: &ShapedReplay<'_>) -> Vec<Line> {
         if self.load.structured.load(Ordering::Relaxed) {
-            return replay.lines_for(self.max_line).to_vec();
+            let lines: Vec<_> = replay
+                .lines
+                .iter()
+                .map(|line| structured::media_projection(line).unwrap_or_else(|| Arc::clone(line)))
+                .collect();
+            return ShapedReplay::new(&lines, [self.max_line])
+                .lines_for(self.max_line)
+                .to_vec();
         }
         let lines: Vec<_> = replay
             .lines

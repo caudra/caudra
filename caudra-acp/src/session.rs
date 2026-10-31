@@ -11,6 +11,7 @@ use agent_client_protocol_schema::v1::{
     SessionUpdate, StopReason, TextContent,
 };
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::code::render::RenderHost;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
@@ -29,6 +30,7 @@ use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{ThinkingConfig, add_cost};
 use caudra_storage::id::CaudraId;
+use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
 use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, WeakSender};
@@ -262,7 +264,7 @@ impl SessionState {
     /// other could see it.
     fn echo(&self, prompter: &Caller, input: &AgentInput) -> Vec<SessionUpdate> {
         if self.outbound.reaches_beyond(prompter.connection) {
-            translate::prompt_echo(input)
+            translate::prompt_echo(input, &MediaStore::new(&self.handle.state_dir))
         } else {
             Vec::new()
         }
@@ -556,6 +558,12 @@ impl EventPump {
             mut child,
             background,
         } = self;
+        let render_outbound = outbound.clone();
+        let _render_host = sid
+            .0
+            .parse()
+            .ok()
+            .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
         let _task_watch = background
             .map(|background| smol::spawn(watch_tasks(background, outbound.clone(), sid.clone())));
         let turn = TurnOutput {

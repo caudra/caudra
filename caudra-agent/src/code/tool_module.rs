@@ -6,11 +6,11 @@ use serde_json::{Map, Value, json};
 
 use super::args::bind;
 use super::module::{HostModule, MemberDoc, ModuleDoc, Prepared, ToolCallPlan};
-use super::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE, WORKFLOW_MODULE};
+use super::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE, RENDER_MODULE, WORKFLOW_MODULE};
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use crate::automation::handle::AutomationHandle;
-use crate::tools::native::{automation, workflow};
+use crate::tools::native::{automation, html_render, workflow};
 use crate::tools::{
     AUTOMATION_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME, IMAGE_GENERATE_TOOL_NAME, ToolContext,
     WORKFLOW_TOOL_NAME,
@@ -66,6 +66,29 @@ static IMAGE: ToolBacking = ToolBacking {
             "aspect_ratio",
             "seed",
         ],
+    }],
+};
+
+static RENDER: ToolBacking = ToolBacking {
+    doc: &RENDER_DOC,
+    tool: html_render::NAME,
+    methods: &[ToolMethod {
+        member: "html",
+        action: None,
+        params: &["html", "title"],
+    }],
+};
+
+pub static RENDER_DOC: ModuleDoc = ModuleDoc {
+    namespace: RENDER_MODULE,
+    summary: "`render`: publish an HTML page in the chat with `render.html`. Read `help(\"render\")` first.",
+    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires experimental.serve and the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.",
+    members: &[MemberDoc {
+        name: "html",
+        signature: "html(html: str, title: str | None = None) -> dict[str, Any]",
+        awaited: true,
+        read_first: true,
+        page: "Publishes up to 2 MiB of HTML. Returns {media, url, title}, where media contains sha256 and bytes, url is the relative authenticated /api/media/<sha256> address, and title is optional. The TUI shows a link to a sandboxed local preview. Example: `page = await render.html(\"<h1>Results</h1><p>All checks passed.</p>\", title=\"Results\")`.",
     }],
 };
 
@@ -279,6 +302,14 @@ pub struct ToolModule {
 }
 
 impl ToolModule {
+    pub fn render(ctx: &ToolContext) -> Self {
+        Self::of(
+            ctx,
+            &RENDER,
+            html_render::UNAVAILABLE,
+            html_render::available(ctx),
+        )
+    }
     pub fn image(ctx: &ToolContext) -> Self {
         Self::of(ctx, &IMAGE, IMAGE_UNAVAILABLE, true)
     }
@@ -380,10 +411,14 @@ impl HostModule for ToolModule {
 /// card's own fields for the outputs that have them.
 pub fn output_value(output: &ToolOutput) -> Option<Value> {
     match output {
+        ToolOutput::HtmlRender { media, title, .. } => {
+            Some(json!({"media": media, "url": html_render::url(media), "title": title}))
+        }
         ToolOutput::SavedImage {
             path,
             text,
             generated,
+            ..
         } => {
             let mut value = json!({PATH_FIELD: path, TEXT_FIELD: text});
             if let Some(generated) = generated {
@@ -424,6 +459,7 @@ mod tests {
     /// Every member a module documents is a call it makes, and each tool it makes calls of is
     /// one of the tools only modules reach.
     #[test_case(&IMAGE ; "image")]
+    #[test_case(&RENDER ; "render")]
     #[test_case(&HOST ; "host")]
     #[test_case(&WORKFLOW ; "workflow")]
     #[test_case(&AUTOMATION ; "automation")]
@@ -464,6 +500,7 @@ mod tests {
     #[test]
     fn a_saved_image_reads_as_its_path() {
         let output = ToolOutput::SavedImage {
+            media: None,
             path: "a.png".to_owned(),
             text: "saved".to_owned(),
             generated: None,
@@ -477,6 +514,7 @@ mod tests {
     #[test]
     fn a_generated_image_also_reads_as_its_model_and_cost() {
         let output = ToolOutput::SavedImage {
+            media: None,
             path: "a.png".to_owned(),
             text: "saved".to_owned(),
             generated: Some(ImageProvenance {

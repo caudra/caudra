@@ -634,6 +634,12 @@ impl Drop for ReplayRead {
 }
 
 impl Outbound {
+    pub(crate) fn renders_html(&self) -> bool {
+        locked(&self.0)
+            .members
+            .values()
+            .any(|member| member.queue.renders_html())
+    }
     pub(crate) fn structured(&self, enabled: bool) {
         for member in locked(&self.0).members.values() {
             member.queue.structured(enabled);

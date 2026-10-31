@@ -30,6 +30,7 @@ use fork_tab::ForkLaunch;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
+use caudra_agent::tools::native::html_render;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, Report, eyre};
 use peers::{PeerRegistration, Release};
@@ -5297,17 +5298,25 @@ impl<'t> EventLoop<'t> {
             }
             Action::OpenUrl(target) => {
                 if terminal::local_url_opener_available() {
-                    let valid = url::Url::parse(&target).is_ok_and(|url| {
-                        matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
-                    });
-                    if !valid {
-                        self.sessions[idx]
-                            .app
-                            .flash(format!("Invalid web URL: {target}"));
-                    } else if let Err(error) = open::that(&target) {
-                        self.sessions[idx]
-                            .app
-                            .flash(format!("Failed to open URL: {error}"));
+                    if let Some(path) = html_render::local_preview_target(&target) {
+                        if let Err(error) = open::that(&path) {
+                            self.sessions[idx]
+                                .app
+                                .flash(format!("Failed to open preview: {error}"));
+                        }
+                    } else {
+                        let valid = url::Url::parse(&target).is_ok_and(|url| {
+                            matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                        });
+                        if !valid {
+                            self.sessions[idx]
+                                .app
+                                .flash(format!("Invalid web URL: {target}"));
+                        } else if let Err(error) = open::that(&target) {
+                            self.sessions[idx]
+                                .app
+                                .flash(format!("Failed to open URL: {error}"));
+                        }
                     }
                 }
             }

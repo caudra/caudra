@@ -259,17 +259,19 @@ mod tests {
                 "history.search",
                 "history.read",
                 "image.generate",
+                "render.html",
                 "workflow.start"
             ]
         );
         for line in [
             "Before the first `history.search` or `history.read`, read `help(\"history\")`.",
             "Before the first `image.generate`, read `help(\"image\")`.",
+            "Before the first `render.html`, read `help(\"render\")`.",
             "Before the first `workflow.start`, read `help(\"workflow\")`.",
         ] {
             assert!(DESCRIPTION.contains(line), "{line}");
         }
-        assert_eq!(DESCRIPTION.matches(READ_FIRST_LEAD).count(), 3);
+        assert_eq!(DESCRIPTION.matches(READ_FIRST_LEAD).count(), 4);
     }
 
     #[test_case(json!(null), Some(DEFAULT_TIMEOUT_SECS) ; "null_means_omitted")]

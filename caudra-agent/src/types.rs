@@ -19,7 +19,7 @@ use caudra_storage::background::{JobKind, JobOwner, ShellJobMetadata};
 use caudra_storage::cache_warming::{CacheWarmEpisode, HitSamples};
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::CaudraId;
-use caudra_storage::media::MediaStore;
+use caudra_storage::media::{MediaStore, StoredMedia};
 use caudra_storage::sessions::UnrecordedCall;
 use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::tool_ledger::ToolOutcome;
@@ -2232,10 +2232,17 @@ pub enum ToolOutput {
     SavedImage {
         path: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media: Option<StoredMedia>,
         /// The model that drew it and what that cost, absent from saves
         /// before image models had a class of their own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         generated: Option<ImageProvenance>,
+    },
+    HtmlRender {
+        media: StoredMedia,
+        title: Option<String>,
+        bytes: u64,
     },
     /// A workflow run the transcript follows live and restores settled.
     WorkflowRun(Box<WorkflowRunCard>),
@@ -2794,6 +2801,10 @@ impl ToolOutput {
             Self::Batch { text, .. } | Self::Image { text, .. } | Self::SavedImage { text, .. } => {
                 text.clone()
             }
+            Self::HtmlRender { media, title, .. } => json!({
+                "media": media, "url": crate::tools::native::html_render::url(media), "title": title
+            })
+            .to_string(),
             Self::Instructions { blocks } => {
                 let mut out = String::new();
                 append_instructions(&mut out, blocks);
@@ -6309,6 +6320,7 @@ mod tests {
 
     fn saved_image() -> ToolOutput {
         ToolOutput::SavedImage {
+            media: None,
             path: SAVED_IMAGE_PATH.into(),
             text: SAVED_IMAGE_TEXT.into(),
             generated: None,
@@ -6335,6 +6347,7 @@ mod tests {
     #[test_case(ImageCost::Unpriced, IMAGE_MODEL; "unpriced")]
     fn a_generated_image_is_annotated_with_its_model_and_cost(cost: ImageCost, expected: &str) {
         let output = ToolOutput::SavedImage {
+            media: None,
             path: SAVED_IMAGE_PATH.into(),
             text: SAVED_IMAGE_TEXT.into(),
             generated: Some(ImageProvenance {
