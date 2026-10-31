@@ -106,7 +106,7 @@ const codeOutput = z.strictObject({
   repaired_lines: z.array(z.strictObject({ line: count, text: z.string() })).optional(),
   ran_as: z.string().optional(), printed_repeats: z.array(count).optional(), result_repeats: count.optional(), duration_ms: count.optional(),
 })
-const taskCard = z.strictObject({
+export const taskCardSchema = z.strictObject({
   kind: z.string(), owner: json, shell: json.optional(), task_id: z.string(), invocation_id: z.string(),
   call_id: z.string(), root_call_id: z.string(), label: z.string(), state: z.string(), background: z.boolean(), mode: z.string(),
   generation: count, created_at: count, updated_at: count, result: json.optional(),
@@ -122,7 +122,7 @@ const peers = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("work"), work: z.array(json) }),
   z.strictObject({ kind: z.literal("reported"), work: json }),
 ])
-const workflowRun = z.strictObject({
+export const workflowRunSchema = z.strictObject({
   run_id: z.string(), display_name: z.string(), workflow_name: z.string(),
   status: z.enum(["active", "paused", "budget_limited", "interrupted", "completed", "cancelled", "failed"]),
   phase: z.string().optional(), phases: strings, phase_history: z.array(z.strictObject({ title: z.string(), started_at: count })),
@@ -157,7 +157,7 @@ export const toolOutputSchema = z.union([
   z.strictObject({ Image: z.strictObject({ source: imageSource, text: z.string() }) }),
   z.strictObject({ SavedImage: z.strictObject({ path: z.string(), text: z.string(), media: storedMediaSchema.optional(), generated: z.strictObject({ model: z.string(), cost: json }).optional() }) }),
   z.strictObject({ HtmlRender: htmlRenderSchema }),
-  z.strictObject({ WorkflowRun: workflowRun }), z.strictObject({ Tasks: z.array(taskCard) }),
+  z.strictObject({ WorkflowRun: workflowRunSchema }), z.strictObject({ Tasks: z.array(taskCardSchema) }),
   z.strictObject({ Peers: peers }), z.strictObject({ Mcp: mcpOutput }), z.strictObject({ Code: codeOutput }),
 ])
 

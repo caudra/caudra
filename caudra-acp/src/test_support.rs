@@ -37,7 +37,7 @@ use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::SessionState;
-use crate::turn::{OwedPrompt, PromptIdentity};
+use crate::turn::{Echo, OwedPrompt, PromptIdentity};
 use crate::{AcpAccounts, AcpParams, AcpRuntime, AcpRuntimeGuard, AcpRuntimeResolver, locked};
 
 pub(crate) const ANSWERED_ID: i64 = 1001;
@@ -57,6 +57,7 @@ pub(crate) const MCP_TOOL_CALL: &str = "toolu_mcp";
 pub(crate) const MCP_FIELD: &str = "branch";
 pub(crate) const CANCELLED: &str = "cancelled";
 pub(crate) const AVAILABLE_COMMANDS_UPDATE: &str = "available_commands_update";
+pub(crate) const USER_MESSAGE_CHUNK: &str = "user_message_chunk";
 /// Sells fast mode, which a test cannot make up the way it makes up levels.
 pub(crate) const FAST_SPEC: &str = "anthropic/claude-opus-5";
 pub(crate) const LEVELS: [&str; 3] = ["low", "medium", "high"];
@@ -274,7 +275,7 @@ pub(crate) fn owed(id: i64) -> OwedPrompt {
     OwedPrompt::new(
         caller(id),
         PromptIdentity::new(CaudraId::generate().to_string()),
-        Vec::new(),
+        Echo::default(),
     )
 }
 

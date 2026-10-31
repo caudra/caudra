@@ -19,7 +19,9 @@ use caudra_config::decisions::FeatureMode;
 use caudra_providers::{Billing, ContentBlock, Message, Role, TokenUsage};
 use caudra_storage::StateDir;
 use caudra_storage::media::{MediaHash, MediaStore};
+use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::usage_ledger::LedgerPurpose;
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -452,6 +454,44 @@ fn saved_output_replays_with_the_same_structured_body(kind: &str) {
             .pointer("/_meta/caudra/output")
             .is_none()
     }));
+}
+
+/// A page of a stored output reads that output's row alone, so a session
+/// whose history no longer loads still pages it.
+#[test]
+fn a_stored_output_pages_without_loading_its_session() {
+    let temp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(temp.path().into());
+    let output: ToolOutput =
+        serde_json::from_value(json!({"Plain": {"text": BODY.repeat(INLINE_BYTES)}})).unwrap();
+    let (deferred, Some(text)) = bounded(&output).unwrap() else {
+        panic!("the output is inline");
+    };
+    let mut session = StoredSession::new(MODEL, CWD);
+    session.replace_messages(History::new(vec![Message::user(BODY.into())]).into_items());
+    session.insert_tool_output(CALL.into(), output);
+    session.save(&storage).unwrap();
+    Connection::open(temp.path().join(SESSIONS_DB_FILE))
+        .unwrap()
+        .execute("UPDATE main_history_items SET payload = X'00'", [])
+        .unwrap();
+    let request = OutputRequest {
+        session_id: SessionId::new(session.id.to_string()),
+        tool_call_id: CALL.into(),
+        handle: deferred["handle"].as_str().unwrap().to_owned(),
+        offset: 0,
+        limit: PAGE_BYTES,
+    };
+
+    let stored = stored_output(&storage, &request).unwrap();
+
+    let loaded: Result<StoredSession, _> =
+        SessionDatabase::open_read_only(&storage).and_then(|db| db.load(session.id));
+    assert!(loaded.is_err(), "the damaged history still loads");
+    assert_eq!(
+        serde_json::to_value(page(&stored, &request).unwrap()).unwrap()["text"],
+        text[..PAGE_BYTES]
+    );
 }
 
 #[test_case(false; "live")]

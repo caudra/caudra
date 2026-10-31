@@ -76,10 +76,10 @@ use super::change_stores::{ChangeStores, registered_change_stores, release_every
 use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    Pin, ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session, SessionArrangement,
-    SessionError, SessionListing, SessionLocation, SessionMeta, SessionRelocation,
-    SessionRelocationResult, SessionSummary, StoredSubagent, StoredSubagentOutcome,
-    StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
+    ListingKey, Pin, ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session,
+    SessionArrangement, SessionError, SessionListing, SessionLocation, SessionMeta,
+    SessionRelocation, SessionRelocationResult, SessionSummary, StoredSubagent,
+    StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
 };
 use crate::automation::{
     SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
@@ -149,7 +149,7 @@ pub const WAL_RETENTION_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
-const MAX_TITLE_BYTES: usize = 1024;
+pub const MAX_TITLE_BYTES: usize = 1024;
 const TITLE_FIELD: &str = "session title";
 const MAX_OWNER_CHECKPOINTS: usize = 128;
 const MAX_OWNER_CHECKPOINT_MESSAGES: usize = 16_384;
@@ -3616,6 +3616,31 @@ impl SessionDatabase {
         Ok(loaded)
     }
 
+    /// One rich tool output, read without the session around it. An output
+    /// this build cannot read is none, as a load leaves it out.
+    pub fn tool_output<T: DeserializeOwned>(
+        &self,
+        session: CaudraId,
+        tool_id: &str,
+    ) -> Result<Option<T>, SessionError> {
+        let Some(stored) = self
+            .connection
+            .query_row(
+                "SELECT payload FROM tool_outputs WHERE session_id = ?1 AND tool_id = ?2",
+                params![session.as_bytes().as_slice(), tool_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(decode_readable_payload(&stored, "payload")?
+            .inspect_err(|error| {
+                warn!(session_id = %session, tool_id, error, "skipping a stored tool output this build cannot read");
+            })
+            .ok())
+    }
+
     pub fn load_with_cursor_for_session<M, U, T>(
         &self,
         id: CaudraId,
@@ -3680,30 +3705,38 @@ impl SessionDatabase {
         local_session_locations_on(&self.connection, None)
     }
 
-    /// Up to `limit` local sessions, newest first, optionally only those in
-    /// `cwd`, starting after the `(updated_at, id)` key a previous page ended on.
+    /// Up to `limit` local sessions, optionally only those in `cwd`, the
+    /// archived ones alone or the others, starting after the key a previous
+    /// page ended on. The pinned ones come first by their place, then the
+    /// rest newest first, as the projects listing orders them.
     pub fn local_session_page(
         &self,
         cwd: Option<&str>,
-        after: Option<(u64, CaudraId)>,
+        archived: bool,
+        after: Option<&ListingKey>,
         limit: usize,
     ) -> Result<Vec<SessionListing>, SessionError> {
         let local = StoredWorkspaceBinding::local_from_cwd("");
         let after_updated = after
-            .map(|(updated_at, _)| to_i64(updated_at, "sessions.updated_at"))
+            .map(|key| to_i64(key.updated_at, "sessions.updated_at"))
             .transpose()?;
-        let after_id = after.map(|(_, id)| id.as_bytes().to_vec());
         let mut statement = self.connection.prepare(
-            "SELECT id, title, cwd, model, updated_at FROM sessions \
+            "SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
              WHERE workspace_source IN ('', ?1) AND (?2 IS NULL OR cwd = ?2) \
-             AND (?3 IS NULL OR updated_at < ?3 OR (updated_at = ?3 AND id < ?4)) \
-             ORDER BY updated_at DESC, id DESC LIMIT ?5",
+             AND (archived_at IS NOT NULL) = ?3 \
+             AND (?5 IS NULL OR (pin_order IS NULL) > (?4 IS NULL) \
+              OR ((pin_order IS NULL) = (?4 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?4, 0) \
+               OR (coalesce(pin_order, 0) = coalesce(?4, 0) \
+                AND (updated_at < ?5 OR (updated_at = ?5 AND id < ?6)))))) \
+             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?7",
         )?;
         let mut rows = statement.query(params![
             local.trust_anchor().as_str(),
             cwd,
+            archived,
+            after.and_then(|key| key.pin_order),
             after_updated,
-            after_id,
+            after.map(|key| key.id.as_bytes().to_vec()),
             to_i64(limit, "session page limit")?,
         ])?;
         let mut listings = Vec::new();
@@ -3714,6 +3747,13 @@ impl SessionDatabase {
                 cwd: row.get(2)?,
                 model: row.get(3)?,
                 updated_at: from_i64(row.get(4)?, "sessions.updated_at")?,
+                arrangement: SessionArrangement {
+                    pin_order: row.get(5)?,
+                    archived_at: row
+                        .get::<_, Option<i64>>(6)?
+                        .map(|at| from_i64(at, "sessions.archived_at"))
+                        .transpose()?,
+                },
             });
         }
         Ok(listings)
@@ -12258,9 +12298,13 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .collect();
         expected.sort_unstable_by(|left, right| right.cmp(left));
 
-        let first = database.local_session_page(Some(CWD), None, PAGE).unwrap();
-        let last = first.last().map(|row| (row.updated_at, row.id));
-        let second = database.local_session_page(Some(CWD), last, PAGE).unwrap();
+        let first = database
+            .local_session_page(Some(CWD), false, None, PAGE)
+            .unwrap();
+        let last = first.last().map(SessionListing::key);
+        let second = database
+            .local_session_page(Some(CWD), false, last.as_ref(), PAGE)
+            .unwrap();
         let paged: Vec<_> = first
             .iter()
             .chain(&second)
@@ -12271,11 +12315,72 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert!(first.iter().chain(&second).all(|row| row.model == MODEL));
         assert_eq!(
             database
-                .local_session_page(None, None, saved.len() + 1)
+                .local_session_page(None, false, None, saved.len() + 1)
                 .unwrap()
                 .len(),
             saved.len()
         );
+    }
+
+    /// Paging one row at a time visits the pinned sessions first in their
+    /// place, ties newest first, then the rest newest first; archived ones
+    /// only page on their own.
+    #[test]
+    fn local_session_pages_list_pins_first_and_archived_apart() {
+        const PINS_FIRST: &str = "pinned sessions lead in their place";
+        const ARCHIVED_APART: &str = "archived sessions page on their own";
+        const KEY_ORDER_AGREES: &str = "the query pages in the order ListingKey sorts in";
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let placed: [(u64, Option<i64>, bool); 7] = [
+            (9, None, false),
+            (1, Some(1), false),
+            (2, Some(0), false),
+            (5, None, false),
+            (3, Some(1), false),
+            (7, None, true),
+            (8, Some(0), true),
+        ];
+        for (updated_at, pin_order, archived) in placed {
+            let mut session = TestSession::new(MODEL, CWD);
+            session.updated_at = updated_at;
+            database.save(&session, None).unwrap();
+            if let Some(order) = pin_order {
+                database.set_pin(session.id, Pin::At(order)).unwrap();
+            }
+            database.set_archived(session.id, archived).unwrap();
+        }
+        let walk = |archived: bool| {
+            let mut visited = Vec::new();
+            let mut after = None;
+            loop {
+                let page = database
+                    .local_session_page(None, archived, after.as_ref(), 1)
+                    .unwrap();
+                let Some(row) = page.first() else {
+                    assert!(visited.is_sorted(), "{KEY_ORDER_AGREES}");
+                    break visited
+                        .iter()
+                        .map(|key: &ListingKey| (key.updated_at, key.pin_order))
+                        .collect::<Vec<_>>();
+                };
+                after = Some(row.key());
+                visited.push(row.key());
+            }
+        };
+
+        assert_eq!(
+            walk(false),
+            [
+                (2, Some(0)),
+                (3, Some(1)),
+                (1, Some(1)),
+                (9, None),
+                (5, None)
+            ],
+            "{PINS_FIRST}"
+        );
+        assert_eq!(walk(true), [(8, Some(0)), (7, None)], "{ARCHIVED_APART}");
     }
 
     #[test]

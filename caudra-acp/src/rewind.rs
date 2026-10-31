@@ -1,15 +1,24 @@
-use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, SessionId};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, Meta, SessionId};
 use caudra_agent::headless::RewindError;
+use caudra_agent::session_fork::BeforePrompt;
+use caudra_agent::{AgentInput, SteeringQueue};
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
+use flume::WeakSender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dispatch::ext_response;
 use crate::errors::{internal, invalid_params, invalid_request, parse_params, session_ended};
-use crate::outbound::Caller;
+use crate::locked;
+use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
-use crate::translate::prompt_blocks;
+use crate::session::{SessionState, Submission, TurnOutput, mentions_in};
+use crate::translate::{prompt_blocks, prompt_echo, user_blocks};
+use crate::turn::{Echo, OwedPrompt, PromptDirective, TurnEnd};
 
 /// Takes a running session back to before one of its prompts, as the TUI's
 /// rewind does.
@@ -20,6 +29,11 @@ pub(crate) const SESSION_REWOUND: &str = "_caudra/session/rewound";
 pub(crate) const SESSION_FORK_BEFORE: &str = "_caudra/session/fork";
 pub(crate) const REWIND_BUSY: &str =
     "the session is running a turn or waiting on an answer, so it cannot rewind";
+/// Reruns the last prompt, or runs another in its place.
+pub(crate) const SESSION_RETRY: &str = "_caudra/session/retry";
+pub(crate) const RETRY_BUSY: &str =
+    "the session is running a turn or waiting on an answer, so it cannot retry";
+pub(crate) const RETRY_COMPACT: &str = "a retry runs a turn, so it cannot compact";
 
 /// The prompt a rewind or a fork goes back to before, named by the
 /// `messageId` its updates carry.
@@ -41,6 +55,18 @@ struct RewindTarget {
 #[derive(Serialize)]
 struct Rewound {
     prompt: Vec<ContentBlock>,
+}
+
+/// A retry: of the session's last prompt, or of `prompt` in its place.
+/// `_meta` reads as a `session/prompt`'s does.
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryRequest {
+    session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<Vec<ContentBlock>>,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    meta: Option<Meta>,
 }
 
 impl Server {
@@ -65,17 +91,20 @@ impl Server {
         if state.busy() {
             return self.respond(caller, Err(invalid_request(REWIND_BUSY)));
         }
-        let rewinding = state.handle.rewind(target.message_id);
+        let rewinding = state.handle.rewind(Some(target.message_id));
         let outbound = state.outbound.clone();
         let media = MediaStore::new(&state.handle.state_dir);
+        let root = (!state.remote).then(|| state.cwd.clone());
         let rewound = json!(target);
         smol::spawn(async move {
             let result = match rewinding.await {
                 Ok(before) => {
                     outbound.notify_ext(SESSION_REWOUND, rewound);
-                    let prompt =
-                        smol::unblock(move || prompt_blocks(&before.text, &before.images, &media))
-                            .await;
+                    let prompt = smol::unblock(move || {
+                        let root = root.and_then(|root| root.canonicalize().ok());
+                        prompt_blocks(&before.text, &before.images, &media, root.as_deref())
+                    })
+                    .await;
                     ext_response(&Rewound { prompt })
                 }
                 Err(error) => Err(refusal(&error)),
@@ -84,12 +113,161 @@ impl Server {
         })
         .detach();
     }
+
+    /// Answered as `session/prompt` is, once the rerun turn ends.
+    pub(crate) fn retry(&self, caller: Caller, raw: &Value) {
+        let request = match parse_params::<RetryRequest>(raw) {
+            Ok(request) => request,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let started = self
+            .attached(&request.session_id, caller.connection)
+            .and_then(|state| {
+                state.retry(
+                    caller.clone(),
+                    request.prompt.as_deref(),
+                    request.meta.as_ref(),
+                )
+            });
+        if let Err(error) = started {
+            self.respond(caller, Err(error));
+        }
+    }
+}
+
+impl SessionState {
+    /// Takes the conversation back to before the last prompt the user wrote
+    /// and runs that prompt again, or `edited` in its place, with no prompt
+    /// let in between. `caller` is owed the turn's answer from the start, so
+    /// another prompt meanwhile steers, queues or is refused as one sent
+    /// during a turn is.
+    fn retry(
+        &self,
+        caller: Caller,
+        edited: Option<&[ContentBlock]>,
+        meta: Option<&Meta>,
+    ) -> Result<(), AcpError> {
+        let directive = PromptDirective::of(meta)?;
+        let rerun = match edited {
+            None => Rerun::Same(Box::new(self.input(
+                String::new(),
+                Vec::new(),
+                directive.message,
+            ))),
+            Some(blocks) => match self.submission(blocks, directive.message)? {
+                Submission::Turn(input) => Rerun::Edited(input),
+                Submission::Compact => return Err(invalid_request(RETRY_COMPACT)),
+            },
+        };
+        let mut pending = locked(&self.pending);
+        if pending.agent_gone {
+            return Err(session_ended());
+        }
+        if pending.prompt.is_some() || !pending.asks.is_empty() {
+            return Err(invalid_request(RETRY_BUSY));
+        }
+        self.outbound
+            .turn_started(&self.id(), &caller, &directive.identity.id);
+        pending.prompt = Some(OwedPrompt::new(
+            caller.clone(),
+            directive.identity,
+            Echo::default(),
+        ));
+        drop(pending);
+        let retry = Retry {
+            caller,
+            sid: self.id(),
+            outbound: self.outbound.clone(),
+            pending: Arc::clone(&self.pending),
+            steering: self.handle.steering.clone(),
+            input: self.handle.input_tx.downgrade(),
+            media: MediaStore::new(&self.handle.state_dir),
+            cwd: self.cwd.clone(),
+            remote: self.remote,
+        };
+        smol::spawn(retry.run(self.handle.rewind(None), rerun)).detach();
+        Ok(())
+    }
+}
+
+/// The turn a retry runs once the conversation is back before its prompt.
+enum Rerun {
+    /// That prompt again, with the session's settings this input carries.
+    Same(Box<AgentInput>),
+    Edited(Box<AgentInput>),
+}
+
+/// What a retry holds while the agent rewinds.
+struct Retry {
+    caller: Caller,
+    sid: SessionId,
+    outbound: Outbound,
+    pending: PendingState,
+    steering: SteeringQueue,
+    input: WeakSender<AgentInput>,
+    media: MediaStore,
+    cwd: PathBuf,
+    remote: bool,
+}
+
+impl Retry {
+    /// Every connection hears of the rewind before the rerun prompt, which
+    /// each is shown, its sender too, since the session wrote it.
+    async fn run(
+        self,
+        rewinding: impl Future<Output = Result<BeforePrompt, RewindError>>,
+        rerun: Rerun,
+    ) {
+        let turn = TurnOutput {
+            outbound: &self.outbound,
+            sid: &self.sid,
+            pending: &self.pending,
+            steering: &self.steering,
+            input: &self.input,
+        };
+        let before = match rewinding.await {
+            Ok(before) => before,
+            Err(error) => return turn.answer_owed(&self.caller, TurnEnd::Failed(refusal(&error))),
+        };
+        let rewound = RewindTarget {
+            session_id: self.sid.clone(),
+            message_id: before.message,
+        };
+        self.outbound.notify_ext(SESSION_REWOUND, json!(rewound));
+        let (media, cwd, remote) = (self.media.clone(), self.cwd.clone(), self.remote);
+        let (input, updates) = smol::unblock(move || match rerun {
+            Rerun::Edited(input) => {
+                let echo = prompt_echo(&input, &media);
+                (*input, echo)
+            }
+            Rerun::Same(template) => {
+                let blocks = prompt_blocks(&before.text, &before.images, &media, None);
+                let input = AgentInput {
+                    mentions: mentions_in(&before.text, &cwd, remote),
+                    message: before.text,
+                    images: before.images,
+                    ..*template
+                };
+                let id = input
+                    .message_id
+                    .unwrap_or_else(CaudraId::generate)
+                    .to_string();
+                (input, user_blocks(blocks, &id))
+            }
+        })
+        .await;
+        let echo = Echo {
+            updates,
+            skips: None,
+        };
+        turn.start_owed(&self.caller, input, echo);
+    }
 }
 
 fn refusal(error: &RewindError) -> AcpError {
     match error {
         RewindError::UnknownPrompt(_) => invalid_params(error),
-        RewindError::PromptsWaiting => invalid_request(&error.to_string()),
+        RewindError::NoPrompt | RewindError::PromptsWaiting => invalid_request(&error.to_string()),
         RewindError::Ended => session_ended(),
         RewindError::Unstored | RewindError::History(_) | RewindError::Save(_) => internal(error),
     }
@@ -97,25 +275,35 @@ fn refusal(error: &RewindError) -> AcpError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::sync::Arc;
 
     use agent_client_protocol_schema::v1::{ErrorCode, ForkSessionRequest};
+    use caudra_agent::mentions::Mention;
     use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
     use caudra_providers::Message;
     use caudra_storage::id::SessionRef;
     use serde_json::json;
+    use tempfile::TempDir;
+    use url::Url;
 
     use super::*;
+    use crate::commands::COMPACT_COMMAND;
+    use crate::errors::SESSION_ENDED;
     use crate::outbound::AskKind;
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PROMPT_ID, TestServer, project_dir,
         state_dir, web_fixture,
     };
+    use crate::translate::META_NAMESPACE;
 
     const SESSION_PROMPT: &str = "session/prompt";
     const PROMPT_TEXT: &str = "rename foo to bar";
+    const EDITED_TEXT: &str = "rename foo to baz instead";
     const IMAGE_DATA: &str = "aGVsbG8=";
     const FIXTURE_CWD: &str = "/work/project";
+    const LINKED_DIR: &str = "src";
+    const LINKED_FILE: &str = "src/lib.rs";
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})
@@ -135,6 +323,72 @@ mod tests {
         let refused = test.next_message();
         assert_eq!(refused["error"]["code"], code(ErrorCode::InvalidRequest));
         assert_eq!(refused["error"]["message"], REWIND_BUSY);
+    }
+
+    #[test]
+    fn a_retry_while_the_session_waits_on_its_client_is_refused() {
+        let mut test = TestServer::with_ask(AskKind::Elicitation);
+
+        test.server
+            .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));
+
+        let refused = test.next_message();
+        assert_eq!(refused["error"]["code"], code(ErrorCode::InvalidRequest));
+        assert_eq!(refused["error"]["message"], RETRY_BUSY);
+    }
+
+    #[test]
+    fn a_retry_in_place_of_a_compaction_is_refused() {
+        let mut test = TestServer::with_session();
+        let compact = format!("/{COMPACT_COMMAND}");
+        let retry = json!({"sessionId": test.sid, "prompt": [{"type": "text", "text": compact}]});
+
+        test.server.handle_message(request(SESSION_RETRY, retry));
+
+        let refused = test.next_message();
+        assert_eq!(refused["error"]["message"], RETRY_COMPACT);
+        assert!(!test.session().busy());
+    }
+
+    /// A retry the agent cannot rewind for is answered why, and the
+    /// session is free for the next prompt.
+    #[test]
+    fn a_retry_the_agent_cannot_rewind_for_answers_why_and_lets_go() {
+        let mut test = TestServer::with_session();
+
+        test.server
+            .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));
+        let refused = test.awaited_message();
+
+        assert_eq!(refused["id"], PROMPT_ID);
+        assert_eq!(refused["error"]["message"], SESSION_ENDED);
+        assert!(!test.session().busy());
+    }
+
+    /// A prompt's own links come back as links, so a client can send it
+    /// again as it was; a mention inside a sentence, or of some lines, stays
+    /// text.
+    #[test]
+    fn a_rewound_prompt_gives_its_linked_files_back_as_links() {
+        let project = TempDir::new().unwrap();
+        fs::create_dir_all(project.path().join(LINKED_DIR)).unwrap();
+        fs::write(project.path().join(LINKED_FILE), "").unwrap();
+        let root = project.path().canonicalize().unwrap();
+        let lines = Mention::new(LINKED_FILE, Some(1..=2)).raw;
+        let rest = format!("{PROMPT_TEXT} @{LINKED_FILE}\n{lines}");
+        let text = format!("{PROMPT_TEXT}\n@{LINKED_FILE}\n{rest}");
+
+        let blocks = prompt_blocks(&text, &[], &MediaStore::new(&state_dir()), Some(&root));
+
+        let uri = Url::from_file_path(root.join(LINKED_FILE)).unwrap();
+        assert_eq!(
+            json!(blocks),
+            json!([
+                {"type": "text", "text": PROMPT_TEXT},
+                {"type": "resource_link", "name": LINKED_FILE, "uri": uri},
+                {"type": "text", "text": rest},
+            ])
+        );
     }
 
     #[test]
@@ -171,8 +425,17 @@ mod tests {
         web_fixture("session-rewind", &json!(target));
         let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
         let media = MediaStore::new(&state_dir());
-        let prompt = prompt_blocks(PROMPT_TEXT, &[image], &media);
+        let prompt = prompt_blocks(PROMPT_TEXT, &[image], &media, None);
         web_fixture("session-rewind-result", &json!(Rewound { prompt }));
+        let retry = RetryRequest {
+            session_id: SessionId::from(FIXTURE_SESSION_ID),
+            prompt: Some(vec![ContentBlock::from(EDITED_TEXT)]),
+            meta: Some(Meta::from_iter([(
+                META_NAMESPACE.to_owned(),
+                json!({"messageId": FIXTURE_MESSAGE_ID}),
+            )])),
+        };
+        web_fixture("session-retry", &json!(retry));
         let fork = json!({
             "sessionId": FIXTURE_SESSION_ID,
             "cwd": FIXTURE_CWD,

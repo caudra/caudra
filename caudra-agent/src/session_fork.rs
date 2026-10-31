@@ -3,8 +3,8 @@ use std::iter;
 use std::sync::Arc;
 
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, active_history_items,
-    resolve_history_head,
+    HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
+    active_history_items, resolve_history_head,
 };
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{PermissionMode, SessionError, StoredSubagentTaskSpec};
@@ -64,6 +64,8 @@ pub struct ForkTarget<'a> {
 /// prompt followed, and what the user wrote, which a rewind hands back.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BeforePrompt {
+    /// The prompt's message, the group id its items share.
+    pub message: CaudraId,
     /// `None` when the prompt opened the conversation.
     pub head: Option<CaudraId>,
     /// The first item of the prompt's message, where a file revert measures from.
@@ -111,10 +113,29 @@ pub fn before_prompt(items: &[HistoryItem], message: CaudraId) -> Option<BeforeP
         .flatten()
         .collect();
     Some(BeforePrompt {
+        message,
         head: first.parent_id,
         first: first.id,
         text,
         images,
+    })
+}
+
+/// The message the user prompted last among `items`: the newest typed turn,
+/// never a delivery from a task, workflow, automation, autopilot or peer.
+pub fn last_prompt(items: &[HistoryItem]) -> Option<CaudraId> {
+    items.iter().rev().find_map(|item| match &item.kind {
+        HistoryItemKind::User {
+            origin: UserOrigin::Turn,
+            task_event: None,
+            workflow_event: None,
+            automation_event: None,
+            autopilot_event: None,
+            peer_event: None,
+            standing_reminder: None,
+            ..
+        } => Some(item.group_id),
+        _ => None,
     })
 }
 

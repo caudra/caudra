@@ -62,9 +62,10 @@ pub const BACKGROUND_EVENT_RUN_ID: u64 = u64::MAX - 2;
 /// The `run_id` the memory summarizer's events carry. It works between turns,
 /// so they belong to none.
 pub const MEMORY_EVENT_RUN_ID: u64 = u64::MAX - 3;
-/// The `run_id` of an autopilot event a headless frontend raised itself, such
-/// as an engagement a control started or an interrupt ended. It is no run's.
-pub const AUTOPILOT_EVENT_RUN_ID: u64 = u64::MAX - 4;
+/// The `run_id` of an event a headless frontend raised itself, such as an
+/// autopilot engagement a control started or guidance it sent a task. It is
+/// no run's.
+pub const HOST_EVENT_RUN_ID: u64 = u64::MAX - 4;
 /// The `run_id` continual learning's events carry. It runs between turns, so
 /// they belong to none.
 pub const LEARNING_EVENT_RUN_ID: u64 = u64::MAX - 5;

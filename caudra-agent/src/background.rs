@@ -3348,6 +3348,23 @@ pub(crate) fn guidance_text(message: &str) -> String {
     format!("{GUIDANCE_PREFIX}\n\n{message}")
 }
 
+/// What the session's observers hear once [`BackgroundTasks::guide`] queued
+/// `message` for `task_id`, so its task chat shows it waiting.
+pub(crate) fn guidance_queued(
+    task_id: String,
+    queued: Replacement,
+    message: &str,
+    interrupt: bool,
+) -> AgentEvent {
+    AgentEvent::TaskGuidanceQueued {
+        task_id,
+        id: queued.id,
+        text: guidance_text(message),
+        interrupt,
+        superseded: queued.superseded,
+    }
+}
+
 /// Guidance a task settled without reading, quoted so each message stays
 /// apart from the next and from the result above it.
 pub(crate) fn unread_guidance_text(unread: &[String]) -> String {

@@ -1,7 +1,6 @@
-use agent_client_protocol_schema::v1::{
-    ContentBlock, Error as AcpError, SessionId, SessionUpdate, StopReason,
-};
+use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, SessionId, StopReason};
 use caudra_agent::{AgentInput, EditableQueue, EditableQueueReceiver, QueueItemId, editable_queue};
+use caudra_storage::id::CaudraId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -11,7 +10,7 @@ use crate::locked;
 use crate::outbound::{Caller, Outbound, Pending};
 use crate::server::Server;
 use crate::session::{SessionState, Submission};
-use crate::turn::{Leftover, PromptDirective, PromptIdentity};
+use crate::turn::{Delivery, Echo, Leftover, PromptDirective, PromptIdentity};
 
 pub(crate) const QUEUE_LIST: &str = "_caudra/queue/list";
 pub(crate) const QUEUE_EDIT: &str = "_caudra/queue/edit";
@@ -30,7 +29,7 @@ struct QueuedPrompt {
     request: Caller,
     identity: PromptIdentity,
     input: AgentInput,
-    echo: Vec<SessionUpdate>,
+    echo: Echo,
     /// The prompt as its client sent it, which a listing shows.
     prompt: Vec<ContentBlock>,
 }
@@ -45,6 +44,9 @@ impl QueuedPrompt {
 #[serde(rename_all = "camelCase")]
 struct QueueEntry {
     prompt_id: String,
+    /// What the prompt is stored under once it runs, as its client named it
+    /// or as the session picked when it was queued.
+    message_id: Option<CaudraId>,
     prompt: Vec<ContentBlock>,
 }
 
@@ -148,6 +150,7 @@ impl PromptQueue {
     fn listing(&self) -> Vec<QueueEntry> {
         self.items.entries(|_, queued, _| QueueEntry {
             prompt_id: queued.identity.id.clone(),
+            message_id: queued.input.message_id,
             prompt: queued.prompt.clone(),
         })
     }
@@ -175,7 +178,7 @@ impl SessionState {
             return Err(invalid_request(QUEUE_COMPACT));
         };
         pending.queue.push(QueuedPrompt {
-            echo: self.echo(&caller, &input),
+            echo: self.echo(&caller, &input, Delivery::Queue),
             request: caller,
             identity: directive.identity,
             input: *input,
@@ -230,7 +233,7 @@ impl SessionState {
         let pending = locked(&self.pending);
         let id = pending.queue.named(prompt_id)?;
         pending.queue.items.update(id, |queued| {
-            queued.echo = self.echo(&queued.request, &input);
+            queued.echo = self.echo(&queued.request, &input, Delivery::Queue);
             queued.input = *input;
             queued.prompt = blocks;
         });
@@ -292,7 +295,7 @@ mod tests {
     use crate::outbound::CANCEL_REQUEST_METHOD;
     use crate::test_support::{
         CANCELLED, FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, PROMPT_ID, SECOND_PROMPT_ID, TestServer,
-        no_server, owed_request, web_fixture,
+        USER_MESSAGE_CHUNK, no_server, owed_request, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
     use crate::turn::{DELIVERY_QUEUE, META_DELIVERY, META_MESSAGE_ID, META_PROMPT_ID};
@@ -437,6 +440,67 @@ mod tests {
         assert_eq!(
             owed_request(&test.session().pending),
             Some(RequestId::Number(SECOND_PROMPT_ID))
+        );
+    }
+
+    /// A queued prompt is listed under the id it is stored under, and its
+    /// own client, which waited for it to run, is shown it once under that
+    /// id when its turn starts.
+    #[test]
+    fn a_queued_prompt_is_shown_to_its_sender_once_under_its_message_id() {
+        let (mut test, inputs) = running();
+        let events = pumped(&test);
+        let sid = test.sid.clone();
+        let mut sent = queued(SECOND_PROMPT_ID, &sid, FIRST);
+        sent["params"]["_meta"][META_NAMESPACE][META_MESSAGE_ID] = json!(FIXTURE_MESSAGE_ID);
+        test.server.handle_message(sent);
+        let listing = queue_request(&mut test, QUEUE_LIST, json!({}));
+        assert_eq!(
+            listing["result"]["items"][0]["messageId"],
+            FIXTURE_MESSAGE_ID
+        );
+
+        for _ in 0..2 {
+            events
+                .send(turn_event(AgentEvent::Done {
+                    usage: TokenUsage::default(),
+                    num_turns: 1,
+                    reason: DoneReason::EndTurn,
+                }))
+                .unwrap();
+        }
+        reply(&test, PROMPT_ID);
+        assert_eq!(inputs.recv().unwrap().message, FIRST);
+        let frames: Vec<Value> = std::iter::from_fn(|| {
+            let message = test.awaited_message();
+            (message["id"] != SECOND_PROMPT_ID).then_some(message)
+        })
+        .collect();
+
+        let echoes: Vec<&Value> = frames
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == USER_MESSAGE_CHUNK)
+            .collect();
+        assert_eq!(echoes.len(), 1, "{frames:#?}");
+        assert_eq!(echoes[0]["messageId"], FIXTURE_MESSAGE_ID);
+        assert_eq!(echoes[0]["content"]["text"], FIRST);
+    }
+
+    #[test]
+    fn a_queued_prompt_is_listed_under_the_message_id_the_session_picked() {
+        let (mut test, _inputs) = running();
+
+        queue_all(&mut test, &[FIRST]);
+
+        let listing = queue_request(&mut test, QUEUE_LIST, json!({}));
+        let stored_under = locked(&test.session().pending)
+            .queue
+            .find_map(|_, queued| queued.input.message_id)
+            .unwrap();
+        assert_eq!(
+            listing["result"]["items"][0]["messageId"],
+            json!(stored_under)
         );
     }
 

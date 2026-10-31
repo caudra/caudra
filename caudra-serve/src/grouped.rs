@@ -4,13 +4,12 @@
 //! then the rest newest first, a page at a time. Archived sessions are listed
 //! only on their own.
 
-use std::cmp::Reverse;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{self, RawQuery, State};
-use caudra_storage::id::{CaudraId, SessionRef};
-use caudra_storage::sessions::{SessionArrangement, SessionDatabase, SessionPreview};
+use caudra_storage::id::SessionRef;
+use caudra_storage::sessions::{ListingKey, SessionArrangement, SessionDatabase, SessionPreview};
 use serde::Serialize;
 use url::form_urlencoded;
 
@@ -23,8 +22,6 @@ pub(crate) const WORKTREE_SESSIONS_PATH: &str = "/api/worktrees/{id}/sessions";
 /// As many as a `session/list` page holds.
 const PAGE_SIZE: usize = 100;
 const UNTITLED: &str = "Untitled session";
-const CURSOR_SEPARATOR: char = '.';
-const CURSOR_PARTS: usize = 3;
 const CURSOR_FIELD: &str = "cursor";
 
 /// A page of a row's sessions, and where the next one starts.
@@ -53,10 +50,6 @@ struct Arranged {
     session: ProjectSession,
     arrangement: SessionArrangement,
 }
-
-/// The pinned rows first, by their place, then the rest; newest first
-/// among rows that tie.
-type ListKey = (bool, i64, Reverse<u64>, Reverse<CaudraId>);
 
 /// `GET /api/projects/{id}/sessions?cursor=`: the sessions of a project's
 /// own row.
@@ -109,29 +102,28 @@ async fn paged(
     .map(Json)
 }
 
-/// Up to `size` of `rows` in listing order, after the key a previous page
-/// ended on, and the key this one ends on while more follow.
+/// Up to `size` of `rows` in listing order, the order `session/list`
+/// pages in, after the key a previous page ended on, and the key this one
+/// ends on while more follow.
 fn page(
     mut rows: Vec<Arranged>,
-    after: Option<ListKey>,
+    after: Option<ListingKey>,
     size: usize,
 ) -> (Vec<Arranged>, Option<String>) {
     rows.sort_unstable_by_key(key);
     let start = after.map_or(0, |after| rows.partition_point(|row| key(row) <= after));
     let mut rest = rows.split_off(start);
-    let next_cursor = (rest.len() > size).then(|| encode_cursor(&rest[size - 1]));
+    let next_cursor = (rest.len() > size).then(|| key(&rest[size - 1]).to_string());
     rest.truncate(size);
     (rest, next_cursor)
 }
 
-fn key(row: &Arranged) -> ListKey {
-    let pin_order = row.arrangement.pin_order;
-    (
-        pin_order.is_none(),
-        pin_order.unwrap_or_default(),
-        Reverse(row.session.updated_at),
-        Reverse(row.session.id),
-    )
+fn key(row: &Arranged) -> ListingKey {
+    ListingKey {
+        pin_order: row.arrangement.pin_order,
+        updated_at: row.session.updated_at,
+        id: row.session.id,
+    }
 }
 
 /// A history that cannot be read previews nothing rather than failing the
@@ -163,7 +155,7 @@ fn listed(database: &SessionDatabase, row: Arranged) -> GroupedSession {
 
 /// The first `cursor` the query names, decoded, and whether it asks for the
 /// archived sessions.
-fn listing_query(query: Option<&str>) -> Result<(Option<ListKey>, bool), ProjectError> {
+fn listing_query(query: Option<&str>) -> Result<(Option<ListingKey>, bool), ProjectError> {
     let mut cursor = None;
     let mut archived = None;
     for (name, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
@@ -179,37 +171,10 @@ fn listing_query(query: Option<&str>) -> Result<(Option<ListKey>, bool), Project
     Ok((after, archived))
 }
 
-/// `<pin order>.<updated_at>.<id>`, the pin order empty for an unpinned row.
-fn encode_cursor(row: &Arranged) -> String {
-    let pin_order = row
-        .arrangement
-        .pin_order
-        .map(|order| order.to_string())
-        .unwrap_or_default();
-    format!(
-        "{pin_order}{CURSOR_SEPARATOR}{}{CURSOR_SEPARATOR}{}",
-        row.session.updated_at, row.session.id
-    )
-}
-
-fn decode_cursor(cursor: &str) -> Result<ListKey, ProjectError> {
-    let bad = || ProjectError::BadCursor(cursor.to_owned());
-    let parts: Vec<&str> = cursor.splitn(CURSOR_PARTS, CURSOR_SEPARATOR).collect();
-    let [pin_order, updated_at, id] = parts[..] else {
-        return Err(bad());
-    };
-    let pin_order = (!pin_order.is_empty())
-        .then(|| pin_order.parse::<i64>())
-        .transpose()
-        .map_err(|_| bad())?;
-    let updated_at = updated_at.parse().map_err(|_| bad())?;
-    let id = id.parse().map_err(|_| bad())?;
-    Ok((
-        pin_order.is_none(),
-        pin_order.unwrap_or_default(),
-        Reverse(updated_at),
-        Reverse(id),
-    ))
+fn decode_cursor(cursor: &str) -> Result<ListingKey, ProjectError> {
+    cursor
+        .parse()
+        .map_err(|_| ProjectError::BadCursor(cursor.to_owned()))
 }
 
 #[cfg(test)]
@@ -267,9 +232,10 @@ mod tests {
         let mut after = None;
 
         loop {
+            let first = after.is_none();
             let (page_rows, next) = page(all.clone(), after, SIZE);
             assert!(page_rows.len() <= SIZE);
-            assert!(after.is_none() || !page_rows.is_empty());
+            assert!(first || !page_rows.is_empty());
             seen.extend(page_rows);
             let Some(next) = next else { break };
             after = Some(decode_cursor(&next).unwrap());

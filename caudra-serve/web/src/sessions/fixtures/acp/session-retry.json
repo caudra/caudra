@@ -1,0 +1,14 @@
+{
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+  "prompt": [
+    {
+      "type": "text",
+      "text": "rename foo to baz instead"
+    }
+  ],
+  "_meta": {
+    "caudra": {
+      "messageId": "CUhBfhm2csHNXtpwnyEjF"
+    }
+  }
+}
