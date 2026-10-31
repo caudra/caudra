@@ -59,6 +59,8 @@ import { readCatalog, type ModelCatalog } from "@/composer/catalog"
 import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, type StructuredNotification } from "@/acp/structured"
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
+import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
+import type { Guidance, TaskList, TranscriptPage } from "@/orchestration/model"
 
 const CLIENT_NAME = "caudra-web"
 const CLIENT_TITLE = "Caudra web"
@@ -97,6 +99,9 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
 
 /** The requests the chat sends over one socket. */
 export interface AcpChannel {
+  listTasks: (sessionId: string) => Promise<TaskList>
+  guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
+  taskTranscript: (sessionId: string, taskId: string, cursor: number) => Promise<TranscriptPage>
   listQueue: (sessionId: string) => Promise<QueueItem[]>
   changeQueue: (sessionId: string, change: QueueChange) => Promise<unknown>
   favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
@@ -239,6 +244,12 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   const connection = app.connect(socket.stream)
   const agent: ClientContext = connection.agent
   return {
+    listTasks: async (sessionId) =>
+      taskListResultSchema.parse(await agent.request("_caudra/task/list", { sessionId })),
+    guideTask: async (sessionId, taskId, message, interrupt) =>
+      taskGuideResultSchema.parse(await agent.request("_caudra/task/guide", { sessionId, taskId, message, interrupt })),
+    taskTranscript: async (sessionId, taskId, cursor) =>
+      taskTranscriptResultSchema.parse(await agent.request("_caudra/task/transcript", { sessionId, taskId, cursor })),
     listQueue: async (sessionId) =>
       queueSchema.parse(await agent.request("_caudra/queue/list", { sessionId })).items,
     changeQueue: (sessionId, { kind, ...change }) =>

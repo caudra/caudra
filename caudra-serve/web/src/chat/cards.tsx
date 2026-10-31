@@ -10,6 +10,7 @@ import { BoundedText, ToolCard } from "@/chat/tool-card"
 import type { Subagent, ToolItem } from "@/chat/types"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { TaskLink } from "@/orchestration/task-link"
 
 type Keys<T> = T extends unknown ? keyof T : never
 export type OutputKind = Keys<ToolOutput>
@@ -215,6 +216,8 @@ export function SubagentCard({ subagent }: { subagent: Subagent }) {
       {subagent.tokens !== null && <p>{subagent.tokens.toLocaleString()} tokens</p>}
       {subagent.error && <p className="text-destructive">{subagent.error}</p>}
       <ChildControls id={subagent.id} kind="subagent" active={subagent.state === "working"} />
+      <TaskLink taskId={subagent.id} />
+      {subagent.state === "working" && <TaskLink taskId={subagent.id}>Guide</TaskLink>}
       {subagent.output && (
         <Details title="Agent report">
           <Markdown text={subagent.output} />
@@ -642,6 +645,7 @@ function body(output: ToolOutput, depth: number): ReactNode {
     const value = output.WorkflowRun
     return (
       <>
+        <TaskLink taskId={`workflow:${value.run_id}`} />
         <div className="flex justify-between gap-2">
           <h4 className="font-medium">{value.display_name}</h4>
           <Badge variant={value.status === "failed" ? "destructive" : "secondary"}>
@@ -684,6 +688,7 @@ function body(output: ToolOutput, depth: number): ReactNode {
       <Entries entries={output.Tasks}>
         {(task) => (
           <section key={task.invocation_id} className="flex flex-col gap-2 rounded border p-2">
+            <TaskLink taskId={task.task_id} />
             <div className="flex justify-between">
               <span>{task.label}</span>
               <Badge variant="secondary">{task.state}</Badge>

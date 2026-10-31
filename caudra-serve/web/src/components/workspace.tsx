@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
-import { FileIcon, GitBranchIcon, GlobeIcon, MessageSquareIcon, PanelRightIcon, SquareTerminalIcon, ViewIcon, XIcon } from "lucide-react"
+import { FileIcon, GitBranchIcon, GlobeIcon, ListTreeIcon, MessageSquareIcon, PanelRightIcon, SquareTerminalIcon, ViewIcon, XIcon } from "lucide-react"
 import type { GroupImperativeHandle } from "react-resizable-panels"
 
 import { AppSidebar } from "@/components/app-sidebar"
@@ -16,6 +16,7 @@ const TerminalTabs = lazy(() => import("@/terminal/terminal-tabs").then((module)
 const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
 const PreviewPanel = lazy(() => import("@/media/preview-panel"))
 const BrowserPanel = lazy(() => import("@/browser/panel"))
+const OrchestrationPanel = lazy(() => import("@/orchestration/panel"))
 export const PANELS = {
   chat: { label: "Chat", icon: MessageSquareIcon },
   files: { label: "Files", icon: FileIcon },
@@ -23,8 +24,9 @@ export const PANELS = {
   browser: { label: "Browser", icon: GlobeIcon },
   terminal: { label: "Terminal", icon: SquareTerminalIcon },
   preview: { label: "Preview", icon: ViewIcon },
+  tasks: { label: "Tasks", icon: ListTreeIcon },
 } as const
-const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal"]
+const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal", "tasks"]
 
 export function PanelToggle() {
   const { panel, setPanel } = usePanel()
@@ -67,6 +69,7 @@ function RightPanel() {
     </div>}
     {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading preview…</p>}><PreviewPanel /></Suspense>}
     {panel === "browser" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading browser…</p>}><BrowserPanel /></Suspense>}
+    {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
     {terminalLoaded && <div className={panel === "terminal" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
       {online ? <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading terminal…</p>}>
         <TerminalTabs shown={panel === "terminal"} />

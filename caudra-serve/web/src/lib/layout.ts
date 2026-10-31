@@ -1,7 +1,7 @@
 import type { TokenStorage } from "@/store/shell"
 import { mediaHashSchema } from "@/media/schema"
 
-export const PANEL_IDS = ["files", "changes", "browser", "terminal", "preview"] as const
+export const PANEL_IDS = ["files", "changes", "browser", "terminal", "preview", "tasks"] as const
 export type PanelId = (typeof PANEL_IDS)[number]
 export type PanelSelection = PanelId | "chat"
 export interface PanelSearch {
@@ -11,6 +11,7 @@ export interface PanelSearch {
   browser?: string
   tab?: string
   media?: string
+  task?: string
 }
 export interface SessionLayout {
   panel: PanelSelection
@@ -31,7 +32,7 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
   if (isPanel(search.panel)) result.panel = search.panel
   const media = mediaHashSchema.safeParse(search.media)
   if (media.success) result.media = media.data
-  for (const key of ["file", "diff", "browser", "tab"] as const) {
+  for (const key of ["file", "diff", "browser", "tab", "task"] as const) {
     const value = search[key]
     if (typeof value === "string" && value.length <= MAX_LINK_VALUE) result[key] = value
   }
