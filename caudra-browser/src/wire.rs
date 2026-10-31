@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -125,6 +126,168 @@ pub enum ViewerKind {
     /// JPEG frames from Chromium's screencast, with input sent back as CDP input events.
     #[default]
     Screencast,
+    /// Experimental: a sanitized copy of the page's DOM for a sandboxed frame, with input sent
+    /// back aimed at nodes.
+    Dom,
+}
+
+/// A node of the copy a DOM viewer sent, and a point inside its box as fractions of its width
+/// and height.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomTarget {
+    pub doc: String,
+    pub generation: u32,
+    pub node: u32,
+    #[serde(default = "middle")]
+    pub fx: f64,
+    #[serde(default = "middle")]
+    pub fy: f64,
+}
+
+fn middle() -> f64 {
+    0.5
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomTouchPoint {
+    pub target: DomTarget,
+    #[serde(default)]
+    pub id: u32,
+}
+
+/// What a DOM viewer's input does, aimed at a node where it needs one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum DomInputKind {
+    Mouse {
+        target: DomTarget,
+        event: MouseEvent,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default)]
+        buttons: u32,
+        #[serde(default)]
+        click_count: u32,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    Wheel {
+        target: DomTarget,
+        dx: f64,
+        dy: f64,
+        #[serde(default)]
+        modifiers: u32,
+    },
+    /// Scrolls the node, or the document for the document node, to this offset.
+    Scroll {
+        target: DomTarget,
+        left: f64,
+        top: f64,
+    },
+    /// Sets an input's, a textarea's or a select's value, as a native picker in the copy chose.
+    Value {
+        target: DomTarget,
+        value: String,
+    },
+    Focus {
+        target: DomTarget,
+    },
+    Select {
+        target: DomTarget,
+        start: u32,
+        end: u32,
+        #[serde(default)]
+        direction: Option<String>,
+    },
+    Key(KeyInput),
+    Text {
+        text: String,
+    },
+    Ime {
+        text: String,
+        sel_start: u32,
+        sel_end: u32,
+    },
+    /// Presses on `target`, moves to `to` and releases there, as an HTML drag and drop when the
+    /// page starts one.
+    Drag {
+        target: DomTarget,
+        to: DomTarget,
+    },
+    /// Touch events as the screencast viewer sends them, each point aimed at a node.
+    Touch {
+        event: TouchEvent,
+        points: Vec<DomTouchPoint>,
+    },
+}
+
+/// Why a DOM viewer's input did not reach the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DomInputError {
+    /// The page shows another document now.
+    Document,
+    /// The document took a fresh snapshot, which numbered its nodes anew.
+    Generation,
+    /// The node is gone from the page.
+    Stale,
+    /// The node has no element to aim at.
+    Detached,
+    NotFormControl,
+    /// The agent controls the tab.
+    Blocked,
+    /// The browser did not answer.
+    Failed,
+}
+
+/// Why a DOM viewer cannot show its tab, so the panel shows the screencast instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DomFallbackReason {
+    /// A batch over [`crate::dom::MAX_BATCH_BYTES`].
+    TooLarge,
+    /// No snapshot came within [`crate::dom::SNAPSHOT_DEADLINE`] of opening or navigating.
+    NoSnapshot,
+    /// The page is no HTML document, such as a PDF or a `chrome://` page.
+    NotHtml,
+    RecorderFailed,
+}
+
+/// The header of a DOM viewer's binary frame: a JPEG of the part of a canvas, video or frame
+/// node the copy cannot draw itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionHeader {
+    pub node: u32,
+    pub doc: String,
+    pub generation: u32,
+    /// The captured part's size in page CSS pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The captured part of the node's box as fractions of it: left, top, right, bottom.
+    pub part: [f64; 4],
+}
+
+/// The body of `POST /api/browser/{project}/dom/frame-ticket`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DomFrameTicketRequest {
+    pub capability: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomFrameTicketReply {
+    /// The frame document, relative to the server, which works once within 30 seconds. Load it in
+    /// an iframe sandboxed with `allow-scripts` alone.
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -201,6 +364,24 @@ pub enum ServerMessage {
     Restarted {
         reason: String,
     },
+    /// A DOM viewer attached to a tab: trade `capability` for the frame with
+    /// [`DomFrameTicketRequest`]. Each attach has a new one, and the old one stops working.
+    DomSession {
+        capability: String,
+    },
+    /// Sanitized rrweb events of document `doc`, whose node ids hold until `generation` changes.
+    DomBatch {
+        doc: String,
+        generation: u32,
+        events: Vec<Value>,
+    },
+    DomInputResult {
+        seq: u64,
+        error: Option<DomInputError>,
+    },
+    DomFallback {
+        reason: DomFallbackReason,
+    },
     Pong {
         t: f64,
     },
@@ -245,6 +426,29 @@ pub enum TouchEvent {
     TouchMove,
     TouchEnd,
     TouchCancel,
+}
+
+/// A key press or release, sent to the focused element of either viewer's tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KeyInput {
+    pub event: KeyEvent,
+    pub key: String,
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub key_code: u32,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub modifiers: u32,
+    #[serde(default)]
+    pub location: u32,
+    #[serde(default)]
+    pub repeat: bool,
+    /// Editing commands such as `selectAll`, which a headless page does not derive from keys.
+    #[serde(default)]
+    pub commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -308,25 +512,7 @@ pub enum ClientMessage {
         #[serde(default)]
         modifiers: u32,
     },
-    Key {
-        event: KeyEvent,
-        key: String,
-        #[serde(default)]
-        code: String,
-        #[serde(default)]
-        key_code: u32,
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        modifiers: u32,
-        #[serde(default)]
-        location: u32,
-        #[serde(default)]
-        repeat: bool,
-        /// Editing commands such as `selectAll`, which a headless page does not derive from keys.
-        #[serde(default)]
-        commands: Vec<String>,
-    },
+    Key(KeyInput),
     Touch {
         event: TouchEvent,
         points: Vec<TouchPoint>,
@@ -383,6 +569,18 @@ pub enum ClientMessage {
     Ping {
         t: f64,
     },
+    /// A DOM viewer's input, answered by a [`ServerMessage::DomInputResult`] with the same `seq`.
+    DomInput {
+        seq: u64,
+        input: DomInputKind,
+    },
+    /// The canvas, video and frame nodes a DOM viewer paints from captures, at most
+    /// [`crate::dom::MAX_REGIONS`].
+    DomRegions {
+        nodes: Vec<u32>,
+    },
+    /// Asks a DOM viewer for a fresh full snapshot.
+    DomSnapshot,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,7 +681,8 @@ impl InstallProgress {
     }
 }
 
-pub fn encode_frame(header: &FrameHeader, jpeg: &[u8]) -> Vec<u8> {
+/// A screencast's [`FrameHeader`] or a DOM viewer's [`RegionHeader`], then the JPEG.
+pub fn encode_frame(header: &impl Serialize, jpeg: &[u8]) -> Vec<u8> {
     let header = serde_json::to_vec(header).unwrap_or_default();
     let mut bytes = Vec::with_capacity(HEADER_LENGTH_BYTES + header.len() + jpeg.len());
     bytes.extend_from_slice(&(header.len() as u32).to_be_bytes());
@@ -492,7 +691,7 @@ pub fn encode_frame(header: &FrameHeader, jpeg: &[u8]) -> Vec<u8> {
     bytes
 }
 
-pub fn decode_frame(bytes: &[u8]) -> Option<(FrameHeader, &[u8])> {
+pub fn decode_frame<H: DeserializeOwned>(bytes: &[u8]) -> Option<(H, &[u8])> {
     let (length, rest) = bytes.split_first_chunk::<HEADER_LENGTH_BYTES>()?;
     let (header, jpeg) = rest.split_at_checked(u32::from_be_bytes(*length) as usize)?;
     Some((serde_json::from_slice(header).ok()?, jpeg))
@@ -527,7 +726,39 @@ mod tests {
     #[test_case(&[0, 0, 0, 9, b'{'] ; "header_longer_than_message")]
     #[test_case(&[0, 0] ; "no_length")]
     fn a_short_frame_is_refused(bytes: &[u8]) {
-        assert_eq!(decode_frame(bytes), None);
+        assert_eq!(decode_frame::<FrameHeader>(bytes), None);
+    }
+
+    #[test]
+    fn a_region_frame_names_its_node() {
+        let header = RegionHeader {
+            node: 12,
+            doc: "d1".to_owned(),
+            generation: 3,
+            width: 300,
+            height: 150,
+            part: [0.0, 0.25, 1.0, 1.0],
+        };
+        let bytes = encode_frame(&header, JPEG);
+        assert_eq!(decode_frame(&bytes), Some((header, JPEG)));
+    }
+
+    #[test_case(json!({"type": "domInput", "seq": 4, "input": {"kind": "mouse", "target": {"doc": "d", "generation": 1, "node": 7}, "event": "mousePressed", "button": "left"}}), ClientMessage::DomInput { seq: 4, input: DomInputKind::Mouse { target: DomTarget { doc: "d".to_owned(), generation: 1, node: 7, fx: 0.5, fy: 0.5 }, event: MouseEvent::Pressed, button: MouseButton::Left, buttons: 0, click_count: 0, modifiers: 0 } } ; "dom_mouse_aims_at_the_middle")]
+    #[test_case(json!({"type": "domInput", "seq": 5, "input": {"kind": "touch", "event": "touchEnd", "points": []}}), ClientMessage::DomInput { seq: 5, input: DomInputKind::Touch { event: TouchEvent::TouchEnd, points: Vec::new() } } ; "dom_touch_end")]
+    #[test_case(json!({"type": "domSnapshot"}), ClientMessage::DomSnapshot ; "dom_snapshot")]
+    fn dom_messages_parse(value: Value, expected: ClientMessage) {
+        assert_eq!(
+            serde_json::from_value::<ClientMessage>(value).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_dom_input_with_an_unknown_field_is_refused() {
+        let parsed = serde_json::from_value::<ClientMessage>(
+            json!({"type": "domInput", "seq": 1, "input": {"kind": "text", "text": "a", "x": 1}}),
+        );
+        assert!(parsed.is_err());
     }
 
     #[test_case(json!({"type": "ack", "seq": 3}), ClientMessage::Ack { seq: 3 } ; "ack")]

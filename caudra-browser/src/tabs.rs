@@ -13,7 +13,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use tokio::process::Child;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 use tokio::time;
 
 use crate::BrowserError;
@@ -41,6 +41,7 @@ const MAX_UPLOAD_NAME: usize = 200;
 const WINDOW_NORMAL: &str = "normal";
 const WINDOW_MINIMIZED: &str = "minimized";
 const CAPTURE: &str = "Page.captureScreenshot";
+const HTTP_OK: u16 = 200;
 /// How long a capture may take. Chromium never answers one that a main-frame navigation overtakes,
 /// and a navigation that started just before it can hide that from the tab's events.
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(3);
@@ -91,11 +92,22 @@ pub(crate) struct Tab {
     pub can_forward: bool,
     /// Main-frame navigations started, so a capture one overtakes gives up.
     pub navigations: u64,
+    /// Held by the capture under way: a clipped capture moves the tab's visual viewport for a
+    /// moment, so two in flight spoil each other.
+    captures: Arc<AsyncMutex<()>>,
 }
 
 pub(crate) struct Request {
     pub entry: NetworkEntry,
     pub loader: String,
+    /// Whether the response finished loading, so Chromium may still hold its body.
+    pub loaded: bool,
+}
+
+/// A response the tab already loaded, which `Network.getResponseBody` can read again.
+pub(crate) struct Loaded {
+    pub request: String,
+    pub mime: Option<String>,
 }
 
 impl Tab {
@@ -272,7 +284,7 @@ impl Browser {
         locked(&self.registry).tab_mut(id).map(read)
     }
 
-    fn has_tab(&self, id: &str) -> bool {
+    pub(crate) fn has_tab(&self, id: &str) -> bool {
         locked(&self.registry).tab(id).is_some()
     }
 
@@ -493,6 +505,7 @@ impl Browser {
                 can_back: false,
                 can_forward: false,
                 navigations: 0,
+                captures: Arc::default(),
             });
             registry.active.get_or_insert_with(|| id.clone());
         }
@@ -630,7 +643,13 @@ impl Browser {
                             failed: None,
                         },
                         loader: params["loaderId"].as_str().unwrap_or_default().to_owned(),
+                        loaded: false,
                     });
+                }
+                "Network.loadingFinished" => {
+                    if let Some(request) = request_mut(tab, params) {
+                        request.loaded = true;
+                    }
                 }
                 "Network.responseReceived" => {
                     if let Some(request) = request_mut(tab, params) {
@@ -944,25 +963,46 @@ impl Browser {
         id: &str,
         call: impl Future<Output = Result<T, CdpError>>,
     ) -> Result<Settled<T>, BrowserError> {
-        let mut tabs = self.events.subscribe();
-        let dialog = async {
-            loop {
-                if let Some(dialog) = self.with_tab(id, |tab| tab.dialog.clone()).flatten() {
-                    return dialog;
-                }
-                if let Err(broadcast::error::RecvError::Closed) = tabs.recv().await {
-                    std::future::pending::<()>().await;
-                }
-            }
-        };
         tokio::select! {
             reply = call => Ok(Settled::Done(reply?)),
-            dialog = dialog => Ok(Settled::Dialog(dialog)),
+            dialog = self.dialog_opens(id) => Ok(Settled::Dialog(dialog)),
         }
     }
 
-    /// `Page.captureScreenshot` on `session` of tab `id`. It gives up when the tab starts
-    /// navigating, and after `deadline` at the latest.
+    /// Runs `work` on tab `id` unless a JavaScript dialog is open there or opens meanwhile, which
+    /// holds every call the page's main thread answers until the dialog closes. `None` then, and
+    /// nothing of `work` ran when the dialog was already open.
+    pub(crate) async fn unless_dialog<T>(
+        &self,
+        id: &str,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.dialog_opens(id) => None,
+            done = work => Some(done),
+        }
+    }
+
+    pub(crate) fn dialog_open(&self, id: &str) -> bool {
+        self.with_tab(id, |tab| tab.dialog.is_some())
+            .unwrap_or(false)
+    }
+
+    async fn dialog_opens(&self, id: &str) -> Dialog {
+        let mut tabs = self.events.subscribe();
+        loop {
+            if let Some(dialog) = self.with_tab(id, |tab| tab.dialog.clone()).flatten() {
+                return dialog;
+            }
+            if let Err(broadcast::error::RecvError::Closed) = tabs.recv().await {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// `Page.captureScreenshot` on `session` of tab `id`, after the tab's capture under way. It
+    /// gives up when the tab starts navigating, and `deadline` after its turn came at the latest.
     pub(crate) async fn capture(
         &self,
         id: &str,
@@ -971,7 +1011,9 @@ impl Browser {
         deadline: Duration,
     ) -> Result<Value, BrowserError> {
         let navigations = |browser: &Self| browser.with_tab(id, |tab| tab.navigations);
-        let started = navigations(self).ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
+        let (started, queue) = self
+            .with_tab(id, |tab| (tab.navigations, Arc::clone(&tab.captures)))
+            .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
         let mut tabs = self.events.subscribe();
         let navigated = async {
             while navigations(self) == Some(started) {
@@ -980,10 +1022,32 @@ impl Browser {
                 }
             }
         };
+        let shot = async {
+            let _turn = queue.lock().await;
+            self.cdp
+                .call_within(CAPTURE, params, Some(session), deadline)
+                .await
+        };
         tokio::select! {
-            shot = self.cdp.call_within(CAPTURE, params, Some(session), deadline) => Ok(shot?),
+            shot = shot => Ok(shot?),
             () = navigated => Err(BrowserError::Navigated),
         }
+    }
+
+    /// The newest response to `url` that tab `id` loaded with status 200.
+    pub(crate) fn loaded(&self, id: &str, url: &str) -> Option<Loaded> {
+        self.with_tab(id, |tab| {
+            tab.network
+                .iter()
+                .rev()
+                .find(|request| request.entry.url == url)
+                .filter(|request| request.loaded && request.entry.status == Some(HTTP_OK))
+                .map(|request| Loaded {
+                    request: request.entry.id.clone(),
+                    mime: request.entry.mime.clone(),
+                })
+        })
+        .flatten()
     }
 
     /// Returns once tab `id` is not loading, or is gone.
@@ -1107,6 +1171,11 @@ impl ViewerSession {
             .cdp
             .call(method, params, Some(&self.session))
             .await
+    }
+
+    /// The CDP session's own id.
+    pub(crate) fn id(&self) -> &str {
+        &self.session
     }
 
     /// Sends without waiting for the reply, for input and frame acks.

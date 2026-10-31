@@ -398,6 +398,21 @@ A screenshot needs a `path`, and a relative one starts at the session's director
 
 **DevTools** opens the selected tab's tools inside the panel, through the server's scoped proxy. It needs a full Chrome or Chromium, because `chrome-headless-shell` ships without the DevTools frontend. The panel draws streamed frames and raster favicons without loading the page's images or scripts into Caudra's own origin. Date, color, and other pickers that the browser draws itself never appear in the stream, so type into those fields instead. Over plain `http` from another device, copy and paste work only through the page's own copy and paste events. Windows is untested.
 
+### DOM view (experimental)
+
+The DOM view shows a tab as a copy of its page rather than as video. A recorder in the server's Chromium sends the page's DOM. The server removes scripts, event handlers, and `javascript:` URLs from it, and the web UI rebuilds it in a sandboxed frame where no page script runs. The frame loads images, fonts, and stylesheets through the server, which fetches them the way the tab does, with the tab's cookies. Clicks, typing, scrolling, and touch go to the element in the page that they aim at. The screencast stays the default and is always available.
+
+The DOM view has these limits:
+
+- Page scripts do not run in the copy. A menu that JavaScript opens on hover appears after a round trip to the browser.
+- Canvas, WebGL, and embedded frames show as images that refresh 5 times a second. Clicks on them still reach the page.
+- The first view of a page and each navigation take about half a second longer than in the screencast on a LAN.
+- A page whose snapshot is larger than 8 MiB, a page that sends no snapshot within 5 seconds, and a document that is not HTML, such as a PDF, show in the screencast instead.
+- A resource larger than 32 MiB does not load in the copy.
+- A closed shadow root that a page created before the DOM view opened shows after the next reload. A closed declarative shadow root, `<template shadowrootmode="closed">`, never shows.
+
+The frame and its resources need no device token. The frame URL holds a ticket that works once, within 30 seconds. Each resource URL holds the viewer's capability and the number of a URL that the copy uses. The capability is a random 128-bit ID that stops working when the viewer closes.
+
 ## API
 
 | Route | What it does |
@@ -434,7 +449,8 @@ A screenshot needs a `path`, and a relative one starts at the session's director
 | `GET /api/browser/<id>/status` | Returns the [built-in browser](#built-in-browser-experimental) of the project with that `id`: the executable or why none was found, whether it runs, its tabs, and the download progress |
 | `POST /api/browser/install` | Downloads Chrome for Testing from `{"flavor": "headlessShell", "consent": true}` or `"full"`, which has DevTools, and answers `202 Accepted`. Only a signed-in browser may send it. The secret gets `403 Forbidden`, a body without consent `400 Bad Request`, and a second download while one runs `409 Conflict` |
 | `GET /api/browser/ports` | Lists the local ports that answer HTTP, with the page title and the process, other than the server's own |
-| `POST /api/browser/<id>/ticket` | Returns a one-time ticket for the viewer socket at `GET /api/browser/<id>/viewer/screencast`, which streams JPEG frames and takes input |
+| `POST /api/browser/<id>/ticket` | Returns a one-time ticket for the viewer socket at `GET /api/browser/<id>/viewer/screencast`, which streams JPEG frames and takes input. `{"kind": "dom"}` returns one for `GET /api/browser/<id>/viewer/dom`, the [DOM view](#dom-view-experimental) |
+| `POST /api/browser/<id>/dom/frame-ticket` | Trades the capability that a DOM view socket sent, as `{"capability": "…"}`, for the URL of the frame page as `{"url": "…"}`. An unknown capability gets `404 Not Found` |
 | `POST /api/browser/<id>/devtools-ticket` | Returns the DevTools frontend page and a socket path that holds a one-time ticket, for one tab sent as `{"tab": "…"}` |
 
 A project has an `id`, its `root`, a `name`, its `worktrees`, which is `null` outside git, and the `sessions` in none of its checkouts. A worktree has an `id`, its `root`, its `branch`, which is `null` on a detached `HEAD`, `main` for the main checkout, and its `sessions`. A session has its `id`, `title`, `cwd`, and `updated_at` in seconds. An ID stands for one path in the list and works only while the list holds that path, so an unknown ID gets `404 Not Found`. A path that is relative or names no directory, a branch name that git refuses, and a base that names no commit get `400 Bad Request`. A refused removal, a worktree that conflicts with what the repository holds, and a worktree route for a project outside git get `409 Conflict`. A conflict is a branch checked out in another worktree, a worktree directory that exists, or a repository with no commit yet to start from. A creation or removal while the server stops gets `503 Service Unavailable`. So does one while 64 git commands the server started are still starting, running or left behind, which says the worktree changes are stuck: restart the server. A failure of git itself or of the server's storage, such as a repository that git cannot read or sessions that could not move out of a removed worktree, gets `500 Internal Server Error`. Each error is one line of text that says why, with a newline in a file name or session title shown as `\n`. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.

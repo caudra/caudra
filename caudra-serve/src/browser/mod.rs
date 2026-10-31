@@ -2,6 +2,7 @@
 //! download the user consents to, the ports this user listens on, and the agent calls a terminal
 //! sends over the control socket.
 
+mod dom;
 mod reach;
 mod service;
 mod sockets;
@@ -26,7 +27,8 @@ use caudra_browser::wire::{
     TicketRequest, ViewerKind,
 };
 use http::header::{
-    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST,
+    ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY,
+    CONTENT_TYPE, HOST,
 };
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Serialize;
@@ -57,6 +59,9 @@ const DOWNLOAD_PATH: &str = "/api/browser/{project}/downloads/{guid}";
 pub(crate) const DEVTOOLS_CSP: &str =
     "sandbox allow-scripts allow-popups allow-modals allow-downloads; frame-ancestors 'self'";
 const ASSET_CACHE: &str = "private, max-age=3600";
+/// The sandboxed frame's opaque origin loads DevTools' module scripts in CORS mode. The files are
+/// Chrome's own and hold no data, so any origin may read them.
+pub(crate) const ANY_ORIGIN: &str = "*";
 const OCTET_STREAM: &str = "application/octet-stream";
 const FALLBACK_NAME: &str = "download";
 const CONSENT_REQUIRED: &str = "Downloading a browser needs the user's consent";
@@ -108,6 +113,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(STATUS_PATH, get(status))
         .route(TICKET_PATH, post(ticket))
         .route(DEVTOOLS_TICKET_PATH, post(devtools_ticket))
+        .route(dom::FRAME_TICKET_PATH, post(dom::frame_ticket))
         .route(DOWNLOAD_PATH, get(download))
 }
 
@@ -121,12 +127,15 @@ pub(crate) fn socket_routes() -> Router<Arc<AppState>> {
     Router::new().route(VIEWER_PATH, get(sockets::viewer))
 }
 
-/// DevTools' files and socket, which its sandboxed frame reaches with no credential but the
-/// socket's single-use ticket, from an origin no Origin check admits.
+/// What sandboxed frames reach from an origin no Origin check admits: DevTools' files and its
+/// socket, whose single-use ticket is the credential, and the DOM view's frame, through its
+/// single-use ticket, and resources, through the capability in their path.
 pub(crate) fn frame_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route(DEVTOOLS_PATH, get(sockets::devtools))
         .route(DEVTOOLS_UI_PATH, get(devtools_asset))
+        .route(dom::FRAME_PATH, get(dom::frame))
+        .route(dom::RESOURCE_PATH, get(dom::resource))
 }
 
 fn viewer_scope(project: &str, kind: ViewerKind) -> String {
@@ -258,6 +267,10 @@ async fn devtools_asset(
                 HeaderValue::from_static(DEVTOOLS_CSP),
             ),
             (CACHE_CONTROL, HeaderValue::from_static(ASSET_CACHE)),
+            (
+                ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static(ANY_ORIGIN),
+            ),
         ],
         asset.body.clone(),
     )

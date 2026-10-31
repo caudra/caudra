@@ -136,6 +136,62 @@
     {
       "type": "error",
       "message": "no tab 8A1F"
+    },
+    {
+      "type": "hello",
+      "protocol": 1,
+      "frameFormat": 1,
+      "kind": "dom",
+      "devtools": false
+    },
+    {
+      "type": "domSession",
+      "capability": "c00112233445566778899aabbccddeeff"
+    },
+    {
+      "type": "domBatch",
+      "doc": "d1",
+      "generation": 2,
+      "events": [
+        {
+          "type": 4,
+          "data": {
+            "href": "http://localhost:5173/",
+            "width": 1280,
+            "height": 800
+          },
+          "timestamp": 1730000000000
+        },
+        {
+          "type": 2,
+          "data": {
+            "node": {
+              "type": 0,
+              "childNodes": [],
+              "id": 1
+            },
+            "initialOffset": {
+              "left": 0,
+              "top": 0
+            }
+          },
+          "timestamp": 1730000000001
+        }
+      ]
+    },
+    {
+      "type": "domInputResult",
+      "seq": 7,
+      "error": null
+    },
+    {
+      "type": "domInputResult",
+      "seq": 8,
+      "error": "stale"
+    },
+    {
+      "type": "domFallback",
+      "reason": "noSnapshot"
     }
   ],
   "client": [
@@ -270,6 +326,191 @@
     {
       "type": "ping",
       "t": 12.5
+    },
+    {
+      "type": "domInput",
+      "seq": 0,
+      "input": {
+        "kind": "mouse",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 7,
+          "fx": 0.25,
+          "fy": 0.75
+        },
+        "event": "mousePressed",
+        "button": "left",
+        "buttons": 1,
+        "clickCount": 1,
+        "modifiers": 0
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 1,
+      "input": {
+        "kind": "wheel",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 7,
+          "fx": 0.25,
+          "fy": 0.75
+        },
+        "dx": 0.0,
+        "dy": 120.0,
+        "modifiers": 0
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 2,
+      "input": {
+        "kind": "scroll",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 1,
+          "fx": 0.25,
+          "fy": 0.75
+        },
+        "left": 0.0,
+        "top": 320.0
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 3,
+      "input": {
+        "kind": "value",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 9,
+          "fx": 0.25,
+          "fy": 0.75
+        },
+        "value": "2026-10-31"
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 4,
+      "input": {
+        "kind": "focus",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 9,
+          "fx": 0.25,
+          "fy": 0.75
+        }
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 5,
+      "input": {
+        "kind": "select",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 9,
+          "fx": 0.25,
+          "fy": 0.75
+        },
+        "start": 0,
+        "end": 4,
+        "direction": "forward"
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 6,
+      "input": {
+        "kind": "key",
+        "event": "keyDown",
+        "key": "a",
+        "code": "KeyA",
+        "keyCode": 65,
+        "text": "a",
+        "modifiers": 2,
+        "location": 0,
+        "repeat": false,
+        "commands": [
+          "selectAll"
+        ]
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 7,
+      "input": {
+        "kind": "text",
+        "text": "日本"
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 8,
+      "input": {
+        "kind": "ime",
+        "text": "にほ",
+        "selStart": 2,
+        "selEnd": 2
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 9,
+      "input": {
+        "kind": "drag",
+        "target": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 7,
+          "fx": 0.25,
+          "fy": 0.75
+        },
+        "to": {
+          "doc": "d1",
+          "generation": 2,
+          "node": 8,
+          "fx": 0.25,
+          "fy": 0.75
+        }
+      }
+    },
+    {
+      "type": "domInput",
+      "seq": 10,
+      "input": {
+        "kind": "touch",
+        "event": "touchStart",
+        "points": [
+          {
+            "target": {
+              "doc": "d1",
+              "generation": 2,
+              "node": 7,
+              "fx": 0.25,
+              "fy": 0.75
+            },
+            "id": 0
+          }
+        ]
+      }
+    },
+    {
+      "type": "domRegions",
+      "nodes": [
+        12,
+        14
+      ]
+    },
+    {
+      "type": "domSnapshot"
     }
   ],
   "frameHeader": {
@@ -418,6 +659,137 @@
     255,
     217
   ],
+  "regionHeader": {
+    "node": 12,
+    "doc": "d1",
+    "generation": 2,
+    "width": 300,
+    "height": 150,
+    "part": [
+      0.0,
+      0.0,
+      1.0,
+      0.5
+    ]
+  },
+  "region": [
+    0,
+    0,
+    0,
+    87,
+    123,
+    34,
+    110,
+    111,
+    100,
+    101,
+    34,
+    58,
+    49,
+    50,
+    44,
+    34,
+    100,
+    111,
+    99,
+    34,
+    58,
+    34,
+    100,
+    49,
+    34,
+    44,
+    34,
+    103,
+    101,
+    110,
+    101,
+    114,
+    97,
+    116,
+    105,
+    111,
+    110,
+    34,
+    58,
+    50,
+    44,
+    34,
+    119,
+    105,
+    100,
+    116,
+    104,
+    34,
+    58,
+    51,
+    48,
+    48,
+    44,
+    34,
+    104,
+    101,
+    105,
+    103,
+    104,
+    116,
+    34,
+    58,
+    49,
+    53,
+    48,
+    44,
+    34,
+    112,
+    97,
+    114,
+    116,
+    34,
+    58,
+    91,
+    48,
+    46,
+    48,
+    44,
+    48,
+    46,
+    48,
+    44,
+    49,
+    46,
+    48,
+    44,
+    48,
+    46,
+    53,
+    93,
+    125,
+    255,
+    216,
+    255,
+    217
+  ],
+  "domInputErrors": [
+    "document",
+    "generation",
+    "stale",
+    "detached",
+    "notFormControl",
+    "blocked",
+    "failed"
+  ],
+  "domFallbackReasons": [
+    "tooLarge",
+    "noSnapshot",
+    "notHtml",
+    "recorderFailed"
+  ],
+  "domFrameTicketRequest": {
+    "capability": "c00112233445566778899aabbccddeeff"
+  },
+  "domFrameTicketReply": {
+    "url": "/api/browser/p1/dom/frame/c00112233445566778899aabbccddeeff?ticket=t1"
+  },
   "ticketRequest": {
     "kind": "screencast"
   },

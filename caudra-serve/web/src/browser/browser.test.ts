@@ -2,15 +2,17 @@ import { describe, expect, test } from "bun:test"
 import { z } from "zod"
 import { browserClient, decodeFrame, parseMessage } from "./client"
 import {
-  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, clientMessageSchema, devtoolsTicketReplySchema,
-  devtoolsTicketRequestSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
-  serverMessageSchema, statusSchema, ticketRequestSchema,
+  FRAME_FORMAT_VERSION, MAX_DOM_REGIONS, STREAM_PROTOCOL_VERSION, clientMessageSchema, devtoolsTicketReplySchema,
+  devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
+  domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
+  regionHeaderSchema, serverMessageSchema, statusSchema, ticketRequestSchema,
 } from "./schema"
 
 const PROJECT = "p 1"
 const TAB = "8A1F"
 const HOST = "caudra.test:4111"
 const JPEG = [0xff, 0xd8, 0xff, 0xd9]
+const HEADER_LENGTH_BYTES = 4
 
 const fixtureSchema = z.strictObject({
   protocol: z.literal(STREAM_PROTOCOL_VERSION),
@@ -19,6 +21,12 @@ const fixtureSchema = z.strictObject({
   client: z.array(clientMessageSchema),
   frameHeader: frameHeaderSchema,
   frame: z.array(z.number().int().min(0).max(255)),
+  regionHeader: regionHeaderSchema,
+  region: z.array(z.number().int().min(0).max(255)),
+  domInputErrors: z.array(domInputErrorSchema),
+  domFallbackReasons: z.array(domFallbackReasonSchema),
+  domFrameTicketRequest: domFrameTicketRequestSchema,
+  domFrameTicketReply: domFrameTicketReplySchema,
   ticketRequest: ticketRequestSchema,
   devtoolsTicketRequest: devtoolsTicketRequestSchema,
   devtoolsTicketReply: devtoolsTicketReplySchema,
@@ -40,9 +48,26 @@ describe("browser wire contracts", () => {
     expect(decodeFrame(new Uint8Array(golden.frame))).toEqual({ header: golden.frameHeader, jpeg: new Uint8Array(JPEG) })
   })
 
+  test("decodes the Rust region frame into its header and JPEG", () => {
+    const bytes = new Uint8Array(golden.region)
+    const end = HEADER_LENGTH_BYTES + new DataView(bytes.buffer).getUint32(0)
+    const header: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(HEADER_LENGTH_BYTES, end)))
+    expect(regionHeaderSchema.parse(header)).toEqual(golden.regionHeader)
+    expect(bytes.subarray(end)).toEqual(new Uint8Array(JPEG))
+  })
+
+  test("rejects DOM input the server would refuse", () => {
+    const target = { doc: "d1", generation: 2, node: 7 }
+    const nodes = Array.from({ length: MAX_DOM_REGIONS + 1 }, (_, index) => index)
+    expect(domTargetSchema.safeParse(target).success).toBe(true)
+    expect(domTargetSchema.safeParse({ ...target, url: "javascript:alert(1)" }).success).toBe(false)
+    expect(clientMessageSchema.safeParse({ type: "domInput", seq: 1, input: { kind: "navigate", target } }).success).toBe(false)
+    expect(clientMessageSchema.safeParse({ type: "domRegions", nodes }).success).toBe(false)
+  })
+
   test("rejects frames and messages that need a client update", () => {
     expect(decodeFrame(new Uint8Array([0, 0, 0, 99, 123]))).toBeNull()
-    expect(parseMessage(JSON.stringify({ type: "hello", protocol: 1, frameFormat: 1, kind: "dom", devtools: false }))).toBeNull()
+    expect(parseMessage(JSON.stringify({ type: "hello", protocol: 1, frameFormat: 1, kind: "vnc", devtools: false }))).toBeNull()
     expect(parseMessage("not json")).toBeNull()
     expect(installRequestSchema.safeParse({ flavor: "full", consent: false }).success).toBe(false)
   })

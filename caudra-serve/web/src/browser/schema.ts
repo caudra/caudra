@@ -4,10 +4,13 @@ import { z } from "zod"
 export const STREAM_PROTOCOL_VERSION = 1
 export const FRAME_FORMAT_VERSION = 1
 
+/** The canvas, video and frame nodes one DOM viewer paints from captures: `MAX_REGIONS` in `caudra-browser/src/dom/mod.rs`. */
+export const MAX_DOM_REGIONS = 16
+
 const natural = z.number().int().nonnegative()
 const optionalNatural = natural.optional()
 
-export const viewerKindSchema = z.enum(["screencast"])
+export const viewerKindSchema = z.enum(["screencast", "dom"])
 export const ownerSchema = z.enum(["unclaimed", "user", "agent"])
 export const flavorSchema = z.enum(["headlessShell", "full"])
 
@@ -39,6 +42,46 @@ const downloadSchema = z.strictObject({
   bytes: natural.nullable(),
 })
 
+const mouseEventSchema = z.enum(["mousePressed", "mouseReleased", "mouseMoved"])
+const mouseButtonSchema = z.enum(["none", "left", "middle", "right", "back", "forward"])
+const touchEventSchema = z.enum(["touchStart", "touchMove", "touchEnd", "touchCancel"])
+const keyFields = {
+  event: z.enum(["keyDown", "keyUp"]), key: z.string(), code: z.string().optional(),
+  keyCode: optionalNatural, text: z.string().optional(), modifiers: optionalNatural, location: optionalNatural,
+  repeat: z.boolean().optional(), commands: z.array(z.string()).optional(),
+}
+
+export const domInputErrorSchema = z.enum(["document", "generation", "stale", "detached", "notFormControl", "blocked", "failed"])
+export const domFallbackReasonSchema = z.enum(["tooLarge", "noSnapshot", "notHtml", "recorderFailed"])
+
+/** A node of the DOM copy, and a point in its box as fractions of its width and height. */
+export const domTargetSchema = z.strictObject({
+  doc: z.string(), generation: natural, node: natural, fx: z.number().optional(), fy: z.number().optional(),
+})
+
+export const domInputSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("mouse"), target: domTargetSchema, event: mouseEventSchema, button: mouseButtonSchema.optional(),
+    buttons: optionalNatural, clickCount: optionalNatural, modifiers: optionalNatural,
+  }),
+  z.strictObject({ kind: z.literal("wheel"), target: domTargetSchema, dx: z.number(), dy: z.number(), modifiers: optionalNatural }),
+  z.strictObject({ kind: z.literal("scroll"), target: domTargetSchema, left: z.number(), top: z.number() }),
+  z.strictObject({ kind: z.literal("value"), target: domTargetSchema, value: z.string() }),
+  z.strictObject({ kind: z.literal("focus"), target: domTargetSchema }),
+  z.strictObject({
+    kind: z.literal("select"), target: domTargetSchema, start: natural, end: natural,
+    direction: z.string().nullable().optional(),
+  }),
+  z.strictObject({ kind: z.literal("key"), ...keyFields }),
+  z.strictObject({ kind: z.literal("text"), text: z.string() }),
+  z.strictObject({ kind: z.literal("ime"), text: z.string(), selStart: natural, selEnd: natural }),
+  z.strictObject({ kind: z.literal("drag"), target: domTargetSchema, to: domTargetSchema }),
+  z.strictObject({
+    kind: z.literal("touch"), event: touchEventSchema,
+    points: z.array(z.strictObject({ target: domTargetSchema, id: optionalNatural })),
+  }),
+])
+
 export const serverMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("hello"), protocol: natural, frameFormat: natural, kind: viewerKindSchema, devtools: z.boolean() }),
   z.strictObject({ type: z.literal("tabs"), tabs: z.array(tabSchema), active: z.string().nullable() }),
@@ -56,6 +99,10 @@ export const serverMessageSchema = z.discriminatedUnion("type", [
   }),
   z.strictObject({ type: z.literal("grab"), payload: z.unknown().nullable(), error: z.string().nullable() }),
   z.strictObject({ type: z.literal("restarted"), reason: z.string() }),
+  z.strictObject({ type: z.literal("domSession"), capability: z.string().min(1) }),
+  z.strictObject({ type: z.literal("domBatch"), doc: z.string(), generation: natural, events: z.array(z.unknown()) }),
+  z.strictObject({ type: z.literal("domInputResult"), seq: natural, error: domInputErrorSchema.nullable() }),
+  z.strictObject({ type: z.literal("domFallback"), reason: domFallbackReasonSchema }),
   z.strictObject({ type: z.literal("pong"), t: z.number() }),
   z.strictObject({ type: z.literal("error"), message: z.string() }),
 ])
@@ -67,17 +114,12 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("attach"), id: z.string().nullable().optional() }),
   z.strictObject({ type: z.literal("resize"), width: natural, height: natural, dpr: z.number(), mobile: z.boolean().optional() }),
   z.strictObject({
-    type: z.literal("mouse"), event: z.enum(["mousePressed", "mouseReleased", "mouseMoved"]), x: z.number(), y: z.number(),
-    button: z.enum(["none", "left", "middle", "right", "back", "forward"]).optional(),
+    type: z.literal("mouse"), event: mouseEventSchema, x: z.number(), y: z.number(), button: mouseButtonSchema.optional(),
     buttons: optionalNatural, clickCount: optionalNatural, modifiers: optionalNatural,
   }),
   z.strictObject({ type: z.literal("wheel"), x: z.number(), y: z.number(), dx: z.number(), dy: z.number(), modifiers: optionalNatural }),
-  z.strictObject({
-    type: z.literal("key"), event: z.enum(["keyDown", "keyUp"]), key: z.string(), code: z.string().optional(),
-    keyCode: optionalNatural, text: z.string().optional(), modifiers: optionalNatural, location: optionalNatural,
-    repeat: z.boolean().optional(), commands: z.array(z.string()).optional(),
-  }),
-  z.strictObject({ type: z.literal("touch"), event: z.enum(["touchStart", "touchMove", "touchEnd", "touchCancel"]), points: z.array(touchPointSchema) }),
+  z.strictObject({ type: z.literal("key"), ...keyFields }),
+  z.strictObject({ type: z.literal("touch"), event: touchEventSchema, points: z.array(touchPointSchema) }),
   z.strictObject({ type: z.literal("ime"), text: z.string(), selStart: natural, selEnd: natural }),
   z.strictObject({ type: z.literal("insertText"), text: z.string() }),
   z.strictObject({ type: z.literal("paste"), text: z.string() }),
@@ -96,11 +138,20 @@ export const clientMessageSchema = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("takeControl") }),
   z.strictObject({ type: z.literal("release") }),
   z.strictObject({ type: z.literal("ping"), t: z.number() }),
+  z.strictObject({ type: z.literal("domInput"), seq: natural, input: domInputSchema }),
+  z.strictObject({ type: z.literal("domRegions"), nodes: z.array(natural).max(MAX_DOM_REGIONS) }),
+  z.strictObject({ type: z.literal("domSnapshot") }),
 ])
 
 export const frameHeaderSchema = z.strictObject({
   seq: natural, ts: z.number(), width: natural, height: natural, level: natural,
   offsetTop: z.number(), scrollX: z.number(), scrollY: z.number(), still: z.boolean(),
+})
+
+/** The header of a DOM viewer's binary frame: a JPEG of the shown part of one canvas, video or frame node. */
+export const regionHeaderSchema = z.strictObject({
+  node: natural, doc: z.string(), generation: natural, width: natural, height: natural,
+  part: z.tuple([z.number(), z.number(), z.number(), z.number()]),
 })
 
 export const installProgressSchema = z.discriminatedUnion("state", [
@@ -135,6 +186,9 @@ export const ticketRequestSchema = z.strictObject({ kind: viewerKindSchema.optio
 export const ticketReplySchema = z.strictObject({ ticket: z.string().min(1) })
 export const devtoolsTicketRequestSchema = z.strictObject({ tab: z.string() })
 export const devtoolsTicketReplySchema = z.strictObject({ frontend: z.string(), socket: z.string() })
+export const domFrameTicketRequestSchema = z.strictObject({ capability: z.string().min(1) })
+/** `url` works once within 30 seconds, in an iframe sandboxed with `allow-scripts` alone. */
+export const domFrameTicketReplySchema = z.strictObject({ url: z.string() })
 export const installRequestSchema = z.strictObject({ flavor: flavorSchema, consent: z.literal(true) })
 
 export type ViewerKind = z.infer<typeof viewerKindSchema>
@@ -147,3 +201,8 @@ export type BrowserStatus = z.infer<typeof statusSchema>
 export type InstallProgress = z.infer<typeof installProgressSchema>
 export type ListeningPort = z.infer<typeof portSchema>
 export type DevtoolsTicket = z.infer<typeof devtoolsTicketReplySchema>
+export type DomTarget = z.infer<typeof domTargetSchema>
+export type DomInput = z.input<typeof domInputSchema>
+export type DomInputError = z.infer<typeof domInputErrorSchema>
+export type DomFallbackReason = z.infer<typeof domFallbackReasonSchema>
+export type RegionHeader = z.infer<typeof regionHeaderSchema>
