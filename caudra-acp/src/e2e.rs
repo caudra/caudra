@@ -1013,6 +1013,9 @@ mod tests {
     const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
     const STRUCTURED_OUTPUT: &str = "caudra/structuredOutput";
     const AGENT_KIND: &str = "agent";
+    const SUCCEEDED: &str = "succeeded";
+    const TRANSCRIPT_SAVED_EVENT: &str = "task_transcript_saved";
+    const FROM_END: &str = "end";
     /// Fields whose values differ from run to run.
     const VOLATILE_FIELDS: [&str; 6] = [
         "sessionId",
@@ -2171,6 +2174,104 @@ mod tests {
                 .map(|update| &update["content"]["text"])
                 .collect();
             assert_eq!(replies, [REPLY, RETRIED_REPLY], "{page:#}");
+        });
+    }
+
+    /// A client that reads `_caudra/*` hears that a subagent ended only once
+    /// the task list says so, so a list read on hearing it agrees.
+    #[test]
+    fn a_task_list_read_on_a_subagent_end_shows_it_ended() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter =
+                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::Task { id: TASK_CALL_ID });
+            script.reply(Reply::Text(REPLY));
+            script.reply(Reply::Text(OTHER_REPLY));
+            let id = prompter.prompt(&sid, PROMPT);
+
+            let heard = prompter.until(|frame| frame["method"] == SUBAGENT_FINISHED);
+            let list = prompter.request(methods::TASK_LIST, json!({"sessionId": sid}));
+            let answered = prompter.responses(&[list, id]);
+            host.shutdown();
+
+            let finished = &heard.last().unwrap()["params"];
+            assert_eq!(finished["status"], COMPLETED);
+            let task = &answered[0]["result"]["tasks"][0];
+            assert_eq!(task["task_id"], finished["subagentId"], "{task}");
+            assert_eq!(task["state"], SUCCEEDED, "{task}");
+            assert_eq!(answered[1]["result"]["stopReason"], END_TURN);
+        });
+    }
+
+    fn transcript_saved(frame: &Value) -> bool {
+        frame["method"] == methods::EVENT
+            && frame["params"]["event"]["type"] == TRANSCRIPT_SAVED_EVENT
+    }
+
+    /// The first save of a running subagent's transcript that a read from
+    /// its end then agrees with, and the page that read returned. A
+    /// subagent whose transcript stopped changing is sure to have one.
+    fn agreeing_save(client: &mut Client, sid: &Value) -> (Value, Value) {
+        let mut heard = Vec::new();
+        loop {
+            if heard.is_empty() {
+                heard = client.until(transcript_saved);
+            }
+            let saved = heard.pop().unwrap()["params"].take();
+            let read = client.request(
+                methods::TASK_TRANSCRIPT,
+                json!({"sessionId": sid, "taskId": saved["event"]["taskId"], "from": FROM_END}),
+            );
+            let mut frames = client.until_response(read);
+            let page = frames.pop().unwrap()["result"].take();
+            if page["total"] == saved["event"]["messages"] {
+                return (saved, page);
+            }
+            heard = frames.into_iter().filter(transcript_saved).collect();
+        }
+    }
+
+    /// A structured client hears a running subagent's transcript saved, and
+    /// reads what it saved back from its end, while the subagent waits on
+    /// the client's answer to its call.
+    #[test]
+    fn a_running_subagent_save_is_heard_and_read_back_from_its_end() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter = host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1}}));
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::Task { id: TASK_CALL_ID });
+            script.reply(Reply::Tool { id: TOOL_ID });
+            let id = prompter.prompt(&sid, PROMPT);
+
+            let mut asked = prompter.until(|frame| frame["method"] == REQUEST_PERMISSION);
+            let (saved, page) = agreeing_save(&mut prompter, &sid);
+            prompter.answer(&asked.pop().unwrap(), ALLOW_ONCE);
+            script.reply(Reply::Text(REPLY));
+            script.reply(Reply::Text(OTHER_REPLY));
+            prompter.turn(id, ALLOW_ONCE);
+            host.shutdown();
+
+            assert_eq!(saved["sessionId"], sid);
+            assert_eq!(saved["runId"], Value::Null);
+            assert_eq!(page["taskId"], saved["event"]["taskId"]);
+            assert_eq!(page["invocationId"], saved["event"]["invocationId"]);
+            assert_eq!(page["prevCursor"], Value::Null, "{page:#}");
+            assert_eq!(page["nextCursor"], Value::Null, "{page:#}");
+            assert!(
+                page["updates"]
+                    .as_array()
+                    .is_some_and(|updates| !updates.is_empty()),
+                "{page:#}"
+            );
         });
     }
 

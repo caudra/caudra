@@ -300,6 +300,8 @@ struct State {
     terminals: HashMap<String, Terminal>,
     /// Transcripts of running tasks not yet written, by invocation.
     checkpoints: HashMap<String, HeldCheckpoint>,
+    /// The latest checkpoint each running invocation committed.
+    transcript_saves: HashMap<String, TranscriptSave>,
     steering: Option<SharedSteering>,
     #[cfg(test)]
     permits: Option<Arc<Semaphore>>,
@@ -328,6 +330,17 @@ impl HeldCheckpoint {
     fn is_due(&self) -> bool {
         self.due <= Instant::now()
     }
+}
+
+/// A running invocation's latest committed checkpoint, which a frontend
+/// compares with the one it last saw to know the saved transcript changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptSave {
+    pub task_id: String,
+    /// How many checkpoints of the invocation committed, so two saves that
+    /// hold as many messages still differ.
+    pub saves: u64,
+    pub messages: usize,
 }
 
 #[derive(Clone)]
@@ -762,6 +775,7 @@ impl BackgroundTasks {
                 failure: None,
                 terminals: HashMap::new(),
                 checkpoints: HashMap::new(),
+                transcript_saves: HashMap::new(),
                 steering: None,
                 #[cfg(test)]
                 permits: None,
@@ -1186,16 +1200,16 @@ impl BackgroundTasks {
             let mut saves = Vec::new();
             for (mut record, items) in held {
                 match checkpoint(&record.invocation_id, &items, max_stored) {
-                    Some(transcript) => {
+                    Some((transcript, messages)) => {
                         record.updated_at = now_epoch();
-                        saves.push((record, items, transcript));
+                        saves.push((record, items, transcript, messages));
                     }
                     None => unwritable.push((record.invocation_id, items)),
                 }
             }
             let rows = saves
                 .iter()
-                .map(|(record, _, transcript)| (record, transcript))
+                .map(|(record, _, transcript, _)| (record, transcript))
                 .collect::<Vec<_>>();
             let saved = save_records(&dir, session, &rows);
             (unwritable, saved.map(|()| saves))
@@ -1211,29 +1225,50 @@ impl BackgroundTasks {
             Ok(saves) => self.adopt_saved(
                 saves
                     .into_iter()
-                    .map(|(record, items, _)| (record, Some(items))),
+                    .map(|(record, items, _, messages)| (record, Some(items), Some(messages))),
             ),
             Err(error) => warn!(%session, %error, "task checkpoints kept for the next write"),
         }
     }
 
     /// Takes in records whose save committed, and forgets each held
-    /// transcript it wrote unless a newer one replaced it meanwhile.
+    /// transcript it wrote unless a newer one replaced it meanwhile. A save
+    /// that wrote a checkpoint of `messages` messages is the invocation's
+    /// latest [`TranscriptSave`] while it runs.
     fn adopt_saved(
         &self,
-        saved: impl IntoIterator<Item = (TaskRecord, Option<Arc<Vec<HistoryItem>>>)>,
+        saved: impl IntoIterator<Item = (TaskRecord, Option<Arc<Vec<HistoryItem>>>, Option<usize>)>,
     ) {
         {
             let mut state = self.lock();
-            for (record, written) in saved {
+            for (record, written, messages) in saved {
                 if let Some(written) = written {
                     forget_checkpoint(&mut state, &record.invocation_id, &written);
+                }
+                if !record.active() {
+                    state.transcript_saves.remove(&record.invocation_id);
+                } else if let Some(messages) = messages {
+                    let save = state
+                        .transcript_saves
+                        .entry(record.invocation_id.clone())
+                        .or_insert_with(|| TranscriptSave {
+                            task_id: record.task_id.clone(),
+                            saves: 0,
+                            messages,
+                        });
+                    save.saves += 1;
+                    save.messages = messages;
                 }
                 *state.revisions.entry(record.owner.clone()).or_default() += 1;
                 state.records.insert(record.invocation_id.clone(), record);
             }
         }
         self.0.changed.notify(usize::MAX);
+    }
+
+    /// The latest checkpoint of each running invocation, by invocation.
+    pub fn transcript_saves(&self) -> HashMap<String, TranscriptSave> {
+        self.lock().transcript_saves.clone()
     }
 
     /// Saves `record`. A save that keeps its transcript writes the one held
@@ -1265,13 +1300,15 @@ impl BackgroundTasks {
         let session = self.0.session;
         #[cfg(test)]
         let save_checked = self.lock().save_checked.clone();
-        let (saved, held) = smol::unblock(move || {
-            let transcript = match transcript {
+        let (saved, held, messages) = smol::unblock(move || {
+            let (transcript, messages) = match transcript {
                 TranscriptWrite::Keep => held
                     .as_ref()
                     .and_then(|items| checkpoint(&record.invocation_id, items, max_stored))
-                    .unwrap_or(TranscriptWrite::Keep),
-                write => write,
+                    .map_or((TranscriptWrite::Keep, None), |(write, messages)| {
+                        (write, Some(messages))
+                    }),
+                write => (write, None),
             };
             let stage = if admission.is_some() {
                 "background admission save"
@@ -1305,10 +1342,10 @@ impl BackgroundTasks {
                 let _ = committed.send(());
                 let _ = resume.recv();
             }
-            Ok::<_, SaveError>((record, held))
+            Ok::<_, SaveError>((record, held, messages))
         })
         .await?;
-        self.adopt_saved([(saved, held)]);
+        self.adopt_saved([(saved, held, messages)]);
         Ok(())
     }
 
@@ -3574,18 +3611,21 @@ fn close_checkpoint_calls(
     Ok((messages, dangling, write))
 }
 
-/// The transcript a checkpoint of `items` writes, or `None`, with a warning,
-/// when it cannot be written.
+/// The transcript a checkpoint of `items` writes and how many messages it
+/// holds, or `None`, with a warning, when it cannot be written.
 fn checkpoint(
     invocation: &str,
     items: &[HistoryItem],
     max_stored: usize,
-) -> Option<TranscriptWrite> {
-    let history = match project_messages(items)
+) -> Option<(TranscriptWrite, usize)> {
+    let (history, messages) = match project_messages(items)
         .map_err(|error| error.to_string())
-        .and_then(|messages| serde_json::to_string(&messages).map_err(|error| error.to_string()))
-    {
-        Ok(history) => history,
+        .and_then(|messages| {
+            serde_json::to_string(&messages)
+                .map(|history| (history, messages.len()))
+                .map_err(|error| error.to_string())
+        }) {
+        Ok(projected) => projected,
         Err(error) => {
             warn!(invocation, %error, "task checkpoint skipped: transcript unreadable");
             return None;
@@ -3599,7 +3639,8 @@ fn checkpoint(
         );
         return None;
     }
-    fit_transcript(&history, max_stored, invocation).map(TranscriptWrite::Save)
+    fit_transcript(&history, max_stored, invocation)
+        .map(|stored| (TranscriptWrite::Save(stored), messages))
 }
 
 /// Forgets the held checkpoint of `invocation` if it is still `items`: a
@@ -3743,8 +3784,8 @@ mod tests {
         MAX_INVOCATIONS, MAX_REPORT_BYTES, MAX_REPORTS, MAX_RESULT_BYTES, RESTART_PENDING_FIELD,
         RETRY_MISMATCH, RUNNING_STATE, SELECTED_HISTORY_MISSING, STALE_INVOCATION, StopCause,
         TASK_DURATION_FIELD, TASK_OUTPUT_LABEL, TASK_SETTLING, TRANSCRIPT_UNAVAILABLE, TRANSITION,
-        TaskDelivery, TaskReporter, TaskStatus, Terminal, close_checkpoint_calls, deliverable,
-        forget_checkpoint, ran_on,
+        TaskDelivery, TaskReporter, TaskStatus, Terminal, TranscriptSave, close_checkpoint_calls,
+        deliverable, forget_checkpoint, ran_on,
     };
     use super::{
         GUIDANCE_CANCELLING, GUIDANCE_SETTLED, GUIDANCE_UNAVAILABLE, RECOVERED_FIELD,
@@ -7408,6 +7449,43 @@ mod tests {
             forget_checkpoint(&mut fixture.tasks.lock(), INVOCATION, &written);
 
             assert!(fixture.tasks.lock().checkpoints.contains_key(INVOCATION));
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// Each checkpoint a running task commits, by either kind of write, is
+    /// its latest save, and a record save that wrote none leaves it alone.
+    /// The save a task ends with is no running task's.
+    #[test]
+    fn each_committed_checkpoint_is_the_running_task_latest_save() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let mut record = running_record(&fixture, TASK, INVOCATION);
+            fixture.tasks.persist(record.clone()).await.unwrap();
+            assert!(fixture.tasks.transcript_saves().is_empty());
+            let (messages, items) = transcript_of(PROMPT);
+            fixture.tasks.hold_checkpoint(INVOCATION, items);
+            fixture.tasks.write_checkpoints(true).await;
+            fixture.tasks.persist(record.clone()).await.unwrap();
+            let mut longer = messages.clone();
+            longer.push(Message::user(REPORT.into()));
+            let items = Arc::clone(&History::new(longer.clone()).snapshot().messages);
+            fixture.tasks.hold_checkpoint(INVOCATION, items);
+
+            fixture.tasks.persist(record.clone()).await.unwrap();
+
+            let saved = TranscriptSave {
+                task_id: TASK.into(),
+                saves: 2,
+                messages: longer.len(),
+            };
+            assert_eq!(
+                fixture.tasks.transcript_saves(),
+                HashMap::from([(INVOCATION.to_owned(), saved)])
+            );
+            record.state = SUCCEEDED.into();
+            fixture.tasks.persist(record).await.unwrap();
+            assert!(fixture.tasks.transcript_saves().is_empty());
             fixture.tasks.shutdown().await.unwrap();
         });
     }

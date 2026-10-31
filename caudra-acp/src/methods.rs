@@ -62,6 +62,7 @@ pub(crate) const FEATURES: [&str; 12] = [
     "task/list",
     "task/transcript",
     PROMPT_PDF_FEATURE,
+    "task/transcript/tail",
 ];
 
 struct PermissionChoice {

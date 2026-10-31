@@ -3,6 +3,7 @@
 //! notifications, or else the child's tool calls on the parent's transcript.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::mem;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use agent_client_protocol_schema::v1::{
     IdleStopReason, Meta, RunningStateUpdate, SessionCancelCapabilities, SessionId, SessionUpdate,
     StateUpdate, SubagentSessionCapabilities, SubagentUpdate, ToolCallId,
 };
-use caudra_agent::background::BackgroundTasks;
+use caudra_agent::background::{BackgroundTasks, TaskSnapshot};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AgentEvent;
@@ -21,6 +22,7 @@ use caudra_storage::background::JobKind;
 use caudra_storage::id::CaudraId;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use smol::{Timer, future};
 
 use crate::asks::{
     PermissionAsker, ask_permission, present_permission_update, resolve_presented_permission,
@@ -29,6 +31,8 @@ use crate::asks::{
 use crate::errors::invalid_target;
 use crate::locked;
 use crate::outbound::{ChildFrame, Outbound, PendingState};
+use crate::structured::EVENT_METHOD;
+use crate::tasks::TranscriptSaves;
 use crate::translate::{self, META_NAMESPACE, MessageCursor, OpenCalls};
 
 /// The client `_meta` key that asks for the `_caudra/*` notifications.
@@ -147,6 +151,79 @@ impl Children {
             ledger.ended.pop_front();
         }
     }
+}
+
+/// The `_caudra/subagent/finished` notices of subagents the task registry
+/// still lists running, by subagent id. The registry records how a task
+/// ended only once its save commits, after the subagent's own end, so each
+/// notice waits for that: a `_caudra/task/list` read after it then agrees.
+#[derive(Clone)]
+pub(crate) struct TaskEnds {
+    tasks: BackgroundTasks,
+    held: Arc<Mutex<HashMap<String, Value>>>,
+}
+
+impl TaskEnds {
+    pub(crate) fn new(tasks: BackgroundTasks) -> Self {
+        Self {
+            tasks,
+            held: Arc::default(),
+        }
+    }
+
+    /// Sends `params`, the end of `subagent`, unless the registry still
+    /// lists it running. Checked under the lock [`Self::release`] takes, so
+    /// a flip in between is never missed.
+    fn finish(&self, outbound: &Outbound, subagent: &str, params: Value) {
+        let mut held = locked(&self.held);
+        if running(&self.tasks.snapshot(), subagent) {
+            held.insert(subagent.to_owned(), params);
+        } else {
+            send_end(outbound, subagent, params);
+        }
+    }
+
+    /// Sends every held end the registry no longer lists running.
+    pub(crate) fn release(&self, outbound: &Outbound, snapshot: &TaskSnapshot) {
+        locked(&self.held).retain(|subagent, params| {
+            let waiting = running(snapshot, subagent);
+            if !waiting {
+                send_end(outbound, subagent, mem::take(params));
+            }
+            waiting
+        });
+    }
+
+    /// [`Self::release`] against the registry as it stands, for the pump to
+    /// call before it shows anything of the parent's: a foreground task's
+    /// result reaches the parent only once the registry recorded its end.
+    pub(crate) fn release_settled(&self, outbound: &Outbound) {
+        if !locked(&self.held).is_empty() {
+            self.release(outbound, &self.tasks.snapshot());
+        }
+    }
+
+    /// Sends the held end of `subagent` at once, before anything newer of it.
+    fn release_now(&self, outbound: &Outbound, subagent: &str) {
+        if let Some(params) = locked(&self.held).remove(subagent) {
+            send_end(outbound, subagent, params);
+        }
+    }
+
+    /// Sends every held end, for a session whose agent stopped.
+    pub(crate) fn release_all(&self, outbound: &Outbound) {
+        for (subagent, params) in locked(&self.held).drain() {
+            send_end(outbound, &subagent, params);
+        }
+    }
+}
+
+fn running(snapshot: &TaskSnapshot, task_id: &str) -> bool {
+    snapshot.card(task_id).is_some_and(active)
+}
+
+fn send_end(outbound: &Outbound, subagent: &str, params: Value) {
+    outbound.child_notice(subagent, ChildFrame::Ended, SUBAGENT_FINISHED, params);
 }
 
 /// Whether the shell `card` shows still runs, so a kill stops it, or what
@@ -271,15 +348,27 @@ pub(crate) struct ChildWork {
     route: Route,
     children: Children,
     tracked: HashMap<String, Tracked>,
+    /// Where a vendor-tier client's subagent ends wait for the registry.
+    ends: Option<TaskEnds>,
 }
 
 impl ChildWork {
-    pub(crate) fn new(tier: ChildTier, parent: SessionId, children: Children) -> Self {
+    pub(crate) fn new(
+        tier: ChildTier,
+        parent: SessionId,
+        children: Children,
+        ends: Option<TaskEnds>,
+    ) -> Self {
         Self {
             route: Route { tier, parent },
             children,
             tracked: HashMap::new(),
+            ends,
         }
+    }
+
+    pub(crate) fn task_ends(&self) -> Option<TaskEnds> {
+        self.ends.clone()
     }
 
     /// The first event of a subagent announces it, so nothing of it reaches
@@ -295,8 +384,12 @@ impl ChildWork {
             route,
             children,
             tracked,
+            ends,
         } = self;
         if !tracked.contains_key(&info.task_id) {
+            if let Some(ends) = ends {
+                ends.release_now(ctx.outbound, &info.task_id);
+            }
             children.insert(&info.task_id);
             ctx.outbound.subagent_started(&info.task_id, &info.name);
             route.announce(ctx, info);
@@ -306,7 +399,7 @@ impl ChildWork {
             children.finish(&info.task_id, end_status(end));
             ctx.outbound.subagent_ended(&info.task_id);
             if let Some(child) = tracked.remove(&info.task_id) {
-                route.finish(ctx, info, child, end, now);
+                route.finish(ctx, info, child, end, now, ends.as_ref());
             }
             return;
         }
@@ -474,6 +567,7 @@ impl Route {
         mut child: Tracked,
         end: &SubagentEnd,
         now: Instant,
+        ends: Option<&TaskEnds>,
     ) {
         for update in translate::cancel_open_calls(&mut child.open) {
             self.send_call(ctx, info, &child.label, update);
@@ -513,7 +607,14 @@ impl Route {
                     "tokensUsed": child.tokens,
                     OUTPUT_FIELD: output,
                 });
-                ctx.notice(info, ChildFrame::Ended, SUBAGENT_FINISHED, params);
+                match ends {
+                    Some(ends) => ends.finish(
+                        ctx.outbound,
+                        &info.task_id,
+                        fit_frame(SUBAGENT_FINISHED, params),
+                    ),
+                    None => ctx.notice(info, ChildFrame::Ended, SUBAGENT_FINISHED, params),
+                }
             }
             ChildTier::Projected => {}
         }
@@ -751,23 +852,43 @@ fn active(card: &TaskCard) -> bool {
     TASK_RUNNING_STATES.contains(&card.state.as_str())
 }
 
-/// Reports `background`'s shells until the pump that spawned it drops it.
+/// Reports what `background` does until the pump that spawned it drops it:
+/// each running task's transcript saves to every structured connection,
+/// and with `ends`, the shells and the held subagent ends to a client that
+/// reads `_caudra/*`.
 pub(crate) async fn watch_tasks(
     background: BackgroundTasks,
     outbound: Outbound,
     parent: SessionId,
+    ends: Option<TaskEnds>,
 ) {
-    let mut watch = TaskWatch::new(parent, &background.list());
+    let mut vendor = ends.map(|ends| (TaskWatch::new(parent.clone(), &background.list()), ends));
+    let mut saves = TranscriptSaves::new(parent);
     loop {
         let changed = background.listen();
-        let cards = background.list();
-        let settled = |card: &TaskCard| {
-            background.resident_invocation_status(&card.task_id, &card.invocation_id)
-        };
-        for (method, params) in watch.observe(&cards, settled) {
-            outbound.notify_ext(method, params);
+        if let Some((shells, ends)) = &mut vendor {
+            let snapshot = background.snapshot();
+            let settled = |card: &TaskCard| {
+                background.resident_invocation_status(&card.task_id, &card.invocation_id)
+            };
+            for (method, params) in shells.observe(snapshot.cards(), settled) {
+                outbound.notify_ext(method, params);
+            }
+            ends.release(&outbound, &snapshot);
         }
-        changed.await;
+        let (notices, due) = saves.observe(&background.transcript_saves(), Instant::now());
+        for notice in notices {
+            outbound.notify_ext(EVENT_METHOD, notice);
+        }
+        match due {
+            Some(due) => {
+                future::or(changed, async {
+                    Timer::at(due).await;
+                })
+                .await;
+            }
+            None => changed.await,
+        }
     }
 }
 
@@ -836,7 +957,7 @@ mod tests {
         fn new(tier: ChildTier) -> Self {
             let (outbound, frames) = Outbound::channel();
             Self {
-                work: ChildWork::new(tier, SessionId::from(PARENT), Children::default()),
+                work: ChildWork::new(tier, SessionId::from(PARENT), Children::default(), None),
                 outbound,
                 frames,
                 pending: PendingState::default(),

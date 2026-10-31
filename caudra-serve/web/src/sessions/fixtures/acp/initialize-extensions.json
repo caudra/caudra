@@ -13,6 +13,7 @@
     "task/guide",
     "task/list",
     "task/transcript",
-    "prompt/pdf"
+    "prompt/pdf",
+    "task/transcript/tail"
   ]
 }

@@ -1,11 +1,13 @@
 //! What a client reads of a session's tasks and how it guides one, beside
 //! `_caudra/task/kill`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
-use caudra_agent::background::BackgroundTasks;
+use caudra_agent::background::{BackgroundTasks, TranscriptSave};
 use caudra_agent::headless::GuideError;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::WorkflowRunCard;
@@ -14,7 +16,7 @@ use caudra_providers::Message;
 use caudra_storage::media::MediaStore;
 use caudra_storage::{StateDir, paths};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::child_work::unknown_task;
 use crate::dispatch::ext_response;
@@ -31,6 +33,10 @@ pub(crate) const TASK_TRANSCRIPT: &str = "_caudra/task/transcript";
 /// How many messages of a task's transcript one page shows.
 const TRANSCRIPT_PAGE_MESSAGES: usize = 50;
 pub(crate) const CURSOR_PAST_END: &str = "cursor is past the end of the task's transcript";
+pub(crate) const CURSOR_AND_END: &str = "name a cursor or read from the end, not both";
+/// A running task's transcript saves reach a structured client at most this
+/// often per invocation. A save inside the wait is told when it ends.
+pub(crate) const TRANSCRIPT_SAVED_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,12 +86,61 @@ struct TranscriptRequest {
     session_id: SessionId,
     task_id: String,
     /// The first message the page shows; the start when absent.
-    #[serde(default)]
-    cursor: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from: Option<ReadFrom>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReadFrom {
+    /// The last page, the one holding the transcript's newest message.
+    End,
+}
+
+/// Which messages of a transcript of `total` a request shows.
+#[derive(Debug, PartialEq, Eq)]
+struct PageSpan {
+    start: usize,
+    end: usize,
+    total: usize,
+}
+
+impl PageSpan {
+    /// A page read from the end starts at a multiple of the page size, so it
+    /// holds from one message to a full page, and the pages read back from
+    /// it stay the same as the transcript grows.
+    fn of(request: &TranscriptRequest, total: usize) -> Result<Self, AcpError> {
+        let start = match (request.cursor, request.from) {
+            (Some(_), Some(_)) => return Err(invalid_params(CURSOR_AND_END)),
+            (Some(cursor), None) if cursor > total => {
+                return Err(invalid_params(CURSOR_PAST_END));
+            }
+            (Some(cursor), None) => cursor,
+            (None, None) => 0,
+            (None, Some(ReadFrom::End)) => {
+                total.saturating_sub(1) / TRANSCRIPT_PAGE_MESSAGES * TRANSCRIPT_PAGE_MESSAGES
+            }
+        };
+        Ok(Self {
+            start,
+            end: start.saturating_add(TRANSCRIPT_PAGE_MESSAGES).min(total),
+            total,
+        })
+    }
+
+    fn next_cursor(&self) -> Option<usize> {
+        (self.end < self.total).then_some(self.end)
+    }
+
+    fn prev_cursor(&self) -> Option<usize> {
+        (self.start > 0).then(|| self.start.saturating_sub(TRANSCRIPT_PAGE_MESSAGES))
+    }
 }
 
 /// A page of the transcript the task's latest invocation last saved, as
-/// `session/load` shows a conversation.
+/// `session/load` shows a conversation, of the `total` messages it saved.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TranscriptPage {
@@ -93,6 +148,70 @@ struct TranscriptPage {
     invocation_id: String,
     updates: Vec<SessionUpdate>,
     next_cursor: Option<usize>,
+    prev_cursor: Option<usize>,
+    total: usize,
+}
+
+/// What a structured client hears when a running task's transcript saved.
+#[derive(Serialize)]
+#[serde(
+    tag = "type",
+    rename = "task_transcript_saved",
+    rename_all = "camelCase"
+)]
+struct TranscriptSaved<'a> {
+    task_id: &'a str,
+    invocation_id: &'a str,
+    messages: usize,
+}
+
+/// The save each running invocation was last told as, and when, so no
+/// invocation is told more often than [`TRANSCRIPT_SAVED_INTERVAL`].
+pub(crate) struct TranscriptSaves {
+    parent: SessionId,
+    told: HashMap<String, (Instant, TranscriptSave)>,
+}
+
+impl TranscriptSaves {
+    pub(crate) fn new(parent: SessionId) -> Self {
+        Self {
+            parent,
+            told: HashMap::new(),
+        }
+    }
+
+    /// The `_caudra/event` params `saves` call for at `now`, and when the
+    /// first save held back for the interval is due.
+    pub(crate) fn observe(
+        &mut self,
+        saves: &HashMap<String, TranscriptSave>,
+        now: Instant,
+    ) -> (Vec<Value>, Option<Instant>) {
+        self.told
+            .retain(|invocation, _| saves.contains_key(invocation));
+        let mut notices = Vec::new();
+        let mut due: Option<Instant> = None;
+        for (invocation, save) in saves {
+            if let Some((at, told)) = self.told.get(invocation) {
+                if told == save {
+                    continue;
+                }
+                let next = *at + TRANSCRIPT_SAVED_INTERVAL;
+                if now < next {
+                    due = Some(due.map_or(next, |due| due.min(next)));
+                    continue;
+                }
+            }
+            let event = TranscriptSaved {
+                task_id: &save.task_id,
+                invocation_id: invocation,
+                messages: save.messages,
+            };
+            notices.push(json!({ "sessionId": self.parent, "runId": null, "event": event }));
+            self.told.insert(invocation.clone(), (now, save.clone()));
+        }
+        (notices, due)
+    }
 }
 
 impl Server {
@@ -177,15 +296,17 @@ impl Server {
                     .await
                     .map_err(|error| internal(&error))?
                     .unwrap_or_default();
-                let (updates, next_cursor) = smol::unblock(move || {
-                    transcript_page(&registry, messages, request.cursor, &cwd, &storage)
+                let (updates, span) = smol::unblock(move || {
+                    transcript_page(&registry, messages, &request, &cwd, &storage)
                 })
                 .await?;
                 ext_response(&TranscriptPage {
                     task_id: card.task_id,
                     invocation_id: card.invocation_id,
                     updates,
-                    next_cursor,
+                    next_cursor: span.next_cursor(),
+                    prev_cursor: span.prev_cursor(),
+                    total: span.total,
                 })
             }
             .await;
@@ -203,37 +324,33 @@ fn refusal(error: GuideError) -> AcpError {
     }
 }
 
-/// The updates showing `messages` from `cursor` on, at most a page of them,
-/// and where the next page starts. The messages before `cursor` are replayed
-/// but not shown, so a result names the call it answers.
+/// The updates showing the page of `messages` that `request` asks for, and
+/// which messages those are. The messages before the page are replayed but
+/// not shown, so a result names the call it answers.
 fn transcript_page(
     registry: &ToolRegistry,
     mut messages: Vec<Message>,
-    cursor: usize,
+    request: &TranscriptRequest,
     cwd: &Path,
     storage: &StateDir,
-) -> Result<(Vec<SessionUpdate>, Option<usize>), AcpError> {
-    if cursor > messages.len() {
-        return Err(invalid_params(CURSOR_PAST_END));
-    }
-    let end = cursor
-        .saturating_add(TRANSCRIPT_PAGE_MESSAGES)
-        .min(messages.len());
-    let next_cursor = (end < messages.len()).then_some(end);
-    messages.truncate(end);
+) -> Result<(Vec<SessionUpdate>, PageSpan), AcpError> {
+    let span = PageSpan::of(request, messages.len())?;
+    messages.truncate(span.end);
     let updates = translate::replay_history_from(
         registry,
         &History::new(messages),
         cwd,
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
-        cursor,
+        span.start,
     );
-    Ok((updates, next_cursor))
+    Ok((updates, span))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_providers::{ContentBlock, Role};
     use caudra_storage::background::{JobKind, JobOwner};
@@ -323,35 +440,167 @@ mod tests {
         value["content"]["text"].as_str().map(str::to_owned)
     }
 
+    fn read(cursor: Option<usize>, from: Option<ReadFrom>) -> TranscriptRequest {
+        TranscriptRequest {
+            session_id: SessionId::from(FIXTURE_SESSION_ID),
+            task_id: TASK.into(),
+            cursor,
+            from,
+        }
+    }
+
+    /// What each page shows, from `first` on, every next one at the cursor
+    /// `turn` names, until it names none.
+    fn read_through(
+        messages: &[Message],
+        first: TranscriptRequest,
+        turn: impl Fn(&PageSpan) -> Option<usize>,
+    ) -> Vec<Vec<String>> {
+        let registry = ToolRegistry::new();
+        let storage = TempDir::new().unwrap();
+        let storage = StateDir::from_path(storage.path().to_path_buf());
+        let mut request = Some(first);
+        let mut pages = Vec::new();
+        while let Some(next) = request {
+            let (updates, span) = transcript_page(
+                &registry,
+                messages.to_vec(),
+                &next,
+                Path::new("/"),
+                &storage,
+            )
+            .unwrap();
+            pages.push(updates.iter().filter_map(said).collect());
+            request = turn(&span).map(|cursor| read(Some(cursor), None));
+        }
+        pages
+    }
+
+    fn numbered(count: usize) -> Vec<Message> {
+        (0..count)
+            .map(|index| assistant(&index.to_string()))
+            .collect()
+    }
+
+    fn numbers(range: Range<usize>) -> Vec<String> {
+        range.map(|index| index.to_string()).collect()
+    }
+
     /// A long transcript reads in pages that each start where the last
     /// ended, together showing every message once.
     #[test]
     fn a_long_transcript_reads_in_pages() {
-        let messages: Vec<Message> = (0..TRANSCRIPT_PAGE_MESSAGES + 3)
-            .map(|index| assistant(&index.to_string()))
-            .collect();
-        let registry = ToolRegistry::new();
-        let storage = TempDir::new().unwrap();
-        let storage = StateDir::from_path(storage.path().to_path_buf());
-        let cwd = Path::new("/");
+        let total = TRANSCRIPT_PAGE_MESSAGES + 3;
 
-        let (first, next) = transcript_page(&registry, messages.clone(), 0, cwd, &storage).unwrap();
-        let (rest, last) =
-            transcript_page(&registry, messages.clone(), next.unwrap(), cwd, &storage).unwrap();
+        let pages = read_through(&numbered(total), read(None, None), PageSpan::next_cursor);
 
-        assert_eq!(next, Some(TRANSCRIPT_PAGE_MESSAGES));
-        assert_eq!(last, None);
-        let shown: Vec<String> = first.iter().chain(&rest).filter_map(said).collect();
-        let expected: Vec<String> = (0..messages.len()).map(|index| index.to_string()).collect();
-        assert_eq!(shown, expected);
-        let past = transcript_page(
-            &registry,
-            messages.clone(),
-            messages.len() + 1,
-            cwd,
-            &storage,
+        assert_eq!(
+            pages,
+            [
+                numbers(0..TRANSCRIPT_PAGE_MESSAGES),
+                numbers(TRANSCRIPT_PAGE_MESSAGES..total)
+            ]
         );
-        assert_eq!(past.unwrap_err().data, Some(json!(CURSOR_PAST_END)));
+    }
+
+    /// Read back from its end, a transcript shows its newest page first,
+    /// then each page before it, and every message once.
+    #[test]
+    fn a_long_transcript_reads_back_from_its_end() {
+        let page = TRANSCRIPT_PAGE_MESSAGES;
+        let total = 2 * page + 1;
+
+        let pages = read_through(
+            &numbered(total),
+            read(None, Some(ReadFrom::End)),
+            PageSpan::prev_cursor,
+        );
+
+        assert_eq!(
+            pages,
+            [
+                numbers(2 * page..total),
+                numbers(page..2 * page),
+                numbers(0..page)
+            ]
+        );
+    }
+
+    #[test_case(0, None, None, (0, 0), None, None ; "an_empty_transcript_from_its_start")]
+    #[test_case(0, None, Some(ReadFrom::End), (0, 0), None, None ; "an_empty_transcript_from_its_end")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES, None, Some(ReadFrom::End), (0, TRANSCRIPT_PAGE_MESSAGES), None, None ; "one_full_page_from_its_end")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES + 3, None, Some(ReadFrom::End), (TRANSCRIPT_PAGE_MESSAGES, TRANSCRIPT_PAGE_MESSAGES + 3), None, Some(0) ; "a_partial_last_page_from_its_end")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES + 3, Some(3), None, (3, TRANSCRIPT_PAGE_MESSAGES + 3), None, Some(0) ; "a_cursor_inside_the_first_page")]
+    #[test_case(3 * TRANSCRIPT_PAGE_MESSAGES, Some(TRANSCRIPT_PAGE_MESSAGES), None, (TRANSCRIPT_PAGE_MESSAGES, 2 * TRANSCRIPT_PAGE_MESSAGES), Some(2 * TRANSCRIPT_PAGE_MESSAGES), Some(0) ; "a_middle_page")]
+    #[test_case(TRANSCRIPT_PAGE_MESSAGES, Some(TRANSCRIPT_PAGE_MESSAGES), None, (TRANSCRIPT_PAGE_MESSAGES, TRANSCRIPT_PAGE_MESSAGES), None, Some(0) ; "a_cursor_at_the_end")]
+    fn a_page_spans_its_messages_and_names_its_neighbours(
+        total: usize,
+        cursor: Option<usize>,
+        from: Option<ReadFrom>,
+        (start, end): (usize, usize),
+        next: Option<usize>,
+        prev: Option<usize>,
+    ) {
+        let span = PageSpan::of(&read(cursor, from), total).unwrap();
+
+        assert_eq!(span, PageSpan { start, end, total });
+        assert_eq!(span.next_cursor(), next);
+        assert_eq!(span.prev_cursor(), prev);
+    }
+
+    #[test_case(Some(4), None, CURSOR_PAST_END ; "a_cursor_past_the_end")]
+    #[test_case(Some(0), Some(ReadFrom::End), CURSOR_AND_END ; "a_cursor_and_the_end")]
+    fn a_page_the_transcript_cannot_show_is_refused(
+        cursor: Option<usize>,
+        from: Option<ReadFrom>,
+        refusal: &str,
+    ) {
+        let refused = PageSpan::of(&read(cursor, from), 3).unwrap_err();
+
+        assert_eq!(refused.data, Some(json!(refusal)));
+    }
+
+    fn save(saves: u64, messages: usize) -> HashMap<String, TranscriptSave> {
+        HashMap::from([(
+            INVOCATION.to_owned(),
+            TranscriptSave {
+                task_id: TASK.into(),
+                saves,
+                messages,
+            },
+        )])
+    }
+
+    fn told_messages(notices: &[Value]) -> Vec<&Value> {
+        notices
+            .iter()
+            .map(|notice| &notice["event"]["messages"])
+            .collect()
+    }
+
+    /// A running task's first save is told at once, and a save already told
+    /// never again. A newer one inside the interval waits for it to end,
+    /// then is told as the latest save stands.
+    #[test]
+    fn transcript_saves_are_told_at_most_once_an_interval() {
+        let mut saves = TranscriptSaves::new(SessionId::from(FIXTURE_SESSION_ID));
+        let start = Instant::now();
+        let due = start + TRANSCRIPT_SAVED_INTERVAL;
+
+        let first = saves.observe(&save(1, 3), start);
+        let again = saves.observe(&save(1, 3), start);
+        let held = saves.observe(&save(2, 5), start);
+        let still = saves.observe(&save(3, 7), due - TRANSCRIPT_SAVED_INTERVAL / 2);
+        let released = saves.observe(&save(3, 7), due);
+        let ended = saves.observe(&HashMap::new(), due);
+
+        assert_eq!(told_messages(&first.0), [&json!(3)]);
+        assert_eq!(first.1, None);
+        assert_eq!((again.0.len(), again.1), (0, None));
+        assert_eq!((held.0.len(), held.1), (0, Some(due)));
+        assert_eq!((still.0.len(), still.1), (0, Some(due)));
+        assert_eq!(told_messages(&released.0), [&json!(7)]);
+        assert_eq!((ended.0.len(), ended.1), (0, None));
     }
 
     fn agent_card() -> TaskCard {
@@ -438,18 +687,16 @@ mod tests {
         );
         web_fixture(
             "task-transcript",
-            &json!(TranscriptRequest {
-                session_id,
-                task_id: TASK.into(),
-                cursor: TRANSCRIPT_PAGE_MESSAGES,
-            }),
+            &json!(read(Some(TRANSCRIPT_PAGE_MESSAGES), None)),
         );
+        let from_end = read(None, Some(ReadFrom::End));
+        web_fixture("task-transcript-end", &json!(from_end));
         let registry = ToolRegistry::new();
         let storage = TempDir::new().unwrap();
-        let (updates, next_cursor) = transcript_page(
+        let (updates, span) = transcript_page(
             &registry,
             vec![Message::user(GUIDANCE.into()), assistant(REPLY)],
-            0,
+            &from_end,
             Path::new("/"),
             &StateDir::from_path(storage.path().to_path_buf()),
         )
@@ -458,11 +705,15 @@ mod tests {
             task_id: TASK.into(),
             invocation_id: INVOCATION.into(),
             updates,
-            next_cursor,
+            next_cursor: span.next_cursor(),
+            prev_cursor: span.prev_cursor(),
+            total: span.total,
         });
         for update in page["updates"].as_array_mut().unwrap() {
             update["messageId"] = json!(FIXTURE_MESSAGE_ID);
         }
         web_fixture("task-transcript-result", &page);
+        let (saved, _) = TranscriptSaves::new(session_id).observe(&save(1, 2), Instant::now());
+        web_fixture("task-transcript-saved", &saved[0]);
     }
 }

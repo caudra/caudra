@@ -2,13 +2,14 @@ import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
 import type { ZodType } from "zod"
 
+import { structuredEventNotificationSchema } from "../acp/structured"
 import {
   FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
   promptMetaSchema, queueChangedSchema, queueEditSchema, queueListSchema, queueMoveSchema, queueRemoveSchema,
   queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
   sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionMatchSchema, sessionPageSchema,
   sessionPlacementSchema, taskGuideResultSchema, taskGuideSchema, taskListResultSchema, taskListSchema,
-  taskTranscriptResultSchema, taskTranscriptSchema,
+  taskTranscriptResultSchema, taskTranscriptSavedSchema, taskTranscriptSchema,
 } from "./meta"
 
 const fixtures = new URL("./fixtures/", import.meta.url)
@@ -35,7 +36,9 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/task-guide.json": taskGuideSchema,
   "acp/task-list-result.json": taskListResultSchema,
   "acp/task-list.json": taskListSchema,
+  "acp/task-transcript-end.json": taskTranscriptSchema,
   "acp/task-transcript-result.json": taskTranscriptResultSchema,
+  "acp/task-transcript-saved.json": taskTranscriptSavedSchema,
   "acp/task-transcript.json": taskTranscriptSchema,
   "serve/session-change.json": sessionChangeSchema,
   "serve/session-matches.json": sessionMatchSchema.array(),
@@ -63,6 +66,12 @@ describe("Rust session payload contract", () => {
     expect(sessionChangeSchema.safeParse({ colour: "red" }).success).toBe(false)
     expect(sessionListRequestSchema.safeParse({ _meta: { caudra: { archived: "yes" } } }).success).toBe(false)
     expect(taskGuideResultSchema.safeParse({ taskId: "t", state: "running", guidance: "later" }).success).toBe(false)
+    expect(taskTranscriptSchema.safeParse({ sessionId: "s", taskId: "t", cursor: 0, from: "end" }).success).toBe(false)
+    expect(taskTranscriptSchema.safeParse({ sessionId: "s", taskId: "t", from: "start" }).success).toBe(false)
+  })
+  test("a transcript save reaches the structured event handler", () => {
+    const value = JSON.parse(readFileSync(new URL("acp/task-transcript-saved.json", fixtures), "utf8"))
+    expect(structuredEventNotificationSchema.parse(value)).toEqual(value)
   })
   test("names the features the server advertises", () => {
     const extensions = agentExtensionsSchema.parse(
