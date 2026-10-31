@@ -52,6 +52,10 @@ const LOGIN_CODE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 pub(crate) const TICKET_LIFETIME: Duration = Duration::from_secs(30);
 /// A terminal's page asks for its ticket once the terminal started.
 pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
+/// A media element sends its ticket again with every seek, so it lasts long
+/// enough to watch a recording through and short enough that a link that
+/// leaked soon stops working. A page asks for another when one runs out.
+pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) type Fingerprint = [u8; SHA256_BYTES];
 
@@ -153,7 +157,7 @@ impl fmt::Debug for LoginCode {
 #[serde(transparent)]
 pub(crate) struct DeviceToken(String);
 
-/// Authorizes one scoped browser request that cannot carry a bearer header.
+/// Authorizes scoped browser requests that cannot carry a bearer header.
 #[derive(Serialize)]
 #[serde(transparent)]
 pub(crate) struct Ticket(String);
@@ -170,14 +174,14 @@ impl fmt::Debug for Ticket {
     }
 }
 
-/// Random codes that each work once before they expire, each for what it
-/// was minted for, kept only as fingerprints.
-struct OneTimeCodes<T = ()> {
+/// Random codes, each good for what it was minted for until it expires, kept
+/// only as fingerprints. Most work once, and a playback ticket works again.
+struct Codes<T = ()> {
     lifetime: Duration,
     expiries: HashMap<Fingerprint, (Instant, T)>,
 }
 
-impl<T> OneTimeCodes<T> {
+impl<T> Codes<T> {
     fn new(lifetime: Duration) -> Self {
         Self {
             lifetime,
@@ -203,6 +207,15 @@ impl<T> OneTimeCodes<T> {
             .map(|(_, minted_for)| minted_for)
     }
 
+    /// What a fresh `code` was minted for, leaving it good for the next
+    /// request.
+    fn admit(&self, code: &str, now: Instant) -> Option<&T> {
+        self.expiries
+            .get(&fingerprint(code))
+            .filter(|(expiry, _)| now < *expiry)
+            .map(|(_, minted_for)| minted_for)
+    }
+
     fn clear(&mut self) {
         self.expiries.clear();
     }
@@ -210,10 +223,11 @@ impl<T> OneTimeCodes<T> {
 
 /// The codes in flight, each kept with whoever a ticket opens a socket for.
 struct SignIn {
-    login_codes: OneTimeCodes,
-    tickets: OneTimeCodes<Principal>,
-    terminal_tickets: OneTimeCodes<(TerminalId, Principal)>,
-    workbench_tickets: OneTimeCodes<(String, Principal)>,
+    login_codes: Codes,
+    tickets: Codes<Principal>,
+    terminal_tickets: Codes<(TerminalId, Principal)>,
+    workbench_tickets: Codes<(String, Principal)>,
+    playback_tickets: Codes<(String, Principal)>,
 }
 
 /// Who sent a request to `/api`. A browser may read, but only the command
@@ -256,10 +270,11 @@ impl Auth {
         Self {
             secret,
             sign_in: Mutex::new(SignIn {
-                login_codes: OneTimeCodes::new(LOGIN_CODE_LIFETIME),
-                tickets: OneTimeCodes::new(TICKET_LIFETIME),
-                terminal_tickets: OneTimeCodes::new(TERMINAL_TICKET_LIFETIME),
-                workbench_tickets: OneTimeCodes::new(TICKET_LIFETIME),
+                login_codes: Codes::new(LOGIN_CODE_LIFETIME),
+                tickets: Codes::new(TICKET_LIFETIME),
+                terminal_tickets: Codes::new(TERMINAL_TICKET_LIFETIME),
+                workbench_tickets: Codes::new(TICKET_LIFETIME),
+                playback_tickets: Codes::new(PLAYBACK_TICKET_LIFETIME),
             }),
             devices,
         }
@@ -313,6 +328,7 @@ impl Auth {
         sign_in.tickets.clear();
         sign_in.terminal_tickets.clear();
         sign_in.workbench_tickets.clear();
+        sign_in.playback_tickets.clear();
         self.devices.sign_out_all()
     }
 
@@ -372,6 +388,36 @@ impl Auth {
         (minted_for == scope)
             .then(|| self.closer(&holder))
             .flatten()
+    }
+
+    /// A ticket a media element sends with every request for the resource
+    /// at `scope`, until it expires or `holder` is signed out.
+    pub(crate) fn mint_playback_ticket(
+        &self,
+        scope: String,
+        holder: Principal,
+        now: Instant,
+    ) -> Result<Ticket, ServeError> {
+        self.sign_in()
+            .playback_tickets
+            .mint(now, (scope, holder))
+            .map(Ticket)
+    }
+
+    /// What ends a reply to a fresh playback `ticket` for `scope`, while its
+    /// holder is still signed in. The ticket stays good for the next request.
+    pub(crate) fn admit_playback_ticket(
+        &self,
+        ticket: &str,
+        scope: &str,
+        now: Instant,
+    ) -> Option<CancellationToken> {
+        let holder = {
+            let sign_in = self.sign_in();
+            let (minted_for, holder) = sign_in.playback_tickets.admit(ticket, now)?;
+            (minted_for == scope).then(|| holder.clone())?
+        };
+        self.closer(&holder)
     }
 
     pub(crate) fn redeem_terminal_ticket(
@@ -678,6 +724,9 @@ mod tests {
     const WRONG_CODE_FLOOD: usize = 1000;
     const TERMINAL: TerminalId = TerminalId::new(1);
     const OTHER_TERMINAL: TerminalId = TerminalId::new(2);
+    const SCOPE: &str = "/api/media/one/play";
+    const OTHER_SCOPE: &str = "/api/media/other/play";
+    const PLAYBACK_REQUESTS: usize = 3;
     const FOREIGN_PAGE: &str = "http://evil.example";
     const FOREIGN_NAME: &str = "evil.example";
     const ALLOWED_PAGE: &str = "https://caudra.tail0.ts.net";
@@ -1078,6 +1127,9 @@ mod tests {
         let terminal = auth
             .mint_terminal_ticket(TERMINAL, Principal::Cli, now)
             .unwrap();
+        let playback = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
 
         auth.sign_out_all().unwrap();
 
@@ -1090,6 +1142,87 @@ mod tests {
             auth.redeem_terminal_ticket(&terminal.0, TERMINAL, now)
                 .is_none()
         );
+        assert!(
+            auth.admit_playback_ticket(&playback.0, SCOPE, now)
+                .is_none()
+        );
+    }
+
+    #[test_case(Duration::ZERO, true ; "fresh")]
+    #[test_case(PLAYBACK_TICKET_LIFETIME - ONE_SECOND, true ; "about_to_expire")]
+    #[test_case(PLAYBACK_TICKET_LIFETIME, false ; "expired")]
+    fn playback_ticket_works_again_until_it_expires(age: Duration, admitted: bool) {
+        let minted = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, minted)
+            .unwrap();
+
+        for _ in 0..PLAYBACK_REQUESTS {
+            assert_eq!(
+                auth.admit_playback_ticket(&ticket.0, SCOPE, minted + age)
+                    .is_some(),
+                admitted
+            );
+        }
+    }
+
+    #[test_case(OTHER_SCOPE, false ; "another_resource")]
+    #[test_case(SCOPE, true ; "its_own_resource")]
+    fn playback_ticket_opens_only_its_own_resource(scope: &str, admitted: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let ticket = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+
+        assert_eq!(
+            auth.admit_playback_ticket(&ticket.0, scope, now).is_some(),
+            admitted
+        );
+    }
+
+    #[test_case(true ; "its_device_signed_out")]
+    #[test_case(false ; "another_device_signed_out")]
+    fn playback_ticket_ends_with_its_device(own: bool) {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let holder = signed_in(&auth, now);
+        let other = signed_in(&auth, now);
+        let ticket = auth
+            .mint_playback_ticket(SCOPE.to_owned(), holder.clone(), now)
+            .unwrap();
+        let open = auth.admit_playback_ticket(&ticket.0, SCOPE, now).unwrap();
+        let leaving = if own { &holder } else { &other };
+        let Principal::Device(leaving) = leaving else {
+            unreachable!()
+        };
+
+        auth.devices().sign_out(leaving).unwrap();
+
+        assert_eq!(open.is_cancelled(), own);
+        assert_eq!(
+            auth.admit_playback_ticket(&ticket.0, SCOPE, now).is_none(),
+            own
+        );
+    }
+
+    #[test]
+    fn playback_and_frame_tickets_never_stand_in_for_each_other() {
+        let now = Instant::now();
+        let (_dir, auth) = auth();
+        let playback = auth
+            .mint_playback_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+        let frame = auth
+            .mint_workbench_ticket(SCOPE.to_owned(), Principal::Cli, now)
+            .unwrap();
+
+        assert!(
+            auth.redeem_workbench_ticket(&playback.0, SCOPE, now)
+                .is_none()
+        );
+        assert!(auth.admit_playback_ticket(&frame.0, SCOPE, now).is_none());
     }
 
     #[test]

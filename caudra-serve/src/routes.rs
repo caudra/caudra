@@ -47,8 +47,8 @@ pub const LOGIN_CODE_FIELD: &str = "code";
 const NO_STORE: &str = "no-store";
 pub(crate) const ONLY_OWN_RESOURCES: &str =
     "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const NO_SNIFF: &str = "nosniff";
-const NO_REFERRER: &str = "no-referrer";
+pub(crate) const NO_SNIFF: &str = "nosniff";
+pub(crate) const NO_REFERRER: &str = "no-referrer";
 const LOGIN_BODY_LIMIT: usize = 1024;
 
 #[derive(Clone, Serialize)]
@@ -123,6 +123,14 @@ pub(crate) fn router(state: AppState) -> Router {
             crate::media::FRAME_TICKET_PATH,
             post(crate::media::frame_ticket),
         )
+        .route(
+            crate::media::SVG_FRAME_TICKET_PATH,
+            post(crate::media::svg_frame_ticket),
+        )
+        .route(
+            crate::media::PLAY_TICKET_PATH,
+            post(crate::media::play_ticket),
+        )
         .merge(crate::workbench::routes())
         .merge(crate::browser::routes())
         .route(INFO_PATH, get(info))
@@ -162,7 +170,9 @@ pub(crate) fn router(state: AppState) -> Router {
         ));
     let same_origin = pages(Router::new())
         .route(crate::media::FRAME_PATH, get(crate::media::frame))
-        .merge(crate::workbench::socket_routes())
+        .route(crate::media::SVG_FRAME_PATH, get(crate::media::svg_frame))
+        .route(crate::media::PLAY_PATH, get(crate::media::play))
+        .merge(crate::workbench::ticketed_routes())
         .merge(crate::browser::socket_routes())
         .route(
             LOGIN_PATH,

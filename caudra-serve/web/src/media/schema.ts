@@ -23,6 +23,21 @@ export const promptMediaSchema = z.object({ media: storedMediaSchema })
 export const frameTicketSchema = z.strictObject({
   url: z.string().regex(/^\/api\/media\/[0-9a-f]{64}\/frame\?ticket=[A-Za-z0-9_-]{43}$/),
 })
+export const playTicketSchema = z.strictObject({
+  url: z
+    .string()
+    .regex(
+      /^\/api\/(media\/[0-9a-f]{64}\/play\?|worktrees\/[A-Za-z0-9_-]+\/play\?path=[^&#]+(&include_ignored=true)?&)ticket=[A-Za-z0-9_-]{43}$/
+    ),
+  expiresAt: z.iso.datetime(),
+})
+export const svgFrameTicketSchema = z.strictObject({
+  url: z
+    .string()
+    .regex(
+      /^\/api\/(media\/[0-9a-f]{64}\/svg-frame\?|worktrees\/[A-Za-z0-9_-]+\/svg-frame\?path=[^&#]+(&include_ignored=true)?&)ticket=[A-Za-z0-9_-]{43}$/
+    ),
+})
 
 export function mediaUrl(hash: string): string {
   return `/api/media/${mediaHashSchema.parse(hash)}`

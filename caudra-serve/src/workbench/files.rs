@@ -1,10 +1,13 @@
+use std::fs::File;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
-use axum::Json;
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
-use caudra_files::fs::confined::{EntryKind, MAX_FILE_BYTES, Root};
+use axum::{Extension, Json};
+use caudra_files::fs::confined::{self, EntryKind, MAX_FILE_BYTES, Root};
 use caudra_files::quick_open::{self, MAX_MATCHES, PathMatcher};
 use http::header::{
     ACCEPT_RANGES, CONTENT_RANGE, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
@@ -14,7 +17,9 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{Access, ApiError, run};
+use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
+use crate::auth::Principal;
+use crate::media::{self, FrameTicketReply, Kind, PlayTicketReply, TicketQuery};
 use crate::routes::AppState;
 
 const STALE: &str = "The file changed since it was read; reload it before saving";
@@ -240,6 +245,100 @@ fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), Ap
     }
     root.resolve(path, include_ignored)?;
     Ok(())
+}
+
+pub(super) async fn play_ticket(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<FileQuery>,
+) -> Result<Json<PlayTicketReply>, ApiError> {
+    let scope = file_scope(PLAY_PATH, &id, &request.path, request.include_ignored);
+    run(Arc::clone(&state), id, Access::Read, move |root, _| {
+        playable(root, &request).map(drop)
+    })
+    .await?;
+    Ok(Json(media::play_ticket_reply(&state.auth, scope, holder)?))
+}
+
+/// A project file's audio or video for a media element that sends a playback
+/// ticket, in the range it asks for, until the ticket's device signs out.
+/// The file is open before the reply streams, so the reply holds no claim on
+/// the worktree.
+pub(super) async fn play(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    Query(ticket): Query<TicketQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let scope = file_scope(PLAY_PATH, &id, &query.path, query.include_ignored);
+    let closed = state
+        .auth
+        .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (file, size, kind) = run(state, id, Access::Read, move |root, _| {
+        playable(root, &query)
+    })
+    .await?;
+    let response = media::ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
+    Ok(media::playback(response, kind))
+}
+
+fn playable(root: &Root, query: &FileQuery) -> Result<(File, u64, Kind), ApiError> {
+    require_file(root, &query.path, query.include_ignored)?;
+    let mut file = root.open(&query.path)?;
+    let size = file.metadata().map_err(confined::Error::from)?.len();
+    let kind = media::sniff(&mut file).map_err(confined::Error::from)?;
+    if !media::playable(kind) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            media::NOT_PLAYABLE,
+        ));
+    }
+    Ok((file, size, kind))
+}
+
+pub(super) async fn svg_frame_ticket(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Extension(holder): Extension<Principal>,
+    Json(request): Json<FileQuery>,
+) -> Result<Json<FrameTicketReply>, ApiError> {
+    let scope = file_scope(SVG_FRAME_PATH, &id, &request.path, request.include_ignored);
+    run(Arc::clone(&state), id, Access::Read, move |root, _| {
+        svg(root, &request).map(drop)
+    })
+    .await?;
+    Ok(Json(media::frame_ticket_reply(&state.auth, scope, holder)?))
+}
+
+pub(super) async fn svg_frame(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(query): Query<FileQuery>,
+    Query(ticket): Query<TicketQuery>,
+) -> Result<Response, ApiError> {
+    let scope = file_scope(SVG_FRAME_PATH, &id, &query.path, query.include_ignored);
+    state
+        .auth
+        .redeem_workbench_ticket(ticket.ticket(), &scope, Instant::now())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let bytes = run(state, id, Access::Read, move |root, _| svg(root, &query)).await?;
+    let size = bytes.len() as u64;
+    Ok(media::svg_document(Body::from(bytes), size)?)
+}
+
+fn svg(root: &Root, query: &FileQuery) -> Result<Vec<u8>, ApiError> {
+    require_file(root, &query.path, query.include_ignored)?;
+    let bytes = root.read(&query.path)?;
+    if media::content_type(&bytes) != media::SVG_KIND {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            media::NOT_SVG,
+        ));
+    }
+    Ok(bytes)
 }
 
 pub(super) async fn write(

@@ -10,6 +10,7 @@ use std::time::Duration;
 use caudra_files::fs::confined::EntryKind;
 use caudra_files::scm::repo::Commit;
 use futures_util::{SinkExt, StreamExt};
+use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, RANGE, REFERRER_POLICY};
 use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -27,7 +28,9 @@ use super::git::{BranchesReply, CommandReply, DiffReply, LogReply, StatusEntry, 
 use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
+use crate::media::{self, PLAYBACK_CACHE};
 use crate::removals::{Access, Removals};
+use crate::routes::NO_REFERRER;
 use crate::test_server::{Reply, TestServer, projects_of};
 
 const FILE: &str = "hello.txt";
@@ -51,6 +54,15 @@ const REPLACE_BINARY: &str = "binary.bin";
 const REPLACE_LARGE: &str = "large.txt";
 const REPLACE_STALE: &str = "stale.txt";
 const REPLACE_MISSING: &str = "missing.txt";
+const CLIP: &str = "clip.mp4";
+const OTHER_CLIP: &str = "other.mp4";
+const CLIP_BYTES: &[u8] = b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom";
+const VIDEO_TYPE: &str = "video/mp4";
+const INCLUDE_IGNORED: &str = "&include_ignored=true";
+const PLAY_TICKET: &str = "play-ticket";
+const SVG_FRAME_TICKET: &str = "svg-frame-ticket";
+const DIAGRAM: &str = "diagram.svg";
+const STYLED_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\"><style>rect{fill:red}</style><rect style=\"stroke:blue\" width=\"4\" height=\"4\"/></svg>";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -1174,6 +1186,140 @@ fn watch_reconnects_rescans_new_directories_and_closes_for_removal(_: ()) {
         .await
         .expect(CLOSED_SOCKET);
     });
+}
+
+fn ticket_url(fixture: &Fixture, minting: &str, body: Value) -> String {
+    let reply = fixture.post(minting, body);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str::<Value>(&reply.body).unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test_case(PLAY_TICKET; "play")]
+#[test_case(SVG_FRAME_TICKET; "svg_frame")]
+fn ticket_endpoints_require_a_credential(minting: &str) {
+    let fixture = Fixture::new();
+    let reply = fixture
+        .server
+        .send(Method::POST, &fixture.url(minting), |request| {
+            request.json(&json!({"path": FILE}))
+        });
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
+#[test_case((); "play_ticket_lifecycle")]
+fn file_playback_serves_every_seek_until_sign_out(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(CLIP), CLIP_BYTES).unwrap();
+    let device = fixture.server.device_id(&fixture.token);
+    let url = ticket_url(&fixture, PLAY_TICKET, json!({"path": CLIP}));
+    assert!(url.starts_with(&fixture.url(&format!("play?path={CLIP}&ticket="))));
+    for (method, range, status, body) in [
+        (Method::HEAD, None, StatusCode::OK, &[][..]),
+        (
+            Method::GET,
+            Some("bytes=0-3"),
+            StatusCode::PARTIAL_CONTENT,
+            &CLIP_BYTES[..4],
+        ),
+        (
+            Method::GET,
+            Some("bytes=4-"),
+            StatusCode::PARTIAL_CONTENT,
+            &CLIP_BYTES[4..],
+        ),
+        (Method::GET, None, StatusCode::OK, CLIP_BYTES),
+    ] {
+        let reply =
+            fixture
+                .server
+                .send_without_origin(method.clone(), &url, |request| match range {
+                    Some(range) => request.header(RANGE, range),
+                    None => request,
+                });
+        assert_eq!(reply.status, status, "{method} {range:?}");
+        assert_eq!(reply.body.as_bytes(), body, "{method} {range:?}");
+        assert_eq!(reply.headers[CONTENT_TYPE], VIDEO_TYPE);
+        assert_eq!(reply.headers[CACHE_CONTROL], PLAYBACK_CACHE);
+        assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], media::CSP);
+        assert_eq!(reply.headers[REFERRER_POLICY], NO_REFERRER);
+    }
+    fixture.server.sign_out(&device);
+    assert_eq!(
+        fixture
+            .server
+            .send_without_origin(Method::GET, &url, |request| request)
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test_case((); "ignored_clip")]
+fn file_play_tickets_open_only_their_own_file(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(".gitignore"), format!("{CLIP}\n")).unwrap();
+    fs::write(fixture.root.path().join(CLIP), CLIP_BYTES).unwrap();
+    fs::write(fixture.root.path().join(OTHER_CLIP), CLIP_BYTES).unwrap();
+    assert_eq!(
+        fixture.post(PLAY_TICKET, json!({"path": CLIP})).status,
+        StatusCode::NOT_FOUND
+    );
+    let url = ticket_url(
+        &fixture,
+        PLAY_TICKET,
+        json!({"path": CLIP, "include_ignored": true}),
+    );
+    let play = |url: &str| {
+        fixture
+            .server
+            .send_without_origin(Method::GET, url, |request| request)
+            .status
+    };
+    assert!(url.contains(INCLUDE_IGNORED), "{url}");
+    assert_eq!(play(&url), StatusCode::OK);
+    assert_eq!(
+        play(&url.replacen(CLIP, OTHER_CLIP, 1)),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        play(&url.replacen(INCLUDE_IGNORED, "", 1)),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[test_case(PLAY_TICKET, media::NOT_PLAYABLE; "text_never_plays")]
+#[test_case(SVG_FRAME_TICKET, media::NOT_SVG; "text_is_no_svg")]
+fn file_tickets_refuse_other_kinds(minting: &str, error: &str) {
+    let fixture = Fixture::new();
+    let reply = fixture.post(minting, json!({"path": FILE}));
+    assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.body).unwrap()["error"],
+        error
+    );
+}
+
+#[test_case((); "styled_diagram")]
+fn file_svg_frame_opens_once_with_its_styles(_: ()) {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.path().join(DIAGRAM), STYLED_SVG).unwrap();
+    let url = ticket_url(&fixture, SVG_FRAME_TICKET, json!({"path": DIAGRAM}));
+    let reply = fixture
+        .server
+        .send_without_origin(Method::GET, &url, |request| request);
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, STYLED_SVG);
+    assert_eq!(reply.headers[CONTENT_TYPE], media::SVG_KIND.0);
+    assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], media::SVG_FRAME_CSP);
+    assert_eq!(
+        fixture
+            .server
+            .send_without_origin(Method::GET, &url, |request| request)
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
 }
 
 #[test_case((); "golden_contract")]
