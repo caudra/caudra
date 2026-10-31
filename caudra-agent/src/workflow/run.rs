@@ -1,40 +1,47 @@
-//! One execution attempt of a workflow run. The Rhai engine blocks a thread
-//! and every host call it makes crosses a channel to the async driver, which
-//! owns the run's durable state for this epoch. Every write the driver issues
-//! is conditional on the epoch it started under, so once a pause, stop, or
-//! shutdown has committed the next epoch the store refuses whatever the
-//! attempt still had in flight.
+//! One execution attempt of a workflow run. The engine blocks a thread and
+//! every call the script starts crosses a channel to the async driver, which
+//! owns the run's durable state for this epoch. The engine keeps the script's
+//! journal in `script_runs`; the driver keeps the run row and the inspector's
+//! call ledger. Every write the driver issues is conditional on the epoch it
+//! started under, so once a pause, stop, or shutdown has committed the next
+//! epoch the store refuses whatever the attempt still had in flight.
 
 use crate::background_reminder::RuntimeHealth;
 use arc_swap::ArcSwap;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use caudra_decision::DecisionError;
 use caudra_providers::ModelPurpose;
+use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::workflow::{
     WorkflowCallFinish, WorkflowCallKind, WorkflowCallStart, WorkflowEventKind, WorkflowRunPatch,
     WorkflowUpdate,
 };
 use caudra_workflow::{
     AgentRequest, AgentResult, AgentRosterEntry, CallKey, CallKind, CapabilityMode,
-    DecisionRequest, DecisionResult, EngineLimits, HostError, Journal, LogLine, MAX_PHASE_HISTORY,
-    MAX_RUN_LOG_ENTRIES, ModelJob, PhaseRecord, RhaiEngine, RosterState, RunParams, RunSnapshot,
-    RunStatus, WorkflowEngine, WorkflowError, WorkflowEvent, WorkflowHost, WorkflowOutcome,
-    agent_request_value, decision_request_value, hash_request, scratch_request_value,
+    DecisionRequest, DecisionResult, HostError, HostReply, HostRequest, LogLine,
+    MAX_PHASE_HISTORY, MAX_RUN_LOG_ENTRIES, ModelJob, PhaseRecord, Program, RosterState,
+    RunParams, RunSnapshot, RunStatus, WorkflowError, WorkflowEvent, WorkflowHost,
+    WorkflowOutcome, request_hash,
 };
 use flume::{Receiver, Sender};
 use futures_lite::future;
 use serde_json::{Value, json};
 use tracing::{info, warn};
+use workcell_js_runtime::{Journal, StopHandle};
 
-use super::manager::CALL_LABEL_FIELD;
+use super::manager::{CALL_LABEL_FIELD, CALL_NAME_FIELD};
 use super::state::{Published, now_secs, publish, snapshot_from_row, stored_status};
 use super::store::WorkflowStore;
 use crate::agent::subagent::{TaskIdentity, TaskModel};
 use crate::agent::task_runner::{ModeResolver, TaskOutcome, TaskRequest, TaskRunner};
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
-use crate::subagent_history::SubagentTaskMode;
+use crate::script_journal::{ScriptJournalError, StoredJournal};
+use crate::subagent_history::{SubagentHistoryLease, SubagentTaskMode};
 use crate::types::{AgentEvent, Envelope, EventSender, WORKFLOW_EVENT_RUN_ID, WorkflowProvenance};
 
 const AGENT_LABEL_PREFIX: &str = "agent-";
@@ -43,8 +50,8 @@ const CALL_ID_SEPARATOR: &str = ":";
 const CANCELLED_CALL_ERROR: &str = "cancelled";
 const AGENT_FAILED_PREFIX: &str = "agent failed: ";
 const RUN_ROW_MISSING: &str = "workflow run row disappeared";
-const KEY_OVERFLOW: &str = "workflow call key overflowed";
 const ENGINE_LOST: &str = "workflow engine stopped without reporting an outcome";
+const JOURNAL_UNAVAILABLE: &str = "the workflow journal could not be opened";
 pub(super) const DECISION_UNAVAILABLE: &str = "workflow decisions require an active decision endpoint; add one with `caudra auth login --decision`";
 const DECISION_TIMEOUT: &str = "workflow decision deadline exceeded";
 const DECISION_FAILED: &str = "workflow decision engine failed";
@@ -52,11 +59,14 @@ const DECISION_INVALID: &str = "workflow decision response was invalid";
 const DECISION_REJECTED: &str = "workflow decision request was rejected";
 const DECISION_REFUSED: &str = "workflow decision was refused by the engine";
 const REDACTED_FIELD: &str = "redacted";
+const SCRATCH_CONTENT_FIELD: &str = "content";
 
 /// What every attempt shares with the runtime that launched it.
 #[derive(Clone)]
 pub(super) struct RunEnv {
     pub store: WorkflowStore,
+    pub state_dir: StateDir,
+    pub session_id: CaudraId,
     pub decisions: Option<Decisions>,
     pub project: String,
     pub runner: Arc<dyn TaskRunner>,
@@ -66,12 +76,11 @@ pub(super) struct RunEnv {
     pub health: Arc<ArcSwap<RuntimeHealth>>,
 }
 
-/// The immutable inputs of one attempt: the script and args the row holds,
-/// plus what earlier attempts already committed.
+/// The immutable inputs of one attempt: the script the row holds, ready to
+/// run, and its args. What earlier attempts committed is in the run's journal.
 pub(super) struct RunSpec {
-    pub source: String,
+    pub program: Program,
     pub args: Value,
-    pub journal: Journal,
 }
 
 /// Ends an attempt early. `status` is committed under the next epoch before
@@ -105,122 +114,55 @@ impl ActiveRun {
 }
 
 enum HostCommand {
-    Decision {
-        key: CallKey,
-        request: DecisionRequest,
-        label: String,
-        reply: Sender<Result<DecisionResult, HostError>>,
-    },
-    Agent {
-        key: CallKey,
-        request: AgentRequest,
-        reply: Sender<Result<AgentResult, HostError>>,
-    },
-    Parallel {
-        first_key: CallKey,
-        requests: Vec<AgentRequest>,
-        reply: Sender<Result<Vec<AgentResult>, HostError>>,
-    },
-    Phase {
-        title: String,
-        reply: Sender<()>,
-    },
-    Log {
-        message: String,
-        reply: Sender<()>,
-    },
-    Scratch {
-        key: CallKey,
-        name: String,
-        content: String,
-        reply: Sender<Result<String, HostError>>,
-    },
+    Start(Vec<(CallKey, HostRequest)>),
+    Phase { title: String, reply: Sender<()> },
+    Log { message: String, reply: Sender<()> },
+    Watch(StopHandle),
     Finished(WorkflowOutcome),
 }
 
-/// The engine's view of the host: each call ships to the driver and blocks
-/// the interpreter thread until the driver answers. A closed channel means
-/// the driver is gone, which the script sees as cancellation.
+/// The engine's view of the host. Calls ship to the driver and their replies
+/// come back on their own channel; the driver closes it when the attempt is
+/// interrupted, which the engine sees as cancellation.
 struct HostAdapter {
     commands: Sender<HostCommand>,
-    cancel: CancelToken,
+    replies: Receiver<(CallKey, HostReply)>,
 }
 
 impl HostAdapter {
-    fn ask<T>(&self, command: impl FnOnce(Sender<T>) -> HostCommand) -> Result<T, HostError> {
+    fn ask(&self, command: impl FnOnce(Sender<()>) -> HostCommand) {
         let (reply, answer) = flume::bounded(1);
-        self.commands
-            .send(command(reply))
-            .map_err(|_| HostError::Cancelled)?;
-        answer.recv().map_err(|_| HostError::Cancelled)
+        if self.commands.send(command(reply)).is_ok() {
+            let _ = answer.recv();
+        }
     }
 }
 
 impl WorkflowHost for HostAdapter {
-    fn decide(
-        &self,
-        key: CallKey,
-        request: &DecisionRequest,
-        label: &str,
-    ) -> Result<DecisionResult, HostError> {
-        self.ask(|reply| HostCommand::Decision {
-            key,
-            request: request.clone(),
-            label: label.to_owned(),
-            reply,
-        })?
+    fn start(&self, calls: Vec<(CallKey, HostRequest)>) {
+        let _ = self.commands.send(HostCommand::Start(calls));
     }
 
-    fn agent(&self, key: CallKey, request: &AgentRequest) -> Result<AgentResult, HostError> {
-        self.ask(|reply| HostCommand::Agent {
-            key,
-            request: request.clone(),
-            reply,
-        })?
-    }
-
-    fn parallel(
-        &self,
-        first_key: CallKey,
-        requests: &[AgentRequest],
-    ) -> Result<Vec<AgentResult>, HostError> {
-        self.ask(|reply| HostCommand::Parallel {
-            first_key,
-            requests: requests.to_vec(),
-            reply,
-        })?
+    fn next(&self) -> Option<(CallKey, HostReply)> {
+        self.replies.recv().ok()
     }
 
     fn phase(&self, title: &str) {
-        let _ = self.ask(|reply| HostCommand::Phase {
+        self.ask(|reply| HostCommand::Phase {
             title: title.to_owned(),
             reply,
         });
     }
 
     fn log(&self, message: &str) {
-        let _ = self.ask(|reply| HostCommand::Log {
+        self.ask(|reply| HostCommand::Log {
             message: message.to_owned(),
             reply,
         });
     }
 
-    fn write_scratch_file(
-        &self,
-        key: CallKey,
-        name: &str,
-        content: &str,
-    ) -> Result<String, HostError> {
-        self.ask(|reply| HostCommand::Scratch {
-            key,
-            name: name.to_owned(),
-            content: content.to_owned(),
-            reply,
-        })?
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+    fn watch(&self, stop: StopHandle) {
+        let _ = self.commands.send(HostCommand::Watch(stop));
     }
 }
 
@@ -238,31 +180,6 @@ enum CallDone {
     },
 }
 
-/// The host call the engine is blocked on.
-enum Pending {
-    Decision {
-        reply: Sender<Result<DecisionResult, HostError>>,
-    },
-    Agent {
-        reply: Sender<Result<AgentResult, HostError>>,
-    },
-    Parallel {
-        first_key: CallKey,
-        results: Vec<Option<AgentResult>>,
-        reply: Sender<Result<Vec<AgentResult>, HostError>>,
-    },
-}
-
-impl Pending {
-    fn cancel(self) {
-        match self {
-            Self::Decision { reply } => drop(reply.send(Err(HostError::Cancelled))),
-            Self::Agent { reply } => drop(reply.send(Err(HostError::Cancelled))),
-            Self::Parallel { reply, .. } => drop(reply.send(Err(HostError::Cancelled))),
-        }
-    }
-}
-
 enum Event {
     Host(Result<HostCommand, flume::RecvError>),
     Control(Result<Interrupt, flume::RecvError>),
@@ -278,22 +195,32 @@ pub(super) fn launch(
     let (trigger, cancel) = root.child();
     let (admission, admission_cancel) = cancel.child();
     let (commands, host_rx) = flume::unbounded();
+    let (replies, replies_rx) = flume::unbounded();
     let (control, control_rx) = flume::unbounded();
-    let host = HostAdapter {
-        commands,
-        cancel: cancel.clone(),
-    };
+    let host = Arc::new(HostAdapter {
+        commands: commands.clone(),
+        replies: replies_rx,
+    });
     let agent_budget = snapshot.agent_budget;
+    let state_dir = env.state_dir.clone();
+    let session_id = env.session_id;
+    let run_id = snapshot.run_id.clone();
     let engine = smol::unblock(move || {
-        let outcome = RhaiEngine.run(RunParams {
-            source: &spec.source,
-            args: &spec.args,
-            journal: &spec.journal,
-            host: &host,
-            limits: &EngineLimits::default(),
-            agent_budget,
-        });
-        let _ = host.commands.send(HostCommand::Finished(outcome));
+        let RunSpec { program, args } = spec;
+        let outcome = match open_journal(&state_dir, session_id, &run_id, &program) {
+            Ok((sink, journal)) => program.run(RunParams {
+                args,
+                journal,
+                sink,
+                host,
+                agent_budget,
+            }),
+            Err(error) => {
+                warn!(run_id, %error, "{JOURNAL_UNAVAILABLE}");
+                WorkflowOutcome::Failed(format!("{JOURNAL_UNAVAILABLE}: {error}"))
+            }
+        };
+        let _ = commands.send(HostCommand::Finished(outcome));
     });
     let (done_tx, done_rx) = flume::unbounded();
     let driver = Driver {
@@ -304,7 +231,8 @@ pub(super) fn launch(
         admission_cancel,
         trigger: Some(trigger),
         done_tx,
-        pending: None,
+        replies: Some(replies),
+        stop: None,
         in_flight: 0,
         engine_done: false,
         preempted: false,
@@ -321,6 +249,33 @@ pub(super) fn launch(
     }
 }
 
+/// The run's journal: the one an earlier attempt stored, else a new one. A run
+/// whose journal a trim removed, or that never reached its first write, starts
+/// over.
+fn open_journal(
+    state_dir: &StateDir,
+    session_id: CaudraId,
+    run_id: &str,
+    program: &Program,
+) -> Result<(StoredJournal, Journal), ScriptJournalError> {
+    let database = SessionDatabase::open(state_dir)?;
+    if database.load_script_run(run_id)?.is_some() {
+        return StoredJournal::resume(database, run_id.to_owned());
+    }
+    let start_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    let start = program.start_record(fastrand::u64(..), start_unix_ms);
+    StoredJournal::begin(
+        database,
+        run_id.to_owned(),
+        session_id,
+        Some(run_id.to_owned()),
+        None,
+        start,
+    )
+}
+
 struct Driver {
     env: RunEnv,
     /// The working copy; `revision` follows every applied write.
@@ -332,7 +287,9 @@ struct Driver {
     admission_cancel: CancelToken,
     trigger: Option<CancelTrigger>,
     done_tx: Sender<CallDone>,
-    pending: Option<Pending>,
+    /// Where finished calls go to the engine; `None` once interrupted.
+    replies: Option<Sender<(CallKey, HostReply)>>,
+    stop: Option<StopHandle>,
     in_flight: usize,
     engine_done: bool,
     /// The row moved past this attempt's epoch; nothing more will be written.
@@ -415,37 +372,7 @@ impl Driver {
 
     async fn handle_host(&mut self, command: HostCommand) {
         match command {
-            HostCommand::Decision {
-                key,
-                request,
-                label,
-                reply,
-            } => match self.admit_decision(key, request, &label).await {
-                Ok(()) => self.pending = Some(Pending::Decision { reply }),
-                Err(error) => drop(reply.send(Err(error))),
-            },
-            HostCommand::Agent {
-                key,
-                request,
-                reply,
-            } => match self.admit(key, std::slice::from_ref(&request)).await {
-                Ok(()) => self.pending = Some(Pending::Agent { reply }),
-                Err(error) => drop(reply.send(Err(error))),
-            },
-            HostCommand::Parallel {
-                first_key,
-                requests,
-                reply,
-            } => match self.admit(first_key, &requests).await {
-                Ok(()) => {
-                    self.pending = Some(Pending::Parallel {
-                        first_key,
-                        results: vec![None; requests.len()],
-                        reply,
-                    });
-                }
-                Err(error) => drop(reply.send(Err(error))),
-            },
+            HostCommand::Start(calls) => self.start(calls).await,
             HostCommand::Phase { title, reply } => {
                 self.set_phase(title).await;
                 let _ = reply.send(());
@@ -454,15 +381,49 @@ impl Driver {
                 self.log(message).await;
                 let _ = reply.send(());
             }
-            HostCommand::Scratch {
-                key,
-                name,
-                content,
-                reply,
-            } => {
-                let _ = reply.send(self.scratch(key, &name, &content).await);
+            HostCommand::Watch(stop) => {
+                if self.trigger.is_none() {
+                    stop.stop();
+                }
+                self.stop = Some(stop);
             }
             HostCommand::Finished(outcome) => self.finish(outcome).await,
+        }
+    }
+
+    /// Starts what one step of the script made. Its agents are admitted as
+    /// one batch; every call is answered exactly once, here or when it ends.
+    async fn start(&mut self, calls: Vec<(CallKey, HostRequest)>) {
+        let mut agents = Vec::new();
+        let mut others = Vec::new();
+        for (key, request) in calls {
+            match request {
+                HostRequest::Agent(request) => agents.push((key, request)),
+                other => others.push((key, other)),
+            }
+        }
+        if !agents.is_empty() {
+            self.admit(agents).await;
+        }
+        for (key, request) in others {
+            match request {
+                HostRequest::Decision { request, label } => {
+                    if let Err(error) = self.admit_decision(key, request, &label).await {
+                        self.reply(key, Err(error));
+                    }
+                }
+                HostRequest::ScratchFile { name, content } => {
+                    let written = self.scratch(key, &name, &content).await;
+                    self.reply(key, written.map(Value::String));
+                }
+                HostRequest::Agent(_) => {}
+            }
+        }
+    }
+
+    fn reply(&self, key: CallKey, reply: HostReply) {
+        if let Some(replies) = &self.replies {
+            let _ = replies.send((key, reply));
         }
     }
 
@@ -482,14 +443,13 @@ impl Driver {
             .decisions
             .clone()
             .ok_or_else(|| HostError::Failed(DECISION_UNAVAILABLE.to_owned()))?;
-        let value = decision_request_value(&request);
         self.env
             .store
             .start_call(WorkflowCallStart {
                 run_id: self.snapshot.run_id.clone(),
                 call_key: key.0,
                 kind: WorkflowCallKind::Decision,
-                request_hash: hash_request(CallKind::Decision, &value).to_string(),
+                request_hash: request_hash(&json!(request)),
                 request: json!({ REDACTED_FIELD: true, CALL_LABEL_FIELD: label }).to_string(),
                 task_id: None,
             })
@@ -560,22 +520,62 @@ impl Driver {
         {
             result = Err(host_failure(error));
         }
-        if let Some(Pending::Decision { reply }) = self.pending.take() {
-            let _ = reply.send(result);
-        }
+        self.reply(key, result.map(|result| json!(result)));
     }
 
-    /// Reserves budget for every request at once, journals each as started,
-    /// and launches them. A batch the budget cannot hold admits nothing.
-    async fn admit(
+    /// Reserves budget for the whole batch, records each call as started, and
+    /// launches them. A batch the budget cannot hold admits nothing.
+    async fn admit(&mut self, agents: Vec<(CallKey, AgentRequest)>) {
+        let reserved = match self.reserve(&agents).await {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                for (key, _) in &agents {
+                    self.reply(*key, Err(error.clone()));
+                }
+                return;
+            }
+        };
+        let kind = if reserved.len() == 1 {
+            CallKind::Agent
+        } else {
+            CallKind::Parallel
+        };
+        for ((key, request), lease) in agents.into_iter().zip(reserved) {
+            let request_value = json!(request);
+            let started = self
+                .env
+                .store
+                .start_call(WorkflowCallStart {
+                    run_id: self.snapshot.run_id.clone(),
+                    call_key: key.0,
+                    kind: stored_call_kind(kind),
+                    request_hash: request_hash(&request_value),
+                    request: request_value.to_string(),
+                    task_id: Some(lease.task_id().to_owned()),
+                })
+                .await
+                .map_err(host_failure);
+            match started {
+                Ok(()) if !self.admission_cancel.is_cancelled() => {
+                    self.spawn_agent(key, &request, TaskIdentity::Reserved(lease));
+                }
+                Ok(()) => self.reply(key, Err(HostError::Cancelled)),
+                Err(error) => self.reply(key, Err(error)),
+            }
+        }
+        self.publish();
+    }
+
+    /// One task lease per agent, reusing the task an earlier attempt gave the
+    /// same call, with the budget and the roster committed for all of them.
+    async fn reserve(
         &mut self,
-        first_key: CallKey,
-        requests: &[AgentRequest],
-    ) -> Result<(), HostError> {
+        agents: &[(CallKey, AgentRequest)],
+    ) -> Result<Vec<SubagentHistoryLease>, HostError> {
         if self.preempted || self.admission_cancel.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        let count = u32::try_from(requests.len()).map_err(|_| HostError::BudgetExhausted)?;
+        let count = u32::try_from(agents.len()).map_err(|_| HostError::BudgetExhausted)?;
         let admitted = self
             .snapshot
             .usage
@@ -583,24 +583,8 @@ impl Driver {
             .checked_add(count)
             .filter(|admitted| *admitted <= self.snapshot.agent_budget)
             .ok_or(HostError::BudgetExhausted)?;
-        let kind = if requests.len() == 1 {
-            CallKind::Agent
-        } else {
-            CallKind::Parallel
-        };
-        let keyed: Vec<(CallKey, &AgentRequest)> = requests
-            .iter()
-            .enumerate()
-            .map(|(index, request)| {
-                let key = u64::try_from(index)
-                    .ok()
-                    .and_then(|offset| first_key.offset(offset))
-                    .ok_or_else(|| HostError::Failed(KEY_OVERFLOW.to_owned()))?;
-                Ok((key, request))
-            })
-            .collect::<Result<_, HostError>>()?;
-        let mut reserved = Vec::with_capacity(keyed.len());
-        for (key, request) in keyed {
+        let mut reserved = Vec::with_capacity(agents.len());
+        for (key, request) in agents {
             let stored = self
                 .env
                 .store
@@ -618,7 +602,7 @@ impl Driver {
                         .and_then(|entry| entry.task_id.as_deref())
                 });
             let previous = previous.map(str::to_owned);
-            let label = label_of(key, request);
+            let label = label_of(*key, request);
             let runner = Arc::clone(&self.env.runner);
             let cancel = self.admission_cancel.clone();
             let lease = smol::unblock(move || {
@@ -628,11 +612,10 @@ impl Driver {
             if self.admission_cancel.is_cancelled() {
                 return Err(HostError::Cancelled);
             }
-            let lease = lease.map_err(HostError::Failed)?;
-            reserved.push((key, request, lease));
+            reserved.push(lease.map_err(HostError::Failed)?);
         }
         self.snapshot.usage.agents_admitted = admitted;
-        for (key, request, lease) in &reserved {
+        for ((key, request), lease) in agents.iter().zip(&reserved) {
             self.roster_upsert(AgentRosterEntry {
                 call_key: key.0,
                 label: label_of(*key, request),
@@ -658,27 +641,7 @@ impl Driver {
         if !applied || self.admission_cancel.is_cancelled() {
             return Err(HostError::Cancelled);
         }
-        for (key, request, lease) in reserved {
-            let request_value = agent_request_value(request);
-            self.env
-                .store
-                .start_call(WorkflowCallStart {
-                    run_id: self.snapshot.run_id.clone(),
-                    call_key: key.0,
-                    kind: stored_call_kind(kind),
-                    request_hash: hash_request(kind, &request_value).to_string(),
-                    request: request_value.to_string(),
-                    task_id: Some(lease.task_id().to_owned()),
-                })
-                .await
-                .map_err(host_failure)?;
-            if self.admission_cancel.is_cancelled() {
-                return Err(HostError::Cancelled);
-            }
-            self.spawn_agent(key, request, TaskIdentity::Reserved(lease));
-        }
-        self.publish();
-        Ok(())
+        Ok(reserved)
     }
 
     fn spawn_agent(&mut self, key: CallKey, request: &AgentRequest, task: TaskIdentity) {
@@ -778,40 +741,7 @@ impl Driver {
                 result = Err(host_failure(error));
             }
         }
-        self.resolve_pending(key, result);
-    }
-
-    fn resolve_pending(&mut self, key: CallKey, result: Result<AgentResult, HostError>) {
-        match self.pending.take() {
-            Some(Pending::Agent { reply }) => drop(reply.send(result)),
-            Some(Pending::Parallel {
-                first_key,
-                mut results,
-                reply,
-            }) => match (result, key.0.checked_sub(first_key.0)) {
-                (Ok(result), Some(index)) if (index as usize) < results.len() => {
-                    results[index as usize] = Some(result);
-                    if results.iter().all(Option::is_some) {
-                        let _ = reply.send(Ok(results.into_iter().flatten().collect()));
-                    } else {
-                        self.pending = Some(Pending::Parallel {
-                            first_key,
-                            results,
-                            reply,
-                        });
-                    }
-                }
-                (Ok(_), _) => {
-                    self.pending = Some(Pending::Parallel {
-                        first_key,
-                        results,
-                        reply,
-                    });
-                }
-                (Err(error), _) => drop(reply.send(Err(error))),
-            },
-            pending @ (Some(Pending::Decision { .. }) | None) => self.pending = pending,
-        }
+        self.reply(key, result.map(|result| json!(result)));
     }
 
     async fn set_phase(&mut self, title: String) {
@@ -889,14 +819,14 @@ impl Driver {
             return Err(HostError::Cancelled);
         }
         let run_id = self.snapshot.run_id.clone();
-        let request = scratch_request_value(name, content);
+        let request = json!({ CALL_NAME_FIELD: name, SCRATCH_CONTENT_FIELD: content });
         self.env
             .store
             .start_call(WorkflowCallStart {
                 run_id: run_id.clone(),
                 call_key: key.0,
                 kind: WorkflowCallKind::ScratchFile,
-                request_hash: hash_request(CallKind::ScratchFile, &request).to_string(),
+                request_hash: request_hash(&request),
                 request: request.to_string(),
                 task_id: None,
             })
@@ -998,8 +928,9 @@ impl Driver {
             }
         }
         drop(self.trigger.take());
-        if let Some(pending) = self.pending.take() {
-            pending.cancel();
+        self.replies = None;
+        if let Some(stop) = &self.stop {
+            stop.stop();
         }
     }
 

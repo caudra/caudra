@@ -7312,11 +7312,12 @@ mod tests {
 
     const WORKFLOW_NAME: &str = "echo";
     const WORKFLOW_SOURCE: &str = r#"
-let meta = #{ name: "echo", description: "A test workflow" };
-let first = agent("hello", #{ label: "worker" });
-complete(#{ report: first.output });
+export const meta = { name: "echo", description: "A test workflow" };
+const first = await agent("hello", { label: "worker" });
+return { report: first.output };
 "#;
     const PROJECT_WORKFLOWS: &str = ".caudra/workflows";
+    const WORKFLOW_EXTENSION: &str = "ts";
     const SCRIPT_EXTENSION: &str = "rhai";
     const ANSWER: &str = "the worker's findings";
     const PROMPT: &str = "what did the workflow find?";
@@ -7439,7 +7440,7 @@ complete(#{ report: first.output });
             let workflows = project.join(PROJECT_WORKFLOWS);
             std::fs::create_dir_all(&workflows).unwrap();
             std::fs::write(
-                workflows.join(format!("{WORKFLOW_NAME}.{SCRIPT_EXTENSION}")),
+                workflows.join(format!("{WORKFLOW_NAME}.{WORKFLOW_EXTENSION}")),
                 WORKFLOW_SOURCE,
             )
             .unwrap();

@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+use workcell_js_runtime::{HeaderError, ScalarKind, parse_header};
 
 pub const MAX_SOURCE_BYTES: usize = 256 * 1024;
 pub const MAX_NAME_BYTES: usize = 64;
@@ -18,7 +19,7 @@ const FIELD_WHEN_TO_USE: &str = "when_to_use";
 const FIELD_PHASE_TITLE: &str = "phases[].title";
 const FIELD_PHASE_DETAIL: &str = "phases[].detail";
 
-/// The `let meta = #{ ... };` header every workflow script starts with.
+/// The `export const meta = { ... };` header every workflow script starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkflowMeta {
@@ -44,9 +45,9 @@ pub enum MetaError {
     SourceTooLarge { bytes: usize, max: usize },
     #[error("script failed to parse: {0}")]
     Parse(String),
-    #[error("first statement must be `let {META_VARIABLE} = #{{ ... }};`")]
+    #[error("first statement must be `export const {META_VARIABLE} = {{ ... }};`")]
     MetaNotFirst,
-    #[error("meta may only contain string, array, and map literals ({position})")]
+    #[error("meta may only contain string, array, and object literals ({position})")]
     NonLiteral { position: String },
     #[error("meta has an invalid shape: {0}")]
     InvalidShape(String),
@@ -129,42 +130,40 @@ fn require_within(field: &'static str, value: &str, max: usize) -> Result<(), Me
 }
 
 /// Reads the header without running the script: the first statement must be
-/// `let meta = <literal>` built only from string, array, and map literals.
-#[cfg(feature = "rhai")]
+/// `export const meta = <literal>`, built only from string, array, and object literals.
 pub fn parse_meta(source: &str) -> Result<WorkflowMeta, MetaError> {
-    use caudra_script::{HeaderError, SandboxLimits, ScalarKind, parse_header};
+    parse_script(source).map(|(meta, _)| meta)
+}
 
-    use crate::run::EngineLimits;
-
-    fn meta_error(error: HeaderError) -> MetaError {
-        match error {
-            HeaderError::Parse(error) => MetaError::Parse(error.to_string()),
-            HeaderError::NotFirst => MetaError::MetaNotFirst,
-            HeaderError::NonLiteral { position } | HeaderError::NonFinite { position } => {
-                MetaError::NonLiteral {
-                    position: position.to_string(),
-                }
-            }
-        }
-    }
-
+/// The header and the script as the body of an async function, with the header's `export`
+/// blanked so every line and column stays where the author wrote it.
+pub fn parse_script(source: &str) -> Result<(WorkflowMeta, String), MetaError> {
     if source.len() > MAX_SOURCE_BYTES {
         return Err(MetaError::SourceTooLarge {
             bytes: source.len(),
             max: MAX_SOURCE_BYTES,
         });
     }
-    let literal = parse_header(
-        source,
-        &SandboxLimits::from(&EngineLimits::default()),
-        META_VARIABLE,
-        &[ScalarKind::String],
-    )
-    .map_err(meta_error)?;
-    let meta: WorkflowMeta = serde_json::from_value(literal)
+    let header = parse_header(source, META_VARIABLE, &[ScalarKind::String]).map_err(meta_error)?;
+    let meta: WorkflowMeta = serde_json::from_value(header.value.clone())
         .map_err(|error| MetaError::InvalidShape(error.to_string()))?;
     meta.validate()?;
-    Ok(meta)
+    Ok((meta, header.body(source)))
+}
+
+fn meta_error(error: HeaderError) -> MetaError {
+    match error {
+        HeaderError::NotFirst => MetaError::MetaNotFirst,
+        HeaderError::NonLiteral { location, .. } | HeaderError::NonFinite { location } => {
+            MetaError::NonLiteral {
+                position: location.to_string(),
+            }
+        }
+        HeaderError::DuplicateKey { .. } | HeaderError::TooDeep { .. } => {
+            MetaError::InvalidShape(error.to_string())
+        }
+        HeaderError::Parser(_) | HeaderError::Parse { .. } => MetaError::Parse(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -214,24 +213,26 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "rhai"))]
+#[cfg(test)]
 mod parse_tests {
     use test_case::test_case;
 
     use super::*;
 
+    const BODY: &str = "const x = await agent(\"hi\");\n";
+
     fn script(meta_literal: &str) -> String {
-        format!("let meta = {meta_literal};\nlet x = agent(\"hi\");\n")
+        format!("export const meta = {meta_literal};\n{BODY}")
     }
 
     #[test]
     fn parses_valid_meta_without_running_the_script() {
         let meta = parse_meta(&script(
-            r#"#{
+            r#"{
                 name: "demo",
                 description: "does things",
                 when_to_use: "when asked",
-                phases: [#{ title: "Scan" }, #{ title: "Fix", detail: "apply" }],
+                phases: [{ title: "Scan" }, { title: "Fix", detail: "apply" }],
             }"#,
         ))
         .expect("valid meta");
@@ -242,48 +243,57 @@ mod parse_tests {
     }
 
     #[test]
-    fn comments_before_meta_are_allowed() {
-        let source =
-            "// header\n/* block\ncomment */\nlet meta = #{ name: \"n\", description: \"d\" };";
+    fn the_body_keeps_the_header_as_a_const_in_place() {
+        let source = script(r#"{ name: "n", description: "d" }"#);
+        let (_, body) = parse_script(&source).unwrap();
+        assert_eq!(body.len(), source.len());
+        assert!(body.trim_start().starts_with("const meta = {"), "{body}");
+        assert!(body.ends_with(BODY));
+    }
+
+    #[test]
+    fn comments_and_types_around_meta_are_allowed() {
+        let source = "// header\n/* block\ncomment */\nexport const meta = { name: \"n\", description: \"d\" } satisfies WorkflowMeta;";
         assert_eq!(parse_meta(source).map(|meta| meta.name), Ok("n".into()));
     }
 
-    #[test_case(r#"#{ description: "d" }"# => matches Err(MetaError::InvalidShape(_)); "missing_name")]
-    #[test_case(r#"#{ name: "n" }"# => matches Err(MetaError::InvalidShape(_)); "missing_description")]
-    #[test_case(r#"#{ name: "n", description: "d", extra: "x" }"# => matches Err(MetaError::InvalidShape(_)); "unknown_field")]
-    #[test_case(r#"#{ name: "Deep_Research", description: "d" }"# => matches Err(MetaError::InvalidName(_)); "uppercase_name")]
-    #[test_case(r#"#{ name: "-x", description: "d" }"# => matches Err(MetaError::InvalidName(_)); "leading_hyphen_name")]
-    #[test_case(r#"#{ name: "", description: "d" }"# => Err(MetaError::EmptyField("name")); "empty_name")]
-    #[test_case(r#"#{ name: "n", description: " " }"# => Err(MetaError::EmptyField("description")); "blank_description")]
-    #[test_case(r#"#{ name: "n", description: "d", phases: [#{ title: "A" }, #{ title: "A" }] }"# => Err(MetaError::DuplicatePhase("A".into())); "duplicate_phases")]
-    #[test_case(r#"#{ name: "n", description: "d" + "e" }"# => matches Err(MetaError::NonLiteral { .. }); "non_literal_value")]
-    #[test_case(r#"#{ name: "n", description: 42 }"# => matches Err(MetaError::NonLiteral { .. }); "integer_value")]
-    #[test_case(r#"#{ name: "n", description: args.x }"# => matches Err(MetaError::NonLiteral { .. }); "variable_value")]
-    #[test_case(r#""just a string""# => matches Err(MetaError::InvalidShape(_)); "not_a_map")]
+    #[test_case(r#"{ description: "d" }"# => matches Err(MetaError::InvalidShape(_)); "missing_name")]
+    #[test_case(r#"{ name: "n" }"# => matches Err(MetaError::InvalidShape(_)); "missing_description")]
+    #[test_case(r#"{ name: "n", description: "d", extra: "x" }"# => matches Err(MetaError::InvalidShape(_)); "unknown_field")]
+    #[test_case(r#"{ name: "n", name: "m", description: "d" }"# => matches Err(MetaError::InvalidShape(_)); "duplicate_key")]
+    #[test_case(r#"{ name: "Deep_Research", description: "d" }"# => matches Err(MetaError::InvalidName(_)); "uppercase_name")]
+    #[test_case(r#"{ name: "-x", description: "d" }"# => matches Err(MetaError::InvalidName(_)); "leading_hyphen_name")]
+    #[test_case(r#"{ name: "", description: "d" }"# => Err(MetaError::EmptyField("name")); "empty_name")]
+    #[test_case(r#"{ name: "n", description: " " }"# => Err(MetaError::EmptyField("description")); "blank_description")]
+    #[test_case(r#"{ name: "n", description: "d", phases: [{ title: "A" }, { title: "A" }] }"# => Err(MetaError::DuplicatePhase("A".into())); "duplicate_phases")]
+    #[test_case(r#"{ name: "n", description: "d" + "e" }"# => matches Err(MetaError::NonLiteral { .. }); "non_literal_value")]
+    #[test_case(r#"{ name: "n", description: 42 }"# => matches Err(MetaError::NonLiteral { .. }); "integer_value")]
+    #[test_case(r#"{ name: "n", description: args.x }"# => matches Err(MetaError::NonLiteral { .. }); "variable_value")]
+    #[test_case(r#""just a string""# => matches Err(MetaError::InvalidShape(_)); "not_an_object")]
     fn rejects_bad_meta(meta_literal: &str) -> Result<WorkflowMeta, MetaError> {
         parse_meta(&script(meta_literal))
     }
 
-    #[test_case("let x = 1;\nlet meta = #{ name: \"n\", description: \"d\" };"; "later_statement")]
-    #[test_case("const meta = #{ name: \"n\", description: \"d\" };"; "const_binding")]
-    #[test_case("let other = 1; let meta = 2;"; "not_a_map_binding_first")]
+    #[test_case("const x = 1;\nexport const meta = { name: \"n\", description: \"d\" };"; "later_statement")]
+    #[test_case("const meta = { name: \"n\", description: \"d\" };"; "not_exported")]
+    #[test_case("export let meta = { name: \"n\", description: \"d\" };"; "let_binding")]
+    #[test_case("let meta = #{ name: \"n\", description: \"d\" };"; "rhai_header")]
     #[test_case(""; "empty_source")]
     fn rejects_meta_not_first(source: &str) {
-        assert_eq!(parse_meta(source), Err(MetaError::MetaNotFirst));
-    }
-
-    #[test]
-    fn rejects_syntax_errors() {
-        assert!(matches!(
-            parse_meta("let meta = #{ name: \"n\", description: \"d\" }; fn {"),
-            Err(MetaError::Parse(_))
-        ));
+        assert!(
+            matches!(
+                parse_meta(source),
+                Err(MetaError::MetaNotFirst | MetaError::Parse(_))
+            ),
+            "{source}"
+        );
     }
 
     #[test]
     fn rejects_oversized_source() {
         let padding = "x".repeat(MAX_SOURCE_BYTES);
-        let source = format!("let meta = #{{ name: \"n\", description: \"d\" }};\n// {padding}");
+        let source =
+            format!("export const meta = {{ name: \"n\", description: \"d\" }};\n// {padding}");
         assert!(matches!(
             parse_meta(&source),
             Err(MetaError::SourceTooLarge {
@@ -298,14 +308,14 @@ mod parse_tests {
         let name = "a".repeat(MAX_NAME_BYTES + 1);
         assert!(matches!(
             parse_meta(&script(&format!(
-                r#"#{{ name: "{name}", description: "d" }}"#
+                r#"{{ name: "{name}", description: "d" }}"#
             ))),
             Err(MetaError::TooLong { field: "name", .. })
         ));
-        let phases = vec![r#"#{ title: "p" }"#; MAX_PHASES + 1].join(",");
+        let phases = vec![r#"{ title: "p" }"#; MAX_PHASES + 1].join(",");
         assert_eq!(
             parse_meta(&script(&format!(
-                r#"#{{ name: "n", description: "d", phases: [{phases}] }}"#
+                r#"{{ name: "n", description: "d", phases: [{phases}] }}"#
             ))),
             Err(MetaError::TooManyPhases(MAX_PHASES + 1))
         );

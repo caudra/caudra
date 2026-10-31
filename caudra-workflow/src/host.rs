@@ -2,8 +2,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-use crate::journal::CallKey;
+use workcell_js_runtime::StopHandle;
 
 pub const MAX_DECISION_QUESTIONS: usize = 64;
 pub const MAX_DECISION_CHOICE_OPTIONS: usize = 255;
@@ -269,8 +268,8 @@ pub struct DecisionResult {
     pub model: String,
 }
 
-/// `Cancelled` and `BudgetExhausted` end the run; `Failed` and `Scratch` surface to the script as
-/// catchable runtime errors.
+/// `Cancelled` and `BudgetExhausted` end the run; `Failed` and `Scratch` reject the script's
+/// promise with a catchable error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HostError {
     #[error("workflow cancelled")]
@@ -283,41 +282,92 @@ pub enum HostError {
     Scratch(String),
 }
 
-/// Everything a workflow can ask of its environment. Results are committed durably by the host,
-/// keyed by [`CallKey`]; the engine only asks and replays what the journal already holds.
+/// Position of a host call within a run, from [`CallKey::FIRST`]: the script's call id plus one,
+/// so an identical script issues identical keys on every replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CallKey(pub u64);
+
+impl CallKey {
+    pub const FIRST: Self = Self(1);
+
+    pub fn offset(self, count: u64) -> Option<Self> {
+        self.0.checked_add(count).map(Self)
+    }
+}
+
+impl std::fmt::Display for CallKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// What a call is, as the run inspector lists it. `Parallel` is an agent admitted in a batch of
+/// several, which `Promise.all` over `agent()` calls produces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallKind {
+    Agent,
+    Parallel,
+    ScratchFile,
+    Decision,
+}
+
+impl CallKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Parallel => "parallel",
+            Self::ScratchFile => "scratch_file",
+            Self::Decision => "decision",
+        }
+    }
+}
+
+impl std::fmt::Display for CallKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One host call the script made.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostRequest {
+    Agent(AgentRequest),
+    /// `label` names the call for the run inspector, built from question names and candidate
+    /// counts only.
+    Decision {
+        request: DecisionRequest,
+        label: String,
+    },
+    ScratchFile {
+        name: String,
+        content: String,
+    },
+}
+
+/// A finished host call: an [`AgentResult`], a [`DecisionResult`] or a scratch file path, as JSON.
+pub type HostReply = Result<Value, HostError>;
+
+/// Everything a workflow can ask of its environment. The engine journals every call before it
+/// starts one and every reply before the script sees it, so the host only runs calls.
 pub trait WorkflowHost: Send + Sync {
-    fn agent(&self, key: CallKey, request: &AgentRequest) -> Result<AgentResult, HostError>;
+    /// Starts the calls one step of the script made. The agents among them are admitted together:
+    /// a budget that cannot hold them all admits none and answers each with
+    /// [`HostError::BudgetExhausted`].
+    fn start(&self, calls: Vec<(CallKey, HostRequest)>);
 
-    /// `label` names the call for the run inspector. The engine builds it from question ids and
-    /// candidate counts only, and it is neither hashed nor journaled, so a relabelled call still
-    /// replays.
-    fn decide(
-        &self,
-        key: CallKey,
-        request: &DecisionRequest,
-        label: &str,
-    ) -> Result<DecisionResult, HostError>;
-
-    /// Runs `requests` concurrently under keys `first_key..first_key + requests.len()` and returns
-    /// results in request order.
-    fn parallel(
-        &self,
-        first_key: CallKey,
-        requests: &[AgentRequest],
-    ) -> Result<Vec<AgentResult>, HostError>;
+    /// Blocks until a started call finishes. `None` means the host has gone, which ends the run
+    /// as cancelled.
+    fn next(&self) -> Option<(CallKey, HostReply)>;
 
     fn phase(&self, title: &str);
 
     fn log(&self, message: &str);
 
-    fn write_scratch_file(
-        &self,
-        key: CallKey,
-        name: &str,
-        content: &str,
-    ) -> Result<String, HostError>;
-
-    fn is_cancelled(&self) -> bool;
+    /// Called once, after the script's first step and before its first calls start. Stopping
+    /// `stop` ends the run as cancelled wherever it is, computing included.
+    fn watch(&self, stop: StopHandle);
 }
 
 #[cfg(test)]

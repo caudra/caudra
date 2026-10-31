@@ -533,8 +533,7 @@ impl ContextBuilder {
                 let meta = parse_meta(&content).map_err(|_| {
                     RemoteProjectContextError::InvalidContent(identity.path.to_string())
                 })?;
-                let expected = format!("{}.rhai", meta.name);
-                if identity.path.file_name() != expected {
+                if !caudra_workflow::is_script_file_of(&meta.name, identity.path.file_name()) {
                     return Err(RemoteProjectContextError::InvalidContent(
                         identity.path.to_string(),
                     ));
@@ -703,7 +702,9 @@ fn is_workflow_path(path: &str) -> bool {
     parts.len() == 3
         && parts[..2] == [".caudra", "workflows"]
         && !parts[2].starts_with('.')
-        && parts[2].ends_with(".rhai")
+        && parts[2]
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| caudra_workflow::SCRIPT_EXTENSIONS.contains(&extension))
 }
 
 fn first_component(path: &str) -> &'static str {
@@ -1858,7 +1859,7 @@ pub(crate) mod tests {
     fn workflow_assets_are_not_read_while_workflows_are_off() {
         let broken = "not a workflow";
         let workflow_asset = asset(
-            ".caudra/workflows/review.rhai",
+            ".caudra/workflows/review.ts",
             "workflow-1",
             ProjectAssetKind::Workflow,
             ProjectAssetTrust::ClientApprovalRequired,
@@ -1879,9 +1880,9 @@ pub(crate) mod tests {
 
     #[test]
     fn workflow_trust_isolated_by_digest_revision_and_principal() {
-        let source = "let meta = #{ name: \"review\", description: \"review\" };";
+        let source = "export const meta = { name: \"review\", description: \"review\" };";
         let workflow_asset = asset(
-            ".caudra/workflows/review.rhai",
+            ".caudra/workflows/review.ts",
             "workflow-1",
             ProjectAssetKind::Workflow,
             ProjectAssetTrust::ClientApprovalRequired,

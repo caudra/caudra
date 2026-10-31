@@ -19,18 +19,18 @@ use caudra_storage::workflow::{
     WorkflowRunRow, WorkflowRunStatus, WorkflowUpdate,
 };
 use caudra_workflow::{
-    CallKey, CallKind, CallState, DEFAULT_AGENT_BUDGET, Journal, JournalEntry, LaunchRequest,
-    MAX_ACTIVE_RUNS, MAX_AGENT_BUDGET, RunCall, RunCallBody, RunDetail, RunHistoryEntry,
-    RunSnapshot, RunStatus, RunUsage, SmokeResult, WORKFLOW_ABI_VERSION, WORKFLOW_LANGUAGE_VERSION,
+    CallKind, CallState, DEFAULT_AGENT_BUDGET, EngineError, LaunchRequest, MAX_ACTIVE_RUNS,
+    MAX_AGENT_BUDGET, Program, RunCall, RunCallBody, RunDetail, RunHistoryEntry, RunSnapshot,
+    RunStatus, RunUsage, SmokeResult, WORKFLOW_ABI_VERSION, WORKFLOW_LANGUAGE_VERSION,
     WorkflowError, WorkflowEvent, WorkflowOutcome, WorkflowRequest, WorkflowResponse,
-    WorkflowState, call_body, call_preview, hash_request, validate,
+    WorkflowState, call_body, call_preview, validate,
 };
 use flume::Receiver;
 use serde_json::Value;
 use tracing::{info, warn};
 
 use super::catalog::Catalog;
-use super::handle::{Reply, RuntimeRequest, WorkflowHandle, WorkspaceRebind};
+use super::handle::{Progress, Reply, RuntimeRequest, WorkflowHandle, WorkspaceRebind};
 use super::run::{ActiveRun, RunEnv, RunSpec, launch};
 use super::state::{
     Published, publish, restore_timeline, run_event, run_status, snapshot_from_row,
@@ -60,7 +60,7 @@ const PHASE_LIST_SEPARATOR: &str = ", ";
 const DEFAULT_HISTORY_RUNS: usize = 20;
 pub(super) const CALL_LABEL_FIELD: &str = "label";
 const CALL_PROMPT_FIELD: &str = "prompt";
-const CALL_NAME_FIELD: &str = "name";
+pub(super) const CALL_NAME_FIELD: &str = "name";
 const INVALID_BACKGROUND_BINDING: &str =
     "workflow background binding must be unique and session-owned";
 const STALE_ADMISSION: &str = "workflow admission belongs to an obsolete session generation";
@@ -132,13 +132,15 @@ impl WorkflowRuntime {
         Catalog::ensure_user_scope(user_config_dir.as_deref());
         let project = canonicalize_clean(&deps.cwd).display().to_string();
         let manager = Manager {
-            state_dir: deps.state_dir,
+            state_dir: deps.state_dir.clone(),
             session_id: deps.session_id,
             cwd: deps.cwd,
             user_config_dir,
             remote_project_context: deps.remote_project_context,
             env: RunEnv {
                 store,
+                state_dir: deps.state_dir,
+                session_id: deps.session_id,
                 decisions,
                 project,
                 runner: deps.runner,
@@ -200,7 +202,7 @@ impl Manager {
         while let Ok((request, reply)) = inbox.recv_async().await {
             if matches!(
                 request,
-                RuntimeRequest::Workflow(WorkflowRequest::Shutdown, _)
+                RuntimeRequest::Workflow(WorkflowRequest::Shutdown, ..)
             ) {
                 self.shutdown().await;
                 let _ = reply.send(Ok(WorkflowResponse::Ack));
@@ -229,8 +231,8 @@ impl Manager {
                             .map_err(|_| internal(INVALID_BACKGROUND_BINDING))
                     }
                 }
-                RuntimeRequest::Workflow(request, generation) => {
-                    self.handle(request, generation).await
+                RuntimeRequest::Workflow(request, generation, progress) => {
+                    self.handle(request, generation, &progress).await
                 }
                 RuntimeRequest::Suspend(token) => {
                     if self.suspended.is_some()
@@ -309,7 +311,17 @@ impl Manager {
         &mut self,
         request: WorkflowRequest,
         generation: Option<u64>,
+        progress: &Progress,
     ) -> Result<WorkflowResponse, WorkflowError> {
+        if matches!(
+            request,
+            WorkflowRequest::List
+                | WorkflowRequest::Validate { .. }
+                | WorkflowRequest::Start(_)
+                | WorkflowRequest::Resume { .. }
+        ) {
+            caudra_workflow::warm();
+        }
         if self.suspended.is_some()
             && matches!(
                 request,
@@ -342,8 +354,8 @@ impl Manager {
         };
         match request {
             WorkflowRequest::List => Ok(WorkflowResponse::Catalog(self.scan().await.to_catalog())),
-            WorkflowRequest::Validate { name } => self.validate(name).await,
-            WorkflowRequest::Start(launch) => self.start(launch).await,
+            WorkflowRequest::Validate { name } => self.validate(name, progress).await,
+            WorkflowRequest::Start(launch) => self.start(launch, progress).await,
             WorkflowRequest::Status { run_id } => self.status(run_id.as_deref()),
             WorkflowRequest::Inspect { run_id } => self.inspect(&run_id).await,
             WorkflowRequest::CallBodies { run_id, call_key } => {
@@ -355,7 +367,7 @@ impl Manager {
             WorkflowRequest::Resume {
                 run_id,
                 agent_budget,
-            } => self.resume(run_id, agent_budget).await,
+            } => self.resume(run_id, agent_budget, progress).await,
             WorkflowRequest::Trust { name, digest } => {
                 self.scan().await.trust(&self.state_dir, &name, &digest)?;
                 Ok(WorkflowResponse::Trusted { name })
@@ -376,9 +388,13 @@ impl Manager {
             .await
     }
 
-    async fn validate(&self, name: String) -> Result<WorkflowResponse, WorkflowError> {
+    async fn validate(
+        &self,
+        name: String,
+        progress: &Progress,
+    ) -> Result<WorkflowResponse, WorkflowError> {
         let resolved = self.scan().await.resolve(&name)?;
-        let report = smol::unblock(move || validate(&resolved.source)).await;
+        let report = validate(&resolved.source, progress).await;
         let (ok, report) = match report {
             Ok(report) => (true, smoke_summary(&report.smoke)),
             Err(error) => (false, error.to_string()),
@@ -386,7 +402,11 @@ impl Manager {
         Ok(WorkflowResponse::Validation { name, ok, report })
     }
 
-    async fn start(&mut self, launch: LaunchRequest) -> Result<WorkflowResponse, WorkflowError> {
+    async fn start(
+        &mut self,
+        launch: LaunchRequest,
+        progress: &Progress,
+    ) -> Result<WorkflowResponse, WorkflowError> {
         let resolved = self.scan().await.resolve(&launch.name)?;
         let source_label = resolved.source_label();
         if !resolved.trusted {
@@ -399,6 +419,9 @@ impl Manager {
         let agent_budget = launch.agent_budget.unwrap_or(DEFAULT_AGENT_BUDGET);
         check_budget(agent_budget)?;
         self.check_capacity()?;
+        let program = Program::check(&resolved.source, progress)
+            .await
+            .map_err(|error| refused(&launch.name, error))?;
         let run_id = random_task_id()
             .map_err(|error| WorkflowError::Storage(format!("{WORKFLOW_ID_ERROR}: {error}")))?;
         let launch_mode = mode_label(&(self.env.mode)());
@@ -441,9 +464,8 @@ impl Manager {
         self.launch(
             snapshot.clone(),
             RunSpec {
-                source: row.source,
+                program,
                 args: launch.args,
-                journal: Journal::new(),
             },
         )?;
         Ok(WorkflowResponse::Started(Box::new(snapshot)))
@@ -453,6 +475,7 @@ impl Manager {
         &mut self,
         run_id: String,
         agent_budget: Option<u32>,
+        progress: &Progress,
     ) -> Result<WorkflowResponse, WorkflowError> {
         let row = self.load_row(&run_id).await?;
         if row.session_id != self.session_id {
@@ -468,6 +491,11 @@ impl Manager {
             check_budget(budget)?;
         }
         self.check_capacity()?;
+        let program = Program::strip(&row.source, progress)
+            .await
+            .map_err(|error| refused(&row.workflow_name, error))?;
+        let args = serde_json::from_str(&row.args)
+            .map_err(|error| WorkflowError::Internal(format!("stored workflow args: {error}")))?;
         let patch = WorkflowRunPatch {
             status: Some(WorkflowRunStatus::Active),
             execution_epoch: Some(row.execution_epoch + 1),
@@ -494,23 +522,12 @@ impl Manager {
             &self.env.store.load_events(run_id.clone()).await?,
         );
         publish(&self.env.published, &snapshot);
-        let journal = self.journal(&run_id).await?;
-        let args = serde_json::from_str(&row.args)
-            .map_err(|error| WorkflowError::Internal(format!("stored workflow args: {error}")))?;
         info!(
             run_id,
             epoch = snapshot.execution_epoch,
-            journaled = journal.len(),
             "workflow run resumed"
         );
-        self.launch(
-            snapshot.clone(),
-            RunSpec {
-                source: row.source,
-                args,
-                journal,
-            },
-        )?;
+        self.launch(snapshot.clone(), RunSpec { program, args })?;
         Ok(WorkflowResponse::Run(Box::new(snapshot)))
     }
 
@@ -716,32 +733,6 @@ impl Manager {
         Ok(())
     }
 
-    async fn journal(&self, run_id: &str) -> Result<Journal, WorkflowError> {
-        let calls = self.env.store.load_calls(run_id.to_owned()).await?;
-        let mut journal = Journal::new();
-        for call in calls {
-            let (WorkflowCallState::Completed, Some(result)) = (call.state, call.result) else {
-                continue;
-            };
-            let kind = call_kind(call.kind);
-            // Decision inputs are omitted from the journal; their original hash still fences replay.
-            let request_hash = if kind == CallKind::Decision {
-                serde_json::from_value(Value::String(call.request_hash)).map_err(internal)?
-            } else {
-                let request: Value = serde_json::from_str(&call.request).map_err(internal)?;
-                hash_request(kind, &request)
-            };
-            let result: Value = serde_json::from_str(&result).map_err(internal)?;
-            journal
-                .insert(
-                    CallKey(call.call_key),
-                    JournalEntry::new(kind, request_hash, result),
-                )
-                .map_err(internal)?;
-        }
-        Ok(journal)
-    }
-
     async fn load_row(&self, run_id: &str) -> Result<WorkflowRunRow, WorkflowError> {
         self.env
             .store
@@ -925,6 +916,18 @@ fn json_text<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .map(|value| value.to_string())
         .unwrap_or_else(|_| Value::Null.to_string())
+}
+
+/// A script the engine will not run: its header or types are wrong, or the
+/// runtime is missing.
+fn refused(name: &str, error: EngineError) -> WorkflowError {
+    match error {
+        error @ EngineError::Unavailable(_) => internal(error),
+        error => WorkflowError::Invalid {
+            name: name.to_owned(),
+            error: error.to_string(),
+        },
+    }
 }
 
 fn internal(error: impl std::fmt::Display) -> WorkflowError {

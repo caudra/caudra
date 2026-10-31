@@ -1569,12 +1569,13 @@ dependencies = [
 name = "caudra-workflow"
 version = "0.2.0-preview.17"
 dependencies = [
- "caudra-script",
- "rhai",
+ "async-lock",
  "serde",
  "serde_json",
+ "smol",
  "test-case",
  "thiserror 2.0.21",
+ "workcell-js-runtime",
  "workspace-hack",
 ]
 
