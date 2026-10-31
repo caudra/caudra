@@ -47,9 +47,6 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
   }))
   store.subscribe((state, previous) => {
-    if (state.sessions !== previous.sessions || state.chatConnection !== previous.chatConnection) {
-      for (const sessionId of Object.keys(state.queuedPrompts)) state.drainQueue(sessionId)
-    }
     if (state.connection === "online" && previous.connection !== "online") {
       state.resume()
       state.followStatus()

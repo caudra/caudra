@@ -23,6 +23,7 @@ export interface MessageItem {
   key: string
   role: Role
   text: string
+  local?: "pending" | "echoed"
   durationMs?: number
 }
 
@@ -162,7 +163,7 @@ export type ChatEvent =
   | { type: "structured"; notification: StructuredNotification }
   | { type: "background-task"; report: TaskReport }
   | { type: "update"; update: SessionUpdate; meta?: unknown }
-  | { type: "prompt-sent"; promptId: string; text: string; steer: boolean }
+  | { type: "prompt-sent"; promptId: string; messageId?: string; text: string; steer: boolean }
   | { type: "turn-started"; promptId: string | null }
   | {
       type: "turn-ended"

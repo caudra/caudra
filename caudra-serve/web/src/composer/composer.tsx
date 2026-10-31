@@ -1,9 +1,10 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { ArrowUpIcon, PaperclipIcon, SquareIcon } from "lucide-react"
+import { ArrowUpIcon, FileTextIcon, PaperclipIcon, SquareIcon } from "lucide-react"
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
 import { toast } from "sonner"
 
 import type { ChatSession } from "@/chat/types"
+import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { Attachments } from "@/composer/attachments"
 import {
   ATTACHMENTS_TOO_LARGE,
@@ -13,11 +14,12 @@ import {
   MAX_ATTACHMENT_BYTES,
   MAX_TEXT_BYTES,
   draftRefusal,
+  fileMention,
   hasPrompt,
-  imageAttachment,
+  readAttachment,
   largePaste,
   textAttachment,
-  type Attachment,
+  type Attachment
 } from "@/composer/draft"
 import { Pickers } from "@/composer/pickers"
 import { PromptQueue } from "@/composer/queue"
@@ -26,7 +28,7 @@ import {
   complete,
   sessionSuggestions,
   triggerAt,
-  type Suggestion,
+  type Suggestion
 } from "@/composer/suggestions"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -56,10 +58,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const storageError = useApp((state) => state.draftStorageError)
   const delivery = useApp((state) => state.delivery)
   const setDelivery = useApp((state) => state.setDelivery)
+  const pdf = useApp((state) => state.serverFeatures.includes(PDF_FEATURE))
   const stop = useApp((state) => state.stop)
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const upload = useRef<HTMLInputElement>(null)
+  const uploadPdf = useRef<HTMLInputElement>(null)
   const listId = useId()
   const [cursor, setCursor] = useState(draft.text.length)
   const [dismissed, setDismissed] = useState(true)
@@ -104,12 +108,14 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   useEffect(() => {
     setPaths([])
     setFilesError(null)
-    if (fileQuery === null || !worktree) return
+    if (fileQuery === null || !worktree || !session.cwd) return
+    const prefix = session.cwd === worktree.root ? "" : `${session.cwd.slice(worktree.root.length + 1)}/`
     const abort = new AbortController()
     const timer = setTimeout(() => {
       void findFiles(worktree.id, fileQuery, abort.signal)
         .then((found) => {
-          if (!abort.signal.aborted) setPaths(found)
+          if (!abort.signal.aborted)
+            setPaths(found.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length)))
         })
         .catch(() => {
           if (!abort.signal.aborted)
@@ -120,7 +126,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       clearTimeout(timer)
       abort.abort()
     }
-  }, [fileQuery, worktree?.id, findFiles])
+  }, [fileQuery, worktree?.id, session.cwd, findFiles])
 
   function attach(attachments: Attachment[]) {
     const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
@@ -130,7 +136,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     else setDraft(session.id, next)
   }
 
-  async function readImages(files: File[]) {
+  async function readFiles(files: File[]) {
     const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
     if (
       current.attachments.length + files.length > MAX_ATTACHMENTS ||
@@ -144,9 +150,9 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       const attachments: Attachment[] = []
       for (const file of files) {
         try {
-          attachments.push(await imageAttachment(file))
+          attachments.push(await readAttachment(file, pdf))
         } catch (error) {
-          toast.error(error instanceof Error ? error.message : "Could not read the image.")
+          toast.error(error instanceof Error ? error.message : "Could not read the file.")
         }
       }
       if (attachments.length) attach(attachments)
@@ -165,7 +171,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       const files = [...((event as DragEvent).dataTransfer?.files ?? [])]
       if (!files.length) return
       event.preventDefault()
-      void readImages(files)
+      void readFiles(files)
     }
     chat.addEventListener("dragover", over)
     chat.addEventListener("drop", drop)
@@ -173,7 +179,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       chat.removeEventListener("dragover", over)
       chat.removeEventListener("drop", drop)
     }
-  }, [session.id, locked])
+  }, [session.id, locked, pdf])
 
   const suggestions: Suggestion[] = !trigger
     ? []
@@ -184,9 +190,9 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             id: path,
             label: path,
             detail: "File",
-            insert: `@${path.includes(" ") ? JSON.stringify(path) : path}`,
+            insert: `@${path.includes(" ") ? JSON.stringify(path) : path}`
           })),
-          ...sessionSuggestions(listed, trigger.query, session.id),
+          ...sessionSuggestions(listed, trigger.query, session.id)
         ]
   const activeIndex = Math.min(selected, Math.max(0, suggestions.length - 1))
 
@@ -204,6 +210,28 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   function choose(suggestion: Suggestion) {
     if (!trigger) return
+    if (suggestion.detail === "File" && session.cwd) {
+      const attachment = fileMention(session.cwd, suggestion.id)
+      if (!attachment) {
+        toast.error("Choose a file inside this session's worktree.")
+        return
+      }
+      const text = draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end)
+      const next = { text, attachments: [...draft.attachments, attachment] }
+      const refusal = draftRefusal(next)
+      if (refusal) {
+        toast.error(refusal)
+        return
+      }
+      setDraft(session.id, next)
+      setCursor(trigger.start)
+      setDismissed(true)
+      requestAnimationFrame(() => {
+        input.current?.focus()
+        input.current?.setSelectionRange(trigger.start, trigger.start)
+      })
+      return
+    }
     const next = complete(draft.text, trigger, suggestion.insert)
     updateText(next.text, next.cursor)
     setDismissed(true)
@@ -227,7 +255,11 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       setCursor(0)
       input.current?.focus()
     } else if (hasPrompt(draft))
-      toast.error("The message could not be sent. Check the connection or remove a queued prompt.")
+      toast.error(
+        running && draft.text.trim().startsWith("/compact")
+          ? "/compact cannot be queued. Choose Steer or wait for the turn to finish."
+          : "The message could not be sent. Check the connection and try again."
+      )
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -334,7 +366,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             const files = [...event.clipboardData.files]
             if (files.length) {
               event.preventDefault()
-              void readImages(files)
+              void readFiles(files)
               return
             }
             const text = event.clipboardData.getData("text/plain")
@@ -364,7 +396,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             className="hidden"
             aria-label="Attach images"
             onChange={(event) => {
-              void readImages([...(event.target.files ?? [])])
+              void readFiles([...(event.target.files ?? [])])
               event.target.value = ""
             }}
           />
@@ -378,6 +410,30 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           >
             <PaperclipIcon />
           </Button>
+          <input
+            ref={uploadPdf}
+            type="file"
+            accept="application/pdf"
+            multiple
+            hidden
+            disabled={!pdf}
+            onChange={(event) => {
+              void readFiles([...(event.target.files ?? [])])
+              event.target.value = ""
+            }}
+          />
+          <span title={pdf ? "Attach PDF" : NEWER_SERVER}>
+            <Button
+              type="button"
+              variant="ghost"
+              className="size-11 shrink-0"
+              aria-label={pdf ? "Attach PDF" : `Attach PDF · ${NEWER_SERVER}`}
+              disabled={locked !== null || !pdf}
+              onClick={() => uploadPdf.current?.click()}
+            >
+              <FileTextIcon />
+            </Button>
+          </span>
           <Pickers options={session.configOptions} omitted={session.configOmitted} ready={ready} />
           {running && locked === null && (
             <>
@@ -416,7 +472,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
         </div>
         {reading > 0 && (
           <p className="pt-1 text-xs text-muted-foreground" role="status">
-            Reading images…
+            Reading files…
           </p>
         )}
         {storageError && (

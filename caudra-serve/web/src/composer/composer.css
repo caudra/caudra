@@ -30,6 +30,13 @@
   touch-action: manipulation;
 }
 
+@container (min-width: 720px) {
+  .queue-row-main {
+    display: flex;
+    align-items: center;
+  }
+}
+
 .composer-popup {
   position: absolute;
   z-index: 40;

@@ -20,6 +20,10 @@ export const STEER_PROMPT = "Use this steering instruction in the active turn."
 export const STEER_REPLY = "The steering instruction reached the active turn."
 export const QUEUE_PROMPT = "Run the edited composer follow-up."
 export const QUEUE_REPLY = "The edited queue item ran in its own turn."
+export const QUEUE_SECOND_PROMPT = "Run the second server-queued prompt."
+export const QUEUE_SECOND_REPLY = "The second server-queued prompt reached the model."
+export const MENTION_PROMPT = "Read the selected composer file context."
+export const MENTION_REPLY = "The selected file context reached the model."
 export const TIMELINE_PROMPT = "Exercise the structured timeline cards."
 export const CHILD_PROMPT = "Reply with the timeline child result."
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
@@ -36,6 +40,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
+  { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
+  { prompt: MENTION_PROMPT, turns: [{ text: MENTION_REPLY }] },
   { prompt: TIMELINE_PROMPT, turns: [
     { thinking: "I will write a fixture, patch it, read it, search it, and check the result.", tool: { name: "file_write", arguments: { filePath: "timeline.ts", content: "export const answer = 41\n" } } },
     { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },

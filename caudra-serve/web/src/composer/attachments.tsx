@@ -1,4 +1,4 @@
-import { FileTextIcon, XIcon } from "lucide-react"
+import { FileTextIcon, LinkIcon, XIcon } from "lucide-react"
 import { useEffect, useRef } from "react"
 
 import type { Attachment } from "@/composer/draft"
@@ -42,7 +42,7 @@ function Thumbnail({ attachment }: { attachment: Extract<Attachment, { kind: "im
 
 export function Attachments({
   attachments,
-  remove,
+  remove
 }: {
   attachments: Attachment[]
   remove: (id: string) => void
@@ -61,13 +61,17 @@ export function Attachments({
         >
           {attachment.kind === "image" ? (
             <Thumbnail attachment={attachment} />
+          ) : attachment.kind === "resource" && attachment.block.type === "resource_link" ? (
+            <LinkIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
           ) : (
             <FileTextIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
           )}
           <span className="min-w-0">
             <span className="block max-w-36 truncate text-xs">{attachment.name}</span>
             <span className="text-xs text-muted-foreground">
-              {Math.max(1, Math.round(attachment.size / 1024))} KiB
+              {attachment.kind === "resource" && attachment.block.type === "resource_link"
+                ? "File mention"
+                : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
             </span>
           </span>
           <Button

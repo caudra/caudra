@@ -1,7 +1,10 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
+import { NEWER_SERVER } from "@/acp/composer"
 
 export const LARGE_PASTE_BYTES = 32 * 1024
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024
+export const MAX_PDF_BYTES = 5 * 1024 * 1024
+export const PDF_TOO_LARGE = "PDFs must be 5 MiB or smaller."
 export const MAX_ATTACHMENT_BYTES = MAX_IMAGE_BYTES
 export const MAX_ATTACHMENTS = 8
 export const MAX_TEXT_BYTES = 512 * 1024
@@ -17,6 +20,7 @@ export const PROMPT_TOO_LARGE = "This message is too large to send. Remove an at
 export type Attachment = { id: string; name: string; size: number } & (
   | { kind: "image"; mimeType: string; data: string }
   | { kind: "text"; text: string }
+  | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
 )
 export interface Draft {
   text: string
@@ -41,7 +45,15 @@ export function imageRefusal(file: Pick<File, "size" | "type">): string | null {
 export function draftRefusal(draft: Draft): string | null {
   const textBytes =
     byteLength(draft.text) +
-    draft.attachments.reduce((size, item) => size + (item.kind === "text" ? item.size : 0), 0)
+    draft.attachments.reduce(
+      (size, item) =>
+        size +
+        (item.kind === "text" ||
+        (item.kind === "resource" && item.block.type === "resource" && "text" in item.block.resource)
+          ? item.size
+          : 0),
+      0
+    )
   if (textBytes > MAX_TEXT_BYTES) return TEXT_TOO_LARGE
   if (
     draft.attachments.length > MAX_ATTACHMENTS ||
@@ -59,26 +71,30 @@ export function hasPrompt(draft: Draft): boolean {
 export function promptBlocks(draft: Draft): ContentBlock[] {
   return [
     ...(draft.text.trim() ? [{ type: "text" as const, text: draft.text }] : []),
-    ...draft.attachments.map(
-      (attachment): ContentBlock =>
-        attachment.kind === "image"
+    ...draft.attachments.map((attachment): ContentBlock =>
+      attachment.kind === "resource"
+        ? attachment.block
+        : attachment.kind === "image"
           ? { type: "image", mimeType: attachment.mimeType, data: attachment.data }
           : {
               type: "resource",
               resource: {
                 uri: `attachment:${attachment.id}/${encodeURIComponent(attachment.name)}`,
                 mimeType: "text/plain",
-                text: attachment.text,
-              },
+                text: attachment.text
+              }
             }
-    ),
+    )
   ]
 }
 
 export function promptLabel(draft: Draft): string {
   return [
     draft.text,
-    ...draft.attachments.map((item) => `[${item.kind === "image" ? "Image" : "Text"}: ${item.name}]`),
+    ...draft.attachments.map(
+      (item) =>
+        `[${item.kind === "image" ? "Image" : item.kind === "resource" ? "File" : "Text"}: ${item.name}]`
+    )
   ]
     .filter(Boolean)
     .join("\n")
@@ -87,19 +103,106 @@ export function promptLabel(draft: Draft): string {
 export async function imageAttachment(file: File): Promise<Attachment> {
   const refusal = imageRefusal(file)
   if (refusal) throw new Error(refusal)
-  const data = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result).split(",")[1])
-    reader.onerror = () => reject(new Error(`Could not read ${file.name}. Try attaching it again.`))
-    reader.readAsDataURL(file)
-  })
+  const data = await fileBase64(file)
   return {
     id: crypto.randomUUID(),
     kind: "image",
     name: file.name || "Pasted image",
     size: file.size,
     mimeType: file.type,
-    data,
+    data
+  }
+}
+
+function fileBase64(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result).split(",")[1])
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}. Try attaching it again.`))
+    reader.readAsDataURL(file)
+  })
+}
+
+export async function readAttachment(file: File, pdf: boolean): Promise<Attachment> {
+  if (file.type !== "application/pdf") return imageAttachment(file)
+  if (!pdf) throw new Error(NEWER_SERVER)
+  if (file.size > MAX_PDF_BYTES) throw new Error(PDF_TOO_LARGE)
+  const id = crypto.randomUUID()
+  return {
+    id,
+    kind: "resource",
+    name: file.name,
+    size: file.size,
+    block: {
+      type: "resource",
+      resource: {
+        uri: `attachment:${id}/${encodeURIComponent(file.name)}`,
+        mimeType: "application/pdf",
+        blob: await fileBase64(file)
+      }
+    }
+  }
+}
+
+export function fileMention(cwd: string, path: string): Attachment | null {
+  if (
+    !cwd.startsWith("/") ||
+    path.startsWith("/") ||
+    path.includes("\\") ||
+    path.split("/").some((part) => part === ".." || part === "." || part === "") ||
+    path.includes("\0")
+  )
+    return null
+  const uri = `file://${cwd.replace(/\/$/, "").split("/").map(encodeURIComponent).join("/")}/${path.split("/").map(encodeURIComponent).join("/")}`
+  return {
+    id: crypto.randomUUID(),
+    kind: "resource",
+    name: path,
+    size: 0,
+    block: { type: "resource_link", name: path, uri }
+  }
+}
+
+export function draftFromBlocks(blocks: ContentBlock[]): Draft {
+  const text: string[] = []
+  const attachments: Attachment[] = []
+  for (const block of blocks) {
+    const id = crypto.randomUUID()
+    if (block.type === "text") text.push(block.text)
+    else if (block.type === "image")
+      attachments.push({
+        id,
+        kind: "image",
+        name: "Image",
+        data: block.data,
+        mimeType: block.mimeType,
+        size: Math.floor((block.data.length * 3) / 4)
+      })
+    else {
+      const name =
+        block.type === "resource_link"
+          ? block.name
+          : block.type === "resource"
+            ? resourceName(block.resource.uri)
+            : "Audio"
+      const size =
+        block.type === "resource"
+          ? "text" in block.resource
+            ? byteLength(block.resource.text)
+            : Math.floor((block.resource.blob.length * 3) / 4)
+          : 0
+      attachments.push({ id, kind: "resource", name, size, block })
+    }
+  }
+  return { text: text.join("\n"), attachments }
+}
+
+function resourceName(uri: string): string {
+  const name = uri.split("/").at(-1) || "Document"
+  try {
+    return decodeURIComponent(name)
+  } catch {
+    return name
   }
 }
 

@@ -127,6 +127,43 @@ test("a steer joins the running turn without replacing it", () => {
   expect(session.items).toHaveLength(1)
 })
 
+test("a sender echo replaces the optimistic prompt and appends its remaining blocks", () => {
+  const messageId = "local-message"
+  const first = "Hello"
+  const rest = " again"
+  const optimistic = reduce(emptySession(SESSION, DIR), [
+    { type: "turn-started", promptId: PROMPT },
+    { type: "prompt-sent", promptId: OTHER_PROMPT, messageId, text: first + rest, steer: true },
+  ])
+  const echoed = reduce(optimistic, [{
+    type: "update",
+    update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: first } },
+  }])
+  const complete = reduce(echoed, [{
+    type: "update",
+    update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: rest } },
+  }])
+
+  expect(texts(optimistic)).toEqual([["user", first + rest]])
+  expect(texts(echoed)).toEqual([["user", first]])
+  expect(texts(complete)).toEqual([["user", first + rest]])
+  expect(complete.items[0]?.key).toBe(`user:${messageId}`)
+  expect(complete.turn).toEqual({ promptId: PROMPT })
+})
+
+test("a consumed queue prompt with an unknown message id inserts one message", () => {
+  const messageId = "queued-message"
+  const first = "Queued"
+  const rest = " prompt"
+  const session = reduce(emptySession(SESSION, DIR), [
+    { type: "update", update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: first } } },
+    { type: "update", update: { sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: rest } } },
+  ])
+
+  expect(texts(session)).toEqual([["user", first + rest]])
+  expect(session.items[0]?.key).toBe(`user:${messageId}`)
+})
+
 function thought(messageId: string, text: string): ChatEvent {
   return { type: "update", update: { sessionUpdate: "agent_thought_chunk", messageId, content: { type: "text", text } } }
 }

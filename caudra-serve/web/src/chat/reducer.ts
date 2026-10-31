@@ -153,7 +153,9 @@ function appendText(session: ChatSession, role: Role, messageId: string | null, 
     return
   }
   const message = session.items[position] as MessageItem
-  session.items[position] = { ...message, text: message.text + text }
+  session.items[position] = message.local === "pending"
+    ? { ...message, local: "echoed", text }
+    : { ...message, text: message.text + text }
 }
 
 function defined<T extends object>(fields: T): Partial<T> {
@@ -374,8 +376,9 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
     case "prompt-sent":
       push(session, {
         type: "message",
-        key: `prompt:${event.promptId}`,
+        key: event.messageId ? `user:${event.messageId}` : `prompt:${event.promptId}`,
         role: "user",
+        local: "pending",
         text: event.text,
       })
       if (!event.steer) {
