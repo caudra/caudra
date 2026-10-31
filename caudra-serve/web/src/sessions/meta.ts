@@ -156,9 +156,10 @@ export const queueRemoveSchema = z.strictObject({ sessionId: z.string(), promptI
 export const renameSchema = z.strictObject({ sessionId: z.string(), title: z.string() })
 export const renameResultSchema = z.strictObject({ title: z.string() })
 
-/** A prompt as its echo and a `session/load` replay show it. Its PDFs ride in
- * one empty text chunk, sent to structured clients alone, whose
- * `_meta.caudra.documents` lists them; the bytes stay in the media store. */
+/** A prompt as a `session/load` replay shows it: its text and images, then its
+ * PDFs in one empty text chunk, sent to structured clients alone, whose
+ * `_meta.caudra.documents` lists them; the bytes stay in the media store. A
+ * live turn sends the same chunk once the PDFs are stored, after the echo. */
 export const promptEchoSchema = z.array(z.strictObject({
   sessionUpdate: z.literal("user_message_chunk"), content: contentBlockSchema, messageId: z.string(),
   _meta: z.strictObject({
