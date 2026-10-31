@@ -40,7 +40,7 @@ Cheapest first, and scope to the crate you touched while iterating:
 
 Read `Makefile` for more. It requires GNU Make, Bash, and Python 3. On Windows, use Git Bash and install GNU Make separately. Python defaults to `python3`, overridable with `make PYTHON=python <target>`. Pass Cargo flags through `ARGS='...'`, such as `make build ARGS='--release'`. `run` passes arguments to Cargo, so use `make run ARGS='-- auth login'` for Caudra arguments.
 
-Cargo-compiling targets depend on `code-worker` automatically. `make code-worker` is an optional warmup, not a required bootstrap. Keep build logic in Cargo and Python.
+Cargo-compiling targets depend on `js-guest` automatically: it builds the QuickJS guest wasm and fetches the pinned `typescript.js`, both cached by fingerprint under `target/js-guest/`, and Make exports `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name them. Before plain Cargo, run `make js-guest` once and export both as `$PWD/target/js-guest/js-guest.wasm` and `$PWD/target/js-guest/typescript.js.gz`. Keep build logic in Cargo and Python.
 
 Dev and test builds share one profile, so never add settings under `[profile.test]`: any difference compiles every crate twice. Workspace crates build incrementally with line tables in split debuginfo; dependencies are optimized and cached by `sccache`. Compiling Make targets trim incremental caches to `INCREMENTAL_CACHE_SIZE` (default 10G per target dir; `make incremental-sweep`). For a debugger, set `CARGO_PROFILE_DEV_DEBUG=2`; to debug into a dep, set `[profile.dev.package.<name>] debug = true`.
 
@@ -76,15 +76,14 @@ Rust workspace, key crates in root dir:
 
 First-party Workcell tools are native Rust: file_read, file_glob, file_grep, file_write, file_edit, file_apply_patch, file_index, websearch, webfetch, shell, execution_environment, and the source-code pair source_code_context and source_code_refs.
 Workcell's own isolated `code` tool stays in its standalone server and remote catalog, which Caudra checks
-but never registers in place of its own `code`. Python runs in Caudra's native `code` tool (`caudra-agent/src/tools/native/code.rs`,
-its description the source of truth) on Workcell's hosted pool only, always locally. Its gateway and
+but never registers in place of its own `code`. JavaScript runs in Caudra's native `code` tool (`caudra-agent/src/tools/native/code.rs`,
+its description the source of truth) on Workcell's `js-runtime` (`caudra-agent/src/code/js/`), always locally. Its gateway and
 `HostModule` framework live in `caudra-agent/src/code/`: a module turns a call into a plan, and only the
 gateway authorizes and runs it. MCP (`caudra-agent/src/mcp/code/`) and `history` are the modules. The
 `history` module searches the FTS5 index in `caudra-storage/src/history_search/` through the rerank
 funnel in `caudra-agent/src/history/`, which a UI history search can reuse.
 Caudra owns authorization, registration, and presentation. Workcell owns protocol-neutral contracts,
-validation, bounds, atomicity, network policy, subprocess cleanup, and the bundled Monty worker
-lifecycle. Its crates live under `workcell/` in this workspace. Keep Workcell logic there rather than
+validation, bounds, atomicity, network policy, subprocess cleanup, and the JavaScript runtime. Its crates live under `workcell/` in this workspace. Keep Workcell logic there rather than
 duplicating it in `caudra-workcell`.
 
 The source-code group is read-only and constructed separately from the writable file group, so its
@@ -109,18 +108,22 @@ rather than a `WorkcellHost`, so every session kind sends from this machine. It 
 call from `[automations] allow_private_network`. Policy checks, secrets, and redaction stay in
 `caudra-agent/src/automation/http.rs`; the client only sends.
 
-`caudra-workcell` supplies Caudra's cache root and uses Workcell's bundled-only worker source for normal
-production startup. `WORKCELL_BUNDLED_MONTY_WORKER` is a build input populated by Make targets using `code-worker`,
-Nix, and release jobs. `WORKCELL_MCP_CODE_WORKER` is an authoritative process-only runtime override;
-never persist it or silently fall back when it is invalid. Workcell's `CodeToolGroup` retains the
-extracted worker lease for the complete pool lifetime.
+`workcell/crates/js-guest` is QuickJS-NG on rquickjs, built for `wasm32-unknown-unknown` by
+`scripts/build-js-guest.py` from its own `Cargo.lock`, outside the workspace. Building it needs that
+rustup target and a clang with the WebAssembly backend. It holds all of Caudra's unsafe code, in
+`src/abi.rs`, guarded by its own `[lints]` and the wasm32 Clippy run in `make lint`.
+`workcell-js-runtime` embeds the guest and the gzipped `typescript.js`, compiles the guest once per
+process, and keeps it in memory, never on disk. The TypeScript checker keeps its prepared tsc
+snapshots in memory too. Never commit either artifact: Nix builds them as `packages.js-guest` and
+`packages.typescript-js`, and CI through `.github/actions/js-guest`.
 
 Development and release builds use the same local Workcell workspace members and root `Cargo.lock`.
 Edit `workcell/` directly. There are no sibling checkout overrides or separate Workcell revision bumps.
 
-For worker or release changes, run the production bundled-worker execution test with a real pinned
-worker, not only a catalog check. Release smoke tests must fail when `code` is reserved but
-unavailable. Keep Monty's worker and `monty-pool` versions in lockstep.
+For runtime or release changes, run the production execution test (`caudra-workcell/tests/js_runtime.rs`)
+with the built guest, not only a catalog check. Release smoke tests must fail when `code` is reserved
+but unavailable: release jobs run `js-runtime-smoke`, which exits non-zero unless a snippet runs
+through the `code` tool.
 
 Caudra's own tools are native Rust in `caudra-agent/src/tools/native`, registered from
 `CAUDRA_NATIVE_TOOL_NAMES`: session work, orchestration, and interactive surfaces such as task,

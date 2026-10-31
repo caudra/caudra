@@ -38,7 +38,7 @@ flowchart LR
         Files --> Root[Configured root]
         Shell --> OS[Processes and host-visible resources]
         Web --> Network[Policy-checked outbound network]
-        Code --> Worker[Separate monty worker process]
+        Code --> Guest[QuickJS in a WebAssembly sandbox]
     end
 ```
 
@@ -70,7 +70,7 @@ sequenceDiagram
 | Source-code graph | `source_code_context`, `source_code_refs` | Task retrieval, callers with their call sites, and change reach over the same confined tree. Reference counts are floors. |
 | Web | `websearch`, `webfetch` | Search defaults to credential-free Exa; fetch applies SSRF and response bounds. |
 | Shell | `shell` | Applies immutable command policy, then executes with ordered progress and a cleaned environment. |
-| Python execution | `code` | Runs a Python snippet in a separate worker process with no filesystem, network, or environment access. |
+| JavaScript execution | `code` | Runs a JavaScript or TypeScript snippet in a WebAssembly sandbox with no filesystem, network, or environment access. |
 | Server | `execution_environment` | Returns fresh sanitized platform, privilege, package-manager, and command observations. |
 
 All groups except transfer are enabled by default. Use repeatable
@@ -87,20 +87,20 @@ Shell execution is denied by default. Configure `--shell-policy` for explicit al
 `--yolo` inside an appropriate isolation boundary to permit unmatched commands. Explicit policy denies
 still win under `--yolo`.
 
-The `code` tool is unrelated to the shell policy. It evaluates a snippet in a `monty` worker process
-that has no filesystem, no network, no subprocesses, and an empty environment, so it needs no root
-and no policy. It is for computation, not for reaching the host. It requires the `monty` worker
-binary, which is installed from a pinned release rather than built with the workspace. Workcell
-release/install builds embed it, the container ships it beside the server, and source builds produce
-it with `make -C workcell code-worker`. An explicit `--code-worker` is authoritative; otherwise discovery checks
-beside the server, then the embedded worker, then `PATH`. When no worker is available, startup fails
-rather than exposing a tool that cannot run.
+The `code` tool is unrelated to the shell policy. It runs a snippet in QuickJS compiled to
+WebAssembly, inside the server process, with no filesystem, no network, no subprocesses, and no
+environment, so it needs no root and no policy. It is for computation, not for reaching the host.
+The QuickJS guest and the TypeScript checker are embedded at build time, so there is nothing to
+install beside the server. Startup fails rather than exposing a tool that cannot run when either
+fails to load.
 
 ## Requirements
 
 - Rust 1.99 for source builds
-- Python 3.11 or later for the worker build helper that `make -C workcell code-worker` and `make -C workcell test` run
-- The `code` tool group needs the pinned `monty` worker binary: `make -C workcell code-worker`
+- Python 3.11 or later for `scripts/build-js-guest.py`, which `make -C workcell js-guest` and every
+  compiling target run
+- The `wasm32-unknown-unknown` Rust target and clang with the WebAssembly backend plus `llvm-ar`, to
+  build the QuickJS guest (`apt install clang llvm`, `brew install llvm`, or `nix develop`)
 - Linux is the primary production target
 - Bash is required for the shell tool in the production container
 
@@ -306,9 +306,9 @@ Build the image:
 docker build -f workcell/Dockerfile -t workcell-mcp:local .
 ```
 
-The image ships stripped executables. The `diagnostics` stage exports the unstripped server and
-worker from the builder and worker stages the image copies, so with the image's build cache warm
-their symbols match the shipped binaries:
+The image ships a stripped executable. The `diagnostics` stage exports the unstripped server from the
+builder stage the image copies, so with the image's build cache warm its symbols match the shipped
+binary:
 
 ```bash
 docker build -f workcell/Dockerfile --target diagnostics --output target/diagnostics .
@@ -638,8 +638,8 @@ content. A symlink is stored as the link itself, its raw target as the blob. The
 per-directory `.gitignore` files, and a directory that holds its own repository is a different
 worktree that is never entered. Nested repositories, mounts, and special files a walk meets are left
 out of the record. Protected paths (Git metadata, `.ssh`, `.workcell`, `.env*`, `.npmrc`, `.pypirc`,
-`.netrc`, and private-key names) and root-relative exclusions, such as an in-workspace code-worker
-cache that may not exist yet, are left out silently. The walk also stops at 250,000 directory entries,
+`.netrc`, and private-key names) and root-relative exclusions, such as an in-workspace cache that may
+not exist yet, are left out silently. The walk also stops at 250,000 directory entries,
 64 MiB of retained path bytes, or a depth of 128. Every limit and quota refusal carries `data.limit`,
 naming the limit, and `data.maximum` where it has one, so a client can say which setting to change.
 
@@ -1079,8 +1079,7 @@ than security or authorization guarantees. Disable both surfaces with
 ## Embedding
 
 Workcell's tool groups are usable directly from another Rust program with no MCP transport or MCP
-dependency. MCP is one projection of the tool contracts, not their definition. The code group still
-launches its isolated Monty worker subprocess.
+dependency. MCP is one projection of the tool contracts, not their definition.
 
 The `workcell` facade is the single entry point. Each tool group is a feature, so a host compiles
 only what it uses:
@@ -1096,8 +1095,7 @@ workcell = { git = "https://github.com/caudra/caudra", branch = "main", default-
 | `files-index` | `files` plus `file_index`, its typed output, and the feature-gated parser bundle |
 | `web` | `WebToolGroup`, `PreparedWebsearch`, `PreparedWebfetch`, extraction and provider lowering, and `net`, the bounded HTTP client those tools share |
 | `shell` | `ShellToolGroup`, `PreparedShell`, `ShellPreparationError`, scope analysis, progress streaming, and `output_filter` |
-| `code` | `CodeToolGroup`, isolated interpreter execution (the `code` tool) |
-| `code-bundled` | `code` plus verified extraction of a build-time embedded Monty worker |
+| `code` | `CodeToolGroup`, JavaScript execution in an embedded WebAssembly sandbox (the `code` tool) |
 | `source-code-graph` | `SourceCodeGraphToolGroup` and the two `source_code_*` tools over a confined source tree |
 | `source-code-graph-git` | `source-code-graph` plus repository recency and churn signals through `gix` |
 | `environment` | `ExecutionEnvironment` inspection |
@@ -1166,14 +1164,10 @@ resolution while leaving permission policy fail-closed.
 
 Run `make -C workcell check-native` to verify every facade feature builds with no MCP adapter linked.
 
-`CodeConfiguration` selects an explicit external worker, a bundled-only worker with a host-provided
-cache root, or discovery. Discovery checks beside the host executable, then the configured bundle,
-then `PATH`. Explicit paths are authoritative and never fall back. Set
-`WORKCELL_BUNDLED_MONTY_WORKER` while compiling `code-bundled` to embed a target-matching worker;
-`make -C workcell release`, `make -C workcell release-fast`, and `make -C workcell install` do this automatically. The standalone
-cache defaults to the platform cache directory and can be overridden with `--code-worker-cache` or
-`WORKCELL_MCP_CODE_WORKER_CACHE`. Configure one explicitly when the platform cache directory cannot be
-determined, and keep it owned by the Workcell process identity rather than sharing it across users.
+`CodeConfiguration` turns TypeScript checking on or off. Building `workcell-js-runtime`, and so the
+`code` feature, needs `WORKCELL_JS_GUEST_WASM` and `WORKCELL_TYPESCRIPT_JS_GZ` to name the guest and
+the compiler that `make -C workcell js-guest` writes to `target/js-guest/`. Every compiling Make
+target builds them and exports both; export the same paths before running Cargo directly.
 
 ## Development
 
@@ -1191,10 +1185,8 @@ Set `CARGO_PROFILE_RELEASE_STRIP=none` to keep them. `make -C workcell release-f
 `target/release-fast/workcell-mcp` at the same optimization level without LTO and with parallel,
 incremental codegen. It is for local iteration rather than distribution: the binary is larger and
 less optimized across crates, and the incremental cache under `target/release-fast` costs extra disk
-space. `make -C workcell code-worker` publishes a
-stripped `target/code-worker/bin/monty`, keeps the unstripped build at
-`target/code-worker/symbols/bin/monty`, and rebuilds both when the helper, toolchain, target, or
-`RUSTFLAGS` change.
+space. `make -C workcell js-guest` rebuilds the guest only when its sources, the
+toolchain, or clang change.
 
 The conformance fixtures under `workcell/fixtures/mcp-conformance` are committed compatibility contracts for
 tool schemas and bounded behavior. Update fixtures deliberately when a public tool contract changes.
@@ -1207,10 +1199,11 @@ Paths below are relative to `workcell/`. Build outputs live in the repository-ro
 src/                   Workcell host, transports, CLI, and process policy
 crates/workcell/       Protocol-neutral embedding facade for native hosts
 crates/tool-contract/  Protocol-neutral tool contracts shared by every group
-crates/monty-worker/   Target validation, embedded worker bytes, extraction, and leases
+crates/js-guest/       QuickJS guest compiled to wasm32-unknown-unknown, with its own lockfile
+crates/js-runtime/     Wasmtime host for the guest: limits, replay, and the TypeScript checker
 crates/mcp-files/      Filesystem tools
 crates/mcp-shell/      Shell tool and progress streaming
-crates/mcp-code/       Code execution tool and worker-process supervision
+crates/mcp-code/       Code execution tool on js-runtime
 crates/mcp-web/        Search, fetch, extraction, and PDF handling
 crates/environment/    Execution environment inspection
 crates/net/            Outbound URL, DNS, redirect, retry, and body policy
@@ -1230,7 +1223,7 @@ closed-world. Web search and fetch are read-only but open-world because they con
 Environment inspection is non-destructive but not read-only, idempotent, or closed-world because its
 sudo probe may update authentication state or invoke external policy plugins. Filesystem mutations and
 shell execution are marked potentially destructive. Code execution is read-only and closed-world
-because the worker cannot reach the filesystem, the network, or the host environment. These
+because the interpreter cannot reach the filesystem, the network, or the host environment. These
 annotations do not replace client consent, Workcell admission checks, or deployment isolation.
 
 ### Filesystem tools
@@ -1644,47 +1637,32 @@ At most four shell calls execute concurrently within one process. Queued calls r
 
 ### `code`
 
-`code` evaluates one Python snippet in a separate `monty` worker process and returns the
-value of its final expression along with anything it printed.
+`code` runs one JavaScript or TypeScript snippet and returns the value it returns along with
+anything it printed.
 
 - `code` is required and limited to 65,536 UTF-8 bytes. `timeoutSec` is optional, measured in
   seconds from 1 to 30, and defaults to 5. Zero, larger values, and unknown fields are rejected.
-- Each call is independent. No variables, definitions, imports, or printed output carry over, and
-  there is no session to resume.
-- The worker has no filesystem access, no network access, no subprocesses, and an empty environment.
-  `open`, `os.getenv`, and `os.environ` do not reach the host; attempts raise `PermissionError` or
-  observe an empty environment. The result explains which tool to use instead.
-- Host clocks, entropy, and sleep are refused rather than using Monty's system defaults.
-  Seed `random` explicitly and supply dates as data; process-time reads return zero and the virtual
-  timezone is UTC. `eval` and `exec` run inside the same interpreter with the same limits and refusals.
-- Only Monty's built-in module subset is importable. There are no third-party packages and no
-  `pip install`. Importing anything else raises `ModuleNotFoundError` and the result lists what is
-  available.
-- Snippets are type-checked before execution by default, so a type error is reported without running
-  any code. Use `--no-code-type-check` to execute unchecked. A few builtins — `map`, `filter`,
-  `getattr`, `setattr`, `hasattr`, and `format` — exist in the interpreter but are absent from its type stubs,
-  so they run only when type checking is off. The rejection says so rather than calling them
-  undefined.
-- Type annotations are never required to pass the check. Unannotated code is inferred permissively;
-  an annotation only adds a constraint the checker then enforces, so the fix for a rejected
-  annotation is to widen or drop it. A clean check is also not a guarantee of execution: `abc`,
-  `types`, `typing_extensions`, `_collections_abc`, and `_typeshed` resolve during checking because
-  the stubs need them, then raise `ModuleNotFoundError` at import.
-- The interpreter is Monty, not CPython. It implements a large but incomplete subset: notably no
-  `match` statements, generator functions, or class inheritance, and operators do not dispatch
-  to user-defined dunders. Monty supports complex numbers, `str.format()`, percent formatting, subscript and
-  attribute unpacking targets, and generic aliases such as `list[int]` as values. The tool description
-  enumerates the divergences that most often cost a caller a wasted turn, and it is generated from
-  the same lists the runtime diagnostics quote, so the two cannot disagree.
-- The structured result reports the outcome, the final value as JSON with a `repr` fallback for values
-  JSON cannot express, bounded stdout and stderr, and, when execution fails, the exception type,
-  message, and traceback plus targeted guidance.
-- Shared wire values are costed before expanding into JSON or repr. An oversized expansion returns
-  null and an explicit rendering-budget notice rather than exhausting the server's memory.
-- Exhausting the timeout or the 256 MiB memory ceiling ends the call and returns a `limited` outcome.
-  The timeout covers the entire feed as well as each turn between suspensions. A worker that aborts
-  is replaced; it cannot take the server down with it.
-- At most two code calls execute concurrently within one process. Queued calls remain cancellable.
+- The snippet is the body of an async function: `return` gives the result and `await` works at the
+  top level. `console.log`, `console.info`, and `console.debug` write to stdout; `console.warn` and
+  `console.error` write to stderr.
+- Each call runs in a fresh QuickJS instance. No variables, definitions, or printed output carry
+  over, and there is no session to resume.
+- The interpreter has no filesystem, network, subprocess, or environment access. The language is
+  ES2022 with the standard built-ins; there is no Intl, DOM, Node.js or Deno API, `require`,
+  `import`, or `fetch`.
+- `Date.now()` returns the time the call started and does not advance during the run. The timezone is
+  UTC, and `Math.random` is seeded from the start time.
+- Snippets are type-checked as strict TypeScript before they run, so a type error is reported
+  without running any code. Type annotations are optional. Use `--no-code-type-check` or
+  `WORKCELL_MCP_CODE_TYPE_CHECK=false` to skip the checker; snippets must then be plain JavaScript and
+  only their syntax is checked.
+- The structured result reports the outcome, the returned value as JSON (null for `undefined`),
+  bounded stdout and stderr, and, when the snippet throws, the error's name and message.
+- Each run gets a compute budget of about a billion bytecode operations (100,000 QuickJS interrupt
+  polls) and 64 MiB of memory. Using up either, overflowing the native stack, or running past the
+  timeout ends the call with a `limited` outcome, and the instance is discarded. JavaScript recursion
+  deeper than the 256 KiB QuickJS stack throws a `RangeError` the snippet can catch.
+- At most four code calls execute concurrently within one process. Queued calls remain cancellable.
 
 ### `execution_environment`
 
@@ -1737,7 +1715,9 @@ the discovery descriptor and this tool.
 
 Apache-2.0. See [`LICENSE.md`](LICENSE.md).
 
-The code execution tool runs [Monty](https://github.com/pydantic/monty), a separate MIT-licensed
-project by Pydantic. Workcell either ships Monty beside the server or embeds its bytes and extracts
-the same separate executable at runtime; it is never linked into the Workcell process. See
-[`THIRD_PARTY_LICENSES/Monty.txt`](THIRD_PARTY_LICENSES/Monty.txt).
+The code execution tool runs [QuickJS-NG](https://github.com/quickjs-ng/quickjs) (MIT) through
+[rquickjs](https://github.com/DelSkayn/rquickjs) (MIT), compiled to WebAssembly and run by
+[Wasmtime](https://github.com/bytecodealliance/wasmtime) (Apache-2.0 WITH LLVM-exception), and checks
+snippets with [TypeScript](https://github.com/microsoft/TypeScript) (Apache-2.0). Release attribution
+bundles carry their license texts. TypeScript's are also in the repository-root
+`THIRD_PARTY_LICENSES/TypeScript.txt` and `THIRD_PARTY_LICENSES/TypeScriptThirdPartyNotices.txt`.

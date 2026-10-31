@@ -502,10 +502,12 @@ nix run github:caudra/caudra
 Prebuilt binaries for Linux and macOS on x86_64 and ARM64, and for Windows on x86_64, are on [GitHub Releases](https://github.com/caudra/caudra/releases). To build the main branch yourself:
 
 ```sh
-cargo install --locked --git https://github.com/caudra/caudra.git caudra
+git clone https://github.com/caudra/caudra.git
+cd caudra
+make install
 ```
 
-A plain `cargo install` build has no worker for the `code` tool, the isolated Python tool, because only release builds, Nix, and `make install` from a checkout embed it. The other tools work as usual.
+A plain `cargo install` cannot build Caudra on its own. The `code` tool embeds a QuickJS guest compiled to WebAssembly, and `make install` builds it first. That step needs clang and `llvm-ar`, listed in [CONTRIBUTING.md](CONTRIBUTING.md#without-nix).
 
 ### First steps
 
@@ -582,10 +584,10 @@ make check         # type-check the workspace
 make lint          # clippy, with warnings as errors
 make test          # the test suite
 make ci            # most application CI checks
-make install       # install from your checkout, Python worker included
+make install       # install from your checkout
 ```
 
-Cargo-compiling targets build the Python worker automatically. `make code-worker` is an optional warmup. Pass extra flags with `ARGS='...'`, such as `make build ARGS='--release'`. To sign in from a debug build, use `make run ARGS='-- auth login'`.
+Cargo-compiling targets build the QuickJS guest behind the `code` tool automatically. `make js-guest` builds it alone. Pass extra flags with `ARGS='...'`, such as `make build ARGS='--release'`. To sign in from a debug build, use `make run ARGS='-- auth login'`.
 
 Canonical docs live in `docs/content/`, with navigation in `docs/navigation.json` and generated config examples in `docs/examples/`. The pages are compiled into the binary for `/docs`. The website is maintained separately and consumes these same sources. Application development and docs generation do not require JavaScript tooling.
 
@@ -598,7 +600,7 @@ The projects whose ideas Caudra builds on are listed [above](#the-last-coding-ag
 - Most of Workcell's filter rules are copied from [RTK](https://www.rtk-ai.app/docs/) under the Apache License 2.0.
 - The built-in `deep-research` workflow is adapted from [Grok Build](https://x.ai/news/workflows) under the Apache License 2.0.
 
-The file, shell, web, source code, and Python tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell), released under the Apache License 2.0 and developed in this workspace under `workcell/`. The isolated Python tool runs on [Monty](https://github.com/pydantic/monty) by Pydantic.
+The file, shell, web, source code, and code tools come from [Workcell](https://github.com/caudra/caudra/tree/main/workcell), released under the Apache License 2.0 and developed in this workspace under `workcell/`. The `code` tool runs JavaScript on [QuickJS-NG](https://github.com/quickjs-ng/quickjs) through [rquickjs](https://github.com/DelSkayn/rquickjs), inside [Wasmtime](https://wasmtime.dev), and compiles TypeScript with Microsoft's [TypeScript](https://github.com/microsoft/TypeScript) compiler.
 
 ## License
 
