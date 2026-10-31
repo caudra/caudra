@@ -24,13 +24,11 @@ use async_lock::OnceCell;
 use caudra_storage::id::CaudraId;
 use caudra_storage::script_runs::ScriptSurface;
 use caudra_storage::sessions::{SessionDatabase, SessionError};
-use futures_lite::future;
 use serde_json::Value;
 use smol::Task;
 use workcell_js_runtime::{
     CallId, Category, Checker, Diagnostic, DurableError, DurableRun, HostCall, Image, Journal,
-    Limits, Phase, PhaseSink, Runtime, StartRecord, State, Step, Surface, Termination,
-    source_digest,
+    Limits, Phase, PhaseSink, Runtime, StartRecord, State, Surface, Termination, source_digest,
 };
 
 use self::host::{is_help, script_call, settlement, sync_host};
@@ -382,14 +380,15 @@ impl Prepared {
                 break State::Terminated(Termination::Cancelled);
             };
             status.set(RUNNING);
-            let (back, settled) = advance(durable, &cancel, move |durable| {
-                durable.settle(
-                    call,
-                    reply.as_deref().map_err(String::as_str),
-                    now_unix_micros(),
-                )
-            })
-            .await;
+            let (back, settled) = durable
+                .off_thread(cancel.cancelled(), move |durable| {
+                    durable.settle(
+                        call,
+                        reply.as_deref().map_err(String::as_str),
+                        now_unix_micros(),
+                    )
+                })
+                .await;
             durable = back;
             step = match settled {
                 Ok(step) => step,
@@ -405,26 +404,6 @@ impl Prepared {
         status.set("");
         rendered(state, &shared, started)
     }
-}
-
-/// Runs `work` on a blocking thread, stopping the guest uncatchably if the run is cancelled
-/// meanwhile, and hands the run back with what `work` returned.
-async fn advance(
-    mut durable: DurableRun<CodeSink>,
-    cancel: &CancelToken,
-    work: impl FnOnce(&mut DurableRun<CodeSink>) -> Result<Step, DurableError> + Send + 'static,
-) -> (DurableRun<CodeSink>, Result<Step, DurableError>) {
-    let stop = durable.stop_handle();
-    let task = smol::unblock(move || {
-        let step = work(&mut durable);
-        (durable, step)
-    });
-    future::or(task, async {
-        cancel.cancelled().await;
-        stop.stop();
-        future::pending().await
-    })
-    .await
 }
 
 /// The host calls a run has made and not yet settled: at most [`MAX_CONCURRENT_CALLS`] running,

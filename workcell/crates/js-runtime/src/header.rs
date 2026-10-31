@@ -1,6 +1,7 @@
 //! Reads `export const <variable> = <literal>;` from the top of a script without running it.
 
 use std::iter::Peekable;
+use std::ops::Range;
 use std::str::Chars;
 
 use serde_json::{Map, Number, Value};
@@ -25,6 +26,8 @@ const PROTO_KEY: &str = "__proto__";
 const NON_FINITE_NAMES: [&str; 2] = ["NaN", "Infinity"];
 const NEGATION: &str = "-";
 const LINE_BREAK: char = '\n';
+const EXPORT_KEYWORD: &str = "export";
+const BLANK: char = ' ';
 const FOUND_STRING: &str = "a string";
 const FOUND_INTEGER: &str = "an integer";
 const FOUND_FLOAT: &str = "a float";
@@ -70,6 +73,27 @@ pub enum HeaderError {
     TooDeep { location: Location },
 }
 
+/// A script's header: its value, and where the `export` keyword that declares it sits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Header {
+    pub value: Value,
+    /// Byte range of the header's `export` keyword in the source.
+    pub export: Range<usize>,
+}
+
+impl Header {
+    /// `source` with the header's `export` keyword blanked, so it runs as the body of an async
+    /// function with every line and column where it was.
+    pub fn body(&self, source: &str) -> String {
+        let mut body = source.to_owned();
+        body.replace_range(
+            self.export.clone(),
+            &BLANK.to_string().repeat(self.export.len()),
+        );
+        body
+    }
+}
+
 /// Reads the header without running the script: the first statement, after comments, a hashbang
 /// and directives such as `"use strict"`, must be `export const <variable> = <literal>;`, built
 /// from `scalars`, arrays and objects, optionally typed and wrapped in `as` or `satisfies`. Syntax
@@ -78,7 +102,7 @@ pub fn parse_header(
     source: &str,
     variable: &str,
     scalars: &[ScalarKind],
-) -> Result<Value, HeaderError> {
+) -> Result<Header, HeaderError> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
@@ -101,7 +125,15 @@ pub fn parse_header(
     let value = reader
         .header_value(statement, variable)
         .ok_or(HeaderError::NotFirst)?;
-    reader.literal(value, 0)
+    let export = statement
+        .child(0)
+        .filter(|keyword| keyword.kind() == EXPORT_KEYWORD)
+        .ok_or(HeaderError::NotFirst)?
+        .byte_range();
+    Ok(Header {
+        value: reader.literal(value, 0)?,
+        export,
+    })
 }
 
 struct Reader<'a> {
@@ -495,11 +527,11 @@ mod tests {
     /// The body after the header calls a function nothing defines, so a header that parses
     /// proves the script never ran.
     fn header(literal: &str, scalars: &[ScalarKind]) -> Result<Value, HeaderError> {
-        parse_header(
-            &format!("export const {VARIABLE} = {literal};\nundefined_host_call();"),
-            VARIABLE,
-            scalars,
-        )
+        value(&format!("export const {VARIABLE} = {literal};\nundefined_host_call();"), scalars)
+    }
+
+    fn value(source: &str, scalars: &[ScalarKind]) -> Result<Value, HeaderError> {
+        parse_header(source, VARIABLE, scalars).map(|header| header.value)
     }
 
     fn found(result: Result<Value, HeaderError>) -> String {
@@ -544,10 +576,7 @@ mod tests {
     #[test_case("#!/usr/bin/env caudra\nexport const meta = { a: 1 };"; "hashbang_before")]
     #[test_case("export const meta = { a: 1 };\n)))"; "syntax_errors_after_the_header")]
     fn header_forms_are_accepted(source: &str) {
-        assert_eq!(
-            parse_header(source, VARIABLE, &SCALARS),
-            Ok(json!({ "a": 1 }))
-        );
+        assert_eq!(value(source, &SCALARS), Ok(json!({ "a": 1 })));
     }
 
     #[test_case("42" => FOUND_INTEGER; "integer")]
@@ -591,7 +620,7 @@ mod tests {
     #[test]
     fn a_non_literal_reports_where_it_is() {
         assert_eq!(
-            parse_header(NON_LITERAL_SOURCE, VARIABLE, &SCALARS),
+            value(NON_LITERAL_SOURCE, &SCALARS),
             Err(HeaderError::NonLiteral {
                 found: "the identifier `x`".to_owned(),
                 location: Location {
@@ -605,7 +634,7 @@ mod tests {
     #[test]
     fn a_duplicate_key_reports_the_second_one() {
         assert_eq!(
-            parse_header(DUPLICATE_SOURCE, VARIABLE, &SCALARS),
+            value(DUPLICATE_SOURCE, &SCALARS),
             Err(HeaderError::DuplicateKey {
                 key: "a".to_owned(),
                 location: Location {
@@ -652,10 +681,15 @@ mod tests {
     #[test_case("// only a comment"; "no_statement")]
     #[test_case(""; "empty")]
     fn the_header_must_be_the_first_statement(source: &str) {
-        assert_eq!(
-            parse_header(source, VARIABLE, &SCALARS),
-            Err(HeaderError::NotFirst)
-        );
+        assert_eq!(value(source, &SCALARS), Err(HeaderError::NotFirst));
+    }
+
+    #[test_case("export const meta = { a: 1 };\nreturn meta.a;", "       const meta = { a: 1 };\nreturn meta.a;"; "plain")]
+    #[test_case("// x\n\"use strict\";\nexport const meta = { a: 1 } as const;", "// x\n\"use strict\";\n       const meta = { a: 1 } as const;"; "after_a_preamble")]
+    fn the_body_blanks_only_the_export_keyword(source: &str, body: &str) {
+        let header = parse_header(source, VARIABLE, &SCALARS).expect(VALID_HEADER);
+
+        assert_eq!(header.body(source), body);
     }
 
     #[test_case("export const meta = { a: };"; "missing_value")]
@@ -663,7 +697,7 @@ mod tests {
     #[test_case("export const meta = [1 2];"; "missing_comma")]
     fn parse_errors_in_the_header_are_reported(source: &str) {
         assert!(matches!(
-            parse_header(source, VARIABLE, &SCALARS),
+            value(source, &SCALARS),
             Err(HeaderError::Parse { .. })
         ));
     }

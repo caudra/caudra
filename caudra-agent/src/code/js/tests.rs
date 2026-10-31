@@ -13,10 +13,9 @@ use futures_lite::future;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
-use workcell_js_runtime::{Checker, INTERRUPTED, StartRecord};
+use workcell_js_runtime::{Checker, INTERRUPTED, MAX_SAFE_INTEGER, StartRecord};
 
 use super::capture::STREAM_CAPTURE_BYTES;
-use super::host::MAX_SAFE_INTEGER;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;

@@ -17,6 +17,7 @@ mod run;
 mod syntax;
 #[cfg(test)]
 mod tests;
+mod value;
 
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ pub use digest::{HEX_DIGEST_LEN, canonical_json, sha256_hex};
 pub use durable::{DurableError, DurableRun, Ending, INTERRUPTED, JournalSink, Step};
 pub use engine::{Runtime, warm};
 pub use fingerprint::Fingerprint;
-pub use header::{HeaderError, ScalarKind, parse_header};
+pub use header::{Header, HeaderError, ScalarKind, parse_header};
 pub use host::{Stop, StopHandle, SyncHost};
 pub use journal::{
     CallState, Entry, Journal, JournalDivergence, JournalError, MAX_JOURNAL_BYTES,
@@ -35,6 +36,7 @@ pub use journal::{
 };
 pub use run::{Image, Run};
 pub use syntax::{SourceKind, SyntaxError};
+pub use value::{MAX_SAFE_INTEGER, safe_integers};
 
 const DEFAULT_POLLS: u64 = 100_000;
 const DEFAULT_WALL_TIME: Duration = Duration::from_secs(30);

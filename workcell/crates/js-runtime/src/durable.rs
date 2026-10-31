@@ -6,7 +6,10 @@
 //! The [`SyncHost`] must answer the same way on every attempt: its replies are not journaled.
 
 use std::error::Error as StdError;
+use std::future::Future;
 use std::time::Duration;
+
+use smol::future;
 
 use crate::journal::{
     CallState, Entry, Journal, JournalDivergence, JournalError, Settlement, Signature,
@@ -180,6 +183,29 @@ impl<S: JournalSink> DurableRun<S> {
         self.sink
             .finish(&Ending::Terminated(Termination::Cancelled))
             .map_err(|error| DurableError::Sink(Box::new(error)))
+    }
+
+    /// Runs `work` on a blocking thread and hands the run back with what it returned. When
+    /// `cancelled` completes first the guest is stopped uncatchably, and `work` returns once it has.
+    pub async fn off_thread<T: Send + 'static>(
+        mut self,
+        cancelled: impl Future<Output = ()>,
+        work: impl FnOnce(&mut Self) -> T + Send + 'static,
+    ) -> (Self, T)
+    where
+        S: Send + 'static,
+    {
+        let stop = self.stop_handle();
+        let task = smol::unblock(move || {
+            let done = work(&mut self);
+            (self, done)
+        });
+        future::or(task, async {
+            cancelled.await;
+            stop.stop();
+            future::pending().await
+        })
+        .await
     }
 
     fn replay(&mut self, source: &str, now_unix_micros: u64) -> Result<Step, DurableError> {
