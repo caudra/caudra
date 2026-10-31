@@ -1,0 +1,95 @@
+import { describe, expect, test } from "bun:test"
+
+import type { Project } from "@/projects/api"
+import { WorkbenchError } from "./client"
+import { dirty, fileLocation, projectTree, receiveSnapshot, savedDocument, saveFailure, selectedWorktree, snapshot, statusDecorations, type Document } from "./model"
+import type { GitStatus, Tree, TreeEntry } from "./schema"
+
+const HASH = "a".repeat(64)
+const NEXT_HASH = "b".repeat(64)
+const ORIGINAL = "original\n"
+const EDITED = "edited\n"
+const EXTERNAL = "external\n"
+const FAILURE = "The disk is full"
+const text = (contents = ORIGINAL, hash = HASH) => ({ kind: "text" as const, contents, hash })
+const doc = (draft = ORIGINAL): Document => ({ path: "src/main.rs", snapshot: text(), draft, saving: false, issue: null, error: null })
+const entry = (path: string, kind: TreeEntry["kind"] = "directory", symlink = false): TreeEntry => ({ path, kind, symlink, bytes: 0 })
+const tree = (...entries: TreeEntry[]): Tree => ({ entries, truncated: false })
+const EMPTY_STATUS: GitStatus = { branch: "main", staged: [], unstaged: [], untracked: [], truncated: false }
+
+describe("file tree projection", () => {
+  test.each(["__proto__", "constructor", "toString"])("an unloaded folder named %s is still a normal path", path => {
+    expect(projectTree({ "": tree(entry(path)) }, new Set()).map(row => row.path)).toEqual([path])
+  })
+
+  test("loads only known children and compresses single-folder chains", () => {
+    const children = { "": tree(entry("src"), entry("readme.md", "file")), src: tree(entry("src/app")), "src/app": tree(entry("src/app/main.rs", "file")) }
+    expect(projectTree(children, new Set()).map(row => [row.path, row.label, row.depth])).toEqual([["src/app", "src/app", 0], ["readme.md", "readme.md", 0]])
+    expect(projectTree(children, new Set(["src"])).map(row => row.path)).toEqual(["src/app", "src/app/main.rs", "readme.md"])
+    expect(projectTree(children, new Set(["src/app"]))[1].depth).toBe(1)
+  })
+
+  test.each([true, false])("does not compress a partial directory or a symlink (%s)", truncated => {
+    const children = { "": tree(entry("src")), src: { ...tree(entry("src/link", "directory", !truncated)), truncated } }
+    expect(projectTree(children, new Set())[0].path).toBe("src")
+  })
+
+  test("decorates ancestors and gives the working tree status precedence", () => {
+    const status: GitStatus = { ...EMPTY_STATUS, untracked: [{ path: "new.txt", status: "U" }], staged: [{ path: "src/app/main.rs", status: "A" }], unstaged: [{ path: "src/app/main.rs", status: "M" }, { path: "src/old.rs", status: "D" }] }
+    expect(Object.fromEntries(statusDecorations(status))).toEqual({ "new.txt": "U", "src/app/main.rs": "M", "src/app": "M", src: "M", "src/old.rs": "D" })
+  })
+})
+
+describe("file drafts and save conflicts", () => {
+  test("refreshes clean files but never replaces an unsaved draft", () => {
+    expect(receiveSnapshot(doc(), text(EXTERNAL, NEXT_HASH))).toMatchObject({ draft: EXTERNAL, issue: null })
+    const current = doc(EDITED)
+    expect(receiveSnapshot(current, text(EXTERNAL, NEXT_HASH))).toMatchObject({ draft: EDITED, snapshot: text(), issue: "external" })
+    expect(receiveSnapshot(current, text())).toBe(current)
+  })
+
+  test("a 412 retains the draft and original hash until the user resolves it", () => {
+    const failed = saveFailure({ ...doc(EDITED), saving: true }, new WorkbenchError(412, "Conflict"))
+    expect(failed).toMatchObject({ draft: EDITED, snapshot: text(), saving: false, issue: "conflict" })
+    expect(receiveSnapshot(failed, text(EXTERNAL, NEXT_HASH)).issue).toBe("conflict")
+    expect(receiveSnapshot(failed, text(EXTERNAL, NEXT_HASH), true)).toMatchObject({ draft: EXTERNAL, snapshot: text(EXTERNAL, NEXT_HASH), issue: null })
+  })
+
+  test("a completed save only marks the submitted contents as saved", () => {
+    const submitted = savedDocument(doc(EDITED), EDITED, NEXT_HASH)
+    expect(dirty(submitted)).toBe(false)
+    const continued = savedDocument(doc(EXTERNAL), EDITED, NEXT_HASH)
+    expect(continued.snapshot).toEqual(text(EDITED, NEXT_HASH))
+    expect(continued.draft).toBe(EXTERNAL)
+    expect(dirty(continued)).toBe(true)
+  })
+
+  test("a restored draft becomes clean when a save completed while its panel remounted", () => {
+    const restored = receiveSnapshot(doc(EDITED), text(EDITED, NEXT_HASH))
+    expect(restored.snapshot).toEqual(text(EDITED, NEXT_HASH))
+    expect(restored.issue).toBeNull()
+    expect(dirty(restored)).toBe(false)
+  })
+
+  test("an ordinary save failure preserves edits without suggesting a conflict", () => {
+    expect(saveFailure(doc(EDITED), new WorkbenchError(503, FAILURE))).toMatchObject({ draft: EDITED, issue: null, error: FAILURE })
+  })
+
+  test("invalid UTF-8 is not silently decoded and written with replacement characters", () => {
+    expect(snapshot({ status: 200, hash: HASH, etag: HASH, binary: false, bytes: new Uint8Array([0xff]).buffer, contentType: "text/plain", contentRange: null }).kind).toBe("binary")
+  })
+})
+
+test.each([["src/a.ts:42", "src/a.ts", 42], ["file:with:colon:2", "file:with:colon", 2], ["a.txt", "a.txt", 1], ["a:0", "a", 1]])("deep link %s", (value, path, line) => {
+  expect(fileLocation(String(value))).toEqual({ path, line })
+})
+
+test("resolves the server-listed session worktree before directory heuristics", () => {
+  const projects: Project[] = [{ id: "p", name: "project", root: "/main", sessions: [], worktrees: [
+    { id: "main", main: true, root: "/main", branch: "main", sessions: [] },
+    { id: "branch", main: false, root: "/branch", branch: "feature", sessions: [{ id: "s", title: "Session", cwd: "/symlink", updated_at: 1 }] },
+  ] }]
+  expect(selectedWorktree(projects, "s", "/main/src")?.id).toBe("branch")
+  expect(selectedWorktree(projects, null, "/main/src")?.id).toBe("main")
+  expect(selectedWorktree(projects, null, "/main-other")).toBeNull()
+})

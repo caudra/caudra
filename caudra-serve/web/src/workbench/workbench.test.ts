@@ -84,4 +84,56 @@ describe("workbench client", () => {
     const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => new Response("Signed out", { status: 401 }) })
     await expect(client.stage(["a.txt"])).rejects.toMatchObject({ status: 401 })
   })
+
+  test("retries a busy read but never repeats a mutation", async () => {
+    let reads = 0
+    let writes = 0
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (_path, init) => {
+      if (init?.method === "POST") { writes++; return Response.json({ error: REFUSAL }, { status: 409 }) }
+      if (reads++ === 0) return Response.json({ error: REFUSAL }, { status: 409 })
+      return Response.json({ entries: [], truncated: false })
+    } })
+    await expect(client.tree()).resolves.toEqual({ entries: [], truncated: false })
+    expect(reads).toBe(2)
+    await expect(client.stage(["a.txt"])).rejects.toMatchObject({ status: 409 })
+    expect(writes).toBe(1)
+  })
+
+  test("aborting a busy read also stops its pending retry", async () => {
+    const controller = new AbortController()
+    let reads = 0
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async () => {
+      reads++
+      controller.abort()
+      return Response.json({ error: REFUSAL }, { status: 409 })
+    } })
+    await expect(client.read("a.txt", { signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" })
+    expect(reads).toBe(1)
+  })
+
+  test("mutations wait for this client's readers and later reads wait for the mutation", async () => {
+    const reading = Promise.withResolvers<Response>()
+    const writing = Promise.withResolvers<Response>()
+    const startedRead = Promise.withResolvers<void>()
+    const startedWrite = Promise.withResolvers<void>()
+    const calls: string[] = []
+    const client = workbenchClient("id", { token: () => TOKEN, fetch: async (path) => {
+      calls.push(path)
+      if (path.includes("git/stage")) { startedWrite.resolve(); return writing.promise }
+      if (calls.length === 1) { startedRead.resolve(); return reading.promise }
+      return Response.json({ entries: [], truncated: false })
+    } })
+    const firstRead = client.tree()
+    await startedRead.promise
+    const stage = client.stage(["a.txt"])
+    const lastRead = client.tree("src")
+    expect(calls).toHaveLength(1)
+    reading.resolve(Response.json({ entries: [], truncated: false }))
+    await firstRead
+    await startedWrite.promise
+    expect(calls).toHaveLength(2)
+    writing.resolve(new Response(null, { status: 204 }))
+    await Promise.all([stage, lastRead])
+    expect(calls.map(path => path.split("/id/")[1])).toEqual(["tree?path=&include_ignored=false", "git/stage", "tree?path=src&include_ignored=false"])
+  })
 })

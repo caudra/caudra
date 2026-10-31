@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { lazy, Suspense, useEffect, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
 import { KeyboardIcon, PlusIcon } from "lucide-react"
 
@@ -9,9 +9,13 @@ import { dispatchKey, keyContext, RESERVED_KEYS, SHELL_KEYS, shellContext, type 
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import { newTerminalDirectory } from "@/lib/session-directory"
+import type { PickerKind } from "@/workbench/picker"
+
+const WorkbenchPicker = lazy(() => import("@/workbench/picker"))
 
 export function Shortcuts() {
   const [help, setHelp] = useState(false)
+  const [picker, setPicker] = useState<PickerKind | null>(null)
   const router = useRouter()
   const { panel, setPanel } = usePanel()
   const { toggleSidebar } = useSidebar()
@@ -32,7 +36,9 @@ export function Shortcuts() {
     { id: "sidebar", keys: SHELL_KEYS.sidebar, label: "Toggle sidebar", when: shellContext, run: toggleSidebar },
     { id: "panel", keys: SHELL_KEYS.panel, label: "Toggle right panel", when: shellContext, run: () => setPanel(panel === "chat" ? "files" : "chat") },
     { id: "help", keys: SHELL_KEYS.help, label: "Keyboard shortcuts", when: shellContext, run: () => setHelp(true) },
-    ...RESERVED_KEYS.map((binding) => ({ ...binding, when: shellContext })),
+    { id: "quick-open", keys: "mod+p", label: "Quick open", when: context => context.online && !context.terminal && !context.dialog, run: () => setPicker("quick") },
+    { id: "project-search", keys: "mod+shift+f", label: "Search project", when: context => context.online && !context.terminal && !context.dialog, run: () => setPicker("search") },
+    ...RESERVED_KEYS.filter(binding => binding.id !== "quick-open").map((binding) => ({ ...binding, when: shellContext })),
   ]
   useEffect(() => {
     const mac = /Mac|iPhone|iPad/.test(navigator.platform)
@@ -41,13 +47,14 @@ export function Shortcuts() {
     return () => window.removeEventListener("keydown", handle)
   }, [bindings, online])
   return <>
+    {picker && <Suspense fallback={null}><WorkbenchPicker kind={picker} close={() => setPicker(null)} /></Suspense>}
     <Button variant="ghost" size="icon-sm" aria-label="New session" disabled={!online} onClick={start}><PlusIcon /></Button>
     <Button variant="ghost" size="icon-sm" aria-label="Keyboard shortcuts" onClick={() => setHelp(true)}><KeyboardIcon /></Button>
     <Dialog open={help} onOpenChange={setHelp}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Keyboard shortcuts</DialogTitle>
-          <DialogDescription>Shortcuts leave text fields and terminals alone. Mod is Command on Mac, Ctrl elsewhere.</DialogDescription>
+          <DialogDescription>File shortcuts also work while typing. Terminals and open dialogs keep their keys. Mod is Command on Mac, Ctrl elsewhere.</DialogDescription>
         </DialogHeader>
         <dl className="space-y-3 text-sm">
           {bindings.map((binding) => <div key={binding.id} className="flex items-center justify-between gap-4">

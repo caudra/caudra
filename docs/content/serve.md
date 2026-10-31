@@ -127,19 +127,19 @@ The server keeps each browser's record in `serve/devices.json` in the [state dir
 
 The experimental web UI has a sidebar for projects and sessions, a central [chat](#chat), and a collapsible right panel. Drag the dividers to resize the sidebar and right panel. The page remembers the widths and selected panel for each session in this browser.
 
-The right panel has **Files**, **Changes**, **Browser**, **Terminal**, and **Preview** tabs. **Terminal** holds the [terminal tabs](#terminals). The other panels show **Arrives in a later update** until their tools are available. Closing the right panel offers an **Undo** button.
+The right panel has **Files**, **Changes**, **Browser**, **Terminal**, and **Preview** tabs. **Files** and **Changes** open the [workbench](#files-and-changes-experimental). **Terminal** holds the [terminal tabs](#terminals). **Browser** and **Preview** show **Arrives in a later update**. Closing the right panel offers an **Undo** button.
 
 Below 768 pixels wide, the page shows one panel at a time. The bottom bar switches between **Chat**, **Files**, **Changes**, **Browser**, and **Terminal**. The sidebar opens as a sheet. The composer follows the visible viewport when the keyboard opens, and the bottom bar leaves room for the phone's home indicator.
 
 The **Theme** picker in the header selects **Light**, **Dark**, or **System**. The saved choice applies before the app loads. The UI uses system fonts and loads no fonts or scripts from another server.
 
-Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. `Ctrl+N` starts a session in the selected project or current session's directory. Without either, it opens the directory field. `Mod+B` toggles the sidebar and `Mod+Shift+B` toggles the right panel. Mod means Command on Mac and Ctrl elsewhere. Shortcuts leave text fields, terminals, and open dialogs alone. `Mod+K`, `Mod+P`, and `Mod+F` are reserved for a command palette, quick open, and conversation search. Those actions are not available yet.
+Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. `Ctrl+N` starts a session in the selected project or current session's directory. Without either, it opens the directory field. `Mod+B` toggles the sidebar and `Mod+Shift+B` toggles the right panel. Mod means Command on Mac and Ctrl elsewhere. These shortcuts leave text fields, terminals, and open dialogs alone. `Mod+P` opens a file picker and `Mod+Shift+F` searches project files, including while you type in the editor. Neither takes keys from a terminal or an open dialog. `Mod+K` and `Mod+F` remain reserved for a command palette and conversation search.
 
 The page asks the server for `/api/info` every two seconds. When the server stops, a banner says that it is unreachable within a few seconds, and it clears once the server answers again. A restarted server keeps the browser signed in. When the browser was signed out, the page asks you to open a fresh sign-in link.
 
 Every path outside `/api` and `/auth` loads the app, so a link such as `/sessions/<id>` opens it directly. The script and stylesheet files under `/assets/` carry a hash of their contents in their names, so browsers keep them for a year without asking again. The page itself is checked with the server on every load, so an upgraded server takes effect on the next reload. A missing file under `/assets/` gets `404 Not Found`, as does an unknown route under `/api` or `/auth`.
 
-Session links also select a panel, such as `/sessions/<id>?panel=terminal`. `panel` accepts `files`, `changes`, `browser`, `terminal`, `preview`, or `chat` to close the panel. The optional `file`, `diff`, and `browser` search parameters reserve selections for the later panels. Browser Back and Forward switch sessions without stopping their turns.
+Session links also select a panel, such as `/sessions/<id>?panel=terminal`. `panel` accepts `files`, `changes`, `browser`, `terminal`, `preview`, or `chat` to close the panel. A file link uses `?panel=files&file=src/main.rs:42`, with a one-based line number. A diff link uses `?panel=changes&diff=src/main.rs`. Paths are relative to the session's worktree and must be URL-encoded when they contain reserved characters. `browser` reserves a selection for the later browser panel. Browser Back and Forward switch sessions without stopping their turns.
 
 The page may load only the server's own scripts, styles, images, and fonts, and connect only to the server, including WebSockets to the same host and port. Inline scripts are blocked. The only inline styles allowed are the ones the page adds itself, such as the scroll lock while the sidebar is open on a narrow screen. Those carry a nonce that changes on every load.
 
@@ -208,9 +208,25 @@ While a removal runs, the server opens no session and starts no terminal in the 
 
 The main checkout cannot be removed.
 
+### Files and Changes (experimental)
+
+The **Files** panel browses the current session's Git worktree, including a repository's main checkout. Folders load when expanded, single-folder chains share a row, and Git status letters mark changed files and their parent folders. **Show ignored** includes files hidden by ignore rules. The row menu opens with its action button or a right click. It can create a file or folder, rename an entry, copy its relative path, or delete a file or empty folder. Rename offers **Undo**. Delete asks first and cannot be undone.
+
+Open a file to edit it in a tab. **Browse files** returns to the tree without closing tabs. A dot marks unsaved edits. **Save** or `Mod+S` writes the draft only if the file still matches the version you opened. An external change reloads a clean tab. A dirty tab keeps its draft and shows a banner. On a save conflict, **Reload** replaces your draft after confirmation, **Compare** shows disk contents against your draft, and **Overwrite** asks before saving against a fresh disk version. A concurrent change can still refuse the overwrite. Closing a dirty tab asks before dropping its edits. Unsaved tabs remain while switching panels and worktrees in this page, but are not saved to the server until you save the file.
+
+The browser tab backs up unsaved drafts in session storage, so a reload or a switch between desktop and phone layouts can restore them. Closing the browser tab clears that backup. If browser storage refuses a backup, the panel warns you to save before reloading or changing the window layout.
+
+Markdown files have a **Preview Markdown** toggle. Preview does not execute HTML or load images. Binary and non-UTF-8 files show their metadata instead of an editor. The server refuses reads above 8 MiB.
+
+**Quick open** or `Mod+P` finds files by name. **Search** or `Mod+Shift+F` searches file contents with optional regex, case, whole-word, include-glob, and exclude-glob filters. Results arrive grouped by file. Select a match to open its line. Search reports when it reaches its result limit, and **Cancel search** stops a running search. Project-wide replacement is not available.
+
+The **Changes** panel groups **Staged**, **Changes**, and **Untracked** files under the branch name. Stage or unstage one file or a whole group. Staging reads disk contents, not unsaved editor drafts. Discard asks first, restores tracked files to their staged contents, and deletes untracked files. It cannot be undone. The commit box commits staged files with `Mod+Enter` or its button. Git hooks and signing settings apply. A rejected commit keeps the message and shows the command output. **Push branch** uses the configured upstream. **Pull branch** permits only fast-forward updates. Both show their output.
+
+Select a changed file to open its diff. **Previous changed file** and **Next changed file** move through the groups. Desktop offers unified and split views. Phones use unified diffs and show one full-screen panel at a time. File rows and workbench action buttons have touch targets of at least 44 pixels.
+
 ### Workbench API (experimental)
 
-Authenticated clients can browse and edit a checkout through `/api/worktrees/<id>/`. The main checkout uses its listed worktree ID too. This API does not add Files or Changes panels to the web UI yet.
+Authenticated clients can browse and edit a checkout through `/api/worktrees/<id>/`. The main checkout uses its listed worktree ID too. The browser's Files and Changes panels use these endpoints.
 
 `GET tree?path=` lists one directory, `GET read?path=` returns file bytes, and `GET quick-open?q=` ranks file paths. Reads support ETags and one byte range, with an 8 MiB file limit. The `x-caudra-content-hash` header supplies the SHA-256 hash for a later save. `POST write` takes `path`, UTF-8 `contents`, and `expected_hash`. A stale hash returns `412` without changing the file. Binary files cannot be edited as text. `POST create`, `rename`, and `delete` create entries, move them without replacing an existing entry, and remove files or empty directories.
 
