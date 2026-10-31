@@ -701,21 +701,36 @@ struct Replay<'a> {
     updates: Vec<SessionUpdate>,
 }
 
-impl<'a> Replay<'a> {
-    fn image_data(&self, source: &ImageSource) -> Option<Arc<str>> {
-        if let Some(data) = source.data() {
-            return Some(Arc::clone(data));
-        }
-        let (store, stored) = (self.media?, source.stored()?);
+/// `source` as the protocol carries it, inline, read back from `media` when
+/// it is stored; a note says so when it cannot be.
+fn image_block(source: &ImageSource, media: Option<&MediaStore>) -> ContentBlock {
+    let data = source.data().map(Arc::clone).or_else(|| {
+        let (store, stored) = (media?, source.stored()?);
         store
             .base64(&stored.sha256)
-            .inspect_err(
-                |error| warn!(sha256 = %stored.sha256, %error, "replayed image unreadable"),
-            )
+            .inspect_err(|error| warn!(sha256 = %stored.sha256, %error, "stored image unreadable"))
             .ok()
             .flatten()
+    });
+    match data {
+        Some(data) => image_content(source, &data),
+        None => ContentBlock::Text(TextContent::new(source.unavailable_note())),
     }
+}
 
+/// A prompt handed back for its client to edit: its text, then its images.
+pub(crate) fn prompt_blocks(
+    text: &str,
+    images: &[ImageSource],
+    media: &MediaStore,
+) -> Vec<ContentBlock> {
+    let text = (!text.is_empty()).then(|| ContentBlock::Text(TextContent::new(text)));
+    text.into_iter()
+        .chain(images.iter().map(|image| image_block(image, Some(media))))
+        .collect()
+}
+
+impl<'a> Replay<'a> {
     fn user(&mut self, msg: &'a Message, id: &str) {
         if msg.is_observation() {
             return;
@@ -736,10 +751,7 @@ impl<'a> Replay<'a> {
                         .push(replay_tool_result(tool_use_id, name, content, *is_error));
                 }
                 MsgBlock::Image { source } => {
-                    let block = match self.image_data(source) {
-                        Some(data) => image_content(source, &data),
-                        None => ContentBlock::Text(TextContent::new(source.unavailable_note())),
-                    };
+                    let block = image_block(source, self.media);
                     self.updates
                         .push(SessionUpdate::UserMessageChunk(chunk(block, id)));
                 }

@@ -53,6 +53,15 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 use tracing::{field, warn};
 
+/// Undoes schema 47, for the tests here and in the modules below that
+/// start from an older schema.
+#[cfg(test)]
+macro_rules! session_arrangement_downgrade {
+    () => {
+        "ALTER TABLE sessions DROP COLUMN archived_at; ALTER TABLE sessions DROP COLUMN pin_order;"
+    };
+}
+
 #[path = "media_payloads.rs"]
 mod media_payloads;
 #[path = "runtime_pool.rs"]
@@ -67,10 +76,10 @@ use super::change_stores::{ChangeStores, registered_change_stores, release_every
 use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session, SessionError, SessionListing,
-    SessionLocation, SessionMeta, SessionRelocation, SessionRelocationResult, SessionSummary,
-    StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
-    StoredToolUsage, next_epoch,
+    Pin, ProjectUsageRelocation, RewriteStamps, SESSION_VERSION, Session, SessionArrangement,
+    SessionError, SessionListing, SessionLocation, SessionMeta, SessionRelocation,
+    SessionRelocationResult, SessionSummary, StoredSubagent, StoredSubagentOutcome,
+    StoredSubagentTaskSpec, StoredTokenUsage, StoredToolUsage, next_epoch,
 };
 use crate::automation::{
     SESSION_AUTOMATION_BYTES, automation_running, automation_totals, relocate_automations,
@@ -101,7 +110,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 47;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -140,6 +149,8 @@ pub const WAL_RETENTION_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
+const MAX_TITLE_BYTES: usize = 1024;
+const TITLE_FIELD: &str = "session title";
 const MAX_OWNER_CHECKPOINTS: usize = 128;
 const MAX_OWNER_CHECKPOINT_MESSAGES: usize = 16_384;
 const MAX_OWNER_CHECKPOINT_SESSION_BYTES: usize = 64 * 1024 * 1024;
@@ -489,6 +500,20 @@ CREATE TABLE session_purpose_usage (
     subscription_cost REAL,
     PRIMARY KEY(session_id, purpose)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+/// Where the user placed each session among the others. Columns of their
+/// own because no save of a session writes them, so a process that holds a
+/// session open never undoes a pin or an archive another one made. Sessions
+/// pinned before the order existed keep their pins, newest first.
+const SESSION_ARRANGEMENT_COLUMNS: &str = r#"
+ALTER TABLE sessions ADD COLUMN pin_order INTEGER;
+ALTER TABLE sessions ADD COLUMN archived_at INTEGER;
+UPDATE sessions SET pin_order = (
+    SELECT count(*) FROM sessions AS newer
+    WHERE newer.pinned = 1 AND (newer.updated_at > sessions.updated_at
+        OR (newer.updated_at = sessions.updated_at AND newer.id > sessions.id))
+) WHERE pinned = 1;
 "#;
 
 const USAGE_NO_COST_ESTIMATE_COLUMNS: &str = r#"
@@ -1003,6 +1028,11 @@ const MIGRATIONS: &[Migration] = &[
         to: 46,
         sql: crate::memory_nudges::TABLES,
     },
+    Migration {
+        from: 46,
+        to: 47,
+        sql: SESSION_ARRANGEMENT_COLUMNS,
+    },
 ];
 
 /// Which automation sent a message for its session, a stamp ordering every
@@ -1281,7 +1311,7 @@ CREATE TABLE pending_archives (
 /// What a fresh database gets: every migration already folded in.
 fn full_schema() -> String {
     format!(
-        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}",
+        "{SCHEMA}{USAGE_LEDGER_TABLE}{WORKFLOW_TABLES}{WORKFLOW_EVENTS_TABLE}{WORKFLOW_RECEIPTS_TABLE}{PERMISSION_REVISION_SCHEMA}{TOOL_USAGE_TABLES}{JOB_OWNER_CHECKPOINTS_TABLE}{}{}{}{}{}{}{}{}{AUTOMATION_MESSAGING_SCHEMA}{}{}{}{SESSION_PURPOSE_USAGE_TABLE}{}{}{}{}{}{}{}{}{}{}{}{USAGE_NO_COST_ESTIMATE_COLUMNS}{}{}{SESSION_ARRANGEMENT_COLUMNS}",
         crate::background::TABLES,
         crate::shell_history::TABLES,
         crate::background::ARCHIVE_SCHEMA,
@@ -2706,15 +2736,89 @@ impl SessionDatabase {
         retry.run(SESSION_OPEN_MARK, || self.mark_opened(id))
     }
 
+    /// `caudra storage pin` and `unpin`: a pin keeps the place it has.
     pub fn set_pinned(&self, id: CaudraId, pinned: bool) -> Result<(), SessionError> {
+        self.set_pin(id, if pinned { Pin::Pinned } else { Pin::Unpinned })
+    }
+
+    /// Writes `pinned` and `pin_order` together, so the one is set exactly
+    /// while the other is.
+    pub fn set_pin(&self, id: CaudraId, pin: Pin) -> Result<(), SessionError> {
+        let id_bytes = id.as_bytes().as_slice();
+        let changed = match pin {
+            Pin::Unpinned => self.connection.execute(
+                "UPDATE sessions SET pinned = 0, pin_order = NULL WHERE id = ?1",
+                params![id_bytes],
+            )?,
+            Pin::Pinned => self.connection.execute(
+                "UPDATE sessions SET pinned = 1, pin_order = coalesce(pin_order, \
+                 (SELECT coalesce(max(pin_order) + 1, 0) FROM sessions)) WHERE id = ?1",
+                params![id_bytes],
+            )?,
+            Pin::At(order) => self.connection.execute(
+                "UPDATE sessions SET pinned = 1, pin_order = ?2 WHERE id = ?1",
+                params![id_bytes, order],
+            )?,
+        };
+        if changed == 0 {
+            return Err(StorageError::NotFound(id.to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Retitles the session `lease` holds as a save of the new title would,
+    /// without reading its transcript. Holding the lease is what keeps any
+    /// process from saving its own title back over this one.
+    pub fn rename(&self, lease: &SessionLease, title: &str) -> Result<(), SessionError> {
+        let id = lease.id();
+        lease.validate(&self.state_dir, id)?;
+        validate_len(TITLE_FIELD, title.len(), MAX_TITLE_BYTES)?;
         let changed = self.connection.execute(
-            "UPDATE sessions SET pinned = ?2 WHERE id = ?1",
-            params![id.as_bytes().as_slice(), i64::from(pinned)],
+            "UPDATE sessions SET title = ?2, write_version = write_version + 1 WHERE id = ?1",
+            params![id.as_bytes().as_slice(), title],
         )?;
         if changed == 0 {
             return Err(StorageError::NotFound(id.to_string()).into());
         }
         Ok(())
+    }
+
+    /// Archiving an archived session keeps when it was first archived.
+    pub fn set_archived(&self, id: CaudraId, archived: bool) -> Result<(), SessionError> {
+        let changed = self.connection.execute(
+            "UPDATE sessions SET archived_at = \
+             CASE WHEN ?2 THEN coalesce(archived_at, unixepoch()) END WHERE id = ?1",
+            params![id.as_bytes().as_slice(), archived],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::NotFound(id.to_string()).into());
+        }
+        Ok(())
+    }
+
+    /// Every session pinned or archived. Read whole, since few ever are; any
+    /// other session has the default arrangement.
+    pub fn arrangements(&self) -> Result<HashMap<CaudraId, SessionArrangement>, SessionError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, pin_order, archived_at FROM sessions \
+             WHERE pin_order IS NOT NULL OR archived_at IS NOT NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut arrangements = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let archived_at = row
+                .get::<_, Option<i64>>(2)?
+                .map(|at| from_i64(at, "sessions.archived_at"))
+                .transpose()?;
+            arrangements.insert(
+                id_from_row(row, 0)?,
+                SessionArrangement {
+                    pin_order: row.get(1)?,
+                    archived_at,
+                },
+            );
+        }
+        Ok(arrangements)
     }
 
     /// Folds one turn into its hourly bucket. Accumulating rather than
@@ -6598,7 +6702,7 @@ fn verify_auto_vacuum(connection: &Connection) -> Result<(), SessionError> {
 }
 
 fn validate_scalars<M, U, T>(session: &Session<M, U, T>) -> Result<(), SessionError> {
-    validate_len("session title", session.title.len(), 1024)?;
+    validate_len(TITLE_FIELD, session.title.len(), MAX_TITLE_BYTES)?;
     validate_len("session cwd", session.cwd.len(), MAX_PATH_BYTES)?;
     validate_identifier("session model", &session.model)?;
     for id in session
@@ -7994,9 +8098,17 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    const SESSION_ARRANGEMENT_DOWNGRADE: &str = session_arrangement_downgrade!();
+    const SESSION_ARRANGEMENT_PREVIOUS_SCHEMA: i64 = 46;
+    const RENAMED: &str = "renamed";
+    const PINS_KEPT_NEWEST_FIRST: &str =
+        "schema 47 must keep every pin, ordering the existing ones newest first";
     macro_rules! memory_nudges_downgrade {
         () => {
-            "DROP TABLE memory_nudges;"
+            concat!(
+                session_arrangement_downgrade!(),
+                "DROP TABLE memory_nudges;"
+            )
         };
     }
     const MEMORY_NUDGES_DOWNGRADE: &str = memory_nudges_downgrade!();
@@ -15106,6 +15218,160 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    #[test]
+    fn session_arrangement_migration_keeps_pins_and_backs_up_the_old_schema() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let [older, newer, unpinned] = [1, 2, 3].map(|updated_at| {
+            let mut session = TestSession::new(MODEL, CWD);
+            session.updated_at = updated_at;
+            database.save(&session, None).unwrap();
+            session.id
+        });
+        database
+            .connection
+            .execute_batch(SESSION_ARRANGEMENT_DOWNGRADE)
+            .unwrap();
+        for id in [older, newer] {
+            database
+                .connection
+                .execute(
+                    "UPDATE sessions SET pinned = 1 WHERE id = ?1",
+                    params![id.as_bytes().as_slice()],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .pragma_update(None, "user_version", SESSION_ARRANGEMENT_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let arrangements = migrated.arrangements().unwrap();
+        assert_eq!(
+            [newer, older, unpinned].map(|id| arrangements.get(&id).cloned()),
+            [
+                Some(SessionArrangement {
+                    pin_order: Some(0),
+                    archived_at: None
+                }),
+                Some(SessionArrangement {
+                    pin_order: Some(1),
+                    archived_at: None
+                }),
+                None,
+            ],
+            "{PINS_KEPT_NEWEST_FIRST}"
+        );
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{SESSION_ARRANGEMENT_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert!(
+            backup.prepare("SELECT pin_order FROM sessions").is_err(),
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+    }
+
+    #[test_case(&[Pin::Pinned], Some(0) ; "first_pin_takes_the_first_place")]
+    #[test_case(&[Pin::At(5), Pin::Pinned], Some(5) ; "pinning_again_keeps_the_place")]
+    #[test_case(&[Pin::Pinned, Pin::At(-2)], Some(-2) ; "an_explicit_place_moves_it")]
+    #[test_case(&[Pin::At(3), Pin::Unpinned], None ; "unpinning_drops_the_place")]
+    fn set_pin_keeps_pinned_and_its_place_together(pins: &[Pin], expected: Option<i64>) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+
+        for pin in pins {
+            database.set_pin(session.id, *pin).unwrap();
+        }
+
+        let pinned = database
+            .session_facts(None)
+            .unwrap()
+            .into_iter()
+            .any(|facts| facts.pinned);
+        let place = database
+            .arrangements()
+            .unwrap()
+            .get(&session.id)
+            .and_then(|arrangement| arrangement.pin_order);
+        assert_eq!((pinned, place), (expected.is_some(), expected));
+    }
+
+    #[test]
+    fn a_new_pin_goes_after_every_other() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let [first, second] = [(); 2].map(|()| {
+            let session = TestSession::new(MODEL, CWD);
+            database.save(&session, None).unwrap();
+            session.id
+        });
+
+        database.set_pin(first, Pin::At(7)).unwrap();
+        database.set_pin(second, Pin::Pinned).unwrap();
+
+        assert_eq!(database.arrangements().unwrap()[&second].pin_order, Some(8));
+    }
+
+    #[test]
+    fn archiving_twice_keeps_the_first_time_and_saves_leave_it() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        database.set_archived(session.id, true).unwrap();
+        database
+            .connection
+            .execute("UPDATE sessions SET archived_at = 1", [])
+            .unwrap();
+
+        database.set_archived(session.id, true).unwrap();
+        session.set_title(RENAMED.into());
+        database.save(&session, None).unwrap();
+
+        assert_eq!(
+            database.arrangements().unwrap()[&session.id].archived_at,
+            Some(1)
+        );
+        database.set_archived(session.id, false).unwrap();
+        assert!(database.arrangements().unwrap().is_empty());
+        assert!(matches!(
+            database.set_archived(CaudraId::generate(), true),
+            Err(SessionError::Storage(StorageError::NotFound(_)))
+        ));
+    }
+
+    #[test]
+    fn rename_writes_the_title_a_load_reads() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let lease = SessionLease::acquire(&state, session.id).unwrap();
+
+        database.rename(&lease, RENAMED).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        assert_eq!(loaded.title, RENAMED);
+        assert!(matches!(
+            database.rename(&lease, &"t".repeat(MAX_TITLE_BYTES + 1)),
+            Err(SessionError::LimitExceeded { .. })
+        ));
+    }
+
     #[test_case(false; "missing_root")]
     #[test_case(true; "existing_empty_root")]
     fn existing_state_open_never_initializes_missing_storage(existing_root: bool) {
@@ -15886,6 +16152,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
                     .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")
@@ -16006,6 +16273,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(SESSION_ARRANGEMENT_COLUMNS, "")
                     .replace(USAGE_NO_COST_ESTIMATE_COLUMNS, "")
                     .replace(crate::tool_outputs::SAVED_OUTPUTS_SCHEMA, "")
                     .replace(crate::engine_decisions::SCREENING_COLUMN, "")

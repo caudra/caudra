@@ -94,8 +94,8 @@ use caudra_storage::id::{CaudraId, CaudraIdParseError, SessionRef};
 use caudra_storage::remote_operation_journal::RemoteOperationJournal;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
-    SessionDatabase, SessionError, SessionLease, SessionLocation, SessionRelocation, StoredImage,
-    StoredMode, TitleSource, normalize_title,
+    SessionArrangement, SessionDatabase, SessionError, SessionLease, SessionLocation,
+    SessionRelocation, StoredImage, StoredMode, TitleSource, normalize_title,
 };
 use caudra_storage::state::WorkspaceTabs;
 use caudra_storage::workflow::WorkflowRunStatus;
@@ -3450,6 +3450,7 @@ impl<'t> EventLoop<'t> {
                 activity: Some(rt.display_status().activity()),
                 focused: i == self.focused,
                 checkout: None,
+                arrangement: SessionArrangement::default(),
             })
             .collect();
         if self.ctx.live_sessions.load().as_slice() != rows {

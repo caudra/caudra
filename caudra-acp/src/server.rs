@@ -25,7 +25,6 @@ use crate::AcpParams;
 use crate::activity::ActivitySink;
 use crate::asks::ClientProfile;
 use crate::auth::AuthOutcome;
-use crate::catalog::{MODELS_CHANGED, ModelCatalog};
 use crate::claims::{
     Activity, ClaimedRoot, Claims, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim, asked_activity,
 };
@@ -65,6 +64,8 @@ pub(crate) enum Incoming {
     /// The connection stopped taking frames.
     OutputClosed(ConnectionId, io::Error),
     Models(Vec<String>),
+    /// The favorite models as storage holds them now.
+    Favorites(Vec<String>),
     /// The agent moved the session's conversation onto another model.
     ModelRerouted {
         session: SessionId,
@@ -232,6 +233,8 @@ pub(crate) struct Server {
     pub(crate) params: Arc<AcpParams>,
     pub(crate) storage: StateDir,
     pub(crate) model_specs: Vec<String>,
+    /// The models starred in the TUI or by a client, as last read.
+    pub(crate) favorites: Vec<String>,
     /// What a new session opens on: the startup model, until a sign-in
     /// resolves it again.
     pub(crate) default_model: Model,
@@ -590,10 +593,11 @@ impl Server {
         events: WeakSender<Incoming>,
         hosting: Hosting,
     ) -> Self {
-        Self {
+        let server = Self {
             connections: HashMap::new(),
             hosting,
             model_specs: params.accounts.model_specs(),
+            favorites: Vec::new(),
             default_model: params.model.clone(),
             following: Following::new(params.follow.clone(), storage.clone(), events.clone()),
             params: Arc::new(params),
@@ -609,7 +613,9 @@ impl Server {
             #[cfg(test)]
             drained: None,
             activity: None,
-        }
+        };
+        server.reread_favorites();
+        server
     }
 
     /// Runs the loop until its input runs out or it stops, settles the
@@ -725,6 +731,7 @@ impl Server {
                 }
             },
             Incoming::Models(specs) => self.refresh_models(specs),
+            Incoming::Favorites(favorites) => self.follow_favorites(favorites),
             Incoming::ModelRerouted { session, spec } => self.follow_reroute(&session, &spec),
             Incoming::CommandsChanged(session) => {
                 if let Some(SessionSlot::Active(state)) = self.sessions.get_mut(&session) {
@@ -863,21 +870,7 @@ impl Server {
                 session.announce_options(&self.model_specs);
             }
         }
-        let catalog = match serde_json::to_value(self.model_catalog()) {
-            Ok(catalog) => catalog,
-            Err(error) => return warn!(%error, "model catalog does not serialize"),
-        };
-        for connection in self.connections.values() {
-            if connection.client.is_some() {
-                connection
-                    .outbound
-                    .notify_ext(MODELS_CHANGED, catalog.clone());
-            }
-        }
-    }
-
-    pub(crate) fn model_catalog(&self) -> ModelCatalog {
-        ModelCatalog::new(&self.model_specs, &self.default_model)
+        self.announce_catalog();
     }
 
     /// The agent already runs the new model, so the session only follows it

@@ -64,10 +64,11 @@ When no provider is signed in and neither `-m` nor `default_model` names a model
 - **Model, effort, mode, and permissions.** The editor's pickers change them mid-session. See [Config options](#config-options) and [Model catalog](#model-catalog).
 - **Slash commands.** `/compact`, your skills, and MCP prompts. See [Slash commands](#slash-commands).
 - **Cancellation and steering.** A turn can be cancelled at any point, and an editor can steer a running turn with another prompt. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).
+- **Queue, rewind, and fork (experimental).** An editor can queue prompts behind a running turn and edit the queue, and rewind or fork a session to before one of its prompts. See [Prompt queue](#prompt-queue-experimental) and [Rewind and fork](#rewind-and-fork-experimental).
 - **Live tool calls.** Tool progress streams as it happens, including batched calls, with diffs, structured shell output, usage, and spend. See [Turn updates](#turn-updates).
 - **Permissions and questions.** Tool permission prompts and the `question` tool appear in the editor. See [Permissions and questions](#permissions-and-questions).
 - **Subagents and background tasks.** The editor sees what subagents do and which shell commands run in the background, in the richest form it supports. See [Subagents and background tasks](#subagents-and-background-tasks).
-- **Images and context.** Prompts can include images and editor-attached files.
+- **Images and context.** Prompts can include images, editor-attached files, and links to files in the session's directory. See [Prompts, cancellation, and steering](#prompts-cancellation-and-steering).
 - **MCP servers.** Servers from `mcp.toml` and the stdio and HTTP servers the editor passes. See [Sessions](#sessions).
 
 ## Sessions
@@ -102,6 +103,17 @@ MCP servers the editor passes on `session/new` and `session/load` join the serve
 
 Plan mode in ACP uses the same state-directory plan files as the TUI (`…/projects/<project-id>/plans/<slug>.md`) rather than the SDK's `./plan.md`. A session keeps one plan across mode switches, so returning to plan revises the same document.
 
+### Rewind and fork (experimental)
+
+A session can go back to before one of its prompts, named by the `messageId` its `user_message_chunk` carries when a load replays it. A client can choose that id when it sends the prompt, in `_meta.caudra.messageId`, so it can rewind to the prompt before any reload. The id is a Caudra id, 16 bytes in base58 like a session id, and any other value fails with `invalid_params`.
+
+| Method | What it does |
+| --- | --- |
+| `_caudra/session/rewind` | Takes `sessionId` and `messageId`. Moves the conversation of a session this connection has open back to before that prompt, as a [conversation revert](/docs/sessions/#conversation-revert) in the TUI does, and answers `{"prompt": […]}`, the prompt's text and images as content blocks, for the client to edit and send again |
+| `_caudra/session/fork` | Takes the `session/fork` params and `messageId`. Forks the stored session as `session/fork` does, and answers as it does, but the new session stops before that prompt, as [**Fork here**](/docs/sessions/#fork-boundaries) on a prompt does in the TUI |
+
+A rewind leaves the files as they are. The messages after the prompt stay stored, as they do after a conversation revert. Before the rewind answers, every connection attached to the session gets `_caudra/session/rewound` with its `sessionId` and `messageId`, and should drop that prompt and what came after it from its view. A later `session/load` replays the rewound conversation. A rewind while a turn runs, or while a permission prompt or a question waits for an answer, fails with `invalid_request`. A `messageId` that names no prompt of the conversation fails with `invalid_params`, for a rewind and a fork alike.
+
 ## Config options
 
 Every session offers these ACP config options, always in this order. Editors such as Zed and Orca draw their pickers from them.
@@ -132,8 +144,11 @@ An editor can show models before it opens a session. The `initialize` response c
 | `contextWindow` | The context window in tokens |
 | `efforts` | The values the `effort` config option offers on this model, empty for a model that cannot reason |
 | `fast` | Whether the model sells fast mode |
+| `favorite` | `true` for a model you marked as a favorite. Other models leave the field out. Experimental |
 
-The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models. An editor that does not know these extension methods ignores them.
+The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models, or the favorites change. An editor that does not know these extension methods ignores them.
+
+Favorites are the [favorite models](/docs/providers/#model-jobs) you star with `Ctrl+F` in `/model`, saved globally, so the TUI and every editor share them. The experimental `_caudra/models/favorite` request takes `modelId`, a `provider/model-id` spec, and `favorite`, a boolean. It marks or unmarks the model, saves the favorites, and answers with the catalog as `_caudra/models/list` does. Marking a model that `_caudra/models/list` does not list fails with `invalid_params`. Unmarking works for any model, so a favorite whose provider is gone can still be removed. Each `_caudra/models/list` reads the saved favorites again, so a star set in the TUI shows up there, and every connected editor gets `_caudra/models/changed` when the favorites differ from what it last heard.
 
 ## Slash commands
 
@@ -151,7 +166,9 @@ When a skill and an MCP prompt share a name, the skill wins, and `compact` wins 
 
 Every prompt has an id. Caudra takes it from the request's `_meta.promptId` when that is a string and generates one otherwise. An id longer than 128 bytes is refused with an invalid-params error that names the limit. Every `session/update` the turn sends carries it in `_meta.caudra.promptId`. The prompt response carries `_meta.caudra` with `promptId`, `durationMs`, and `usage`, the turn's token usage in full. A turn Caudra starts on its own, such as the one that reports a finished background task, answers no prompt, and its updates carry no `promptId`. A prompt sent while it runs waits for it to end.
 
-A second prompt to a busy session is refused with `invalid_request` (`-32600`), unless its turn was cancelled or the prompt steers.
+A `resource_link` block whose `file://` URI names a file in the session's working directory reaches the agent as an [@ mention](/docs/context/#mention-a-file-with) of that file does in the TUI. Caudra reads the file when the prompt is sent and puts its contents in the request ahead of the prompt. A link to a file outside the working directory, or to one that does not exist, fails with `invalid_params` and `a file resource link must name a file in the session's directory: <uri>`. A link to a directory, or with another scheme, reaches the agent as the text `[Resource: <uri>]`.
+
+A second prompt to a busy session is refused with `invalid_request` (`-32600`), unless its turn was cancelled, or the prompt steers or waits in the [queue](#prompt-queue-experimental).
 
 `session/cancel` ends the running turn with stop reason `cancelled`, and the prompt is answered exactly once:
 
@@ -171,6 +188,25 @@ Caudra advertises `agentCapabilities._meta.caudra.steering: true`. A prompt sent
 - `/compact` cannot steer, and a steer sent after a cancel is refused.
 
 A steer with no running turn is an ordinary prompt.
+
+### Prompt queue (experimental)
+
+A prompt sent with `_meta.caudra.delivery: "queue"` while a turn runs waits in the session's queue for a turn of its own, as a prompt queued in the [TUI](/docs/queue/) does. With no running turn, it is an ordinary prompt. Each queued prompt is answered when its own turn ends.
+
+- When a turn ends with a stop reason other than `cancelled`, the prompt at the front of the queue starts the next turn. Steers the turn did not take, and a prompt sent after a cancel, run first.
+- When a turn fails, and nothing else starts the next turn, every queued prompt fails with the same error.
+- `session/cancel` and `session/close` answer every queued prompt `cancelled` and empty the queue. `$/cancel_request` naming a queued prompt answers only that one `cancelled`.
+- `/compact` cannot wait in the queue and is refused with `invalid_request`.
+- The queue names each prompt by its prompt id. A prompt whose `_meta.promptId` a queued prompt already has is refused with `invalid_params`.
+
+| Method | Params | What it does |
+| --- | --- | --- |
+| `_caudra/queue/list` | `sessionId` | Answers `{"items": [{"promptId": "…", "prompt": […]}]}`, the queued prompts in the order they run, each with the content blocks it was sent with |
+| `_caudra/queue/edit` | `sessionId`, `promptId`, `prompt` | Replaces the content blocks of a queued prompt. It keeps its place in the queue and its message id |
+| `_caudra/queue/remove` | `sessionId`, `promptId` | Takes the prompt out of the queue and answers its `session/prompt` `cancelled` |
+| `_caudra/queue/move` | `sessionId`, `promptId`, `index` | Moves the prompt to `index`, counted from 0. An index past the end moves it to the end |
+
+Edit, remove, and move answer `{}`. A `promptId` that no queued prompt has fails with `invalid_params`, and a session this connection does not have open fails with `-32002`. After every change to the queue, including a turn taking its front prompt, every connection attached to the session gets `_caudra/queue/changed` with `sessionId` and `items`, as `_caudra/queue/list` answers.
 
 ## Turn updates
 

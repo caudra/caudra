@@ -382,6 +382,9 @@ pub struct HistoryQuery {
     /// absolute directory. They are filtered as the scan reads them, so a
     /// page fills with them however many others rank higher.
     pub listed_only: bool,
+    /// Only archived sessions with `Some(true)`, only the others with
+    /// `Some(false)`, either with `None`.
+    pub archived: Option<bool>,
 }
 
 impl HistoryQuery {
@@ -399,6 +402,7 @@ impl HistoryQuery {
             per_session_cap: None,
             count_matches: true,
             listed_only: false,
+            archived: None,
         }
     }
 }

@@ -205,7 +205,7 @@ A new session is named from its first prompt right away, trimmed to 100 characte
 
 While the turn runs, the Title job asks its resolved model for a better name and replaces the trimmed text in place. Title follows Fast when unbound. That request is detached from the turn: it never delays a reply, and a failure or timeout leaves the trimmed title standing. It happens once per session, on the first prompt only.
 
-A title you set yourself is never overwritten. Renaming through the session picker, the Lua API, or a fork marks the title as yours, and a generated name arriving afterwards is dropped.
+A title you set yourself is never overwritten. Renaming through the session picker, the Lua API, a fork, or the [web server's API](/docs/serve/#pin-archive-and-rename) marks the title as yours, and a generated name arriving afterwards is dropped.
 
 Choose its assignment from the Title row in `/model`, described in [Providers](/docs/providers/#model-jobs). Set `agent.generate_titles = false` to keep the trimmed prompt and skip the request.
 
@@ -214,6 +214,10 @@ Choose its assignment from the Title row in `/model`, described in [Providers](/
 Caudra sets the terminal window title to the title of the focused session. It updates the window title when the session gets a new title or you switch to another session. Most terminals, and [Orca](/docs/worktrees/#orca-integration), show the window title on the tab until you name the tab yourself. A session without a title yet leaves the previous window title in place. On exit, a terminal with a title stack gets back the title it had before Caudra started. Once a plugin sets the window title with `caudra.ui.set_window_title`, Caudra stops setting it for the rest of the run.
 
 [Herdr](/docs/worktrees/#herdr-integration) labels a tab with its number rather than with the window title of the program in it, so Caudra leaves the window title alone there. Inside a Herdr pane, Caudra renames the tab to the session title while the tab still shows its number. When the session title changes, Caudra renames the tab again if it still shows the title Caudra gave it. A name you gave the tab stays. Herdr cannot give a tab its number back, so the tab keeps the last title after Caudra exits. A later Caudra in that tab treats a tab named after its own session as its own, as after Herdr restores the pane.
+
+## Pinned and archived sessions
+
+The session picker lists pinned sessions right after the current one, in their pin order, and marks them `pinned` before their age, such as `pinned · 1h`. Archived sessions stay in the picker, marked `archived`. Pin a session with [`caudra storage pin <ID>`](/docs/cli/#caudra-storage), which places it after the other pinned sessions. The experimental [web server](/docs/serve/#pin-archive-and-rename) pins, orders, archives, and renames sessions too, and its sidebar leaves archived sessions out. The TUI reads the same `caudra.db`, so what a browser changes shows the next time the picker opens. A pinned session is always kept by [retention](#retention).
 
 ## Message actions
 

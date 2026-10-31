@@ -1255,6 +1255,10 @@ mod tests {
         let database = SessionDatabase::open_state(state).unwrap();
         database
             .connection
+            .execute_batch(session_arrangement_downgrade!())
+            .unwrap();
+        database
+            .connection
             .pragma_update(None, "user_version", version)
             .unwrap();
         drop(database);

@@ -15,7 +15,9 @@ use agent_client_protocol_schema::v1::{
 use caudra_agent::headless::{self, InteractiveHandle, InteractiveParams, PreparedInteractive};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
-use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
+use caudra_agent::session_fork::{
+    ForkTarget, SessionForkError, fork_stored_session, fork_stored_session_before,
+};
 use caudra_agent::{AgentMode, History, StoredSession, open_stored_session};
 use caudra_otel::emit;
 use caudra_providers::model::Model;
@@ -284,6 +286,8 @@ pub(crate) enum StartRequest {
         request: ForkSessionRequest,
         /// The live mode of a source this server runs; a stored source keeps its own.
         permission_mode: Option<PermissionMode>,
+        /// The prompt the fork stops short of; `None` forks the whole conversation.
+        before: Option<CaudraId>,
     },
 }
 
@@ -464,9 +468,10 @@ async fn start(
             source,
             request,
             permission_mode,
+            before,
         } => {
             starter
-                .fork(&session, &source, request, permission_mode)
+                .fork(&session, &source, request, permission_mode, before)
                 .await
         }
     }
@@ -589,11 +594,13 @@ fn open_source(storage: &StateDir, source: &SessionRef) -> Result<StoredSession,
     })
 }
 
-/// Writes the fork of `stored` that `target` will resume.
+/// Writes the fork of `stored` that `target` will resume, all of it or only
+/// what came before the prompt `before`.
 fn create_fork(
     storage: &StateDir,
     stored: &StoredSession,
     target: ForkTarget<'_>,
+    before: Option<CaudraId>,
 ) -> Result<(), AcpError> {
     let target = ForkTarget {
         permission_mode: target
@@ -601,9 +608,14 @@ fn create_fork(
             .or_else(|| stored.meta.permission_mode.clone()),
         ..target
     };
-    fork_stored_session(storage, stored, target)
-        .map(drop)
-        .map_err(|error| internal(&error))
+    let forked = match before {
+        Some(message) => fork_stored_session_before(storage, stored, target, message),
+        None => fork_stored_session(storage, stored, target),
+    };
+    forked.map(drop).map_err(|error| match error {
+        SessionForkError::UnknownPrompt(_) => invalid_params(&error),
+        error => internal(&error),
+    })
 }
 
 struct Starter<'a> {
@@ -809,6 +821,7 @@ impl Starter<'_> {
         source: &SessionRef,
         request: ForkSessionRequest,
         permission_mode: Option<PermissionMode>,
+        before: Option<CaudraId>,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
         #[cfg(test)]
@@ -835,7 +848,7 @@ impl Starter<'_> {
             workspace_binding: runtime.workspace_binding.as_ref(),
             permission_mode,
         };
-        create_fork(&ctx.storage, &stored, target)?;
+        create_fork(&ctx.storage, &stored, target, before)?;
         #[cfg(test)]
         reached(ctx, session, StartStep::ReadingHistory);
         let mut restored = load_history_from(&ctx.storage, session.id())?;
@@ -1464,6 +1477,7 @@ mod tests {
                 workspace_binding: None,
                 permission_mode: live,
             },
+            None,
         )
         .unwrap();
 

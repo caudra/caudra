@@ -3,10 +3,10 @@ use std::iter;
 use std::sync::Arc;
 
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, HistoryProjectionError, active_history_items,
+    HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, active_history_items,
     resolve_history_head,
 };
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{PermissionMode, SessionError, StoredSubagentTaskSpec};
 use caudra_storage::tool_outputs::ToolOutputId;
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -35,6 +35,8 @@ pub enum SessionForkError {
     },
     #[error("resolve the history to fork: {0}")]
     History(Box<HistoryProjectionError>),
+    #[error("{0} is no prompt in the conversation to fork")]
+    UnknownPrompt(CaudraId),
     #[error("save fork session {target}: {source}")]
     Save {
         target: SessionRef,
@@ -58,6 +60,64 @@ pub struct ForkTarget<'a> {
     pub permission_mode: Option<PermissionMode>,
 }
 
+/// Where a conversation stood before one of its prompts: the item that
+/// prompt followed, and what the user wrote, which a rewind hands back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeforePrompt {
+    /// `None` when the prompt opened the conversation.
+    pub head: Option<CaudraId>,
+    /// The first item of the prompt's message, where a file revert measures from.
+    pub first: CaudraId,
+    pub text: String,
+    pub images: Vec<ImageSource>,
+}
+
+/// The point before the user prompt committed as `message`, the group id its
+/// items share. `None` when no such prompt is among `items`.
+pub fn before_prompt(items: &[HistoryItem], message: CaudraId) -> Option<BeforePrompt> {
+    let group: Vec<_> = items
+        .iter()
+        .filter(|item| item.group_id == message)
+        .collect();
+    if !group
+        .iter()
+        .any(|item| matches!(item.kind, HistoryItemKind::User { .. }))
+    {
+        return None;
+    }
+    let first = group.first()?;
+    let display_text = group.iter().find_map(|item| match &item.kind {
+        HistoryItemKind::User {
+            display_text: Some(text),
+            ..
+        } if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    });
+    let text = display_text.unwrap_or_else(|| {
+        group
+            .iter()
+            .filter_map(|item| match &item.kind {
+                HistoryItemKind::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    });
+    let images = group
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::User { images, .. } => Some(images.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    Some(BeforePrompt {
+        head: first.parent_id,
+        first: first.id,
+        text,
+        images,
+    })
+}
+
 /// Copies the active branch of `source`, the subagent histories it reaches,
 /// and the tool outputs they reference into a new stored session, in one
 /// save that leaves no fork behind when any part fails. The caller holds
@@ -68,16 +128,43 @@ pub fn fork_stored_session(
     source: &StoredSession,
     target: ForkTarget<'_>,
 ) -> Result<Vec<HistoryItem>, SessionForkError> {
+    let active = active_history_items(source.messages(), active_head(source))?;
+    fork_history(storage, source, target, active)
+}
+
+/// As [`fork_stored_session`], but only as far as the prompt committed as
+/// `message` on the source's active branch, which the fork leaves out with
+/// everything after it.
+pub fn fork_stored_session_before(
+    storage: &StateDir,
+    source: &StoredSession,
+    target: ForkTarget<'_>,
+    message: CaudraId,
+) -> Result<Vec<HistoryItem>, SessionForkError> {
+    let active = active_history_items(source.messages(), active_head(source))?;
+    let before = before_prompt(&active, message).ok_or(SessionForkError::UnknownPrompt(message))?;
+    let kept = active_history_items(source.messages(), before.head)?;
+    fork_history(storage, source, target, kept)
+}
+
+fn active_head(source: &StoredSession) -> Option<CaudraId> {
+    resolve_history_head(
+        source.messages(),
+        source.meta.history_head,
+        source.meta.pending_revert.is_some(),
+    )
+}
+
+fn fork_history(
+    storage: &StateDir,
+    source: &StoredSession,
+    target: ForkTarget<'_>,
+    active: Vec<HistoryItem>,
+) -> Result<Vec<HistoryItem>, SessionForkError> {
     if target.id.id() == source.id {
         return Err(SessionForkError::SameSession(target.id.clone()));
     }
     ensure_fork_target_available(storage, target.id)?;
-    let head = resolve_history_head(
-        source.messages(),
-        source.meta.history_head,
-        source.meta.pending_revert.is_some(),
-    );
-    let active = active_history_items(source.messages(), head)?;
     let tasks = ReachableTasks::of(&active, source);
     let history = rebase_history(active)?;
     let subagent_histories = tasks
@@ -454,6 +541,8 @@ mod tests {
     const CWD: &str = "/repo";
     const FORK_CWD: &str = "/fork-target";
     const FORK_HISTORY: &str = "history retained without source authority";
+    const FORK_REPLY: &str = "the reply the fork keeps";
+    const LATER_PROMPT: &str = "the prompt the fork leaves out";
     const SOURCE_PLAN: &str = "/source/plan.md";
     const FORK_LEVEL: &str = "high";
     const PHRASE_TASK: &str = "happy-cute-tick";
@@ -1061,6 +1150,45 @@ mod tests {
         assert_eq!(reloaded.messages(), source.messages());
         assert_eq!(reloaded.title, source.title);
         assert_eq!(reloaded.meta.structured_permission_rules.len(), 1);
+    }
+
+    #[test_case(true; "before_a_prompt_of_the_conversation")]
+    #[test_case(false; "before_no_prompt_of_the_conversation")]
+    fn a_fork_before_a_prompt_keeps_only_what_came_before_it(known: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = storage(&temp);
+        let kept = vec![
+            Message::user(FORK_HISTORY.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: FORK_REPLY.into(),
+                }],
+                ..Default::default()
+            },
+        ];
+        let mut source = StoredSession::new(MODEL_SPEC, CWD);
+        source.replace_messages(
+            History::new([kept.clone(), vec![Message::user(LATER_PROMPT.into())]].concat())
+                .into_items(),
+        );
+        let later = source.messages().last().unwrap().group_id;
+        let message = if known { later } else { CaudraId::generate() };
+        let target_id = SessionRef::generate();
+
+        let result = fork_stored_session_before(&storage, &source, target(&target_id), message);
+
+        let fork = crate::open_stored_session(target_id.id(), &storage);
+        if known {
+            result.unwrap();
+            assert_eq!(
+                serde_json::to_value(history_messages(fork.unwrap().messages().to_vec())).unwrap(),
+                serde_json::to_value(kept).unwrap()
+            );
+        } else {
+            assert!(matches!(result, Err(SessionForkError::UnknownPrompt(id)) if id == message));
+            assert!(fork.is_err());
+        }
     }
 
     #[test]

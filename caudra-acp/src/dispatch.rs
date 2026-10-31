@@ -13,7 +13,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::mark_opened;
 use flume::WeakSender;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ use tracing::{debug, warn};
 
 use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
-use crate::catalog::MODELS_LIST;
+use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
 use crate::child_work::{
     SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session, unknown_task,
 };
@@ -44,7 +44,9 @@ use crate::methods;
 use crate::outbound::{
     Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
 };
+use crate::prompt_queue::{QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE};
 use crate::restore::{read_stored, replay_stored, size_stored};
+use crate::rewind;
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 
@@ -199,8 +201,13 @@ impl Server {
         }
         if self.client(caller.connection).is_none()
             && (method.starts_with(SESSION_METHOD_PREFIX)
-                || method == SESSION_READ
-                || method == SESSION_UNFOLLOW)
+                || [
+                    SESSION_READ,
+                    SESSION_UNFOLLOW,
+                    rewind::SESSION_FORK_BEFORE,
+                    rewind::SESSION_REWIND,
+                ]
+                .contains(&method))
         {
             return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
         }
@@ -209,7 +216,9 @@ impl Server {
             SESSION_NEW => self.new_session(caller, &raw),
             SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
             SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
-            SESSION_FORK => self.fork_session(caller, raw),
+            SESSION_FORK => self.fork_session(caller, raw, None),
+            rewind::SESSION_FORK_BEFORE => self.fork_before(caller, raw),
+            rewind::SESSION_REWIND => self.rewind(caller, &raw),
             SESSION_LIST => self.list_stored_sessions(caller, &raw),
             SESSION_READ => self.read_session(caller, &raw),
             SESSION_UNFOLLOW => {
@@ -240,9 +249,10 @@ impl Server {
             }
             TASK_KILL => self.kill_task(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),
-            MODELS_LIST => {
-                let result = ext_response(&self.model_catalog());
-                self.respond(caller, result);
+            MODELS_LIST => self.list_models(caller),
+            MODELS_FAVORITE => self.mark_favorite(caller, &raw),
+            QUEUE_LIST | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE => {
+                self.queue_request(method, caller, &raw)
             }
             _ => self.respond(caller, Err(AcpError::method_not_found())),
         }
@@ -561,8 +571,9 @@ impl Server {
     }
 
     /// A fork of a session this process runs carries its live permission
-    /// mode; a stored one carries the mode it saved.
-    fn fork_session(&mut self, caller: Caller, raw: Value) {
+    /// mode; a stored one carries the mode it saved. One `before` a prompt
+    /// keeps only what came before it.
+    pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, before: Option<CaudraId>) {
         let request: ForkSessionRequest = match parse_params(&raw) {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
@@ -597,6 +608,7 @@ impl Server {
             source,
             request,
             permission_mode,
+            before,
         };
         self.start(caller, fork, start);
     }
@@ -858,7 +870,7 @@ impl Server {
 
     /// The session `sid` names, to a connection attached to it; to any other
     /// it is as unknown as a session nobody runs.
-    fn attached(
+    pub(crate) fn attached(
         &self,
         sid: &SessionId,
         connection: ConnectionId,
@@ -999,6 +1011,7 @@ impl Server {
         }
         for slot in self.sessions.values_mut() {
             match slot {
+                SessionSlot::Active(state) if state.withdraw_queued(&caller) => return,
                 SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
                 SessionSlot::Active(_) | SessionSlot::Stopping { .. } => {}
                 SessionSlot::Starting { queued, .. } | SessionSlot::Closing { queued, .. } => {
@@ -1206,6 +1219,7 @@ mod tests {
     };
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
+    use caudra_agent::mentions::Mention;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
     use caudra_agent::tools::native;
@@ -1230,6 +1244,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
+    use url::Url;
 
     use super::*;
     use crate::asks::{
@@ -1248,6 +1263,7 @@ mod tests {
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
     use crate::server::Hosting;
+    use crate::session::LINK_OUTSIDE_TREE;
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
@@ -1279,6 +1295,8 @@ mod tests {
     const SHM_SUFFIX: &str = "-shm";
     const STRUCTURED_CALL: &str = "structured-call";
     const STRUCTURED_TEXT: &str = "λ\n";
+    const LINKED_FILE: &str = "notes.md";
+    const LINKED_DIRECTORY: &str = "project";
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -3567,7 +3585,7 @@ mod tests {
         test.server
             .handle_message(request(PROMPT_ID, MODELS_LIST, json!({})));
 
-        let listed = test.next_message();
+        let listed = test.awaited_message();
         assert_eq!(listed["id"], PROMPT_ID);
         let catalog = &listed["result"];
         assert_eq!(catalog["defaultModel"], test.server.default_model.spec());
@@ -3928,5 +3946,48 @@ mod tests {
                 .unwrap()
                 .starts_with(UNKNOWN_CONFIG_OPTION)
         );
+    }
+
+    /// A prompt linking a file in the session's directory hands the agent
+    /// that file as a mention; one linking a file outside it is refused and
+    /// starts no turn.
+    #[test_case(true ; "inside")]
+    #[test_case(false ; "outside")]
+    fn a_prompt_reads_the_files_it_links_in_the_sessions_directory(inside: bool) {
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().canonicalize().unwrap();
+        let root = outside.join(LINKED_DIRECTORY);
+        fs::create_dir(&root).unwrap();
+        let file = match inside {
+            true => root.join(LINKED_FILE),
+            false => outside.join(LINKED_FILE),
+        };
+        fs::write(&file, PROMPT_TEXT).unwrap();
+        let mut test = TestServer::with_session();
+        test.session_mut().cwd = root;
+        let inputs = agent_inputs(&mut test);
+        let sid = test.sid.clone();
+        let uri = Url::from_file_path(&file).unwrap().to_string();
+
+        test.server.handle_message(request(
+            PROMPT_ID,
+            SESSION_PROMPT,
+            json!({"sessionId": sid, "prompt": [
+                {"type": "text", "text": PROMPT_TEXT},
+                {"type": "resource_link", "name": LINKED_FILE, "uri": uri},
+            ]}),
+        ));
+
+        let taken = inputs.try_recv().ok().map(|input| input.mentions);
+        if inside {
+            assert_eq!(taken, Some(vec![Mention::new(LINKED_FILE, None)]));
+        } else {
+            assert_eq!(taken, None);
+            let refused = test.next_message();
+            assert_eq!(
+                refused["error"]["data"],
+                format!("{LINK_OUTSIDE_TREE}: {uri}")
+            );
+        }
     }
 }

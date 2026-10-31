@@ -50,6 +50,8 @@ const SESSION_COLUMNS: &str = "s.id, s.title, s.cwd, s.workspace_source, s.works
      s.updated_at, s.history_item_count, s.subagent_item_count";
 const RELEVANCE_ORDER: &str = "score DESC, s.updated_at DESC, s.id DESC, d.doc";
 const NEWEST_ORDER: &str = "d.at_ms DESC, s.updated_at DESC, s.id DESC, d.doc";
+const ARCHIVED: &str = "s.archived_at IS NOT NULL";
+const UNARCHIVED: &str = "s.archived_at IS NULL";
 const PAYLOAD_FIELD: &str = "history payload";
 const KIND_FIELD: &str = "history_search_docs.kind";
 const AT_FIELD: &str = "history_search_docs.at_ms";
@@ -338,6 +340,9 @@ fn filters(query: &HistoryQuery) -> Result<(String, Vec<SqlValue>), SessionError
         let (local, anchor) = local_source();
         clauses.push(local.to_owned());
         values.push(anchor);
+    }
+    if let Some(archived) = query.archived {
+        clauses.push(if archived { ARCHIVED } else { UNARCHIVED }.to_owned());
     }
     if let Some(kinds) = &query.kinds {
         clauses.push(in_list("d.kind", kinds.len()));
@@ -681,6 +686,35 @@ mod tests {
 
         let sessions: Vec<CaudraId> = page.hits.iter().map(|hit| hit.reference.session).collect();
         assert_eq!(sessions, [listed.id]);
+    }
+
+    #[test_case(Some(true), &[true] ; "only_archived")]
+    #[test_case(Some(false), &[false] ; "only_unarchived")]
+    #[test_case(None, &[false, true] ; "either")]
+    fn archived_picks_sessions_by_their_archive(archived: Option<bool>, expected: &[bool]) {
+        let (_temp, mut database) = database();
+        let kept = session_with(PROJECT, TITLE, vec![user(RETRY_LOOP)]);
+        let archive = session_with(PROJECT, TITLE, vec![user(LOOP_RETRY)]);
+        for session in [&kept, &archive] {
+            database.save(session, None).unwrap();
+        }
+        database.set_archived(archive.id, true).unwrap();
+        catch_up(&database, &HistoryScope::All);
+
+        let page = database
+            .search_history(&HistoryQuery {
+                archived,
+                ..query("retry loop")
+            })
+            .unwrap();
+
+        let mut found: Vec<bool> = page
+            .hits
+            .iter()
+            .map(|hit| hit.reference.session == archive.id)
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, expected);
     }
 
     #[test_case(true, 3; "counted")]

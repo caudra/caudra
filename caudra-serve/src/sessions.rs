@@ -1,7 +1,8 @@
 //! The session routes beside ACP: keyword search over stored history, the
-//! directories stored sessions run in, and which sessions another process
-//! holds open. Listing sessions needs no route of its own, since ACP
-//! `session/list` already lists them, a page at a time.
+//! directories stored sessions run in, which sessions another process holds
+//! open, and how the user arranged them: pinned, archived and named. Listing
+//! sessions needs no route of its own, since ACP `session/list` and the
+//! grouped listings already list them, a page at a time.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,23 +11,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Json;
-use axum::extract::{RawQuery, State};
+use axum::extract::{self, RawQuery, State};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::RELEASE_SUPPORTED;
 use caudra_storage::history_search::{
     HistoryHit, HistoryQuery, HistoryScope, ProjectScope, Snippet,
 };
-use caudra_storage::id::CaudraId;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
-    HeldSession as LeasedSession, OpenSession, SessionDatabase, SessionError, SessionLocation,
-    session_holders,
+    HeldSession as LeasedSession, OpenSession, Pin, SessionArrangement, SessionDatabase,
+    SessionError, SessionLease, SessionLocation, normalize_title, session_holders,
 };
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use jiff::Timestamp;
-#[cfg(test)]
-use serde::Deserialize;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::task::{self, JoinError};
 use url::form_urlencoded;
 
@@ -38,6 +37,9 @@ pub(crate) const HELD_PATH: &str = "/api/sessions/held";
 pub(crate) const PROJECTS_PATH: &str = "/api/sessions/projects";
 const QUERY_FIELD: &str = "q";
 const PROJECT_FIELD: &str = "project";
+pub(crate) const ARCHIVED_FIELD: &str = "archived";
+const ARCHIVED_ONLY: &str = "true";
+const UNARCHIVED_ONLY: &str = "false";
 /// The most sessions one search answers with.
 const SEARCH_LIMIT: usize = 50;
 /// A session answers a search once, with its best match.
@@ -49,6 +51,10 @@ const MILLIS_PER_SECOND: u64 = 1_000;
 const NO_QUERY: &str = "pass the words to search for as q, such as /api/sessions/search?q=deploy";
 const RELATIVE_PROJECT: &str = "project must be the absolute path of a directory";
 const STORE_UNREADABLE: &str = "the session store could not be read";
+const BAD_ARCHIVED: &str = "archived must be true or false";
+const NOTHING_TO_CHANGE: &str = "name what to change: pinned, pinOrder, archived or title";
+const UNPINNED_ORDER: &str = "pinOrder pins the session, so it cannot go with pinned: false";
+const BLANK_TITLE: &str = "title must have a word in it";
 
 /// Every session whose lease the server's own host holds: starting,
 /// running, closing, or being deleted. A lease names its process only on
@@ -82,8 +88,20 @@ pub(crate) enum SessionsRefusal {
     NoQuery,
     #[error("{RELATIVE_PROJECT}")]
     RelativeProject,
-    #[error("session search: {0}")]
-    Search(#[from] SessionError),
+    #[error("{BAD_ARCHIVED}")]
+    BadArchived,
+    #[error("{NOTHING_TO_CHANGE}")]
+    NothingToChange,
+    #[error("{UNPINNED_ORDER}")]
+    UnpinnedOrder,
+    #[error("{BLANK_TITLE}")]
+    BlankTitle,
+    #[error("there is no saved session {0}")]
+    UnknownSession(String),
+    #[error("session {0} is open, so only what runs it can rename it")]
+    Open(String),
+    #[error("session store: {0}")]
+    Store(#[from] SessionError),
     #[error("session store task: {0}")]
     Task(#[from] JoinError),
 }
@@ -91,10 +109,18 @@ pub(crate) enum SessionsRefusal {
 impl IntoResponse for SessionsRefusal {
     fn into_response(self) -> Response {
         match self {
-            Self::NoQuery | Self::RelativeProject => {
+            Self::NoQuery
+            | Self::RelativeProject
+            | Self::BadArchived
+            | Self::NothingToChange
+            | Self::UnpinnedOrder
+            | Self::BlankTitle
+            | Self::Store(SessionError::LimitExceeded { .. }) => {
                 (StatusCode::BAD_REQUEST, self.to_string()).into_response()
             }
-            Self::Search(_) | Self::Task(_) => {
+            Self::UnknownSession(_) => (StatusCode::NOT_FOUND, self.to_string()).into_response(),
+            Self::Open(_) => (StatusCode::CONFLICT, self.to_string()).into_response(),
+            Self::Store(_) | Self::Task(_) => {
                 tracing::error!(error = %self, "session route failed");
                 (StatusCode::INTERNAL_SERVER_ERROR, STORE_UNREADABLE).into_response()
             }
@@ -113,6 +139,142 @@ pub(crate) struct SessionMatch {
     snippet: Vec<Segment>,
     /// When the matched item was made.
     time: Timestamp,
+    #[serde(flatten)]
+    arrangement: Arrangement,
+}
+
+/// Where the user placed a session, as every listed row carries it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Arrangement {
+    pinned: bool,
+    /// Its place among the pinned sessions, lowest first; `None` unpinned.
+    pin_order: Option<i64>,
+    /// Unix seconds.
+    archived_at: Option<u64>,
+}
+
+impl From<SessionArrangement> for Arrangement {
+    fn from(arrangement: SessionArrangement) -> Self {
+        Self {
+            pinned: arrangement.pin_order.is_some(),
+            pin_order: arrangement.pin_order,
+            archived_at: arrangement.archived_at,
+        }
+    }
+}
+
+/// What `PATCH /api/sessions/{id}` asks to change. Any field left out stays.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct SessionChange {
+    pinned: Option<bool>,
+    /// Pins the session at this place, which pinned sessions may share.
+    pin_order: Option<i64>,
+    archived: Option<bool>,
+    title: Option<String>,
+}
+
+/// A [`SessionChange`] checked and put in the store's terms.
+struct Rearrangement {
+    pin: Option<Pin>,
+    archived: Option<bool>,
+    title: Option<String>,
+}
+
+impl TryFrom<SessionChange> for Rearrangement {
+    type Error = SessionsRefusal;
+
+    fn try_from(change: SessionChange) -> Result<Self, Self::Error> {
+        let pin = match (change.pinned, change.pin_order) {
+            (None, None) => None,
+            (Some(false), None) => Some(Pin::Unpinned),
+            (Some(true), None) => Some(Pin::Pinned),
+            (None | Some(true), Some(order)) => Some(Pin::At(order)),
+            (Some(false), Some(_)) => return Err(SessionsRefusal::UnpinnedOrder),
+        };
+        let title = change
+            .title
+            .map(|title| normalize_title(&title))
+            .map(|title| {
+                if title.is_empty() {
+                    Err(SessionsRefusal::BlankTitle)
+                } else {
+                    Ok(title)
+                }
+            })
+            .transpose()?;
+        if pin.is_none() && change.archived.is_none() && title.is_none() {
+            return Err(SessionsRefusal::NothingToChange);
+        }
+        Ok(Self {
+            pin,
+            archived: change.archived,
+            title,
+        })
+    }
+}
+
+impl Rearrangement {
+    /// Renames first, so a session open elsewhere keeps its pin and
+    /// archive as they were too. The rename holds the session's lease, as
+    /// the TUI's rename of a closed session does. Blocks.
+    fn apply(self, state_dir: &StateDir, id: &str) -> Result<SessionPlacement, SessionsRefusal> {
+        let unknown = || SessionsRefusal::UnknownSession(id.to_owned());
+        let session = id.parse::<SessionRef>().map_err(|_| unknown())?.id();
+        let database = SessionDatabase::open_state(state_dir)?;
+        let known = |result: Result<(), SessionError>| match result {
+            Err(SessionError::Storage(StorageError::NotFound(_))) => Err(unknown()),
+            other => other.map_err(SessionsRefusal::from),
+        };
+        if let Some(title) = &self.title {
+            let lease = match SessionLease::acquire(state_dir, session) {
+                Err(SessionError::SessionInUse { .. }) => {
+                    return Err(SessionsRefusal::Open(id.to_owned()));
+                }
+                lease => lease?,
+            };
+            known(database.rename(&lease, title))?;
+        }
+        if let Some(pin) = self.pin {
+            known(database.set_pin(session, pin))?;
+        }
+        if let Some(archived) = self.archived {
+            known(database.set_archived(session, archived))?;
+        }
+        let arrangement = database
+            .arrangements()?
+            .remove(&session)
+            .unwrap_or_default();
+        Ok(SessionPlacement {
+            id: id.to_owned(),
+            title: self.title,
+            arrangement: arrangement.into(),
+        })
+    }
+}
+
+/// How a session stands once a change was made: its new title when the
+/// change named one, and where it now sits.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct SessionPlacement {
+    id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(flatten)]
+    arrangement: Arrangement,
+}
+
+/// Whether a listing's `archived` asks for the archived sessions, which
+/// it lists alone, or for the others, as it does without it.
+pub(crate) fn archived_only(value: Option<&str>) -> Option<bool> {
+    match value {
+        None | Some(UNARCHIVED_ONLY) => Some(false),
+        Some(ARCHIVED_ONLY) => Some(true),
+        Some(_) => None,
+    }
 }
 
 /// A run of snippet text, `matched` where it is one of the searched words.
@@ -149,20 +311,26 @@ impl HeldSession {
 struct SearchRequest {
     words: String,
     project: Option<PathBuf>,
+    archived: bool,
 }
 
 impl SearchRequest {
     /// `q` is required. `project` is optional, and all projects without it.
+    /// `archived=true` searches only the archived sessions, which every
+    /// other search leaves out.
     fn parse(query: &str) -> Result<Self, SessionsRefusal> {
         let mut words = None;
         let mut project = None;
+        let mut archived = None;
         for (name, value) in form_urlencoded::parse(query.as_bytes()) {
             match name.as_ref() {
                 QUERY_FIELD if words.is_none() => words = Some(value.into_owned()),
                 PROJECT_FIELD if project.is_none() => project = Some(value.into_owned()),
+                ARCHIVED_FIELD if archived.is_none() => archived = Some(value.into_owned()),
                 _ => {}
             }
         }
+        let archived = archived_only(archived.as_deref()).ok_or(SessionsRefusal::BadArchived)?;
         let words = words
             .filter(|words| !words.trim().is_empty())
             .ok_or(SessionsRefusal::NoQuery)?;
@@ -175,7 +343,11 @@ impl SearchRequest {
         {
             return Err(SessionsRefusal::RelativeProject);
         }
-        Ok(Self { words, project })
+        Ok(Self {
+            words,
+            project,
+            archived,
+        })
     }
 
     /// Catches the index up with the scope first, as the TUI's search does,
@@ -202,11 +374,21 @@ impl SearchRequest {
             per_session_cap: Some(MATCHES_PER_SESSION),
             count_matches: false,
             listed_only: true,
+            archived: Some(self.archived),
             ..HistoryQuery::new(self.words, scope)
         };
         let database = SessionDatabase::open_read_only(state_dir)?;
         let hits = database.search_history(&query)?.hits;
-        Ok(hits.into_iter().map(session_match).collect())
+        let mut arrangements = database.arrangements()?;
+        Ok(hits
+            .into_iter()
+            .map(|hit| {
+                let arrangement = arrangements
+                    .remove(&hit.reference.session)
+                    .unwrap_or_default();
+                session_match(hit, arrangement)
+            })
+            .collect())
     }
 }
 
@@ -245,6 +427,20 @@ pub(crate) async fn search(
     let state_dir = state.state_dir.clone();
     let matches = task::spawn_blocking(move || request.run(&state_dir)).await??;
     Ok(Json(matches))
+}
+
+/// `PATCH /api/sessions/{id}`: pins, unpins or moves a saved session among
+/// the pinned ones, archives or unarchives it, or renames it, as the body
+/// asks, and answers where it now stands.
+pub(crate) async fn arrange(
+    State(state): State<Arc<AppState>>,
+    extract::Path(id): extract::Path<String>,
+    Json(change): Json<SessionChange>,
+) -> Result<Json<SessionPlacement>, SessionsRefusal> {
+    let rearrangement = Rearrangement::try_from(change)?;
+    let state_dir = state.state_dir.clone();
+    let placement = task::spawn_blocking(move || rearrangement.apply(&state_dir, &id)).await??;
+    Ok(Json(placement))
 }
 
 /// `GET /api/sessions/projects`: every directory a session `session/list`
@@ -306,13 +502,14 @@ pub(crate) fn split_holders(
     (own, elsewhere)
 }
 
-fn session_match(hit: HistoryHit) -> SessionMatch {
+fn session_match(hit: HistoryHit, arrangement: SessionArrangement) -> SessionMatch {
     SessionMatch {
         id: hit.reference.session,
         title: hit.session_title,
         cwd: hit.project,
         snippet: segments(&hit.snippet),
         time: timestamp(hit.at_ms),
+        arrangement: arrangement.into(),
     }
 }
 
@@ -365,6 +562,7 @@ pub(crate) fn search_path(words: &str, project: Option<&str>) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::env;
+    use std::fs;
     use std::io::{self, BufRead, BufReader, Write};
     use std::ops::Range;
     use std::path::Path;
@@ -382,6 +580,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::SERVE_LIMITS;
     use crate::acp_socket::SOCKET_LIMITS;
+    use crate::grouped::{GroupedSession, SessionPage};
     use crate::projects::SESSION_PATH;
     use crate::removals::IdleClose;
     use crate::test_server::{Echo, Reply, TestServer};
@@ -408,6 +607,18 @@ pub(crate) mod tests {
     /// One more session than an ACP `session/list` page holds.
     const PAST_A_PAGE: u64 = 101;
     const TAKE_OVER_FIELD: &str = "takeOver";
+    const RENAMED: &str = "Ship the release";
+    const UNTIDY_RENAME: &str = "  Ship   the\nrelease ";
+    const PIN_PLACE: i64 = 4;
+    const UNKNOWN_FIELD_STATUS: StatusCode = StatusCode::UNPROCESSABLE_ENTITY;
+    /// Where the web client's tests read the session rows the API answers.
+    const WEB_FIXTURES: &str = "web/src/sessions/fixtures/serve";
+    /// Set to `1`, rewrites the web client's fixtures instead of checking them.
+    const BLESS: &str = "CAUDRA_SERVE_BLESS";
+    const FIXTURE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+    const FIXTURE_CWD: &str = "/work/project";
+    const FIXTURE_TIME: i64 = 1_793_000_000;
+    const FIXTURE_ARCHIVED_AT: u64 = 1_793_000_600;
 
     /// A stored message the index reads as it reads the agent's own.
     #[derive(Clone, Serialize, Deserialize)]
@@ -468,6 +679,229 @@ pub(crate) mod tests {
             .into_iter()
             .map(|found| found.id)
             .collect()
+    }
+
+    fn archived_search_path(archived: &str) -> String {
+        format!(
+            "{}&{ARCHIVED_FIELD}={archived}",
+            search_path(SEARCHED, None)
+        )
+    }
+
+    fn patch(server: &TestServer, id: CaudraId, change: Value) -> Reply {
+        let token = server.device_token();
+        let path = SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string());
+        server.send(Method::PATCH, &path, |request| {
+            request.bearer_auth(token).json(&change)
+        })
+    }
+
+    fn patch_ok(server: &TestServer, id: CaudraId, change: Value) -> SessionPlacement {
+        let reply = patch(server, id, change);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn arrangement_of(server: &TestServer, id: CaudraId) -> Arrangement {
+        get_ok::<Vec<SessionMatch>>(server, &search_path(SEARCHED, None))
+            .into_iter()
+            .find(|found| found.id == id)
+            .unwrap()
+            .arrangement
+    }
+
+    fn pinned_at(pin_order: i64) -> Arrangement {
+        Arrangement {
+            pinned: true,
+            pin_order: Some(pin_order),
+            archived_at: None,
+        }
+    }
+
+    /// Checks `value` against the web client's fixture `name`, so its parsers
+    /// read what the API answers.
+    fn web_fixture(name: &str, value: &Value) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(WEB_FIXTURES)
+            .join(format!("{name}.json"));
+        let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+        if env::var(BLESS).as_deref() == Ok("1") {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &expected).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            expected,
+            "{} differs; {BLESS}=1 rewrites it",
+            path.display()
+        );
+    }
+
+    /// What the web client parses: the change it sends, where the change
+    /// left the session, and the rows a search and a sidebar page list.
+    #[test]
+    fn session_rows_speak_what_the_web_client_reads() {
+        let id: CaudraId = FIXTURE_ID.parse().unwrap();
+        let change =
+            json!({"pinned": true, "pinOrder": PIN_PLACE, "archived": false, "title": RENAMED});
+        web_fixture("session-change", &change);
+        assert!(serde_json::from_value::<SessionChange>(change).is_ok());
+        let placement = SessionPlacement {
+            id: SessionRef::from(id).to_string(),
+            title: Some(RENAMED.to_owned()),
+            arrangement: pinned_at(PIN_PLACE),
+        };
+        web_fixture("session-placement", &json!(placement));
+        let found = SessionMatch {
+            id,
+            title: RENAMED.to_owned(),
+            cwd: FIXTURE_CWD.to_owned(),
+            snippet: vec![
+                Segment {
+                    text: GOOD.to_owned(),
+                    matched: false,
+                },
+                Segment {
+                    text: SEARCHED.to_owned(),
+                    matched: true,
+                },
+            ],
+            time: Timestamp::from_second(FIXTURE_TIME).unwrap(),
+            arrangement: Arrangement {
+                pinned: false,
+                pin_order: None,
+                archived_at: Some(FIXTURE_ARCHIVED_AT),
+            },
+        };
+        web_fixture("session-matches", &json!([found]));
+        let page = SessionPage {
+            sessions: vec![GroupedSession {
+                id: SessionRef::from(id).to_string(),
+                cwd: FIXTURE_CWD.to_owned(),
+                title: RENAMED.to_owned(),
+                name: BEST.to_owned(),
+                arrangement: pinned_at(PIN_PLACE),
+            }],
+            next_cursor: None,
+        };
+
+        web_fixture("session-page", &json!(page));
+    }
+
+    #[test_case(json!({"pinned": true}), pinned_at(0) ; "pinned_goes_after_the_others")]
+    #[test_case(json!({"pinOrder": PIN_PLACE}), pinned_at(PIN_PLACE) ; "pin_order_pins_at_that_place")]
+    #[test_case(json!({"pinned": false}), Arrangement::default() ; "unpinning_an_unpinned_session")]
+    fn a_change_answers_where_the_session_now_stands(change: Value, expected: Arrangement) {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let id = seed(&server.state_dir, &cwd, BEST);
+
+        let placement = patch_ok(&server, id, change);
+
+        let expected = SessionPlacement {
+            id: SessionRef::from(id).to_string(),
+            title: None,
+            arrangement: expected,
+        };
+        assert_eq!(placement, expected);
+        assert_eq!(arrangement_of(&server, id), expected.arrangement);
+    }
+
+    #[test]
+    fn archived_sessions_answer_only_a_search_for_them() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let kept = seed(&server.state_dir, &cwd, BEST);
+        let archived = seed(&server.state_dir, &cwd, GOOD);
+
+        let placement = patch_ok(&server, archived, json!({"archived": true}));
+
+        assert!(placement.arrangement.archived_at.is_some());
+        assert_eq!(search_ids(&server, SEARCHED, None), [kept]);
+        let found: Vec<SessionMatch> = get_ok(&server, &archived_search_path(ARCHIVED_ONLY));
+        assert_eq!(
+            found.iter().map(|found| found.id).collect::<Vec<_>>(),
+            [archived]
+        );
+        assert_eq!(found[0].arrangement, placement.arrangement);
+        patch_ok(&server, archived, json!({"archived": false}));
+        let mut both = search_ids(&server, SEARCHED, None);
+        both.sort();
+        let mut expected = [kept, archived];
+        expected.sort();
+        assert_eq!(both, expected);
+    }
+
+    /// The TUI's session picker lists a closed session by the title stored
+    /// for it, which is the one a rename writes.
+    #[test]
+    fn a_rename_is_the_title_the_tui_lists() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let id = seed(&server.state_dir, &cwd, BEST);
+
+        let placement = patch_ok(&server, id, json!({"title": UNTIDY_RENAME, "pinned": true}));
+
+        assert_eq!(placement.title.as_deref(), Some(RENAMED));
+        let listed =
+            Session::<Message, Value, Value>::list(&cwd.to_string_lossy(), &server.state_dir)
+                .unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .map(|summary| (summary.id, summary.title.as_str()))
+                .collect::<Vec<_>>(),
+            [(id, RENAMED)]
+        );
+    }
+
+    /// What runs a session owns its title, so a rename waits until it
+    /// closes, and the rest of the change waits with it.
+    #[test]
+    fn renaming_an_open_session_is_refused_whole() {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let id = seed(&server.state_dir, &cwd, BEST);
+        let _holder = LeaseHolder::spawn(&server.state_dir, id);
+
+        let reply = patch(&server, id, json!({"title": RENAMED, "pinned": true}));
+
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{}", reply.body);
+        assert_eq!(arrangement_of(&server, id), Arrangement::default());
+        assert_eq!(
+            patch_ok(&server, id, json!({"pinned": true})).arrangement,
+            pinned_at(0)
+        );
+    }
+
+    #[test_case(json!({}), StatusCode::BAD_REQUEST, Some(NOTHING_TO_CHANGE) ; "nothing_to_change")]
+    #[test_case(json!({"pinned": false, "pinOrder": 1}), StatusCode::BAD_REQUEST, Some(UNPINNED_ORDER) ; "order_without_a_pin")]
+    #[test_case(json!({"title": BLANK}), StatusCode::BAD_REQUEST, Some(BLANK_TITLE) ; "blank_title")]
+    #[test_case(json!({"colour": "red"}), UNKNOWN_FIELD_STATUS, None ; "unknown_field")]
+    fn malformed_change_is_refused(change: Value, status: StatusCode, refusal: Option<&str>) {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        let id = seed(&server.state_dir, &cwd, BEST);
+
+        let reply = patch(&server, id, change);
+
+        assert_eq!(reply.status, status, "{}", reply.body);
+        if let Some(refusal) = refusal {
+            assert_eq!(reply.body, refusal);
+        }
+        assert_eq!(arrangement_of(&server, id), Arrangement::default());
+    }
+
+    #[test_case(json!({"pinned": true}) ; "pin")]
+    #[test_case(json!({"title": RENAMED}) ; "rename")]
+    fn changing_a_session_never_saved_is_not_found(change: Value) {
+        let server = TestServer::start();
+        let (_dir, cwd) = project();
+        seed(&server.state_dir, &cwd, BEST);
+
+        let reply = patch(&server, CaudraId::generate(), change);
+
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     }
 
     #[test]
@@ -648,6 +1082,7 @@ pub(crate) mod tests {
     #[test_case(SEARCH_PATH.to_owned(), NO_QUERY ; "no_query")]
     #[test_case(search_path(BLANK, None), NO_QUERY ; "blank_query")]
     #[test_case(search_path(SEARCHED, Some(RELATIVE)), RELATIVE_PROJECT ; "relative_project")]
+    #[test_case(archived_search_path(BLANK), BAD_ARCHIVED ; "archived_neither_true_nor_false")]
     fn malformed_search_is_refused(path: String, refusal: &str) {
         let server = TestServer::start();
 

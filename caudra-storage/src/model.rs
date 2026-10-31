@@ -134,16 +134,38 @@ pub fn read_recents(dir: &StateDir) -> Vec<String> {
 /// answers the list as stored. The error reaches the caller because the user
 /// asked for this change and has to hear when it did not stick.
 pub fn toggle_favorite(dir: &StateDir, spec: &str) -> Result<Vec<String>, StorageError> {
+    mark_favorite(dir, spec, |marked| !marked)
+}
+
+/// Marks or unmarks `spec` whatever it was, so a client that missed
+/// another's change still gets the state it asked for.
+pub fn set_favorite(
+    dir: &StateDir,
+    spec: &str,
+    favorite: bool,
+) -> Result<Vec<String>, StorageError> {
+    mark_favorite(dir, spec, |_| favorite)
+}
+
+/// Gives `spec` the mark `wanted` picks from the one it has, a new one
+/// first, and answers the list as stored.
+fn mark_favorite(
+    dir: &StateDir,
+    spec: &str,
+    wanted: impl FnOnce(bool) -> bool,
+) -> Result<Vec<String>, StorageError> {
     state::update(
         dir,
         SCOPE_GLOBAL,
         FAVORITES,
         |favorites: &mut Vec<String>| {
-            match favorites.iter().position(|favorite| favorite == spec) {
-                Some(index) => {
+            let position = favorites.iter().position(|favorite| favorite == spec);
+            match (position, wanted(position.is_some())) {
+                (Some(index), false) => {
                     favorites.remove(index);
                 }
-                None => favorites.insert(0, spec.to_owned()),
+                (None, true) => favorites.insert(0, spec.to_owned()),
+                (Some(_), true) | (None, false) => {}
             }
             favorites.clone()
         },
@@ -329,6 +351,19 @@ mod tests {
         let favorites = toggle_favorite(&dir, PLAN_MODEL).unwrap();
         assert_eq!(favorites, [BUILD_MODEL]);
         assert_eq!(read_favorites(&dir), favorites);
+    }
+
+    #[test_case(true, &[BUILD_MODEL, PLAN_MODEL] ; "marking_a_favorite_keeps_its_place")]
+    #[test_case(false, &[BUILD_MODEL] ; "unmarking_removes_it")]
+    fn set_favorite_gives_the_mark_asked_for_whatever_it_was(favorite: bool, expected: &[&str]) {
+        let (_tmp, dir) = state_dir();
+        toggle_favorite(&dir, PLAN_MODEL).unwrap();
+        toggle_favorite(&dir, BUILD_MODEL).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(set_favorite(&dir, PLAN_MODEL, favorite).unwrap(), expected);
+        }
+        assert_eq!(read_favorites(&dir), expected);
     }
 
     #[test]

@@ -155,6 +155,8 @@ pub(crate) enum ProjectError {
     Stopped(#[from] JoinError),
     #[error("cursor {0} was not issued by this listing")]
     BadCursor(String),
+    #[error("archived must be true or false, not {0}")]
+    BadArchived(String),
     #[error(
         "session {0} is still moving out of a worktree being removed. Ask again once the removal ends"
     )]
@@ -171,9 +173,10 @@ impl ProjectError {
             | Self::Unmoved { .. }
             | Self::Stopped(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Worktree(error) => worktree_status(error),
-            Self::Relative(_) | Self::NotADirectory { .. } | Self::BadCursor(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::Relative(_)
+            | Self::NotADirectory { .. }
+            | Self::BadCursor(_)
+            | Self::BadArchived(_) => StatusCode::BAD_REQUEST,
             Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
                 StatusCode::NOT_FOUND
             }
@@ -1341,12 +1344,13 @@ mod tests {
         WORKTREE_LIFETIME, WORKTREE_PATH, Worktree, named, path_id, worktree_status,
     };
     use crate::auth::LOCALHOST;
+    use crate::grouped::PROJECT_SESSIONS_PATH;
     #[cfg(unix)]
-    use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+    use crate::grouped::WORKTREE_SESSIONS_PATH;
     #[cfg(unix)]
     use crate::removals::Wait;
     use crate::removals::{Holders, IdleClose};
-    use crate::sessions::HostSessions;
+    use crate::sessions::{ARCHIVED_FIELD, HostSessions};
     #[cfg(unix)]
     use crate::terminal::{OpenRequest, TerminalId, TerminalRefusal, Terminals};
     use crate::test_server::{
@@ -1434,8 +1438,9 @@ mod tests {
     const ROOT_FIELD: &str = "root";
     const WORKTREES_FIELD: &str = "worktrees";
     const CWD_FIELD: &str = "cwd";
-    #[cfg(unix)]
     const SESSIONS_FIELD: &str = "sessions";
+    const PIN_ORDER_FIELD: &str = "pinOrder";
+    const ARCHIVED_AT_FIELD: &str = "archivedAt";
     #[cfg(unix)]
     const NEXT_CURSOR_FIELD: &str = "nextCursor";
     #[cfg(unix)]
@@ -3217,6 +3222,70 @@ mod tests {
 
         assert_eq!(worktree_row, expected(&in_linked), "{UNGROUPED}");
         assert_eq!(project_row, expected(&in_main), "{UNGROUPED}");
+    }
+
+    /// A row lists its pinned sessions first and its archived ones only on
+    /// their own, as the browser arranged them.
+    #[test]
+    fn a_row_lists_pinned_sessions_first_and_archived_ones_apart() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let mut saved = Vec::new();
+        let server = TestServer::start_with_projects(SERVE_LIMITS, |state_dir| {
+            saved = [TITLE, OTHER_TITLE, PLAIN]
+                .map(|title| SessionRef::from(save_session(state_dir, &main, title)).to_string())
+                .to_vec();
+            let projects = projects_of(state_dir);
+            projects.add(&main).unwrap();
+            projects
+        });
+        let [plain, pinned, archived] = &saved[..] else {
+            panic!("{saved:?}");
+        };
+        for (id, change) in [
+            (pinned, json!({"pinned": true})),
+            (archived, json!({"archived": true})),
+        ] {
+            let session = SESSION_PATH.replace("{id}", id);
+            let (status, body) = signed_in(&server, Method::PATCH, &session, Some(change));
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let row = PROJECT_SESSIONS_PATH.replace("{id}", &path_id(&main));
+        let listed = |path: &str| {
+            let (status, body) = signed_in(&server, Method::GET, path, None);
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<Value>(&body).unwrap()[SESSIONS_FIELD]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row[ID_FIELD].as_str().unwrap().to_owned(),
+                        row[PIN_ORDER_FIELD].as_i64(),
+                        !row[ARCHIVED_AT_FIELD].is_null(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            listed(&row),
+            [
+                (pinned.clone(), Some(0), false),
+                (plain.clone(), None, false)
+            ]
+        );
+        assert_eq!(
+            listed(&format!("{row}?{ARCHIVED_FIELD}=true")),
+            [(archived.clone(), None, true)]
+        );
+        let (status, _) = signed_in(
+            &server,
+            Method::GET,
+            &format!("{row}?{ARCHIVED_FIELD}=1"),
+            None,
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     /// A page reopening a chat a removal closed reads where the session

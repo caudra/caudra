@@ -181,6 +181,31 @@ impl<T> EditableQueue<T> {
         true
     }
 
+    pub fn update(&self, id: QueueItemId, update: impl FnOnce(&mut T)) -> bool {
+        self.update_with_delivery_guard(id, update, |_| true)
+    }
+
+    /// Moves the item to `index`, or to the back past the end. `false` when
+    /// it is gone or being edited.
+    pub fn move_to(&self, id: QueueItemId, index: usize) -> bool {
+        let mut state = lock(&self.state);
+        let Some(from) = state
+            .items
+            .iter()
+            .position(|item| item.id == id && !item.editing)
+        else {
+            return false;
+        };
+        let Some(item) = state.items.remove(from) else {
+            return false;
+        };
+        let to = index.min(state.items.len());
+        state.items.insert(to, item);
+        drop(state);
+        self.notify();
+        true
+    }
+
     pub fn begin_edit<R>(
         &self,
         id: QueueItemId,
@@ -774,6 +799,32 @@ mod tests {
         assert!(receiver.pop().is_none());
         assert!(queue.finish_edit(first, |text| *text = "edited"));
         assert_eq!(receiver.pop(), Some((first, "edited")));
+    }
+
+    #[test_case(0, &["third", "first", "second"]; "to_the_front")]
+    #[test_case(1, &["first", "third", "second"]; "between")]
+    #[test_case(9, &["first", "second", "third"]; "past_the_end")]
+    fn move_to_puts_the_item_at_the_index(index: usize, order: &[&str]) {
+        let (queue, _receiver) = editable_queue();
+        queue.push("first");
+        queue.push("second");
+        let third = queue.push("third");
+
+        assert!(queue.move_to(third, index));
+
+        assert_eq!(queue.entries(|_, text, _| *text), order);
+    }
+
+    #[test]
+    fn an_item_being_edited_does_not_move() {
+        let (queue, _receiver) = editable_queue();
+        queue.push("first");
+        let second = queue.push("second");
+        queue.begin_edit(second, |_| Some(()));
+
+        assert!(!queue.move_to(second, 0));
+
+        assert_eq!(queue.entries(|_, text, _| *text), ["first", "second"]);
     }
 
     #[test]

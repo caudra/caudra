@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::mem;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::render::RenderHost;
 use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
+use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
@@ -24,7 +25,7 @@ use caudra_agent::types::{
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, ImageMediaType, ImageSource, McpPromptRef, Message,
-    QueueItemId, SteeringQueue, mentions,
+    QueueItemId, SteeringQueue,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -37,6 +38,7 @@ use flume::{Receiver, Sender, WeakSender};
 use serde_json::json;
 use smol::{Timer, future};
 use tracing::{debug, warn};
+use url::Url;
 
 use crate::asks::{
     ClientUpdates, PermissionAsker, present_permission_update, request_permission,
@@ -55,10 +57,16 @@ use crate::outbound::{Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound,
 use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
-use crate::turn::{DRAIN_TIMEOUT, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit};
+use crate::turn::{
+    DRAIN_TIMEOUT, Delivery, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit,
+    resumes,
+};
 use crate::{AcpRuntime, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
+pub(crate) const LINK_OUTSIDE_TREE: &str =
+    "a file resource link must name a file in the session's directory";
+const FILE_SCHEME: &str = "file";
 /// The runs the agent tags its work between turns with, which no stored turn
 /// holds.
 const BETWEEN_TURNS: [u64; 5] = [
@@ -70,7 +78,7 @@ const BETWEEN_TURNS: [u64; 5] = [
 ];
 
 /// What a prompt asks the agent for.
-enum Submission {
+pub(crate) enum Submission {
     Turn(Box<AgentInput>),
     Compact,
 }
@@ -210,7 +218,8 @@ impl SessionState {
 
     /// Registers `caller` as the turn's answer before the agent can finish it.
     /// While one is still owed an answer, a prompt delivered as a steer joins
-    /// the running turn and any other is refused.
+    /// the running turn, one delivered to the queue waits for a turn of its
+    /// own, and any other is refused.
     pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
         let directive = PromptDirective::of(request.meta.as_ref())?;
         let mut pending = locked(&self.pending);
@@ -221,18 +230,23 @@ impl SessionState {
             // A client steers by cancelling and prompting again at once, so
             // that prompt waits for the cancelled turn instead of being refused.
             if owed.cancelled
-                && !directive.steer
+                && directive.delivery != Delivery::Steer
                 && owed.next.is_none()
-                && let Submission::Turn(input) = self.submission(&request.prompt)?
+                && let Submission::Turn(input) =
+                    self.submission(&request.prompt, directive.message)?
             {
                 let echo = self.echo(&caller, &input);
                 owed.next = Some(Leftover::new(caller, directive.identity, *input, echo));
                 return Ok(());
             }
-            if !directive.steer || owed.cancelled {
+            if directive.delivery == Delivery::Queue {
+                return self.enqueue(&pending, caller, directive, &request.prompt);
+            }
+            if directive.delivery != Delivery::Steer || owed.cancelled {
                 return Err(invalid_request(PROMPT_ACTIVE));
             }
-            let Submission::Turn(input) = self.submission(&request.prompt)? else {
+            let Submission::Turn(input) = self.submission(&request.prompt, directive.message)?
+            else {
                 return Err(invalid_request(STEER_COMPACT));
             };
             owed.steers.push(Steer {
@@ -244,7 +258,7 @@ impl SessionState {
             });
             return Ok(());
         }
-        let (sent, echo) = match self.submission(&request.prompt)? {
+        let (sent, echo) = match self.submission(&request.prompt, directive.message)? {
             Submission::Turn(input) => {
                 let echo = self.echo(&caller, &input);
                 (self.handle.input_tx.send(*input).is_ok(), echo)
@@ -262,7 +276,7 @@ impl SessionState {
 
     /// What shows `input` to the session's other connections, unless no
     /// other could see it.
-    fn echo(&self, prompter: &Caller, input: &AgentInput) -> Vec<SessionUpdate> {
+    pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput) -> Vec<SessionUpdate> {
         if self.outbound.reaches_beyond(prompter.connection) {
             translate::prompt_echo(input, &MediaStore::new(&self.handle.state_dir))
         } else {
@@ -271,9 +285,17 @@ impl SessionState {
     }
 
     /// A prompt naming an offered slash command runs it as the TUI does;
-    /// any other text is a turn as typed.
-    fn submission(&self, blocks: &[ContentBlock]) -> Result<Submission, AcpError> {
-        let (message, images) = extract_prompt_content(blocks);
+    /// any other text is a turn as typed, stored under `message_id` when the
+    /// client named one.
+    pub(crate) fn submission(
+        &self,
+        blocks: &[ContentBlock],
+        message_id: Option<CaudraId>,
+    ) -> Result<Submission, AcpError> {
+        let link_root = (!self.remote)
+            .then(|| self.cwd.canonicalize().ok())
+            .flatten();
+        let (message, images, linked) = extract_prompt_content(blocks, link_root.as_deref())?;
         let catalog = self.catalog();
         let (preamble, prompt) = match catalog.route(&message) {
             None => (Vec::new(), None),
@@ -303,14 +325,25 @@ impl SessionState {
                 (Vec::new(), Some(Box::new(prompt)))
             }
         };
-        Ok(Submission::Turn(Box::new(AgentInput {
+        let mut input = AgentInput {
             preamble,
             prompt,
-            ..self.input(message, images)
-        })))
+            ..self.input(message, images, message_id)
+        };
+        for mention in linked {
+            if !input.mentions.contains(&mention) {
+                input.mentions.push(mention);
+            }
+        }
+        Ok(Submission::Turn(Box::new(input)))
     }
 
-    fn input(&self, message: String, images: Vec<ImageSource>) -> AgentInput {
+    fn input(
+        &self,
+        message: String,
+        images: Vec<ImageSource>,
+        message_id: Option<CaudraId>,
+    ) -> AgentInput {
         let mentions = if self.remote {
             mentions::scan_remote(&message)
                 .into_iter()
@@ -324,7 +357,7 @@ impl SessionState {
         };
         AgentInput {
             message,
-            message_id: Some(CaudraId::generate()),
+            message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
             mode: self.current_mode.clone(),
             plan: self.plan.clone(),
             images,
@@ -367,7 +400,8 @@ impl SessionState {
     /// Withdraws every question the turn still has before the client, whose
     /// answers are dropped on arrival, and stops the agent. A prompt no run
     /// took yet is withdrawn too and answered at once; otherwise the event
-    /// pump answers it `cancelled` once the turn drains.
+    /// pump answers it `cancelled` once the turn drains. The queue empties,
+    /// as the TUI's does, each prompt in it answered `cancelled`.
     pub(crate) fn cancel(&self) {
         withdraw_asks(self);
         let mut pending = locked(&self.pending);
@@ -386,6 +420,9 @@ impl SessionState {
             }
             None => {}
         }
+        pending
+            .queue
+            .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         drop(pending);
         let _ = self.handle.cancel_tx.try_send(());
     }
@@ -434,8 +471,14 @@ impl SessionState {
     /// client waits on it forever. Answers the runtime it ran on, and the
     /// session's lease, for the caller to keep until that has stopped too.
     pub(crate) async fn stop(self) -> (AcpRuntime, Arc<SessionLease>) {
-        if let Some(owed) = locked(&self.pending).prompt.take() {
-            owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
+        {
+            let mut pending = locked(&self.pending);
+            if let Some(owed) = pending.prompt.take() {
+                owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
+            }
+            pending
+                .queue
+                .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         }
         let InteractiveHandle {
             input_tx,
@@ -694,6 +737,8 @@ impl EventPump {
                     if let Some(prompt) = owed.prompt.take() {
                         prompt.abandon(&outbound, &steering, TurnEnd::Failed(session_ended()));
                     }
+                    owed.queue
+                        .answer_all(&outbound, &sid, &Err(session_ended()));
                     return;
                 }
             };
@@ -1031,18 +1076,30 @@ impl TurnOutput<'_> {
     }
 
     /// Answers the owed prompt, under the same lock that hands a steer the
-    /// turn never took the next turn, so no prompt slips in between.
+    /// turn never took, or else the front of the queue, the next turn, so no
+    /// prompt slips in between. A turn that ends cancelled or failed answers
+    /// the queue the same way, unless a prompt sent after the cancel runs
+    /// next and the queue waits behind it.
     fn answer(&self, end: TurnEnd) {
         let mut pending = locked(self.pending);
-        if let Some(owed) = pending.prompt.take() {
-            let leftovers = owed.finish(self.outbound, self.steering, end);
-            pending.prompt = resubmit(
-                leftovers,
-                self.sid,
-                self.outbound,
-                self.steering,
-                self.input,
-            );
+        let Some(owed) = pending.prompt.take() else {
+            return;
+        };
+        let (end, mut leftovers) = owed.finish(self.outbound, self.steering, end);
+        if leftovers.is_empty() && resumes(&end) {
+            leftovers.extend(pending.queue.next(self.outbound, self.sid));
+        }
+        let waiting = !leftovers.is_empty();
+        pending.prompt = resubmit(
+            leftovers,
+            self.sid,
+            self.outbound,
+            self.steering,
+            self.input,
+        );
+        if pending.prompt.is_none() {
+            let end = if waiting { Err(session_ended()) } else { end };
+            pending.queue.answer_all(self.outbound, self.sid, &end);
         }
     }
 }
@@ -1075,9 +1132,16 @@ fn interrupt(message: &mut Option<MessageCursor>) {
     }
 }
 
-fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageSource>) {
+/// A prompt's text and images, and the files its resource links name in
+/// `root`, which the agent reads as it reads an `@` mention, the link
+/// written into the text as one.
+fn extract_prompt_content(
+    blocks: &[ContentBlock],
+    root: Option<&Path>,
+) -> Result<(String, Vec<ImageSource>, Vec<Mention>), AcpError> {
     let mut text = String::new();
     let mut images = Vec::new();
+    let mut linked = Vec::new();
 
     for block in blocks {
         match block {
@@ -1093,12 +1157,40 @@ fn extract_prompt_content(blocks: &[ContentBlock]) -> (String, Vec<ImageSource>)
                     append(&mut text, &format!("--- {} ---\n{}", trc.uri, trc.text));
                 }
             }
-            ContentBlock::ResourceLink(rl) => append(&mut text, &format!("[Resource: {}]", rl.uri)),
+            ContentBlock::ResourceLink(link) => {
+                match root
+                    .map(|root| linked_file(root, &link.uri))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(mention) => {
+                        append(&mut text, &mention.raw);
+                        linked.push(mention);
+                    }
+                    None => append(&mut text, &format!("[Resource: {}]", link.uri)),
+                }
+            }
             _ => {}
         }
     }
 
-    (text, images)
+    Ok((text, images, linked))
+}
+
+/// The file a `file:` link names, as a mention relative to `root`, which it
+/// must lie in. A link to anything else is not a file to read.
+fn linked_file(root: &Path, uri: &str) -> Result<Option<Mention>, AcpError> {
+    let Some(path) = Url::parse(uri)
+        .ok()
+        .filter(|url| url.scheme() == FILE_SCHEME)
+        .and_then(|url| url.to_file_path().ok())
+    else {
+        return Ok(None);
+    };
+    let outside = || invalid_params(&format!("{LINK_OUTSIDE_TREE}: {uri}"));
+    let path = path.canonicalize().map_err(|_| outside())?;
+    let relative = path.strip_prefix(root).map_err(|_| outside())?;
+    Ok(path.is_file().then(|| Mention::new(relative, None)))
 }
 
 fn append(text: &mut String, part: &str) {
@@ -1120,6 +1212,7 @@ fn image_media_type(mime: &str) -> ImageMediaType {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
     use std::iter;
     use std::path::Path;
     use std::sync::Mutex;
@@ -2250,5 +2343,80 @@ mod tests {
                 "{STALE_END_ANSWERS_NOTHING}"
             );
         });
+    }
+
+    const LINK_TEXT: &str = "summarise";
+    const LINKED_FILE: &str = "linked notes.md";
+    const LINKED_DIRECTORY: &str = "docs";
+    const WEB_LINK: &str = "https://example.com/notes.md";
+
+    /// A session directory holding [`LINKED_FILE`] and [`LINKED_DIRECTORY`],
+    /// canonical as a link root is, beside a file outside it.
+    fn linked_tree() -> (TempDir, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().join(LINKED_DIRECTORY);
+        fs::create_dir_all(root.join(LINKED_DIRECTORY)).unwrap();
+        fs::write(root.join(LINKED_FILE), LINK_TEXT).unwrap();
+        let outside = root.parent().unwrap().join(LINKED_FILE);
+        fs::write(&outside, LINK_TEXT).unwrap();
+        (temp, root, outside)
+    }
+
+    fn file_uri(path: &Path) -> String {
+        Url::from_file_path(path).unwrap().to_string()
+    }
+
+    fn prompt_linking(uri: &str) -> Vec<ContentBlock> {
+        serde_json::from_value(json!([
+            {"type": "text", "text": LINK_TEXT},
+            {"type": "resource_link", "name": LINKED_FILE, "uri": uri},
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_file_link_in_the_tree_is_read_as_a_mention() {
+        let (_temp, root, _) = linked_tree();
+        let mention = Mention::new(LINKED_FILE, None);
+
+        let (text, _, linked) = extract_prompt_content(
+            &prompt_linking(&file_uri(&root.join(LINKED_FILE))),
+            Some(&root),
+        )
+        .unwrap();
+
+        assert_eq!(text, format!("{LINK_TEXT}\n{}", mention.raw));
+        assert_eq!(linked, [mention]);
+    }
+
+    /// What is no file in a local tree stays the marker it always was.
+    #[test_case(|_| WEB_LINK.to_owned(), true ; "web_link")]
+    #[test_case(|root| file_uri(&root.join(LINKED_DIRECTORY)), true ; "directory_in_the_tree")]
+    #[test_case(|root| file_uri(&root.join(LINKED_FILE)), false ; "remote_session")]
+    fn a_link_to_no_local_file_stays_a_marker(uri: fn(&Path) -> String, local: bool) {
+        let (_temp, root, _) = linked_tree();
+        let uri = uri(&root);
+
+        let (text, _, linked) =
+            extract_prompt_content(&prompt_linking(&uri), local.then_some(root.as_path())).unwrap();
+
+        assert_eq!(text, format!("{LINK_TEXT}\n[Resource: {uri}]"));
+        assert!(linked.is_empty());
+    }
+
+    #[test_case(|_, outside| outside.to_owned() ; "outside_the_tree")]
+    #[test_case(|root, _| root.join(LINKED_DIRECTORY).join("..").join("..").join(LINKED_FILE) ; "climbing_out")]
+    #[test_case(|root, _| root.join("missing.md") ; "no_such_file")]
+    fn a_file_link_outside_the_tree_is_refused(path: fn(&Path, &Path) -> PathBuf) {
+        let (_temp, root, outside) = linked_tree();
+        let uri = file_uri(&path(&root, &outside));
+
+        let refused = extract_prompt_content(&prompt_linking(&uri), Some(&root)).unwrap_err();
+
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert_eq!(
+            refused.data,
+            Some(json!(format!("{LINK_OUTSIDE_TREE}: {uri}")))
+        );
     }
 }

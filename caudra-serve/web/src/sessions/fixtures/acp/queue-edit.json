@@ -1,0 +1,10 @@
+{
+  "promptId": "then rename baz",
+  "prompt": [
+    {
+      "type": "text",
+      "text": "then rename qux"
+    }
+  ],
+  "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3"
+}
