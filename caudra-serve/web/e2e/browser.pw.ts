@@ -252,6 +252,17 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     const activeViewer = viewers.at(-1)!
     await page.getByRole("button", { name: "Close panel", exact: true }).click()
     await expect.poll(() => activeViewer.closed).toBe(true)
+    if (phone) {
+      const nav = (await page
+        .getByRole("navigation", { name: "Workspace", exact: true })
+        .boundingBox())!
+      await expect
+        .poll(async () => {
+          const toast = await page.locator("[data-sonner-toast]").boundingBox()
+          return toast ? toast.y + toast.height : Number.POSITIVE_INFINITY
+        })
+        .toBeLessThanOrEqual(nav.y)
+    }
     await browserPanel(page, phone)
     await expect(canvas).toHaveAttribute("data-frame", /\d+/)
     await expect
