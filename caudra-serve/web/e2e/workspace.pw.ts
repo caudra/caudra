@@ -62,8 +62,8 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   }
   for (const label of ["Browser"]) {
     await tabs.getByRole("button", { name: label, exact: true }).click()
-    await expect(page.getByTestId("panel-empty")).toContainText(label)
-    await expect(page.getByTestId("panel-empty")).toContainText("Arrives in a later update")
+    await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
+    await expect(page.getByRole("button", { name: "New browser tab" })).toBeEnabled()
   }
   await tabs.getByRole("button", { name: "Preview", exact: true }).click()
   await expect(page.getByText("Open an image, PDF, or HTML preview from the conversation.")).toBeVisible()
