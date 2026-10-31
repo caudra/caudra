@@ -397,7 +397,7 @@ impl Run {
         if self.guest.ended || !self.started {
             return Err(Error::Ended);
         }
-        if !self.guest.store.data_mut().outstanding.remove(&id.0) {
+        if !self.guest.store.data_mut().settle(id.0) {
             return Err(Error::UnknownCall(id.0));
         }
         let consistent = self.deliveries.check_outcome(id, outcome.is_ok());
@@ -451,10 +451,10 @@ impl Run {
         if self.guest.ended {
             return Ok(());
         }
-        let outstanding = &self.guest.store.data().outstanding;
+        let state = self.guest.store.data();
         let available = self
             .deliveries
-            .check_next(|call| outstanding.contains(&call.0));
+            .check_next(|call| state.is_outstanding(call.0));
         self.diverged(available)
     }
 

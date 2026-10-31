@@ -131,7 +131,9 @@ pub struct Limits {
     pub polls: u64,
     /// Wall time spent inside the guest across the run, enforced by epoch interruption.
     pub wall_time: Duration,
-    /// Linear memory cap. Growing past it traps and ends the run.
+    /// Linear memory cap. Growing past it traps and ends the run. A quarter of it bounds the
+    /// host call names and arguments the host holds until their calls settle; a call past that
+    /// also ends the run as [`Termination::MemoryCap`], before its text is copied.
     pub memory_bytes: usize,
     /// Host calls the run may start.
     pub host_calls: u32,

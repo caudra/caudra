@@ -66,7 +66,7 @@ Four calls take arguments that are easy to get wrong, so their reference comes f
 
 A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for a snippet whose calls take long, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made. What it printed is lost, the [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
 
-Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once.
+Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once.
 
 ## Variables between runs
 

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use test_case::test_case;
 
 use crate::engine::{GUEST_WASM, check_globals};
+use crate::host::UNSETTLED_SHARE;
 use crate::{
     CallId, Error, HostCall, Image, Limits, Progress, Run, RunOptions, Runtime, State, Stop,
     SyncHost, Termination, warm,
@@ -37,6 +38,11 @@ const GLOBAL_SECTION: u8 = 6;
 const I32: u8 = 0x7f;
 const I32_ZERO_INIT: [u8; 3] = [0x41, 0x00, 0x0b];
 const ABSENT: &str = "undefined";
+/// What the test prelude's `host(name)` sends as the arguments of a call with none.
+const NO_ARGS: &str = "[]";
+/// Divides the unsettled budget into calls that exactly fill it.
+const CALLS_PER_BUDGET: usize = 8;
+const ROUNDS: usize = 2;
 
 static RUNTIME: LazyLock<Runtime> =
     LazyLock::new(|| smol::block_on(Runtime::shared()).expect("compile the JavaScript guest"));
@@ -388,6 +394,62 @@ fn memory_cap_traps_uncatchably_and_the_next_run_works() {
     assert_eq!(recorder.logs(), Vec::<String>::new());
     let (_, next) = start(&image, SEED, "return 1 + 1;", Recorder::default().host());
     assert_eq!(next.state, State::Fulfilled(Some("2".to_owned())));
+}
+
+fn unsettled_budget() -> usize {
+    Limits::default().memory_bytes / UNSETTLED_SHARE
+}
+
+/// A call whose name and arguments together take `bytes`.
+fn call_of(bytes: usize) -> String {
+    format!(r#"host("x".repeat({}))"#, bytes - NO_ARGS.len())
+}
+
+#[test_case(0 => (State::Pending, 1); "a_call_that_fills_the_budget_is_issued")]
+#[test_case(1 => (State::Terminated(Termination::MemoryCap), 0); "a_call_past_the_budget_ends_the_run")]
+fn one_call_is_bounded_by_the_unsettled_budget(excess: usize) -> (State, usize) {
+    let (_, progress) = start(
+        &image(Limits::default()),
+        SEED,
+        &format!("await {}", call_of(unsettled_budget() + excess)),
+        Recorder::default().host(),
+    );
+    (progress.state, progress.calls.len())
+}
+
+#[test]
+fn unawaited_calls_past_the_unsettled_budget_end_the_run() {
+    let call = call_of(unsettled_budget() / CALLS_PER_BUDGET);
+    let source = format!("for (let i = 0; i <= {CALLS_PER_BUDGET}; i++) {call};");
+    let (_, progress) = start(
+        &image(Limits::default()),
+        SEED,
+        &source,
+        Recorder::default().host(),
+    );
+    assert_eq!(progress.state, State::Terminated(Termination::MemoryCap));
+    assert_eq!(progress.calls.len(), CALLS_PER_BUDGET);
+}
+
+#[test]
+fn settling_calls_releases_the_unsettled_budget() {
+    let call = call_of(unsettled_budget() / CALLS_PER_BUDGET);
+    let source = format!(
+        "for (let round = 0; round < {ROUNDS}; round++) {{ await Promise.all(Array.from({{ length: {CALLS_PER_BUDGET} }}, () => {call})); }} return {ROUNDS};"
+    );
+    let (mut run, mut progress) = start(
+        &image(Limits::default()),
+        SEED,
+        &source,
+        Recorder::default().host(),
+    );
+    for _ in 0..ROUNDS {
+        assert_eq!(progress.calls.len(), CALLS_PER_BUDGET);
+        for call in std::mem::take(&mut progress.calls) {
+            progress = run.settle(call.id, Ok("null")).expect("settle");
+        }
+    }
+    assert_eq!(fulfilled(&progress.state), json!(ROUNDS));
 }
 
 const PLAIN_RECURSION: &str = "(function f() { f(); })();";

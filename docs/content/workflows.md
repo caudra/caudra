@@ -377,6 +377,7 @@ Runs of earlier sessions in the same state directory stay readable. The inspecto
 | Script computing time per attempt | 10 minutes, not counting the wait for agents |
 | Script operations per attempt | about a billion |
 | Script memory | 256 MiB |
+| Arguments of host calls that have not returned | 64 MiB in all |
 | Journal | 16 384 entries, 64 MiB |
 
 Every workflow agent also takes a slot from `task_max_concurrent`, so a batch of six agents with a limit of eight leaves two slots for everything else while they run.

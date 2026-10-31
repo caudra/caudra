@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,6 +22,8 @@ const HOST_PANIC: &str = "a host import panicked";
 const MISSING_MEMORY: &str = "the guest exports no linear memory";
 const OUT_OF_BOUNDS: &str = "the guest passed a buffer outside its memory";
 const NOT_UTF8: &str = "the guest passed text that is not UTF-8";
+/// The share of the memory cap the host may hold as names and arguments of unsettled host calls.
+pub(crate) const UNSETTLED_SHARE: usize = 4;
 
 /// Answers the guest's synchronous host calls (`__sync` in the prelude) while the guest waits.
 pub trait SyncHost: Send {
@@ -66,7 +68,10 @@ pub(crate) struct HostState {
     host_call_cap: u32,
     next_call: u32,
     pub(crate) issued: Vec<HostCall>,
-    pub(crate) outstanding: BTreeSet<u32>,
+    /// Unsettled call ids with the bytes of their name and arguments.
+    outstanding: BTreeMap<u32, usize>,
+    unsettled_bytes: usize,
+    unsettled_budget: usize,
     reply: Vec<u8>,
     pub(crate) deadline: Instant,
     pub(crate) termination: Option<Termination>,
@@ -97,7 +102,9 @@ impl HostState {
             host_call_cap: config.host_call_cap,
             next_call: 0,
             issued: Vec::new(),
-            outstanding: BTreeSet::new(),
+            outstanding: BTreeMap::new(),
+            unsettled_bytes: 0,
+            unsettled_budget: config.memory_bytes / UNSETTLED_SHARE,
             reply: Vec::new(),
             deadline: Instant::now(),
             termination: None,
@@ -135,20 +142,47 @@ impl HostState {
         }
     }
 
-    fn issue(&mut self, name: String, args: String) -> i64 {
+    /// Whether the host may copy `bytes` more of guest text on top of the unsettled calls it
+    /// holds. A refusal ends the run as [`Termination::MemoryCap`] before anything is copied.
+    fn admit(&mut self, bytes: usize) -> bool {
+        let fits = self
+            .unsettled_bytes
+            .checked_add(bytes)
+            .is_some_and(|held| held <= self.unsettled_budget);
+        if !fits {
+            self.end(Termination::MemoryCap);
+        }
+        fits
+    }
+
+    /// Reserves an id and `bytes` of the unsettled budget for a call, or ends the run.
+    fn reserve_call(&mut self, bytes: usize) -> Option<u32> {
         if self.next_call >= self.host_call_cap {
             self.end(Termination::HostCallCap);
-            return HOST_STOP;
+            return None;
+        }
+        if !self.admit(bytes) {
+            return None;
         }
         let id = self.next_call;
         self.next_call += 1;
-        self.outstanding.insert(id);
-        self.issued.push(HostCall {
-            id: CallId(id),
-            name,
-            args,
-        });
-        i64::from(id)
+        self.outstanding.insert(id, bytes);
+        self.unsettled_bytes += bytes;
+        Some(id)
+    }
+
+    /// Marks call `id` settled and releases its share of the budget. False if it was not
+    /// outstanding.
+    pub(crate) fn settle(&mut self, id: u32) -> bool {
+        let Some(bytes) = self.outstanding.remove(&id) else {
+            return false;
+        };
+        self.unsettled_bytes -= bytes;
+        true
+    }
+
+    pub(crate) fn is_outstanding(&self, id: u32) -> bool {
+        self.outstanding.contains_key(&id)
     }
 
     fn sync(&mut self, name: &str, args: &str) -> i64 {
@@ -209,12 +243,16 @@ fn memory(caller: &mut Caller<'_, HostState>) -> wasmtime::Result<wasmtime::Memo
         .ok_or_else(|| wasmtime::Error::msg(MISSING_MEMORY))
 }
 
+fn text_bytes(name_len: i32, args_len: i32) -> usize {
+    (name_len as u32 as usize).saturating_add(args_len as u32 as usize)
+}
+
 fn read_text(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<String> {
     let memory = memory(caller)?;
     let start = ptr as u32 as usize;
     let bytes = memory
         .data(&caller)
-        .get(start..start + len as u32 as usize)
+        .get(start..start.saturating_add(len as u32 as usize))
         .ok_or_else(|| wasmtime::Error::msg(OUT_OF_BOUNDS))?;
     String::from_utf8(bytes.to_vec()).map_err(|_| wasmtime::Error::msg(NOT_UTF8))
 }
@@ -240,9 +278,18 @@ pub(crate) fn linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
         "host_call",
         |mut caller: Caller<'_, HostState>, name: i32, name_len: i32, args: i32, args_len: i32| {
             guarded(&mut caller, |caller| {
+                let bytes = text_bytes(name_len, args_len);
+                let Some(id) = caller.data_mut().reserve_call(bytes) else {
+                    return Ok(HOST_STOP);
+                };
                 let name = read_text(caller, name, name_len)?;
                 let args = read_text(caller, args, args_len)?;
-                Ok(caller.data_mut().issue(name, args))
+                caller.data_mut().issued.push(HostCall {
+                    id: CallId(id),
+                    name,
+                    args,
+                });
+                Ok(i64::from(id))
             })
         },
     )?;
@@ -251,6 +298,9 @@ pub(crate) fn linker(engine: &Engine) -> wasmtime::Result<Linker<HostState>> {
         "host_sync",
         |mut caller: Caller<'_, HostState>, name: i32, name_len: i32, args: i32, args_len: i32| {
             guarded(&mut caller, |caller| {
+                if !caller.data_mut().admit(text_bytes(name_len, args_len)) {
+                    return Ok(HOST_STOP);
+                }
                 let name = read_text(caller, name, name_len)?;
                 let args = read_text(caller, args, args_len)?;
                 Ok(caller.data_mut().sync(&name, &args))
