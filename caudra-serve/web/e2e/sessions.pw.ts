@@ -178,6 +178,7 @@ test("manage conversations, search messages, fork and finish a background turn",
   await sidebar()
   await expect(row(first)).toBeVisible()
   await action(first, "Archive")
+  await expect(row(first)).toHaveCount(0)
   await page.getByText("Archived", { exact: true }).click()
   await expect(row(first)).toBeVisible()
   await action(first, "Unarchive")
