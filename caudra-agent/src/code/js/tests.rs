@@ -19,7 +19,7 @@ use super::host::MAX_SAFE_INTEGER;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
-use crate::code::runner::{ReplLease, ReplSlot, ScriptName, SharedRepl, install};
+use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
 use crate::tools::test_support::{stub_ctx, stub_ctx_with_permissions};
@@ -114,10 +114,6 @@ impl FakeHost {
 }
 
 impl ScriptHost for FakeHost {
-    fn lookup(&self, _namespace: Option<&str>, _name: &str) -> ScriptName {
-        ScriptName::Undefined(None)
-    }
-
     fn call(&self, call: ScriptCall) -> ScriptInvocation {
         let qualified = match &call.namespace {
             Some(namespace) => format!("{namespace}.{}", call.name),
@@ -169,10 +165,6 @@ impl ScriptHost for FakeHost {
                 )),
             }
         }))
-    }
-
-    fn stubs(&self) -> String {
-        String::new()
     }
 
     fn declarations(&self) -> String {

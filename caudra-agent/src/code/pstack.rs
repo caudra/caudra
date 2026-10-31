@@ -82,7 +82,6 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             name: "log",
             params: ARGV,
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "`show-me-your-work/scripts/log.sh`: `pstack.log(logfile, phase, decision, why, evidence, result)` appends one tab-separated row, writing the header first.",
@@ -91,7 +90,6 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             name: "check_plan",
             params: ARGV,
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "`poteto-mode/scripts/check-plan.mjs`: `pstack.check_plan(plan_md)` checks a plan file's structure and verification boxes. `pstack.check_plan(\"--plan\")` checks the session plan, the one the `plan` tool writes.",
@@ -100,7 +98,6 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             name: "worktree_audit",
             params: ARGV,
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "`poteto-mode/scripts/worktree-audit.sh`: `pstack.worktree_audit(\"-b\", \"origin/main\", repo_path)` fetches the base, best effort, then tables every worktree; LAST_CHAT is the newest Caudra session that worked there.",
@@ -109,7 +106,6 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             name: "watch_pr",
             params: ARGV,
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "`poteto-mode/scripts/watch-pr`: `pstack.watch_pr(\"--pr\", \"123\", \"--status-only\")` reports once; without `--status-only` it polls until a verdict, so give the run a `timeoutSec` that covers it. `pstack.watch_pr(\"--help\")` lists every option.",
@@ -118,7 +114,6 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             name: "orch",
             params: ARGV,
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "`poteto-mode/scripts/orch/orch.ts`: the orchestrate store, `pstack.orch(\"--store\", dir, \"unit\", \"add\", ...)`. `pstack.orch(\"--help\")` lists every command.",
@@ -127,7 +122,6 @@ Example: `r = await pstack.check_plan(\"plans/feature.md\")`, then `r[\"code\"] 
             name: "statechart",
             params: ARGV,
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "`statechart/scripts/statechart.mjs`: `pstack.statechart(\"from-spec\", \"Pay.tla\")` checks a TLA+ spec with tla-checker and writes Mermaid charts of what the user sees, labelled by the Rhai mapping `Pay.map.rhai`, into `Pay-statechart/`; `from-chart` writes a spec from an agreed chart, and `compare` compares two charts. `pstack.statechart(\"--help\")` lists every flag.",
@@ -239,7 +233,7 @@ fn arguments(qualified: &str, call: &ScriptCall) -> Result<Vec<String>, ScriptEr
     let type_error = |message: String| ScriptError::new(ScriptErrorKind::Type, message);
     if let Some(name) = call.kwargs.keys().next() {
         return Err(type_error(format!(
-            "{qualified}() got an unexpected keyword argument '{name}'; pass the command line as strings"
+            "{qualified}() takes no option '{name}'; pass the command line as strings"
         )));
     }
     call.args
@@ -247,7 +241,7 @@ fn arguments(qualified: &str, call: &ScriptCall) -> Result<Vec<String>, ScriptEr
         .map(|argument| match argument {
             Value::String(text) => Ok(text.clone()),
             other => Err(type_error(format!(
-                "{qualified}() arguments must be str, not {other}"
+                "{qualified}() arguments must be strings, not {other}"
             ))),
         })
         .collect()

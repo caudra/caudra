@@ -2282,7 +2282,7 @@ pub(super) fn json_body(text: &str, width: u16) -> (Vec<Line<'static>>, BodySour
 }
 
 /// `value` as a tree with the nodes in `folded` closed, broken to `width`, copying as the text it
-/// shows, with the node each drawn row folds or opens. `None` for anything but a dict or a list.
+/// shows, with the node each drawn row folds or opens. `None` for anything but an object or an array.
 pub(super) fn tree_body(
     value: &Value,
     folded: &HashSet<usize>,
@@ -4803,6 +4803,7 @@ mod tests {
     use crate::markdown::{EXPAND_AFFORDANCE, TRUNCATION_PREFIX};
     use crate::provenance::Provenance;
     use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
+    use caudra_agent::code::CODE_LANGUAGE;
     use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, HostedResult};
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
@@ -4834,7 +4835,7 @@ mod tests {
     const TASK_CONTROL_TOOL: &str = "task_control";
     const HISTORY_ROW_FOLDS: &str = "a history row rests folded";
     const HISTORY_ROW_OPENS_WHOLE: &str = "a click opens a history row whole";
-    const DUMP_TARGET_MSG: &str = "a printed dict rests as a root row that a click opens";
+    const DUMP_TARGET_MSG: &str = "a printed object rests as a root row that a click opens";
     const RHAI_PATH: &str = "automation.rhai";
     const RHAI_CODE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"é\";";
     const RHAI_BEFORE: &str = "/* comment\nlet hidden = true;\n*/\nlet message = \"old\";";
@@ -4873,6 +4874,14 @@ mod tests {
                 styled_characters(&Line::from(fallback_span(code)))
             );
         }
+    }
+
+    #[test]
+    fn a_code_snippet_is_highlighted_as_typescript() {
+        assert_eq!(
+            caudra_highlight::syntax_for_token(CODE_LANGUAGE).name,
+            "TypeScript"
+        );
     }
 
     #[test_case(false; "code")]

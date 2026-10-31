@@ -1,9 +1,8 @@
 //! The boundary between the gateway and whatever executes a snippet.
 //!
-//! The agent defines it and an embedder implements it: Caudra's runs the snippet in Workcell's
-//! hosted Monty worker. The script language is the runner's business; the gateway only answers
-//! the [`ScriptHost`] questions every script language asks: what a name is, and what a call
-//! returns.
+//! The agent defines it and Caudra installs the JavaScript runner ([`super::js::JsRunner`]). The
+//! script language is the runner's business; the gateway only answers the [`ScriptHost`]
+//! questions: what the snippet can call, and what a call returns.
 
 use std::{
     any::Any,
@@ -14,7 +13,6 @@ use std::{
     time::Duration,
 };
 
-use async_io::Timer;
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -27,7 +25,6 @@ pub type ScriptReply = Result<Value, ScriptError>;
 /// dropped unpolled.
 pub type ScriptFuture = Pin<Box<dyn Future<Output = ScriptReply> + Send>>;
 pub type RunFuture = Pin<Box<dyn Future<Output = ScriptOutcome> + Send>>;
-pub type WaitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 static INSTALLED: OnceLock<Arc<dyn ScriptRunner>> = OnceLock::new();
 
@@ -88,19 +85,8 @@ impl ScriptError {
 
 /// The host side of one run.
 pub trait ScriptHost: Send + Sync {
-    /// Resolves a global name (`namespace` is `None`) or a member of a namespace.
-    fn lookup(&self, namespace: Option<&str>, name: &str) -> ScriptName;
     fn call(&self, call: ScriptCall) -> ScriptInvocation;
-    /// Type stubs for everything the host exposes, checked before the snippet runs.
-    fn stubs(&self) -> String;
-    /// Waits out a `time.sleep` or `asyncio.sleep`, doing nothing until first polled.
-    fn sleep(&self, delay: Duration) -> WaitFuture {
-        Box::pin(async move {
-            Timer::after(delay).await;
-        })
-    }
-    /// TypeScript declarations for everything the host exposes, checked before a JavaScript
-    /// snippet runs.
+    /// TypeScript declarations for everything the host exposes, checked before the snippet runs.
     fn declarations(&self) -> String {
         String::new()
     }
@@ -246,8 +232,6 @@ pub struct ScriptException {
 pub struct ScriptOutput {
     pub status: ScriptStatus,
     pub result: Value,
-    /// Python's own rendering, present when `result` loses type or precision.
-    pub result_repr: Option<String>,
     pub stdout: String,
     pub stderr: String,
     pub stdout_truncated: bool,
@@ -264,22 +248,6 @@ pub struct ScriptOutcome {
     /// `None` when the run was cancelled.
     pub output: Option<ScriptOutput>,
     pub note: Option<ReplNote>,
-    /// What the runner changed in the snippet before running it.
-    pub repairs: Vec<ScriptRepair>,
-    /// The snippet with only the changes that undid the model's own slips, line for line with
-    /// what it wrote.
-    pub taught_code: Option<String>,
-    /// The Python that ran, when the snippet was JavaScript translated to it.
-    pub ran_as: Option<String>,
-}
-
-/// One change made to a snippet before it ran.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptRepair {
-    /// What was changed, in a few words.
-    pub done: String,
-    /// What the model should write next time, when the change undid a slip of its own.
-    pub lesson: Option<String>,
 }
 
 pub struct ScriptRun {
@@ -313,7 +281,6 @@ impl ScriptOutput {
         Self {
             status,
             result: Value::Null,
-            result_repr: None,
             stdout: String::new(),
             stderr: String::new(),
             stdout_truncated: false,

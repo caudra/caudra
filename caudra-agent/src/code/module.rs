@@ -14,10 +14,6 @@ use crate::mcp::output::{McpInteraction, McpOutput};
 use crate::tools::registry::BoxFuture;
 use crate::tools::{ToolContext, ToolFailure};
 
-/// Names the class a module's namespace is typed as, apart from any MCP server's.
-const MODULE_CLASS_PREFIX: &str = "_Module_";
-/// The receiver every Python stub method takes first.
-const PYTHON_RECEIVER: &str = "self";
 /// The interface a module's namespace is typed as, inside the namespace's own declarations.
 const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
@@ -45,12 +41,9 @@ pub struct ModuleDoc {
 
 pub struct MemberDoc {
     pub name: &'static str,
-    /// In Python order: required ones first.
+    /// Required ones first.
     pub params: &'static [Param],
     pub returns: Type,
-    /// Whether a Python call returns something to `await`, as every call that reaches beyond what
-    /// the run already holds does. In TypeScript every call returns a promise.
-    pub awaited: bool,
     /// Whether a call still in flight when its run stopped may be made again when the run resumes:
     /// it changes nothing and bills nothing.
     pub replay_safe: bool,
@@ -68,48 +61,18 @@ pub struct Declaration {
 }
 
 impl MemberDoc {
-    /// The Python signature, `name(params) -> result`, without the namespace.
+    /// The TypeScript signature, `name(params): Promise<result>`, without the namespace.
     pub fn signature(&self) -> String {
-        self.with_params(None)
+        format!("{}{}", self.name, self.typescript())
     }
 
-    /// Its parameters' names in positional order, as a Python call binds them.
+    /// Its parameters' names in positional order, as a call binds them.
     pub fn param_names(&self) -> Vec<&'static str> {
         self.params.iter().map(|param| param.name).collect()
     }
 
-    /// The member as a free Python function, as `help` is declared.
-    pub fn function_stub(&self) -> String {
-        format!("def {}: ...", self.signature())
-    }
-
-    fn with_params(&self, receiver: Option<&str>) -> String {
-        let params: Vec<String> = receiver
-            .map(str::to_owned)
-            .into_iter()
-            .chain(self.params.iter().map(Param::python))
-            .collect();
-        format!(
-            "{}({}) -> {}",
-            self.name,
-            params.join(", "),
-            self.returns.python()
-        )
-    }
-
-    fn stub(&self) -> String {
-        let signature = self.with_params(Some(PYTHON_RECEIVER));
-        match self.awaited {
-            true => format!("    async def {signature}: ..."),
-            false => format!("    def {signature}: ..."),
-        }
-    }
-
     fn written(&self, namespace: &str) -> String {
-        match self.awaited {
-            true => format!("await {namespace}.{}", self.signature()),
-            false => format!("{namespace}.{}", self.signature()),
-        }
+        format!("await {namespace}.{}", self.signature())
     }
 
     /// The options interface's name, `SearchOptions` for `search`, when the member has one.
@@ -207,18 +170,6 @@ impl ModuleDoc {
         }
     }
 
-    /// The module's namespace as a typed object, one line per declaration.
-    pub fn stubs(&self) -> String {
-        let class = format!("{MODULE_CLASS_PREFIX}{}", self.namespace);
-        let mut stubs = format!("class {class}:\n");
-        for member in self.members {
-            stubs.push_str(&member.stub());
-            stubs.push('\n');
-        }
-        stubs.push_str(&format!("{}: {class}\n", self.namespace));
-        stubs
-    }
-
     pub fn member(&self, name: &str) -> Option<&MemberDoc> {
         self.members.iter().find(|member| member.name == name)
     }
@@ -241,8 +192,14 @@ impl ModuleDoc {
         help
     }
 
+    /// The member's signature, its options interface when it takes one, then its page.
     pub fn member_help(&self, member: &MemberDoc) -> String {
-        format!("{}\n\n{}", member.written(self.namespace), member.page)
+        format!(
+            "{}\n{}\n{}",
+            member.written(self.namespace),
+            member.options_declaration().unwrap_or_default(),
+            member.page
+        )
     }
 
     /// `image.generate`: what a read-first member is remembered as read under.
@@ -267,7 +224,7 @@ impl ModuleDoc {
     /// What a snippet reading a member the module lacks is told.
     pub fn no_member(&self, name: &str) -> String {
         format!(
-            "'{}' has no attribute '{name}'; it has {}",
+            "`{}` has no member `{name}`. It has {}",
             self.namespace,
             self.member_names().collect::<Vec<_>>().join(", ")
         )
@@ -294,18 +251,6 @@ pub trait HostModule: Send + Sync {
     /// explains a name the module recognises as a slip; `None` leaves the name to others.
     fn global(&self, name: &str) -> Option<ScriptName> {
         (name == self.doc().namespace).then_some(ScriptName::Namespace)
-    }
-    /// What a member of one of the module's namespaces resolves to.
-    fn member(&self, _namespace: &str, name: &str) -> ScriptName {
-        let doc = self.doc();
-        match doc.member(name) {
-            Some(_) => ScriptName::Function,
-            None => ScriptName::Undefined(Some(doc.no_member(name))),
-        }
-    }
-    /// Type stubs for everything the module defines, one declaration per line.
-    fn stubs(&self) -> String {
-        self.doc().stubs()
     }
     /// TypeScript declarations for every namespace the module defines.
     fn declarations(&self) -> Vec<Declaration> {
@@ -427,7 +372,6 @@ mod tests {
     use crate::code::gateway::HELP_DOC;
     use crate::code::{MODULE_DOCS, history, pstack, tool_module};
 
-    const SEARCH_SIGNATURE: &str = r#"search(query: str, scope: str = "project", kinds: list[Literal["user", "assistant", "summary", "reasoning", "tool_call", "tool_result"]] | None = None, tools: list[str] | None = None, since: str | None = None, until: str | None = None, sort: Literal["relevance", "newest"] = "relevance", rerank: bool | None = None, limit: int | None = None, offset: int = 0) -> dict[str, Any]"#;
     const UNSAFE_CALLS: &[&str] = &[
         "decisions.decide",
         "decisions.rerank",
@@ -448,28 +392,13 @@ mod tests {
         doc.member(name).expect("a documented member")
     }
 
-    #[test_case(member(&history::DOC, "search"), SEARCH_SIGNATURE ; "every_kind_of_parameter")]
-    #[test_case(member(&history::DOC, "sessions"), r#"sessions(scope: str = "project", title: str | None = None, limit: int = 20, offset: int = 0) -> list[dict[str, Any]]"# ; "only_optional_parameters")]
-    #[test_case(member(&tool_module::HOST_DOC, "environment"), "environment() -> dict[str, Any]" ; "no_parameters")]
-    #[test_case(member(&pstack::DOC, "log"), "log(*argv: str) -> dict[str, Any]" ; "rest_parameter")]
-    #[test_case(&HELP_DOC, "help(topic: str | None = None) -> str" ; "help")]
-    fn the_python_signature_is_derived_from_the_parameters(member: &MemberDoc, expected: &str) {
+    #[test_case(member(&history::DOC, "search"), "search(query: string, options?: SearchOptions): Promise<Record<string, any>>" ; "required_then_options")]
+    #[test_case(member(&history::DOC, "sessions"), "sessions(options?: SessionsOptions): Promise<Record<string, any>[]>" ; "only_options")]
+    #[test_case(member(&tool_module::HOST_DOC, "environment"), "environment(): Promise<Record<string, any>>" ; "no_parameters")]
+    #[test_case(member(&pstack::DOC, "log"), "log(...argv: string[]): Promise<Record<string, any>>" ; "rest_parameter")]
+    #[test_case(&HELP_DOC, "help(topic?: string): Promise<string>" ; "help")]
+    fn the_signature_is_derived_from_the_parameters(member: &MemberDoc, expected: &str) {
         assert_eq!(member.signature(), expected);
-    }
-
-    #[test]
-    fn a_python_stub_method_takes_the_receiver_first() {
-        let stubs = history::DOC.stubs();
-        let method = SEARCH_SIGNATURE.replacen('(', "(self, ", 1);
-        assert!(
-            stubs.contains(&format!("    async def {method}: ...")),
-            "{stubs}"
-        );
-        assert!(
-            tool_module::HOST_DOC
-                .stubs()
-                .contains("    async def environment(self) -> dict[str, Any]: ...")
-        );
     }
 
     /// A call may be made again after a restart only when it changes nothing and bills nothing.

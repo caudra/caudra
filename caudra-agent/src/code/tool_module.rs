@@ -42,7 +42,7 @@ const WORKFLOW_ARGS: Param = Param::optional(
     ARGS_PARAM,
     Type::Dict,
     Fallback::Null,
-    "What the script reads as `args`; `objective` or `query` becomes the run's objective.",
+    "What the script reads as `args`. `objective` or `query` becomes the run's objective.",
 );
 const AGENT_BUDGET: Param = Param::optional(
     AGENT_BUDGET_PARAM,
@@ -54,7 +54,7 @@ const AUTOMATION_ARGS: Param = Param::optional(
     ARGS_PARAM,
     Type::Dict,
     Fallback::Null,
-    "The script's args; the stored args or defaults when left out.",
+    "The script's args, or the stored args or defaults when left out.",
 );
 const PATH_FIELD: &str = "path";
 const TEXT_FIELD: &str = "text";
@@ -136,9 +136,9 @@ static AUTOMATION: ToolBacking = ToolBacking {
 
 pub static IMAGE_DOC: ModuleDoc = ModuleDoc {
     namespace: IMAGE_MODULE,
-    summary: "`image`: generate a raster image with the image model picked in `/model`; `image.generate`.",
+    summary: "`image`: generate a raster image with the image model picked in `/model`: `image.generate`.",
     page: "image: raster images from the image model picked on the Images page of `/model`, or set by `[images] model`. A call billed to an API key costs money. Prefer SVG, HTML/CSS or canvas when the asset can be written directly.\n\
-Example: `saved = await image.generate(\"a pixel-art fox, transparent background\", \"assets/fox.png\", aspect_ratio=\"1:1\")`, then `view_image` on `saved[\"path\"]` to see it.",
+Example: `const saved = await image.generate(\"a pixel-art fox, transparent background\", \"assets/fox.png\", { aspect_ratio: \"1:1\" })`, then `view_image` on `saved.path` to see it.",
     members: &[MemberDoc {
         name: "generate",
         params: &[
@@ -180,74 +180,62 @@ Example: `saved = await image.generate(\"a pixel-art fox, transparent background
             ),
         ],
         returns: Type::Dict,
-        awaited: true,
         replay_safe: false,
         read_first: true,
-        page: "Saves one PNG and returns `path`, where it was saved, and `text`, the tool's note, which lists any setting the model ignored. A local save also returns `model`, the `<backend>/<model>` that drew it, and `cost` in US dollars, `None` when unknown. It never overwrites: a local file that exists gets a versioned name, so read `path`.\n\
+        page: "Saves one PNG and returns `path`, where it was saved, and `text`, the tool's note, which lists any setting the model ignored. A local save also returns `model`, the `<backend>/<model>` that drew it, and `cost` in US dollars, `null` when unknown. It never overwrites: a local file that exists gets a versioned name, so read `path`.\n\
 - `out` is relative to the project directory unless absolute.\n\
-- `size` is `auto`, `WIDTHxHEIGHT`, or a resolution tier `1K`, `2K` or `4K`; `aspect_ratio` is `W:H`, such as `16:9`. Give exact pixels or a ratio, not both. Each model rounds to what it supports.\n\
-- `quality` is one of the model's levels, such as `low`, `medium` or `high`; leave it out for the model's default.\n\
-- `images` are reference images, described in prompt order; name their roles in `prompt` (\"Image 1: style reference\").\n\
-- Asks under `image_generate`'s own permission rules. One image per call; `asyncio.gather` several calls for several assets.",
+- `size` is `auto`, `WIDTHxHEIGHT`, or a resolution tier `1K`, `2K` or `4K`. `aspect_ratio` is `W:H`, such as `16:9`. Give exact pixels or a ratio, not both. Each model rounds to what it supports.\n\
+- `quality` is one of the model's levels, such as `low`, `medium` or `high`. Leave it out for the model's default.\n\
+- `images` are reference images, described in prompt order. Name their roles in `prompt` (\"Image 1: style reference\").\n\
+- Asks under `image_generate`'s own permission rules. One image per call: run several with `Promise.all` for several assets.",
     }],
 };
 
 pub static HOST_DOC: ModuleDoc = ModuleDoc {
     namespace: HOST_MODULE,
-    summary: "`host`: what the machine commands run on offers (OS, runtimes, sandboxing, commands, versions); `host.environment`.",
+    summary: "`host`: what the machine commands run on offers (OS, runtimes, sandboxing, commands, versions): `host.environment`.",
     page: "host: the machine `shell` commands run on, local or remote, as this session's Workcell reports it. It never describes the machine Caudra runs on when commands run elsewhere.\n\
-Example: `env = await host.environment()`, then `[c[\"id\"] for c in env[\"commands\"] if c[\"available\"]]`.",
+Example: `const env = await host.environment()`, then `env.commands.filter((c) => c.available).map((c) => c.id)`.",
     members: &[MemberDoc {
         name: "environment",
         params: &[],
         returns: Type::Dict,
-        awaited: true,
         replay_safe: true,
         read_first: false,
-        page: "Returns `{\"headline\", \"summary\", \"facts\", \"commands\"}`: `headline` names the OS, `summary` what commands run in and may reach, `facts` maps labels such as `workspace` to values, and `commands` lists `{\"id\", \"available\", \"version\"}` for a fixed set of tools. Takes a fresh snapshot each call, so call it again when something may have changed.",
+        page: "Returns `{ headline, summary, facts, commands }`: `headline` names the OS, `summary` what commands run in and may reach, `facts` maps labels such as `workspace` to values, and `commands` lists `{ id, available, version }` for a fixed set of tools. Takes a fresh snapshot each call, so call it again when something may have changed.",
     }],
 };
 
 pub static WORKFLOW_DOC: ModuleDoc = ModuleDoc {
     namespace: WORKFLOW_MODULE,
-    summary: "`workflow`: durable multi-agent workflows, scripted plans that launch subagents in phases; `workflow.list`, `.start`, `.status` and more.",
-    page: "workflow: durable, multi-agent workflows: scripted plans that launch subagents in phases, keep a journal, and can be paused and resumed. A run outlives the call that started it, so every call answers at once; read progress back with `workflow.status`. A run's completion is also reported to you later.\n\
-Answers are the runtime's own records as dicts (`status` is `active`, `paused`, `budget_limited`, `interrupted`, `completed`, `cancelled` or `failed`).\n\
-Polling example, with `timeoutSec` raised to cover the wait:\n\
-```python\n\
-import asyncio\n\
-run = await workflow.start(\"review\", {\"objective\": \"review the open PR\"})\n\
-while (run := await workflow.status(run[\"run_id\"]))[\"status\"] == \"active\":\n\
-    await asyncio.sleep(10)\n\
-run[\"status\"], run.get(\"result\")\n\
-```",
+    summary: "`workflow`: durable multi-agent workflows, scripted plans that launch subagents in phases: `workflow.list`, `.start`, `.status` and more.",
+    page: "workflow: durable, multi-agent workflows: scripted plans that launch subagents in phases, keep a journal, and can be paused and resumed. A run outlives the call that started it, so every call answers at once. Read progress back with `workflow.status`. A run's completion is reported to you later, so start it and carry on rather than wait: a snippet cannot sleep.\n\
+Answers are the runtime's own records as objects (`status` is `active`, `paused`, `budget_limited`, `interrupted`, `completed`, `cancelled` or `failed`).\n\
+Example: `const run = await workflow.start(\"review\", { args: { objective: \"review the open PR\" } })`, then later `await workflow.status({ run_id: run.run_id })`.",
     members: &[
         MemberDoc {
             name: "list",
             params: &[],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{\"entries\", \"invalid\", \"project_dir\", \"user_dir\"}`: every workflow this session can launch, with its source, trust state and description, invalid scripts with their error, and the directories scripts go in. `project_dir` is missing without a project root.",
+            page: "Returns `{ entries, invalid, project_dir, user_dir }`: every workflow this session can launch, with its source, trust state and description, invalid scripts with their error, and the directories scripts go in. `project_dir` is missing without a project root.",
         },
         MemberDoc {
             name: "validate",
             params: &[NAME],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
-            page: "Parses, compiles and smoke-runs `name` against a canned host without launching agents. Returns `{\"name\", \"ok\", \"report\"}`.",
+            page: "Parses, compiles and smoke-runs `name` against a canned host without launching agents. Returns `{ name, ok, report }`.",
         },
         MemberDoc {
             name: "start",
             params: &[NAME, WORKFLOW_ARGS, AGENT_BUDGET],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: true,
-            page: "Launches `name` and returns the run's snapshot at once, `run_id` included; the run continues in the background. The script reads `args` as `args`; `objective` or `query` becomes the run's objective. `agent_budget` caps the agents it may launch. Only trusted definitions start: built-in and user scripts are, a project script must be approved in `/workflows` first.",
+            page: "Launches `name` and returns the run's snapshot at once, `run_id` included. The run continues in the background. The script reads `args` as `args`, and `objective` or `query` becomes the run's objective. `agent_budget` caps the agents it may launch. Only trusted definitions start: built-in and user scripts are trusted, and a project script must be approved in `/workflows` first.",
         },
         MemberDoc {
             name: "status",
@@ -255,19 +243,17 @@ run[\"status\"], run.get(\"result\")\n\
                 RUN_ID_PARAM,
                 Type::Str,
                 Fallback::Null,
-                "The run to show; every run of this session when left out.",
+                "The run to show, or every run of this session when left out.",
             )],
             returns: Type::Any,
-            awaited: true,
             replay_safe: true,
             read_first: false,
-            page: "One run's snapshot as a dict, or a list of every run of this session when `run_id` is omitted: current phase, phases so far, agent roster, usage, and once it ended its `result` or `error`.",
+            page: "One run's snapshot as an object, or a list of every run of this session when `run_id` is omitted: current phase, phases so far, agent roster, usage, and once it ended its `result` or `error`.",
         },
         MemberDoc {
             name: "inspect",
             params: &[RUN_ID],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "One run in full, from any session: its snapshot, every journaled host call with timings and a bounded result or error, and its timeline of phases and log lines.",
@@ -281,7 +267,6 @@ run[\"status\"], run.get(\"result\")\n\
                 "Runs to list.",
             )],
             returns: Type::List(&Type::Dict),
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "Recent runs of earlier sessions, newest first, each with the title of the session that ran it. View only: a run resumes only in the session that started it.",
@@ -290,7 +275,6 @@ run[\"status\"], run.get(\"result\")\n\
             name: "pause",
             params: &[RUN_ID],
             returns: Type::Any,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "Ends the current attempt of an active run and keeps it resumable.",
@@ -299,7 +283,6 @@ run[\"status\"], run.get(\"result\")\n\
             name: "resume",
             params: &[RUN_ID, AGENT_BUDGET],
             returns: Type::Any,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "Continues a paused, failed, cancelled or budget-limited run from its journal. A budget-limited run needs a higher `agent_budget`.",
@@ -308,7 +291,6 @@ run[\"status\"], run.get(\"result\")\n\
             name: "stop",
             params: &[RUN_ID],
             returns: Type::Any,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "Ends an active run for good.",
@@ -318,27 +300,25 @@ run[\"status\"], run.get(\"result\")\n\
 
 pub static AUTOMATION_DOC: ModuleDoc = ModuleDoc {
     namespace: AUTOMATION_MODULE,
-    summary: "`automation`: inspect and manage this session's automations (Rhai scripts reacting to session events); `automation.list`, `.validate`, `.history`, `.arm`, `.disarm`, `.delete`.",
+    summary: "`automation`: inspect and manage this session's automations (Rhai scripts reacting to session events): `automation.list`, `.validate`, `.history`, `.arm`, `.disarm`, `.delete`.",
     page: "automation: this session's automations, short Rhai scripts that react to events such as the session going idle, a goal finishing or a schedule coming due. Load the `caudra-automation-dev` skill before writing or debugging one. For an ad-hoc reminder or follow-up, write to the `session_dir` that `list` reports, validate, then arm. Session scripts need no digest trust and disappear when the session is deleted. If `session_dir` is absent, report that instead of writing elsewhere. A one-shot calls `done(reason)` after acting. Reads never prompt. Arm requires permission unless a rule, YOLO or autopilot approves. Disarm and delete do too, except in session scope, where they need no prompt by default. User deny or ask rules still win. All changes are unavailable in Plan mode. Approval to arm also trusts an untrusted project script's exact reviewed digest. Tell the user what you armed.\n\
-Answers are the runtime's own records as dicts.",
+Answers are the runtime's own records as objects.",
     members: &[
         MemberDoc {
             name: "list",
             params: &[],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{\"automations\", \"session_dir\", \"project_dir\", \"user_dir\"}`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. `session_dir` is absent when tools run remotely. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
+            page: "Returns `{ automations, session_dir, project_dir, user_dir }`. Each automation has its scope (`session`, `project`, `user`, or `bundled`), availability, status, triggers, args and warnings. Files that cannot load include the reason. The directories are the resolved locations for scripts. `session_dir` is absent when tools run remotely. Bundled scripts ship with Caudra through an enabled provider such as pstack.",
         },
         MemberDoc {
             name: "validate",
             params: &[NAME],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: false,
-            page: "Parses the header of `name`, compiles the script, checks the args its body reads, and runs the body once per trigger against a canned event, performing nothing. Returns `{\"name\", \"ok\", \"report\"}`.",
+            page: "Parses the header of `name`, compiles the script, checks the args its body reads, and runs the body once per trigger against a canned event, performing nothing. Returns `{ name, ok, report }`.",
         },
         MemberDoc {
             name: "history",
@@ -363,7 +343,6 @@ Answers are the runtime's own records as dicts.",
                 ),
             ],
             returns: Type::Any,
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "This session's newest firings with their status, only `name`'s when given, at most `limit` (20 by default, at most 50). With `fire_id`, one firing's event and actions, log lines included, with its error and state patch.",
@@ -372,7 +351,6 @@ Answers are the runtime's own records as dicts.",
             name: "arm",
             params: &[NAME, AUTOMATION_ARGS],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "Arms or re-arms a validated script in this session. Omit args to reuse stored args or defaults. The permission prompt shows its scope, path, digest, triggers, args and capabilities. Approval also trusts an untrusted project script's reviewed digest. A changed script is refused. Returns its automation snapshot.",
@@ -381,7 +359,6 @@ Answers are the runtime's own records as dicts.",
             name: "disarm",
             params: &[NAME],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "Disarms the automation in this session and drops queued firings and deliveries. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Returns its automation snapshot.",
@@ -390,7 +367,6 @@ Answers are the runtime's own records as dicts.",
             name: "delete",
             params: &[NAME],
             returns: Type::Any,
-            awaited: true,
             replay_safe: false,
             read_first: false,
             page: "Disarms the automation in this session, removes its session, project or user script file, and rescans. Session scope needs no prompt by default, subject to user deny or ask rules. Other scopes require permission approval. Refuses bundled scripts and symlinks. Other open sessions keep their bindings.",

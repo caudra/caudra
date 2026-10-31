@@ -7,7 +7,6 @@ mod native_redirect;
 mod pattern_analysis;
 mod read_only_shell;
 mod remote;
-mod script_runner;
 mod shell_environment;
 mod shell_glob;
 mod shell_record_scope;
@@ -31,7 +30,6 @@ pub use remote::{
     RemotePreparedToolCall, RemoteToolResultEnvelope, RemoteWorkcellClient, RemoteWorkcellError,
 };
 use remote::{RemoteToolExecutionError, STALE_RESOURCE_CODE};
-pub use script_runner::WorkcellScriptRunner;
 pub use shell_environment::{GuestShellEnvironment, ShellEnvironmentTarget};
 use shell_environment::{forwarded_summary, local_shell_environment};
 pub use transfer::LocalTransferPublisher;
@@ -100,8 +98,6 @@ use smol::Timer;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 use url::Url;
-#[cfg(test)]
-use workcell::code::bundled_worker_available;
 use workcell::code::{CodeConfiguration, CodeInput, CodePools, WorkerSource};
 use workcell::environment::{
     ExecutionEnvironmentError, ExecutionEnvironmentResult, ToolGroupDisclosure,
@@ -170,7 +166,6 @@ const NOTHING_SHOWN: &str = "none";
 const ANNOTATION_SEPARATOR: &str = " \u{b7} ";
 const REFS_DECLINED: &str = "same-name calls declined";
 const CODE_WORKER_WARNING: &str = "The code tool is unavailable";
-const NO_CODE_WORKER_PATH: &str = "no code worker path was supplied";
 const CODE_WORKER_INIT_FAILED: &str = "code worker initialization failed";
 const CODE_WORKER_NO_CACHE: &str = "no cache directory for the code worker";
 const SHELL_CANCELLED: &str = "Shell execution cancelled";
@@ -502,10 +497,7 @@ impl WorkcellHost {
                 ));
                 None
             }
-            None => {
-                warnings.push(format!("{CODE_WORKER_WARNING}: {NO_CODE_WORKER_PATH}"));
-                None
-            }
+            None => None,
         };
         let proxy = ambient_proxy().unwrap_or_else(|error| {
             warnings.push(format!(
@@ -571,11 +563,6 @@ impl WorkcellHost {
     /// Changes the backends of this host's `websearch` tool, including once it is registered.
     pub fn websearch(&self) -> WebsearchControl {
         WebsearchControl::new(Arc::clone(&self.inner))
-    }
-
-    /// Runs `code` snippets on this host's runtime and worker pool.
-    pub fn script_runner(&self) -> WorkcellScriptRunner {
-        WorkcellScriptRunner::embedded(Arc::clone(&self.inner))
     }
 
     /// The change records of the session directory `cwd`, kept beneath
@@ -4995,11 +4982,6 @@ mod tests {
     use caudra_agent::background::{BackgroundTasks, JobScope, ShellLive};
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::hosted::HostedCall;
-    use caudra_agent::code::runner::ScriptRunner;
-    use caudra_agent::code::runner::{
-        ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation, ScriptName, ScriptRun,
-        ScriptStatus,
-    };
     use caudra_agent::decisions::{Decisions, RERANK_POOL};
     use caudra_agent::permissions::pattern_recognition::{CommandObservation, ShellEffectStatus};
     use caudra_agent::permissions::{
@@ -5054,7 +5036,6 @@ mod tests {
     use smol::lock::Mutex as AsyncMutex;
     use smol::net::TcpListener;
     use std::any::TypeId;
-    use std::env;
     use std::fs;
     use std::io::ErrorKind;
     use std::ops::RangeInclusive;
@@ -5076,13 +5057,9 @@ mod tests {
     use workcell::web::{WebfetchFormat, WebfetchPdfAttachment, WebfetchPdfMode};
     use workcell_tool_contract::shell_env::EnvPattern;
 
-    const REQUIRED_CODE_WORKER: &str = "WORKCELL_REQUIRE_CODE_WORKER";
     /// Workcell's isolated tool, which the canonical remote catalog carries and Caudra never
     /// registers: Caudra's own `code` runs plain computation on this machine instead.
     const UNREGISTERED_REMOTE_TOOL: &str = "code";
-    const PURE_COMPUTATION: &str = "sum([1, 2, 3, 4])";
-    const PURE_RESULT: i64 = 10;
-    const MISSING_REQUIRED_WORKER: &str = "the required worker was not embedded";
     const PATCH: &str = "*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch";
     const PDF_URL: &str = "https://example.com/paper.pdf";
     const PDF_NAME: &str = "paper.pdf";
@@ -8879,7 +8856,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_worker_warns_without_affecting_the_tools() {
+    fn a_host_without_a_worker_registers_every_tool_quietly() {
         let root = TempDir::new().expect("tempdir");
         let (host, registry) = host_and_registry(root.path());
 
@@ -8887,64 +8864,7 @@ mod tests {
         assert!(registry.get("shell").is_some());
         assert!(registry.get("execution_environment").is_some());
         assert_eq!(registry.iter().len(), NATIVE_TOOL_NAMES.len());
-        assert!(
-            host.warnings()
-                .contains(&format!("{CODE_WORKER_WARNING}: {NO_CODE_WORKER_PATH}")),
-            "{:?}",
-            host.warnings()
-        );
-        assert!(host.script_runner().unavailable().is_some());
-    }
-
-    struct NoModules;
-
-    impl ScriptHost for NoModules {
-        fn lookup(&self, _namespace: Option<&str>, _name: &str) -> ScriptName {
-            ScriptName::Undefined(None)
-        }
-
-        fn call(&self, call: ScriptCall) -> ScriptInvocation {
-            panic!("plain computation made a host call: {}", call.name)
-        }
-
-        fn stubs(&self) -> String {
-            String::new()
-        }
-    }
-
-    #[test]
-    fn production_host_computes_on_the_hosted_only_pool() {
-        if !bundled_worker_available() {
-            assert!(
-                option_env!("WORKCELL_BUNDLED_MONTY_WORKER").is_none()
-                    && env::var_os(REQUIRED_CODE_WORKER).is_none(),
-                "{MISSING_REQUIRED_WORKER}"
-            );
-            return;
-        }
-        let root = TempDir::new().expect("tempdir");
-        let host = WorkcellHost::new_production(root.path(), None).expect("Workcell host");
-        assert!(host.warnings().is_empty());
-        let runner = host.script_runner();
-        drop(host);
-        let repl = ReplSlot::shared(false);
-        let outcome = smol::block_on(async {
-            runner
-                .run(ScriptRun {
-                    code: PURE_COMPUTATION.to_owned(),
-                    host: Arc::new(NoModules),
-                    state: ReplLease::acquire(&repl).await,
-                    cancel: CancelToken::none(),
-                    reset: false,
-                    timeout: None,
-                    record: None,
-                })
-                .await
-        });
-
-        let output = outcome.output.expect("the snippet ran");
-        assert_eq!(output.status, ScriptStatus::Completed, "{output:?}");
-        assert_eq!(output.result, json!(PURE_RESULT));
+        assert!(host.warnings().is_empty(), "{:?}", host.warnings());
     }
 
     #[test]
@@ -9965,7 +9885,6 @@ mod tests {
 
         assert_eq!(registry.iter().len(), NATIVE_TOOL_NAMES.len());
         assert!(registry.get(UNREGISTERED_REMOTE_TOOL).is_none());
-        assert!(host.script_runner().unavailable().is_some());
         let failed = format!("{CODE_WORKER_WARNING}: {CODE_WORKER_INIT_FAILED}: ");
         assert!(
             host.warnings()

@@ -31,11 +31,7 @@ const TURN_ON_KEY: &str = "home-assistant.intent__HassTurnOn";
 const LIVE_CONTEXT: &str = "homeassistant__GetLiveContext";
 const TURN_OFF_TOOL: &str = "intent__HassTurnOff";
 const ANSWERED: &str = "answered";
-const RUNTIME_ERROR: &str = "RuntimeError";
-const IMPORTED_ASYNCIO: &str = "imported `asyncio`";
-const DROPPED_RETURN: &str = "dropped `return` from the last line";
-// MONTY-GATHER-SHIM: gone once Monty's `gather` takes `return_exceptions`.
-const SETTLED: &str = "ran `asyncio.gather` without `return_exceptions`";
+const FAILED_CALL: &str = "Error";
 
 fn connect(mode: AgentMode, permission_mode: PermissionMode) -> Servers {
     Servers::connect(vec![home_assistant()], mode, permission_mode)
@@ -47,7 +43,7 @@ fn an_intent_changes_the_device() {
     let home = HomeAssistant::running();
     home.call(LIGHT, TURN_OFF, BED_LIGHT);
     let servers = connect(AgentMode::Build, PermissionMode::Yolo);
-    let output = servers.run("await home_assistant.intent__HassTurnOn(name='Bed Light')");
+    let output = servers.run("return await home_assistant.intent__HassTurnOn({name: 'Bed Light'})");
     completed(&output);
     assert_eq!(output.calls[0].status, CodeCallStatus::Success);
     assert_eq!(home.settled(BED_LIGHT, ON), ON);
@@ -63,10 +59,9 @@ fn plan_mode_reads_live_context_and_refuses_an_intent() {
         PermissionMode::Yolo,
     );
     let output = servers.run(
-        "context = await home_assistant.homeassistant__GetLiveContext()\n\
-         try:\n    await home_assistant.intent__HassTurnOff(name='Ceiling Lights')\n    refused = ''\n\
-         except PermissionError as error:\n    refused = str(error)\n\
-         refused",
+        "await home_assistant.homeassistant__GetLiveContext();\n\
+         try {\n  await home_assistant.intent__HassTurnOff({name: 'Ceiling Lights'});\n  return '';\n\
+         } catch (error) {\n  return error.name === 'PermissionError' ? error.message : '';\n}",
     );
     assert!(completed(&output).contains(PLAN_REFUSAL), "{output:?}");
     let statuses: Vec<_> = output
@@ -95,9 +90,9 @@ fn a_session_allow_never_covers_a_lock() {
     home.set(LOCK, UNLOCK, FRONT_DOOR, UNLOCKED);
     let servers = connect(AgentMode::Build, PermissionMode::Ask);
     let (output, asked) = servers.run_answering(
-        "await home_assistant.intent__HassTurnOn(name='Ceiling Lights')\n\
-         await home_assistant.intent__HassTurnOn(name='Bed Light')\n\
-         await home_assistant.intent__HassTurnOn(name='Front Door', domain=['lock'])",
+        "await home_assistant.intent__HassTurnOn({name: 'Ceiling Lights'});\n\
+         await home_assistant.intent__HassTurnOn({name: 'Bed Light'});\n\
+         return await home_assistant.intent__HassTurnOn({name: 'Front Door', domain: ['lock']})",
         &[whole_tool_for_the_session(), PermissionAnswer::AllowOnce],
     );
     completed(&output);
@@ -120,7 +115,7 @@ fn a_denied_lock_stays_as_it_was() {
     home.set(LOCK, UNLOCK, FRONT_DOOR, UNLOCKED);
     let servers = connect(AgentMode::Build, PermissionMode::Ask);
     let (output, asked) = servers.run_answering(
-        "await home_assistant.intent__HassTurnOn(name='Front Door', domain=['lock'])",
+        "return await home_assistant.intent__HassTurnOn({name: 'Front Door', domain: ['lock']})",
         &[PermissionAnswer::Deny],
     );
     assert_eq!(asked.len(), 1);
@@ -128,24 +123,19 @@ fn a_denied_lock_stays_as_it_was() {
     assert_eq!(home.state(FRONT_DOOR), UNLOCKED);
 }
 
-/// The shape a model wrote against Home Assistant: `asyncio` unimported, `return_exceptions`, one
-/// call that fails, and a final `return`. It runs, and the failure comes back as a value. The
-/// settled repair is MONTY-GATHER-SHIM.
+/// Under `Promise.allSettled` a call that fails comes back as a value beside the one that answered.
 #[test]
 #[ignore = "needs Docker: make test-mcp-servers"]
-fn a_gather_that_returns_its_exceptions_runs_as_written() {
+fn a_settled_failure_comes_back_as_a_value() {
     HomeAssistant::running();
     let servers = connect(AgentMode::Build, PermissionMode::Yolo);
     let output = servers.run(
-        "results = await asyncio.gather(\n\
-         \x20   home_assistant.homeassistant__GetLiveContext(),\n\
-         \x20   home_assistant.intent__HassTurnOn(name='No Such Device'),\n\
-         \x20   return_exceptions=True,\n\
-         )\n\
-         return [type(r).__name__ if isinstance(r, Exception) else 'answered' for r in results]",
+        "const results = await Promise.allSettled([\n\
+         \x20 home_assistant.homeassistant__GetLiveContext(),\n\
+         \x20 home_assistant.intent__HassTurnOn({name: 'No Such Device'}),\n\
+         ]);\n\
+         return results.map((r) => r.status === 'rejected' ? r.reason.name : 'answered')",
     );
     let settled: Value = serde_json::from_str(completed(&output)).expect("result JSON");
-    assert_eq!(settled, json!([ANSWERED, RUNTIME_ERROR]));
-    assert_eq!(output.repairs, [IMPORTED_ASYNCIO, DROPPED_RETURN, SETTLED]);
-    assert_eq!(output.lessons.len(), 2, "{output:?}");
+    assert_eq!(settled, json!([ANSWERED, FAILED_CALL]));
 }

@@ -30,15 +30,15 @@ use crate::tools::{ToolContext, ToolFailure};
 /// The guidance that makes decisions worth having, shown in full by `help("decisions")` and, with
 /// an engine, in the `# MCP servers` reminder.
 pub const GUIDANCE: &str = "Use these on what a snippet gathered, to keep only what matters before it reaches you or to branch on a judgement without another round trip. They change nothing, and their answers are probabilities.\n\
-- `await decisions.decide(input, questions)`: answers every question about `input` in one request. Questions follow the OpenAI Decisions shape: `type`, `name`, `instructions`, as a `predicate`, a `choice` with `choices`, or a `score` with 2 to 10 `levels`, low to high. Read `r[\"by_name\"][name]`.\n\
-- `await decisions.rerank(query, candidates, threshold=None, top_k=None)`: `[{\"index\", \"score\"}]`, best first, for up to 256 strings or small dicts. `score` is the probability of relevance.\n\
+- `await decisions.decide(input, questions)`: answers every question about `input` in one request. Questions follow the OpenAI Decisions shape: `type`, `name`, `instructions`, as a `predicate`, a `choice` with `choices`, or a `score` with 2 to 10 `levels`, low to high. Read `r.by_name[name]`.\n\
+- `await decisions.rerank(query, candidates, { threshold, top_k })`: `[{ index, score }]`, best first, for up to 256 strings or small objects. `score` is the probability of relevance.\n\
 For good answers:\n\
-- Make `input` a dict under 1,500 bytes of only the judged fields, and name them in the questions. `instructions` can be `{\"question\": ..., \"focus\": \"what counts and what does not\"}`.\n\
+- Make `input` an object under 1,500 bytes of only the judged fields, and name them in the questions. `instructions` can be `{ question: ..., focus: \"what counts and what does not\" }`.\n\
 - Describe each choice or level by what sets it apart.\n\
 - Write `query` as the need, not keywords, and pass short labels as candidates. `index` maps back to the full item.\n\
-- Act on about 0.85 or more; below 0.6 is a guess.\n\
-- `decide` judges `input` as one item: call it once per item. A local engine queues overlapping calls, each waiting only `timeout_ms` (10 s by default), so raise it to `gather` many.\n\
-Examples: `await decisions.decide({\"body\": b}, [{\"type\": \"score\", \"name\": \"severity\", \"instructions\": \"How severe is the bug `body` reports?\", \"levels\": [\"cosmetic\", {\"label\": \"blocking\", \"description\": \"no workaround\"}]}])`, `await decisions.rerank(\"issues reporting a crash at startup\", titles, top_k=10)`.";
+- Act on about 0.85 or more. Below 0.6 is a guess.\n\
+- `decide` judges `input` as one item: call it once per item. A local engine queues overlapping calls, each waiting only `timeout_ms` (10 s by default), so raise it to run many with `Promise.all`.\n\
+Examples: `await decisions.decide({ body: b }, [{ type: \"score\", name: \"severity\", instructions: \"How severe is the bug `body` reports?\", levels: [\"cosmetic\", { label: \"blocking\", description: \"no workaround\" }] }])`, `await decisions.rerank(\"issues reporting a crash at startup\", titles, { top_k: 10 })`.";
 
 pub static DOC: ModuleDoc = ModuleDoc {
     namespace: DECISIONS_MODULE,
@@ -62,10 +62,9 @@ pub static DOC: ModuleDoc = ModuleDoc {
                 TIMEOUT_OPTION,
             ],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: false,
             read_first: false,
-            page: "Returns `{\"answers\": [...], \"by_name\": {name: answer}, \"model\"}`: a predicate answers `probability`, a choice `choice` with `probabilities`, a score `score` with `probabilities`. It asks no permission, and works while planning.",
+            page: "Returns `{ answers: [...], by_name: { [name]: answer }, model }`: a predicate answers `probability`, a choice `choice` with `probabilities`, a score `score` with `probabilities`. It asks no permission, and works while planning.",
         },
         MemberDoc {
             name: RERANK_HELPER,
@@ -96,10 +95,9 @@ pub static DOC: ModuleDoc = ModuleDoc {
                 TIMEOUT_OPTION,
             ],
             returns: Type::List(&Type::Dict),
-            awaited: true,
             replay_safe: false,
             read_first: false,
-            page: "Returns `[{\"index\", \"score\"}]` best first, keeping only scores at or above `threshold` and at most `top_k`. Judges up to 256 strings or small dicts, 64 to a request. Without `timeout_ms` each request waits the engine's rerank budget once per 16 candidates.",
+            page: "Returns `[{ index, score }]` best first, keeping only scores at or above `threshold` and at most `top_k`. Judges up to 256 strings or small objects, 64 to a request. Without `timeout_ms` each request waits the engine's rerank budget once per 16 candidates.",
         },
     ],
 };
@@ -118,7 +116,7 @@ const TIMEOUT_OPTION: Param = Param::optional(
 const DECIDE_CALL: &str = "decisions.decide";
 const RERANK_CALL: &str = "decisions.rerank";
 const NO_ENGINE: &str =
-    "decisions is unavailable: no decision engine is set up; choose one with /decisions model";
+    "decisions is unavailable: no decision engine is set up. Choose one with /decisions model";
 const DECIDE_PARAMS: &[&str] = &[INPUT_PARAM, QUESTIONS_PARAM, MODEL_PARAM, TIMEOUT_PARAM];
 const RERANK_PARAMS: &[&str] = &[
     QUERY_PARAM,
@@ -142,10 +140,10 @@ const THRESHOLD_PARAM: &str = "threshold";
 const TOP_K_PARAM: &str = "top_k";
 const INDEX_FIELD: &str = "index";
 const SCORE_FIELD: &str = "score";
-const MODEL_TYPE: &str = "model must be a non-empty str";
-const TIMEOUT_TYPE: &str = "timeout_ms must be a positive int";
+const MODEL_TYPE: &str = "model must be a non-empty string";
+const TIMEOUT_TYPE: &str = "timeout_ms must be a positive integer";
 const TOO_MANY_CANDIDATES: &str =
-    "decisions.rerank() judges at most 256 candidates per call; filter the list first or split it";
+    "decisions.rerank() judges at most 256 candidates per call. Filter the list first or split it";
 const UNAVAILABLE: &str = "the decision engine could not be reached";
 const TIMED_OUT: &str = "the decision engine did not answer in time";
 const INVALID_ANSWER: &str = "the decision engine sent an invalid answer";
@@ -159,7 +157,7 @@ pub struct Decide {
     pub request: DecisionRequest,
 }
 
-/// Reads `decisions.decide(input, questions, model=None, timeout_ms=None)`.
+/// Reads `decisions.decide(input, questions, { model, timeout_ms })`.
 pub fn decide_request(arguments: &Map<String, Value>) -> Result<Decide, ScriptError> {
     let helper = DECIDE_CALL;
     let input = arguments
@@ -182,7 +180,7 @@ pub fn decide_request(arguments: &Map<String, Value>) -> Result<Decide, ScriptEr
     })
 }
 
-/// Reads `decisions.rerank(query, candidates, threshold=None, top_k=None, model=None, timeout_ms=None)`.
+/// Reads `decisions.rerank(query, candidates, { threshold, top_k, model, timeout_ms })`.
 pub fn rerank_request(arguments: &Map<String, Value>) -> Result<RerankRequest, ScriptError> {
     let query = match arguments.get(QUERY_PARAM) {
         None => return Err(missing(RERANK_CALL, QUERY_PARAM)),

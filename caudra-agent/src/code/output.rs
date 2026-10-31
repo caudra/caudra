@@ -19,18 +19,7 @@ const CALL_NOUN: &str = "call";
 const PRINTED_LABEL: &str = "Printed:";
 const RESULT_LABEL: &str = "Result:";
 const NOTE_LABEL: &str = "Note:";
-const REPAIRED_LABEL: &str = "Repaired:";
-const LESSON_SEPARATOR: &str = "; ";
-const AS_REPAIRED_LABEL: &str = "The lines as repaired:";
-const RAN_AS_LABEL: &str =
-    "The snippet was JavaScript, so it ran as this Python; line numbers in the output refer to it:";
-const LINE_NUMBER_WIDTH: usize = 4;
-const LINE_BREAK: char = '\n';
-/// Repaired lines the model reads before the rest are only counted.
-const MAX_REPAIRED_LINES: usize = 20;
-const MORE_REPAIRED_LEAD: &str = "… and ";
-const MORE_REPAIRED_TAIL: &str = " more";
-const NOTHING: &str = "The snippet ended on None and printed nothing.";
+const NOTHING: &str = "The snippet returned nothing and printed nothing.";
 const CANCELLED: &str = "The user cancelled the run.";
 const CALLS_LABEL: &str =
     "Calls this run made before it stopped. Their effects stand, so check before repeating one:";
@@ -38,8 +27,7 @@ const SUCCEEDED: &str = "succeeded";
 const FAILED: &str = "failed";
 const REFUSED: &str = "refused";
 const RUNNING: &str = "did not finish";
-const ARGUMENT_SEPARATOR: &str = ", ";
-const COMMENT: char = '#';
+const COMMENT: &str = "//";
 const FENCE: &str = "```";
 const ELLIPSIS: char = '…';
 const SUMMARY_SEPARATOR: &str = " · ";
@@ -48,32 +36,16 @@ const LINE_NOUN: &str = "line";
 /// survives the one-row clamp.
 const MAX_SNIPPET_PREVIEW_CHARS: usize = 60;
 
-/// Every line of the translated `python`, numbered: snippets are byte-bounded, so none is cut.
-fn ran_as(python: &str) -> String {
-    let mut lines = vec![RAN_AS_LABEL.to_owned()];
-    lines.extend(
-        python
-            .lines()
-            .enumerate()
-            .map(|(index, line)| format!("{:>LINE_NUMBER_WIDTH$} | {line}", index + 1)),
-    );
-    lines.join("\n")
-}
-
-/// `history.read(ref="abc", limit=5000)`: a call as the snippet made it, with the values it ran
-/// with, which a permission prompt and a subagent's row both spell this way.
+/// `history.read({"ref":"abc","limit":5000})`: a call with the values it ran with, which a
+/// permission prompt and a subagent's row both spell this way.
 pub fn written_call(name: &str, input: &Value) -> String {
     format!("{name}({})", call_arguments(input))
 }
 
 fn call_arguments(input: &Value) -> String {
     match input {
-        Value::Object(arguments) => arguments
-            .iter()
-            .map(|(key, value)| format!("{key}={value}"))
-            .collect::<Vec<_>>()
-            .join(ARGUMENT_SEPARATOR),
         Value::Null => String::new(),
+        Value::Object(arguments) if arguments.is_empty() => String::new(),
         value => value.to_string(),
     }
 }
@@ -112,26 +84,13 @@ pub struct CodeOutput {
     pub calls: Vec<CodeCall>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stdout: String,
-    /// The value the snippet ended on, rendered for reading. `None` when it ended on `None`.
+    /// The value the snippet returned, rendered for reading. `None` when it returned nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     pub outcome: CodeOutcome,
     /// What became of the variables kept between runs, when something did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_note: Option<String>,
-    /// What was changed in `code` before it ran, for the card. `code` stays as the model wrote it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repairs: Vec<String>,
-    /// What the model should write next time, for each repair that undid a slip of its own.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lessons: Vec<String>,
-    /// The lines those repairs changed, as they ran, so the model sees the code it should have
-    /// written beside the lessons.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub repaired_lines: Vec<RepairedLine>,
-    /// The Python that ran, when `code` was JavaScript translated to it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ran_as: Option<String>,
     /// The calls whose answers `stdout` only repeats, in the order printed, so the card can show
     /// their cards in its place. Empty when it printed anything else.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -145,38 +104,13 @@ pub struct CodeOutput {
     pub duration_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RepairedLine {
-    /// 1-based, as the model wrote the snippet.
-    pub line: usize,
-    pub text: String,
-}
-
-/// The lines of `taught` that differ from `written`, which a repair keeps line for line; a line a
-/// repair blanked, such as a Markdown fence, has nothing to teach.
-pub fn repaired_lines(written: &str, taught: &str) -> Vec<RepairedLine> {
-    if written.split(LINE_BREAK).count() != taught.split(LINE_BREAK).count() {
-        return Vec::new();
-    }
-    written
-        .split(LINE_BREAK)
-        .zip(taught.split(LINE_BREAK))
-        .enumerate()
-        .filter(|(_, (written, taught))| written != taught && !taught.trim().is_empty())
-        .map(|(index, (_, taught))| RepairedLine {
-            line: index + 1,
-            text: taught.to_owned(),
-        })
-        .collect()
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CodeOutcome {
     #[default]
     Running,
     Completed,
-    /// The snippet raised and did not catch it.
+    /// The snippet threw and did not catch it.
     Raised {
         kind: String,
         message: String,
@@ -353,13 +287,13 @@ impl CodeOutcome {
     fn describe(&self) -> Option<String> {
         match self {
             Self::Running | Self::Completed => None,
-            Self::Raised { kind, message } => Some(format!("The snippet raised {kind}: {message}")),
+            Self::Raised { kind, message } => Some(format!("The snippet threw {kind}: {message}")),
             Self::Rejected { message } => Some(format!("The snippet did not run: {message}")),
             Self::Limited { message } => Some(format!("The snippet was stopped: {message}")),
             Self::Unavailable { message } => Some(message.clone()),
             Self::Cancelled => Some(CANCELLED.to_owned()),
             Self::TimedOut { after_secs } => Some(format!(
-                "The snippet ran past its timeoutSec of {after_secs}s and was stopped. Its output and assignments are lost, and the variables from before it are kept; pass a larger timeoutSec if it needs longer."
+                "The snippet ran past its timeoutSec of {after_secs}s and was stopped. Its output and stores are lost, and the stored values from before it are kept. Pass a larger timeoutSec if it needs longer."
             )),
         }
     }
@@ -388,18 +322,6 @@ impl CodeOutput {
                 parts.push(self.calls_made());
             }
         }
-        if !self.lessons.is_empty() {
-            parts.push(format!(
-                "{REPAIRED_LABEL} {}.",
-                self.lessons.join(LESSON_SEPARATOR)
-            ));
-        }
-        if !self.repaired_lines.is_empty() {
-            parts.push(self.lines_as_repaired());
-        }
-        if let Some(python) = &self.ran_as {
-            parts.push(ran_as(python));
-        }
         if let Some(note) = &self.state_note {
             parts.push(format!("{NOTE_LABEL} {note}"));
         }
@@ -411,27 +333,6 @@ impl CodeOutput {
 
     pub fn annotation(&self) -> Option<String> {
         (!self.calls.is_empty()).then(|| counted(self.calls.len(), CALL_NOUN))
-    }
-
-    fn lines_as_repaired(&self) -> String {
-        let mut lines = vec![AS_REPAIRED_LABEL.to_owned()];
-        lines.extend(
-            self.repaired_lines
-                .iter()
-                .take(MAX_REPAIRED_LINES)
-                .map(|repaired| {
-                    format!("{:>LINE_NUMBER_WIDTH$} | {}", repaired.line, repaired.text)
-                }),
-        );
-        if let Some(rest) = self
-            .repaired_lines
-            .len()
-            .checked_sub(MAX_REPAIRED_LINES)
-            .filter(|rest| *rest > 0)
-        {
-            lines.push(format!("{MORE_REPAIRED_LEAD}{rest}{MORE_REPAIRED_TAIL}"));
-        }
-        lines.join("\n")
     }
 
     fn calls_made(&self) -> String {
@@ -463,7 +364,7 @@ impl CodeCall {
         }
     }
 
-    /// `(key=value, …)`, what follows [`Self::written_name`] when the call is spelled out.
+    /// `({"key":value, …})`, what follows [`Self::written_name`] when the call is spelled out.
     pub fn written_arguments(&self) -> String {
         format!("({})", call_arguments(&self.input))
     }
@@ -515,94 +416,17 @@ mod tests {
     use super::*;
     use crate::mcp::output::{DecisionHelper, HistoryHelper};
 
-    const RESULT: &str = "5";
-    const REPAIR: &str = "imported `asyncio`";
-    const IMPORT_LESSON: &str = "`asyncio` was used without `import asyncio`";
-    const RETURN_LESSON: &str = "end on the expression rather than `return` it";
-
-    /// The model reads what to write next time, once each, and never the card's short form.
+    /// Outputs saved while snippets ran as Python carried repair fields, and still load.
     #[test]
-    fn the_model_reads_the_lesson_of_each_repair() {
-        let output = CodeOutput {
-            result: Some(RESULT.to_owned()),
-            outcome: CodeOutcome::Completed,
-            repairs: vec![REPAIR.to_owned()],
-            lessons: vec![IMPORT_LESSON.to_owned(), RETURN_LESSON.to_owned()],
-            ..CodeOutput::default()
-        };
-        let text = output.model_text();
-        assert!(
-            text.ends_with(&format!(
-                "{REPAIRED_LABEL} {IMPORT_LESSON}{LESSON_SEPARATOR}{RETURN_LESSON}."
-            )),
-            "{text}"
-        );
-        assert!(!text.contains(REPAIR), "{text}");
-    }
-
-    const WRITTEN: &str = "```python\nconst r = await gh.list({state: \"open\"}); r\nx = 1\n```";
-    const TAUGHT: &str = "\nr = await gh.list(state=\"open\"); r\nx = 1\n";
-    const TAUGHT_LINE: &str = "r = await gh.list(state=\"open\"); r";
-
-    /// Only the lines a repair rewrote reach the model, numbered as it wrote them; a blanked fence
-    /// line has nothing to teach.
-    #[test]
-    fn the_model_reads_the_lines_a_repair_rewrote() {
-        let output = CodeOutput {
-            outcome: CodeOutcome::Completed,
-            lessons: vec![IMPORT_LESSON.to_owned()],
-            repaired_lines: repaired_lines(WRITTEN, TAUGHT),
-            ..CodeOutput::default()
-        };
-        let text = output.model_text();
-        assert!(
-            text.contains(&format!(
-                "{AS_REPAIRED_LABEL}\n{:>LINE_NUMBER_WIDTH$} | {TAUGHT_LINE}",
-                2
-            )),
-            "{text}"
-        );
-        assert_eq!(output.repaired_lines.len(), 1, "{text}");
-    }
-
-    const TRANSLATED_LESSON: &str = "snippets are Python";
-    const RAN_AS: &str = "x = 1\nx";
-
-    #[test]
-    fn the_model_reads_every_line_of_the_python_that_ran() {
-        let output = CodeOutput {
-            code: "const x = 1;\nx".to_owned(),
-            result: Some(RESULT.to_owned()),
-            outcome: CodeOutcome::Completed,
-            lessons: vec![TRANSLATED_LESSON.to_owned()],
-            ran_as: Some(RAN_AS.to_owned()),
-            ..CodeOutput::default()
-        };
-        let text = output.model_text();
-        assert!(
-            text.ends_with(&format!(
-                "{REPAIRED_LABEL} {TRANSLATED_LESSON}.\n\n{RAN_AS_LABEL}\n{:>LINE_NUMBER_WIDTH$} | x = 1\n{:>LINE_NUMBER_WIDTH$} | x",
-                1, 2
-            )),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn an_output_saved_before_translation_loads() {
-        let saved = json!({"code": "x", "outcome": {"status": "completed"}});
+    fn an_output_saved_with_python_repairs_loads() {
+        let saved = json!({"code": "x", "outcome": {"status": "completed"}, "repairs": ["r"], "ran_as": "x"});
         let output: CodeOutput = serde_json::from_value(saved).expect("loads");
-        assert_eq!(output.ran_as, None);
-    }
-
-    #[test]
-    fn lines_that_moved_teach_nothing() {
-        assert!(repaired_lines(WRITTEN, TAUGHT_LINE).is_empty());
+        assert_eq!(output.code, "x");
     }
 
     const SEARCH: &str = "history.search";
 
-    #[test_case("search", json!({"query": "flaky", "limit": 5}), "history.search(query=\"flaky\", limit=5)" ; "keywords")]
+    #[test_case("search", json!({"query": "flaky", "limit": 5}), "history.search({\"query\":\"flaky\",\"limit\":5})" ; "options")]
     #[test_case("search", json!(null), "history.search()" ; "no_arguments")]
     #[test_case("", json!({}), "history.search()" ; "named_by_server_and_tool")]
     #[test_case("search", json!(["a"]), "history.search([\"a\"])" ; "not_an_object")]
@@ -624,13 +448,13 @@ mod tests {
         assert_eq!(written_call(&call.written_name(), &call.input), expected);
     }
 
-    const LONG_STATEMENT: &str = "rows = sorted(records, key=lambda record: (record['when'], record['who'], record['what']))";
+    const LONG_STATEMENT: &str = "const rows = records.toSorted((a, b) => a.when.localeCompare(b.when) || a.who.localeCompare(b.who));";
 
-    #[test_case("sum(x for x in rows)", "sum(x for x in rows)" ; "one_line")]
-    #[test_case("rows = load()\nlen(rows)", "rows = load() · 2 lines" ; "several_lines")]
-    #[test_case("# tally\n\nrows = load()\nlen(rows)", "rows = load() · 4 lines" ; "after_comments_and_blanks")]
-    #[test_case("```python\nrows = load()\n```", "rows = load() · 3 lines" ; "inside_a_fence")]
-    #[test_case("# only\n# comments", "2 lines" ; "nothing_but_comments")]
+    #[test_case("return rows.length", "return rows.length" ; "one_line")]
+    #[test_case("const rows = load();\nreturn rows.length", "const rows = load(); · 2 lines" ; "several_lines")]
+    #[test_case("// tally\n\nconst rows = load();\nreturn rows.length", "const rows = load(); · 4 lines" ; "after_comments_and_blanks")]
+    #[test_case("```ts\nconst rows = load();\n```", "const rows = load(); · 3 lines" ; "inside_a_fence")]
+    #[test_case("// only\n// comments", "2 lines" ; "nothing_but_comments")]
     fn a_snippet_without_calls_reads_as_its_first_statement(code: &str, expected: &str) {
         assert_eq!(snippet_summary(code), expected);
     }

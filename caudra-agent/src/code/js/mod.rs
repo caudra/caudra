@@ -8,18 +8,15 @@
 //! [`JsRunner::resume`]) without making again anything that was not safe to repeat. `console`,
 //! `store` and `load` are answered synchronously, identically on every attempt, and need no
 //! journal.
-//!
-//! Production still runs snippets in Workcell's Monty worker; this runner is installed only when
-//! [`SWITCH`] is set.
 
 mod capture;
 mod host;
+mod python;
 mod store;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
-use std::env;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,8 +29,9 @@ use futures_lite::future;
 use serde_json::Value;
 use smol::Task;
 use workcell_js_runtime::{
-    CallId, Category, Checker, DurableError, DurableRun, HostCall, Image, Journal, Limits, Phase,
-    PhaseSink, Runtime, StartRecord, State, Step, Surface, Termination, source_digest,
+    CallId, Category, Checker, Diagnostic, DurableError, DurableRun, HostCall, Image, Journal,
+    Limits, Phase, PhaseSink, Runtime, StartRecord, State, Step, Surface, Termination,
+    source_digest,
 };
 
 use self::host::{is_help, script_call, settlement, sync_host};
@@ -46,19 +44,16 @@ use super::runner::{
 use crate::cancel::CancelToken;
 use crate::script_journal::{ScriptJournalError, StoredJournal};
 
-/// Set to [`SWITCH_ON`] to run `code` snippets here instead of in Workcell's Monty worker.
-pub const SWITCH: &str = "CAUDRA_CODE_JAVASCRIPT";
-pub const SWITCH_ON: &str = "1";
 const PRELUDE: &str = include_str!("prelude.js");
-/// Host calls in flight at once, as in Workcell's hosted Monty runs; later ones wait their turn.
+/// Host calls in flight at once; later ones wait their turn.
 const MAX_CONCURRENT_CALLS: usize = 8;
-/// Host calls one run may make, as in Workcell's hosted Monty runs. One past it rejects where it
-/// was made; `help()` is free. The runtime's own, larger cap ends a run that keeps calling anyway.
+/// Host calls one run may make. One past it rejects where it was made; `help()` is free. The runtime's own, larger cap ends a run that keeps calling anyway.
 const MAX_HOST_CALLS: usize = 100;
 /// QuickJS interrupt polls one run may spend, about 10^9 bytecode operations.
 const POLL_BUDGET: u64 = 100_000;
-/// Linear memory one run may grow to, as a Monty worker may.
-const MEMORY_BYTES: usize = 256 * 1024 * 1024;
+const BYTES_PER_MIB: usize = 1024 * 1024;
+/// Linear memory one run may grow to.
+const MEMORY_BYTES: usize = 256 * BYTES_PER_MIB;
 /// Time inside the guest across one run. A run's deadline bounds its real time; this stays fixed
 /// because the limits are part of the image a resume must match.
 const GUEST_WALL_TIME: Duration = Duration::from_secs(600);
@@ -81,9 +76,10 @@ pub struct JsRunner {
 }
 
 impl JsRunner {
-    /// Whether [`SWITCH`] asks for this runner.
-    pub fn enabled() -> bool {
-        env::var(SWITCH).is_ok_and(|value| value == SWITCH_ON)
+    /// Starts compiling the runtime and the type checker in the background.
+    pub fn warm() {
+        workcell_js_runtime::warm();
+        Checker::warm();
     }
 
     #[cfg(test)]
@@ -161,10 +157,18 @@ impl JsRunner {
         let checker = self.checker(status).await.map_err(refusal)?;
         let declarations = status.host.declarations();
         let progress: Arc<dyn PhaseSink> = status.clone();
-        let checked =
-            smol::unblock(move || checker.check_and_strip(&declarations, &code, &progress))
-                .await
-                .map_err(|error| refusal(error.to_string()))?;
+        let (code, checked) = smol::unblock(move || {
+            let checked = checker.check_and_strip(&declarations, &code, &progress);
+            (code, checked)
+        })
+        .await;
+        let checked = checked.map_err(|error| refusal(error.to_string()))?;
+        if python::refused(&code, &checked.diagnostics) {
+            return Err(Box::new(ScriptOutput::refused(
+                ScriptStatus::Rejected,
+                python::GUIDANCE,
+            )));
+        }
         javascript(checked.diagnostics, checked.javascript)
     }
 
@@ -561,7 +565,7 @@ async fn begin(
 
 /// The checked JavaScript, or the type errors that refuse it, each at its line and column.
 fn javascript(
-    diagnostics: Vec<workcell_js_runtime::Diagnostic>,
+    diagnostics: Vec<Diagnostic>,
     javascript: Option<String>,
 ) -> Result<String, Box<ScriptOutput>> {
     let errors: Vec<String> = diagnostics
@@ -629,7 +633,6 @@ fn streams(status: ScriptStatus, shared: &SharedState, started: Instant) -> Scri
     ScriptOutput {
         status,
         result: Value::Null,
-        result_repr: None,
         stdout: shared.stdout.text.clone(),
         stderr: shared.stderr.text.clone(),
         stdout_truncated: shared.stdout.truncated,
@@ -661,7 +664,8 @@ fn limit(termination: Termination) -> String {
         }
         Termination::WallTime => "The snippet computed for too long and was stopped.".to_owned(),
         Termination::MemoryCap => format!(
-            "The snippet needed more than the {MEMORY_BYTES} bytes of memory a run may use and was stopped."
+            "The snippet needed more than the {} MiB of memory a run may use and was stopped.",
+            MEMORY_BYTES / BYTES_PER_MIB
         ),
         Termination::HostCallCap => {
             "The snippet kept making host calls past its limit and was stopped.".to_owned()

@@ -9,9 +9,10 @@ use std::{
 #[cfg(unix)]
 use async_trait::async_trait;
 use caudra_agent::agent::tool_dispatch::{self, Emit};
+use caudra_agent::code::js::JsRunner;
 use caudra_agent::code::runner::{
-    ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation, ScriptName, ScriptRun,
-    ScriptRunner, ScriptStatus,
+    ReplLease, ReplSlot, ScriptCall, ScriptHost, ScriptInvocation, ScriptRun, ScriptRunner,
+    ScriptStatus,
 };
 #[cfg(unix)]
 use caudra_agent::permissions::{PermissionSubject, PluginRuleStore};
@@ -43,12 +44,12 @@ use caudra_workbench::{
     Workbench, WorkbenchBackend, WorkbenchFilesystem, WorkbenchPath, WorkbenchStyles,
     WorkspaceFilesystem,
 };
+use caudra_workcell::RemoteWorkcellHost;
 #[cfg(unix)]
 use caudra_workcell::{LocalTransferPublisher, ReviewedTransferHost, reviewed_workspace_transfer};
 use caudra_workcell::{
     NamedBearerCredential, RemoteToolResultEnvelope, RemoteWorkcellClient, RemoteWorkcellError,
 };
-use caudra_workcell::{RemoteWorkcellHost, WorkcellScriptRunner};
 #[cfg(unix)]
 use caudra_workcell::{TransferSession, TransferSessionHost};
 #[cfg(unix)]
@@ -180,9 +181,8 @@ const RPC_REQUEST_TRACE: &str = "batch-rpc-trace";
 #[cfg(unix)]
 const TRANSFER_SESSION_ID: &str = "transfer-session";
 const REMOTE_ISOLATED_CODE: &str = "code";
-const CODE_WORKER_ENV: &str = "WORKCELL_MCP_CODE_WORKER";
-const PYTHON_SUM: &str = "1 + 1";
-const PYTHON_SUM_RESULT: i64 = 2;
+const SUM: &str = "return 1 + 1";
+const SUM_RESULT: i64 = 2;
 const PERMISSION_DENIED: &str = "Permission denied";
 const BATCH_TIMEOUT: Duration = Duration::from_secs(15);
 const BATCH_POLL: Duration = Duration::from_millis(10);
@@ -1560,22 +1560,14 @@ async fn tool(
 struct NoModules;
 
 impl ScriptHost for NoModules {
-    fn lookup(&self, _namespace: Option<&str>, _name: &str) -> ScriptName {
-        ScriptName::Undefined(None)
-    }
-
     fn call(&self, call: ScriptCall) -> ScriptInvocation {
         panic!("plain computation made a host call: {}", call.name)
-    }
-
-    fn stubs(&self) -> String {
-        String::new()
     }
 }
 
 /// The remote catalog carries Workcell's isolated `code`, and Caudra checks its contract, but
-/// never registers it: plain computation runs through Caudra's own `code` on this machine's worker, which a
-/// remote session builds as its runtime does, so a missing worker fails here.
+/// never registers it: plain computation runs through Caudra's own `code` on this machine's
+/// JavaScript runtime.
 async fn remote_sessions_compute_through_code(client: &RemoteWorkcellClient) {
     assert!(
         client
@@ -1588,11 +1580,11 @@ async fn remote_sessions_compute_through_code(client: &RemoteWorkcellClient) {
         .unwrap();
     assert!(registry.get(REMOTE_ISOLATED_CODE).is_none());
     assert!(registry.get("file_read").is_some());
-    let runner = WorkcellScriptRunner::standalone(env::var_os(CODE_WORKER_ENV).map(PathBuf::from));
+    let runner = JsRunner::default();
     let repl = ReplSlot::shared(false);
     let outcome = runner
         .run(ScriptRun {
-            code: PYTHON_SUM.to_owned(),
+            code: SUM.to_owned(),
             host: Arc::new(NoModules),
             state: ReplLease::acquire(&repl).await,
             cancel: CancelToken::none(),
@@ -1603,7 +1595,7 @@ async fn remote_sessions_compute_through_code(client: &RemoteWorkcellClient) {
         .await;
     let output = outcome.output.expect("the snippet ran");
     assert_eq!(output.status, ScriptStatus::Completed, "{output:?}");
-    assert_eq!(output.result, json!(PYTHON_SUM_RESULT));
+    assert_eq!(output.result, json!(SUM_RESULT));
     eprintln!("PASS remote isolated code is verified but not registered, and code computes");
 }
 

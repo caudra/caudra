@@ -1,8 +1,7 @@
-//! The `code` tool's runtime: Python a snippet runs in an isolated interpreter, and the host
+//! The `code` tool's runtime: JavaScript a snippet runs in an isolated runtime, and the host
 //! modules it reaches beyond the language.
 //!
-//! Everything here is protocol-neutral about the script language: the gateway answers name lookups
-//! and calls, and the runner is whatever executes the snippet. A [`module::HostModule`] describes
+//! The gateway answers the snippet's calls and the runner executes the snippet. A [`module::HostModule`] describes
 //! the calls it offers; only the gateway authorizes, records and runs them.
 
 pub mod args;
@@ -29,6 +28,9 @@ use caudra_providers::{ContentBlock, Message};
 use self::module::ModuleDoc;
 use self::runner::{ReplSlot, SharedRepl};
 use crate::tools::CODE_TOOL_NAME;
+
+/// The language a `code` card highlights a snippet as: TypeScript, which plain JavaScript also is.
+pub const CODE_LANGUAGE: &str = "typescript";
 
 /// Every host module, in the order the `code` tool's description and `help()` list them. The
 /// list is the same for every session; what a session can reach shows in `help()`.

@@ -1,7 +1,7 @@
-//! Python names for servers and tools.
+//! JavaScript names for servers and tools.
 //!
-//! A server's configured name and a tool's raw MCP name may hold characters Python rejects, so each
-//! gets an identifier. Assignment walks servers and tools in sorted order, so the same servers
+//! A server's configured name and a tool's raw MCP name may hold characters an identifier cannot,
+//! so each gets one. Assignment walks servers and tools in sorted order, so the same servers
 //! always get the same names whatever order they connected in.
 
 use std::collections::{BTreeMap, HashMap};
@@ -9,26 +9,14 @@ use std::collections::{BTreeMap, HashMap};
 use super::view::{ServerView, ToolView};
 use crate::code::names::is_reserved;
 
-/// Prefix of the stub class that types a namespace, `_McpServer_<namespace>`.
-pub const CLASS_PREFIX: &str = "_McpServer_";
-
 const PLACEHOLDER: char = '_';
 const RESERVED_MARK: char = '_';
 const FIRST_DUPLICATE: usize = 2;
 const MIN_SUGGESTION_DISTANCE: usize = 2;
 const SUGGESTION_LENGTH_DIVISOR: usize = 3;
 
-const KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
-/// Legal identifiers, but a name chosen here avoids them so it never reads as syntax.
-const SOFT_KEYWORDS: &[&str] = &["match", "case", "type"];
-
-/// The Python form of `raw`: invalid characters become `_`, a leading digit or an empty name is
-/// prefixed with `_`, and a keyword gets a trailing `_`.
+/// The identifier form of `raw`: invalid characters become `_`, and a leading digit or an empty
+/// name is prefixed with `_`. A method may be a keyword, as `github.delete` reads.
 pub fn identifier(raw: &str) -> String {
     let mut name: String = raw
         .chars()
@@ -43,20 +31,7 @@ pub fn identifier(raw: &str) -> String {
     if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
         name.insert(0, PLACEHOLDER);
     }
-    if KEYWORDS.contains(&name.as_str()) || SOFT_KEYWORDS.contains(&name.as_str()) {
-        name.push(RESERVED_MARK);
-    }
     name
-}
-
-/// Whether `name` can be used as-is as a parameter name.
-pub fn is_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == PLACEHOLDER)
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == PLACEHOLDER)
-        && !KEYWORDS.contains(&name)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -170,9 +145,7 @@ impl Names {
 
 fn namespace_base(server: &str) -> String {
     let mut base = identifier(server);
-    if base.starts_with(CLASS_PREFIX) {
-        base.insert(0, RESERVED_MARK);
-    } else if is_reserved(&base) {
+    if is_reserved(&base) {
         base.push(RESERVED_MARK);
     }
     base
@@ -253,34 +226,20 @@ pub(super) mod tests {
     #[test_case("list-issues", "list_issues" ; "dash")]
     #[test_case("files.read", "files_read" ; "dot")]
     #[test_case("1password", "_1password" ; "leading_digit")]
-    #[test_case("class", "class_" ; "keyword")]
-    #[test_case("match", "match_" ; "soft_keyword")]
+    #[test_case("delete", "delete" ; "keyword")]
     #[test_case("", "_" ; "empty")]
     #[test_case("_", "_" ; "underscore")]
     #[test_case("café", "caf_" ; "non_ascii")]
-    fn identifier_maps_to_python(raw: &str, expected: &str) {
+    fn identifier_maps_to_an_identifier(raw: &str, expected: &str) {
         assert_eq!(identifier(raw), expected);
-    }
-
-    #[test_case("owner", true ; "plain")]
-    #[test_case("type", true ; "soft_keyword_is_legal")]
-    #[test_case("_private", true ; "leading_underscore")]
-    #[test_case("from", false ; "keyword")]
-    #[test_case("per-page", false ; "dash")]
-    #[test_case("2fa", false ; "leading_digit")]
-    #[test_case("", false ; "empty")]
-    fn is_identifier_accepts_only_legal_names(name: &str, expected: bool) {
-        assert_eq!(is_identifier(name), expected);
     }
 
     #[test_case("search", "search_" ; "helper")]
     #[test_case("decide", "decide_" ; "decision_helper")]
     #[test_case("history", "history_" ; "module_namespace")]
-    #[test_case("print", "print_" ; "builtin")]
-    #[test_case("Exception", "Exception_" ; "builtin_exception")]
-    #[test_case("json", "json_" ; "module")]
-    #[test_case("Any", "Any_" ; "stub_import")]
-    #[test_case("-McpServer-x", "__McpServer_x" ; "class_prefix")]
+    #[test_case("Math", "Math_" ; "global")]
+    #[test_case("console", "console_" ; "prelude_global")]
+    #[test_case("delete", "delete_" ; "keyword")]
     #[test_case("my-server", "my_server" ; "dash")]
     fn a_namespace_avoids_reserved_names(server_name: &str, expected: &str) {
         let names = Names::new(&[server(server_name, Vec::new())]);
@@ -316,9 +275,9 @@ pub(super) mod tests {
 
     #[test_case("githb", Some("github") ; "typo")]
     #[test_case("linear", None ; "too_far")]
-    #[test_case("print", Some("print_") ; "renamed_builtin")]
+    #[test_case("Math", Some("Math_") ; "renamed_global")]
     fn suggest_namespace_finds_near_misses(name: &str, expected: Option<&str>) {
-        let names = Names::new(&[server("github", Vec::new()), server("print", Vec::new())]);
+        let names = Names::new(&[server("github", Vec::new()), server("Math", Vec::new())]);
         assert_eq!(names.suggest_namespace(name), expected);
     }
 

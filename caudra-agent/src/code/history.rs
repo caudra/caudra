@@ -114,14 +114,13 @@ const ALL_PROJECTS_WORDS: &str = "all projects";
 /// Raised by every call of a session whose conversation is not stored.
 pub const UNSAVED: &str = "history is unavailable: this session is not saved";
 /// Raised when a run held to its project asks for another project's history.
-pub const PROJECT_ONLY: &str =
-    "this run reaches only the current project's history: use scope=\"project\" or \"session\"";
+pub const PROJECT_ONLY: &str = "this run reaches only the current project's history: use { scope: \"project\" } or { scope: \"session\" }";
 pub static DOC: ModuleDoc = ModuleDoc {
     namespace: HISTORY_MODULE,
-    summary: "`history`: full-text search over the conversations stored on this machine, compacted parts and subagents included; `history.search`, `history.read`, `history.sessions`.",
+    summary: "`history`: full-text search over the conversations stored on this machine, compacted parts and subagents included: `history.search`, `history.read`, `history.sessions`.",
     page: "history: the conversations stored on this machine, compacted parts and subagents included, searched by word with BM25 ranking.\n\
-Scopes: `\"session\"` (this conversation), `\"project\"` (this checkout and its linked worktrees, or this remote workspace), `\"all\"`, or a project path. The current project needs no approval; another project or `\"all\"` asks first.\n\
-Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\", \"summary\"]))[\"hits\"]`, then `await history.read(hits[0][\"ref\"], around=2)`.",
+Scopes: `\"session\"` (this conversation), `\"project\"` (this checkout and its linked worktrees, or this remote workspace), `\"all\"`, or a project path. The current project needs no approval. Another project or `\"all\"` asks first.\n\
+Example: `const { hits } = await history.search(\"flaky snapshot test\", { kinds: [\"user\", \"summary\"] })`, then `await history.read(hits[0].ref, { around: 2 })`.",
     members: &[
         MemberDoc {
             name: SEARCH_METHOD,
@@ -161,7 +160,7 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
                     SORT_PARAM,
                     Type::OneOf(&[RELEVANCE_SORT, NEWEST_SORT]),
                     Fallback::Str(RELEVANCE_SORT),
-                    "`relevance` ranks by score; `newest` keeps time order.",
+                    "`relevance` ranks by score, `newest` keeps time order.",
                 ),
                 Param::optional(
                     RERANK_PARAM,
@@ -173,7 +172,7 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
                     LIMIT_PARAM,
                     Type::Int,
                     Fallback::Null,
-                    "At most 50; 10 reranked or 20 by keyword when left out.",
+                    "At most 50, and 10 reranked or 20 by keyword when left out.",
                 ),
                 Param::optional(
                     OFFSET_PARAM,
@@ -183,14 +182,13 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
                 ),
             ],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: true,
-            page: "Returns `{\"hits\": [{\"ref\", \"session\", \"title\", \"project\", \"when\", \"kind\", \"tool\", \"agent\", \"snippet\", \"score\"}], \"ranking\", \"judged_unrelated\", \"more\", \"unindexed_sessions\", \"note\"}`. Matched words in `snippet` are marked «like this».\n\
-- `kinds` keeps only those items; `tools` keeps only calls of, and results from, the named tools.\n\
+            page: "Returns `{ hits: [{ ref, session, title, project, when, kind, tool, agent, snippet, score }], ranking, judged_unrelated, more, unindexed_sessions, note }`. Matched words in `snippet` are marked «like this».\n\
+- `kinds` keeps only those items, and `tools` only calls of, and results from, the named tools.\n\
 - `since` and `until` take ISO dates or times.\n\
-- `sort=\"relevance\"` ranks by keyword score, reranked when the session's decision engine is set to rerank history (`rerank=False` opts out); `sort=\"newest\"` takes the newest matches and keeps time order.\n\
-- `limit` defaults to 10 reranked or 20 by keyword, at most 50; page on with `offset` while `more` is true.\n\
+- `sort: \"relevance\"` ranks by keyword score, reranked when the session's decision engine is set to rerank history (`rerank: false` opts out). `sort: \"newest\"` takes the newest matches and keeps time order.\n\
+- `limit` defaults to 10 reranked or 20 by keyword, at most 50. Page on with `offset` while `more` is true.\n\
 - `note` says why ranking fell back to keyword order, and `unindexed_sessions` counts sessions not indexed yet.",
         },
         MemberDoc {
@@ -217,7 +215,6 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
                 ),
             ],
             returns: Type::Dict,
-            awaited: true,
             replay_safe: true,
             read_first: true,
             page: "Returns one item's full text from byte `offset`, at most `limit` bytes (64 KiB), with `around` neighbours each side (at most 20) as previews. `ref` comes from a `history.search` hit.",
@@ -251,7 +248,6 @@ Example: `hits = (await history.search(\"flaky snapshot test\", kinds=[\"user\",
                 ),
             ],
             returns: Type::List(&Type::Dict),
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "Lists sessions newest first, at most 100 per call, optionally only those whose title contains `title`.",
@@ -304,7 +300,7 @@ impl HostModule for HistoryModule {
             }
             name => Err(ScriptError::new(
                 ScriptErrorKind::Attribute,
-                format!("'{HISTORY_MODULE}' has no attribute '{name}'"),
+                format!("`{HISTORY_MODULE}` has no member `{name}`"),
             )),
         };
         match planned {
@@ -537,7 +533,7 @@ impl SearchCall {
             let (reach, caller) = resolve(caller, requested).await?;
             let words = Value::from(query.text.as_str());
             let first_arguments = match arguments.get(SCOPE_PARAM).and_then(Value::as_str) {
-                Some(scope) => format!("{words}, {SCOPE_PARAM}={}", Value::from(scope)),
+                Some(scope) => format!("{words}, {{ {SCOPE_PARAM}: {} }}", Value::from(scope)),
                 None => words.to_string(),
             };
             let row = row(
@@ -913,7 +909,7 @@ fn strings(
     let type_error = || {
         ScriptError::new(
             ScriptErrorKind::Type,
-            format!("{helper}() argument '{param}' must be a list of str"),
+            format!("{helper}() argument '{param}' must be a list of strings"),
         )
     };
     match arguments.get(param) {
@@ -990,9 +986,7 @@ mod tests {
     use super::*;
     use crate::AgentMode;
     use crate::code::gateway::Gateway;
-    use crate::code::output::CodeCallStatus;
-    use crate::code::repeats::python_repr;
-    use crate::code::runner::ScriptName;
+    use crate::code::output::{CodeCallStatus, written_call};
     use crate::code::runner::{
         ScriptHost, ScriptInvocation, ScriptOutput, ScriptReply, ScriptStatus,
     };
@@ -1195,10 +1189,9 @@ mod tests {
         let lines: Vec<&str> = request.presentation.action.lines().collect();
         assert_eq!(
             lines[0],
-            format!(
-                "{SEARCH_HELPER}({QUERY_PARAM}={}, {SCOPE_PARAM}={})",
-                Value::from(QUERY),
-                fixture.scope(target)
+            written_call(
+                SEARCH_HELPER,
+                &json!({QUERY_PARAM: QUERY, SCOPE_PARAM: fixture.scope(target)})
             )
         );
         assert_eq!(lines[1], format!("{SEARCHES} {HISTORY_OF}{whose}"));
@@ -1249,10 +1242,8 @@ mod tests {
         let gateway = fixture.gateway();
         let method = format!("{}{}", SPLIT_METHOD.0, SPLIT_METHOD.1);
 
-        let resolved = gateway.lookup(Some(HISTORY_MODULE), &method);
         let reply = invoke(&gateway, search(&method, fixture.scope(target)));
 
-        assert_eq!(resolved, ScriptName::Function);
         assert_eq!(verdict(&reply), expected, "{reply:?}");
     }
 
@@ -1276,7 +1267,7 @@ mod tests {
     #[test_case(Value::Null, format!("history.search(\"{QUERY}\")") ; "default_scope")]
     #[test_case(
         Value::from(PROJECT_SCOPE),
-        format!("history.search(\"{QUERY}\", scope=\"{PROJECT_SCOPE}\")") ;
+        format!("history.search(\"{QUERY}\", {{ scope: \"{PROJECT_SCOPE}\" }})") ;
         "chosen_scope"
     )]
     fn a_search_row_names_the_scope_it_was_given(scope: Value, expected: String) {
@@ -1307,12 +1298,11 @@ mod tests {
         let fixture = fixture(AgentMode::Build);
         let gateway = fixture.gateway();
         let answer = invoke(&gateway, search(SEARCH_METHOD, Value::Null)).unwrap();
-        let repr = |value: &Value| python_repr(value).unwrap();
         let (stdout, stderr) = match printed {
-            Printed::Answer => (repr(&answer), String::new()),
-            Printed::Hits => (repr(&answer["hits"]), String::new()),
+            Printed::Answer => (answer.to_string(), String::new()),
+            Printed::Hits => (answer["hits"].to_string(), String::new()),
             Printed::Words => (QUERY.to_owned(), String::new()),
-            Printed::AnswerBesideAnError => (repr(&answer), QUERY.to_owned()),
+            Printed::AnswerBesideAnError => (answer.to_string(), QUERY.to_owned()),
         };
 
         gateway.repeats(&ScriptOutput {

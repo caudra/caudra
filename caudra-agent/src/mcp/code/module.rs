@@ -12,9 +12,9 @@ use caudra_config::ToolKey;
 use serde_json::{Map, Value, json};
 
 use super::catalog::unavailable;
-use super::naming::{CLASS_PREFIX, Names};
+use super::naming::Names;
 use super::search::{DEFAULT_LIMIT, MAX_LIMIT, search};
-use super::signature::{declarations, stubs};
+use super::signature::{SERVER_INTERFACE, declarations};
 use super::view::ServerView;
 use crate::code::args::{bind, count, required_text, text};
 use crate::code::gateway::Permission;
@@ -42,9 +42,9 @@ use crate::tools::{CODE_TOOL_NAME, ToolContext};
 
 pub static DOC: ModuleDoc = ModuleDoc {
     namespace: MCP_MODULE,
-    summary: "`mcp`: each server the `# MCP servers` reminder lists is a namespace of its own (`await github.list_issues(owner=\"o\")`); `mcp.search(\"query\")` finds the tools it leaves out, `mcp.servers()`, `mcp.resources`, `mcp.read_resource`.",
-    page: "mcp: the MCP servers this session connects. Each server is a namespace whose tools are async methods: `issues = await github.list_issues(owner=\"o\", repo=\"r\")`, or pass the arguments as one dict. Run independent calls together with `await asyncio.gather(...)`.\n\
-A tool returns its structured content, else its text, parsed when it is JSON. Images and other media come back as a dict naming their type and size. A tool that reports an error raises `RuntimeError` with its text.\n\
+    summary: "`mcp`: each server the `# MCP servers` reminder lists is a namespace of its own (`await github.list_issues({ owner: \"o\" })`). `mcp.search(\"query\")` finds the tools it leaves out, `mcp.servers()`, `mcp.resources`, `mcp.read_resource`.",
+    page: "mcp: the MCP servers this session connects. Each server is a namespace whose tools are async methods that take one object of arguments: `const issues = await github.list_issues({ owner: \"o\", repo: \"r\" })`. Run independent calls together with `await Promise.all([...])`.\n\
+A tool returns its structured content, else its text, parsed when it is JSON. Images and other media come back as an object naming their type and size. A tool that reports an error throws an `Error` with its text.\n\
 `help(\"github\")` lists a server's tools with their signatures, and `help(\"github.list_issues\")` shows one.",
     members: &[
         MemberDoc {
@@ -70,25 +70,22 @@ A tool returns its structured content, else its text, parsed when it is JSON. Im
                 Param::optional(OFFSET_PARAM, Type::Int, Fallback::Int(0), "Tools to skip."),
             ],
             returns: Type::List(&Type::Dict),
-            awaited: false,
             replay_safe: true,
             read_first: false,
-            page: "Finds tools across the connected servers by name and description, best first, as `[{\"name\", \"signature\", \"doc\"}]` with the exact signature to call. Answers at once, so never `await` it.",
+            page: "Finds tools across the connected servers by name and description, best first, as `[{\"name\", \"signature\", \"doc\"}]` with the exact signature to call.",
         },
         MemberDoc {
             name: SERVERS_HELPER,
             params: &[],
             returns: Type::List(&Type::Dict),
-            awaited: false,
             replay_safe: true,
             read_first: false,
-            page: "Lists every configured server as `{\"name\", \"server\", \"title\", \"status\", \"tools\", \"resources\"}`, where `name` is its namespace and `status` says whether it is connected. Answers at once, so never `await` it.",
+            page: "Lists every configured server as `{\"name\", \"server\", \"title\", \"status\", \"tools\", \"resources\"}`, where `name` is its namespace and `status` says whether it is connected.",
         },
         MemberDoc {
             name: RESOURCES_HELPER,
             params: &[SERVER],
             returns: Type::List(&Type::Dict),
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "Lists what a server offers to be read, resources and templates, by namespace or configured name.",
@@ -100,7 +97,6 @@ A tool returns its structured content, else its text, parsed when it is JSON. Im
                 Param::required(URI_PARAM, Type::Str, "The resource's URI."),
             ],
             returns: Type::Any,
-            awaited: true,
             replay_safe: true,
             read_first: false,
             page: "Reads one resource. It asks first, scoped to the server and URI, and is allowed while planning.",
@@ -132,9 +128,12 @@ const IMAGE_TYPE: &str = "image";
 const AUDIO_TYPE: &str = "audio";
 const RESOURCE_TYPE: &str = "resource";
 const RESOURCE_LINK_TYPE: &str = "resource_link";
-/// What the type checker says after the stub class of a namespace whose tool it cannot find.
-const NO_ATTRIBUTE: &str = " has no attribute `";
-const QUOTE: char = '`';
+/// How the type checker reports a server's tool it cannot find: `Property 'lookpu' does not
+/// exist on type 'github.Server'.`
+const NO_PROPERTY: &str = "Property '";
+const NOT_ON_TYPE: &str = "' does not exist on type '";
+const QUOTE: char = '\'';
+const NAMESPACE_SEPARATOR: char = '.';
 
 /// The servers one run reaches, named as they were when the run started.
 pub struct McpModule {
@@ -464,32 +463,9 @@ impl HostModule for McpModule {
         }
         self.names.suggest_namespace(name).map(|namespace| {
             ScriptName::Undefined(Some(format!(
-                "name '{name}' is not defined. Did you mean the MCP server `{namespace}`?"
+                "`{name}` is not defined. Did you mean the MCP server `{namespace}`?"
             )))
         })
-    }
-
-    fn member(&self, namespace: &str, name: &str) -> ScriptName {
-        if namespace == MCP_MODULE {
-            return match DOC.member(name) {
-                Some(_) => ScriptName::Function,
-                None => ScriptName::Undefined(Some(DOC.no_member(name))),
-            };
-        }
-        let names = &self.names;
-        let reachable = names
-            .server(namespace)
-            .and_then(|server| self.view(server))
-            .is_some_and(|view| unavailable(&view.state).is_none());
-        // A server that is not connected answers every name, so the call raises why.
-        if !reachable || names.raw_tool(namespace, name).is_some() {
-            return ScriptName::Function;
-        }
-        ScriptName::Undefined(Some(no_tool_message(names, namespace, name)))
-    }
-
-    fn stubs(&self) -> String {
-        stubs(&self.names, &self.servers) + DOC.stubs().as_str()
     }
 
     fn declarations(&self) -> Vec<Declaration> {
@@ -548,13 +524,16 @@ impl HostModule for McpModule {
 
     /// Type checking rejects a call to a tool a server lacks before the host can answer for it,
     /// so the rejection gets the "did you mean" the call would have raised at runtime.
-    fn rejection_hints(&self, diagnostic: &str) -> Vec<String> {
-        diagnostic
-            .split(CLASS_PREFIX)
+    fn rejection_hints(&self, errors: &str) -> Vec<String> {
+        errors
+            .split(NO_PROPERTY)
             .skip(1)
             .filter_map(|rest| {
-                let (namespace, rest) = rest.split_once(QUOTE)?;
-                let (method, _) = rest.strip_prefix(NO_ATTRIBUTE)?.split_once(QUOTE)?;
+                let (method, rest) = rest.split_once(NOT_ON_TYPE)?;
+                let (ty, _) = rest.split_once(QUOTE)?;
+                let namespace = ty
+                    .strip_suffix(SERVER_INTERFACE)?
+                    .strip_suffix(NAMESPACE_SEPARATOR)?;
                 self.names.server(namespace)?;
                 Some(no_tool_message(&self.names, namespace, method))
             })
@@ -565,7 +544,7 @@ impl HostModule for McpModule {
 fn undefined_namespace(namespace: &str) -> ScriptError {
     ScriptError::new(
         ScriptErrorKind::Name,
-        format!("name '{namespace}' is not defined"),
+        format!("`{namespace}` is not defined"),
     )
 }
 
@@ -575,7 +554,7 @@ fn no_tool_message(names: &Names, namespace: &str, method: &str) -> String {
         .map(|tool| format!(" Did you mean `{tool}`?"))
         .unwrap_or_default();
     format!(
-        "MCP server `{namespace}` has no tool `{method}`.{suggestion} Find tools with `mcp.search(\"...\", server=\"{namespace}\")`."
+        "MCP server `{namespace}` has no tool `{method}`.{suggestion} Find tools with `mcp.search(\"...\", {{ server: \"{namespace}\" }})`."
     )
 }
 
@@ -593,7 +572,7 @@ fn tool_arguments(
         Err(args) if args.is_empty() => kwargs,
         _ => {
             return Err(type_error(format!(
-                "{method}() takes keyword arguments, or a single dict of them"
+                "{method}() takes one object of arguments"
             )));
         }
     };

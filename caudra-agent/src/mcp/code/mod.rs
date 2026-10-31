@@ -1,4 +1,4 @@
-//! MCP servers reached from Python run by the `code` tool.
+//! MCP servers reached from JavaScript run by the `code` tool.
 //!
 //! The model never sees an MCP tool definition. Inside a snippet the servers appear as namespaces
 //! whose async methods are the servers' tools. What exists is announced in a `# MCP servers`

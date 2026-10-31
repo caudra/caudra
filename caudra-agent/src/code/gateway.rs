@@ -7,7 +7,7 @@
 //! `PermissionError` where the call was made; only the user cancelling stops the run.
 
 use std::mem;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -28,17 +28,16 @@ use super::module::{
     AbsentModule, CallFailure, HostCallPlan, HostModule, MemberDoc, ModuleDoc, Prepared,
     ToolCallPlan,
 };
-use super::names::{HELP, STUB_IMPORTS, renamed};
+use super::names::{HELP, renamed};
 use super::output::{
     CALL_SOURCE, CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, CodeProgressEvent,
-    HostedResult, repaired_lines, written_call,
+    HostedResult, written_call,
 };
 use super::pstack::PstackModule;
 use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
     ReplLease, ReplNote, RunRecord, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost,
-    ScriptInvocation, ScriptName, ScriptOutput, ScriptReply, ScriptRun, ScriptStatus, WaitFuture,
-    installed,
+    ScriptInvocation, ScriptName, ScriptOutput, ScriptReply, ScriptRun, ScriptStatus, installed,
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
@@ -63,21 +62,19 @@ pub const DECISIONS_ROW: &str = "decisions";
 const EXCERPT_MARKER: &str = "\n[cut: the rest of this result was not kept]";
 const BLOCKED_IN_PLAN: &str = "plan mode allows only calls that change nothing, such as the MCP tools a recognised server marks read-only";
 const UNFINISHED: &str = "did not finish: the run stopped first";
-const WAITING_PREFIX: &str = "waiting ";
+const UNKNOWN_NAME: &str = "Cannot find name '";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
 const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
-/// How the worker shows a host namespace passed as a value, so `help(history)` reads its name.
-const MODULE_REPR: (&str, &str) = ("<module '", "'>");
 const NO_RUNNER: &str =
     "The `code` tool is unavailable: no code runner is installed in this process";
-const GONE_NOTE: &str = "Variables from earlier `code` runs in this conversation are gone (Caudra restarted, or the conversation was resumed, rewound or forked); this run started empty. Fetch again what you need.";
+const GONE_NOTE: &str = "The values earlier `code` runs in this conversation kept with `store()` are gone (Caudra restarted, or the conversation was resumed, rewound or forked). This run started empty. Fetch again what you need.";
 const RESTORE_FAILED_NOTE: &str =
-    "Variables from earlier runs could not be restored; this run started empty.";
+    "The values earlier runs kept with `store()` could not be restored, so this run started empty.";
 const RUN_DISCARDED_NOTE: &str =
-    "This run's variables could not be kept; the next run sees the variables from before it.";
+    "The values this run stored could not be kept, so the next run sees the values from before it.";
 /// The one global function beside the modules' namespaces.
 pub static HELP_DOC: MemberDoc = MemberDoc {
     name: HELP,
@@ -85,10 +82,9 @@ pub static HELP_DOC: MemberDoc = MemberDoc {
         HELP_TOPIC,
         Type::Str,
         Fallback::Null,
-        "A module, `<module>.<name>` for one call, or an MCP server; every module when left out.",
+        "A module, `<module>.<name>` for one call, or an MCP server, or every module when left out.",
     )],
     returns: Type::Str,
-    awaited: false,
     replay_safe: true,
     read_first: false,
     page: HELP_INDEX,
@@ -106,7 +102,8 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         };
     };
     let mut lease = ReplLease::acquire(ctx.code.repl()).await;
-    let forgotten = lease.take_forgotten() && !reset;
+    let record = run_record(ctx);
+    let forgotten = lease.take_forgotten() && !reset && record.is_none();
     if reset {
         lease.keep(None);
     }
@@ -128,7 +125,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         cancel: gateway.cancel(),
         reset,
         timeout: Some(timeout),
-        record: run_record(ctx),
+        record,
     });
     let timed_out = AtomicBool::new(false);
     let outcome = future::or(running, async {
@@ -170,14 +167,6 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
     output.calls = gateway.finish();
     output.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     output.state_note = (!notes.is_empty()).then(|| notes.join(" "));
-    for repair in outcome.repairs {
-        output.lessons.extend(repair.lesson);
-        output.repairs.push(repair.done);
-    }
-    if let Some(taught) = outcome.taught_code {
-        output.repaired_lines = repaired_lines(&output.code, &taught);
-    }
-    output.ran_as = outcome.ran_as;
     output
 }
 
@@ -229,7 +218,7 @@ fn note_text(note: ReplNote) -> String {
         ReplNote::RestoreFailed => RESTORE_FAILED_NOTE.to_owned(),
         ReplNote::RunDiscarded => RUN_DISCARDED_NOTE.to_owned(),
         ReplNote::TooLarge { bytes } => format!(
-            "Variables grew to {bytes} bytes, more than runs may keep, and were dropped; the next run starts empty. Keep large results out of variables."
+            "Stored values grew to {bytes} bytes, more than runs may keep, and were dropped. The next run starts empty. Keep large results out of `store()`."
         ),
     }
 }
@@ -238,7 +227,6 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
     let ScriptOutput {
         status,
         result,
-        result_repr,
         mut stdout,
         stderr,
         exception,
@@ -281,7 +269,7 @@ fn finished(code: String, output: ScriptOutput) -> CodeOutput {
         code,
         calls: Vec::new(),
         stdout,
-        result: result_repr.or_else(|| rendered(&result)),
+        result: rendered(&result),
         outcome,
         ..CodeOutput::default()
     }
@@ -355,8 +343,6 @@ struct Inner {
     answers: Mutex<Vec<Answer>>,
     /// The run's change record, `None` until a call that could change files is let through.
     record: AsyncMutex<Option<Recording>>,
-    /// Sleeps under way, which the card notes while any is.
-    waits: AtomicUsize,
 }
 
 impl Gateway {
@@ -370,7 +356,6 @@ impl Gateway {
             calls: Mutex::new(Vec::new()),
             answers: Mutex::new(Vec::new()),
             record: AsyncMutex::new(None),
-            waits: AtomicUsize::new(0),
         }))
     }
 
@@ -409,12 +394,13 @@ impl Gateway {
             .find(|module| module.global(name).as_ref() == Some(kind))
     }
 
-    /// A rejected snippet's diagnostic, led by what the modules can say about it.
+    /// A rejected snippet's type errors, followed by what the modules can say about them.
     fn with_rejection_hints(&self, mut output: ScriptOutput) -> ScriptOutput {
-        let Some(diagnostic) = output
-            .diagnostic
-            .as_deref()
+        let Some(errors) = output
+            .exception
+            .as_ref()
             .filter(|_| output.status == ScriptStatus::Rejected)
+            .map(|exception| exception.message.as_str())
         else {
             return output;
         };
@@ -422,11 +408,11 @@ impl Gateway {
             .0
             .modules
             .iter()
-            .flat_map(|module| module.rejection_hints(diagnostic))
+            .flat_map(|module| module.rejection_hints(errors))
+            .chain(unknown_names(errors).filter_map(renamed))
             .collect();
         hints.dedup();
         if !hints.is_empty() {
-            hints.push(diagnostic.to_owned());
             output.diagnostic = Some(hints.join("\n"));
         }
         output
@@ -748,13 +734,9 @@ impl Gateway {
         let Some(topic) = text(&arguments, HELP, HELP_PARAMS[0])? else {
             return Ok(Value::String(self.help_index()));
         };
-        let topic = topic
-            .strip_prefix(MODULE_REPR.0)
-            .and_then(|rest| rest.strip_suffix(MODULE_REPR.1))
-            .unwrap_or(&topic);
         let (namespace, member) = match topic.split_once('.') {
             Some((namespace, member)) => (namespace, Some(member)),
-            None => (topic, None),
+            None => (topic.as_str(), None),
         };
         if let Some(module) = self
             .0
@@ -790,7 +772,7 @@ impl Gateway {
         self.0
             .modules
             .iter()
-            .find_map(|module| module.dynamic_help(topic))
+            .find_map(|module| module.dynamic_help(&topic))
             .map(Value::String)
             .ok_or_else(|| {
                 ScriptError::new(
@@ -939,27 +921,6 @@ fn failure_of(outcome: LedgerOutcome) -> ToolFailure {
 }
 
 impl ScriptHost for Gateway {
-    fn lookup(&self, namespace: Option<&str>, name: &str) -> ScriptName {
-        let Some(namespace) = namespace else {
-            if name == HELP {
-                return ScriptName::Function;
-            }
-            let mut hint = None;
-            for module in &self.0.modules {
-                match module.global(name) {
-                    Some(ScriptName::Undefined(message)) => hint = hint.or(message),
-                    Some(found) => return found,
-                    None => {}
-                }
-            }
-            return ScriptName::Undefined(hint.or_else(|| renamed(name)));
-        };
-        self.defining(namespace, &ScriptName::Namespace)
-            .map_or(ScriptName::Undefined(None), |module| {
-                module.member(namespace, name)
-            })
-    }
-
     fn call(&self, call: ScriptCall) -> ScriptInvocation {
         if call.namespace.is_none() && call.name == HELP {
             return ScriptInvocation::Ready(self.help(&call));
@@ -970,7 +931,7 @@ impl ScriptHost for Gateway {
         };
         let Some(module) = owner else {
             let name = call.namespace.as_deref().unwrap_or(&call.name);
-            let message = renamed(name).unwrap_or_else(|| format!("name '{name}' is not defined"));
+            let message = renamed(name).unwrap_or_else(|| format!("`{name}` is not defined"));
             return ScriptInvocation::Ready(Err(ScriptError::new(ScriptErrorKind::Name, message)));
         };
         if call.namespace.as_deref() == Some(module.doc().namespace)
@@ -1001,24 +962,6 @@ impl ScriptHost for Gateway {
                 ScriptInvocation::Deferred(Box::pin(async move { gateway.run_tool(*plan).await }))
             }
         }
-    }
-
-    fn sleep(&self, delay: Duration) -> WaitFuture {
-        let gateway = self.clone();
-        Box::pin(async move {
-            let _waiting = Waiting::start(gateway, delay);
-            Timer::after(delay).await;
-        })
-    }
-
-    fn stubs(&self) -> String {
-        let mut stubs = format!("{STUB_IMPORTS}\n");
-        stubs.push_str(&HELP_DOC.function_stub());
-        stubs.push('\n');
-        for module in &self.0.modules {
-            stubs.push_str(&module.stubs());
-        }
-        stubs
     }
 
     fn declarations(&self) -> String {
@@ -1092,32 +1035,12 @@ impl ScriptHost for Gateway {
     }
 }
 
-/// A sleep under way, shown on the run's card until the last one ends.
-struct Waiting(Gateway);
-
-impl Waiting {
-    fn start(gateway: Gateway, delay: Duration) -> Self {
-        gateway.0.waits.fetch_add(1, Ordering::Relaxed);
-        gateway.annotate(format!("{WAITING_PREFIX}{}", seconds(delay)));
-        Self(gateway)
-    }
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        if self.0.0.waits.fetch_sub(1, Ordering::Relaxed) == 1 {
-            self.0.annotate(String::new());
-        }
-    }
-}
-
-/// `30s`, or `0.5s` for a delay with a fraction.
-fn seconds(delay: Duration) -> String {
-    let seconds = delay.as_secs_f64();
-    match seconds.fract() == 0.0 {
-        true => format!("{seconds:.0}s"),
-        false => format!("{seconds:.1}s"),
-    }
+/// The names a type checker could not find, as `Cannot find name 'decide'.` reports each.
+fn unknown_names(errors: &str) -> impl Iterator<Item = &str> {
+    errors
+        .split(UNKNOWN_NAME)
+        .skip(1)
+        .filter_map(|rest| rest.split_once('\'').map(|(name, _)| name))
 }
 
 /// Whether a hosted tool would call `input` anything but a read. A read-only policy admits only
@@ -1256,9 +1179,11 @@ mod tests {
     use crate::code::module::{CallRun, MemberDoc, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER, SEARCH_HELPER};
+    use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, RunFuture, ScriptOutcome, ScriptRunner, install};
+    use crate::code::types::TS_MEMBER_INDENT;
     use crate::decisions::Decisions;
-    use crate::mcp::code::naming::CLASS_PREFIX;
+    use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
     use crate::mcp::{McpSession, SEPARATOR, recognised_stub_session, stub_session_replying};
     use crate::permissions::{
@@ -1267,7 +1192,7 @@ mod tests {
     };
     use std::borrow::Cow;
 
-    use crate::cancel::CancelToken;
+    use crate::EventSender;
     use crate::code::names::{AUTOMATION_MODULE, HOST_MODULE, IMAGE_MODULE, WORKFLOW_MODULE};
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
     use crate::tools::native::automation::AutomationTool;
@@ -1281,7 +1206,6 @@ mod tests {
     use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
     use crate::types::ToolOutput;
     use crate::workflow::WorkflowHandle;
-    use crate::{Envelope, EventSender};
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
@@ -1309,9 +1233,9 @@ mod tests {
     /// Waits until stopped, keeping its variables only once the wait is cancelled, as the real
     /// runner does: a run dropped instead of cancelled would lose them.
     const WAIT: &str = "wait";
+    const TYPE_ERROR: &str = "TypeError";
     /// Makes one lookup, then waits as `WAIT` does.
     const LOOKUP_THEN_WAIT: &str = "lookup then wait";
-    const LONG_WAIT: Duration = Duration::from_secs(3600);
     const KEPT_BYTES: usize = 7;
     const RUN_ID: &str = "run";
     const DEADLINE: Duration = Duration::from_secs(120);
@@ -1335,7 +1259,7 @@ mod tests {
                     call.await.expect("the lookup runs");
                 }
                 if run.code == WAIT || run.code == LOOKUP_THEN_WAIT {
-                    let waited = run.cancel.race(run.host.sleep(LONG_WAIT)).await;
+                    let waited = run.cancel.race(future::pending::<()>()).await;
                     assert!(waited.is_err(), "a long wait ends only when stopped");
                     run.state.keep(Some(ReplState::new(KEPT_BYTES, ())));
                     return ScriptOutcome::default();
@@ -1352,16 +1276,6 @@ mod tests {
                 }
             })
         }
-    }
-
-    fn annotations(events: &flume::Receiver<Envelope>) -> Vec<String> {
-        events
-            .try_iter()
-            .filter_map(|envelope| match envelope.event {
-                AgentEvent::ToolAnnotation { annotation, .. } => Some(annotation),
-                _ => None,
-            })
-            .collect()
     }
 
     fn earlier_code_run() -> Message {
@@ -1584,46 +1498,6 @@ mod tests {
         assert_eq!(next.result, Some(KEPT_BYTES.to_string()));
     }
 
-    /// A wait shows on the card until it ends, and the user stopping the run ends it as cancelled,
-    /// not timed out.
-    #[test]
-    fn a_wait_is_noted_on_the_card_and_ends_when_the_user_stops_the_run() {
-        install(Arc::new(FakeRunner));
-        let (tx, events) = flume::unbounded();
-        let mut ctx = stub_ctx_with(
-            &AgentMode::Build,
-            Some(&EventSender::new(tx, 0)),
-            Some(RUN_ID),
-        );
-        let (stop, cancel) = CancelToken::new();
-        ctx.cancel = cancel;
-        let stopping = async {
-            loop {
-                let envelope = events.recv_async().await.expect("events stay open");
-                if let AgentEvent::ToolAnnotation { annotation, .. } = envelope.event {
-                    assert_eq!(
-                        annotation,
-                        format!("{WAITING_PREFIX}{}s", LONG_WAIT.as_secs())
-                    );
-                    break;
-                }
-            }
-            stop.cancel();
-        };
-        let (output, ()) = smol::block_on(future::zip(
-            run(&ctx, WAIT.to_owned(), false, DEADLINE),
-            stopping,
-        ));
-        assert_eq!(output.outcome, CodeOutcome::Cancelled);
-        assert_eq!(annotations(&events), [String::new()]);
-    }
-
-    #[test_case(Duration::from_secs(30), "30s" ; "whole_seconds")]
-    #[test_case(Duration::from_millis(500), "0.5s" ; "a_fraction")]
-    fn waits_read_in_seconds(delay: Duration, expected: &str) {
-        assert_eq!(seconds(delay), expected);
-    }
-
     /// One record covers the run, from its first permitted call that could change files to its
     /// end. A refused call, or one a recognised server marks read-only, opens none.
     #[test_case(false, Effect::Allow, &[Step::Begin(RecordScope::Workspace), Step::Finish] ; "permitted_calls_share_one_record")]
@@ -1709,10 +1583,7 @@ mod tests {
             stub_ctx_with_permissions(&AgentMode::Build, permissions),
         );
         assert_eq!(
-            matches!(
-                gateway.lookup(Some(NAMESPACE), LOOKUP),
-                ScriptName::Function
-            ),
+            gateway.declarations().contains(&format!("{LOOKUP}(")),
             callable
         );
         let reply = smol::block_on(call_lookup(&gateway));
@@ -1722,8 +1593,8 @@ mod tests {
         }
     }
 
-    /// The type checker names a namespace by its stub class; a misspelt tool there gets the hint
-    /// the runtime would have given, and anything else keeps the checker's own words.
+    /// The type checker names a server's interface; a misspelt tool there gets the hint the
+    /// runtime would have given, and anything else keeps the checker's own words.
     #[test_case(NAMESPACE, "lookpu", Some("Did you mean `lookup`?") ; "a_misspelt_tool")]
     #[test_case("elsewhere", "lookpu", None ; "a_class_no_server_owns")]
     fn a_rejected_unknown_tool_says_what_was_meant(
@@ -1731,22 +1602,31 @@ mod tests {
         method: &str,
         hint: Option<&str>,
     ) {
-        let rejection = format!(
-            "snippet.py:1:7: error[unresolved-attribute] Object of type `{CLASS_PREFIX}{namespace}` has no attribute `{method}`"
-        );
         let session = stub_session_replying(&[(LOOKUP_TOOL, "")], None);
         let gateway = mcp_gateway(session, stub_ctx(&AgentMode::Build));
-        let output = gateway.with_rejection_hints(ScriptOutput::refused(
-            ScriptStatus::Rejected,
-            rejection.clone(),
-        ));
-        let diagnostic = output.diagnostic.expect("diagnostic");
+        let output = gateway.with_rejection_hints(rejected(&format!(
+            "1:8: TS2339: Property '{method}' does not exist on type '{namespace}.{SERVER_INTERFACE}'."
+        )));
         match hint {
             Some(hint) => assert!(
-                diagnostic.contains(hint) && diagnostic.ends_with(&rejection),
-                "{diagnostic}"
+                output
+                    .diagnostic
+                    .as_deref()
+                    .is_some_and(|diagnostic| diagnostic.contains(hint)),
+                "{output:?}"
             ),
-            None => assert_eq!(diagnostic, rejection),
+            None => assert_eq!(output.diagnostic, None),
+        }
+    }
+
+    fn rejected(errors: &str) -> ScriptOutput {
+        ScriptOutput {
+            exception: Some(ScriptException {
+                kind: TYPE_ERROR.to_owned(),
+                message: errors.to_owned(),
+            }),
+            diagnostic: None,
+            ..ScriptOutput::refused(ScriptStatus::Rejected, String::new())
         }
     }
 
@@ -2050,14 +1930,10 @@ mod tests {
     #[test_case(RERANK_HELPER ; "rerank")]
     fn without_an_engine_a_decision_call_raises_why(helper: &str) {
         let (_dir, gateway) = deciding_gateway(AgentMode::Build, None);
-        assert_eq!(
-            gateway.lookup(Some(DECISIONS_MODULE), helper),
-            ScriptName::Function
-        );
         assert!(
             gateway
-                .stubs()
-                .contains(&format!("async def {helper}(self, "))
+                .declarations()
+                .contains(&format!("{TS_MEMBER_INDENT}{helper}("))
         );
         let error = smol::block_on(call_helper(&gateway, helper, json!({}))).unwrap_err();
         assert_eq!(error.kind, ScriptErrorKind::Runtime);
@@ -2065,16 +1941,16 @@ mod tests {
         assert!(gateway.finish().is_empty());
     }
 
-    /// An old global raises `NameError` naming the call that replaced it.
+    /// An old global names the call that replaced it, whether the checker or the call finds it.
     #[test_case(DECIDE_HELPER ; "decide")]
     #[test_case(SEARCH_HELPER ; "search")]
     fn an_old_global_names_its_replacement(name: &str) {
         let (_dir, gateway) = deciding_gateway(AgentMode::Build, Some(TypedEngine::default()));
         let expected = renamed(name).unwrap();
-        assert_eq!(
-            gateway.lookup(None, name),
-            ScriptName::Undefined(Some(expected.clone()))
-        );
+        let output = gateway.with_rejection_hints(rejected(&format!(
+            "1:1: TS2304: Cannot find name '{name}'."
+        )));
+        assert_eq!(output.diagnostic.as_ref(), Some(&expected));
         let error = smol::block_on(invoke(
             &gateway,
             ScriptCall {
@@ -2118,7 +1994,6 @@ mod tests {
     #[test]
     fn help_lists_every_module_with_its_availability() {
         let gateway = help_gateway();
-        assert_eq!(gateway.lookup(None, HELP), ScriptName::Function);
         let index = help(&gateway, None).unwrap();
         let index = index.as_str().unwrap();
         for reason in [UNSAVED, NO_MCP] {
@@ -2130,10 +2005,9 @@ mod tests {
         assert!(gateway.finish().is_empty());
     }
 
-    #[test_case(HISTORY_MODULE ; "by_name")]
-    #[test_case("<module 'history'>" ; "by_the_namespace_itself")]
-    fn help_shows_a_module_page_with_its_calls(topic: &str) {
-        let page = help(&help_gateway(), Some(topic)).unwrap();
+    #[test]
+    fn help_shows_a_module_page_with_its_calls() {
+        let page = help(&help_gateway(), Some(HISTORY_MODULE)).unwrap();
         let page = page.as_str().unwrap();
         assert!(page.starts_with(history::DOC.page), "{page}");
         for member in history::DOC.members {
@@ -2169,15 +2043,18 @@ mod tests {
 
     /// Every module's names type-check in every session, `help` among them.
     #[test]
-    fn stubs_declare_help_and_every_module() {
-        let stubs = help_gateway().stubs();
-        assert!(stubs.contains(PYTHON_HELP_STUB), "{stubs}");
+    fn declarations_declare_help_and_every_module() {
+        let declarations = help_gateway().declarations();
+        assert!(declarations.contains(HELP_DECLARATION), "{declarations}");
         for doc in [&history::DOC, &MCP_DOC, &decide::DOC] {
-            assert!(stubs.contains(&doc.stubs()), "{stubs}");
+            assert!(
+                declarations.contains(&doc.declaration().text),
+                "{declarations}"
+            );
         }
     }
 
-    const PYTHON_HELP_STUB: &str = "def help(topic: str | None = None) -> str: ...";
+    const HELP_DECLARATION: &str = "declare function help(topic?: string): Promise<string>;";
     const FAKE_MODULE: &str = "ledger";
     const FAKE_METHOD: &str = "append";
     const FAKE_READ_FIRST_METHOD: &str = "post";
@@ -2200,7 +2077,6 @@ mod tests {
                 name: FAKE_METHOD,
                 params: &[],
                 returns: Type::Any,
-                awaited: true,
                 replay_safe: false,
                 read_first: false,
                 page: "",
@@ -2209,7 +2085,6 @@ mod tests {
                 name: FAKE_READ_FIRST_METHOD,
                 params: &[],
                 returns: Type::Any,
-                awaited: true,
                 replay_safe: false,
                 read_first: true,
                 page: FAKE_READ_FIRST_PAGE,
@@ -2284,10 +2159,6 @@ mod tests {
             stub_ctx_with_permissions(&mode, permissions),
             vec![Arc::new(module)],
         );
-        assert!(matches!(
-            gateway.lookup(Some(FAKE_MODULE), FAKE_METHOD),
-            ScriptName::Function
-        ));
         let call = ScriptCall {
             namespace: Some(FAKE_MODULE.to_owned()),
             name: FAKE_METHOD.to_owned(),
@@ -2422,7 +2293,7 @@ mod tests {
     const READ_CONTEXT: &str = "Reads from \"Release notes\" in the history of /work/other";
 
     /// A prompt for a host call names the call as the snippet made it, then what the module adds.
-    #[test_case(json!({"ref": "abc/def", "limit": 5000}), Some(READ_CONTEXT), "history.read(ref=\"abc/def\", limit=5000)\nReads from \"Release notes\" in the history of /work/other" ; "arguments_and_context")]
+    #[test_case(json!({"ref": "abc/def", "limit": 5000}), Some(READ_CONTEXT), "history.read({\"ref\":\"abc/def\",\"limit\":5000})\nReads from \"Release notes\" in the history of /work/other" ; "arguments_and_context")]
     #[test_case(json!({}), None, "history.read()" ; "no_arguments")]
     fn a_prompt_names_the_call_and_its_context(
         input: Value,

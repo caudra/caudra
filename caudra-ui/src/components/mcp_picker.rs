@@ -37,7 +37,7 @@ const REFUSED_HEADING: &str = "Refused: ";
 const SWITCH_ACCOUNT_PREFIX: &str = "Run 'caudra mcp auth ";
 const SWITCH_ACCOUNT_SUFFIX: &str = "' to sign in with another account.";
 const EXECUTOR_NATIVE_HINT: &str = "Executor asks the model to approve its runs. Add ?elicitation_mode=native to the URL so Caudra asks you.";
-const EXECUTOR_PASSTHROUGH_HINT: &str = "Executor's own tool takes code, so the model writes Python that sends code to it. Add ?mode=passthrough to the URL for its plain tools.";
+const EXECUTOR_PASSTHROUGH_HINT: &str = "Executor's own tool takes code, so the model writes JavaScript that sends code to it. Add ?mode=passthrough to the URL for its plain tools.";
 /// Worded as `/tools` and `/context` word the same states.
 const VIA_MCP: &str = "via code";
 const NAMESPACE_INFIX: &str = " as ";
@@ -1029,8 +1029,8 @@ mod tests {
     const HYPHENATED_SERVER: &str = "git-hub";
     const UNDERSCORED_SERVER: &str = "git_hub";
     const SECOND_NAMESPACE: &str = "git_hub_2";
-    const RESERVED_SERVER: &str = "json";
-    const RESERVED_NAMESPACE: &str = "json_";
+    const RESERVED_SERVER: &str = "console";
+    const RESERVED_NAMESPACE: &str = "console_";
 
     fn tools_part(namespace: Option<&str>) -> String {
         let infix = namespace.map_or_else(String::new, |namespace| {

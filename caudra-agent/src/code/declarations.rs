@@ -10,6 +10,8 @@ use super::names::{CONSOLE, HELP, LOAD, STORE};
 use super::types::TS_INDENT;
 
 const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
+const VALUES_NOTE: &str =
+    "// Values cross as JSON. Integers above 2^53 - 1 arrive as decimal strings.\n";
 
 /// One `.d.ts` text for `modules`, the modules one run reaches.
 pub fn declarations(modules: &[Arc<dyn HostModule>]) -> String {
@@ -29,7 +31,8 @@ fn globals() -> String {
         .map(|method| format!("{TS_INDENT}{method}(...values: unknown[]): void;\n"))
         .collect();
     format!(
-        "declare function {HELP}{};\n\
+        "{VALUES_NOTE}\
+         declare function {HELP}{};\n\
          declare function {STORE}(key: string, value: unknown): void;\n\
          declare function {LOAD}<T = unknown>(key: string): T | undefined;\n\
          declare const {CONSOLE}: {{\n{console}}};\n",

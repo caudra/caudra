@@ -1,12 +1,8 @@
-//! A host call's parameters and result in a small type model that renders as Python for the
-//! interpreter's stubs and as TypeScript for the JavaScript runtime's declarations, so each member
-//! describes itself once.
+//! A host call's parameters and result in a small type model that renders as TypeScript for the
+//! runtime's declarations and the help pages, so each member describes itself once.
 
 use serde_json::Value;
 
-const PYTHON_ANY: &str = "Any";
-const PYTHON_NONE: &str = "None";
-const PYTHON_DICT: &str = "dict[str, Any]";
 const TS_UNKNOWN: &str = "unknown";
 const TS_ANY: &str = "any";
 const TS_INPUT_RECORD: &str = "Record<string, unknown>";
@@ -17,7 +13,7 @@ pub const TS_MEMBER_INDENT: &str = "    ";
 const COMMENT_END: &str = "*/";
 const COMMENT_END_ESCAPED: &str = "*\\/";
 
-/// A value's type, as far as either language needs it.
+/// A value's type, as far as a declaration needs it.
 pub enum Type {
     Any,
     Str,
@@ -50,19 +46,6 @@ impl Side {
 }
 
 impl Type {
-    pub fn python(&self) -> String {
-        match self {
-            Self::Any => PYTHON_ANY.to_owned(),
-            Self::Str => "str".to_owned(),
-            Self::Int => "int".to_owned(),
-            Self::Float => "float".to_owned(),
-            Self::Bool => "bool".to_owned(),
-            Self::List(item) => format!("list[{}]", item.python()),
-            Self::Dict => PYTHON_DICT.to_owned(),
-            Self::OneOf(values) => format!("Literal[{}]", quoted(values).join(", ")),
-        }
-    }
-
     pub fn typescript(&self, side: Side) -> String {
         match self {
             Self::Any => side.unknown().to_owned(),
@@ -88,11 +71,12 @@ pub enum Fallback {
 }
 
 impl Fallback {
-    fn literal(&self) -> String {
+    /// The value as a literal; `None` for `Null`, which a declaration leaves unsaid.
+    fn literal(&self) -> Option<String> {
         match self {
-            Self::Null => PYTHON_NONE.to_owned(),
-            Self::Str(text) => json_string(text),
-            Self::Int(number) => number.to_string(),
+            Self::Null => None,
+            Self::Str(text) => Some(json_string(text)),
+            Self::Int(number) => Some(number.to_string()),
         }
     }
 }
@@ -104,7 +88,7 @@ pub enum Arity {
     Optional(Fallback),
     /// Optional, and positional in TypeScript too, as `help(topic?)`.
     Positional(Fallback),
-    /// Any number of arguments, `*argv` in Python and `...argv` in TypeScript.
+    /// Any number of arguments, `...argv`.
     Rest,
 }
 
@@ -162,21 +146,6 @@ impl Param {
         }
     }
 
-    /// `name: type = default`, as a Python parameter list holds it.
-    pub fn python(&self) -> String {
-        let (name, ty) = (self.name, self.ty.python());
-        match &self.arity {
-            Arity::Required => format!("{name}: {ty}"),
-            Arity::Rest => format!("*{name}: {ty}"),
-            Arity::Optional(Fallback::Null) | Arity::Positional(Fallback::Null) => {
-                format!("{name}: {ty} | {PYTHON_NONE} = {PYTHON_NONE}")
-            }
-            Arity::Optional(fallback) | Arity::Positional(fallback) => {
-                format!("{name}: {ty} = {}", fallback.literal())
-            }
-        }
-    }
-
     /// Whether TypeScript takes it in the options object rather than positionally.
     pub fn in_options(&self) -> bool {
         matches!(self.arity, Arity::Optional(_))
@@ -195,17 +164,18 @@ impl Param {
     /// What a declaration's comment says about it: its description and, when it has one, the
     /// value a call that leaves it out gets.
     pub fn comment(&self) -> String {
-        match &self.arity {
-            Arity::Optional(fallback @ (Fallback::Str(_) | Fallback::Int(_)))
-            | Arity::Positional(fallback @ (Fallback::Str(_) | Fallback::Int(_))) => {
-                format!("{} Default {}.", self.description, fallback.literal())
-            }
-            _ => self.description.to_owned(),
+        let fallback = match &self.arity {
+            Arity::Optional(fallback) | Arity::Positional(fallback) => fallback.literal(),
+            Arity::Required | Arity::Rest => None,
+        };
+        match fallback {
+            Some(literal) => format!("{} Default {literal}.", self.description),
+            None => self.description.to_owned(),
         }
     }
 }
 
-/// `text` as a double-quoted string literal both languages read the same way.
+/// `text` as a double-quoted string literal.
 pub fn json_string(text: &str) -> String {
     Value::from(text).to_string()
 }
@@ -248,25 +218,24 @@ mod tests {
 
     const KINDS: Type = Type::List(&Type::OneOf(&["user", "summary"]));
 
-    #[test_case(Type::Any, "Any", "unknown", "any" ; "any")]
-    #[test_case(Type::Float, "float", "number", "number" ; "float")]
-    #[test_case(Type::Dict, "dict[str, Any]", "Record<string, unknown>", "Record<string, any>" ; "dict")]
-    #[test_case(Type::List(&Type::Dict), "list[dict[str, Any]]", "Record<string, unknown>[]", "Record<string, any>[]" ; "list_of_dicts")]
-    #[test_case(KINDS, r#"list[Literal["user", "summary"]]"#, r#"("user" | "summary")[]"#, r#"("user" | "summary")[]"# ; "list_of_literals")]
-    fn a_type_renders_in_both_languages(ty: Type, python: &str, input: &str, output: &str) {
-        assert_eq!(ty.python(), python);
+    #[test_case(Type::Any, "unknown", "any" ; "any")]
+    #[test_case(Type::Float, "number", "number" ; "float")]
+    #[test_case(Type::Dict, "Record<string, unknown>", "Record<string, any>" ; "dict")]
+    #[test_case(Type::List(&Type::Dict), "Record<string, unknown>[]", "Record<string, any>[]" ; "list_of_dicts")]
+    #[test_case(KINDS, r#"("user" | "summary")[]"#, r#"("user" | "summary")[]"# ; "list_of_literals")]
+    fn a_type_renders_for_each_side(ty: Type, input: &str, output: &str) {
         assert_eq!(ty.typescript(Side::Input), input);
         assert_eq!(ty.typescript(Side::Output), output);
     }
 
-    #[test_case(Param::required("ref", Type::Str, ""), "ref: str", "ref: string" ; "required")]
-    #[test_case(Param::optional("since", Type::Str, Fallback::Null, ""), "since: str | None = None", "since?: string" ; "optional_none")]
-    #[test_case(Param::optional("scope", Type::Str, Fallback::Str("project"), ""), r#"scope: str = "project""#, "scope?: string" ; "optional_text")]
-    #[test_case(Param::optional("limit", Type::Int, Fallback::Int(20), ""), "limit: int = 20", "limit?: number" ; "optional_number")]
-    #[test_case(Param::rest("argv", Type::Str, ""), "*argv: str", "...argv: string[]" ; "rest")]
-    fn a_param_renders_in_both_languages(param: Param, python: &str, typescript: &str) {
-        assert_eq!(param.python(), python);
+    #[test_case(Param::required("ref", Type::Str, "The ref."), "ref: string", "The ref." ; "required")]
+    #[test_case(Param::optional("since", Type::Str, Fallback::Null, "From."), "since?: string", "From." ; "optional_none")]
+    #[test_case(Param::optional("scope", Type::Str, Fallback::Str("project"), "Where."), "scope?: string", r#"Where. Default "project"."# ; "optional_text")]
+    #[test_case(Param::optional("limit", Type::Int, Fallback::Int(20), "At most."), "limit?: number", "At most. Default 20." ; "optional_number")]
+    #[test_case(Param::rest("argv", Type::Str, "Words."), "...argv: string[]", "Words." ; "rest")]
+    fn a_param_renders_with_its_default(param: Param, typescript: &str, comment: &str) {
         assert_eq!(param.typescript(), typescript);
+        assert_eq!(param.comment(), comment);
     }
 
     #[test_case(&["a */ b\n c"], "  /** a *\\/ b c */\n" ; "one_line_cannot_close_early")]

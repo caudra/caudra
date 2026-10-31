@@ -485,6 +485,7 @@ impl RosterStream {
 #[cfg(test)]
 mod tests {
     use super::{MAX_BATCH_SIZE, RosterStream, ToolEffect};
+    use crate::code::CODE_LANGUAGE;
     use crate::types::{BatchToolEntry, BatchToolStatus, ToolInput};
     use test_case::test_case;
 
@@ -573,9 +574,8 @@ mod tests {
     const SCRIPT_MSG: &str = "a script tool's child carries its whole command, newlines and all, \
         so the body the reader watches while it streams is the body the call is dispatched with";
     const MULTILINE_COMMAND: &str = "set -e\ncargo build\ncargo test";
-    const PYTHON: &str = "code";
+    const CODE: &str = "code";
     const BASH_LANG: &str = "bash";
-    const PYTHON_LANG: &str = "python";
 
     #[test]
     fn a_shell_childs_whole_command_streams_as_its_script() {
@@ -588,10 +588,14 @@ mod tests {
     }
 
     #[test]
-    fn a_python_childs_script_names_its_own_language() {
-        const CODE: &str = "import sys\nprint(sys.version)";
-        let entries = entries(&[&call(PYTHON, "code", CODE)]);
-        assert_eq!(entries[0].input, script(PYTHON_LANG, CODE), "{SCRIPT_MSG}");
+    fn a_code_childs_script_names_its_own_language() {
+        const SNIPPET: &str = "const rows = await load();\nreturn rows.length;";
+        let entries = entries(&[&call(CODE, "code", SNIPPET)]);
+        assert_eq!(
+            entries[0].input,
+            script(CODE_LANGUAGE, SNIPPET),
+            "{SCRIPT_MSG}"
+        );
     }
 
     /// The row is the command's first line, which is what the settled header
