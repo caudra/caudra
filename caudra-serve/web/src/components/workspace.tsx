@@ -1,0 +1,123 @@
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
+import { FileIcon, GitBranchIcon, GlobeIcon, MessageSquareIcon, PanelRightIcon, SquareTerminalIcon, ViewIcon, XIcon } from "lucide-react"
+import type { GroupImperativeHandle } from "react-resizable-panels"
+
+import { AppSidebar } from "@/components/app-sidebar"
+import { MainPane } from "@/components/main-pane"
+import { Button } from "@/components/ui/button"
+import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
+import { useSidebar } from "@/components/ui/sidebar"
+import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
+import { undoToast } from "@/lib/toast"
+import { usePanel } from "@/router"
+import { useApp } from "@/store"
+
+const TerminalTabs = lazy(() => import("@/terminal/terminal-tabs").then((module) => ({ default: module.TerminalTabs })))
+export const PANELS = {
+  chat: { label: "Chat", icon: MessageSquareIcon },
+  files: { label: "Files", icon: FileIcon },
+  changes: { label: "Changes", icon: GitBranchIcon },
+  browser: { label: "Browser", icon: GlobeIcon },
+  terminal: { label: "Terminal", icon: SquareTerminalIcon },
+  preview: { label: "Preview", icon: ViewIcon },
+} as const
+const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal"]
+
+export function PanelToggle() {
+  const { panel, setPanel } = usePanel()
+  return <Button variant="ghost" size="icon-sm" aria-label={panel === "chat" ? "Open right panel" : "Close right panel"}
+    onClick={() => setPanel(panel === "chat" ? "files" : "chat")}><PanelRightIcon /></Button>
+}
+
+function PanelNavigation({ phone = false }: { phone?: boolean }) {
+  const { panel, setPanel } = usePanel()
+  const ids = phone ? PHONE_PANELS : PANEL_IDS
+  return <nav aria-label={phone ? "Workspace" : "Right panel"} className={phone ? "bottom-bar flex shrink-0 border-t bg-background" : "flex min-w-0 flex-1 overflow-x-auto"}>
+    {ids.map((id) => {
+      const { icon: Icon, label } = PANELS[id]
+      return <button key={id} aria-current={panel === id ? "page" : undefined} onClick={() => setPanel(id)}
+        className={`flex min-h-11 min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "flex-1 flex-col py-2" : "shrink-0 border-b-2"} ${panel === id ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
+        <Icon className="size-4" /><span>{label}</span>
+      </button>
+    })}
+  </nav>
+}
+
+function RightPanel() {
+  const { panel, setPanel } = usePanel()
+  const online = useApp((state) => state.connection === "online")
+  const [terminalLoaded, setTerminalLoaded] = useState(panel === "terminal")
+  useEffect(() => { if (panel === "terminal") setTerminalLoaded(true) }, [panel])
+  const close = () => {
+    setPanel("chat")
+    undoToast("Panel closed", () => setPanel(panel))
+  }
+  const { icon: Icon, label } = PANELS[panel]
+  return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
+    <div className="flex shrink-0 border-b">
+      <PanelNavigation />
+      <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
+    </div>
+    {panel !== "chat" && panel !== "terminal" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
+      <Icon className="mb-1 size-7 text-muted-foreground" />
+      <h2 className="font-medium">{label}</h2>
+      <p className="text-muted-foreground">Arrives in a later update</p>
+    </div>}
+    {terminalLoaded && <div className={panel === "terminal" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+      {online ? <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading terminal…</p>}>
+        <TerminalTabs shown={panel === "terminal"} />
+      </Suspense> : <p className="p-6 text-sm text-muted-foreground">Sign in to open a terminal.</p>}
+    </div>}
+  </section>
+}
+
+function DesktopWorkspace() {
+  const { open, setOpen } = useSidebar()
+  const { panel, setPanel, sessionId } = usePanel()
+  const group = useRef<GroupImperativeHandle>(null)
+  const rightOpen = panel !== "chat"
+  useEffect(() => {
+    const saved = readLayout(localStorage, sessionId)
+    const sidebar = open ? saved.sidebar : 0
+    const right = rightOpen ? saved.right : 0
+    group.current?.setLayout({ sidebar, chat: 100 - sidebar - right, right })
+  }, [sessionId, open, rightOpen])
+  return <ResizablePanelGroup groupRef={group} orientation="horizontal" onLayoutChanged={(layout, meta) => {
+    if (!meta.isUserInteraction) return
+    const sizes = meta.requestedLayout ?? layout
+    saveLayout(localStorage, sessionId, {
+      ...(sizes.right > 0 ? { right: sizes.right } : {}),
+      ...(sizes.sidebar > 0 ? { sidebar: sizes.sidebar } : {}),
+    })
+    if (layout.sidebar === 0 && open) setOpen(false)
+    if (layout.right === 0 && rightOpen) setPanel("chat")
+  }}>
+    <ResizablePanel id="sidebar" defaultSize="20%" minSize="180px" maxSize="35%" collapsible>
+      <AppSidebar collapsible="none" className="w-full" />
+    </ResizablePanel>
+    <ResizableHandle aria-label="Resize sidebar" disabled={!open} />
+    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><MainPane /></ResizablePanel>
+    <ResizableHandle aria-label="Resize right panel" disabled={!rightOpen} />
+    <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible><RightPanel /></ResizablePanel>
+  </ResizablePanelGroup>
+}
+
+export function Workspace() {
+  const { isMobile, setOpenMobile } = useSidebar()
+  const { panel, setPanel, sessionId } = usePanel()
+  const view = useApp((state) => state.view)
+  const previousView = useRef(view)
+  useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
+  useEffect(() => {
+    if (view !== previousView.current && view.kind === "terminal") setPanel("terminal")
+    previousView.current = view
+  }, [view, setPanel])
+  useEffect(() => { setOpenMobile(false) }, [sessionId, setOpenMobile])
+  if (!isMobile) return <div className="min-h-0 flex-1"><DesktopWorkspace /></div>
+  return <>
+    <AppSidebar />
+    <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><MainPane /></div>
+    <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel /></div>
+    <PanelNavigation phone />
+  </>
+}

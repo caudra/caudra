@@ -1,0 +1,65 @@
+import { createRootRoute, createRoute, createRouter, useRouter, useRouterState, type RouterHistory } from "@tanstack/react-router"
+
+import { App } from "@/App"
+import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "@/lib/layout"
+import type { AppStore, SessionRoute, TokenStorage } from "@/store"
+
+const rootRoute = createRootRoute({ component: App, validateSearch: panelSearch })
+const homeRoute = createRoute({ getParentRoute: () => rootRoute, path: "/" })
+const sessionRoute = createRoute({ getParentRoute: () => rootRoute, path: "/sessions/$sessionId" })
+const routeTree = rootRoute.addChildren([homeRoute, sessionRoute])
+
+export function appRouter(history?: RouterHistory) {
+  return createRouter({ routeTree, history, defaultPreload: false })
+}
+
+export type AppRouter = ReturnType<typeof appRouter>
+declare module "@tanstack/react-router" {
+  interface Register { router: AppRouter }
+}
+
+export function routedSession(router: AppRouter): string | null {
+  const match = router.matchRoutes(router.latestLocation.pathname).find((match) => match.routeId === sessionRoute.id)
+  return match ? (match.params as { sessionId: string }).sessionId : null
+}
+
+export function routerSessionRoute(router: AppRouter, storage: TokenStorage): SessionRoute {
+  return {
+    read: () => routedSession(router),
+    write: (sessionId) => {
+      if (routedSession(router) === sessionId) return
+      void router.navigate({
+        to: "/sessions/$sessionId",
+        params: { sessionId },
+        search: { panel: readLayout(storage, sessionId).panel },
+      })
+    },
+  }
+}
+
+export function syncSessionRoute(router: AppRouter, store: AppStore) {
+  let previous = router.latestLocation.pathname
+  return router.subscribe("onResolved", () => {
+    const pathname = router.latestLocation.pathname
+    if (pathname === previous) return
+    previous = pathname
+    if (store.getState().connection === "online") store.getState().resume()
+  })
+}
+
+export function usePanel() {
+  const router = useRouter()
+  const search = useRouterState({ select: (state) => panelSearch(state.location.search) })
+  const sessionId = routedSession(router)
+  const panel = search.panel ?? readLayout(localStorage, sessionId).panel
+  const setPanel = (panel: PanelSelection, details: Omit<PanelSearch, "panel"> = {}) => {
+    saveLayout(localStorage, sessionId, { panel })
+    const next = { ...search, ...details, panel }
+    if (sessionId === null) {
+      void router.navigate({ to: "/", search: next, replace: true })
+    } else {
+      void router.navigate({ to: "/sessions/$sessionId", params: { sessionId }, search: next, replace: true })
+    }
+  }
+  return { panel, setPanel, search, sessionId }
+}

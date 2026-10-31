@@ -2,7 +2,6 @@ import { ChatPane } from "@/chat/chat-pane"
 import { ServerText } from "@/components/server-text"
 import { serverSummary } from "@/lib/server-status"
 import { useApp } from "@/store"
-import { MainTabs } from "@/terminal/terminal-tabs"
 
 const SIGN_IN =
   "Run `caudra serve` and open the link it prints to sign in. On another device, open a link `caudra serve pair` prints."
@@ -19,7 +18,7 @@ export function MainPane() {
             <ServerText message={refusal} /> You are still signed in.
           </p>
         )}
-        <MainTabs chat={<ChatPane intro={summary && <p data-testid="server-summary">{summary}</p>} />} />
+        <ChatPane intro={summary && <p data-testid="server-summary">{summary}</p>} />
       </div>
     )
   }

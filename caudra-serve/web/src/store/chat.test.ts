@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { createMemoryHistory } from "@tanstack/react-router"
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -20,7 +21,7 @@ import { PermissionCard } from "@/chat/ask-card"
 import { ChatPane } from "@/chat/chat-pane"
 import { RESUMED_TITLE, interruptedDetail } from "@/chat/interrupted-banner"
 import { NOT_FOLLOWED_TEXT, UNSHOWN_TEXT } from "@/chat/reducer"
-import { locationRoute } from "@/lib/session-route"
+import { appRouter, routerSessionRoute } from "@/router"
 import {
   CLOSED_REFUSAL,
   createAppStore,
@@ -1246,16 +1247,14 @@ test("a question is answered while its session catches up", async () => {
   expect(await answered(agent)).toEqual([{ jsonrpc: "2.0", id: ASKED, result: ALLOWED }])
 })
 
-/** The page's address bar at `path`. */
-function addressBar(path: string) {
-  const url = new URL(path, "http://127.0.0.1")
-  return { location: url, history: { replaceState: () => undefined } }
+function routeAt(path: string) {
+  return routerSessionRoute(appRouter(createMemoryHistory({ initialEntries: [path] })), memoryStorage())
 }
 
 test("a session the address names loads where the server lists it, never where the link says", async () => {
   const agent = new ScriptedAgent()
   agent.listed = [[{ sessionId: "other", cwd: "/other" }], [{ sessionId: SESSION, cwd: DIR }]]
-  const { store } = start(agent, { route: locationRoute(addressBar(`/sessions/${SESSION}?cwd=${LINKED_DIR}`)) })
+  const { store } = start(agent, { route: routeAt(`/sessions/${SESSION}?cwd=${LINKED_DIR}`) })
 
   store.getState().resume()
   await until(() => agent.loads().length === 1)
@@ -1268,7 +1267,7 @@ test("a session the address names loads where the server lists it, never where t
 test("a session the address names shows the title the server lists for it", async () => {
   const agent = new ScriptedAgent()
   agent.listed = [[{ sessionId: SESSION, cwd: DIR, title: LISTED_TITLE }]]
-  const { store } = start(agent, { route: locationRoute(addressBar(`/sessions/${SESSION}`)) })
+  const { store } = start(agent, { route: routeAt(`/sessions/${SESSION}`) })
 
   store.getState().resume()
   await until(() => store.getState().sessions[SESSION]?.items.length === 2)
@@ -1278,7 +1277,7 @@ test("a session the address names shows the title the server lists for it", asyn
 
 test("a session the server does not list waits for the user to pick its directory", async () => {
   const agent = new ScriptedAgent()
-  const { store } = start(agent, { route: locationRoute(addressBar(`/sessions/${SESSION}?cwd=${LINKED_DIR}`)) })
+  const { store } = start(agent, { route: routeAt(`/sessions/${SESSION}?cwd=${LINKED_DIR}`) })
 
   store.getState().resume()
   await until(() => store.getState().sessions[SESSION]?.missing === true)
@@ -1292,7 +1291,7 @@ test("a session the server does not list waits for the user to pick its director
 
 test("a directory picked while a reconnect still looks the session up keeps the session it opened", async () => {
   const agent = new ScriptedAgent()
-  const { store, fireTimers } = start(agent, { route: locationRoute(addressBar(`/sessions/${SESSION}`)) })
+  const { store, fireTimers } = start(agent, { route: routeAt(`/sessions/${SESSION}`) })
   store.getState().resume()
   await until(() => store.getState().sessions[SESSION]?.missing === true)
   agent.heldLists = []
