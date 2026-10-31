@@ -105,6 +105,10 @@ impl HostState {
         }
     }
 
+    pub(crate) fn allow_polls(&mut self, polls: u64) {
+        self.poll_budget = self.polls.saturating_add(polls);
+    }
+
     pub(crate) fn end(&mut self, termination: Termination) {
         self.termination.get_or_insert(termination);
     }

@@ -312,6 +312,34 @@ fn poll_budget_is_exact_and_deterministic() {
     assert_eq!(polls, [LOOP_POLL_BUDGET + 1; 2]);
 }
 
+const SPIN_TWICE: &str = r#"
+const spin = () => { for (let i = 0; i < 400000; i++) {} };
+spin();
+await host("between");
+spin();
+return "done";
+"#;
+
+#[test_case(false => matches State::Terminated(Termination::PollBudget); "one budget for the run")]
+#[test_case(true => matches State::Fulfilled(Some(_)); "a budget per settlement")]
+fn reset_budget_bounds_each_settlement(reset: bool) -> State {
+    let limits = Limits {
+        polls: LOOP_POLL_BUDGET,
+        ..Limits::default()
+    };
+    let (mut run, progress) = start(&image(limits), SEED, SPIN_TWICE, Recorder::default().host());
+    assert_eq!(progress.state, State::Pending);
+    assert!(
+        run.polls() > LOOP_POLL_BUDGET / 2,
+        "one spin takes over half the budget: {}",
+        run.polls()
+    );
+    if reset {
+        run.reset_budget(LOOP_POLL_BUDGET, SECOND);
+    }
+    run.settle(CallId(0), Ok("null")).expect("settle").state
+}
+
 #[test]
 fn stop_handle_cancels_uncatchably() {
     let recorder = Recorder::default();

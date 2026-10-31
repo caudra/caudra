@@ -475,6 +475,14 @@ impl Run {
         self.guest.store.data().stop.clone()
     }
 
+    /// Lets the run spend `polls` more interrupt polls and `wall_time` more guest time from now
+    /// on, in place of what its limits left. A run that serves one request per host call renews
+    /// its budget per request, so a long session is bounded per request rather than in total.
+    pub fn reset_budget(&mut self, polls: u64, wall_time: Duration) {
+        self.guest.store.data_mut().allow_polls(polls);
+        self.guest.remaining = wall_time;
+    }
+
     /// QuickJS interrupt polls so far, the unit of [`Limits::polls`].
     pub fn polls(&self) -> u64 {
         self.guest.store.data().polls
