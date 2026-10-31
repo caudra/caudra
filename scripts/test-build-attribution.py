@@ -678,6 +678,80 @@ class AttributionTests(unittest.TestCase):
         with self.assertRaisesRegex(attribution.AttributionError, "bun.lock"):
             attribution.load_web_graph(self.root, policy)
 
+    def web_errors(self, policy):
+        web = attribution.load_web_graph(self.root, policy)
+        manifest = {"files": [], "graphs": [], "packages": []}
+        errors = attribution.include_web_ui(
+            self.root / "bundle", self.root, web, manifest, policy
+        )
+        return errors, {p["name"]: p for p in manifest["packages"]}
+
+    def test_web_supplement_expression_replaces_the_declared_license(self):
+        policy = self.web_fixture()
+        (
+            self.root / "web/node_modules/lib/node_modules/helper/package.json"
+        ).write_text(
+            json.dumps({"name": "helper", "version": "2.0.0", "license": "mit"})
+        )
+        errors, _ = self.web_errors(policy)
+        self.assertEqual(errors, ["web-ui: helper@2.0.0: Unreviewed SPDX license: mit"])
+        policy["packages"] = {"helper@2.0.0": {"expression": "MIT"}}
+        errors, packages = self.web_errors(policy)
+        self.assertEqual(errors, [])
+        self.assertEqual(packages["helper"]["declared_license"], "mit")
+        self.assertEqual(packages["helper"]["reviewed_expression"], "MIT")
+
+    def test_web_license_review_accepts_only_the_pinned_text(self):
+        policy = self.web_fixture()
+        lib = self.root / "web/node_modules/lib"
+        text = b"Eclipse Public License - v 2.0\n"
+        (lib / "LICENSE").write_bytes(text)
+        manifest = json.loads((lib / "package.json").read_text())
+        (lib / "package.json").write_text(
+            json.dumps({**manifest, "license": "EPL-2.0"})
+        )
+        errors, _ = self.web_errors(policy)
+        self.assertEqual(
+            errors, ["web-ui: lib@1.0.0: Unreviewed SPDX license: EPL-2.0"]
+        )
+        review = {
+            "license": "EPL-2.0",
+            "path": "LICENSE",
+            "sha256": attribution.digest(text),
+        }
+        policy["web_ui"]["license_reviews"] = {"lib@1.0.0": review}
+        errors, packages = self.web_errors(policy)
+        self.assertEqual(errors, [])
+        self.assertEqual(packages["lib"]["selected_license"], ["EPL-2.0"])
+        (lib / "LICENSE").write_bytes(text + b"changed\n")
+        errors, _ = self.web_errors(policy)
+        self.assertEqual(
+            errors, ["web-ui: lib@1.0.0: Reviewed license text changed: LICENSE"]
+        )
+
+    def test_web_graph_skips_node_only_packages_reached_as_optional(self):
+        policy = self.web_fixture()
+        modules = self.root / "web/node_modules"
+        self.npm_package(modules / "absent", "absent", "1.0.0", license=None)
+        (self.root / "web/bun.lock").write_text(
+            (self.root / "web/bun.lock").read_text() + ' "absent@1.0.0"'
+        )
+
+        def names():
+            graph = attribution.load_web_graph(self.root, policy)
+            return [p["name"] for p in graph["packages"]]
+
+        self.assertIn("absent", names())
+        policy["web_ui"]["node_only"] = {"absent": "fixture"}
+        self.assertNotIn("absent", names())
+        manifest = json.loads((modules / "helper/package.json").read_text())
+        (modules / "lib/node_modules/helper/package.json").write_text(
+            json.dumps(
+                {**manifest, "version": "2.0.0", "dependencies": {"absent": "^1"}}
+            )
+        )
+        self.assertIn("absent", names())
+
     def test_symlink_and_parent_escape_refused(self):
         outside = self.root / "secret"
         outside.write_text(MIT)

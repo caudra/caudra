@@ -291,6 +291,44 @@
           "sha256": "a79aae0c0f21990d9d963bb3c5a79cdcea9a46f8523ba55c58d7fe776b6ebc84"
         }
       ]
+    },
+    "@pierre/diffs@1.6.2": {
+      "reason": "The npm package declares the lowercase id apache-2.0, which names Apache-2.0 because SPDX license identifiers match case-insensitively, and its own LICENSE text is the Apache License 2.0.",
+      "expression": "Apache-2.0"
+    },
+    "@pierre/highlights@0.3.0": {
+      "reason": "The npm package declares the lowercase id apache-2.0, which names Apache-2.0 because SPDX license identifiers match case-insensitively, and its own LICENSE text is the Apache License 2.0.",
+      "expression": "Apache-2.0"
+    },
+    "@pierre/theme@2.0.0": {
+      "reason": "The npm package declares the lowercase id apache-2.0, which names Apache-2.0 because SPDX license identifiers match case-insensitively, and its own LICENSE text is the Apache License 2.0.",
+      "expression": "Apache-2.0"
+    },
+    "@pierre/theming@1.0.2": {
+      "reason": "The npm package declares the lowercase id apache-2.0, which names Apache-2.0 because SPDX license identifiers match case-insensitively, and its own LICENSE text is the Apache License 2.0.",
+      "expression": "Apache-2.0"
+    },
+    "khroma@2.1.0": {
+      "reason": "The npm package.json, like upstream's at the npm gitHead 4968165afb0d3d09be66497e7985a34f7bfe6d42 of github.com/fabiospampinato/khroma, has no license field. The package ships its MIT text as license.",
+      "expression": "MIT"
+    },
+    "lru_map@0.4.1": {
+      "reason": "The npm package declares MIT and carries the MIT text by Rasmus Andersson only in its README. At the npm gitHead 77c51e90dbcf4ffc0d27e6bc04a012a6b54a05e1 the upstream repository, github.com/rsms/js-lru, has no license file. The text is the LICENSE.txt its next commit, f9381a69e17c194e927581a85782e79cc87095d3, moved out of that README.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/LruMap.txt",
+          "sha256": "e56e8761e8eb0576edcf9e0cd68f41c78cb6db84f63740cb051d68af1d847be6"
+        }
+      ]
+    },
+    "remark-math@6.0.0": {
+      "reason": "The npm package declares MIT but ships no license text, which its monorepo keeps at the root. The text is the license file of github.com/remarkjs/remark-math at the npm gitHead d5d0660b150810a535bbb07eac6cc96a4510aa24, the 6.0.0 tag.",
+      "files": [
+        {
+          "path": "THIRD_PARTY_LICENSES/RemarkMath.txt",
+          "sha256": "cb992262f361a5359e6771c28740d33c7041e15332ae8537fae40538992591a9"
+        }
+      ]
     }
   },
   "native_license_reviews": {
@@ -882,6 +920,23 @@
       "shadcn": "src/index.css imports shadcn/tailwind.css into the stylesheet.",
       "tailwindcss": "Its preflight and theme are compiled into the stylesheet.",
       "vite": "Writes its module preload polyfill into the entry script."
+    },
+    "node_only": {
+      "@napi-rs/canvas": "pdfjs-dist lists it as an optional dependency and loads it through createRequire only when it runs under Node. The browser bundle keeps that call as a string and carries none of the package's code or its platform binaries."
+    },
+    "license_reviews": {
+      "elkjs@0.9.3": {
+        "reason": "Unmodified upstream elkjs 0.9.3 (Eclipse Layout Kernel), bundled by Vite into the Mermaid diagram frame only. EPL-2.0 is shipped as its notice: the package's LICENSE.md, the full EPL-2.0 text, byte-identical to LICENSE.md at the 0.9.3 tag, a8304cf79fde75bc2ab1a89d28320f53f8637436 (the npm gitHead). Source is at https://github.com/kieler/elkjs at that tag and in the npm tarball.",
+        "license": "EPL-2.0",
+        "path": "LICENSE.md",
+        "sha256": "89591d4578fb1ebd91501312a3d25f021bd865a2e436641c1cf7b1bc7e3c1617"
+      },
+      "rw@1.3.3": {
+        "reason": "The package's LICENSE, by Michael Bostock, is the three-clause BSD license. Its non-endorsement clause reads \"The name Michael Bostock may not be used to endorse or promote products derived from this software\", so it lacks the \"neither the name\" phrase the generic BSD-3-Clause evidence looks for.",
+        "license": "BSD-3-Clause",
+        "path": "LICENSE",
+        "sha256": "e273680c43c2ab5bb3b50af28de6a08000b333396834db7bf6129cd6f130c9cd"
+      }
     }
   }
 }
