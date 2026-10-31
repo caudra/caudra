@@ -19,7 +19,7 @@ import {
   STEER_REPLY
 } from "./model"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
-import { NEWER_SERVER, QUEUE_MESSAGE_IDS_FEATURE } from "../src/acp/composer"
+import { NEWER_SERVER, QUEUE_MESSAGE_IDS_FEATURE, RETRY_FEATURE } from "../src/acp/composer"
 
 const UNSENT = "Keep this per-session draft."
 const LARGE_TEXT = "Large pasted context.\n".repeat(1800)
@@ -291,7 +291,10 @@ test("composer shares its server queue, favourites, file context and rewind acro
       description: "Queue sender echo requires queue/messageId; today's server shows it after reload."
     })
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
-  await expect(page.getByRole("button", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+  if (features.includes(RETRY_FEATURE))
+    await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeEnabled()
+  else
+    await expect(page.getByRole("button", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
   await page
     .getByTestId("user-message")
     .filter({ hasText: imagePrompt })
