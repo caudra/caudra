@@ -1,0 +1,11 @@
+{
+  "output": {
+    "GrepResult": {
+      "entries": [],
+      "capped": {
+        "files_scanned": 10,
+        "files_listed": 3
+      }
+    }
+  }
+}

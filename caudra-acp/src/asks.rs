@@ -57,6 +57,7 @@ const ASK_FIELD: &str = "ask";
 /// How the client said, on `initialize`, it can be asked things.
 #[derive(Clone, Default)]
 pub(crate) struct ClientProfile {
+    pub(crate) structured: bool,
     pub(crate) elicits_form: bool,
     pub(crate) elicits_url: bool,
     pub(crate) asks_via_permission: bool,
@@ -100,6 +101,12 @@ impl ClientProfile {
             .as_ref()
             .is_some_and(|info| info.name == PERMISSION_QUESTION_CLIENT);
         Self {
+            structured: capabilities
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(crate::structured::CAPABILITY))
+                .and_then(Value::as_u64)
+                == Some(1),
             updates: ClientUpdates {
                 compaction: session.is_some_and(|session| session.compaction.is_some()),
                 notices: session.is_some_and(|session| session.notices.is_some()),

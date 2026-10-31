@@ -1,0 +1,147 @@
+[
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "shellOutput",
+      "toolCallId": "structured-call",
+      "tail": "hello\n",
+      "bytes": 6
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "tool_annotation",
+      "id": "structured-call",
+      "annotation": "about 2s"
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "decision",
+      "feature": "shell_effect",
+      "mode": "enforce",
+      "outcome": "acted",
+      "summary": "Read-only command",
+      "details": [],
+      "anchor": {
+        "tool": "structured-call"
+      }
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "decision_pending",
+      "feature": "shell_effect",
+      "anchor": {
+        "tool": "structured-call"
+      }
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "decision_settled",
+      "feature": "shell_effect",
+      "anchor": {
+        "tool": "structured-call"
+      }
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "model_usage",
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0
+      },
+      "cost": 0.01,
+      "billing": "api",
+      "provider": "openai",
+      "model": "openai/gpt-5",
+      "purpose": "title"
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "compacting"
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "compaction_done"
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "queue_batch_consumed",
+      "items": []
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "queue_drained"
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "batch_progress",
+      "id": "structured-call",
+      "index": 0,
+      "entry": {
+        "tool": "file_read",
+        "effect": "read_only",
+        "summary": "main.rs",
+        "status": "Running"
+      }
+    }
+  },
+  {
+    "sessionId": "session-1",
+    "runId": 1,
+    "eventId": "structured-call",
+    "event": {
+      "type": "code_progress",
+      "id": "structured-call",
+      "index": 0,
+      "call": {
+        "server": "files",
+        "tool": "read",
+        "input": {},
+        "status": "running"
+      }
+    }
+  }
+]

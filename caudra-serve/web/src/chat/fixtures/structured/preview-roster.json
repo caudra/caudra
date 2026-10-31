@@ -1,0 +1,24 @@
+{
+  "preview": {
+    "preview": null,
+    "size": null,
+    "body": null,
+    "roster": [
+      {
+        "tool": "file_read",
+        "effect": "read_only",
+        "summary": "src/main.rs",
+        "status": "Success",
+        "output": {
+          "Plain": {
+            "text": "hello\n"
+          }
+        }
+      }
+    ],
+    "todos": null,
+    "patch": null,
+    "delegations": [],
+    "complete": false
+  }
+}

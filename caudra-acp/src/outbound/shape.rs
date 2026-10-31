@@ -319,9 +319,15 @@ fn object_keeps(value: &RawValue, held: Option<&str>) -> bool {
 
 /// Whether each of `fields` that routes takes at most [`MAX_ROUTING_BYTES`].
 fn keeps(fields: &Fields<'_>, routing: &[&str]) -> bool {
-    fields
-        .iter()
-        .all(|(key, value)| !routes_by(key, value, routing) || within_cap(value))
+    fields.iter().all(|(key, value)| {
+        if key == META_FIELD && value.get().len() > MAX_ROUTING_BYTES {
+            return value.get().len() <= 2 * crate::structured::INLINE_BYTES + MAX_ROUTING_BYTES
+                && serde_json::from_str::<Value>(value.get()).is_ok_and(|meta| {
+                    crate::structured::routing_meta(&meta).to_string().len() <= MAX_ROUTING_BYTES
+                });
+        }
+        !routes_by(key, value, routing) || within_cap(value)
+    })
 }
 
 /// Whether the field `key` holding `value` routes its object, as [`routing`]

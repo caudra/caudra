@@ -32,6 +32,7 @@ use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::errors::{replay_changed, still_replaying};
 use crate::locked;
+use crate::structured::{OutputCache, OutputRequest};
 use crate::turn::{CancelSignal, OwedPrompt};
 
 const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
@@ -328,6 +329,7 @@ struct Unshown<'a> {
 
 #[derive(Default)]
 struct Audience {
+    outputs: OutputCache,
     members: BTreeMap<ConnectionId, Member>,
     attachments: usize,
     deferred_expiry: Option<ConnectionId>,
@@ -632,6 +634,20 @@ impl Drop for ReplayRead {
 }
 
 impl Outbound {
+    pub(crate) fn structured(&self, enabled: bool) {
+        for member in locked(&self.0).members.values() {
+            member.queue.structured(enabled);
+        }
+    }
+
+    pub(crate) fn keep_output(&self, call: &str, text: Arc<str>) {
+        locked(&self.0).outputs.insert(call, text);
+    }
+
+    pub(crate) fn output(&self, request: &OutputRequest) -> Option<Arc<str>> {
+        locked(&self.0).outputs.get(request)
+    }
+
     pub(crate) fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

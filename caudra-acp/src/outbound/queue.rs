@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::Line;
 use super::shape::{self, Outcome, Routable};
+use crate::structured::{self, Legacy};
 use crate::transport::UNLIMITED_LINE_BYTES;
 
 pub(crate) enum Frame {
@@ -43,6 +44,7 @@ struct Load {
     budget: usize,
     overrun: AtomicBool,
     cut: Sender<()>,
+    structured: AtomicBool,
 }
 
 impl Load {
@@ -294,6 +296,7 @@ impl Queue {
             budget,
             overrun: AtomicBool::new(false),
             cut,
+            structured: AtomicBool::new(false),
         });
         let writer = Frames {
             queue,
@@ -312,6 +315,10 @@ impl Queue {
 
     pub(super) fn max_line(&self) -> usize {
         self.max_line
+    }
+
+    pub(super) fn structured(&self, enabled: bool) {
+        self.load.structured.store(enabled, Ordering::Relaxed);
     }
 
     /// Whether its lines are limited, as every connection's but stdio's are.
@@ -337,6 +344,17 @@ impl Queue {
     /// in one shortened line instead, and the connection is cut off only
     /// where even that takes more than its budget.
     pub(super) fn push(&self, shaped: &Shaped<'_>, flush: bool) -> Pushed {
+        if self.load.structured.load(Ordering::Relaxed) {
+            return self.push_shaped(shaped, flush);
+        }
+        match structured::legacy(shaped.line) {
+            Legacy::Unchanged => self.push_shaped(shaped, flush),
+            Legacy::Dropped => Pushed::Queued,
+            Legacy::Stripped(line) => self.push_shaped(&Shaped::live(&line, [self]), flush),
+        }
+    }
+
+    fn push_shaped(&self, shaped: &Shaped<'_>, flush: bool) -> Pushed {
         if self.cut_off() {
             return Pushed::CutOff;
         }
@@ -405,10 +423,28 @@ impl Queue {
         if self.cut_off() {
             return;
         }
-        for line in replay.lines_for(self.max_line) {
+        for line in self.replay_projection(replay) {
             self.load.replay.fetch_add(line.len(), Ordering::Relaxed);
-            let _ = self.frames.send(Frame::Replay(Arc::clone(line)));
+            let _ = self.frames.send(Frame::Replay(line));
         }
+    }
+
+    fn replay_projection(&self, replay: &ShapedReplay<'_>) -> Vec<Line> {
+        if self.load.structured.load(Ordering::Relaxed) {
+            return replay.lines_for(self.max_line).to_vec();
+        }
+        let lines: Vec<_> = replay
+            .lines
+            .iter()
+            .filter_map(|line| match structured::legacy(line) {
+                Legacy::Unchanged => Some(Arc::clone(line)),
+                Legacy::Dropped => None,
+                Legacy::Stripped(line) => Some(line),
+            })
+            .collect();
+        ShapedReplay::new(&lines, [self.max_line])
+            .lines_for(self.max_line)
+            .to_vec()
     }
 
     /// Queues `lines` of a replay as this connection takes them, shaped for
@@ -499,7 +535,7 @@ impl Reserved {
     /// Holds the lines of `replay` to queue as their client takes them,
     /// counted in place of what it counted.
     pub(super) fn hold(&mut self, replay: &ShapedReplay<'_>) {
-        let lines = replay.lines_for(self.queue.max_line).to_vec();
+        let lines = self.queue.replay_projection(replay);
         let bytes = lines.iter().map(|line| line.len()).sum();
         let replay = &self.queue.load.replay;
         replay.fetch_add(bytes, Ordering::Relaxed);

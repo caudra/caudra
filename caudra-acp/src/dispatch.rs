@@ -3,6 +3,7 @@ use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::structured::{self, OutputRequest};
 use agent_client_protocol_schema::v1::{
     AgentResponse, CancelRequestNotification, CloseSessionRequest, DeleteSessionRequest,
     Error as AcpError, ExtResponse, ForkSessionRequest, InitializeRequest, ListSessionsRequest,
@@ -204,6 +205,7 @@ impl Server {
             return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
         }
         match method {
+            structured::OUTPUT_METHOD => self.tool_output(caller, &raw),
             SESSION_NEW => self.new_session(caller, &raw),
             SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
             SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
@@ -256,6 +258,7 @@ impl Server {
         let catalog = serde_json::to_value(self.model_catalog()).map_err(|e| internal(&e))?;
         let response = methods::initialize_response(auth_method(client.terminal_auth), catalog);
         if let Some(connection) = self.connections.get_mut(&connection) {
+            connection.outbound.structured(client.structured);
             connection.outbound.renders(&client.ask_caps());
             connection.client = Some(client);
         }
@@ -264,6 +267,40 @@ impl Server {
 
     fn client(&self, connection: ConnectionId) -> Option<&ClientProfile> {
         self.connections.get(&connection)?.client.as_ref()
+    }
+
+    fn tool_output(&self, caller: Caller, raw: &Value) {
+        if !self
+            .client(caller.connection)
+            .is_some_and(|client| client.structured)
+        {
+            return self.respond(caller, Err(invalid_request(structured::REQUIRED)));
+        }
+        let request = match parse_params::<OutputRequest>(raw) {
+            Ok(request) => request,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        let cached = self
+            .active(&request.session_id)
+            .ok()
+            .and_then(|state| state.outbound.output(&request));
+        let Some(connection) = self.connections.get(&caller.connection) else {
+            return;
+        };
+        let outbound = connection.outbound.clone();
+        let storage = self.storage.clone();
+        smol::spawn(async move {
+            let result = smol::unblock(move || {
+                let text = match cached {
+                    Some(text) => text,
+                    None => structured::stored_output(&storage, &request)?,
+                };
+                ext_response(&structured::page(&text, &request)?)
+            })
+            .await;
+            outbound.reply(caller, result);
+        })
+        .detach();
     }
 
     fn new_session(&mut self, caller: Caller, raw: &Value) {
@@ -1240,6 +1277,8 @@ mod tests {
     const REMOTE_PLATFORM: &str = "linux";
     const WAL_SUFFIX: &str = "-wal";
     const SHM_SUFFIX: &str = "-shm";
+    const STRUCTURED_CALL: &str = "structured-call";
+    const STRUCTURED_TEXT: &str = "λ\n";
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -2066,6 +2105,142 @@ mod tests {
         let queued = test.next_message();
         assert_eq!(queued["id"], SECOND_PROMPT_ID);
         assert_eq!(error_of(&queued).0, i32::from(ErrorCode::ResourceNotFound));
+    }
+
+    #[test_case(true; "negotiated")]
+    #[test_case(false; "legacy")]
+    fn structured_session_load_restores_saved_outputs(enabled: bool) {
+        let mut test = TestServer::with_session();
+        test.server.handle_message(request(PROMPT_ID, INITIALIZE, json!({
+            "protocolVersion": 1, "clientCapabilities": {"_meta": {structured::CAPABILITY: u8::from(enabled)}}
+        })));
+        assert!(test.next_message()["error"].is_null());
+        let mut stored = StoredSession::new(crate::test_support::SELECTED_SPEC, project_dir());
+        stored.id = test.session().handle.session_id.id();
+        let mut messages = Vec::new();
+        let mut expected = HashMap::new();
+        for output in structured::tests::outputs() {
+            let id = structured::tests::variant(&output);
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.into(),
+                    name: "file_read".into(),
+                    input: json!({"filePath": "src/main.rs"}),
+                    thought_signature: None,
+                }],
+                ..Default::default()
+            });
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id.into(),
+                    content: PROMPT_TEXT.into(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            });
+            expected.insert(id, serde_json::to_value(&output).unwrap());
+            stored.insert_tool_output(id.into(), output);
+        }
+        stored.replace_messages(history_items(&messages));
+        stored.save(&state_dir()).unwrap();
+        test.server
+            .handle_message(load(SECOND_PROMPT_ID, &test.sid));
+        test.settle_next();
+        let mut restored = 0;
+        loop {
+            let frame = test.next_message();
+            if frame["id"] == SECOND_PROMPT_ID {
+                assert!(frame["error"].is_null(), "{frame}");
+                break;
+            }
+            let update = &frame["params"]["update"];
+            if update["status"] == "completed" {
+                let id = update["toolCallId"].as_str().unwrap();
+                assert_eq!(
+                    update.pointer("/_meta/caudra/output"),
+                    enabled.then(|| &expected[id])
+                );
+                assert_eq!(update.pointer("/_meta/caudra/card").is_some(), enabled);
+                restored += 1;
+            }
+        }
+        assert_eq!(restored, expected.len());
+    }
+
+    #[test_case(true; "live_cache")]
+    #[test_case(false; "saved_output")]
+    fn structured_output_request_pages_the_snapshot(cached: bool) {
+        let mut test = TestServer::with_session();
+        test.server.handle_message(request(
+            PROMPT_ID,
+            INITIALIZE,
+            json!({
+                "protocolVersion": 1, "clientCapabilities": {"_meta": {structured::CAPABILITY: 1}}
+            }),
+        ));
+        assert!(test.next_message()["error"].is_null());
+        let output = ToolOutput::Plain(STRUCTURED_TEXT.repeat(structured::INLINE_BYTES).into());
+        let (stub, text) = structured::bounded(&output).unwrap();
+        let text = text.unwrap();
+        if cached {
+            test.session()
+                .outbound
+                .keep_output(STRUCTURED_CALL, Arc::clone(&text));
+        } else {
+            let mut stored = StoredSession::new(crate::test_support::SELECTED_SPEC, project_dir());
+            stored.id = test.session().handle.session_id.id();
+            stored.insert_tool_output(STRUCTURED_CALL.into(), output);
+            stored.save(&state_dir()).unwrap();
+        }
+        let mut params = json!({"sessionId": test.sid, "toolCallId": STRUCTURED_CALL,
+            "handle": stub["handle"], "offset": 0, "limit": structured::PAGE_BYTES - 1});
+        let mut restored = String::new();
+        loop {
+            test.server.handle_message(request(
+                SECOND_PROMPT_ID,
+                structured::OUTPUT_METHOD,
+                params.clone(),
+            ));
+            let frame = test.frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+            assert!(frame["error"].is_null(), "{frame}");
+            let page = &frame["result"];
+            assert_eq!(page["handle"], stub["handle"]);
+            assert_eq!(page["offset"], params["offset"]);
+            let part = page["text"].as_str().unwrap();
+            assert!(part.len() < structured::PAGE_BYTES);
+            restored.push_str(part);
+            if page["nextOffset"].is_null() {
+                break;
+            }
+            params["offset"] = page["nextOffset"].clone();
+        }
+        assert_eq!(restored, text.as_ref());
+        for (field, value) in [
+            ("handle", json!("stale")),
+            ("offset", json!(text.len() + 1)),
+            ("limit", json!(structured::PAGE_BYTES + 1)),
+        ] {
+            let mut invalid = params.clone();
+            invalid[field] = value;
+            test.server.handle_message(request(
+                SECOND_PROMPT_ID,
+                structured::OUTPUT_METHOD,
+                invalid,
+            ));
+            let frame = test.frames.recv_timeout(FRAME_TIMEOUT).unwrap().message();
+            assert_eq!(error_of(&frame).0, i32::from(ErrorCode::InvalidParams));
+        }
+    }
+
+    #[test_case((); "not_negotiated")]
+    fn structured_output_request_requires_capability(_: ()) {
+        let mut test = TestServer::initialized();
+        test.server
+            .handle_message(request(PROMPT_ID, structured::OUTPUT_METHOD, json!({})));
+        assert_eq!(error_of(&test.next_message()).1, structured::REQUIRED);
     }
 
     #[test]

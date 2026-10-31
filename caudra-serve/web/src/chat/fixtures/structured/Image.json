@@ -1,0 +1,12 @@
+{
+  "output": {
+    "Image": {
+      "source": {
+        "type": "base64",
+        "media_type": "image/png",
+        "data": "aGVsbG8="
+      },
+      "text": "Image"
+    }
+  }
+}

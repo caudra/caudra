@@ -1,0 +1,10 @@
+{
+  "output": {
+    "Diff": {
+      "path": "src/main.rs",
+      "before": "old\n",
+      "after": "new\n",
+      "summary": "1 replacement"
+    }
+  }
+}

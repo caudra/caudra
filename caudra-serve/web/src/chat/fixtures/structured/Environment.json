@@ -1,0 +1,21 @@
+{
+  "output": {
+    "Environment": {
+      "headline": "Local host",
+      "summary": "Linux",
+      "facts": [
+        {
+          "label": "OS",
+          "value": "Linux"
+        }
+      ],
+      "commands": [
+        {
+          "id": "git",
+          "available": true,
+          "version": "2"
+        }
+      ]
+    }
+  }
+}

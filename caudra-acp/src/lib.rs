@@ -23,6 +23,7 @@ mod plan_drafts;
 mod restore;
 mod server;
 mod session;
+mod structured;
 #[cfg(test)]
 mod test_support;
 pub mod translate;

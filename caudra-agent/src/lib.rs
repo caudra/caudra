@@ -6,6 +6,7 @@ mod background_reminder;
 pub use background_reminder::BackgroundReminderContext;
 pub use caudra_terminal_host::bounded_process;
 pub mod cancel;
+pub mod card;
 pub mod child_guard;
 pub mod code;
 pub mod nudge;

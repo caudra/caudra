@@ -181,6 +181,60 @@ A steer with no running turn is an ordinary prompt.
 - **Compaction and retries.** An editor that advertises `session.compaction` sees a `compaction_update` when compaction starts and when it completes, fails, or is cancelled. An editor that advertises `session.notices` gets a warning `notice` each time a provider request is retried. Other editors get neither. A loaded session does not replay past compactions.
 - **Stop reasons.** A provider refusal or content filter ends the prompt with stop reason `refusal`.
 
+## Structured output (experimental)
+
+A client opts in with `clientCapabilities._meta["caudra/structuredOutput"]: 1` in `initialize`. The integer names version 1 of this experimental extension. Each connection negotiates it independently, including connections attached to the same session. Clients without it keep the existing ACP output.
+
+Opted-in clients receive these fields under `_meta.caudra` on `tool_call` and `tool_call_update`:
+
+| Field | Value |
+| --- | --- |
+| `output` | The structured tool result, such as `{"Diff":{"path":"a.rs","before":"old","after":"new","summary":"changed"}}`. The single outer key names the result variant. It is present when the tool supplies output, including a start preview and the final result. |
+| `preview` | Decoded argument previews with `preview`, `size`, `body`, `roster`, `todos`, `patch`, `delegations`, and `complete`. A null field means no change. `body` and delegation prompts append text. Rosters, todo lists, and patches replace their previous values. Raw argument fragments are never included. |
+| `card` | `{collapsed, compact, write, row, live, label}`. `live` is `"script"`, `"markdown"`, or null. The other flags are booleans. The label names the current action. These hints use the TUI policy and the user's `ui.always_collapsed` settings, including read-only action entries. |
+| `annotation` | The tool's annotation, or null to clear it. Shell start annotations include the ETA when available. |
+| `structuredOnly` | `true` on an update that exists only to carry these fields. Clients without the capability never receive it. |
+
+`session/load` and `_caudra/session/read` restore `output` and `card` when the session saved a structured result. Older calls without a saved result keep their text. The standard ACP `content` and `rawOutput` fields remain unchanged.
+
+### Bounded output pages
+
+A serialized output or preview above 256 KiB becomes `{"deferred":true,"bytes":524288,"handle":"opaque-snapshot-id"}`. The byte count measures its UTF-8 JSON before framing. `_caudra/tool/output` reads that snapshot with these parameters:
+
+```json
+{
+  "sessionId": "session-id",
+  "toolCallId": "call-id",
+  "handle": "opaque-snapshot-id",
+  "offset": 0,
+  "limit": 65536
+}
+```
+
+The result is `{handle, bytes, offset, nextOffset, text}`. Offsets are zero-based UTF-8 byte positions. `limit` is between 4 and 65536 bytes. A page ends at a character boundary. `nextOffset` is null on the last page. Concatenating `text` across pages reconstructs the JSON value.
+
+Handles identify one snapshot. Live snapshots share a bounded cache of 64 entries and 64 MiB per session. Saved tool results remain readable after reload. An expired live preview or a changed handle returns `invalid_params`. Reloading the call supplies its current result and handle. Paging requires the structured-output capability.
+
+### Additional events
+
+`_caudra/event` carries `{sessionId, runId, eventId?, event}`. These notifications go only to opted-in connections. They describe live activity and do not replay after reload.
+
+| Event | Shape of `event` |
+| --- | --- |
+| Shell live output | `{type: "shellOutput", toolCallId, tail, bytes}`. `tail` replaces the displayed tail and holds at most 64 KiB. `bytes` counts the accumulated text. |
+| Tool annotation and shell ETA changes | `{type: "tool_annotation", id, annotation}`. An empty annotation clears it. |
+| Decision activity | `{type: "decision", feature, mode, outcome, summary, details, anchor, screening?}` or `{type: "decision_pending" \| "decision_settled", feature, anchor, cause?, details?, phase?}`. |
+| Turn usage | `{type: "turnUsage", usage, costUsd, model, provider}` for each completed model response. The existing prompt response still reports the whole prompted turn. |
+| Side-call usage | `{type: "model_usage", usage, cost, billing, provider, model, purpose, account?}`. |
+| Thinking duration | `{type: "thinkingDuration", messageId, durationMs}` when a live thinking segment ends. |
+| Compaction | `{type: "compacting"}` at start and `{type: "compaction_done"}` after the history changes. Standard ACP compaction updates still require `session.compaction`. |
+| Queue consumption | `{type: "queue_item_consumed", id, text}`, `{type: "queue_batch_consumed", items}`, or `{type: "queue_drained"}`. |
+| Task guidance | `{type: "task_guidance_queued", task_id, id, text, interrupt, superseded}`. |
+| Batch progress | `{type: "batch_progress", id, index, entry}`. The entry replaces one child. |
+| Code progress | `{type: "code_progress", id, index, call}`. The call replaces one child. |
+
+An event above 256 KiB uses the same deferred shape. Its `eventId` is the `toolCallId` for paging. Subagent status and background task notifications keep the existing [child-work capability](#subagents-and-background-tasks).
+
 ## Permissions and questions
 
 Tool permission prompts arrive as `session/request_permission`. "Allow exact call for conversation" stores only the reviewed input and resources. Broad tool authority is not exposed through ACP.

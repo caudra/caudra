@@ -1,0 +1,10 @@
+{
+  "card": {
+    "collapsed": false,
+    "compact": false,
+    "write": false,
+    "row": true,
+    "live": "markdown",
+    "label": "Viewing"
+  }
+}

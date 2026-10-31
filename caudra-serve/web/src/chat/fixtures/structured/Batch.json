@@ -1,0 +1,20 @@
+{
+  "output": {
+    "Batch": {
+      "entries": [
+        {
+          "tool": "file_read",
+          "effect": "read_only",
+          "summary": "src/main.rs",
+          "status": "Success",
+          "output": {
+            "Plain": {
+              "text": "hello\n"
+            }
+          }
+        }
+      ],
+      "text": "hello\n"
+    }
+  }
+}
