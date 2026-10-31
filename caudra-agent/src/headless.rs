@@ -29,9 +29,9 @@ use caudra_providers::model::{Billing, Model, ModelPurpose};
 use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
-    AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, Message,
-    RequestOptions, TokenUsage, WorkflowEventOrigin, active_history_items, merge_history_items,
-    resolve_history_head, transcript_history_items,
+    AutomationEventOrigin, AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem,
+    HistoryProjectionError, Message, RequestOptions, TokenUsage, WorkflowEventOrigin,
+    active_history_items, merge_history_items, resolve_history_head, transcript_history_items,
 };
 #[cfg(test)]
 use caudra_providers::{ContentBlock, Role};
@@ -46,8 +46,9 @@ use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
 };
 use caudra_storage::sessions::{
-    PermissionMode, SessionCursor, SessionDatabase, SessionError, SessionLease, StoredMode,
-    StoredOpenRun, StoredPlanTarget, StoredSubagent, StoredSubagentOutcome, add_cost,
+    PendingConversationRevert, PermissionMode, SessionCursor, SessionDatabase, SessionError,
+    SessionLease, StoredMode, StoredOpenRun, StoredPlanTarget, StoredSubagent,
+    StoredSubagentOutcome, add_cost,
 };
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -107,7 +108,7 @@ use crate::remote_project_context::RemoteProjectContext;
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
-use crate::session_fork::ReachableTasks;
+use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt};
 use crate::template;
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{
@@ -768,6 +769,42 @@ impl SessionStore {
         self.save()?;
         self.persisted_subagent_history = snapshot;
         Ok(())
+    }
+
+    /// Takes the conversation back to before the prompt committed as
+    /// `message`, as the TUI's rewind does: `history` starts again from
+    /// there, and what came after stays stored, so the TUI can still undo
+    /// the rewind until the next turn.
+    fn rewind_before(
+        &mut self,
+        history: &mut History,
+        message: CaudraId,
+    ) -> Result<BeforePrompt, RewindError> {
+        let before = before_prompt(history.active_items(), message)
+            .ok_or(RewindError::UnknownPrompt(message))?;
+        let rewound =
+            History::restored(active_history_items(self.session.messages(), before.head)?)?;
+        let kept_head = self.session.meta.history_head;
+        let kept_revert = self.session.meta.pending_revert.clone();
+        let pending = PendingConversationRevert {
+            original_head: kept_revert
+                .as_ref()
+                .map_or(history.item_head(), |pending| pending.original_head),
+            target_head: before.head,
+            file_status: kept_revert
+                .as_ref()
+                .and_then(|pending| pending.file_status.clone()),
+        };
+        self.session
+            .set_conversation_state(before.head, Some(pending));
+        if let Err(error) = self.save() {
+            self.session.set_conversation_state(kept_head, kept_revert);
+            return Err(error.into());
+        }
+        *history = rewound
+            .with_todos(self.todos())
+            .with_rewrite_generation(self.session.meta.rewrite_generation);
+        Ok(before)
     }
 
     /// A cancelled turn never delivers the `ToolDone` that resolves a running
@@ -2311,6 +2348,7 @@ pub struct InteractiveHandle {
     store: Weak<Mutex<Option<SessionStore>>>,
     mode_route: Arc<InteractiveModeRoute>,
     workspace_change_tx: flume::Sender<WorkspaceChangeRequest>,
+    rewind_tx: flume::Sender<RewindRequest>,
     remote_workspace: Option<Arc<StdMutex<RemoteWorkspaceState>>>,
     pub task: smol::Task<()>,
 }
@@ -3285,6 +3323,27 @@ struct WorkspaceChangeRequest {
     response: flume::Sender<Result<(), String>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum RewindError {
+    #[error("{0} is no prompt of the conversation")]
+    UnknownPrompt(CaudraId),
+    #[error("prompts are waiting to run")]
+    PromptsWaiting,
+    #[error("the session is no longer running")]
+    Ended,
+    #[error("the session stores no conversation to rewind")]
+    Unstored,
+    #[error("read the conversation: {0}")]
+    History(#[from] HistoryProjectionError),
+    #[error("save the rewound conversation: {0}")]
+    Save(#[from] SessionError),
+}
+
+struct RewindRequest {
+    message: CaudraId,
+    response: flume::Sender<Result<BeforePrompt, RewindError>>,
+}
+
 type LiveModel = (Arc<dyn Provider>, Arc<Model>);
 
 #[derive(Clone)]
@@ -3344,6 +3403,7 @@ impl InteractiveHandle {
             store: Weak::new(),
             mode_route: Arc::default(),
             workspace_change_tx: flume::unbounded().0,
+            rewind_tx: flume::unbounded().0,
             remote_workspace: None,
             task: smol::spawn(async {}),
         }
@@ -3547,6 +3607,27 @@ impl InteractiveHandle {
             .await
             .map_err(|_| "cd: session is no longer running".to_owned())??;
         Ok(cwd)
+    }
+
+    /// Takes the conversation back to before the prompt committed as
+    /// `message` once no run is going, handing that prompt back. Refused
+    /// while prompts wait to run.
+    pub fn rewind(
+        &self,
+        message: CaudraId,
+    ) -> impl Future<Output = Result<BeforePrompt, RewindError>> + Send + 'static + use<> {
+        let rewind_tx = self.rewind_tx.clone();
+        async move {
+            let (response, received) = flume::bounded(1);
+            rewind_tx
+                .send_async(RewindRequest { message, response })
+                .await
+                .map_err(|_| RewindError::Ended)?;
+            received
+                .recv_async()
+                .await
+                .map_err(|_| RewindError::Ended)?
+        }
     }
 
     pub async fn remote_control(&self, args: &str) -> Result<String, String> {
@@ -3885,7 +3966,7 @@ async fn spawn_prepared_session(
     )
     .await;
 
-    let code = CodeSession::new(history.as_slice());
+    let mut code = CodeSession::new(history.as_slice());
     let mcp = params.mcp_handle.clone().map(|h| {
         McpSession::new(h)
             .with_disabled_tools(&params.config.disabled_tools)
@@ -3928,6 +4009,7 @@ async fn spawn_prepared_session(
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (workspace_change_tx, workspace_change_rx) = flume::unbounded::<WorkspaceChangeRequest>();
+    let (rewind_tx, rewind_rx) = flume::unbounded::<RewindRequest>();
     let (workflow_wake_tx, workflow_wake_rx) = flume::bounded::<()>(1);
     let mode_route = Arc::new(InteractiveModeRoute::default());
     let (autopilot, autopilot_fallback) = match params.autopilot.take() {
@@ -4380,6 +4462,7 @@ async fn spawn_prepared_session(
                 enum NextInput {
                     Prompt(Box<Result<AgentInput, flume::RecvError>>),
                     Compact,
+                    Rewind(RewindRequest),
                     Workspace(Box<Result<WorkspaceChangeRequest, flume::RecvError>>),
                     Stop,
                     Background,
@@ -4487,12 +4570,20 @@ async fn spawn_prepared_session(
                         futures_lite::future::or(
                             async { NextInput::Prompt(Box::new(input_rx.recv_async().await)) },
                             futures_lite::future::or(
-                                async {
-                                    if compact_rx.recv_async().await.is_err() {
-                                        futures_lite::future::pending::<()>().await;
-                                    }
-                                    NextInput::Compact
-                                },
+                                futures_lite::future::or(
+                                    async {
+                                        if compact_rx.recv_async().await.is_err() {
+                                            futures_lite::future::pending::<()>().await;
+                                        }
+                                        NextInput::Compact
+                                    },
+                                    async {
+                                        match rewind_rx.recv_async().await {
+                                            Ok(request) => NextInput::Rewind(request),
+                                            Err(_) => futures_lite::future::pending().await,
+                                        }
+                                    },
+                                ),
                                 futures_lite::future::or(
                                     async {
                                         NextInput::Workspace(Box::new(
@@ -4859,6 +4950,20 @@ async fn spawn_prepared_session(
                                 automatic_input(&automations.fallback(&params.thinking), Vec::new())
                             }
                         }
+                    }
+                    NextInput::Rewind(request) => {
+                        let rewound = if !input_rx.is_empty() {
+                            Err(RewindError::PromptsWaiting)
+                        } else if let Some(store) = &mut *store.lock().await {
+                            store.rewind_before(&mut history, request.message)
+                        } else {
+                            Err(RewindError::Unstored)
+                        };
+                        if rewound.is_ok() {
+                            code = CodeSession::new(history.as_slice());
+                        }
+                        let _ = request.response.send(rewound);
+                        continue;
                     }
                     NextInput::Workspace(change) => {
                         let Ok(change) = *change else {
@@ -5642,6 +5747,7 @@ async fn spawn_prepared_session(
         store: host_store,
         mode_route,
         workspace_change_tx,
+        rewind_tx,
         remote_workspace,
         task,
     })
@@ -7350,6 +7456,7 @@ complete(#{ report: first.output });
     const ANSWER: &str = "the worker's findings";
     const PROMPT: &str = "what did the workflow find?";
     const SECOND_PROMPT: &str = "and now?";
+    const RETRIED_PROMPT: &str = "and instead?";
     const COMPLETION_HEADING: &str = "Workflow echo (echo) finished with status completed.";
     const EVENTS_CLOSED: &str = "the session dropped its event channel";
     const TASK_INJECTION_MISSING: &str = "turn ended without task injection";
@@ -8927,6 +9034,57 @@ complete(#{ report: first.output });
             resume: false,
             message_id: None,
         }
+    }
+
+    #[test]
+    fn a_rewind_leaves_the_prompt_and_what_followed_out_of_the_next_turn() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let rewound = CaudraId::generate();
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let second = AgentInput {
+                message_id: Some(rewound),
+                ..prompt(SECOND_PROMPT)
+            };
+            handle.input_tx.send(second).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+
+            let before = handle.rewind(rewound).await.unwrap();
+            handle.input_tx.send(prompt(RETRIED_PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+
+            assert_eq!(before.text, SECOND_PROMPT);
+            let requests = session.provider.requests.lock().unwrap();
+            let said: Vec<_> = requests
+                .last()
+                .unwrap()
+                .iter()
+                .filter_map(Message::first_text_content)
+                .collect();
+            assert!(said.contains(&PROMPT), "{said:?}");
+            assert!(said.contains(&RETRIED_PROMPT), "{said:?}");
+            assert!(!said.contains(&SECOND_PROMPT), "{said:?}");
+        });
+    }
+
+    #[test]
+    fn a_rewind_to_no_prompt_of_the_conversation_is_refused() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            let unknown = CaudraId::generate();
+
+            let refused = handle.rewind(unknown).await;
+
+            assert!(
+                matches!(refused, Err(RewindError::UnknownPrompt(id)) if id == unknown),
+                "{refused:?}"
+            );
+        });
     }
 
     #[test]

@@ -13,7 +13,7 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::mark_opened;
 use flume::WeakSender;
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,7 @@ use crate::outbound::{
     Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
 };
 use crate::restore::{read_stored, replay_stored, size_stored};
+use crate::rewind;
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 
@@ -199,8 +200,13 @@ impl Server {
         }
         if self.client(caller.connection).is_none()
             && (method.starts_with(SESSION_METHOD_PREFIX)
-                || method == SESSION_READ
-                || method == SESSION_UNFOLLOW)
+                || [
+                    SESSION_READ,
+                    SESSION_UNFOLLOW,
+                    rewind::SESSION_FORK_BEFORE,
+                    rewind::SESSION_REWIND,
+                ]
+                .contains(&method))
         {
             return self.respond(caller, Err(invalid_request(INITIALIZE_FIRST)));
         }
@@ -209,7 +215,9 @@ impl Server {
             SESSION_NEW => self.new_session(caller, &raw),
             SESSION_LOAD => self.reopen_session(caller, raw, Reopen::Load),
             SESSION_RESUME => self.reopen_session(caller, raw, Reopen::Resume),
-            SESSION_FORK => self.fork_session(caller, raw),
+            SESSION_FORK => self.fork_session(caller, raw, None),
+            rewind::SESSION_FORK_BEFORE => self.fork_before(caller, raw),
+            rewind::SESSION_REWIND => self.rewind(caller, &raw),
             SESSION_LIST => self.list_stored_sessions(caller, &raw),
             SESSION_READ => self.read_session(caller, &raw),
             SESSION_UNFOLLOW => {
@@ -559,8 +567,9 @@ impl Server {
     }
 
     /// A fork of a session this process runs carries its live permission
-    /// mode; a stored one carries the mode it saved.
-    fn fork_session(&mut self, caller: Caller, raw: Value) {
+    /// mode; a stored one carries the mode it saved. One `before` a prompt
+    /// keeps only what came before it.
+    pub(crate) fn fork_session(&mut self, caller: Caller, raw: Value, before: Option<CaudraId>) {
         let request: ForkSessionRequest = match parse_params(&raw) {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
@@ -595,6 +604,7 @@ impl Server {
             source,
             request,
             permission_mode,
+            before,
         };
         self.start(caller, fork, start);
     }
@@ -856,7 +866,7 @@ impl Server {
 
     /// The session `sid` names, to a connection attached to it; to any other
     /// it is as unknown as a session nobody runs.
-    fn attached(
+    pub(crate) fn attached(
         &self,
         sid: &SessionId,
         connection: ConnectionId,

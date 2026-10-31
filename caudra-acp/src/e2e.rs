@@ -837,6 +837,9 @@ mod methods {
     pub(super) const SESSION_FORK: &str = "session/fork";
     pub(super) const SESSION_CLOSE: &str = "session/close";
     pub(super) const SESSION_SET_CONFIG_OPTION: &str = "session/set_config_option";
+    pub(super) const SESSION_REWIND: &str = "_caudra/session/rewind";
+    pub(super) const SESSION_REWOUND: &str = "_caudra/session/rewound";
+    pub(super) const SESSION_FORK_BEFORE: &str = "_caudra/session/fork";
 }
 
 mod updates {
@@ -1904,6 +1907,90 @@ mod tests {
             );
             assert_eq!(echoed, message_ids(&replayed, updates::USER_MESSAGE_CHUNK));
             host.shutdown();
+        });
+    }
+
+    /// The text of every prompt `frames` show.
+    fn prompts(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK))
+            .map(|frame| &frame["params"]["update"]["content"]["text"])
+            .collect()
+    }
+
+    /// Opens a session in `PROJECT` and runs two turns on it, the second
+    /// prompt, [`STEER`], stored under the returned message id.
+    fn two_turns(opener: &mut Client) -> (Value, PathBuf, String) {
+        let (cwd, script) = opener.project(PROJECT);
+        let (sid, _) = opener.open(&cwd);
+        script.reply(Reply::Text(REPLY));
+        let first = opener.prompt(&sid, PROMPT);
+        opener.until_response(first);
+        script.reply(Reply::Text(OTHER_REPLY));
+        let message = CaudraId::generate().to_string();
+        let mut second = prompt_params(&sid, STEER);
+        second["_meta"] = json!({"caudra": {"messageId": message}});
+        let second = opener.request(methods::SESSION_PROMPT, second);
+        opener.until_response(second);
+        (sid, cwd, message)
+    }
+
+    /// A rewind takes the session back to before one of its prompts: every
+    /// connection on it hears so, the rewinding one gets the prompt back to
+    /// edit, and a load shows nothing from that prompt on.
+    #[test]
+    fn a_rewind_leaves_the_prompt_and_what_followed_out_of_a_load() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let mut observer = host.connect();
+            let (sid, cwd, message) = two_turns(&mut opener);
+            observer.load(&sid, &cwd);
+
+            let rewind = opener.request(
+                methods::SESSION_REWIND,
+                json!({"sessionId": sid, "messageId": message}),
+            );
+            let answered = opener.until_response(rewind);
+            let heard = observer.until(|frame| frame["method"] == methods::SESSION_REWOUND);
+            let replayed = host.connect().load(&sid, &cwd);
+            host.shutdown();
+
+            let rewound = json!({"sessionId": sid, "messageId": message});
+            let told = answered
+                .iter()
+                .find(|frame| frame["method"] == methods::SESSION_REWOUND);
+            assert_eq!(
+                answered.last().unwrap()["result"]["prompt"][0]["text"],
+                STEER
+            );
+            assert_eq!(told.map(|frame| &frame["params"]), Some(&rewound));
+            assert_eq!(heard.last().unwrap()["params"], rewound);
+            assert_eq!(prompts(&replayed), [PROMPT]);
+        });
+    }
+
+    /// A fork before a prompt opens on what came before it alone.
+    #[test]
+    fn a_fork_before_a_prompt_opens_on_what_came_before_it() {
+        isolated(|| {
+            let host = Host::start();
+            let mut opener = host.connect();
+            let (sid, cwd, message) = two_turns(&mut opener);
+
+            let fork = opener.request(
+                methods::SESSION_FORK_BEFORE,
+                json!({"sessionId": sid, "cwd": cwd, "mcpServers": [], "messageId": message}),
+            );
+            let forked = opener.response(fork)["result"]["sessionId"].clone();
+            let replayed = host.connect().load(&forked, &cwd);
+            let source = host.connect().load(&sid, &cwd);
+            host.shutdown();
+
+            assert_ne!(forked, sid);
+            assert_eq!(prompts(&replayed), [PROMPT]);
+            assert_eq!(prompts(&source), [PROMPT, STEER]);
         });
     }
 

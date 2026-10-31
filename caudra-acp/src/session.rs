@@ -226,7 +226,8 @@ impl SessionState {
             if owed.cancelled
                 && !directive.steer
                 && owed.next.is_none()
-                && let Submission::Turn(input) = self.submission(&request.prompt)?
+                && let Submission::Turn(input) =
+                    self.submission(&request.prompt, directive.message)?
             {
                 let echo = self.echo(&caller, &input);
                 owed.next = Some(Leftover::new(caller, directive.identity, *input, echo));
@@ -235,7 +236,8 @@ impl SessionState {
             if !directive.steer || owed.cancelled {
                 return Err(invalid_request(PROMPT_ACTIVE));
             }
-            let Submission::Turn(input) = self.submission(&request.prompt)? else {
+            let Submission::Turn(input) = self.submission(&request.prompt, directive.message)?
+            else {
                 return Err(invalid_request(STEER_COMPACT));
             };
             owed.steers.push(Steer {
@@ -247,7 +249,7 @@ impl SessionState {
             });
             return Ok(());
         }
-        let (sent, echo) = match self.submission(&request.prompt)? {
+        let (sent, echo) = match self.submission(&request.prompt, directive.message)? {
             Submission::Turn(input) => {
                 let echo = self.echo(&caller, &input);
                 (self.handle.input_tx.send(*input).is_ok(), echo)
@@ -274,8 +276,13 @@ impl SessionState {
     }
 
     /// A prompt naming an offered slash command runs it as the TUI does;
-    /// any other text is a turn as typed.
-    fn submission(&self, blocks: &[ContentBlock]) -> Result<Submission, AcpError> {
+    /// any other text is a turn as typed, stored under `message_id` when the
+    /// client named one.
+    fn submission(
+        &self,
+        blocks: &[ContentBlock],
+        message_id: Option<CaudraId>,
+    ) -> Result<Submission, AcpError> {
         let link_root = (!self.remote)
             .then(|| self.cwd.canonicalize().ok())
             .flatten();
@@ -312,7 +319,7 @@ impl SessionState {
         let mut input = AgentInput {
             preamble,
             prompt,
-            ..self.input(message, images)
+            ..self.input(message, images, message_id)
         };
         for mention in linked {
             if !input.mentions.contains(&mention) {
@@ -322,7 +329,12 @@ impl SessionState {
         Ok(Submission::Turn(Box::new(input)))
     }
 
-    fn input(&self, message: String, images: Vec<ImageSource>) -> AgentInput {
+    fn input(
+        &self,
+        message: String,
+        images: Vec<ImageSource>,
+        message_id: Option<CaudraId>,
+    ) -> AgentInput {
         let mentions = if self.remote {
             mentions::scan_remote(&message)
                 .into_iter()
@@ -336,7 +348,7 @@ impl SessionState {
         };
         AgentInput {
             message,
-            message_id: Some(CaudraId::generate()),
+            message_id: Some(message_id.unwrap_or_else(CaudraId::generate)),
             mode: self.current_mode.clone(),
             plan: self.plan.clone(),
             images,

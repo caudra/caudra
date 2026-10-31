@@ -22,6 +22,8 @@ pub(crate) const META_DELIVERY: &str = "delivery";
 pub(crate) const META_STEERING: &str = "steering";
 pub(crate) const META_STEERED_INTO: &str = "steeredInto";
 pub(crate) const DELIVERY_STEER: &str = "steer";
+pub(crate) const META_MESSAGE_ID: &str = "messageId";
+const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
 /// The longest `_meta.promptId` a client may give a prompt, which every
 /// update of its turn carries.
 pub(crate) const MAX_PROMPT_ID_BYTES: usize = 128;
@@ -59,10 +61,12 @@ impl PromptIdentity {
 }
 
 /// What a `session/prompt` asks for in its `_meta`: the id the client gave it,
-/// and whether it steers a running turn.
+/// whether it steers a running turn, and the id its message is stored under.
 pub(crate) struct PromptDirective {
     pub(crate) identity: PromptIdentity,
     pub(crate) steer: bool,
+    /// `None` leaves the session to pick one.
+    pub(crate) message: Option<CaudraId>,
 }
 
 impl PromptDirective {
@@ -80,14 +84,23 @@ impl PromptDirective {
             )));
         }
         let id = given.map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
-        let steer = meta
-            .and_then(|meta| meta.get(META_NAMESPACE))
+        let caudra = meta.and_then(|meta| meta.get(META_NAMESPACE));
+        let steer = caudra
             .and_then(|caudra| caudra.get(META_DELIVERY))
             .and_then(Value::as_str)
             == Some(DELIVERY_STEER);
+        let message = caudra
+            .and_then(|caudra| caudra.get(META_MESSAGE_ID))
+            .map(|id| {
+                id.as_str()
+                    .and_then(|id| id.parse::<CaudraId>().ok())
+                    .ok_or_else(|| invalid_target(&format!("{MESSAGE_ID_INVALID}: {id}")))
+            })
+            .transpose()?;
         Ok(Self {
             identity: PromptIdentity::new(id),
             steer,
+            message,
         })
     }
 }
@@ -328,6 +341,7 @@ mod tests {
     use super::*;
 
     const CLIENT_PROMPT_ID: &str = "client-prompt-1";
+    const MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
 
     #[test_case(json!({META_PROMPT_ID: CLIENT_PROMPT_ID, META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}}), Some(CLIENT_PROMPT_ID), true ; "client_id_and_steer")]
     #[test_case(json!({META_NAMESPACE: {META_DELIVERY: "queue"}}), None, false ; "other_delivery")]
@@ -341,6 +355,32 @@ mod tests {
         match id {
             Some(id) => assert_eq!(directive.identity.id, id),
             None => assert!(directive.identity.id.parse::<CaudraId>().is_ok()),
+        }
+    }
+
+    #[test_case(json!({}), Ok(None) ; "none_given")]
+    #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: MESSAGE_ID}}), Ok(Some(MESSAGE_ID)) ; "an_id_given")]
+    #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: "not base58!"}}), Err(()) ; "a_malformed_id")]
+    #[test_case(json!({META_NAMESPACE: {META_MESSAGE_ID: 7}}), Err(()) ; "a_number")]
+    fn a_prompt_reads_the_id_its_message_is_stored_under(
+        meta: Value,
+        expected: Result<Option<&str>, ()>,
+    ) {
+        let Value::Object(meta) = meta else {
+            panic!("meta is an object");
+        };
+
+        let message = PromptDirective::of(Some(&meta)).map(|directive| directive.message);
+
+        match (message, expected) {
+            (Ok(message), Ok(expected)) => {
+                assert_eq!(message, expected.map(|id| id.parse().unwrap()));
+            }
+            (Err(error), Err(())) => {
+                assert_eq!(error.code, ErrorCode::InvalidParams);
+                assert!(error.message.contains(MESSAGE_ID_INVALID));
+            }
+            (message, expected) => panic!("read {message:?}, expected {expected:?}"),
         }
     }
 

@@ -29,7 +29,7 @@ use caudra_agent::follow::Epoch;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session_fork::history_output_ids;
+use caudra_agent::session_fork::{before_prompt, history_output_ids};
 use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
@@ -2089,41 +2089,12 @@ pub(super) fn resolve_revert_target(
 
     match &selected.kind {
         HistoryItemKind::User { .. } => {
-            let group: Vec<_> = items
-                .iter()
-                .filter(|item| item.group_id == selected.group_id)
-                .collect();
-            let first = group
-                .first()
+            let before = before_prompt(items, selected.group_id)
                 .ok_or_else(|| format!("History group {} is empty", selected.group_id))?;
-            let display_text = group.iter().find_map(|item| match &item.kind {
-                HistoryItemKind::User {
-                    display_text: Some(text),
-                    ..
-                } if !text.is_empty() => Some(text.clone()),
-                _ => None,
-            });
-            let text = display_text.unwrap_or_else(|| {
-                group
-                    .iter()
-                    .filter_map(|item| match &item.kind {
-                        HistoryItemKind::User { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect()
-            });
-            let images = group
-                .iter()
-                .filter_map(|item| match &item.kind {
-                    HistoryItemKind::User { images, .. } => Some(images.iter().cloned()),
-                    _ => None,
-                })
-                .flatten()
-                .collect();
             Ok(RevertTarget {
-                head: first.parent_id,
-                boundary: Some(first.id),
-                draft: Some((text, images)),
+                head: before.head,
+                boundary: Some(before.first),
+                draft: Some((before.text, before.images)),
             })
         }
         HistoryItemKind::ToolCall { call_id, .. } => {
