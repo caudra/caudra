@@ -517,6 +517,44 @@ fn a_resume_reports_each_journaled_delivery_it_feeds_back() {
     assert_eq!(names(&resumed.dispatched), ["c"]);
 }
 
+/// `UNAWAITED` returns once `awaited` settles, while its other call is still running.
+#[test_case(true; "once_the_unawaited_call_settles")]
+#[test_case(false; "when_cancelled_first")]
+fn a_draining_run_records_the_scripts_ending_after_its_calls(settle_unawaited: bool) {
+    let image = image(Limits::default());
+    let journal = Journal::new(start_record(&image, UNAWAITED));
+    let sink = Memory::new(&journal);
+    let mut durable = DurableRun::new(
+        &image,
+        journal,
+        Recorder::default().host(),
+        sink.clone(),
+        |_: &HostCall| true,
+    )
+    .expect("new")
+    .draining();
+    let step = durable.start(UNAWAITED, at(0)).expect("start");
+    let [unawaited, awaited] = &step.dispatch[..] else {
+        panic!("expected two calls, got {:?}", step.dispatch);
+    };
+    let returned = durable
+        .settle(awaited.id, Ok(&answer(awaited)), at(1))
+        .expect("settle");
+    let State::Fulfilled(result) = returned.state else {
+        panic!("expected a result, got {:?}", returned.state);
+    };
+    assert_eq!(sink.ending(), None);
+    match settle_unawaited {
+        true => {
+            durable
+                .settle(unawaited.id, Ok(&answer(unawaited)), at(2))
+                .expect("settle");
+        }
+        false => durable.cancel().expect("cancel"),
+    }
+    assert_eq!(sink.ending(), Some(Ending::Fulfilled(result)));
+}
+
 #[test_case(&[], Some(Ending::Terminated(Termination::Cancelled)); "a_waiting_run_is_recorded_as_cancelled")]
 #[test_case(&[0, 1, 2], None; "a_finished_run_keeps_its_ending")]
 fn cancelling_a_run_records_its_end_once(order: &[u32], expected: Option<Ending>) {

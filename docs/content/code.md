@@ -18,7 +18,7 @@ A snippet is the body of an async function. `return` gives the result, and the m
 
 A snippet that calls nothing outside the runtime has nothing to ask about, so it runs without a prompt. Each call it makes to a module is [reviewed on its own](#permissions). A failed call throws an `Error` and a refused one a `PermissionError`, and the snippet can catch either and carry on. Calls that ran before a failure keep their effects.
 
-A call starts when the snippet makes it, whether or not the snippet awaits it. Run independent calls together with `Promise.all`:
+A call starts when the snippet makes it, whether or not the snippet awaits it. A run that returns before its calls finish waits for them before it ends. If `timeoutSec` passes first, the run keeps what it returned and stops the calls still running. Run independent calls together with `Promise.all`:
 
 ```ts
 const [here, everywhere] = await Promise.all([
@@ -66,7 +66,7 @@ Four calls take arguments that are easy to get wrong, so their reference comes f
 
 A run stops after `timeoutSec` seconds, 120 by default and at most 3600, counted on the wall clock across computation and calls. The model raises it for a snippet whose calls take long, such as a `pstack.watch_pr` call that polls a pull request. A run that times out keeps the rows of the calls it made. What it printed is lost, the [store](#variables-between-runs) keeps the values from before the run, and the model reads that it ran past `timeoutSec`.
 
-Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once.
+Inside the runtime, a run may compute for about a billion operations and use 256 MiB of memory. Waiting for a call uses neither. The arguments of calls that have not returned yet may take 64 MiB in all. A run that reaches a limit, or recurses too deeply, stops with a message that names the limit, so a runaway loop ends without waiting for `timeoutSec`. `Esc` stops a run at once, even one that computes before its first call.
 
 ## Variables between runs
 

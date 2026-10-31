@@ -319,7 +319,9 @@ struct Prepared {
 }
 
 impl Prepared {
-    /// Runs to the end, `None` when it was cancelled.
+    /// Runs until the script settles and every call it made, awaited or not, has settled too.
+    /// `None` when it was cancelled before the script settled. The guest is stopped on a cancel
+    /// from its start on, replay included.
     async fn drive(self) -> Option<ScriptOutput> {
         let Self {
             image,
@@ -343,32 +345,33 @@ impl Prepared {
         let replay_safe = move |call: &HostCall| {
             script_call(&*safety, call).is_ok_and(|call| safety.replay_safe(&call))
         };
-        let opened = smol::unblock(move || {
-            DurableRun::open(
-                image,
-                &javascript,
-                journal,
-                sync,
-                sink,
-                replay_safe,
-                now_unix_micros(),
-            )
-        })
-        .await;
-        let (mut durable, mut step) = match opened {
-            Ok(opened) => opened,
+        let created =
+            smol::unblock(move || DurableRun::new(image, journal, sync, sink, replay_safe)).await;
+        let durable = match created {
+            Ok(durable) => durable.draining(),
+            Err(error) => return Some(failed(&error, &shared, started)),
+        };
+        let (mut durable, opened) = durable
+            .off_thread(cancel.cancelled(), move |durable| {
+                durable.start(&javascript, now_unix_micros())
+            })
+            .await;
+        let mut step = match opened {
+            Ok(step) => step,
             Err(error) => return Some(failed(&error, &shared, started)),
         };
         let mut calls = Calls::new(host);
         let state = loop {
             calls.dispatch(step.dispatch);
-            if cancel.is_cancelled() {
-                break State::Terminated(Termination::Cancelled);
-            }
-            if step.state != State::Pending {
+            let waiting = calls.waiting();
+            if matches!(step.state, State::Terminated(_))
+                || (step.state != State::Pending && waiting == 0)
+            {
                 break step.state.clone();
             }
-            let waiting = calls.waiting();
+            if cancel.is_cancelled() {
+                break stopped(&step.state);
+            }
             if waiting == 0 {
                 break State::Pending;
             }
@@ -377,7 +380,7 @@ impl Prepared {
                 if waiting == 1 { "" } else { "s" }
             ));
             let Ok((call, reply)) = cancel.race(calls.next()).await else {
-                break State::Terminated(Termination::Cancelled);
+                break stopped(&step.state);
             };
             status.set(RUNNING);
             let (back, settled) = durable
@@ -392,10 +395,11 @@ impl Prepared {
             durable = back;
             step = match settled {
                 Ok(step) => step,
+                Err(_) if step.state != State::Pending => break step.state.clone(),
                 Err(error) => return Some(failed(&error, &shared, started)),
             };
         };
-        if step.state == State::Pending {
+        if step.state == State::Pending || calls.waiting() > 0 {
             let cancelled = smol::unblock(move || durable.cancel()).await;
             if let Err(error) = cancelled {
                 tracing::warn!(%error, "could not record the end of a stopped code run");
@@ -482,6 +486,15 @@ impl Calls {
         self.running.remove(&id);
         self.start_queued();
         (id, reply)
+    }
+}
+
+/// What a run stopped by the user or its deadline comes to: what the script returned or threw
+/// when it had already settled, its calls left unfinished, and cancelled otherwise.
+fn stopped(state: &State) -> State {
+    match state {
+        State::Pending => State::Terminated(Termination::Cancelled),
+        settled => settled.clone(),
     }
 }
 

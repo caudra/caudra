@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use async_io::Timer;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
+use caudra_storage::script_runs::ScriptRunStatus;
 use caudra_storage::sessions::SessionDatabase;
 use futures_lite::future;
 use serde_json::{Value, json};
@@ -53,6 +55,10 @@ const CRASHED_CALL: &str = "crashed";
 const WRITE_IN_FLIGHT: &str = "const a = await stub.echo(1);\ntry { return [a, await stub.write()]; } catch (error) { return [a, (error as Error).message]; }";
 const OTHER_SNIPPET: &str = "return 2;";
 const SOURCE_CHANGED: &str = "the script changed since this run started";
+const UNAWAITED_CALL: &str = "unawaited";
+const BUSY_CALL: &str = "busy";
+const BUSY_LOOP: &str = "while (true) {}";
+const NOT_STOPPED: &str = "the cancelled run did not stop";
 const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
 declare function store(key: string, value: unknown): void;
 declare function load<T = any>(key: string): T | undefined;
@@ -75,6 +81,7 @@ struct FakeHost {
     hanging: bool,
     dispatched: Mutex<Vec<String>>,
     statuses: Mutex<Vec<String>>,
+    status: flume::Sender<String>,
     started: flume::Sender<String>,
     gate: flume::Receiver<()>,
     handoff: (flume::Sender<()>, flume::Receiver<()>),
@@ -82,20 +89,24 @@ struct FakeHost {
     most: Arc<AtomicUsize>,
 }
 
-/// What a test sees of a [`FakeHost`]'s calls: which started, and the gate that holds `gate()`.
+/// What a test sees of a [`FakeHost`]: the run's status as it changes, which calls started, and
+/// the gate that holds `gate()`.
 struct Controls {
+    status: flume::Receiver<String>,
     started: flume::Receiver<String>,
     gate: flume::Sender<()>,
 }
 
 impl FakeHost {
     fn new(hanging: bool) -> (Arc<Self>, Controls) {
+        let (status, status_rx) = flume::unbounded();
         let (started, started_rx) = flume::unbounded();
         let (gate_tx, gate) = flume::unbounded();
         let host = Arc::new(Self {
             hanging,
             dispatched: Mutex::default(),
             statuses: Mutex::default(),
+            status,
             started,
             gate,
             handoff: flume::unbounded(),
@@ -103,6 +114,7 @@ impl FakeHost {
             most: Arc::default(),
         });
         let controls = Controls {
+            status: status_rx,
             started: started_rx,
             gate: gate_tx,
         };
@@ -188,6 +200,7 @@ impl ScriptHost for FakeHost {
     }
 
     fn status(&self, status: &str) {
+        let _ = self.status.send(status.to_owned());
         self.statuses
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -333,6 +346,44 @@ fn calls_start_when_made_even_unawaited() {
     .unwrap();
     assert_eq!(output.result, json!(0));
     assert_eq!(host.dispatched(), ["stub.echo", "stub.echo"]);
+}
+
+/// More unawaited calls than run at once, `gate()` first: the snippet returns before any of them
+/// settles, and its run stays open until every one has run and settled in the journal.
+#[test]
+fn unawaited_calls_all_run_and_settle_before_the_run_ends() {
+    let stored = Stored::new();
+    let (host, controls) = FakeHost::new(false);
+    let code =
+        format!("stub.gate();\nfor (let i = 0; i < {GATED_CALLS}; i++) stub.echo(i);\nreturn 0;");
+    let options = Options {
+        record: Some(stored.record(UNAWAITED_CALL, &[UNAWAITED_CALL])),
+        ..Options::default()
+    };
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let (outcome, run_id) = smol::block_on(future::zip(
+        start(&runner, &code, &host, &slot, options),
+        async {
+            while controls.started.recv_async().await.unwrap() != GATE {}
+            let run_id = stored.running();
+            controls.gate.send(()).unwrap();
+            run_id
+        },
+    ));
+    assert_eq!(outcome.output.unwrap().result, json!(0));
+    assert_eq!(host.dispatched().len(), GATED_CALLS + 1);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    let calls = database.load_script_calls(&run_id).unwrap();
+    assert_eq!(calls.len(), GATED_CALLS + 1);
+    assert!(
+        calls.iter().all(|call| call.settlement.is_some()),
+        "{calls:?}"
+    );
+    assert_eq!(
+        database.load_script_run(&run_id).unwrap().unwrap().status,
+        ScriptRunStatus::Fulfilled
+    );
 }
 
 /// `second` settles before `first`, which waits for it.
@@ -510,6 +561,37 @@ fn a_cancelled_run_stops_uncatchably_and_records_its_end() {
             trigger.cancel();
         },
     ));
+    assert!(outcome.output.is_none(), "{:?}", outcome.output);
+    let database = SessionDatabase::open(&stored.state_dir).unwrap();
+    assert!(
+        database
+            .running_script_runs(stored.session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A loop before the first call is stopped too, long before the run's compute budget would.
+#[test]
+fn a_run_cancelled_before_its_first_call_stops_at_once() {
+    let stored = Stored::new();
+    let (host, controls) = FakeHost::new(false);
+    let (trigger, cancel) = CancelToken::new();
+    let options = Options {
+        record: Some(stored.record(BUSY_CALL, &[BUSY_CALL])),
+        cancel,
+        ..Options::default()
+    };
+    let slot = ReplSlot::shared(false);
+    let runner = JsRunner::default();
+    let run = future::zip(start(&runner, BUSY_LOOP, &host, &slot, options), async {
+        while controls.status.recv_async().await.unwrap() != RUNNING {}
+        trigger.cancel();
+    });
+    let (outcome, ()) = smol::block_on(future::or(run, async {
+        Timer::after(DEADLINE).await;
+        panic!("{NOT_STOPPED}")
+    }));
     assert!(outcome.output.is_none(), "{:?}", outcome.output);
     let database = SessionDatabase::open(&stored.state_dir).unwrap();
     assert!(

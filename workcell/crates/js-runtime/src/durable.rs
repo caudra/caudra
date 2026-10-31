@@ -102,18 +102,19 @@ type ReplaySafety = Box<dyn Fn(&HostCall) -> bool + Send>;
 /// the persisted journal resumes it.
 pub struct DurableRun<S: JournalSink> {
     run: Run,
+    image_fingerprint: String,
     journal: Journal,
     sink: S,
     replay_safe: ReplaySafety,
+    drain: bool,
+    /// The script's own ending, held back while calls it made are still unsettled.
+    held: Option<Ending>,
     finished: bool,
     ended: bool,
 }
 
 impl<S: JournalSink> DurableRun<S> {
-    /// Starts `source` on `image`, or resumes it when `journal` already holds calls. A resume
-    /// re-executes the script and checks each call against the journal. A call journaled without
-    /// a result is dispatched again when it was declared replay-safe, and otherwise rejected with
-    /// [`INTERRUPTED`]. `replay_safe` declares that for every new call.
+    /// [`DurableRun::new`] then [`DurableRun::start`], for a caller that need not stop the start.
     pub fn open(
         image: &Image,
         source: &str,
@@ -123,25 +124,61 @@ impl<S: JournalSink> DurableRun<S> {
         replay_safe: impl Fn(&HostCall) -> bool + Send + 'static,
         now_unix_micros: u64,
     ) -> Result<(Self, Step), DurableError> {
-        let run = match refusal(image, source, &journal, now_unix_micros) {
-            Some(refusal) => Err(refusal),
-            None => image
-                .instantiate(journal.start().options(), sync)
-                .map_err(DurableError::from),
+        let mut durable = Self::new(image, journal, sync, sink, replay_safe)?;
+        let step = durable.start(source, now_unix_micros)?;
+        Ok((durable, step))
+    }
+
+    /// A run of `journal` on a fresh instance of `image`, not yet started, so its
+    /// [`DurableRun::stop_handle`] can stop the start. `replay_safe` declares for every new call
+    /// whether a resume may dispatch it again.
+    pub fn new(
+        image: &Image,
+        journal: Journal,
+        sync: impl SyncHost + 'static,
+        sink: S,
+        replay_safe: impl Fn(&HostCall) -> bool + Send + 'static,
+    ) -> Result<Self, DurableError> {
+        let run = match image.instantiate(journal.start().options(), sync) {
+            Ok(run) => run,
+            Err(error) => return Err(fail(sink, error.into())),
         };
-        let mut durable = Self {
-            run: match run {
-                Ok(run) => run,
-                Err(error) => return Err(fail(sink, error)),
-            },
+        Ok(Self {
+            run,
+            image_fingerprint: image.fingerprint().digest(),
             journal,
             sink,
             replay_safe: Box::new(replay_safe),
+            drain: false,
+            held: None,
             finished: false,
             ended: false,
+        })
+    }
+
+    /// Records the script's ending only once every call it made has settled, so a call it never
+    /// awaited still runs and is journaled, and a crash before then resumes the run.
+    #[must_use]
+    pub fn draining(mut self) -> Self {
+        self.drain = true;
+        self
+    }
+
+    /// Starts `source`, or resumes it when the journal already holds calls. A resume re-executes
+    /// the script and checks each call against the journal. A call journaled without a result is
+    /// dispatched again when it was declared replay-safe, and otherwise rejected with
+    /// [`INTERRUPTED`].
+    pub fn start(&mut self, source: &str, now_unix_micros: u64) -> Result<Step, DurableError> {
+        let step = match refusal(
+            &self.image_fingerprint,
+            source,
+            &self.journal,
+            now_unix_micros,
+        ) {
+            Some(refusal) => Err(refusal),
+            None => self.replay(source, now_unix_micros),
         };
-        let step = durable.replay(source, now_unix_micros);
-        durable.guard(step).map(|step| (durable, step))
+        self.guard(step)
     }
 
     /// Settles host call `call` with its JSON result (`Ok`) or an error message (`Err`) at
@@ -179,14 +216,19 @@ impl<S: JournalSink> DurableRun<S> {
     }
 
     /// Ends a run its caller stopped, such as one the user cancelled while it waited on host
-    /// calls, so it is recorded as cancelled rather than left for a resume. A run that already
-    /// ended keeps its ending.
+    /// calls, so it is recorded rather than left for a resume: with the script's own ending when
+    /// the script had settled, and as cancelled otherwise. A run that already ended keeps its
+    /// ending.
     pub fn cancel(mut self) -> Result<(), DurableError> {
         if self.finished {
             return Ok(());
         }
+        let ending = self
+            .held
+            .take()
+            .unwrap_or(Ending::Terminated(Termination::Cancelled));
         self.sink
-            .finish(&Ending::Terminated(Termination::Cancelled))
+            .finish(&ending)
             .map_err(|error| DurableError::Sink(Box::new(error)))
     }
 
@@ -224,6 +266,9 @@ impl<S: JournalSink> DurableRun<S> {
         let mut admitted = self.admit(progress.calls, !deliveries.is_empty())?;
         let mut state = progress.state;
         for (index, (call, settlement)) in deliveries.iter().enumerate() {
+            if matches!(state, State::Terminated(_)) {
+                break;
+            }
             self.sink.replaying(index, deliveries.len());
             self.advance_clock_to(settlement.at_unix_micros);
             let outcome = outcome(settlement);
@@ -242,7 +287,9 @@ impl<S: JournalSink> DurableRun<S> {
         }
         let made = admitted.new.len() + admitted.in_flight.len() + deliveries.len();
         let next = CallId(u32::try_from(made).map_err(|_| JournalError::Full)?);
-        if let Some(entry) = self.journal.get(next) {
+        if !matches!(state, State::Terminated(_))
+            && let Some(entry) = self.journal.get(next)
+        {
             return Err(JournalDivergence::Missing {
                 call: next,
                 name: entry.name.clone(),
@@ -257,7 +304,7 @@ impl<S: JournalSink> DurableRun<S> {
                 .is_some_and(|entry| entry.replay_safe)
             {
                 dispatch.push(call);
-            } else {
+            } else if !matches!(state, State::Terminated(_)) {
                 let step = self.settle_live(call.id, Err(INTERRUPTED), now_unix_micros)?;
                 dispatch.extend(step.dispatch);
                 state = step.state;
@@ -368,20 +415,30 @@ impl<S: JournalSink> DurableRun<S> {
         if self.finished {
             return Ok(());
         }
+        if self.drain && !self.ended && self.journal.len() > self.journal.settled() {
+            self.held = Some(ending);
+            return Ok(());
+        }
         self.finished = true;
+        self.held = None;
         self.sink
             .finish(&ending)
             .map_err(|error| DurableError::Sink(Box::new(error)))
     }
 
-    /// Ends the run on an error. Recording the failure is best effort: the error that ended the
-    /// run is what the caller needs, even when the sink is what failed.
+    /// Ends the run on an error, with the script's own ending when it had already settled.
+    /// Recording it is best effort: the error that ended the run is what the caller needs, even
+    /// when the sink is what failed.
     fn guard<T>(&mut self, result: Result<T, DurableError>) -> Result<T, DurableError> {
         result.inspect_err(|error| {
             self.ended = true;
             if !self.finished {
                 self.finished = true;
-                let _ = self.sink.finish(&Ending::Failed(error.to_string()));
+                let ending = self
+                    .held
+                    .take()
+                    .unwrap_or_else(|| Ending::Failed(error.to_string()));
+                let _ = self.sink.finish(&ending);
             }
         })
     }
@@ -393,17 +450,16 @@ impl<S: JournalSink> DurableRun<S> {
 }
 
 fn refusal(
-    image: &Image,
+    fingerprint: &str,
     source: &str,
     journal: &Journal,
     now_unix_micros: u64,
 ) -> Option<DurableError> {
     let start = journal.start();
-    let current = image.fingerprint().digest();
-    if start.fingerprint != current {
+    if start.fingerprint != fingerprint {
         return Some(DurableError::FingerprintChanged {
             recorded: start.fingerprint.clone(),
-            current,
+            current: fingerprint.to_owned(),
         });
     }
     let current = source_digest(source);
