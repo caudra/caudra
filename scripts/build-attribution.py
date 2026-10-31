@@ -223,7 +223,12 @@ def license_files(root, owned=False):
     ]
 
 
-def choose_license(expression, text):
+def choose_license(expression, text, reviewed=frozenset()):
+    """The preferred licence option in `expression` that `text` evidences.
+
+    `reviewed` names licences a reviewer matched to this exact text, so they
+    need neither an EVIDENCE entry nor its phrases.
+    """
     if not expression:
         raise AttributionError("Missing SPDX license expression")
     expression = expression.replace("/", " OR ").replace("MPL-2.0+", "MPL-2.0")
@@ -248,7 +253,7 @@ def choose_license(expression, text):
                 raise AttributionError(f"Missing SPDX exception: {expression}")
             token += " WITH " + tokens[position + 1]
             position += 2
-        if token not in EVIDENCE:
+        if token not in EVIDENCE and token not in reviewed:
             raise AttributionError(f"Unreviewed SPDX license: {token}")
         return [{token}]
 
@@ -276,7 +281,8 @@ def choose_license(expression, text):
         option
         for option in options
         if all(
-            all(phrase in normalized for phrase in EVIDENCE[item]) for item in option
+            item in reviewed or all(phrase in normalized for phrase in EVIDENCE[item])
+            for item in option
         )
     ]
     if not supported:
@@ -479,7 +485,9 @@ def load_web_graph(repository, policy):
 
     That is the closure of package.json dependencies, which the bundle
     imports, plus the reviewed build tools that put their own code or CSS into
-    it. Peer dependencies are the importer's to declare, so they are skipped.
+    it. Peer dependencies are the importer's to declare, so they are skipped,
+    as are reviewed node_only optional dependencies, which only a Node caller
+    loads and the bundle never contains.
     """
     review = policy.get("web_ui")
     if review is None:
@@ -496,6 +504,8 @@ def load_web_graph(repository, policy):
     packages = {}
     while pending:
         name, dependent, optional = pending.pop()
+        if optional and name in review.get("node_only", {}):
+            continue
         directory = resolve_npm(name, dependent, web_root)
         if directory is None:
             if optional:
@@ -522,6 +532,19 @@ def load_web_graph(repository, policy):
             packages.values(), key=lambda p: (p["name"], p["version"], str(p["root"]))
         ),
     }
+
+
+def reviewed_web_license(package, found, policy):
+    key = package["name"] + "@" + package["version"]
+    review = policy["web_ui"].get("license_reviews", {}).get(key)
+    if review is None:
+        return frozenset()
+    texts = {relative: path for path, relative in found}
+    if review["path"] not in texts:
+        raise AttributionError(f"Reviewed license text missing: {review['path']}")
+    if digest(regular_file(texts[review["path"]])) != review["sha256"]:
+        raise AttributionError(f"Reviewed license text changed: {review['path']}")
+    return frozenset({review["license"]})
 
 
 def include_web_ui(output, repository, web, manifest, policy):
@@ -564,6 +587,8 @@ def include_web_ui(output, repository, web, manifest, policy):
                 notice_bytes(path).decode("utf-8", errors="replace")
                 for path, _ in found
             )
+            expression = supplement.get("expression", package["license"])
+            reviewed = reviewed_web_license(package, found, policy)
             record = {
                 "id": key,
                 "name": package["name"],
@@ -571,8 +596,8 @@ def include_web_ui(output, repository, web, manifest, policy):
                 "source": source,
                 "declared_license": package["license"],
                 "checksum": None,
-                "reviewed_expression": package["license"],
-                "selected_license": choose_license(package["license"], text),
+                "reviewed_expression": expression,
+                "selected_license": choose_license(expression, text, reviewed),
                 "native_selected_licenses": {},
                 "notices": [],
             }
