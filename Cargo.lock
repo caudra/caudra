@@ -965,6 +965,7 @@ dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
  "caudra-automation",
+ "caudra-browser",
  "caudra-config",
  "caudra-decision",
  "caudra-diff",
@@ -1038,6 +1039,29 @@ dependencies = [
  "thiserror 2.0.21",
  "url",
  "workspace-hack",
+]
+
+[[package]]
+name = "caudra-browser"
+version = "0.2.0-preview.17"
+dependencies = [
+ "base64 0.23.1",
+ "caudra-config",
+ "futures-util",
+ "isahc",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "test-case",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tracing",
+ "url",
+ "workspace-hack",
+ "zip",
 ]
 
 [[package]]
@@ -1484,6 +1508,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "caudra-agent",
+ "caudra-browser",
  "caudra-diff",
  "caudra-files",
  "caudra-storage",

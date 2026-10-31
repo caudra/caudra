@@ -108,6 +108,7 @@ pub(crate) fn router(state: AppState) -> Router {
     let command_line = Router::new()
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
+        .merge(crate::browser::command_line_routes())
         .route_layer(middleware::from_fn(require_cli));
     let following = Router::new()
         .route(FOLLOW_PATH, post(follow::upgrade))
@@ -123,6 +124,7 @@ pub(crate) fn router(state: AppState) -> Router {
             post(crate::media::frame_ticket),
         )
         .merge(crate::workbench::routes())
+        .merge(crate::browser::routes())
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
         .route(SEARCH_PATH, get(sessions::search))
@@ -158,9 +160,10 @@ pub(crate) fn router(state: AppState) -> Router {
             Arc::clone(&state),
             require_credential,
         ));
-    pages(Router::new())
+    let same_origin = pages(Router::new())
         .route(crate::media::FRAME_PATH, get(crate::media::frame))
         .merge(crate::workbench::socket_routes())
+        .merge(crate::browser::socket_routes())
         .route(
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
@@ -173,7 +176,10 @@ pub(crate) fn router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             require_same_origin,
-        ))
+        ));
+    Router::new()
+        .merge(crate::browser::frame_routes().with_state(Arc::clone(&state)))
+        .merge(same_origin)
         .layer(middleware::from_fn_with_state(state, require_known_host))
         .layer(middleware::from_fn(harden_responses))
 }

@@ -36,6 +36,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::task::{self, JoinError};
 
+use crate::browser::Browsers;
 use crate::lifetime::Lifetime;
 use crate::plain_text::plain;
 #[cfg(all(test, unix))]
@@ -555,6 +556,7 @@ pub struct Projects {
     changing: Arc<Changing>,
     /// The server's terminals, each holding the worktree it started in.
     terminals: Arc<Terminals>,
+    browsers: Arc<Browsers>,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -632,6 +634,7 @@ impl Projects {
     pub fn new(storage: StateDir, backend: Backend, host: Arc<dyn HostSessions>) -> Self {
         let changing = Arc::<Changing>::default();
         Self {
+            browsers: Arc::new(Browsers::new(&storage)),
             storage,
             backend: backend.running_apart(changing.processes.clone()),
             removals: Arc::default(),
@@ -654,6 +657,23 @@ impl Projects {
 
     pub(crate) fn terminals(&self) -> Arc<Terminals> {
         Arc::clone(&self.terminals)
+    }
+
+    /// Runs `executable` as each project's browser in place of the one discovery finds, and
+    /// keeps the browser the user downloads under `cache`.
+    pub fn browsing(mut self, executable: Option<PathBuf>, cache: PathBuf) -> Self {
+        self.browsers = Arc::new(Browsers::new(&self.storage).configured(executable, cache));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_browsers(mut self, browsers: Browsers) -> Self {
+        self.browsers = Arc::new(browsers);
+        self
+    }
+
+    pub(crate) fn browsers(&self) -> Arc<Browsers> {
+        Arc::clone(&self.browsers)
     }
 
     #[cfg(test)]
@@ -998,7 +1018,7 @@ impl Projects {
             .ok_or_else(unknown)
     }
 
-    fn project(&self, id: &str) -> Result<Project, ProjectError> {
+    pub(crate) fn project(&self, id: &str) -> Result<Project, ProjectError> {
         self.list()?
             .into_iter()
             .find(|project| project.id == id)
@@ -1156,6 +1176,11 @@ impl Projects {
             })
         }
     }
+}
+
+/// The id of the project `path` belongs to, `None` when it is gone.
+pub(crate) fn project_id(path: &Path) -> Option<String> {
+    locate(path).map(|(root, _)| path_id(&root))
 }
 
 /// The project root `path` belongs to and its repository: the bare

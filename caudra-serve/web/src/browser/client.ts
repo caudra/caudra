@@ -1,0 +1,101 @@
+import type { Send } from "@/lib/api"
+import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
+import {
+  FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, devtoolsTicketReplySchema, frameHeaderSchema,
+  installProgressSchema, portSchema, serverMessageSchema, statusSchema, ticketReplySchema,
+  type ClientMessage, type Flavor, type FrameHeader, type ServerMessage, type ViewerKind,
+} from "./schema"
+
+export const VIEWER_PROTOCOL = "caudra.browser"
+const HEADER_LENGTH_BYTES = 4
+const INVALID_FRAME = 1007
+const PROTOCOL_ERROR = 1002
+const BAD_MESSAGE = "The server sent an invalid browser message"
+const NEWER_SERVER = "The server speaks a newer browser protocol; reload the page"
+
+export type Frame = { header: FrameHeader; jpeg: Uint8Array }
+
+export type ViewerEvents = {
+  message: (message: ServerMessage) => void
+  frame: (frame: Frame) => void
+  closed: (code: number, reason: string) => void
+}
+
+export type Viewer = {
+  send: (message: ClientMessage) => void
+  close: () => void
+}
+
+/** A binary viewer frame: a big-endian header length, the JSON header, then the JPEG. */
+export function decodeFrame(bytes: Uint8Array): Frame | null {
+  if (bytes.length < HEADER_LENGTH_BYTES) return null
+  const length = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0)
+  const end = HEADER_LENGTH_BYTES + length
+  if (end > bytes.length) return null
+  try {
+    const header = frameHeaderSchema.parse(JSON.parse(new TextDecoder().decode(bytes.subarray(HEADER_LENGTH_BYTES, end))))
+    return { header, jpeg: bytes.subarray(end) }
+  } catch {
+    return null
+  }
+}
+
+export function parseMessage(text: string): ServerMessage | null {
+  try {
+    return serverMessageSchema.parse(JSON.parse(text))
+  } catch {
+    return null
+  }
+}
+
+function socketScheme(location: Pick<Location, "protocol">) {
+  return location.protocol === "https:" ? "wss" : "ws"
+}
+
+/** The built-in browser of one project, as the signed-in browser sees it. */
+export function browserClient(project: string, send: Send, location: Pick<Location, "protocol" | "host"> = globalThis.location) {
+  const prefix = `/api/browser/${encodeURIComponent(project)}/`
+  const post = (path: string, body: unknown) => send(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  })
+
+  return {
+    status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
+    ports: async () => portSchema.array().parse(await (await send("/api/browser/ports")).json()),
+    /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
+    install: async (flavor: Flavor) =>
+      installProgressSchema.parse(await (await post("/api/browser/install", { flavor, consent: true })).json()),
+    /** The DevTools frontend for `tab`, to load in an iframe sandboxed without `allow-same-origin`. */
+    async devtools(tab: string) {
+      const reply = devtoolsTicketReplySchema.parse(await (await post(`${prefix}devtools-ticket`, { tab })).json())
+      return `${reply.frontend}?${socketScheme(location)}=${location.host}${reply.socket}`
+    },
+    async connect(kind: ViewerKind, events: ViewerEvents): Promise<Viewer> {
+      const { ticket } = ticketReplySchema.parse(await (await post(`${prefix}ticket`, { kind })).json())
+      const url = `${socketScheme(location)}://${location.host}${prefix}viewer/${kind}`
+      const socket = new WebSocket(url, [VIEWER_PROTOCOL, TICKET_PROTOCOL_PREFIX + ticket])
+      socket.binaryType = "arraybuffer"
+      socket.addEventListener("message", event => {
+        if (event.data instanceof ArrayBuffer) {
+          const frame = decodeFrame(new Uint8Array(event.data))
+          if (frame) events.frame(frame)
+          else socket.close(INVALID_FRAME, BAD_MESSAGE)
+          return
+        }
+        const message = parseMessage(String(event.data))
+        if (!message) return socket.close(INVALID_FRAME, BAD_MESSAGE)
+        if (message.type === "hello" && (message.protocol !== STREAM_PROTOCOL_VERSION || message.frameFormat !== FRAME_FORMAT_VERSION)) {
+          return socket.close(PROTOCOL_ERROR, NEWER_SERVER)
+        }
+        events.message(message)
+      })
+      socket.addEventListener("close", event => events.closed(event.code, event.reason))
+      return {
+        send: message => {
+          if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message))
+        },
+        close: () => socket.close(),
+      }
+    },
+  }
+}

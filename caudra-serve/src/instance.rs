@@ -357,7 +357,7 @@ impl Drop for Instance {
     }
 }
 
-fn record_path(state_dir: &StateDir) -> PathBuf {
+pub(crate) fn record_path(state_dir: &StateDir) -> PathBuf {
     serve_record_path(state_dir)
 }
 
@@ -471,7 +471,7 @@ fn confirm(
 }
 
 /// The record at `path`, read as [`read_serve_record`] does.
-fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError> {
+pub(crate) fn read_record(path: &Path) -> Result<Option<ServeRecord>, ServeError> {
     read_serve_record(path).map_err(|error| match error {
         ServeRecordError::Json { path, source } => ServeError::Record { path, source },
         ServeRecordError::NotYours { path, uid } => ServeError::RecordNotYours { path, uid },

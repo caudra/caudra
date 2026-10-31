@@ -39,6 +39,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &tool_module::HOST_DOC,
     &tool_module::WORKFLOW_DOC,
     &tool_module::AUTOMATION_DOC,
+    &tool_module::BROWSER_DOC,
 ];
 
 /// One agent's `code` state, so a subagent's variables never mix with its parent's. A module that

@@ -9,12 +9,14 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use axum::body::{self, Body, Bytes};
-use http::header::{AUTHORIZATION, HOST};
+use caudra_browser::agent::{AGENT_PATH, AgentCall, AgentReply};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
 use http::{Method, Request};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 #[cfg(unix)]
 use rustix::process::geteuid;
+use serde::de::DeserializeOwned;
 #[cfg(windows)]
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -27,6 +29,9 @@ use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::{ServeError, ServeRecord};
 
 const MAX_REPLY_BYTES: usize = 4096;
+/// A screenshot comes back whole, in base64.
+const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024 * 1024;
+const APPLICATION_JSON: &str = "application/json";
 
 pub(crate) struct Client {
     runtime: Runtime,
@@ -44,11 +49,14 @@ impl Client {
         record: &ServeRecord,
         timeout: Duration,
     ) -> Result<LoginCodeReply, ServeError> {
-        let reply = self.post(record, LOGIN_CODE_PATH, timeout)?;
-        serde_json::from_slice(&reply).map_err(|source| ServeError::Reply {
-            pid: record.pid,
-            source,
-        })
+        let reply = self.post(
+            record,
+            LOGIN_CODE_PATH,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
     }
 
     /// Asks the server to stop. It answers before it winds down, so wait for
@@ -58,30 +66,70 @@ impl Client {
         record: &ServeRecord,
         timeout: Duration,
     ) -> Result<(), ServeError> {
-        self.post(record, SHUTDOWN_PATH, timeout).map(drop)
+        self.post(
+            record,
+            SHUTDOWN_PATH,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
+    }
+
+    /// Runs one agent call on the server's browser of the call's project.
+    pub(crate) fn browser(
+        &self,
+        record: &ServeRecord,
+        call: &AgentCall,
+        timeout: Duration,
+    ) -> Result<AgentReply, ServeError> {
+        let body = serde_json::to_vec(call).map_err(failed(record))?;
+        let reply = self.post(
+            record,
+            AGENT_PATH,
+            Body::from(body),
+            MAX_AGENT_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
     }
 
     fn post(
         &self,
         record: &ServeRecord,
         path: &'static str,
+        body: Body,
+        max_reply: usize,
         timeout: Duration,
     ) -> Result<Bytes, ServeError> {
         self.runtime.block_on(async {
-            time::timeout(timeout, exchange(record, path))
+            time::timeout(timeout, exchange(record, path, body, max_reply))
                 .await
                 .unwrap_or_else(|elapsed| Err(unreachable(record, elapsed.into())))
         })
     }
 }
 
-async fn exchange(record: &ServeRecord, path: &'static str) -> Result<Bytes, ServeError> {
+fn parse<T: DeserializeOwned>(record: &ServeRecord, reply: &[u8]) -> Result<T, ServeError> {
+    serde_json::from_slice(reply).map_err(|source| ServeError::Reply {
+        pid: record.pid,
+        source,
+    })
+}
+
+async fn exchange(
+    record: &ServeRecord,
+    path: &'static str,
+    body: Body,
+    max_reply: usize,
+) -> Result<Bytes, ServeError> {
     let request = Request::builder()
         .method(Method::POST)
         .uri(path)
         .header(HOST, LOCALHOST)
         .header(AUTHORIZATION, record.secret.bearer())
-        .body(Body::empty())
+        .header(CONTENT_TYPE, APPLICATION_JSON)
+        .body(body)
         .map_err(failed(record))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(connect(record).await?))
         .await
@@ -95,7 +143,7 @@ async fn exchange(record: &ServeRecord, path: &'static str) -> Result<Bytes, Ser
             status,
         });
     }
-    body::to_bytes(Body::new(response.into_body()), MAX_REPLY_BYTES)
+    body::to_bytes(Body::new(response.into_body()), max_reply)
         .await
         .map_err(failed(record))
 }

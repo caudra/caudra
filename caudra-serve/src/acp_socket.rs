@@ -46,9 +46,9 @@ pub(crate) const ACP_PROTOCOL: &str = "caudra.acp";
 /// The page offers its ticket as a second subprotocol, so the ticket rides in
 /// no URL, history entry, or request line.
 pub(crate) const TICKET_PROTOCOL_PREFIX: &str = "caudra.ticket.";
-const WEBSOCKET: &str = "websocket";
+pub(crate) const WEBSOCKET: &str = "websocket";
 const WEBSOCKET_VERSION: &str = "13";
-const CONNECTION_UPGRADE: &str = "upgrade";
+pub(crate) const CONNECTION_UPGRADE: &str = "upgrade";
 const PROTOCOL_SEPARATOR: char = ',';
 const NOT_A_WEBSOCKET: &str = "This route takes only a WebSocket upgrade\n";
 const BAD_KEY: &str = "Send one Sec-WebSocket-Key: 16 random bytes in base64\n";
@@ -201,7 +201,7 @@ impl Sockets {
 }
 
 /// Why a request is not a WebSocket opening handshake this server takes.
-enum Refusal {
+pub(crate) enum Refusal {
     NotAWebSocket,
     BadKey,
     OtherVersion,
@@ -341,7 +341,7 @@ pub(crate) fn accept(
 
 /// The client's key, when the request is a WebSocket opening handshake of
 /// the version this server speaks, with one key of the size RFC 6455 sets.
-fn handshake_key(headers: &HeaderMap) -> Result<&str, Refusal> {
+pub(crate) fn handshake_key(headers: &HeaderMap) -> Result<&str, Refusal> {
     let has_token = |name, token: &str| {
         headers.get_all(name).iter().any(|value| {
             value.to_str().is_ok_and(|value| {

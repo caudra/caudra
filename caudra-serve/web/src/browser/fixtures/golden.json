@@ -1,0 +1,510 @@
+{
+  "protocol": 1,
+  "frameFormat": 1,
+  "server": [
+    {
+      "type": "hello",
+      "protocol": 1,
+      "frameFormat": 1,
+      "kind": "screencast",
+      "devtools": true
+    },
+    {
+      "type": "tabs",
+      "tabs": [
+        {
+          "id": "8A1F",
+          "url": "http://localhost:5173/",
+          "title": "Dev server",
+          "loading": false,
+          "favicon": "data:image/png;base64,iVBORw0KGgo=",
+          "owner": "user",
+          "active": true,
+          "canBack": true,
+          "canForward": false,
+          "dialog": {
+            "kind": "prompt",
+            "message": "Your name?",
+            "defaultPrompt": "Ada"
+          },
+          "fileChooser": {
+            "mode": "selectMultiple"
+          }
+        }
+      ],
+      "active": "8A1F"
+    },
+    {
+      "type": "viewport",
+      "width": 1280,
+      "height": 800,
+      "dpr": 2.0,
+      "mobile": false
+    },
+    {
+      "type": "console",
+      "tab": "8A1F",
+      "entry": {
+        "level": "error",
+        "text": "Uncaught TypeError",
+        "url": "http://localhost:5173/main.js",
+        "ts": 1730000000000.0
+      }
+    },
+    {
+      "type": "picker",
+      "tab": "8A1F",
+      "picker": {
+        "selected": 1,
+        "rect": [
+          10.0,
+          20.0,
+          200.0,
+          24.0
+        ],
+        "options": [
+          {
+            "label": "Small",
+            "disabled": false,
+            "group": null
+          },
+          {
+            "label": "Large",
+            "disabled": true,
+            "group": "Sizes"
+          }
+        ]
+      }
+    },
+    {
+      "type": "selection",
+      "tab": "8A1F",
+      "text": "copied text"
+    },
+    {
+      "type": "download",
+      "download": {
+        "guid": "d1",
+        "url": "http://localhost:5173/report.csv",
+        "name": "report.csv",
+        "state": "completed",
+        "bytes": 2048
+      }
+    },
+    {
+      "type": "ownerBlocked",
+      "tab": "8A1F"
+    },
+    {
+      "type": "agentCursor",
+      "tab": "8A1F",
+      "x": 120.5,
+      "y": 64.0,
+      "action": "click"
+    },
+    {
+      "type": "needSwitch",
+      "id": "8A1F"
+    },
+    {
+      "type": "stats",
+      "produced": 600,
+      "sent": 590,
+      "acked": 588,
+      "bytes": 12000000,
+      "rttMs": 4.5,
+      "level": 1,
+      "quality": 70,
+      "scale": 1.0
+    },
+    {
+      "type": "grab",
+      "payload": {
+        "selector": "button.primary",
+        "component": "SaveButton"
+      },
+      "error": null
+    },
+    {
+      "type": "restarted",
+      "reason": "Chromium exited"
+    },
+    {
+      "type": "pong",
+      "t": 12.5
+    },
+    {
+      "type": "error",
+      "message": "no tab 8A1F"
+    }
+  ],
+  "client": [
+    {
+      "type": "ack",
+      "seq": 42
+    },
+    {
+      "type": "attach",
+      "id": "8A1F"
+    },
+    {
+      "type": "resize",
+      "width": 1280,
+      "height": 800,
+      "dpr": 2.0,
+      "mobile": false
+    },
+    {
+      "type": "mouse",
+      "event": "mousePressed",
+      "x": 10.0,
+      "y": 20.0,
+      "button": "left",
+      "buttons": 1,
+      "clickCount": 1,
+      "modifiers": 0
+    },
+    {
+      "type": "wheel",
+      "x": 10.0,
+      "y": 20.0,
+      "dx": 0.0,
+      "dy": 120.0,
+      "modifiers": 0
+    },
+    {
+      "type": "key",
+      "event": "keyDown",
+      "key": "a",
+      "code": "KeyA",
+      "keyCode": 65,
+      "text": "a",
+      "modifiers": 2,
+      "location": 0,
+      "repeat": false,
+      "commands": [
+        "selectAll"
+      ]
+    },
+    {
+      "type": "touch",
+      "event": "touchStart",
+      "points": [
+        {
+          "x": 5.0,
+          "y": 6.0,
+          "id": 0
+        }
+      ]
+    },
+    {
+      "type": "ime",
+      "text": "にほ",
+      "selStart": 2,
+      "selEnd": 2
+    },
+    {
+      "type": "insertText",
+      "text": "日本"
+    },
+    {
+      "type": "paste",
+      "text": "pasted"
+    },
+    {
+      "type": "navigate",
+      "url": "http://localhost:5173/"
+    },
+    {
+      "type": "back"
+    },
+    {
+      "type": "forward"
+    },
+    {
+      "type": "reload"
+    },
+    {
+      "type": "stop"
+    },
+    {
+      "type": "newTab",
+      "url": null
+    },
+    {
+      "type": "closeTab",
+      "id": "8A1F"
+    },
+    {
+      "type": "switchTab",
+      "id": "8A1F"
+    },
+    {
+      "type": "grab",
+      "on": true
+    },
+    {
+      "type": "pick",
+      "index": 1
+    },
+    {
+      "type": "dialog",
+      "accept": true,
+      "text": "Ada"
+    },
+    {
+      "type": "files",
+      "files": [
+        {
+          "name": "notes.txt",
+          "data": "aGVsbG8="
+        }
+      ]
+    },
+    {
+      "type": "takeControl"
+    },
+    {
+      "type": "release"
+    },
+    {
+      "type": "ping",
+      "t": 12.5
+    }
+  ],
+  "frameHeader": {
+    "seq": 42,
+    "ts": 1730000000.25,
+    "width": 1280,
+    "height": 800,
+    "level": 1,
+    "offsetTop": 0.0,
+    "scrollX": 0.0,
+    "scrollY": 320.0,
+    "still": false
+  },
+  "frame": [
+    0,
+    0,
+    0,
+    125,
+    123,
+    34,
+    115,
+    101,
+    113,
+    34,
+    58,
+    52,
+    50,
+    44,
+    34,
+    116,
+    115,
+    34,
+    58,
+    49,
+    55,
+    51,
+    48,
+    48,
+    48,
+    48,
+    48,
+    48,
+    48,
+    46,
+    50,
+    53,
+    44,
+    34,
+    119,
+    105,
+    100,
+    116,
+    104,
+    34,
+    58,
+    49,
+    50,
+    56,
+    48,
+    44,
+    34,
+    104,
+    101,
+    105,
+    103,
+    104,
+    116,
+    34,
+    58,
+    56,
+    48,
+    48,
+    44,
+    34,
+    108,
+    101,
+    118,
+    101,
+    108,
+    34,
+    58,
+    49,
+    44,
+    34,
+    111,
+    102,
+    102,
+    115,
+    101,
+    116,
+    84,
+    111,
+    112,
+    34,
+    58,
+    48,
+    46,
+    48,
+    44,
+    34,
+    115,
+    99,
+    114,
+    111,
+    108,
+    108,
+    88,
+    34,
+    58,
+    48,
+    46,
+    48,
+    44,
+    34,
+    115,
+    99,
+    114,
+    111,
+    108,
+    108,
+    89,
+    34,
+    58,
+    51,
+    50,
+    48,
+    46,
+    48,
+    44,
+    34,
+    115,
+    116,
+    105,
+    108,
+    108,
+    34,
+    58,
+    102,
+    97,
+    108,
+    115,
+    101,
+    125,
+    255,
+    216,
+    255,
+    217
+  ],
+  "ticketRequest": {
+    "kind": "screencast"
+  },
+  "devtoolsTicketRequest": {
+    "tab": "8A1F"
+  },
+  "devtoolsTicketReply": {
+    "frontend": "/api/browser/p1/devtools-ui/devtools_app.html",
+    "socket": "/api/browser/p1/devtools/8A1F/t1"
+  },
+  "status": {
+    "executable": {
+      "path": "/opt/chrome/chrome",
+      "source": "config",
+      "flavor": "full"
+    },
+    "missing": null,
+    "running": true,
+    "devtools": true,
+    "tabs": [
+      {
+        "id": "8A1F",
+        "url": "http://localhost:5173/",
+        "title": "Dev server",
+        "loading": false,
+        "favicon": "data:image/png;base64,iVBORw0KGgo=",
+        "owner": "user",
+        "active": true,
+        "canBack": true,
+        "canForward": false,
+        "dialog": {
+          "kind": "prompt",
+          "message": "Your name?",
+          "defaultPrompt": "Ada"
+        },
+        "fileChooser": {
+          "mode": "selectMultiple"
+        }
+      }
+    ],
+    "install": {
+      "state": "idle"
+    }
+  },
+  "installRequest": {
+    "flavor": "full",
+    "consent": true
+  },
+  "install": [
+    {
+      "state": "idle"
+    },
+    {
+      "state": "resolving"
+    },
+    {
+      "state": "downloading",
+      "version": "131.0.6778.85",
+      "received": 1024,
+      "total": 4096
+    },
+    {
+      "state": "unpacking",
+      "version": "131.0.6778.85"
+    },
+    {
+      "state": "done",
+      "version": "131.0.6778.85",
+      "path": "/home/me/.cache/caudra/browser/chrome"
+    },
+    {
+      "state": "failed",
+      "error": "the download stopped"
+    }
+  ],
+  "ports": [
+    {
+      "port": 5173,
+      "url": "http://localhost:5173/",
+      "status": 200,
+      "html": true,
+      "title": "Vite App",
+      "server": null,
+      "pid": 4242,
+      "command": "node",
+      "framework": "Vite",
+      "likelyDevServer": true
+    }
+  ]
+}

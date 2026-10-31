@@ -1,3 +1,4 @@
+use crate::browser::{BROWSER_TABLE, BrowserConfig};
 use crate::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig, FeatureMode};
 use crate::experimental::{Feature, FeatureFlags};
@@ -23,8 +24,8 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      [table] header, remove the \"#\", and set your value. A value in angle brackets, such as \
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
-     [experimental], [automations], [agent.shell_env], [images], [web], [websearch], and the ones marked \
-     global-only.";
+     [experimental], [automations], [agent.shell_env], [images], [web], [websearch], [browser], \
+     and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
 const EXPERIMENTAL_ABOUT: &str = "Experimental features stay off until you turn them on, and each \
@@ -67,6 +68,9 @@ const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, b
      localhost and the addresses it listens on. The web server needs `serve = true` under \
      [experimental]. Only the global caudra.toml may hold this table, \
      and a change applies when the server starts.";
+const BROWSER_ABOUT: &str = "The browser `caudra serve` runs for each project. Only the global \
+     caudra.toml may hold this table, because it names a program Caudra runs, and a change \
+     applies when the server starts.";
 
 /// Every `caudra.toml` setting with its default, type, bounds, and
 /// environment variable.
@@ -171,6 +175,7 @@ fn tables() -> Vec<Table> {
             .about(AUTOPILOT_ABOUT),
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),
         Table::of(Header::Fixed("serve".into()), ServeConfig::FIELDS).about(SERVE_ABOUT),
+        Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),
     ]);

@@ -11,6 +11,7 @@
 
 pub mod automation;
 pub mod batch;
+pub mod browser;
 pub mod code;
 pub mod html_render;
 pub mod image_generate;
@@ -141,11 +142,18 @@ fn entries(
         ));
     }
     if features.enabled(Feature::Serve) {
-        entries.push(entry(
-            html_render::HtmlRender,
-            ToolEffect::Isolated,
-            html_render::DESCRIPTION,
-        ));
+        entries.extend([
+            entry(
+                html_render::HtmlRender,
+                ToolEffect::Isolated,
+                html_render::DESCRIPTION,
+            ),
+            entry(
+                browser::BrowserTool,
+                ToolEffect::Mutating,
+                browser::DESCRIPTION,
+            ),
+        ]);
     }
     if features.enabled(Feature::Automations) {
         entries.push(entry(

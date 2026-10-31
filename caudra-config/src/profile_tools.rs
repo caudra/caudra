@@ -10,7 +10,7 @@ use crate::{
 };
 
 pub const TOOL_POLICY_GROUPS: &[(ToolPolicyGroup, &[&str])] = &[
-    (ToolPolicyGroup::Web, &["websearch", "webfetch"]),
+    (ToolPolicyGroup::Web, &["websearch", "webfetch", "browser"]),
     (
         ToolPolicyGroup::Files,
         &[
