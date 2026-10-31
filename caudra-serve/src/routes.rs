@@ -271,11 +271,18 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 #[cfg(test)]
 mod tests {
     use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::Mutex;
 
     use http::Method;
+    use http::header::{AUTHORIZATION, ORIGIN, UPGRADE};
     use test_case::test_case;
+    use tracing::Level;
+    use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
+    use crate::acp_socket::{BEARER_SCHEME, WEBSOCKET};
+    use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
+    use crate::media::PREFIX;
     #[cfg(not(feature = "web-ui"))]
     use crate::placeholder::SCRIPT_PATH;
     #[cfg(not(feature = "web-ui"))]
@@ -284,6 +291,15 @@ mod tests {
     use crate::{LOOPBACK_ONLY, NO_REACHABLE_ADDRESS, REBIND_ADVICE, no_pair_line};
 
     const EPHEMERAL_FIELD: &str = "ephemeral";
+    const TICKET_FIELD: &str = "ticket";
+    const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
+    const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
+    const WORKTREE_PLAY: &str = "/api/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
+    const DOM_FRAME: &str = "/api/browser/project/dom/frame/capability";
+    const DEVTOOLS: &str = "/api/browser/project/devtools/tab";
+    const UNROUTED: &str = "unrouted";
+    const ANOTHER_ORIGIN: &str = "http://elsewhere.example";
+    const OPAQUE_ORIGIN: &str = "null";
 
     /// The command line's answer when a server has no link to print: a
     /// server on a wildcard may yet have no address another device reaches,
@@ -331,6 +347,90 @@ mod tests {
     #[test_case(SCRIPT_PATH ; "script")]
     fn placeholder_is_never_cached_framed_or_sniffed(path: &str) {
         assert_hardened(path);
+    }
+
+    /// A ticket travels in the query of a frame or playback route and in the path of a DevTools
+    /// socket. Requests carry one each way, also to a path no route matches. The server logs
+    /// the ones it refuses, and no log line holds a ticket.
+    #[test]
+    fn ticketed_requests_never_log_their_tickets() {
+        static LOGS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_max_level(Level::TRACE)
+                .with_ansi(false)
+                .with_writer(|| LOGS.make_writer())
+                .finish(),
+        )
+        .unwrap();
+        let server = TestServer::start();
+        let device = format!("{BEARER_SCHEME} {}", server.device_token());
+        let origin = server.origin();
+        let frame = format!("{PREFIX}{MEDIA_HASH}/frame");
+        let minted = server
+            .server
+            .auth
+            .mint_workbench_ticket(frame.clone(), Principal::Cli, Instant::now())
+            .unwrap();
+        let tickets = [minted.expose(), LEAKED_TICKET];
+
+        for ticket in tickets {
+            let query = format!("?{TICKET_FIELD}={ticket}");
+            let devtools_socket = || vec![(ORIGIN, OPAQUE_ORIGIN), (UPGRADE, WEBSOCKET)];
+            for (method, path, headers) in [
+                (Method::GET, format!("{frame}{query}"), vec![]),
+                (
+                    Method::POST,
+                    format!("{frame}{query}"),
+                    vec![(ORIGIN, ANOTHER_ORIGIN)],
+                ),
+                (
+                    Method::GET,
+                    format!("{PREFIX}{MEDIA_HASH}/play{query}"),
+                    vec![],
+                ),
+                (Method::GET, format!("{WORKTREE_PLAY}{query}"), vec![]),
+                (
+                    Method::GET,
+                    format!("{DOM_FRAME}{query}"),
+                    vec![(ORIGIN, OPAQUE_ORIGIN)],
+                ),
+                (
+                    Method::GET,
+                    format!("{DEVTOOLS}/{ticket}"),
+                    devtools_socket(),
+                ),
+                (
+                    Method::GET,
+                    format!("{DEVTOOLS}/{ticket}/{UNROUTED}"),
+                    devtools_socket(),
+                ),
+                (Method::GET, format!("{INFO_PATH}{query}"), vec![]),
+                (
+                    Method::POST,
+                    format!("{LOGIN_CODE_PATH}{query}"),
+                    vec![(ORIGIN, origin.as_str()), (AUTHORIZATION, device.as_str())],
+                ),
+            ] {
+                server.send_without_origin(method, &path, |request| {
+                    headers.into_iter().fold(request, |request, (name, value)| {
+                        request.header(name, value)
+                    })
+                });
+            }
+        }
+
+        let logs = String::from_utf8(LOGS.lock().unwrap().clone()).unwrap();
+        for refusal in [
+            FOREIGN_ORIGIN_REFUSED,
+            NO_CREDENTIAL_REFUSED,
+            CLI_ONLY_REFUSED,
+        ] {
+            assert!(logs.contains(refusal), "no {refusal:?} in {logs}");
+        }
+        for ticket in tickets {
+            assert!(!logs.contains(ticket), "{ticket} logged in {logs}");
+        }
     }
 
     fn assert_hardened(path: &str) {

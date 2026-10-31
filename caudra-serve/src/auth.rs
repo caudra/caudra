@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -56,6 +56,9 @@ pub(crate) const TERMINAL_TICKET_LIFETIME: Duration = Duration::from_secs(60);
 /// enough to watch a recording through and short enough that a link that
 /// leaked soon stops working. A page asks for another when one runs out.
 pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 60);
+pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
+pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
+pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
 
 pub(crate) type Fingerprint = [u8; SHA256_BYTES];
 
@@ -645,10 +648,19 @@ pub(crate) async fn require_same_origin(
     tracing::debug!(
         origin = ?headers.get(ORIGIN),
         method = %request.method(),
-        path = request.uri().path(),
-        "refused a request from another origin"
+        route = route(&request),
+        "{FOREIGN_ORIGIN_REFUSED}"
     );
     (StatusCode::FORBIDDEN, FOREIGN_ORIGIN).into_response()
+}
+
+/// The template of the route a request matched, never its path, which may carry a ticket or a
+/// capability. A request no route matched has none.
+fn route(request: &Request) -> Option<&str> {
+    request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
 }
 
 /// What a request without a credential that is still good gets.
@@ -667,10 +679,7 @@ pub(crate) async fn require_credential(
     next: Next,
 ) -> Response {
     let Some(principal) = state.auth.principal(request.headers()) else {
-        tracing::debug!(
-            path = request.uri().path(),
-            "refused a request without a credential"
-        );
+        tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
         return unauthorized();
     };
     request.extensions_mut().insert(principal);
@@ -681,10 +690,7 @@ pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
     if request.extensions().get::<Principal>() == Some(&Principal::Cli) {
         return next.run(request).await;
     }
-    tracing::debug!(
-        path = request.uri().path(),
-        "refused a browser a command-line route"
-    );
+    tracing::debug!(route = route(&request), "{CLI_ONLY_REFUSED}");
     (StatusCode::FORBIDDEN, CLI_ONLY).into_response()
 }
 

@@ -1541,6 +1541,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "windows-sys 0.61.2",
  "workspace-hack",
