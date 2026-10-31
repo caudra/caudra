@@ -38,6 +38,11 @@ export const ORCHESTRATION_GUIDE_WAIT = "The guided child is still working."
 export const ORCHESTRATION_REPLACE = "Replace this child turn from the browser."
 export const ORCHESTRATION_REPLACED = "The child started the replacement turn."
 export const ORCHESTRATION_REPLACE_WAIT = "The replacement child is still working."
+export const ORCHESTRATION_FIRST = "The child saved its first checkpoint."
+export const ORCHESTRATION_LATEST = "The child saved its latest checkpoint."
+export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
+export const ORCHESTRATION_PAGE_MESSAGES = 50
+const ORCHESTRATION_CHECKPOINTS = 28
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
 export const LONG_PROMPT = "Replay the long timeline fixture."
 export const LONG_REPLY = "Long timeline stream finished."
@@ -86,8 +91,10 @@ export const SCENARIOS: Scenario[] = [{
     { text: "The orchestration child is running." },
   ] },
   { prompt: ORCHESTRATION_CHILD, turns: [
-    { text: "The child saved its first checkpoint.", tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
-    { text: "The child is waiting for browser guidance.", hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_FIRST, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    ...Array.from({ length: ORCHESTRATION_CHECKPOINTS }, (_, index) => ({ text: `Checkpoint ${index + 1} is saved.`, tool: { name: "file_grep", arguments: { pattern: `checkpoint-${index + 1}`, include: "fixture.txt" } } })),
+    { text: ORCHESTRATION_LATEST, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
+    { text: ORCHESTRATION_WAIT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },
   ] },
   { prompt: ORCHESTRATION_GUIDE, turns: [
     { text: ORCHESTRATION_GUIDED, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } },

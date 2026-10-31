@@ -2,12 +2,18 @@ import { afterEach, expect, mock, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
+import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
 
 import { emptySession } from "@/chat/reducer"
-import { taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
-import { createAppStore, StoreContext, type AppState } from "@/store"
+import {
+  taskListResultSchema,
+  taskTranscriptResultSchema,
+  taskTranscriptSavedSchema
+} from "@/sessions/meta"
+import { createAppStore, StoreContext, type AppState, type StoreDeps } from "@/store"
 import { Guide } from "./guide"
 import { Transcript } from "./transcript"
+import { TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE, type TranscriptPosition } from "./model"
 
 const SESSION = "parent"
 const fixture = (name: string) =>
@@ -16,10 +22,11 @@ const fixture = (name: string) =>
   )
 const task = taskListResultSchema.parse(fixture("task-list-result")).tasks[0]
 const page = taskTranscriptResultSchema.parse(fixture("task-transcript-result"))
+const saved = taskTranscriptSavedSchema.parse(fixture("task-transcript-saved")).event
 const roots: Root[] = []
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-function store() {
+function store(overrides: Partial<StoreDeps> = {}) {
   return createAppStore({
     fetch: () => new Promise(() => undefined),
     storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
@@ -27,7 +34,8 @@ function store() {
     route: { read: () => null, write: () => undefined },
     schedule: queueMicrotask,
     newPromptId: () => crypto.randomUUID(),
-    setTimeout: () => () => undefined
+    setTimeout: () => () => undefined,
+    ...overrides
   })
 }
 
@@ -56,15 +64,23 @@ afterEach(() => {
 test("transcript pages replace each other, refresh generated IDs, and leave the parent alone", async () => {
   const app = store()
   const parent = emptySession(SESSION, "/project")
-  const read = mock(async (_session: string, _task: string, cursor: number) => ({
-    ...page,
-    updates: page.updates.map((update) => ({ ...update, messageId: crypto.randomUUID() })),
-    nextCursor: cursor === 0 ? 50 : null
-  }))
+  const read = mock(async (_session: string, _task: string, cursor: TranscriptPosition) =>
+    taskTranscriptResultSchema.parse({
+      taskId: page.taskId,
+      invocationId: page.invocationId,
+      updates: page.updates.map((update) => ({ ...update, messageId: crypto.randomUUID() })),
+      nextCursor: cursor === 0 ? 50 : null
+    })
+  )
   app.setState({ taskTranscript: read, sessions: { [SESSION]: parent } })
   const node = (revision: number) => (
     <StoreContext.Provider value={app}>
-      <Transcript sessionId={SESSION} taskId={task.task_id} revision={revision} />
+      <Transcript
+        sessionId={SESSION}
+        taskId={task.task_id}
+        invocationId={task.invocation_id}
+        revision={revision}
+      />
     </StoreContext.Provider>
   )
   const { container, render } = mount(node(0))
@@ -84,6 +100,226 @@ test("transcript pages replace each other, refresh generated IDs, and leave the 
   expect(app.getState().sessions[SESSION]).toBe(parent)
   expect(container.textContent).not.toContain("Fork from here")
 })
+
+test("tail view prepends history, follows only matching saves, and resets for a replacement invocation", async () => {
+  const app = store()
+  const parent = emptySession(SESSION, "/project")
+  let total = 52
+  let invocationId = page.invocationId
+  const read = mock(async (_session: string, _task: string, position: TranscriptPosition) => ({
+    ...page,
+    invocationId,
+    total,
+    prevCursor: position === 0 ? null : 0,
+    nextCursor: position === 0 ? 50 : null,
+    updates: [
+      {
+        ...page.updates[1],
+        messageId: crypto.randomUUID(),
+        content: {
+          type: "text",
+          text: position === 0 ? "First saved message" : `Latest saved message ${total}`
+        }
+      }
+    ]
+  }))
+  app.setState({
+    taskTranscript: read,
+    serverFeatures: [TRANSCRIPT_TAIL_FEATURE],
+    sessions: { [SESSION]: parent }
+  })
+  const node = (revision: number) => (
+    <StoreContext.Provider value={app}>
+      <Transcript
+        sessionId={SESSION}
+        taskId={page.taskId}
+        invocationId={invocationId}
+        revision={revision}
+      />
+    </StoreContext.Provider>
+  )
+  const { container, render } = mount(node(0))
+  await act(async () => {})
+  expect(read.mock.calls).toEqual([[SESSION, page.taskId, "end"]])
+  expect(container.textContent).toContain("51–52 of 52")
+  expect(container.textContent).toContain("Latest saved message 52")
+  expect(container.textContent).not.toContain("First saved message")
+  await act(async () => button(container, "Load earlier").click())
+  expect(read.mock.calls.at(-1)).toEqual([SESSION, page.taskId, 0])
+  expect(container.textContent).toContain("First saved message")
+  expect(container.textContent).toContain("Latest saved message 52")
+  const first = container.querySelector("[data-transcript-row]")
+  await act(async () => render(node(1)))
+  await act(async () =>
+    app.setState({
+      taskTranscriptSaves: {
+        unrelated: { [page.taskId]: { ...saved, messages: 53 } },
+        [SESSION]: {
+          other: { ...saved, taskId: "other", messages: 53 },
+          [page.taskId]: { ...saved, invocationId: "old", messages: 53 }
+        }
+      }
+    })
+  )
+  expect(read.mock.calls).toHaveLength(2)
+  total = 53
+  await act(async () =>
+    app.setState({
+      taskTranscriptSaves: { [SESSION]: { [page.taskId]: { ...saved, messages: total } } }
+    })
+  )
+  expect(read.mock.calls).toHaveLength(3)
+  expect(container.textContent).toContain("Latest saved message 53")
+  expect(container.querySelector("[data-transcript-row]")).toBe(first)
+  await act(async () =>
+    app.setState({
+      taskTranscriptSaves: { [SESSION]: { [page.taskId]: { ...saved, messages: total } } }
+    })
+  )
+  expect(read.mock.calls).toHaveLength(3)
+  invocationId = "replacement"
+  await act(async () => render(node(2)))
+  expect(read.mock.calls.at(-1)).toEqual([SESSION, page.taskId, "end"])
+  expect(container.textContent).not.toContain("First saved message")
+  expect(app.getState().sessions[SESSION]).toBe(parent)
+})
+
+test("switching invocation discards its outstanding transcript response", async () => {
+  const app = store()
+  const pending = Promise.withResolvers<typeof page>()
+  const read = mock<AppState["taskTranscript"]>()
+    .mockImplementationOnce(() => pending.promise)
+    .mockResolvedValue({ ...page, invocationId: "replacement", updates: [] })
+  app.setState({ taskTranscript: read, serverFeatures: [TRANSCRIPT_TAIL_FEATURE] })
+  const node = (invocationId: string) => (
+    <StoreContext.Provider value={app}>
+      <Transcript
+        sessionId={SESSION}
+        taskId={page.taskId}
+        invocationId={invocationId}
+        revision={0}
+      />
+    </StoreContext.Provider>
+  )
+  const { container, render } = mount(node(page.invocationId))
+  await act(async () => render(node("replacement")))
+  expect(container.textContent).toContain("No saved messages yet.")
+  await act(async () => pending.resolve(page))
+  expect(container.textContent).not.toContain("Done.")
+  expect(read.mock.calls).toEqual([
+    [SESSION, page.taskId, "end"],
+    [SESSION, page.taskId, "end"]
+  ])
+})
+
+test("the R12 save notification reaches the viewer through ACP and the store", async () => {
+  let source!: ReadableStreamDefaultController<AnyMessage>
+  const requests: Record<string, unknown>[] = []
+  let total = 2
+  const stream = {
+    readable: new ReadableStream<AnyMessage>({
+      start: (controller) => {
+        source = controller
+      }
+    }),
+    writable: new WritableStream<AnyMessage>({
+      write: (message) => {
+        if (!("method" in message) || !("id" in message)) return
+        let result: unknown = {}
+        if (message.method === "initialize")
+          result = {
+            protocolVersion: PROTOCOL_VERSION,
+            agentCapabilities: {
+              _meta: { caudra: { features: [TRANSCRIPT_FEATURE, TRANSCRIPT_TAIL_FEATURE] } }
+            }
+          }
+        else if (message.method === "session/new") result = { sessionId: SESSION }
+        else if (message.method === "_caudra/task/transcript") {
+          requests.push(message.params as Record<string, unknown>)
+          result = { ...page, total }
+        }
+        source.enqueue({ jsonrpc: "2.0", id: message.id, result } as AnyMessage)
+      }
+    })
+  }
+  const app = store({
+    fetch: async () => Response.json({ ticket: "local-test-ticket" }),
+    openSocket: async () => ({
+      stream,
+      closed: new Promise(() => undefined),
+      close: () => undefined
+    })
+  })
+  await app.getState().newSession("/project")
+  expect(app.getState().sessions[SESSION]?.readiness).toBe("ready")
+  const { container } = mount(
+    <StoreContext.Provider value={app}>
+      <Transcript
+        sessionId={SESSION}
+        taskId={page.taskId}
+        invocationId={page.invocationId}
+        revision={0}
+      />
+    </StoreContext.Provider>
+  )
+  await act(async () => {})
+  expect(requests).toEqual([{ sessionId: SESSION, taskId: page.taskId, from: "end" }])
+  const notification = taskTranscriptSavedSchema.parse(fixture("task-transcript-saved"))
+  total = 3
+  await act(async () => {
+    source.enqueue({
+      jsonrpc: "2.0",
+      method: "_caudra/event",
+      params: {
+        ...notification,
+        sessionId: SESSION,
+        event: { ...notification.event, messages: total }
+      }
+    } as AnyMessage)
+  })
+  expect(app.getState().taskTranscriptSaves[SESSION][page.taskId].messages).toBe(total)
+  expect(requests).toHaveLength(2)
+  expect(container.textContent).toContain("1–3 of 3")
+  const revision = app.getState().orchestrationRevision[SESSION] ?? 0
+  await act(async () => {
+    source.enqueue({
+      jsonrpc: "2.0",
+      method: "_caudra/event",
+      params: { ...notification, sessionId: SESSION }
+    } as AnyMessage)
+  })
+  expect(requests).toHaveLength(2)
+  expect(app.getState().taskTranscriptSaves[SESSION][page.taskId].messages).toBe(total)
+  expect(app.getState().orchestrationRevision[SESSION] ?? 0).toBe(revision)
+})
+
+test.each([false, true])(
+  "terminal state refreshes once, without a redundant read when opened terminal=%s",
+  async (terminal) => {
+    const app = store()
+    const read = mock<AppState["taskTranscript"]>().mockResolvedValue(page)
+    app.setState({ taskTranscript: read, serverFeatures: [TRANSCRIPT_TAIL_FEATURE] })
+    const node = (ended: boolean, revision: number) => (
+      <StoreContext.Provider value={app}>
+        <Transcript
+          sessionId={SESSION}
+          taskId={page.taskId}
+          invocationId={page.invocationId}
+          terminal={ended}
+          revision={revision}
+        />
+      </StoreContext.Provider>
+    )
+    const { render } = mount(node(terminal, 0))
+    await act(async () => {})
+    expect(read.mock.calls).toHaveLength(1)
+    await act(async () => render(node(true, 1)))
+    expect(read.mock.calls).toHaveLength(terminal ? 1 : 2)
+    await act(async () => render(node(true, 2)))
+    expect(read.mock.calls).toHaveLength(terminal ? 1 : 2)
+    expect(read.mock.calls.every(([, , position]) => position === "end")).toBe(true)
+  }
+)
 
 test("Enter guides once and a server refusal keeps the draft for correction", async () => {
   const app = store()

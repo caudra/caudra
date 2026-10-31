@@ -209,7 +209,7 @@ export const taskTranscriptSchema = z.strictObject({
 export const taskTranscriptResultSchema = z.strictObject({
   taskId: z.string(), invocationId: z.string(),
   updates: z.array(z.looseObject({ sessionUpdate: z.string() })), nextCursor: count.nullable(),
-  prevCursor: count.nullable(), total: count,
+  prevCursor: count.nullable().optional(), total: count.optional(),
 })
 /** The `_caudra/event` every structured connection hears when a running
  * task's transcript saved, at most once a second per invocation. */
