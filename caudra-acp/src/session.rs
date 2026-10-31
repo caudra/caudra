@@ -526,7 +526,7 @@ impl SessionState {
         let ends = background
             .clone()
             .filter(|_| self.child_tier == ChildTier::Vendor)
-            .map(TaskEnds::new);
+            .map(|tasks| TaskEnds::new(tasks, self.id()));
         EventPump {
             events: self.handle.event_rx.clone(),
             runs: self.handle.run_rx.clone(),

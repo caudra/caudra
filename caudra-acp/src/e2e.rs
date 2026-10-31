@@ -946,7 +946,9 @@ mod tests {
         isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
         parse, prompt_params, script_for, stopping_slowly, titling, update_kind, updates,
     };
-    use crate::child_work::{CLIENT_CHILD_WORK, SUBAGENT_FINISHED, SUBAGENT_SPAWNED};
+    use crate::child_work::{
+        CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
+    };
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
     use crate::errors::{
         BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, SHUTTING_DOWN, START_FAILED, STILL_STOPPING,
@@ -2272,6 +2274,53 @@ mod tests {
                     .is_some_and(|updates| !updates.is_empty()),
                 "{page:#}"
             );
+        });
+    }
+
+    /// A subagent cancelled once its transcript grew past a save the client
+    /// heard is heard saved once more before its end, with every message a
+    /// read from its end then shows.
+    #[test]
+    fn a_cancelled_subagent_last_save_is_heard_before_its_end() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                delegating(params(SELECTED_SPEC, models))
+            });
+            let mut prompter =
+                host.connect_as(&json!({"_meta": {STRUCTURED_OUTPUT: 1, CLIENT_CHILD_WORK: true}}));
+            let (cwd, script) = prompter.project(PROJECT);
+            let (sid, _) = prompter.open(&cwd);
+            script.reply(Reply::Task { id: TASK_CALL_ID });
+            script.reply(Reply::Tool { id: TOOL_ID });
+            let id = prompter.prompt(&sid, PROMPT);
+
+            let mut asked = prompter.until(|frame| frame["method"] == REQUEST_PERMISSION);
+            let (first, _) = agreeing_save(&mut prompter, &sid);
+            script.reply(Reply::Hang);
+            script.reply(Reply::Text(REPLY));
+            prompter.answer(&asked.pop().unwrap(), ALLOW_ONCE);
+            script.requested();
+            let task_id = &first["event"]["taskId"];
+            prompter.request(
+                SUBAGENT_CANCEL,
+                json!({"sessionId": sid, "subagentId": task_id}),
+            );
+            let ending = prompter.until(|frame| frame["method"] == SUBAGENT_FINISHED);
+            let read = prompter.request(
+                methods::TASK_TRANSCRIPT,
+                json!({"sessionId": sid, "taskId": task_id, "from": FROM_END}),
+            );
+            let answered = prompter.responses(&[read, id]);
+            host.shutdown();
+
+            assert_eq!(ending.last().unwrap()["params"]["status"], CANCELLED);
+            let last = &ending
+                .iter()
+                .rfind(|frame| transcript_saved(frame))
+                .expect("the end's save is heard before the end")["params"]["event"];
+            let total = &answered[0]["result"]["total"];
+            assert_eq!(&last["messages"], total, "{ending:#?}");
+            assert!(total.as_u64() > first["event"]["messages"].as_u64());
         });
     }
 

@@ -157,17 +157,21 @@ impl Children {
 /// still lists running, by subagent id. The registry records how a task
 /// ended only once its save commits, after the subagent's own end, so each
 /// notice waits for that: a `_caudra/task/list` read after it then agrees.
+/// The transcript save a task ends with commits with that end, so each
+/// notice follows it.
 #[derive(Clone)]
 pub(crate) struct TaskEnds {
     tasks: BackgroundTasks,
     held: Arc<Mutex<HashMap<String, Value>>>,
+    saves: Arc<Mutex<TranscriptSaves>>,
 }
 
 impl TaskEnds {
-    pub(crate) fn new(tasks: BackgroundTasks) -> Self {
+    pub(crate) fn new(tasks: BackgroundTasks, parent: SessionId) -> Self {
         Self {
             tasks,
             held: Arc::default(),
+            saves: Arc::new(Mutex::new(TranscriptSaves::new(parent))),
         }
     }
 
@@ -179,7 +183,7 @@ impl TaskEnds {
         if running(&self.tasks.snapshot(), subagent) {
             held.insert(subagent.to_owned(), params);
         } else {
-            send_end(outbound, subagent, params);
+            self.send_end(outbound, subagent, params);
         }
     }
 
@@ -188,7 +192,7 @@ impl TaskEnds {
         locked(&self.held).retain(|subagent, params| {
             let waiting = running(snapshot, subagent);
             if !waiting {
-                send_end(outbound, subagent, mem::take(params));
+                self.send_end(outbound, subagent, mem::take(params));
             }
             waiting
         });
@@ -206,15 +210,22 @@ impl TaskEnds {
     /// Sends the held end of `subagent` at once, before anything newer of it.
     fn release_now(&self, outbound: &Outbound, subagent: &str) {
         if let Some(params) = locked(&self.held).remove(subagent) {
-            send_end(outbound, subagent, params);
+            self.send_end(outbound, subagent, params);
         }
     }
 
     /// Sends every held end, for a session whose agent stopped.
     pub(crate) fn release_all(&self, outbound: &Outbound) {
         for (subagent, params) in locked(&self.held).drain() {
-            send_end(outbound, &subagent, params);
+            self.send_end(outbound, &subagent, params);
         }
+    }
+
+    /// Sends the end of `subagent` behind every save the registry recorded
+    /// so far, so its last save reaches the client first.
+    fn send_end(&self, outbound: &Outbound, subagent: &str, params: Value) {
+        tell_saves(&self.tasks, &self.saves, outbound);
+        outbound.child_notice(subagent, ChildFrame::Ended, SUBAGENT_FINISHED, params);
     }
 }
 
@@ -222,8 +233,20 @@ fn running(snapshot: &TaskSnapshot, task_id: &str) -> bool {
     snapshot.card(task_id).is_some_and(active)
 }
 
-fn send_end(outbound: &Outbound, subagent: &str, params: Value) {
-    outbound.child_notice(subagent, ChildFrame::Ended, SUBAGENT_FINISHED, params);
+/// Sends each transcript save `saves` has yet to tell, and returns when the
+/// first one it holds back is due. The lock keeps two callers' notices of
+/// one invocation in order.
+fn tell_saves(
+    background: &BackgroundTasks,
+    saves: &Mutex<TranscriptSaves>,
+    outbound: &Outbound,
+) -> Option<Instant> {
+    let mut saves = locked(saves);
+    let (notices, due) = saves.observe(&background.transcript_saves(), Instant::now());
+    for notice in notices {
+        outbound.notify_ext(EVENT_METHOD, notice);
+    }
+    due
 }
 
 /// Whether the shell `card` shows still runs, so a kill stops it, or what
@@ -862,8 +885,11 @@ pub(crate) async fn watch_tasks(
     parent: SessionId,
     ends: Option<TaskEnds>,
 ) {
-    let mut vendor = ends.map(|ends| (TaskWatch::new(parent.clone(), &background.list()), ends));
-    let mut saves = TranscriptSaves::new(parent);
+    let saves = ends.as_ref().map_or_else(
+        || Arc::new(Mutex::new(TranscriptSaves::new(parent.clone()))),
+        |ends| Arc::clone(&ends.saves),
+    );
+    let mut vendor = ends.map(|ends| (TaskWatch::new(parent, &background.list()), ends));
     loop {
         let changed = background.listen();
         if let Some((shells, ends)) = &mut vendor {
@@ -876,11 +902,7 @@ pub(crate) async fn watch_tasks(
             }
             ends.release(&outbound, &snapshot);
         }
-        let (notices, due) = saves.observe(&background.transcript_saves(), Instant::now());
-        for notice in notices {
-            outbound.notify_ext(EVENT_METHOD, notice);
-        }
-        match due {
+        match tell_saves(&background, &saves, &outbound) {
             Some(due) => {
                 future::or(changed, async {
                     Timer::at(due).await;
