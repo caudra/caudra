@@ -230,9 +230,13 @@ pub(super) struct WireContentBlock<'a> {
     pub cache_control: Option<CacheControl>,
 }
 
-pub(super) struct WireContent<'a> {
-    block: &'a ContentBlock,
-    documents: &'a [DocumentSource],
+pub(super) enum WireContent<'a> {
+    Block {
+        block: &'a ContentBlock,
+        documents: &'a [DocumentSource],
+    },
+    /// A PDF the user attached, which leads the prompt.
+    Document(ToolResultBlock<'a>),
 }
 
 impl<'a> WireContent<'a> {
@@ -244,7 +248,11 @@ impl<'a> WireContent<'a> {
                 .map_or(&[][..], Vec::as_slice),
             _ => &[],
         };
-        Self { block, documents }
+        Self::Block { block, documents }
+    }
+
+    fn is_thinking(&self) -> bool {
+        matches!(self, Self::Block { block, .. } if block.is_thinking())
     }
 }
 
@@ -259,7 +267,11 @@ impl Serialize for WireContent<'_> {
             is_error: bool,
         }
 
-        match self.block {
+        let (block, documents) = match self {
+            Self::Block { block, documents } => (*block, *documents),
+            Self::Document(document) => return document.serialize(serializer),
+        };
+        match block {
             ContentBlock::ToolResult {
                 tool_use_id,
                 content,
@@ -268,7 +280,7 @@ impl Serialize for WireContent<'_> {
             } => ToolResult {
                 r#type: "tool_result",
                 tool_use_id,
-                content: ToolResultContent::new(content, self.documents),
+                content: ToolResultContent::new(content, documents),
                 is_error: *is_error,
             }
             .serialize(serializer),
@@ -305,16 +317,7 @@ impl<'a> ToolResultContent<'a> {
     fn new(text: &'a str, documents: &'a [DocumentSource]) -> Self {
         let attached: Vec<_> = documents
             .iter()
-            .filter_map(|document| {
-                Some(ToolResultBlock::Document {
-                    source: Base64Source {
-                        r#type: BASE64_SOURCE,
-                        media_type: PDF_MEDIA_TYPE,
-                        data: document.data.as_deref()?,
-                    },
-                    title: document.filename.as_deref(),
-                })
-            })
+            .filter_map(ToolResultBlock::document)
             .collect();
         if attached.is_empty() {
             return Self::Text(text);
@@ -326,7 +329,7 @@ impl<'a> ToolResultContent<'a> {
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ToolResultBlock<'a> {
+pub(super) enum ToolResultBlock<'a> {
     Text {
         text: &'a str,
     },
@@ -337,6 +340,20 @@ enum ToolResultBlock<'a> {
     },
 }
 
+impl<'a> ToolResultBlock<'a> {
+    /// `document` as a base64 block, unless its bytes are not held.
+    fn document(document: &'a DocumentSource) -> Option<Self> {
+        Some(Self::Document {
+            source: Base64Source {
+                r#type: BASE64_SOURCE,
+                media_type: PDF_MEDIA_TYPE,
+                data: document.data.as_deref()?,
+            },
+            title: document.filename.as_deref(),
+        })
+    }
+}
+
 #[derive(Serialize)]
 struct WireImage<'a> {
     r#type: &'static str,
@@ -344,7 +361,7 @@ struct WireImage<'a> {
 }
 
 #[derive(Serialize)]
-struct Base64Source<'a> {
+pub(super) struct Base64Source<'a> {
     r#type: &'static str,
     media_type: &'static str,
     data: &'a str,
@@ -357,21 +374,30 @@ pub(super) struct WireMessage<'a> {
 }
 
 /// The API rejects blank text blocks, and messages with no block at all, so
-/// blanks go and a message left bare falls back to the marker.
+/// blanks go and a message left bare falls back to the marker. The user's
+/// PDFs lead, as Anthropic advises for documents.
 fn wire_content(msg: &Message) -> Vec<WireContentBlock<'_>> {
-    let mut content: Vec<WireContentBlock<'_>> = msg
+    let documents = msg
+        .documents
+        .iter()
+        .filter_map(ToolResultBlock::document)
+        .map(WireContent::Document);
+    let blocks = msg
         .content
         .iter()
         .filter(|block| !matches!(block, ContentBlock::Text { text } if text.trim().is_empty()))
-        .map(|block| WireContentBlock {
-            inner: WireContent::of(block, msg),
+        .map(|block| WireContent::of(block, msg));
+    let mut content: Vec<WireContentBlock<'_>> = documents
+        .chain(blocks)
+        .map(|inner| WireContentBlock {
+            inner,
             cache_control: None,
         })
         .collect();
 
     if content.is_empty() {
         content.push(WireContentBlock {
-            inner: WireContent {
+            inner: WireContent::Block {
                 block: &EMPTY_CONTENT,
                 documents: &[],
             },
@@ -394,7 +420,7 @@ pub(super) fn build_wire_messages(messages: &[Message]) -> Vec<WireMessage<'_>> 
             // the last block that can carry it. All thinking means no breakpoint,
             // which beats a fatal one.
             if msg_idx + MESSAGE_CACHE_BREAKPOINTS >= len
-                && let Some(block) = content.iter_mut().rfind(|b| !b.inner.block.is_thinking())
+                && let Some(block) = content.iter_mut().rfind(|b| !b.inner.is_thinking())
             {
                 block.cache_control = Some(EPHEMERAL);
             }
@@ -915,14 +941,14 @@ mod tests {
     use super::EventParser;
     use crate::model::ModelPricing;
     use crate::providers::test_support::{
-        DOCUMENT_DATA, DOCUMENT_NAME, DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT, assert_peer_framing,
-        automation_event_origin, document, fetch_exchange, fetched_document, pasted_image,
-        peer_message_origin, restored, task_event_origin, task_observation_with_output_refs,
-        unavailable_note, workflow_event_origin,
+        DOCUMENT_DATA, DOCUMENT_NAME, DOCUMENT_QUESTION, DOCUMENT_RESULT, PEER_ATTACK, PEER_TEXT,
+        assert_peer_framing, attached_document, automation_event_origin, document, fetch_exchange,
+        fetched_document, pasted_image, peer_message_origin, restored, task_event_origin,
+        task_observation_with_output_refs, unavailable_note, workflow_event_origin,
     };
     use crate::{
-        ContentBlock, Message, Model, PDF_MEDIA_TYPE, ProviderEvent, StandingReminderKind,
-        SteeringKind, ThinkingConfig, TokenUsage, invalid_tool_input,
+        ContentBlock, DocumentSource, Message, Model, PDF_MEDIA_TYPE, ProviderEvent,
+        StandingReminderKind, SteeringKind, ThinkingConfig, TokenUsage, invalid_tool_input,
     };
 
     const STEERING_TEXT: &str = "Continue with a useful response.";
@@ -1128,8 +1154,21 @@ mod tests {
         serde_json::to_value(super::build_wire_messages(messages)).unwrap()
     }
 
+    #[test]
+    fn a_pdf_the_user_attached_leads_the_prompt() {
+        let messages = attached_document(document(Some(DOCUMENT_DATA)));
+        assert_eq!(
+            wire(&messages),
+            json!([{"role": "user", "content": [
+                {"type": "document", "source": {"type": "base64", "media_type": PDF_MEDIA_TYPE, "data": DOCUMENT_DATA}, "title": DOCUMENT_NAME},
+                {"type": "text", "text": DOCUMENT_QUESTION, "cache_control": {"type": "ephemeral"}},
+            ]}])
+        );
+    }
+
     #[test_case(pasted_image() ; "a_pasted_image")]
     #[test_case(fetch_exchange(document(Some(DOCUMENT_DATA))) ; "a_fetched_pdf")]
+    #[test_case(attached_document(document(Some(DOCUMENT_DATA))) ; "an_attached_pdf")]
     fn restored_media_reaches_the_wire_as_it_left_the_live_session(live: Vec<Message>) {
         let media = restored(live);
         assert_eq!(wire(&media.restored), wire(&media.live));
@@ -1145,10 +1184,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_pdf_whose_file_is_gone_reaches_the_wire_without_bytes() {
-        let media = restored(fetch_exchange(document(Some(DOCUMENT_DATA))));
-        assert_eq!(wire(&media.missing), wire(&fetch_exchange(document(None))));
+    #[test_case(fetch_exchange ; "a_fetched_pdf")]
+    #[test_case(attached_document ; "an_attached_pdf")]
+    fn a_pdf_whose_file_is_gone_reaches_the_wire_without_bytes(
+        exchange: fn(DocumentSource) -> Vec<Message>,
+    ) {
+        let media = restored(exchange(document(Some(DOCUMENT_DATA))));
+        assert_eq!(wire(&media.missing), wire(&exchange(document(None))));
     }
 
     #[test_case("anthropic/claude-sonnet-5", &["low", "medium", "high", "xhigh", "max"] ; "sonnet_5_has_no_minimal")]

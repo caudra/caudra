@@ -3,7 +3,7 @@ use std::iter;
 use std::sync::Arc;
 
 use caudra_providers::{
-    HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
+    DocumentSource, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, UserOrigin,
     active_history_items, resolve_history_head,
 };
 use caudra_storage::id::{CaudraId, SessionRef};
@@ -72,6 +72,8 @@ pub struct BeforePrompt {
     pub first: CaudraId,
     pub text: String,
     pub images: Vec<ImageSource>,
+    /// The PDFs it carried, as stored: their bytes stay in the media store.
+    pub documents: Vec<DocumentSource>,
 }
 
 /// The point before the user prompt committed as `message`, the group id its
@@ -112,12 +114,21 @@ pub fn before_prompt(items: &[HistoryItem], message: CaudraId) -> Option<BeforeP
         })
         .flatten()
         .collect();
+    let documents = group
+        .iter()
+        .filter_map(|item| match &item.kind {
+            HistoryItemKind::User { documents, .. } => Some(documents.iter().cloned()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
     Some(BeforePrompt {
         message,
         head: first.parent_id,
         first: first.id,
         text,
         images,
+        documents,
     })
 }
 

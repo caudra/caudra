@@ -143,13 +143,15 @@ enum Reply {
 struct ScriptedModel {
     replies: Receiver<Reply>,
     requests: Sender<()>,
+    /// The messages of each request a reply answers.
+    sent: Sender<Vec<Message>>,
 }
 
 impl Provider for ScriptedModel {
     fn stream_message<'a>(
         &'a self,
         _: &'a Model,
-        _: &'a [Message],
+        messages: &'a [Message],
         system: &'a str,
         _: &'a Value,
         event_tx: &'a Sender<ProviderEvent>,
@@ -160,6 +162,7 @@ impl Provider for ScriptedModel {
             let reply = if system == TITLE_SYSTEM {
                 Reply::Text(SESSION_TITLE)
             } else {
+                let _ = self.sent.send(messages.to_vec());
                 let _ = self.requests.send(());
                 self.replies.recv_async().await.expect("the script ended")
             };
@@ -257,6 +260,7 @@ fn call(
 struct Script {
     replies: Sender<Reply>,
     requests: Receiver<()>,
+    sent: Receiver<Vec<Message>>,
 }
 
 impl Script {
@@ -273,6 +277,14 @@ impl Script {
             .recv_timeout(FRAME_TIMEOUT)
             .expect("the agent asks the model");
     }
+
+    /// The messages of the latest request a reply answered.
+    fn last_sent(&self) -> Vec<Message> {
+        self.sent
+            .try_iter()
+            .last()
+            .expect("the agent asked the model")
+    }
 }
 
 type Models = Arc<Mutex<HashMap<PathBuf, Arc<ScriptedModel>>>>;
@@ -281,14 +293,17 @@ type Models = Arc<Mutex<HashMap<PathBuf, Arc<ScriptedModel>>>>;
 fn script_for(models: &Models, cwd: &Path) -> Script {
     let (replies_tx, replies) = flume::unbounded();
     let (requests_tx, requests) = flume::unbounded();
+    let (sent_tx, sent) = flume::unbounded();
     let model = ScriptedModel {
         replies,
         requests: requests_tx,
+        sent: sent_tx,
     };
     locked(models).insert(cwd.to_path_buf(), Arc::new(model));
     Script {
         replies: replies_tx,
         requests,
+        sent,
     }
 }
 
@@ -914,7 +929,8 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::StoredSession;
     use caudra_agent::tools::ToolRegistry;
-    use caudra_providers::Message;
+    use caudra_providers::model::Model;
+    use caudra_providers::{ContentBlock, DOCUMENT_UNREADABLE_PREFIX, Message, PDF_MEDIA_TYPE};
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SESSIONS_DB_LOCK_FILE, StoredOpenRun};
@@ -924,11 +940,11 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        Client, Ending, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models, OUTPUT_TOKENS,
-        PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD, SESSION_TITLE,
-        SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response, isolated,
-        isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params, parse,
-        prompt_params, script_for, stopping_slowly, titling, update_kind, updates,
+        Client, Ending, FAKE_API_KEY, FRAME_TIMEOUT, HeldStart, Host, INPUT_TOKENS, Models,
+        OUTPUT_TOKENS, PROTOCOL_VERSION, REQUEST_PERMISSION, Reply, SESSION_ID_FIELD,
+        SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response,
+        isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
+        parse, prompt_params, script_for, stopping_slowly, titling, update_kind, updates,
     };
     use crate::child_work::{CLIENT_CHILD_WORK, SUBAGENT_FINISHED, SUBAGENT_SPAWNED};
     use crate::claims::{IdleClose, SESSION_CLOSED_METHOD};
@@ -946,11 +962,13 @@ mod tests {
     };
     use crate::restore::replay_stored;
     use crate::server::{AcpHost, CONNECTION_BUDGET_BYTES, Hosting, Incoming, Server};
+    use crate::session::{BINARY_RESOURCE, PDF_PAGES_OVER_BUDGET};
     use crate::test_support::{
-        CANCELLED, CountingGuard, GUARD_PANICKED, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC,
-        PanickingGuard, RefusingGuard, SELECTED_SPEC, TestServer, history_items,
+        CANCELLED, CountingGuard, FAST_SPEC, GUARD_PANICKED, GUARD_REFUSED, HeldStarts,
+        OFFLINE_SPEC, PDF_DATA, PDF_NAME, PDF_QUESTION, PanickingGuard, RefusingGuard,
+        SELECTED_SPEC, TestServer, ZIP_MIME, blob_block, history_items,
     };
-    use crate::translate::META_NAMESPACE;
+    use crate::translate::{META_DOCUMENTS, META_NAMESPACE};
     use crate::transport::MAX_LINE_BYTES;
     use crate::{AcpParams, AcpRuntime, AcpRuntimeGuard};
 
@@ -983,6 +1001,12 @@ mod tests {
     const STEER: &str = "and rename baz too";
     const EDITED: &str = "rename qux instead";
     const RETRIED_REPLY: &str = "Renamed again.";
+    /// Lets a Claude model resolve as one that reads PDFs; nothing is sent with it.
+    const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+    /// `%PDF-1.7\n` and `<< /Type /Page >>\n` in base64. Each is a whole
+    /// number of three-byte groups, so their encodings join into a PDF's.
+    const PDF_HEADER_BASE64: &str = "JVBERi0xLjcK";
+    const PAGE_OBJECT_BASE64: &str = "PDwgL1R5cGUgL1BhZ2UgPj4K";
     const USER_TITLE: &str = "Renaming foo across the tree";
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
@@ -2170,6 +2194,159 @@ mod tests {
             assert_ne!(forked, sid);
             assert_eq!(prompts(&replayed), [PROMPT]);
             assert_eq!(prompts(&source), [PROMPT, STEER]);
+        });
+    }
+
+    fn pdf_prompt(sid: &Value, pdf: &str, message: &str) -> Value {
+        json!({
+            "sessionId": sid,
+            "prompt": [
+                {"type": "text", "text": PDF_QUESTION},
+                blob_block(pdf, Some(PDF_MEDIA_TYPE)),
+            ],
+            "_meta": {"caudra": {"messageId": message}},
+        })
+    }
+
+    /// The bytes of each PDF a request hands the model.
+    fn sent_pdfs(messages: &[Message]) -> Vec<Option<&str>> {
+        messages
+            .iter()
+            .flat_map(|message| &message.documents)
+            .map(|document| document.data.as_deref())
+            .collect()
+    }
+
+    /// The stored hash of each PDF the user's messages among `frames` list.
+    fn shown_pdfs(frames: &[Value]) -> Vec<&Value> {
+        frames
+            .iter()
+            .filter(|frame| update_kind(frame) == Some(updates::USER_MESSAGE_CHUNK))
+            .filter_map(|frame| {
+                frame["params"]["update"]["_meta"][META_NAMESPACE][META_DOCUMENTS].as_array()
+            })
+            .flatten()
+            .map(|document| &document["stored"]["sha256"])
+            .collect()
+    }
+
+    fn refusal(answer: &Value) -> &str {
+        assert_eq!(answer["error"]["code"], i32::from(ErrorCode::InvalidParams));
+        answer["error"]["data"].as_str().unwrap()
+    }
+
+    /// A PDF sent with a prompt reaches a model that reads PDFs with its
+    /// bytes, and shows by its stored hash to the session's connections. After
+    /// a restart a load shows it again, a retry sends it again, and a rewind
+    /// gives it back whole. More pages than the model reads are refused.
+    #[test]
+    fn a_pdf_prompt_survives_a_restart_a_retry_and_a_rewind() {
+        isolated_with(&[(ANTHROPIC_KEY_ENV, FAKE_API_KEY)], || {
+            let reading = |models: &Models| params(FAST_SPEC, models);
+            let mut model = Model::from_spec(FAST_SPEC).unwrap();
+            model.supports_pdf = true;
+            let too_long = format!(
+                "{PDF_HEADER_BASE64}{}",
+                PAGE_OBJECT_BASE64.repeat(model.pdf_page_budget() + 1)
+            );
+            let structured = json!({"_meta": {STRUCTURED_OUTPUT: 1}});
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, reading);
+            let mut opener = host.connect();
+            let mut observer = host.connect_as(&structured);
+            let (cwd, script) = opener.project(PROJECT);
+            let (sid, _) = opener.open(&cwd);
+            observer.load(&sid, &cwd);
+            let message = CaudraId::generate().to_string();
+            let refused = opener.request(
+                methods::SESSION_PROMPT,
+                pdf_prompt(&sid, &too_long, &message),
+            );
+            let refused = opener.response(refused);
+            script.reply(Reply::Text(REPLY));
+            let id = opener.request(
+                methods::SESSION_PROMPT,
+                pdf_prompt(&sid, PDF_DATA, &message),
+            );
+            opener.until_response(id);
+            let echoed =
+                observer.until(|frame| frame["params"]["update"]["content"]["text"] == REPLY);
+            let sent = script.last_sent();
+            until_stored(&sid, &cwd, &[REPLY]);
+            host.shutdown();
+
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, reading);
+            let script = script_for(&host.models, &cwd);
+            let mut client = host.connect_as(&structured);
+            let loaded = client.load(&sid, &cwd);
+            script.reply(Reply::Text(RETRIED_REPLY));
+            let retried = CaudraId::generate().to_string();
+            let retry = client.request(
+                methods::SESSION_RETRY,
+                json!({"sessionId": sid, "_meta": {"caudra": {"messageId": retried}}}),
+            );
+            client.until_response(retry);
+            let resent = script.last_sent();
+            let rewind = client.request(
+                methods::SESSION_REWIND,
+                json!({"sessionId": sid, "messageId": retried}),
+            );
+            let rewound = client.response(rewind);
+            host.shutdown();
+
+            assert!(
+                refusal(&refused).starts_with(PDF_PAGES_OVER_BUDGET),
+                "{refused}"
+            );
+            assert_eq!(sent_pdfs(&sent), [Some(PDF_DATA)]);
+            assert_eq!(sent_pdfs(&resent), [Some(PDF_DATA)]);
+            let shown = shown_pdfs(&echoed);
+            assert_eq!(shown.len(), 1, "{echoed:#?}");
+            assert_eq!(shown_pdfs(&loaded), shown);
+            assert_eq!(
+                rewound["result"]["prompt"],
+                json!([
+                    {"type": "text", "text": PDF_QUESTION},
+                    blob_block(PDF_DATA, Some(PDF_MEDIA_TYPE)),
+                ])
+            );
+        });
+    }
+
+    /// A model that reads no PDF is told that one came with the prompt, by
+    /// name and pages, and any other binary is refused.
+    #[test]
+    fn a_model_that_reads_no_pdf_is_told_one_was_attached() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            let mut zipped = pdf_prompt(&sid, PDF_DATA, &CaudraId::generate().to_string());
+            zipped["prompt"][1] = blob_block(PDF_DATA, Some(ZIP_MIME));
+            let refused = client.request(methods::SESSION_PROMPT, zipped);
+            let refused = client.response(refused);
+            script.reply(Reply::Text(REPLY));
+            let id = client.request(
+                methods::SESSION_PROMPT,
+                pdf_prompt(&sid, PDF_DATA, &CaudraId::generate().to_string()),
+            );
+            client.until_response(id);
+            let sent = script.last_sent();
+            host.shutdown();
+
+            assert_eq!(refusal(&refused), format!("{BINARY_RESOURCE}: {ZIP_MIME}"));
+            assert!(sent_pdfs(&sent).is_empty());
+            let note = sent
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::Text { text } if text.starts_with(DOCUMENT_UNREADABLE_PREFIX) => {
+                        Some(text)
+                    }
+                    _ => None,
+                })
+                .expect("a note in place of the PDF");
+            assert!(note.contains(PDF_NAME), "{note}");
         });
     }
 

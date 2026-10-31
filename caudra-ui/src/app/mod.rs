@@ -4502,6 +4502,7 @@ impl App {
             mode: AgentMode::Build,
             plan: self.state.plan.target(),
             images,
+            documents: Vec::new(),
             mentions,
             commits,
             preamble: Vec::new(),

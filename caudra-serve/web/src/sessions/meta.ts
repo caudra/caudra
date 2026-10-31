@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import { taskCardSchema, workflowRunSchema } from "../acp/structured"
+import { documentSchema } from "../media/schema"
 
 /** `_meta.caudra.delivery` of a prompt sent while a turn runs: a steer joins
  * the turn, a queued prompt waits for a turn of its own. */
@@ -24,7 +25,7 @@ export const TASK_TRANSCRIPT = "_caudra/task/transcript"
  * `caudra/structuredOutput`. A server that names none predates them all. */
 export const FEATURES = [
   "queue", "queue/messageId", "session/fork", "session/rewind", "session/retry", "session/rename",
-  "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript",
+  "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript", "prompt/pdf",
 ] as const
 export type Feature = (typeof FEATURES)[number]
 
@@ -154,10 +155,21 @@ export const queueRemoveSchema = z.strictObject({ sessionId: z.string(), promptI
 export const renameSchema = z.strictObject({ sessionId: z.string(), title: z.string() })
 export const renameResultSchema = z.strictObject({ title: z.string() })
 
+/** A prompt as its echo and a `session/load` replay show it. Its PDFs ride in
+ * one empty text chunk, sent to structured clients alone, whose
+ * `_meta.caudra.documents` lists them; the bytes stay in the media store. */
+export const promptEchoSchema = z.array(z.strictObject({
+  sessionUpdate: z.literal("user_message_chunk"), content: contentBlockSchema, messageId: z.string(),
+  _meta: z.strictObject({
+    caudra: z.strictObject({ documents: z.array(documentSchema), structuredOnly: z.literal(true) }),
+  }).optional(),
+}))
+
 /** A rewind as sent, and as `_caudra/session/rewound` tells every connection. */
 export const rewindSchema = z.strictObject({ sessionId: z.string(), messageId: z.string() })
 /** The prompt a rewind took back, for the composer to edit. A line that only
- * links a file in the session's directory comes back as a `resource_link`. */
+ * links a file in the session's directory comes back as a `resource_link`,
+ * and each PDF as the `application/pdf` blob `resource` it was sent as. */
 export const rewindResultSchema = z.strictObject({ prompt })
 /** `_caudra/session/retry`: the last prompt again, or `prompt` in its place.
  * Answered as `session/prompt` is, once the rerun turn ends. */

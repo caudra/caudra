@@ -95,6 +95,7 @@ fn continues_tool_loop(message: &Message) -> bool {
                     .all(|block| matches!(block, ContentBlock::ToolResult { .. }))
                 && message.tool_result_image_owners.is_empty()
                 && message.tool_result_documents.is_empty()
+                && message.documents.is_empty()
         }
     }
 }

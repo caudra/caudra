@@ -38,6 +38,8 @@ pub(crate) const PAGE_BYTES: usize = 64 * 1024;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
 const STRUCTURED_FIELDS: [&str; 5] = ["output", "card", "preview", "annotation", "documents"];
+/// Marks an update in `_meta.caudra` that only a structured client is sent.
+pub(crate) const STRUCTURED_ONLY: &str = "structuredOnly";
 pub(crate) const REQUIRED: &str =
     "Initialize with caudra/structuredOutput: 1 to read structured output";
 const INVALID_PAGE: &str =
@@ -543,7 +545,7 @@ pub(crate) fn legacy(line: &str) -> Legacy {
     else {
         return Legacy::Unchanged;
     };
-    if fields.remove("structuredOnly").is_some() {
+    if fields.remove(STRUCTURED_ONLY).is_some() {
         return Legacy::Dropped;
     }
     let mut changed = false;

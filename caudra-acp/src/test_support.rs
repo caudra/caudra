@@ -80,6 +80,18 @@ const BLESS: &str = "CAUDRA_ACP_BLESS";
 /// Stand for the ids every test makes up anew, in a fixture.
 pub(crate) const FIXTURE_SESSION_ID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
 pub(crate) const FIXTURE_MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
+/// A one-page PDF, as a prompt's `resource` block carries it.
+pub(crate) const PDF_DATA: &str = "JVBERi0xLjcKMSAwIG9iago8PCAvVHlwZSAvUGFnZSA+PgplbmRvYmoK";
+pub(crate) const PDF_NAME: &str = "Q3 report.pdf";
+/// Where the web composer says [`PDF_NAME`] came from.
+pub(crate) const PDF_URI: &str = "attachment:0c1d/Q3%20report.pdf";
+pub(crate) const PDF_QUESTION: &str = "What does the report conclude?";
+pub(crate) const ZIP_MIME: &str = "application/zip";
+
+/// A prompt block carrying `data` as `mime`, as the web composer sends a PDF.
+pub(crate) fn blob_block(data: &str, mime: Option<&str>) -> Value {
+    json!({"type": "resource", "resource": {"uri": PDF_URI, "blob": data, "mimeType": mime}})
+}
 
 /// What `settling` comes to, which `what` names, failing the test once
 /// [`SETTLE_TIMEOUT`] passes rather than waiting on it for good.

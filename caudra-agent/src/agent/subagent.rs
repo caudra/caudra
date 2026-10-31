@@ -659,6 +659,7 @@ impl TurnSettings {
             mode: self.mode.clone(),
             plan: self.plan.clone(),
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),

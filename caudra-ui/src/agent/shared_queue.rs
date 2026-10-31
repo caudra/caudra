@@ -1264,6 +1264,7 @@ mod tests {
             mode,
             plan: None,
             images: Vec::new(),
+            documents: Vec::new(),
             mentions: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),

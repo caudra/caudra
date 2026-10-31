@@ -29,7 +29,9 @@ use caudra_agent::{
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
-use caudra_providers::{ThinkingConfig, add_cost};
+use caudra_providers::{
+    DocumentSource, PDF_MEDIA_TYPE, ThinkingConfig, Timeouts, add_cost, provider,
+};
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
 use caudra_storage::paths;
@@ -67,10 +69,18 @@ const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
     "a file resource link must name a file in the session's directory";
 const FILE_SCHEME: &str = "file";
-/// The agent reads a prompt's text and images and would drop any other
+/// The agent reads a prompt's text, images and PDFs and would drop any other
 /// binary unread, so a prompt carrying one is refused instead.
-const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
+pub(crate) const BINARY_RESOURCE: &str = "Caudra cannot pass a binary resource to the model";
 const UNTYPED_BLOB: &str = "no MIME type";
+const MIB: usize = 1024 * 1024;
+/// What one prompt's PDFs may total, decoded, so a request that
+/// carries them stays well inside what providers accept.
+const MAX_PROMPT_PDF_BYTES: usize = 16 * MIB;
+const MAX_PROMPT_PDF_BASE64: usize = MAX_PROMPT_PDF_BYTES.div_ceil(3) * 4;
+pub(crate) const PDFS_TOO_LARGE: &str = "this prompt's PDFs are too large to send";
+pub(crate) const PDF_PAGES_OVER_BUDGET: &str =
+    "this prompt's PDFs have more pages than the model reads in one request";
 /// The runs the agent tags its work between turns with, which no stored turn
 /// holds.
 const BETWEEN_TURNS: [u64; 5] = [
@@ -301,9 +311,12 @@ impl SessionState {
         let link_root = (!self.remote)
             .then(|| self.cwd.canonicalize().ok())
             .flatten();
-        let (message, images, linked) = extract_prompt_content(blocks, link_root.as_deref())?;
+        let content = extract_prompt_content(blocks, link_root.as_deref())?;
+        if !content.documents.is_empty() {
+            check_page_budget(&content.documents, &self.reading_model())?;
+        }
         let catalog = self.catalog();
-        let (preamble, prompt) = match catalog.route(&message) {
+        let (preamble, prompt) = match catalog.route(&content.text) {
             None => (Vec::new(), None),
             Some(Invocation::Compact) => return Ok(Submission::Compact),
             Some(Invocation::Skill(name)) => {
@@ -334,9 +347,10 @@ impl SessionState {
         let mut input = AgentInput {
             preamble,
             prompt,
-            ..self.input(message, images, message_id)
+            documents: content.documents,
+            ..self.input(content.text, content.images, message_id)
         };
-        for mention in linked {
+        for mention in content.linked {
             if !input.mentions.contains(&mention) {
                 input.mentions.push(mention);
             }
@@ -357,6 +371,7 @@ impl SessionState {
             mode: self.current_mode.clone(),
             plan: self.plan.clone(),
             images,
+            documents: Vec::new(),
             commits: Vec::new(),
             preamble: Vec::new(),
             thinking: self.thinking.clone(),
@@ -364,6 +379,16 @@ impl SessionState {
             prompt: None,
             resume: false,
         }
+    }
+
+    /// The session's model as its provider adjusts it, as the agent runs it,
+    /// which alone says whether it reads PDFs.
+    fn reading_model(&self) -> Model {
+        let mut model = self.model.clone();
+        if let Err(error) = provider::adjust_model(&mut model, Timeouts::default()) {
+            warn!(model = %model.id, %error, "PDF support unknown");
+        }
+        model
     }
 
     pub(crate) fn set_model(&mut self, model: Model) -> Result<(), AcpError> {
@@ -806,7 +831,10 @@ impl EventPump {
                         if card_fields.get("preview").is_some() && announced.contains_key(&id) {
                             let mut update = translate::tool_delta(&id, &name);
                             structured::extend(&mut update, card_fields);
-                            structured::extend(&mut update, json!({ "structuredOnly": true }));
+                            structured::extend(
+                                &mut update,
+                                json!({ structured::STRUCTURED_ONLY: true }),
+                            );
                             turn.update(update, answers, run);
                         }
                         continue;
@@ -1171,29 +1199,55 @@ pub(crate) fn mentions_in(message: &str, cwd: &Path, remote: bool) -> Vec<Mentio
     found.into_iter().map(|(_, mention)| mention).collect()
 }
 
-/// A prompt's text and images, and the files its resource links name in
-/// `root`, which the agent reads as it reads an `@` mention, the link
+/// What a prompt's blocks give the agent.
+#[derive(Debug, Default)]
+struct PromptContent {
+    text: String,
+    images: Vec<ImageSource>,
+    documents: Vec<DocumentSource>,
+    /// The files its resource links name in the session's directory.
+    linked: Vec<Mention>,
+}
+
+/// A prompt's text, images and PDFs, and the files its resource links name
+/// in `root`, which the agent reads as it reads an `@` mention, the link
 /// written into the text as one.
 fn extract_prompt_content(
     blocks: &[ContentBlock],
     root: Option<&Path>,
-) -> Result<(String, Vec<ImageSource>, Vec<Mention>), AcpError> {
-    let mut text = String::new();
-    let mut images = Vec::new();
-    let mut linked = Vec::new();
+) -> Result<PromptContent, AcpError> {
+    let mut content = PromptContent::default();
+    let mut pdf_base64 = 0;
 
     for block in blocks {
         match block {
-            ContentBlock::Text(TextContent { text: t, .. }) => append(&mut text, t),
+            ContentBlock::Text(TextContent { text, .. }) => append(&mut content.text, text),
             ContentBlock::Image(ImageContent {
                 data, mime_type, ..
-            }) => images.push(ImageSource::new(
+            }) => content.images.push(ImageSource::new(
                 image_media_type(mime_type),
                 Arc::from(data.as_str()),
             )),
             ContentBlock::Resource(res) => match &res.resource {
                 EmbeddedResourceResource::TextResourceContents(trc) => {
-                    append(&mut text, &format!("--- {} ---\n{}", trc.uri, trc.text));
+                    append(
+                        &mut content.text,
+                        &format!("--- {} ---\n{}", trc.uri, trc.text),
+                    );
+                }
+                EmbeddedResourceResource::BlobResourceContents(blob)
+                    if blob.mime_type.as_deref() == Some(PDF_MEDIA_TYPE) =>
+                {
+                    pdf_base64 += blob.blob.len();
+                    if pdf_base64 > MAX_PROMPT_PDF_BASE64 {
+                        return Err(invalid_params(&format!(
+                            "{PDFS_TOO_LARGE}: together they may total {} MiB",
+                            MAX_PROMPT_PDF_BYTES / MIB
+                        )));
+                    }
+                    let document = DocumentSource::attached(&blob.uri, &blob.blob)
+                        .map_err(|error| invalid_params(&format!("{}: {error}", blob.uri)))?;
+                    content.documents.push(document);
                 }
                 EmbeddedResourceResource::BlobResourceContents(blob) => {
                     return Err(unreadable(blob.mime_type.as_deref()));
@@ -1207,17 +1261,17 @@ fn extract_prompt_content(
                     .flatten()
                 {
                     Some(mention) => {
-                        append(&mut text, &mention.raw);
-                        linked.push(mention);
+                        append(&mut content.text, &mention.raw);
+                        content.linked.push(mention);
                     }
-                    None => append(&mut text, &format!("[Resource: {}]", link.uri)),
+                    None => append(&mut content.text, &format!("[Resource: {}]", link.uri)),
                 }
             }
             _ => {}
         }
     }
 
-    Ok((text, images, linked))
+    Ok(content)
 }
 
 fn unreadable(mime: Option<&str>) -> AcpError {
@@ -1225,6 +1279,21 @@ fn unreadable(mime: Option<&str>) -> AcpError {
         "{BINARY_RESOURCE}: {}",
         mime.unwrap_or(UNTYPED_BLOB)
     ))
+}
+
+/// Refuses PDFs `model` reads but could not take in one request, which the
+/// request would otherwise cut to notes. A model that reads no PDF gets a
+/// note for each instead.
+fn check_page_budget(documents: &[DocumentSource], model: &Model) -> Result<(), AcpError> {
+    let pages: usize = documents.iter().map(|document| document.page_count).sum();
+    let budget = model.pdf_page_budget();
+    if model.supports_pdf && pages > budget {
+        return Err(invalid_params(&format!(
+            "{PDF_PAGES_OVER_BUDGET}: about {pages} pages, and {} reads at most {budget}",
+            model.id
+        )));
+    }
+    Ok(())
 }
 
 /// The file a `file:` link names, as a mention relative to `root`, which it
@@ -1274,6 +1343,7 @@ mod tests {
     use caudra_agent::types::{ToolDoneEvent, ToolStartEvent, TurnCompleteEvent};
     use caudra_agent::{DoneReason, History, SubagentInfo, steering_queue};
     use caudra_config::FeatureFlags;
+    use caudra_providers::pdf::AttachedPdfError;
     use caudra_providers::{
         Billing, ContentBlock as MsgBlock, Role, TokenUsage, expand_message_in,
     };
@@ -1294,8 +1364,9 @@ mod tests {
     use crate::restore::{restored_mode, restored_plan};
     use crate::server::SessionSlot;
     use crate::test_support::{
-        ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, PLAN_FILE, PROMPT_ID,
-        TestServer, caller, no_server, owed, permission_manager, stored_local_plan,
+        ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC, PDF_DATA,
+        PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block, caller,
+        no_server, owed, permission_manager, stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID, PromptIdentity};
 
@@ -2429,14 +2500,14 @@ mod tests {
         let (_temp, root, _) = linked_tree();
         let mention = Mention::new(LINKED_FILE, None);
 
-        let (text, _, linked) = extract_prompt_content(
+        let content = extract_prompt_content(
             &prompt_linking(&file_uri(&root.join(LINKED_FILE))),
             Some(&root),
         )
         .unwrap();
 
-        assert_eq!(text, format!("{LINK_TEXT}\n{}", mention.raw));
-        assert_eq!(linked, [mention]);
+        assert_eq!(content.text, format!("{LINK_TEXT}\n{}", mention.raw));
+        assert_eq!(content.linked, [mention]);
     }
 
     /// What is no file in a local tree stays the marker it always was.
@@ -2447,11 +2518,11 @@ mod tests {
         let (_temp, root, _) = linked_tree();
         let uri = uri(&root);
 
-        let (text, _, linked) =
+        let content =
             extract_prompt_content(&prompt_linking(&uri), local.then_some(root.as_path())).unwrap();
 
-        assert_eq!(text, format!("{LINK_TEXT}\n[Resource: {uri}]"));
-        assert!(linked.is_empty());
+        assert_eq!(content.text, format!("{LINK_TEXT}\n[Resource: {uri}]"));
+        assert!(content.linked.is_empty());
     }
 
     #[test_case(|_, outside| outside.to_owned() ; "outside_the_tree")]
@@ -2470,23 +2541,102 @@ mod tests {
         );
     }
 
-    const PDF_MIME: &str = "application/pdf";
+    const NOT_PDF_DATA: &str = "aGVsbG8=";
 
-    #[test_case(Some(PDF_MIME), PDF_MIME ; "pdf")]
+    fn blob_prompt(blobs: &[Value]) -> Vec<ContentBlock> {
+        let text = json!({"type": "text", "text": LINK_TEXT});
+        serde_json::from_value(json!(iter::once(&text).chain(blobs).collect::<Vec<_>>())).unwrap()
+    }
+
+    fn refusal(blobs: &[Value]) -> Value {
+        let refused = extract_prompt_content(&blob_prompt(blobs), None).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        refused.data.unwrap()
+    }
+
+    #[test_case(Some(ZIP_MIME), ZIP_MIME ; "zip")]
     #[test_case(None, UNTYPED_BLOB ; "untyped")]
-    fn a_binary_resource_is_refused_naming_its_type(mime: Option<&str>, named: &str) {
-        let blocks: Vec<ContentBlock> = serde_json::from_value(json!([
-            {"type": "text", "text": LINK_TEXT},
-            {"type": "resource", "resource": {"uri": WEB_LINK, "blob": "JVBERi0=", "mimeType": mime}},
-        ]))
+    fn a_binary_resource_other_than_a_pdf_is_refused_naming_its_type(
+        mime: Option<&str>,
+        named: &str,
+    ) {
+        assert_eq!(
+            refusal(&[blob_block(PDF_DATA, mime)]),
+            json!(format!("{BINARY_RESOURCE}: {named}"))
+        );
+    }
+
+    #[test]
+    fn a_pdf_resource_reaches_the_agent_as_a_document() {
+        let content = extract_prompt_content(
+            &blob_prompt(&[blob_block(PDF_DATA, Some(PDF_MEDIA_TYPE))]),
+            None,
+        )
         .unwrap();
 
-        let refused = extract_prompt_content(&blocks, None).unwrap_err();
-
-        assert_eq!(refused.code, ErrorCode::InvalidParams);
+        assert_eq!(content.text, LINK_TEXT);
+        let [document] = content.documents.as_slice() else {
+            panic!("one document: {:?}", content.documents);
+        };
         assert_eq!(
-            refused.data,
-            Some(json!(format!("{BINARY_RESOURCE}: {named}")))
+            (document.url.as_str(), document.filename.as_deref()),
+            (PDF_URI, Some(PDF_NAME))
         );
+        assert_eq!(document.page_count, 1);
+        assert_eq!(document.data.as_deref(), Some(PDF_DATA));
+    }
+
+    #[test]
+    fn a_pdf_resource_that_is_no_pdf_is_refused() {
+        assert_eq!(
+            refusal(&[blob_block(NOT_PDF_DATA, Some(PDF_MEDIA_TYPE))]),
+            json!(format!("{PDF_URI}: {}", AttachedPdfError::NotPdf))
+        );
+    }
+
+    /// The cap holds for the prompt's PDFs together, and is checked before
+    /// any of them is decoded.
+    #[test]
+    fn pdfs_past_the_size_cap_are_refused() {
+        let half = format!("{PDF_DATA}{}", "A".repeat(MAX_PROMPT_PDF_BASE64 / 2));
+        let pdfs = [&half, &half].map(|data| blob_block(data, Some(PDF_MEDIA_TYPE)));
+
+        let refused = refusal(&pdfs);
+
+        assert!(
+            refused.as_str().unwrap().starts_with(PDFS_TOO_LARGE),
+            "{refused}"
+        );
+    }
+
+    /// A model that reads PDFs refuses more pages than one request holds; a
+    /// model that reads none takes any, each as a note.
+    #[test_case(true, 0, true ; "within_the_budget")]
+    #[test_case(true, 1, false ; "past_the_budget")]
+    #[test_case(false, 1, true ; "a_model_without_pdf_input")]
+    fn the_page_budget_bounds_a_prompts_pdfs(supports_pdf: bool, extra: usize, accepted: bool) {
+        let mut model = Model::from_spec(FAST_SPEC).unwrap();
+        model.supports_pdf = true;
+        let budget = model.pdf_page_budget();
+        model.supports_pdf = supports_pdf;
+        let document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
+        let documents = [
+            DocumentSource {
+                page_count: budget - 1 + extra,
+                ..document.clone()
+            },
+            document,
+        ];
+
+        let checked = check_page_budget(&documents, &model);
+
+        assert_eq!(checked.is_ok(), accepted);
+        if let Err(refused) = checked {
+            let detail = refused.data.unwrap();
+            assert!(
+                detail.as_str().unwrap().starts_with(PDF_PAGES_OVER_BUDGET),
+                "{detail}"
+            );
+        }
     }
 }

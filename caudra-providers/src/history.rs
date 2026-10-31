@@ -93,6 +93,10 @@ pub enum HistoryItemKind {
         standing_reminder: Option<StandingReminderKind>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         retained_output_refs: Vec<ToolOutputRef>,
+        /// PDFs the user attached, on the message's first item. Stored as
+        /// tool result documents are, without their bytes.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        documents: Vec<DocumentSource>,
     },
     AssistantText {
         text: String,
@@ -505,6 +509,17 @@ fn validate_history_graph(
 }
 
 fn expand_user_message(message: &Message) -> Vec<HistoryItemKind> {
+    let mut kinds = expand_user_blocks(message);
+    if let Some(HistoryItemKind::User { documents, .. }) = kinds
+        .iter_mut()
+        .find(|kind| matches!(kind, HistoryItemKind::User { .. }))
+    {
+        documents.clone_from(&message.documents);
+    }
+    kinds
+}
+
+fn expand_user_blocks(message: &Message) -> Vec<HistoryItemKind> {
     let origin = match message.kind {
         MessageKind::Observation => UserOrigin::Observation,
         MessageKind::Mention => UserOrigin::Mention,
@@ -525,6 +540,7 @@ fn expand_user_message(message: &Message) -> Vec<HistoryItemKind> {
         || message.standing_reminder.is_some()
         || message.peer_event.is_some()
         || !message.retained_output_refs.is_empty()
+        || !message.documents.is_empty()
     {
         kinds.push(user_kind(String::new(), Vec::new(), message, origin));
     }
@@ -678,6 +694,7 @@ fn user_kind(
         peer_event: message.peer_event.clone().map(Box::new),
         standing_reminder: message.standing_reminder.clone(),
         retained_output_refs: message.retained_output_refs.clone(),
+        documents: Vec::new(),
     }
 }
 
@@ -805,6 +822,7 @@ fn assistant_kind(
             peer_event: None,
             standing_reminder: None,
             retained_output_refs: Vec::new(),
+            documents: Vec::new(),
         },
     }
 }
@@ -967,7 +985,9 @@ fn project_group(items: &[HistoryItem]) -> Message {
                 peer_event,
                 standing_reminder,
                 retained_output_refs,
+                documents,
             } => {
+                message.documents.extend(documents.iter().cloned());
                 for reference in retained_output_refs {
                     if !message.retained_output_refs.contains(reference) {
                         message.retained_output_refs.push(reference.clone());
@@ -1001,7 +1021,9 @@ fn project_group(items: &[HistoryItem]) -> Message {
                         .cloned()
                         .map(|source| ContentBlock::Image { source }),
                 );
-                if !text.is_empty() || (images.is_empty() && !has_tool_results) {
+                if !text.is_empty()
+                    || (images.is_empty() && documents.is_empty() && !has_tool_results)
+                {
                     message
                         .content
                         .push(ContentBlock::Text { text: text.clone() });
@@ -1830,6 +1852,7 @@ mod tests {
             peer_event: None,
             standing_reminder: None,
             retained_output_refs: Vec::new(),
+            documents: Vec::new(),
         }
     }
 
@@ -1913,6 +1936,30 @@ mod tests {
         assert_eq!(
             serde_json::to_value(projected).unwrap(),
             serde_json::to_value(messages).unwrap()
+        );
+    }
+
+    /// The documents ride on the prompt's first item, and a prompt that is
+    /// only a PDF gains no empty text on the way back.
+    #[test_case("" ; "the_pdf_alone")]
+    #[test_case(FIRST_TURN ; "with_text")]
+    fn a_prompt_pdf_projects_back_onto_its_message(text: &str) {
+        let message = Message {
+            documents: vec![document(None)],
+            ..Message::user_with_images(text.into(), Vec::new())
+        };
+        let items = expand_message(&message, None);
+        assert!(matches!(
+            &items[0].kind,
+            HistoryItemKind::User { documents, .. } if *documents == message.documents
+        ));
+
+        let projected = project_messages(&items).unwrap();
+
+        assert_eq!(projected[0].documents, message.documents);
+        assert_eq!(
+            serde_json::to_value(&projected).unwrap(),
+            serde_json::to_value(from_ref(&message)).unwrap()
         );
     }
 

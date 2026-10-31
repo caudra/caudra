@@ -17,7 +17,7 @@ use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
 use crate::session::{SessionState, Submission, TurnOutput, mentions_in};
-use crate::translate::{prompt_blocks, prompt_echo, user_blocks};
+use crate::translate::{documents_update, prompt_blocks, prompt_echo, user_blocks};
 use crate::turn::{Echo, OwedPrompt, PromptDirective, TurnEnd};
 
 /// Takes a running session back to before one of its prompts, as the TUI's
@@ -102,7 +102,13 @@ impl Server {
                     outbound.notify_ext(SESSION_REWOUND, rewound);
                     let prompt = smol::unblock(move || {
                         let root = root.and_then(|root| root.canonicalize().ok());
-                        prompt_blocks(&before.text, &before.images, &media, root.as_deref())
+                        prompt_blocks(
+                            &before.text,
+                            &before.images,
+                            &before.documents,
+                            &media,
+                            root.as_deref(),
+                        )
                     })
                     .await;
                     ext_response(&Rewound { prompt })
@@ -241,18 +247,21 @@ impl Retry {
                 (*input, echo)
             }
             Rerun::Same(template) => {
-                let blocks = prompt_blocks(&before.text, &before.images, &media, None);
+                let blocks = prompt_blocks(&before.text, &before.images, &[], &media, None);
                 let input = AgentInput {
                     mentions: mentions_in(&before.text, &cwd, remote),
                     message: before.text,
                     images: before.images,
+                    documents: before.documents,
                     ..*template
                 };
                 let id = input
                     .message_id
                     .unwrap_or_else(CaudraId::generate)
                     .to_string();
-                (input, user_blocks(blocks, &id))
+                let mut updates = user_blocks(blocks, &id);
+                updates.extend(documents_update(&input.documents, &id));
+                (input, updates)
             }
         })
         .await;
@@ -281,7 +290,7 @@ mod tests {
     use agent_client_protocol_schema::v1::{ErrorCode, ForkSessionRequest};
     use caudra_agent::mentions::Mention;
     use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
-    use caudra_providers::Message;
+    use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::SessionRef;
     use serde_json::json;
     use tempfile::TempDir;
@@ -292,8 +301,8 @@ mod tests {
     use crate::errors::SESSION_ENDED;
     use crate::outbound::AskKind;
     use crate::test_support::{
-        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PROMPT_ID, TestServer, project_dir,
-        state_dir, web_fixture,
+        FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI, PROMPT_ID,
+        TestServer, project_dir, state_dir, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
 
@@ -378,7 +387,7 @@ mod tests {
         let rest = format!("{PROMPT_TEXT} @{LINKED_FILE}\n{lines}");
         let text = format!("{PROMPT_TEXT}\n@{LINKED_FILE}\n{rest}");
 
-        let blocks = prompt_blocks(&text, &[], &MediaStore::new(&state_dir()), Some(&root));
+        let blocks = prompt_blocks(&text, &[], &[], &MediaStore::new(&state_dir()), Some(&root));
 
         let uri = Url::from_file_path(root.join(LINKED_FILE)).unwrap();
         assert_eq!(
@@ -424,8 +433,9 @@ mod tests {
         };
         web_fixture("session-rewind", &json!(target));
         let image = ImageSource::new(ImageMediaType::Png, Arc::from(IMAGE_DATA));
+        let document = DocumentSource::attached(PDF_URI, PDF_DATA).unwrap();
         let media = MediaStore::new(&state_dir());
-        let prompt = prompt_blocks(PROMPT_TEXT, &[image], &media, None);
+        let prompt = prompt_blocks(PROMPT_TEXT, &[image], &[document], &media, None);
         web_fixture("session-rewind-result", &json!(Rewound { prompt }));
         let retry = RetryRequest {
             session_id: SessionId::from(FIXTURE_SESSION_ID),

@@ -1,0 +1,34 @@
+[
+  {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+      "type": "text",
+      "text": "What does the report conclude?"
+    },
+    "messageId": "CUhBfhm2csHNXtpwnyEjF"
+  },
+  {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+      "type": "text",
+      "text": ""
+    },
+    "messageId": "CUhBfhm2csHNXtpwnyEjF",
+    "_meta": {
+      "caudra": {
+        "documents": [
+          {
+            "url": "attachment:0c1d/Q3%20report.pdf",
+            "filename": "Q3 report.pdf",
+            "page_count": 1,
+            "stored": {
+              "sha256": "3157d752b1e09e5bb2669f658a00d4f4ce7ac4e250cfba29ccff29eb6af95c24",
+              "bytes": 42
+            }
+          }
+        ],
+        "structuredOnly": true
+      }
+    }
+  }
+]

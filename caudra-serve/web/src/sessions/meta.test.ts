@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from "node:fs"
 import type { ZodType } from "zod"
 
 import {
-  FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema,
+  FEATURES, agentExtensionsSchema, favoriteCatalogSchema, favoriteParamsSchema, forkBeforeSchema, promptEchoSchema,
   promptMetaSchema, queueChangedSchema, queueEditSchema, queueListSchema, queueMoveSchema, queueRemoveSchema,
   queuedPromptSchema, renameResultSchema, renameSchema, retrySchema, rewindResultSchema, rewindSchema,
   sessionChangeSchema, sessionListRequestSchema, sessionListSchema, sessionMatchSchema, sessionPageSchema,
@@ -16,6 +16,7 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/initialize-extensions.json": agentExtensionsSchema,
   "acp/models-favorite.json": favoriteParamsSchema,
   "acp/models-list.json": favoriteCatalogSchema,
+  "acp/prompt-echo.json": promptEchoSchema,
   "acp/prompt-queued.json": queuedPromptSchema,
   "acp/queue-changed.json": queueChangedSchema,
   "acp/queue-edit.json": queueEditSchema,
