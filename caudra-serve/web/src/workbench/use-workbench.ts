@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 
 import { WorkbenchError, type workbenchClient } from "./client"
 import { readDrafts, writeDrafts } from "./drafts"
+import { registerEditors } from "./editors"
 import { dirty, errorMessage, receiveSnapshot, savedDocument, saveFailure, snapshot, type Document } from "./model"
 import type { GitStatus, Tree, WorkbenchEvent } from "./schema"
 
@@ -196,6 +197,8 @@ export function useWorkbench(client: ReturnType<typeof workbenchClient>, active:
     window.addEventListener("beforeunload", prevent)
     return () => { window.removeEventListener("beforeunload", prevent); writeDrafts(client.worktreeId, docs.current, sessionStorage) }
   }, [client.worktreeId])
+
+  useEffect(() => registerEditors(client.worktreeId, { documents, read, refresh }), [client.worktreeId, documents, read, refresh])
 
   return { children, expanded, setExpanded, includeIgnored, setIncludeIgnored, status, documents, error, watch, revision, backupFailed, open, close, read, save, update, loadChildren, refresh }
 }

@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input"
 import { usePanel } from "@/router"
 import { sendSearch } from "./client"
 import { errorMessage } from "./model"
+import { Replacements } from "./replace"
 import type { SearchRequest, WorkbenchEvent } from "./schema"
 import { useWorkbenchClient, useWorktree } from "./use-worktree"
 import "./workbench.css"
@@ -16,19 +17,22 @@ export type PickerKind = "quick" | "search"
 
 export default function WorkbenchPicker({ kind, close }: { kind: PickerKind; close: () => void }) {
   const worktree = useWorktree()
+  const [busy, setBusy] = useState(false)
   const title = kind === "quick" ? "Quick open" : "Search project"
-  return <Dialog open onOpenChange={open => { if (!open) close() }}>
-    <DialogContent className="workbench flex max-h-[85dvh] flex-col sm:max-w-xl">
-      <DialogHeader><DialogTitle>{title}</DialogTitle><DialogDescription>{worktree ? worktree.root : "Choose a session in a Git worktree to browse its files."}</DialogDescription></DialogHeader>
-      {worktree && <Picker key={worktree.id} id={worktree.id} kind={kind} close={close} />}
+  return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
+    <DialogContent className="workbench wb-picker flex max-h-[85dvh] flex-col sm:max-w-xl" showCloseButton={!busy}>
+      <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : "Choose a session in a Git worktree to browse its files."}</DialogDescription></DialogHeader>
+      {worktree && <Picker key={worktree.id} id={worktree.id} kind={kind} close={close} busy={busy} setBusy={setBusy} />}
     </DialogContent>
   </Dialog>
 }
 
-function Picker({ id, kind, close }: { id: string; kind: PickerKind; close: () => void }) {
+function Picker({ id, kind, close, busy, setBusy }: { id: string; kind: PickerKind; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
   const client = useWorkbenchClient(id)
   const { setPanel } = usePanel()
   const [query, setQuery] = useState("")
+  const [replacing, setReplacing] = useState(false)
+  const [replacement, setReplacement] = useState("")
   const [ignored, setIgnored] = useState(false)
   const [options, setOptions] = useState<Pick<SearchRequest, "regex" | "case_sensitive" | "whole_word" | "include" | "exclude">>({})
   const [paths, setPaths] = useState<string[]>([])
@@ -46,6 +50,7 @@ function Picker({ id, kind, close }: { id: string; kind: PickerKind; close: () =
   }, [hits])
   const locations = kind === "quick" ? paths.map(path => ({ path, line: 1 })) : [...groups.values()].flat()
   const open = (path: string, line = 1) => { setPanel("files", { file: `${path}:${line}` }); close() }
+  const replacementRequest = { query, replacement, include_ignored: ignored, ...options }
 
   useEffect(() => {
     const id = ++run.current
@@ -53,6 +58,7 @@ function Picker({ id, kind, close }: { id: string; kind: PickerKind; close: () =
     setPaths([])
     setHits([])
     setError(null)
+    if (replacing) return
     if (kind === "search" && !query) { setPhase("Type to search"); return }
     setPhase("Searching…")
     let disposed = false
@@ -100,21 +106,29 @@ function Picker({ id, kind, close }: { id: string; kind: PickerKind; close: () =
       connection?.close()
       if (socket.current === connection) socket.current = null
     }
-  }, [client, kind, query, ignored, options])
+  }, [client, kind, query, ignored, options, replacing])
   useEffect(() => { results.current?.querySelector(`[data-result="${selection}"]`)?.scrollIntoView({ block: "nearest" }) }, [selection])
 
   let index = 0
   return <>
+    <fieldset disabled={busy} className="grid shrink-0 gap-3">
+    <div className="flex items-center gap-2">
+      {kind === "search" && <button className="wb-action shrink-0 border" aria-label={replacing ? "Hide replace" : "Show replace"} aria-expanded={replacing} onClick={() => setReplacing(value => !value)}>{replacing ? "−" : "+"}</button>}
     <Input autoFocus aria-label={kind === "quick" ? "File name" : "Search query"} value={query} placeholder={kind === "quick" ? "Find a file…" : "Search file contents…"} onChange={event => setQuery(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false}
       onKeyDown={event => {
+        if (replacing) return
         if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setSelection(current => Math.max(0, Math.min(locations.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)))) }
         if (event.key === "Enter" && locations[selection]) { event.preventDefault(); open(locations[selection].path, locations[selection].line) }
       }} />
+    </div>
+    {replacing && <div className="flex flex-col gap-1"><Input aria-label="Replacement text" placeholder="Replace with…" value={replacement} onChange={event => setReplacement(event.target.value)} autoCapitalize="none" autoCorrect="off" spellCheck={false} />{options.regex && <p className="text-xs text-muted-foreground">Capture groups use $1 or {"${name}"}. Use $$ for a literal $.</p>}</div>}
     <div className="flex flex-wrap gap-x-4 text-xs">
       {kind === "search" && ([['regex', 'Regex'], ['case_sensitive', 'Match case'], ['whole_word', 'Whole word']] as const).map(([key, label]) => <label className="flex min-h-11 items-center gap-2" key={key}><input type="checkbox" checked={options[key] ?? false} onChange={event => setOptions(options => ({ ...options, [key]: event.target.checked }))} />{label}</label>)}
       <label className="flex min-h-11 items-center gap-2"><input type="checkbox" checked={ignored} onChange={event => setIgnored(event.target.checked)} />Include ignored</label>
     </div>
     {kind === "search" && <div className="flex gap-2"><Input aria-label="Include glob" placeholder="Include, e.g. **/*.rs" value={options.include ?? ""} onChange={event => setOptions(options => ({ ...options, include: event.target.value }))} /><Input aria-label="Exclude glob" placeholder="Exclude, e.g. target/**" value={options.exclude ?? ""} onChange={event => setOptions(options => ({ ...options, exclude: event.target.value }))} /></div>}
+    </fieldset>
+    {replacing ? <Replacements key={JSON.stringify(replacementRequest)} client={client} request={replacementRequest} busy={busy} setBusy={setBusy} close={close} /> : <>
     <div className="flex items-center justify-between text-xs text-muted-foreground"><span role="status">{phase}{hits.length > 0 ? ` · ${hits.length} matches` : ""}</span>{kind === "search" && phase === "Searching…" && <button className="wb-action" onClick={() => { if (socket.current?.readyState === WebSocket.OPEN) sendSearch(socket.current, { op: "cancel", id: run.current }) }}>Cancel search</button>}</div>
     {error && <p role="alert" className="wb-error">{error}</p>}
     <div ref={results} className="min-h-0 overflow-auto overscroll-contain" aria-label="Search results">
@@ -129,5 +143,6 @@ function Picker({ id, kind, close }: { id: string; kind: PickerKind; close: () =
         })}
       </section>)}
     </div>
+    </>}
   </>
 }
