@@ -3,7 +3,7 @@ import { parsePatchFiles, type FileDiffMetadata, type FileContents } from "@pier
 
 import { Button } from "@/components/ui/button"
 import { BoundedText } from "@/chat/tool-card"
-import { NoncedFileDiff } from "@/chat/pierre-csp"
+import { NoncedFileDiff } from "@/lib/pierre-csp"
 
 const MAX_DIFF_CHARS = 256 * 1024
 
