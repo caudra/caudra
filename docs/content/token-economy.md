@@ -46,7 +46,7 @@ task("find auth") ───────►  file_glob, file_grep ×6, file_read 
 one line stays              ~20k tokens stay outside main
 ```
 
-**MCP code mode.** An MCP server with 100 tools would ship 100 definitions in every request. Caudra sends none of them, and the model calls your servers from Python in the one fixed [`code`](/docs/code/) tool. It learns their tools from a compact server list, searches for the rest, and filters results in the snippet, so only what it keeps reaches the context. A server that connects or changes its tools never touches the cached prefix. See [Code mode](/docs/mcp/#code-mode).
+**MCP code mode.** An MCP server with 100 tools would ship 100 definitions in every request. Caudra sends none of them, and the model calls your servers from JavaScript in the one fixed [`code`](/docs/code/) tool. It learns their tools from a compact server list, searches for the rest, and filters results in the snippet, so only what it keeps reaches the context. A server that connects or changes its tools never touches the cached prefix. See [Code mode](/docs/mcp/#code-mode).
 
 **Tools as `code` modules.** Image generation, the host description, workflows, and automations are [modules of the `code` tool](/docs/code/#modules) rather than tools of their own. The `code` description carries one line for each, and the model loads a module's full reference with `help()` only when it needs it. The request array stays short for every model and never changes mid-session, so the prompt cache holds.
 
@@ -68,7 +68,7 @@ With `agent.eager_tool_dispatch = true` (the default), tools and batch children 
 
 An early call can apply effects before the provider finishes its response. A later argument revision cannot undo those effects. If the stream fails after calls were admitted, Caudra collects their outcomes and tells the model what happened instead of automatically replaying them. Explicit cancellation still stops running work.
 
-The transcript draws each call while the model writes it. A shell command, file contents, Python code, a plan, a memory note, an image prompt, or a subagent brief fills in before the call runs. A `file_edit` shows its path and a growing size until it runs, and a patch names the files it touches.
+The transcript draws each call while the model writes it. A shell command, file contents, a `code` snippet, a plan, a memory note, an image prompt, or a subagent brief fills in before the call runs. A `file_edit` shows its path and a growing size until it runs, and a patch names the files it touches.
 
 **JSON syntax repair.** `agent.tool_json_repair = true` enables syntax repair independently of eager execution. Caudra first tries local repairs that preserve argument values. When local repair needs confirmation, one isolated request to the calling model receives only the affected tool schema, malformed arguments, and parser error. It receives no conversation history or execution tools.
 
@@ -78,7 +78,7 @@ Repair accepts at most 64 KiB of complete argument text and refuses truncated va
 
 Model repair adds usage charged under `tool_json_repair`. Its separate request leaves the main conversation prefix and tool catalog unchanged, avoiding an unnecessary prompt-cache invalidation. Cache hits still depend on the provider.
 
-**code** runs pure computation in a Python subset, in a worker process with no host filesystem or network access. It can reshape JSON, aggregate values, process text, and perform calculations, and its variables carry over to the next run, so a large result is loaded once and questioned many times. It also [searches past conversations](/docs/code/#search-past-conversations), so the model finds an earlier decision with one call instead of re-reading old sessions.
+**code** runs JavaScript and TypeScript in a runtime with no host file system or network access. It can reshape JSON, aggregate values, process text, and perform calculations, and `store()` keeps a value for later runs, so a large result is loaded once and questioned many times. It also [searches past conversations](/docs/code/#search-past-conversations), so the model finds an earlier decision with one call instead of re-reading old sessions.
 
 ```
 manual calculation              with code

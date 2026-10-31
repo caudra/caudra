@@ -44,7 +44,7 @@ Other ways to launch:
 
 Plain text after the name becomes `args.query` and `args.objective`. A JSON object passes through as `args`. `--agent-budget N` caps how many agents the run may launch. `review-changes` also reads `args.scope` and `root-cause` reads `args.failure`, so a JSON launch can name the input directly.
 
-The model can launch workflows too, from a [`code`](/docs/code/#tools-reached-from-code) snippet, when the session has a runtime: `await workflow.start("review", {"objective": "..."})`, then `await workflow.status(run_id)`. It sees the same catalog you do and the same trust rules. `help("workflow")` gives the model every call, and the calls run the `workflow` tool, so its permission rules apply. A snippet can poll a run with `asyncio.sleep` and a raised `timeoutSec`, as [The Python subset](/docs/code/#the-python-subset) shows.
+The model can launch workflows too, from a [`code`](/docs/code/#tools-reached-from-code) snippet, when the session has a runtime: `await workflow.start("review", { args: { objective: "..." } })`, then `await workflow.status({ run_id })`. It sees the same catalog you do and the same trust rules. `help("workflow")` gives the model every call, and the calls run the `workflow` tool, so its permission rules apply. A snippet cannot sleep, so the model starts a run and carries on, and Caudra reports to it when the run finishes.
 
 An [automation](/docs/automations/#workflows) can start a run with `start_workflow()`, such as a nightly review, and act on its result through a `workflow_finished` trigger.
 
