@@ -40,6 +40,11 @@ export const eventSchema = z.discriminatedUnion("type", [
 ])
 
 export type WorkbenchEvent = z.infer<typeof eventSchema>
+export type Tree = z.infer<typeof treeSchema>
+export type TreeEntry = Tree["entries"][number]
+export type GitStatus = z.infer<typeof statusSchema>
+export type GitEntry = GitStatus["staged"][number]
+export type FileDiff = z.infer<typeof diffSchema>
 export type SearchRequest = {
   op: "search"
   id: number

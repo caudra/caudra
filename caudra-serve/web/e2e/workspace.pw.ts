@@ -53,7 +53,11 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     await page.getByRole("button", { name: "Open right panel" }).click()
   }
   const tabs = page.getByRole("navigation", { name: "Right panel", exact: true })
-  for (const label of ["Files", "Changes", "Browser", "Preview"]) {
+  for (const label of ["Files", "Changes"]) {
+    await tabs.getByRole("button", { name: label, exact: true }).click()
+    await expect(page.getByTestId("workbench-unavailable")).toContainText("Choose a session in a Git worktree")
+  }
+  for (const label of ["Browser", "Preview"]) {
     await tabs.getByRole("button", { name: label, exact: true }).click()
     await expect(page.getByTestId("panel-empty")).toContainText(label)
     await expect(page.getByTestId("panel-empty")).toContainText("Arrives in a later update")

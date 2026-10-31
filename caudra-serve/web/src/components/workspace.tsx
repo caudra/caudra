@@ -13,6 +13,7 @@ import { usePanel } from "@/router"
 import { useApp } from "@/store"
 
 const TerminalTabs = lazy(() => import("@/terminal/terminal-tabs").then((module) => ({ default: module.TerminalTabs })))
+const WorkbenchPanel = lazy(() => import("@/workbench/panel"))
 export const PANELS = {
   chat: { label: "Chat", icon: MessageSquareIcon },
   files: { label: "Files", icon: FileIcon },
@@ -47,7 +48,9 @@ function RightPanel() {
   const { panel, setPanel } = usePanel()
   const online = useApp((state) => state.connection === "online")
   const [terminalLoaded, setTerminalLoaded] = useState(panel === "terminal")
+  const [workbenchLoaded, setWorkbenchLoaded] = useState(panel === "files" || panel === "changes")
   useEffect(() => { if (panel === "terminal") setTerminalLoaded(true) }, [panel])
+  useEffect(() => { if (panel === "files" || panel === "changes") setWorkbenchLoaded(true) }, [panel])
   const close = () => {
     setPanel("chat")
     undoToast("Panel closed", () => setPanel(panel))
@@ -58,7 +61,10 @@ function RightPanel() {
       <PanelNavigation />
       <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
     </div>
-    {panel !== "chat" && panel !== "terminal" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
+    {workbenchLoaded && <div className={panel === "files" || panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+      <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
+    </div>}
+    {panel !== "chat" && panel !== "terminal" && panel !== "files" && panel !== "changes" && <div className="flex flex-1 flex-col items-center justify-center gap-2 p-6 text-center text-sm" data-testid="panel-empty">
       <Icon className="mb-1 size-7 text-muted-foreground" />
       <h2 className="font-medium">{label}</h2>
       <p className="text-muted-foreground">Arrives in a later update</p>

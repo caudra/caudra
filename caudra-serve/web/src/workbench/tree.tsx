@@ -1,0 +1,108 @@
+import { useMemo, useRef, useState } from "react"
+import { useVirtualizer } from "@tanstack/react-virtual"
+import { ChevronDownIcon, ChevronRightIcon, FileIcon, FolderIcon, MoreHorizontalIcon, PlusIcon } from "lucide-react"
+import { toast } from "sonner"
+
+import { Button } from "@/components/ui/button"
+import { undoToast } from "@/lib/toast"
+import type { workbenchClient } from "./client"
+import { WorkbenchDialog, type ActionDialog } from "./dialogs"
+import { dirty, projectTree, statusDecorations, type TreeRow } from "./model"
+import type { Workbench } from "./use-workbench"
+
+const ROW_HEIGHT = 44
+const INDENT = 14
+
+export function FileTree({ workbench, client, open }: { workbench: Workbench; client: ReturnType<typeof workbenchClient>; open: (path: string) => void }) {
+  const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
+  const rows = useMemo(() => projectTree(children, expanded), [children, expanded])
+  const decoration = useMemo(() => statusDecorations(workbench.status), [workbench.status])
+  const scroll = useRef<HTMLDivElement>(null)
+  const [menu, setMenu] = useState<TreeRow | "root" | null>(null)
+  const [action, setAction] = useState<ActionDialog | null>(null)
+  const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: 8, getItemKey: index => rows[index].path })
+  const toggle = (row: TreeRow) => {
+    setExpanded(previous => {
+      const next = new Set(previous)
+      for (const path of row.parents) next.delete(path)
+      if (!row.expanded) next.add(row.path)
+      return next
+    })
+    if (!row.expanded) void loadChildren(row.path)
+  }
+  const parent = menu === "root" || menu === null ? "" : menu.kind === "directory" ? `${menu.path}/` : menu.path.slice(0, menu.path.lastIndexOf("/") + 1)
+  const hasDrafts = (path: string) => Object.values(workbench.documents).some(document => (document.path === path || document.path.startsWith(`${path}/`)) && (dirty(document) || document.saving))
+  const create = (directory: boolean) => {
+    setAction({ title: directory ? "New folder" : "New file", description: "Enter a path relative to this worktree.", initial: parent, action: "Create", run: async path => {
+      await client.create(path, directory)
+      await workbench.refresh()
+      if (!directory) open(path)
+    } })
+    setMenu(null)
+  }
+  return <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex shrink-0 items-center justify-between border-b px-3">
+      <label className="flex min-h-11 items-center gap-2 text-xs"><input type="checkbox" checked={includeIgnored} onChange={event => setIncludeIgnored(event.target.checked)} />Show ignored</label>
+      <Button variant="ghost" className="min-h-11 min-w-11" size="icon-sm" aria-label="New file or folder" onClick={() => setMenu("root")}><PlusIcon /></Button>
+    </div>
+    <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
+      {!children[""] && <p className="wb-empty">Loading files…</p>}
+      {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
+      <div role="tree" aria-label="Worktree files" style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+        {virtualizer.getVirtualItems().map(item => {
+          const row = rows[item.index]
+          const status = decoration.get(row.path)
+          return <div key={row.path} role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
+            className="absolute left-0 flex w-full items-center hover:bg-accent" style={{ top: item.start, height: ROW_HEIGHT, paddingLeft: row.depth * INDENT }}
+            onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
+            <button className="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring" title={row.path}
+              onClick={() => row.kind === "directory" ? toggle(row) : open(row.path)}
+              onKeyDown={event => {
+                if (event.key === "ArrowRight" && row.kind === "directory" && !row.expanded) { event.preventDefault(); toggle(row) }
+                if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
+                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                  event.preventDefault()
+                  const index = Math.max(0, Math.min(rows.length - 1, item.index + (event.key === "ArrowDown" ? 1 : -1)))
+                  virtualizer.scrollToIndex(index)
+                  requestAnimationFrame(() => scroll.current?.querySelector<HTMLButtonElement>(`[data-row="${index}"]`)?.focus())
+                }
+              }} data-row={item.index}>
+              {row.kind === "directory" ? row.expanded ? <ChevronDownIcon className="size-3 shrink-0" /> : <ChevronRightIcon className="size-3 shrink-0" /> : <span className="w-3 shrink-0" />}
+              {row.kind === "directory" ? <FolderIcon className="size-4 shrink-0 text-muted-foreground" /> : <FileIcon className="size-4 shrink-0 text-muted-foreground" />}
+              <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
+              {status && <span className="ml-auto font-mono text-xs" aria-label={`Git status ${status}`}>{status}</span>}
+            </button>
+            <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11 shrink-0" aria-label={`Actions for ${row.path}`} onClick={() => setMenu(row)}><MoreHorizontalIcon /></Button>
+          </div>
+        })}
+      </div>
+      {Object.values(children).some(tree => tree.truncated) && <p className="wb-empty">Some folders have more than 10,000 entries. Use quick open to find a file.</p>}
+    </div>
+    {menu && <div className="shrink-0 border-t bg-muted p-2" aria-label="File actions">
+      <div className="flex items-center justify-between"><span className="truncate px-2 text-xs font-medium">{menu === "root" ? "Worktree" : menu.path}</span><button className="wb-action" onClick={() => setMenu(null)}>Close</button></div>
+      <div className="flex flex-wrap">
+        <button className="wb-action" onClick={() => create(false)}>New file</button><button className="wb-action" onClick={() => create(true)}>New folder</button>
+        {menu !== "root" && <>
+          <button className="wb-action" onClick={() => { void navigator.clipboard.writeText(menu.path).then(() => toast("Path copied")).catch(() => toast.error("Could not copy the path")); setMenu(null) }}>Copy path</button>
+          <button className="wb-action" disabled={hasDrafts(menu.path)} onClick={() => {
+            const from = menu.path
+            setAction({ title: "Rename", description: "Enter a new path. Existing files are never overwritten.", initial: from, action: "Rename", run: async to => {
+              await client.rename(from, to)
+              for (const path of Object.keys(workbench.documents)) if (path === from || path.startsWith(`${from}/`)) workbench.close(path)
+              await workbench.refresh()
+              undoToast("Renamed", () => { void client.rename(to, from).then(() => workbench.refresh()).catch(error => toast.error(error.message)) })
+            } })
+            setMenu(null)
+          }}>Rename</button>
+          <button className="wb-action text-destructive" disabled={hasDrafts(menu.path)} onClick={() => {
+            const path = menu.path
+            setAction({ title: "Delete from disk?", description: `${path} will be deleted permanently. Only files and empty folders can be deleted.`, action: "Delete", destructive: true, run: async () => { await client.delete(path, includeIgnored); workbench.close(path); await workbench.refresh() } })
+            setMenu(null)
+          }}>Delete</button>
+          {hasDrafts(menu.path) && <p className="px-2 text-xs text-muted-foreground">Save or close unsaved tabs before renaming or deleting.</p>}
+        </>}
+      </div>
+    </div>}
+    {action && <WorkbenchDialog action={action} close={() => setAction(null)} />}
+  </div>
+}

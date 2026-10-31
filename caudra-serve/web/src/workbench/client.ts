@@ -7,6 +7,7 @@ import {
 
 const PROTOCOL = "caudra.workbench"
 const BAD_FRAME = "The server sent an invalid workbench event"
+const READ_RETRY_DELAYS = [150, 300, 600]
 
 export class WorkbenchError extends Error {
   readonly status: number
@@ -33,17 +34,33 @@ type ReadOptions = { include_ignored?: boolean; etag?: string; range?: string; s
 export function workbenchClient(id: string, options: Options) {
   const prefix = `/api/worktrees/${encodeURIComponent(id)}/`
   const fetch = options.fetch ?? globalThis.fetch.bind(globalThis)
+  let writer: Promise<unknown> = Promise.resolve()
+  const readers = new Set<Promise<Response>>()
   const path = (suffix: string, query: Record<string, string | number | boolean | undefined> = {}) => {
     const parameters = new URLSearchParams()
     for (const [name, value] of Object.entries(query)) if (value !== undefined) parameters.set(name, String(value))
     const encoded = parameters.toString()
     return `${prefix}${suffix}${encoded ? `?${encoded}` : ""}`
   }
-  const request = async (url: string, init: RequestInit = {}) => {
+  const send = async (url: string, init: RequestInit) => {
     const headers = new Headers(init.headers)
     const token = options.token()
     if (token) headers.set("Authorization", `Bearer ${token}`)
-    const response = await fetch(url, { ...init, headers })
+    let response = await fetch(url, { ...init, headers })
+    if (!init.method || init.method === "GET") {
+      for (const delay of READ_RETRY_DELAYS) {
+        if (response.status !== 409) break
+        await response.body?.cancel()
+        await new Promise<void>((resolve, reject) => {
+          const signal = init.signal
+          signal?.throwIfAborted()
+          const abort = () => { clearTimeout(timer); reject(signal?.reason) }
+          const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve() }, delay)
+          signal?.addEventListener("abort", abort, { once: true })
+        })
+        response = await fetch(url, { ...init, headers })
+      }
+    }
     if (!response.ok && response.status !== 304) {
       const body = await response.text()
       let message = body || `${response.status} ${response.statusText}`
@@ -51,6 +68,17 @@ export function workbenchClient(id: string, options: Options) {
       throw new WorkbenchError(response.status, message)
     }
     return response
+  }
+  const request = (url: string, init: RequestInit = {}) => {
+    if (init.method === "POST") {
+      const pending = Promise.allSettled([writer, ...readers]).then(() => send(url, init))
+      writer = pending.then(() => undefined, () => undefined)
+      return pending
+    }
+    const pending = writer.then(() => send(url, init))
+    readers.add(pending)
+    void pending.then(() => readers.delete(pending), () => readers.delete(pending))
+    return pending
   }
   const get = async <T>(schema: z.ZodType<T>, suffix: string, query?: Record<string, string | number | boolean | undefined>) => {
     const response = await request(path(suffix, query))
@@ -62,6 +90,7 @@ export function workbenchClient(id: string, options: Options) {
   const command = async (suffix: string, body?: unknown) => commandSchema.parse(await (await post(`git/${suffix}`, body)).json())
 
   return {
+    worktreeId: id,
     tree: (filePath = "", include_ignored = false) => get(treeSchema, "tree", { path: filePath, include_ignored }),
     quickOpen: (q: string, include_ignored = false, limit = 50) => get(quickOpenSchema, "quick-open", { q, include_ignored, limit }),
     status: () => get(statusSchema, "git/status"),

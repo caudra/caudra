@@ -1,0 +1,98 @@
+import type { Project, Worktree } from "@/projects/api"
+import type { FileRead } from "./client"
+import type { GitEntry, GitStatus, Tree, TreeEntry } from "./schema"
+
+export type TreeRow = TreeEntry & { label: string; depth: number; parents: string[]; expanded: boolean }
+export type TextSnapshot = { kind: "text"; contents: string; hash: string }
+export type Snapshot = TextSnapshot | { kind: "binary"; bytes: number; contentType: string; hash: string }
+export type Document = {
+  path: string
+  snapshot: Snapshot | null
+  draft: string
+  saving: boolean
+  issue: "external" | "conflict" | "removed" | null
+  error: string | null
+}
+
+export function selectedWorktree(projects: Project[] | null, sessionId: string | null, cwd: string | null): Worktree | null {
+  const worktrees = projects?.flatMap(project => project.worktrees ?? []) ?? []
+  const listed = worktrees.find(tree => sessionId !== null && tree.sessions.some(session => session.id === sessionId))
+  if (listed) return listed
+  return worktrees.filter(tree => cwd === tree.root || cwd?.startsWith(`${tree.root}/`))
+    .sort((a, b) => b.root.length - a.root.length)[0] ?? null
+}
+
+export function fileLocation(value: string): { path: string; line: number } {
+  const match = /^(.*):(\d+)$/.exec(value)
+  return match && match[1] ? { path: match[1], line: Math.max(1, Math.min(Number(match[2]), Number.MAX_SAFE_INTEGER)) } : { path: value, line: 1 }
+}
+
+export function projectTree(children: Record<string, Tree>, expanded: ReadonlySet<string>): TreeRow[] {
+  const rows: TreeRow[] = []
+  function visit(parent: string, depth: number) {
+    for (const entry of children[parent]?.entries ?? []) {
+      let last = entry
+      const parents = [entry.path]
+      const labels = [entry.path.split("/").at(-1)!]
+      while (last.kind === "directory" && !last.symlink) {
+        const child = Object.hasOwn(children, last.path) ? children[last.path] : undefined
+        if (!child || child.truncated || child.entries.length !== 1 || child.entries[0].kind !== "directory" || child.entries[0].symlink) break
+        last = child.entries[0]
+        parents.push(last.path)
+        labels.push(last.path.split("/").at(-1)!)
+      }
+      const open = parents.some(path => expanded.has(path))
+      rows.push({ ...last, parents, label: labels.join("/"), depth, expanded: open })
+      if (last.kind === "directory" && open) visit(last.path, depth + 1)
+    }
+  }
+  visit("", 0)
+  return rows
+}
+
+export function statusDecorations(status: GitStatus | null): Map<string, GitEntry["status"]> {
+  const result = new Map<string, GitEntry["status"]>()
+  for (const entry of [...status?.untracked ?? [], ...status?.staged ?? [], ...status?.unstaged ?? []]) {
+    result.set(entry.path, entry.status)
+    const parts = entry.path.split("/")
+    while (parts.length > 1) {
+      parts.pop()
+      const parent = parts.join("/")
+      result.set(parent, result.has(parent) && result.get(parent) !== entry.status ? "M" : entry.status)
+    }
+  }
+  return result
+}
+
+export function dirty(document: Document): boolean {
+  return document.snapshot?.kind === "text" && document.draft !== document.snapshot.contents
+}
+
+export function snapshot(read: Exclude<FileRead, { status: 304 }>): Snapshot {
+  if (read.binary) return { kind: "binary", bytes: read.bytes.byteLength, contentType: read.contentType, hash: read.hash }
+  try {
+    return { kind: "text", contents: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(read.bytes), hash: read.hash }
+  } catch {
+    return { kind: "binary", bytes: read.bytes.byteLength, contentType: read.contentType, hash: read.hash }
+  }
+}
+
+export function receiveSnapshot(document: Document, next: Snapshot, reload = false): Document {
+  if (!reload && (dirty(document) || document.saving) && !(next.kind === "text" && next.contents === document.draft)) {
+    return next.hash === document.snapshot?.hash ? document : { ...document, issue: document.issue === "conflict" ? "conflict" : "external" }
+  }
+  return { ...document, snapshot: next, draft: next.kind === "text" ? next.contents : "", issue: null, error: null }
+}
+
+export function savedDocument(document: Document, contents: string, hash: string): Document {
+  return { ...document, snapshot: { kind: "text", contents, hash }, saving: false, issue: null, error: null }
+}
+
+export function saveFailure(document: Document, error: unknown): Document {
+  const conflict = error instanceof Error && "status" in error && error.status === 412
+  return { ...document, saving: false, issue: conflict ? "conflict" : document.issue, error: conflict ? null : errorMessage(error) }
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
