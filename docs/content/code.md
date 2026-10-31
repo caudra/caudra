@@ -102,7 +102,7 @@ Caudra writes each call a snippet makes to the session database before it makes 
 
 The card of the original call shows it as interrupted, and the resumed run's result reaches the model as a report in the conversation. If Caudra stops again before the report arrives, the next load of the session delivers it. While recorded answers are fed back, the card notes `replaying 3 of 7`.
 
-Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted and leaves the store as it found it.
+Caudra does not resume a run whose `timeoutSec` deadline passed while it was stopped, a run whose journal it cannot read, or a subagent's run. Such a run ends as interrupted and leaves the store as it found it. A resumed run keeps its deadline, so the time Caudra was stopped counts toward its `timeoutSec`.
 
 ## The JavaScript runtime
 

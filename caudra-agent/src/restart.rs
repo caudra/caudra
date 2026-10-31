@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use caudra_config::ResumeInterrupted;
 use caudra_providers::{ContentBlock, HistoryItem, HistoryItemKind, Message, Role, expand_message};
@@ -101,6 +102,24 @@ pub struct InterruptedCodeRun {
     pub run_id: String,
     /// Why it cannot resume from its journal. A refused run is already finished.
     pub refused: Option<String>,
+    /// When its `timeoutSec` ends it, as its journal recorded.
+    pub deadline: Option<RunDeadline>,
+}
+
+/// When the `timeoutSec` of a `code` run ends it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDeadline {
+    pub timeout: Duration,
+    pub at: SystemTime,
+}
+
+impl RunDeadline {
+    /// The time left before the deadline, zero once it has passed.
+    pub fn remaining(&self) -> Duration {
+        self.at
+            .duration_since(SystemTime::now())
+            .unwrap_or_default()
+    }
 }
 
 impl RestoredWork {
@@ -653,6 +672,7 @@ mod tests {
                 call_id: CODE_CALL.into(),
                 run_id: CODE_RUN.into(),
                 refused: refused.map(str::to_owned),
+                deadline: None,
             }],
             ..RestoredWork::default()
         }

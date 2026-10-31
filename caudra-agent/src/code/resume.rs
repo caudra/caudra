@@ -4,17 +4,18 @@
 //! crash or a closed session kept back.
 
 use std::collections::HashSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::script_runs::{ScriptRunEnd, ScriptRunRow, ScriptRunStatus, ScriptSurface};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
 use tracing::{info, warn};
+use workcell_js_runtime::StartRecord;
 
 use super::gateway;
 use crate::mailbox::SessionMailbox;
-use crate::restart::{DanglingCall, InterruptedCodeRun, OwedCodeReport, RestoredWork};
+use crate::restart::{DanglingCall, InterruptedCodeRun, OwedCodeReport, RestoredWork, RunDeadline};
 use crate::script_journal::{load_journal, start_record};
 use crate::tools::native::code::CODE_FIELD;
 use crate::tools::{CODE_TOOL_NAME, ToolContext};
@@ -29,6 +30,7 @@ pub struct CodeResume {
     pub call_id: String,
     pub run_id: String,
     pub code: String,
+    pub deadline: Option<RunDeadline>,
 }
 
 /// The `code` runs `session` left running, as its load finds them. A run that names no call, or
@@ -39,11 +41,6 @@ pub fn interrupted_runs(
     session: CaudraId,
     skipped: &HashSet<&str>,
 ) -> Result<Vec<InterruptedCodeRun>, SessionError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| {
-            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-        });
     let mut found = Vec::new();
     for row in database.running_script_runs(session)? {
         if row.surface != ScriptSurface::Code {
@@ -57,17 +54,15 @@ pub fn interrupted_runs(
             finish(database, &row, INTERRUPTED_DETAIL)?;
             continue;
         };
-        let refused = match load_journal(database, &row.run_id) {
-            Ok(journal)
-                if journal
-                    .start()
-                    .deadline_unix_ms
-                    .is_some_and(|at| at < now_ms) =>
-            {
-                Some(DEADLINE_PASSED.to_owned())
+        let (deadline, refused) = match load_journal(database, &row.run_id) {
+            Ok(journal) => {
+                let deadline = run_deadline(journal.start());
+                let passed = deadline
+                    .as_ref()
+                    .is_some_and(|deadline| deadline.remaining().is_zero());
+                (deadline, passed.then(|| DEADLINE_PASSED.to_owned()))
             }
-            Ok(_) => None,
-            Err(error) => Some(error.to_string()),
+            Err(error) => (None, Some(error.to_string())),
         };
         if let Some(why) = &refused {
             finish(database, &row, &format!("{INTERRUPTED_DETAIL}, and {why}"))?;
@@ -76,9 +71,19 @@ pub fn interrupted_runs(
             call_id,
             run_id: row.run_id,
             refused,
+            deadline,
         });
     }
     Ok(found)
+}
+
+/// When the `timeoutSec` of the run that `start` began ends it.
+fn run_deadline(start: &StartRecord) -> Option<RunDeadline> {
+    let at = Duration::from_millis(start.deadline_unix_ms?);
+    Some(RunDeadline {
+        timeout: at.saturating_sub(Duration::from_millis(start.start_unix_ms)),
+        at: UNIX_EPOCH.checked_add(at)?,
+    })
 }
 
 /// Splits the `code` runs `work` found into the runs to resume, each a call of the main transcript
@@ -96,6 +101,7 @@ pub fn plan(work: &RestoredWork, dangling: &[DanglingCall]) -> (Vec<CodeResume>,
                 call_id: run.call_id.clone(),
                 run_id: run.run_id.clone(),
                 code: code.to_owned(),
+                deadline: run.deadline.clone(),
             }),
             None => abandoned.push(run.run_id.clone()),
         }
@@ -136,6 +142,7 @@ pub async fn resume(ctx: &ToolContext, state_dir: StateDir, session: CaudraId, r
         call_id,
         run_id,
         code,
+        deadline,
     } = resume;
     let owed = {
         let (state_dir, run_id) = (state_dir.clone(), run_id.clone());
@@ -144,7 +151,14 @@ pub async fn resume(ctx: &ToolContext, state_dir: StateDir, session: CaudraId, r
     if let Err(error) = owed {
         warn!(%run_id, %error, "could not record the report a resumed code run owes");
     }
-    let output = gateway::resume(ctx, state_dir.clone(), run_id.clone(), code).await;
+    let output = gateway::resume(
+        ctx,
+        state_dir.clone(),
+        run_id.clone(),
+        code,
+        deadline.as_ref(),
+    )
+    .await;
     let reason = output
         .outcome
         .describe()
@@ -263,7 +277,7 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
-    use workcell_js_runtime::{StartRecord, Surface};
+    use workcell_js_runtime::Surface;
 
     use super::*;
     use crate::StoredSession;
@@ -278,6 +292,8 @@ mod tests {
     const SNIPPET: &str = "return 1;";
     const NOT_A_START_RECORD: &str = "{}";
     const PAST_DEADLINE_MS: u64 = 1;
+    /// 1 January 3000.
+    const FUTURE_DEADLINE_MS: u64 = 32_503_680_000_000;
     const UNREADABLE: &str = "could not be read";
     const REPORT: &str = "the resumed run returned 1";
     const RESULT: &str = "[1,2]";
@@ -345,17 +361,23 @@ mod tests {
         }
     }
 
+    /// The run is found with the deadline its journal recorded, its start at the epoch.
     #[test]
     fn a_run_its_call_left_open_is_found_once() {
         let stored = Stored::new();
-        stored.begin(Some(CALL), None);
+        stored.begin(Some(CALL), Some(FUTURE_DEADLINE_MS));
         let found = stored.load(&[]);
+        let deadline = Duration::from_millis(FUTURE_DEADLINE_MS);
         assert_eq!(
             found,
             [InterruptedCodeRun {
                 call_id: CALL.to_owned(),
                 run_id: RUN.to_owned(),
                 refused: None,
+                deadline: Some(RunDeadline {
+                    timeout: deadline,
+                    at: UNIX_EPOCH + deadline,
+                }),
             }]
         );
         let row = stored.database.load_script_run(RUN).unwrap().unwrap();
@@ -488,6 +510,7 @@ mod tests {
                 call_id: CALL.to_owned(),
                 run_id: RUN.to_owned(),
                 refused: None,
+                deadline: None,
             }],
             ..RestoredWork::default()
         };

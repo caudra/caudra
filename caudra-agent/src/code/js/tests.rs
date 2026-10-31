@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_io::Timer;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
@@ -21,14 +21,15 @@ use super::capture::STREAM_CAPTURE_BYTES;
 use super::*;
 use crate::code::gateway;
 use crate::code::names::HELP;
+use crate::code::output::CodeOutcome;
 use crate::code::resume::{self, interrupted_runs, owed_reports, plan};
 use crate::code::runner::{ReplLease, ReplSlot, SharedRepl, install};
 use crate::mcp::stub_session_replying;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
-use crate::restart::{DanglingCall, RestoredWork};
-use crate::tools::CODE_TOOL_NAME;
+use crate::restart::{DanglingCall, RestoredWork, RunDeadline};
 use crate::tools::native::code::CODE_FIELD;
 use crate::tools::test_support::{stub_ctx, stub_ctx_with_permissions};
+use crate::tools::{CODE_TOOL_NAME, ToolContext};
 use crate::{AgentMode, SessionMailbox, StoredSession};
 
 const NAMESPACE: &str = "stub";
@@ -59,6 +60,9 @@ const UNAWAITED_CALL: &str = "unawaited";
 const BUSY_CALL: &str = "busy";
 const BUSY_LOOP: &str = "while (true) {}";
 const NOT_STOPPED: &str = "the cancelled run did not stop";
+const SPIN_AFTER_WRITE: &str = "try { await stub.write(); } catch {}\nwhile (true) {}";
+const RECORDED_TIMEOUT: Duration = Duration::from_secs(60);
+const DEADLINE_LEFT: Duration = Duration::from_secs(2);
 const DECLARATIONS: &str = r#"declare function help(topic?: string | null): Promise<string>;
 declare function store(key: string, value: unknown): void;
 declare function load<T = any>(key: string): T | undefined;
@@ -737,6 +741,52 @@ fn an_unsafe_call_in_flight_at_the_crash_rejects_as_interrupted() {
     assert!(dispatched.is_empty(), "{dispatched:?}");
 }
 
+/// A context whose gateway runs snippets on the installed runtime, with `stub` an MCP server.
+fn gateway_ctx() -> ToolContext {
+    install(Arc::new(JsRunner::default()));
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    let tools = [ECHO, WRITE].map(|tool| (format!("{NAMESPACE}.{tool}"), String::new()));
+    let tools: Vec<(&str, &str)> = tools
+        .iter()
+        .map(|(name, description)| (name.as_str(), description.as_str()))
+        .collect();
+    ctx.mcp = Some(stub_session_replying(&tools, None));
+    ctx
+}
+
+/// A resumed run keeps the deadline its journal recorded: one that passed while Caudra was
+/// stopped ends the run before it starts, and one still ahead stops a snippet that never returns.
+#[test_case(Duration::ZERO ; "already_passed")]
+#[test_case(DEADLINE_LEFT ; "still_ahead")]
+fn a_resumed_run_stops_at_its_recorded_deadline(left: Duration) {
+    let stored = Stored::new();
+    let run_id = crash(SPIN_AFTER_WRITE, &stored, WRITE);
+    let ctx = gateway_ctx();
+    let deadline = RunDeadline {
+        timeout: RECORDED_TIMEOUT,
+        at: SystemTime::now() + left,
+    };
+    let output = smol::block_on(future::or(
+        gateway::resume(
+            &ctx,
+            stored.state_dir.clone(),
+            run_id,
+            SPIN_AFTER_WRITE.to_owned(),
+            Some(&deadline),
+        ),
+        async {
+            Timer::after(DEADLINE).await;
+            panic!("{NOT_STOPPED}")
+        },
+    ));
+    assert_eq!(
+        output.outcome,
+        CodeOutcome::TimedOut {
+            after_secs: RECORDED_TIMEOUT.as_secs()
+        }
+    );
+}
+
 /// Reopens the session of a run a crash cut off at `stub.write()`, whose open call says it was
 /// given `snippet`, as a load and its resume do, with `stub` an MCP server of the gateway: the
 /// reports the session received, and how many runs the next load still finds.
@@ -756,15 +806,8 @@ fn reopen(snippet: &str) -> (Vec<String>, usize) {
     };
     let (resumes, abandoned) = plan(&work, &[open]);
     assert!(abandoned.is_empty(), "{abandoned:?}");
-    install(Arc::new(JsRunner::default()));
     let mailbox = SessionMailbox::register(stored.session);
-    let mut ctx = stub_ctx(&AgentMode::Build);
-    let tools = [ECHO, WRITE].map(|tool| (format!("{NAMESPACE}.{tool}"), String::new()));
-    let tools: Vec<(&str, &str)> = tools
-        .iter()
-        .map(|(name, description)| (name.as_str(), description.as_str()))
-        .collect();
-    ctx.mcp = Some(stub_session_replying(&tools, None));
+    let ctx = gateway_ctx();
     for code_resume in resumes {
         smol::block_on(resume::resume(
             &ctx,

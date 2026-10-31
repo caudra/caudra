@@ -36,9 +36,9 @@ use super::output::{
 use super::pstack::PstackModule;
 use super::repeats::{Answer, printed_repeats, result_repeats};
 use super::runner::{
-    ReplLease, ReplNote, RunRecord, ScriptCall, ScriptError, ScriptErrorKind, ScriptHost,
-    ScriptInvocation, ScriptName, ScriptOutput, ScriptReply, ScriptResume, ScriptRun, ScriptStatus,
-    installed,
+    ReplLease, ReplNote, RunFuture, RunRecord, ScriptCall, ScriptError, ScriptErrorKind,
+    ScriptHost, ScriptInvocation, ScriptName, ScriptOutcome, ScriptOutput, ScriptReply,
+    ScriptResume, ScriptRun, ScriptStatus, installed,
 };
 use super::tool_module::{ToolModule, output_value};
 use super::types::{Fallback, Param, Type};
@@ -48,6 +48,7 @@ use crate::cancel::{CancelToken, CancelTrigger};
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
 use crate::permissions::{PermissionExecutorKind, PermissionSubject};
+use crate::restart::RunDeadline;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
 use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolFailure};
@@ -122,15 +123,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
         timeout: Some(timeout),
         record,
     });
-    let timed_out = AtomicBool::new(false);
-    let outcome = future::or(running, async {
-        Timer::after(timeout).await;
-        timed_out.store(!ctx.cancel.is_cancelled(), Ordering::Relaxed);
-        gateway.expire();
-        future::pending().await
-    })
-    .await;
-    let timed_out = timed_out.into_inner();
+    let (outcome, timed_out) = until_deadline(ctx, &gateway, running, timeout).await;
     gateway.close_record().await;
     let notes: Vec<String> = [
         forgotten.then(|| GONE_NOTE.to_owned()),
@@ -141,16 +134,7 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
     .collect();
     let mut output = match outcome.output {
         Some(output) => gateway.ended(code, output),
-        None => CodeOutput {
-            code,
-            outcome: match timed_out {
-                true => CodeOutcome::TimedOut {
-                    after_secs: timeout.as_secs(),
-                },
-                false => CodeOutcome::Cancelled,
-            },
-            ..CodeOutput::default()
-        },
+        None => stopped(code, timed_out.then_some(timeout)),
     };
     output.calls = gateway.finish();
     output.duration_ms = Some(elapsed_ms(started));
@@ -159,43 +143,78 @@ pub async fn run(ctx: &ToolContext, code: String, reset: bool, timeout: Duration
 }
 
 /// Resumes the stored `code` run `run_id` a crash cut off, from its journal, for the call `ctx`
-/// serves: `code` is the snippet that call was given. The journal holds the run's deadline.
+/// serves: `code` is the snippet that call was given. It stops at the run's `deadline`, and a run
+/// whose deadline has passed ends as timed out without starting.
 pub async fn resume(
     ctx: &ToolContext,
     state_dir: StateDir,
     run_id: String,
     code: String,
+    deadline: Option<&RunDeadline>,
 ) -> CodeOutput {
     let started = Instant::now();
     let Some(runner) = installed() else {
         return no_runner(code);
     };
-    let cancelled = |code| CodeOutput {
-        code,
-        outcome: CodeOutcome::Cancelled,
-        ..CodeOutput::default()
-    };
+    let remaining = deadline.map_or(Duration::MAX, RunDeadline::remaining);
+    let timeout = deadline.map(|deadline| deadline.timeout);
+    if remaining.is_zero() {
+        return stopped(code, timeout);
+    }
     let Some(modules) = modules(ctx).await else {
-        return cancelled(code);
+        return stopped(code, None);
     };
     let gateway = Gateway::new(ctx.clone(), modules);
-    let outcome = runner
-        .resume(ScriptResume {
-            state_dir,
-            run_id,
-            code: code.clone(),
-            host: Arc::new(gateway.clone()),
-            cancel: gateway.cancel(),
-        })
-        .await;
+    let running = runner.resume(ScriptResume {
+        state_dir,
+        run_id,
+        code: code.clone(),
+        host: Arc::new(gateway.clone()),
+        cancel: gateway.cancel(),
+    });
+    let (outcome, timed_out) = until_deadline(ctx, &gateway, running, remaining).await;
     gateway.close_record().await;
     let mut output = match outcome.output {
         Some(output) => gateway.ended(code, output),
-        None => cancelled(code),
+        None => stopped(code, timeout.filter(|_| timed_out)),
     };
     output.calls = gateway.finish();
     output.duration_ms = Some(elapsed_ms(started));
     output
+}
+
+/// Runs `running` until `timeout` passes, when its gateway expires it: what it came to, and
+/// whether its deadline stopped it rather than the user.
+async fn until_deadline(
+    ctx: &ToolContext,
+    gateway: &Gateway,
+    running: RunFuture,
+    timeout: Duration,
+) -> (ScriptOutcome, bool) {
+    let timed_out = AtomicBool::new(false);
+    let outcome = future::or(running, async {
+        Timer::after(timeout).await;
+        timed_out.store(!ctx.cancel.is_cancelled(), Ordering::Relaxed);
+        gateway.expire();
+        future::pending().await
+    })
+    .await;
+    (outcome, timed_out.into_inner())
+}
+
+/// A run that stopped before it settled: timed out after `timeout` when its deadline stopped it,
+/// cancelled otherwise.
+fn stopped(code: String, timeout: Option<Duration>) -> CodeOutput {
+    CodeOutput {
+        code,
+        outcome: match timeout {
+            Some(timeout) => CodeOutcome::TimedOut {
+                after_secs: timeout.as_secs(),
+            },
+            None => CodeOutcome::Cancelled,
+        },
+        ..CodeOutput::default()
+    }
 }
 
 fn no_runner(code: String) -> CodeOutput {
@@ -1232,7 +1251,7 @@ mod tests {
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER, SEARCH_HELPER};
     use crate::code::runner::ScriptException;
-    use crate::code::runner::{ReplState, RunFuture, ScriptOutcome, ScriptRunner, install};
+    use crate::code::runner::{ReplState, ScriptRunner, install};
     use crate::code::types::TS_MEMBER_INDENT;
     use crate::decisions::Decisions;
     use crate::mcp::code::signature::SERVER_INTERFACE;
