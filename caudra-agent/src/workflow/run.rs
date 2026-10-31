@@ -22,10 +22,9 @@ use caudra_storage::workflow::{
 };
 use caudra_workflow::{
     AgentRequest, AgentResult, AgentRosterEntry, CallKey, CallKind, CapabilityMode,
-    DecisionRequest, DecisionResult, HostError, HostReply, HostRequest, LogLine,
-    MAX_PHASE_HISTORY, MAX_RUN_LOG_ENTRIES, ModelJob, PhaseRecord, Program, RosterState,
-    RunParams, RunSnapshot, RunStatus, WorkflowError, WorkflowEvent, WorkflowHost,
-    WorkflowOutcome, request_hash,
+    DecisionRequest, DecisionResult, HostError, HostReply, HostRequest, LogLine, MAX_PHASE_HISTORY,
+    MAX_RUN_LOG_ENTRIES, ModelJob, PhaseRecord, Program, RosterState, RunParams, RunSnapshot,
+    RunStatus, WorkflowError, WorkflowEvent, WorkflowHost, WorkflowOutcome, request_hash,
 };
 use flume::{Receiver, Sender};
 use futures_lite::future;
@@ -264,7 +263,9 @@ fn open_journal(
     }
     let start_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
     let start = program.start_record(fastrand::u64(..), start_unix_ms);
     StoredJournal::begin(
         database,

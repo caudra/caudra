@@ -455,7 +455,8 @@ fn script_paths(dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
         .map_err(|error| error.to_string())?;
     paths.sort();
     let has_extension = |path: &Path, wanted: &str| {
-        path.extension().is_some_and(|extension| extension == wanted)
+        path.extension()
+            .is_some_and(|extension| extension == wanted)
     };
     let (scripts, rhai) = paths
         .into_iter()

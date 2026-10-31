@@ -278,7 +278,9 @@ impl PhaseSink for LivePhases {
     fn publish(&self, phase: Phase) {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         if last.replace(phase) != Some(phase) {
-            let _ = self.live.try_send(ToolLive::Annotation(phase.label().to_owned()));
+            let _ = self
+                .live
+                .try_send(ToolLive::Annotation(phase.label().to_owned()));
         }
     }
 }

@@ -337,7 +337,7 @@ mod tests {
             when_to_use: None,
             phases: Vec::new(),
             source_kind,
-            path: Some("workflows/deep-research.rhai".into()),
+            path: Some("workflows/deep-research.ts".into()),
             digest: DIGEST.into(),
             trusted,
             shadowed: Vec::new(),
@@ -432,7 +432,7 @@ mod tests {
         picker.fill(WorkflowCatalog {
             entries: Vec::new(),
             invalid: vec![InvalidEntry {
-                path: "bad.rhai".into(),
+                path: "bad.ts".into(),
                 source_kind: SourceKind::Project,
                 error: "parse error".into(),
             }],

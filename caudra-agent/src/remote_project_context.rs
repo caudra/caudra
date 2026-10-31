@@ -1920,11 +1920,11 @@ pub(crate) mod tests {
             )
             .unwrap()
         );
+        let (head, last) = workflow.digest.split_at(workflow.digest.len() - 1);
+        let tampered = format!("{head}{}", if last == "0" { '1' } else { '0' });
         assert!(
             !caudra_storage::workflow_trust::is_remote_workflow_trusted(
-                &state,
-                &alice_key,
-                &format!("{}0", &workflow.digest[..workflow.digest.len() - 1]),
+                &state, &alice_key, &tampered,
             )
             .unwrap()
         );

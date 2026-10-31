@@ -1418,6 +1418,45 @@ fn a_budget_branch_takes_the_same_path_on_a_replay() {
     assert!(replay.requests().is_empty(), "{BUDGET_SURVIVES_REPLAY}");
 }
 
+/// The first attempt's host refuses the pair the budget cannot hold. The resume raises the
+/// budget: `issued` still counts the three agents the script asked for, replayed or not, and
+/// only the refused pair runs.
+#[test]
+fn a_resume_with_a_raised_budget_counts_what_the_script_issued() {
+    const FIRST_BUDGET: u32 = 1;
+    const RAISED_BUDGET: u32 = 3;
+    let program = program(&script(BUDGET_BODY));
+    let limited = Arc::new(FakeHost::new(Box::new(|key, request| match key {
+        CallKey::FIRST => Ok(agent_result(
+            format!("agent-{key}"),
+            true,
+            json!(request.prompt),
+        )),
+        _ => Err(HostError::BudgetExhausted),
+    })));
+    let (outcome, journal) = attempt(&program, Value::Null, None, &limited, FIRST_BUDGET);
+    assert_eq!(outcome, WorkflowOutcome::BudgetLimited);
+
+    let resumed = Arc::new(FakeHost::echo());
+    let (outcome, _) = attempt(
+        &program,
+        Value::Null,
+        Some(journal),
+        &resumed,
+        RAISED_BUDGET,
+    );
+    assert_eq!(
+        outcome,
+        WorkflowOutcome::Completed(json!([3, RAISED_BUDGET, 0])),
+        "{BUDGET_SURVIVES_REPLAY}"
+    );
+    assert_eq!(
+        resumed.prompts(),
+        [(CallKey(2), "a".to_owned()), (CallKey(3), "b".to_owned())],
+        "{NO_DUPLICATE_AGENTS}"
+    );
+}
+
 #[test]
 fn changed_arguments_diverge_from_the_journal() {
     let body = "await agent(args.prompt); return null;";

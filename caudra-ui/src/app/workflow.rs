@@ -2329,7 +2329,7 @@ mod tests {
             result: Err(WorkflowError::TrustRequired {
                 name: "review".into(),
                 digest: "abc".into(),
-                path: "/project/.caudra/workflows/review.rhai".into(),
+                path: "/project/.caudra/workflows/review.ts".into(),
             }),
         });
 

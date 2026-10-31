@@ -527,7 +527,10 @@ mod tests {
     /// The body after the header calls a function nothing defines, so a header that parses
     /// proves the script never ran.
     fn header(literal: &str, scalars: &[ScalarKind]) -> Result<Value, HeaderError> {
-        value(&format!("export const {VARIABLE} = {literal};\nundefined_host_call();"), scalars)
+        value(
+            &format!("export const {VARIABLE} = {literal};\nundefined_host_call();"),
+            scalars,
+        )
     }
 
     fn value(source: &str, scalars: &[ScalarKind]) -> Result<Value, HeaderError> {
