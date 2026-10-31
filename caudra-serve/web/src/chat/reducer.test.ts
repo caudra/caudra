@@ -3,6 +3,7 @@ import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { emptySession, reduce } from "@/chat/reducer"
 import type { ChatEvent, ChatSession, ToolItem } from "@/chat/types"
+import mediaPrompt from "@/media/fixtures/prompt.json"
 
 const SESSION = "s1"
 const DIR = "/proj"
@@ -11,6 +12,21 @@ const OTHER_PROMPT = "p2"
 const STOPPED_TEXT = "Stopped."
 const HOLDER_PID = 7
 const REPLACEMENT_PID = 8
+
+test("prompt image and document metadata survives replay without changing row identity", () => {
+  const events = mediaPrompt.map(update => ({ type: "update" as const, update: update as SessionUpdate }))
+  const first = reduce(emptySession(SESSION, DIR), events)
+  const replayed = reduce(first, [{ type: "reset" }, ...events])
+  expect(replayed.items).toEqual(first.items)
+  expect(replayed.items).toHaveLength(1)
+  expect(replayed.items[0]).toMatchObject({
+    key: "user:media-prompt", text: "Inspect these attachments.[image]",
+    media: [
+      { kind: "image", source: { type: "media", sha256: "a".repeat(64), bytes: 2048, width: 640, height: 480 } },
+      { kind: "pdf", title: "report.pdf", pages: 2, source: { type: "media", sha256: "b".repeat(64), bytes: 4096 } },
+    ],
+  })
+})
 
 function chunk(messageId: string, text: string): ChatEvent {
   const update: SessionUpdate = {

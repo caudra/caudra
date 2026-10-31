@@ -3,7 +3,8 @@ import { useRouter } from "@tanstack/react-router"
 
 import { toolOutputSchema, type ToolOutput, type OutputPage } from "@/acp/structured"
 import { CodeBlock } from "@/chat/code-block"
-import { ImageThumbnail } from "@/chat/image-thumbnail"
+import { MediaRow } from "@/media/row"
+import { outputMedia } from "@/media/model"
 import { Markdown, linkable } from "@/chat/markdown"
 import { BoundedText, ToolCard } from "@/chat/tool-card"
 import type { Subagent, ToolItem } from "@/chat/types"
@@ -616,11 +617,7 @@ function body(output: ToolOutput, depth: number): ReactNode {
     const { source, text } = output.Image
     return (
       <figure>
-        {source.type === "base64" ? (
-          <ImageThumbnail data={source.data} mimeType={source.media_type} alt={text} />
-        ) : (
-          <p>Image stored · {source.bytes.toLocaleString()} bytes</p>
-        )}
+        <MediaRow item={{ kind: "image", title: text || "Image", source }} />
         <figcaption>{text}</figcaption>
       </figure>
     )
@@ -628,11 +625,13 @@ function body(output: ToolOutput, depth: number): ReactNode {
   if ("SavedImage" in output)
     return (
       <>
+        <MediaRow item={outputMedia(output)[0]} />
         <FileLink path={output.SavedImage.path} />
         <p>{output.SavedImage.text}</p>
         {output.SavedImage.generated && <p>Generated with {output.SavedImage.generated.model}</p>}
       </>
     )
+  if ("HtmlRender" in output) return <MediaRow item={outputMedia(output)[0]} />
   if ("WorkflowRun" in output) {
     const value = output.WorkflowRun
     return (

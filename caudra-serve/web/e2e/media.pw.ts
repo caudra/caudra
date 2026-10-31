@@ -1,0 +1,301 @@
+import { test, expect, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
+import { readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { MEDIA_PROMPT, MEDIA_REPLY } from "./model"
+
+interface MediaWindow extends Window {
+  mediaSocket: WebSocket
+}
+
+function pdfFixture() {
+  const pages = ["Caudra media review", "Second page: ranges and search"]
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>"
+  ]
+  for (const [index, title] of pages.entries()) {
+    const stream =
+      `BT /F1 26 Tf 50 720 Td (${title}) Tj 0 -48 Td /F1 14 Tf (Selectable PDF text. Page ${index + 1}.) Tj ET\n` +
+      "% padding\n".repeat(16000)
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents ${4 + index * 2} 0 R >>`,
+      `<< /Length ${stream.length} >>\nstream\n${stream}endstream`
+    )
+  }
+  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+  let pdf = "%PDF-1.4\n"
+  const offsets = [0]
+  for (const [index, object] of objects.entries()) {
+    offsets.push(pdf.length)
+    pdf += `${index + 1} 0 obj\n${object}\nendobj\n`
+  }
+  const xref = pdf.length
+  pdf += `xref\n0 ${offsets.length}\n0000000000 65535 f \n${offsets
+    .slice(1)
+    .map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`)
+    .join("")}trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return Buffer.from(pdf)
+}
+
+async function expandMedia(page: Page) {
+  for (const group of await page.getByTestId("work-group").all()) {
+    const button = group.getByRole("button").first()
+    if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
+  }
+  for (const card of await page.getByTestId("tool-card").all()) {
+    const button = card.getByRole("button").first()
+    if ((await button.getAttribute("aria-expanded")) === "false") await button.click()
+  }
+  for (const summary of await page
+    .locator('[data-tool="code"] details:not([open]) > summary')
+    .all())
+    await summary.click()
+}
+
+test("images, range PDFs, and real sandboxed HTML survive replay", async ({
+  page,
+  context
+}, info) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const errors: string[] = []
+  const external: string[] = []
+  const ranges: string[] = []
+  const tickets: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("console", (message) => {
+    if (
+      message.type() === "error" &&
+      /Content Security Policy|violates.*directive/i.test(message.text())
+    )
+      errors.push(message.text())
+  })
+  context.on("request", (request) => {
+    if (new URL(request.url()).origin !== runtime.origin) external.push(request.url())
+    if (request.headers().range) ranges.push(request.headers().range)
+    if (request.url().includes("/frame?")) tickets.push(request.url())
+  })
+  await page.addInitScript(() => {
+    const NativeSocket = WebSocket
+    window.WebSocket = class extends NativeSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols)
+        if (String(url).endsWith("/api/acp")) (window as unknown as MediaWindow).mediaSocket = this
+      }
+    }
+  })
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], {
+    env: runtime.env,
+    cwd: runtime.project
+  })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  const input = page.getByTestId("prompt")
+  await expect(input).toBeVisible()
+  const images = await input.evaluate((element) => {
+    const output: string[] = []
+    for (let image = 0; image < 2; image++) {
+      const canvas = document.createElement("canvas")
+      canvas.width = 720
+      canvas.height = 420
+      const context = canvas.getContext("2d")!
+      context.fillStyle = image ? "#253952" : "#184f46"
+      context.fillRect(0, 0, 720, 420)
+      context.fillStyle = "#eef4ee"
+      context.font = "bold 36px sans-serif"
+      context.fillText(image ? "Session memory" : "Build throughput", 40, 65)
+      for (let bar = 0; bar < 7; bar++) {
+        context.fillStyle = image ? "#a5bcdf" : "#b1dfc6"
+        context.fillRect(40 + bar * 90, 360 - 30 * (bar + 1), 55, 30 * (bar + 1))
+      }
+      const data = canvas.toDataURL("image/png").split(",")[1]
+      output.push(data)
+      const transfer = new DataTransfer()
+      transfer.items.add(
+        new File(
+          [Uint8Array.from(atob(data), (char) => char.charCodeAt(0))],
+          `chart-${image}.png`,
+          { type: "image/png" }
+        )
+      )
+      element.dispatchEvent(
+        new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true })
+      )
+    }
+    return output
+  })
+  await writeFile(join(runtime.project, "media-fixture.png"), Buffer.from(images[0], "base64"))
+  await input.fill(MEDIA_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(MEDIA_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  const promptImage = page
+    .getByTestId("user-message")
+    .getByRole("button", { name: "Open image: Attached image" })
+    .first()
+  await expect(promptImage).toBeAttached()
+  await promptImage.click()
+  const dialog = page.getByRole("dialog", { name: "Attached image", exact: true })
+  await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
+  await dialog.getByRole("button", { name: "Zoom in", exact: true }).click()
+  await expect(dialog).toContainText("125%")
+  await dialog.getByRole("button", { name: "Fit", exact: true }).click()
+  await page.keyboard.press("ArrowRight")
+  await expect(dialog).toContainText("2 / 3")
+  await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
+  if (info.project.name === "phone") {
+    const box = (await page.getByTestId("image-stage").boundingBox())!
+    const session = await context.newCDPSession(page)
+    const points = (distance: number) => [
+      { x: box.x + box.width / 2 - distance, y: box.y + box.height / 2, id: 1 },
+      { x: box.x + box.width / 2 + distance, y: box.y + box.height / 2, id: 2 }
+    ]
+    await session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: points(40) })
+    await session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points(80) })
+    await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+    await expect(dialog).toContainText("200%")
+    await dialog.getByRole("button", { name: "Fit", exact: true }).click()
+    await session.detach()
+  }
+  const download = page.waitForEvent("download")
+  await dialog.getByRole("button", { name: "Download", exact: true }).click()
+  expect((await download).suggestedFilename()).toBe("image.png")
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-lightbox.png`)
+  })
+  await page.keyboard.press("Escape")
+  await expect(promptImage).toBeFocused()
+
+  const pdf = pdfFixture()
+  const hash = createHash("sha256").update(pdf).digest("hex")
+  const pdfPath = join(process.env.E2E_ARTIFACTS!, `${info.project.name}-fixture.pdf`)
+  await writeFile(pdfPath, pdf)
+  await promisify(execFile)("python3", [
+    "-c",
+    `import json,pathlib,sqlite3,sys\nroot=pathlib.Path(sys.argv[1]); data=pathlib.Path(sys.argv[2]).read_bytes(); h=sys.argv[3]\ndb=next(root.rglob('caudra.db')); dest=db.parent/'media'/'sha256'/h[:2]/h[2:]; dest.parent.mkdir(parents=True,exist_ok=True,mode=0o700); dest.write_bytes(data)\ncon=sqlite3.connect(db); con.execute("UPDATE sessions SET metadata=json_set(metadata,'$.media_viewer_fixture',json(?))",(json.dumps({'sha256':h,'bytes':len(data)},separators=(',',':')),)); con.commit(); con.close()`,
+    runtime.env.XDG_STATE_HOME,
+    pdfPath,
+    hash
+  ])
+  const attachDocument = () =>
+    page.evaluate(
+      ({ hash, bytes }) => {
+        const socket = (window as unknown as MediaWindow).mediaSocket
+        socket.dispatchEvent(
+          new MessageEvent("message", {
+            data: JSON.stringify({
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: decodeURIComponent(location.pathname.split("/").at(-1)!),
+                update: {
+                  sessionUpdate: "user_message_chunk",
+                  messageId: "pdf-fixture",
+                  content: { type: "text", text: "Review the stored document." },
+                  _meta: {
+                    caudra: {
+                      documents: [
+                        {
+                          url: "attachment:media-review",
+                          filename: "media-review.pdf",
+                          page_count: 2,
+                          stored: { sha256: hash, bytes }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            })
+          })
+        )
+      },
+      { hash, bytes: pdf.length }
+    )
+  await attachDocument()
+  await page.getByRole("button", { name: /media-review.pdf/ }).click()
+  const pdfDialog = page.getByRole("dialog", { name: "media-review.pdf", exact: true })
+  await expect(pdfDialog.getByTestId("pdf-page").locator(".textLayer")).toContainText(
+    "Caudra media review"
+  )
+  await pdfDialog.getByRole("button", { name: "Next page", exact: true }).click()
+  await expect(pdfDialog.getByTestId("pdf-page").locator(".textLayer")).toContainText("Second page")
+  await pdfDialog.getByRole("textbox", { name: "Find in PDF" }).fill("Caudra")
+  await expect(pdfDialog.getByRole("spinbutton", { name: "Page number" })).toHaveValue("1")
+  await pdfDialog.getByRole("button", { name: "Page thumbnails" }).click()
+  await expect(pdfDialog.getByRole("navigation", { name: "PDF pages" })).toBeVisible()
+  await expect(
+    pdfDialog.getByRole("navigation", { name: "PDF pages" }).locator('canvas[data-ready="true"]')
+  ).toHaveCount(2)
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-pdf.png`)
+  })
+  expect(ranges.length).toBeGreaterThan(0)
+  await page.emulateMedia({ media: "print" })
+  await expect(page.getByTestId("pdf-page").locator("canvas")).toHaveCSS("visibility", "visible")
+  await expect(page.locator('[aria-label="Page thumbnails"]')).toHaveCSS("visibility", "hidden")
+  await page.emulateMedia({ media: "screen" })
+  await page.keyboard.press("Escape")
+
+  await expandMedia(page)
+  const inline = page.getByTestId("html-preview").first()
+  await inline.scrollIntoViewIfNeeded()
+  const frame = inline.locator("iframe")
+  await expect(frame).toHaveAttribute("sandbox", "allow-scripts")
+  await expect(frame.contentFrame().locator("#status")).toHaveText("Script ran")
+  await expect(frame.contentFrame().locator("body")).toHaveAttribute("data-storage", "blocked")
+  if (info.project.name === "phone") {
+    await inline.getByRole("button", { name: "Tap to interact" }).click()
+    await frame.contentFrame().getByRole("button", { name: "Add build" }).click()
+    await inline.getByRole("button", { name: "Scroll chat" }).click()
+  }
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-inline.png`)
+  })
+  const firstTicket = await frame.getAttribute("src")
+  await inline.getByRole("button", { name: "Reload preview" }).click()
+  await expect(frame).not.toHaveAttribute("src", firstTicket!)
+  await expect(frame.contentFrame().locator("#status")).toHaveText("Script ran")
+  await inline.getByRole("button", { name: "Open in Preview" }).click()
+  await expect(page).toHaveURL(/panel=preview&media=[0-9a-f]{64}/)
+  const panel = page.getByTestId("media-panel")
+  await expect(panel.locator("iframe").contentFrame().locator("#status")).toHaveText("Script ran")
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-panel.png`)
+  })
+  const newTab = context.waitForEvent("page")
+  await panel.getByRole("link", { name: "Open preview in new tab" }).click()
+  const opened = await newTab
+  await expect(
+    opened.getByTestId("media-panel").locator("iframe").contentFrame().locator("#status")
+  ).toHaveText("Script ran")
+  await opened.close()
+  const linked = page.url()
+  await page.reload()
+  await expect(page).toHaveURL(linked)
+  await expect(panel.locator("iframe").contentFrame().locator("#status")).toHaveText("Script ran")
+  await page.getByRole("button", { name: "Close panel", exact: true }).click()
+  await expect(promptImage).toBeAttached()
+  await promptImage.click()
+  await expect(dialog.getByRole("button", { name: "Download", exact: true })).toBeEnabled()
+  await page.keyboard.press("Escape")
+  await attachDocument()
+  await page.getByRole("button", { name: /media-review.pdf/ }).click()
+  await expect(pdfDialog.getByTestId("pdf-page").locator(".textLayer")).toContainText(
+    "Caudra media review"
+  )
+  await page.keyboard.press("Escape")
+  await page.goto(`${new URL(page.url()).pathname}?panel=preview&media=${"0".repeat(64)}`)
+  await expect(page.getByText("No longer available", { exact: true })).toBeVisible()
+  expect(new Set(tickets).size).toBe(tickets.length)
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+  await writeFile(
+    join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-results.json`),
+    JSON.stringify({ errors, external, rangeRequests: ranges.length, frameLoads: tickets.length })
+  )
+})

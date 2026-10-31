@@ -25,6 +25,9 @@ export const CHILD_PROMPT = "Reply with the timeline child result."
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
 export const LONG_PROMPT = "Replay the long timeline fixture."
 export const LONG_REPLY = "Long timeline stream finished."
+export const MEDIA_PROMPT = "Exercise the browser media viewers."
+export const MEDIA_REPLY = "The media preview is ready."
+export const MEDIA_HTML = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:24px;font:16px system-ui;background:#f1f5f9;color:#172c3c}h1{font-size:24px}.bars{display:flex;align-items:end;gap:12px;height:120px;margin:24px 0}.bars div{flex:1;background:#277568;border-radius:8px 8px 0 0}button{padding:12px 18px;border:0;border-radius:8px;background:#173f39;color:white}body[data-theme=dark]{background:#152c28;color:#e6f3ed}</style></head><body><h1>Build activity</h1><p id="status">Loading</p><div class="bars"><div style="height:45%"></div><div style="height:80%"></div><div style="height:60%"></div><div style="height:100%"></div></div><button id="increment">Add build</button><span id="count">4 builds</span><script>document.getElementById('status').textContent='Script ran';try{parent.localStorage.getItem('caudra-device-token');document.body.dataset.storage='exposed'}catch{document.body.dataset.storage='blocked'}let count=4;document.getElementById('increment').onclick=()=>document.getElementById('count').textContent=(++count)+' builds';addEventListener('message',event=>{if(event.data.type==='caudra:theme')document.body.dataset.theme=event.data.theme})</script></body></html>`
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -33,6 +36,12 @@ export const SCENARIOS: Scenario[] = [{
   ],
 },
   { prompt: IMAGE_PROMPT, turns: [{ text: IMAGE_REPLY }] },
+  { prompt: MEDIA_PROMPT, turns: [
+    { tool: { name: "view_image", arguments: { path: "media-fixture.png" } } },
+    { tool: { name: "code", arguments: { code: 'help("render")' } } },
+    { tool: { name: "code", arguments: { code: `await render.html(${JSON.stringify(MEDIA_HTML)}, title="Build activity")` } } },
+    { text: MEDIA_REPLY },
+  ] },
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },

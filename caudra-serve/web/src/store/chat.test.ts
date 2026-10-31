@@ -369,6 +369,20 @@ async function running(store: AppStore, agent: ScriptedAgent) {
 
 const OPENED_TERMINAL = 7
 
+test("the originating tab shows sent images before the server replays the prompt", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await store.getState().newSession(DIR)
+  const image = { type: "image" as const, mimeType: "image/png", data: "aGVsbG8=" }
+  expect(store.getState().sendContent(SESSION, FIRST_PROMPT, [{ type: "text", text: FIRST_PROMPT }, image])).toBe(true)
+  expect(store.getState().sessions[SESSION].items[0]).toMatchObject({
+    type: "message", role: "user", text: FIRST_PROMPT,
+    media: [{ kind: "image", title: "Attached image", source: { type: "base64", media_type: image.mimeType, data: image.data } }],
+  })
+  await until(() => agent.methods().includes("session/prompt"))
+  expect(agent.requests("session/prompt")[0].prompt).toEqual([{ type: "text", text: FIRST_PROMPT }, image])
+})
+
 /** A server that starts each terminal it is asked for, and says whether the
  * chat had closed `sessionId` by then. */
 function terminalServer(agent: ScriptedAgent, sessionId: string) {

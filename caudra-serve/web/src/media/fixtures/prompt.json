@@ -1,0 +1,46 @@
+[
+  {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "media-prompt",
+    "content": { "type": "text", "text": "Inspect these attachments." }
+  },
+  {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "media-prompt",
+    "content": {
+      "type": "image",
+      "data": "",
+      "mimeType": "image/png",
+      "_meta": {
+        "caudra": {
+          "media": {
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bytes": 2048,
+            "width": 640,
+            "height": 480
+          }
+        }
+      }
+    }
+  },
+  {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "media-prompt",
+    "content": { "type": "text", "text": "" },
+    "_meta": {
+      "caudra": {
+        "documents": [
+          {
+            "url": "attachment:report",
+            "filename": "report.pdf",
+            "page_count": 2,
+            "stored": {
+              "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "bytes": 4096
+            }
+          }
+        ]
+      }
+    }
+  }
+]

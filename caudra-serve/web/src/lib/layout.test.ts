@@ -8,6 +8,11 @@ test("deep links accept only known panels and bounded string selections", () => 
   expect(panelSearch({ panel: "unknown", file: {}, diff: "x".repeat(4097) })).toEqual({})
 })
 
+test("preview links accept only lowercase SHA-256 selections", () => {
+  expect(panelSearch({ panel: "preview", media: "a".repeat(64) })).toEqual({ panel: "preview", media: "a".repeat(64) })
+  for (const media of ["A".repeat(64), "../secret", "a".repeat(63), null, {}]) expect(panelSearch({ media })).toEqual({})
+})
+
 test("layout preferences are isolated by session and partial writes retain widths", () => {
   const entries = new Map<string, string>()
   const storage = { getItem: (key: string) => entries.get(key) ?? null, setItem: (key: string, value: string) => { entries.set(key, value) }, removeItem: (key: string) => { entries.delete(key) } }
