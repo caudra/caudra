@@ -1306,12 +1306,10 @@ name = "caudra-pstack"
 version = "0.2.0-preview.17"
 dependencies = [
  "caudra-automation",
- "caudra-script",
  "caudra-skillpack",
  "include_dir",
  "jiff",
  "regex",
- "rhai",
  "serde",
  "serde_json",
  "smol",
@@ -1319,7 +1317,10 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tla-checker",
+ "tree-sitter",
+ "tree-sitter-javascript",
  "unicode-normalization",
+ "workcell-js-runtime",
  "workspace-hack",
 ]
 

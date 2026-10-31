@@ -6,11 +6,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use rhai::Dynamic;
 use serde_json::Value as Json;
 use thiserror::Error;
 
-use super::mapping::{self, Mapping, MappingError};
+use super::mapping::{Loaded, Mapping, MappingError, StepWords};
 use super::mermaid::MermaidError;
 use super::model::{Model, Trace, Vars};
 use super::ordered::{OrderedMap, OrderedSet};
@@ -53,7 +52,7 @@ type LabelSteps = (OrderedMap<String, usize>, HashMap<String, BTreeSet<String>>)
 pub enum ChartError {
     #[error(transparent)]
     Mapping(#[from] MappingError),
-    #[error("the {0} view needs `fn detail(v, facts)` in the mapping")]
+    #[error("the {0} view needs the mapping to export `detail(v, facts)`")]
     NoDetail(&'static str),
     #[error("bug {highlight} does not exist: the model has {count} bugs")]
     NoSuchBug { highlight: usize, count: usize },
@@ -65,14 +64,14 @@ pub enum ChartError {
         "group \"{0}\" has the name of a status; the model checker decides the status, so name the group for what the reader sees"
     )]
     StatusGroup(String),
-    #[error("group_colors: \"{group}\" {color:?} {problem}")]
+    #[error("groupColors[\"{group}\"] {color:?} {problem}")]
     GroupColor {
         group: String,
         color: String,
         problem: &'static str,
     },
     #[error(
-        "the mapping has {0} groups, more than the {count} colors of the palette; give the others a color in group_colors",
+        "the mapping has {0} groups, more than the {count} colors of the palette; give the others a color in groupColors",
         count = GROUP_PALETTE.len()
     )]
     Palette(usize),
@@ -259,13 +258,6 @@ pub fn draw_with(
     })
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct StepWords {
-    said: String,
-    seconds: Option<f64>,
-    guard: String,
-}
-
 impl StepWords {
     /// Upstream's `stepLabel`: the mapping's words, the action beside them outside the customer
     /// view, and the timer's wait before them.
@@ -305,8 +297,7 @@ pub(super) struct Palette {
 /// The mapping's words for each state and step of one model, read once.
 pub(super) struct Side<'a> {
     pub(super) model: &'a Model,
-    vars: Vec<Dynamic>,
-    facts: Vec<Dynamic>,
+    loaded: Loaded,
     settled: Vec<bool>,
     customer: Vec<String>,
     detail: Vec<String>,
@@ -319,7 +310,13 @@ pub(super) struct Side<'a> {
 }
 
 impl<'a> Side<'a> {
-    fn new(model: &'a Model, mapping: &Mapping, vars: Vec<Dynamic>) -> Result<Self, ChartError> {
+    /// Labels one model's states and steps. A second model's states fail when the mapping reads
+    /// one of the `lacking` paths.
+    fn new(
+        model: &'a Model,
+        mapping: &Mapping,
+        lacking: Option<(&[Vec<String>], &str)>,
+    ) -> Result<Self, ChartError> {
         let count = model.states.len();
         let (loops, moves): (Vec<usize>, Vec<usize>) = (0..model.steps.len())
             .partition(|&index| model.steps[index].from == model.steps[index].to);
@@ -334,21 +331,19 @@ impl<'a> Side<'a> {
             .iter()
             .map(|actions| mapping.settled(actions.iter().copied()))
             .collect();
-        let facts: Vec<Dynamic> = enabled
+        let enabled: Vec<Vec<&str>> = enabled
             .iter()
-            .zip(&settled)
-            .map(|(actions, &settled)| mapping::facts(actions.iter().copied(), settled))
+            .map(|actions| actions.iter().copied().collect())
             .collect();
+        let loaded = mapping.load_model(&model.states, &enabled, lacking)?;
         let mut customer = Vec::with_capacity(count);
         let mut detail = Vec::new();
         let mut groups = Vec::new();
-        for (vars, facts) in vars.iter().zip(&facts) {
-            customer.push(mapping.state(vars, facts)?);
-            if let Some(words) = mapping.detail(vars, facts)? {
-                detail.push(words);
-            }
-            if mapping.has_group() {
-                let group = mapping.group(vars, facts)?.unwrap_or_default();
+        for index in 0..count {
+            let words = mapping.state(loaded, index)?;
+            customer.push(words.state);
+            detail.extend(words.detail);
+            if let Some(group) = words.group {
                 groups.push(collapse_spaces(&group));
             }
         }
@@ -356,18 +351,12 @@ impl<'a> Side<'a> {
         let mut step_at = HashMap::with_capacity(model.steps.len());
         for (index, step) in model.steps.iter().enumerate() {
             let action = step.action.clone().unwrap_or_default();
-            words.push(step_words(
-                mapping,
-                &action,
-                &vars[step.from],
-                &vars[step.to],
-            )?);
+            words.push(mapping.step(loaded, &action, step.from, step.to)?);
             step_at.insert((step.from, step.to, action), index);
         }
         Ok(Self {
             model,
-            vars,
-            facts,
+            loaded,
             settled,
             customer,
             detail,
@@ -387,12 +376,7 @@ impl<'a> Side<'a> {
     ) -> Result<StepWords, ChartError> {
         match self.step_at.get(&(from, to, action.clone())) {
             Some(&index) => Ok(self.words[index].clone()),
-            None => Ok(step_words(
-                mapping,
-                action,
-                &self.vars[from],
-                &self.vars[to],
-            )?),
+            None => Ok(mapping.step(self.loaded, action, from, to)?),
         }
     }
 
@@ -450,7 +434,6 @@ pub(super) struct SecondSide<'a> {
     /// Each state's variables without the fields that the first model lacks.
     pub(super) shared: Vec<Vars>,
     pub(super) actions: HashSet<Option<Arc<str>>>,
-    mapping: Mapping,
     health: Health,
     /// For a fix: the first model's states that break the rules the fix does not check, which
     /// stay as wrong as they are.
@@ -463,18 +446,10 @@ impl<'a> SecondSide<'a> {
         second: &'a SecondModel<'_>,
         mapping: &Mapping,
     ) -> Result<Self, ChartError> {
-        let label: Arc<str> = second.role.label().into();
         let (start, second_start) = (first_state(model), first_state(second.model));
         let lacks = second::lacking(&start, &second_start);
         let extra = second::lacking(&second_start, &start);
-        let mapping = mapping.for_lacking_states();
-        let vars = second
-            .model
-            .states
-            .iter()
-            .map(|state| mapping::lacking_value(state, &lacks, &label))
-            .collect();
-        let side = Side::new(second.model, &mapping, vars)?;
+        let side = Side::new(second.model, mapping, Some((&lacks, second.role.label())))?;
         let unchecked = second.role.is_fix().then(|| {
             Health::new(
                 model,
@@ -501,7 +476,6 @@ impl<'a> SecondSide<'a> {
             side,
             role: &second.role,
             lacks,
-            mapping,
             unchecked,
         })
     }
@@ -552,8 +526,7 @@ impl<'a> Charter<'a> {
         mapping: &'a Mapping,
         rules: &'a HashMap<String, String>,
     ) -> Result<Self, ChartError> {
-        let values = model.states.iter().map(mapping::value).collect();
-        let main = Side::new(model, mapping, values)?;
+        let main = Side::new(model, mapping, None)?;
         let second = second
             .map(|second| SecondSide::new(model, second, mapping))
             .transpose()?;
@@ -671,10 +644,7 @@ impl<'a> Charter<'a> {
         second: Option<&SecondSide>,
         view: View,
     ) -> Result<Vec<PathStep>, ChartError> {
-        let (side, mapping) = match second {
-            Some(second) => (&second.side, &second.mapping),
-            None => (&self.main, self.mapping),
-        };
+        let side = second.map_or(&self.main, |second| &second.side);
         let mut path = Vec::new();
         for at in self.reader_steps(trace, key_of) {
             let key = key_of[trace.states[at]];
@@ -687,8 +657,12 @@ impl<'a> Charter<'a> {
                 continue;
             }
             let action = trace.actions[at - 1].clone().unwrap_or_default();
-            let words =
-                side.step_words(mapping, trace.states[at - 1], trace.states[at], &action)?;
+            let words = side.step_words(
+                self.mapping,
+                trace.states[at - 1],
+                trace.states[at],
+                &action,
+            )?;
             path.push(PathStep {
                 key,
                 label: or_action(words.label(view, &action), &action),
@@ -702,7 +676,7 @@ impl<'a> Charter<'a> {
     /// second model has.
     fn all_bugs(&self) -> Result<Vec<Bug>, ChartError> {
         let keys = self.keys(View::Customer)?;
-        let mut bugs = self.side_bugs(&self.main, self.mapping, &keys.of, &keys.names, false)?;
+        let mut bugs = self.side_bugs(&self.main, &keys.of, &keys.names, false)?;
         let Some(second) = &self.second else {
             return Ok(bugs);
         };
@@ -710,13 +684,7 @@ impl<'a> Charter<'a> {
             bug.replay = Some(self.replay(second, &self.model.traces[bug.trace], &keys)?);
         }
         let known: HashSet<String> = bugs.iter().map(|bug| bug.id.clone()).collect();
-        let introduced = self.side_bugs(
-            &second.side,
-            &second.mapping,
-            &keys.second,
-            &keys.names,
-            true,
-        )?;
+        let introduced = self.side_bugs(&second.side, &keys.second, &keys.names, true)?;
         bugs.extend(
             introduced
                 .into_iter()
@@ -730,7 +698,6 @@ impl<'a> Charter<'a> {
     fn side_bugs(
         &self,
         side: &Side,
-        mapping: &Mapping,
         key_of: &[usize],
         names: &[String],
         introduced: bool,
@@ -740,7 +707,7 @@ impl<'a> Charter<'a> {
         for (index, trace) in traces.iter().enumerate() {
             let kept = self.reader_steps(trace, key_of);
             let end = trace.states[trace.states.len() - 1];
-            let cause = mapping.cause(&side.vars[end], &side.facts[end], &trace.rule)?;
+            let cause = self.mapping.cause(side.loaded, end, &trace.rule)?;
             let shown = cause
                 .clone()
                 .unwrap_or_else(|| names[key_of[trace.states[kept[kept.len() - 1]]]].clone());
@@ -938,19 +905,6 @@ fn quotient(side: &Side, key_of: &[usize], view: View) -> OrderedMap<EdgeId, Edg
     edges
 }
 
-fn step_words(
-    mapping: &Mapping,
-    action: &str,
-    before: &Dynamic,
-    after: &Dynamic,
-) -> Result<StepWords, MappingError> {
-    Ok(StepWords {
-        said: mapping.step(action, before, after)?,
-        seconds: mapping.timer(action, before, after)?,
-        guard: mapping.guard(action, before, after)?,
-    })
-}
-
 /// The states reached from a good start state through good states only.
 fn clean_states(model: &Model, bad: &[bool]) -> Vec<bool> {
     let mut next: Vec<Vec<usize>> = vec![Vec::new(); model.states.len()];
@@ -976,7 +930,7 @@ fn clean_states(model: &Model, bad: &[bool]) -> Vec<bool> {
     clean
 }
 
-/// The legend's groups, in the mapping's `group_colors` order and then from A to Z, each with
+/// The legend's groups, in the mapping's `groupColors` order and then from A to Z, each with
 /// its fill.
 fn palette(
     mapping: &Mapping,
@@ -1979,7 +1933,7 @@ mod tests {
         let spec = fixture(&format!("{name}.tla"));
         let model = explore(&spec, &fixture(&format!("{name}.cfg"))).expect("the model explores");
         let mapping =
-            Mapping::load(&fixture(&format!("{map}.map.rhai"))).expect("the mapping parses");
+            Mapping::load(&fixture(&format!("{map}.map.mjs"))).expect("the mapping parses");
         let options = DrawOptions {
             rules: rule_sentences(&fs::read_to_string(&spec).expect("the spec reads")),
             comparing,
@@ -2087,7 +2041,7 @@ mod tests {
         let main = explored(code, code);
         let spec = fixture(&format!("{code}.tla"));
         let mapping =
-            Mapping::load(&fixture(&format!("{code}.map.rhai"))).expect("the mapping parses");
+            Mapping::load(&fixture(&format!("{code}.map.mjs"))).expect("the mapping parses");
         let options = DrawOptions {
             rules: rule_sentences(&fs::read_to_string(&spec).expect("the spec reads")),
             ..DrawOptions::default()
@@ -2177,7 +2131,7 @@ mod tests {
     }
 
     fn one_chart(model: &Model, source: &str, options: &ChartOptions) -> Drawing {
-        let mapping = Mapping::parse("Test.map.rhai", source).expect("the mapping parses");
+        let mapping = Mapping::parse("Test.map.mjs", source).expect("the mapping parses");
         let rules = HashMap::new();
         Charter::new(model, &mapping, &rules)
             .expect("the charter reads the model")
@@ -2186,11 +2140,9 @@ mod tests {
     }
 
     const NAV_MAP: &str = r#"
-        fn state(v) { v.s }
-        fn step(a) {
-            let words = #{ TapPay: "you tap Pay", TapBack: "you tap Back", TapHome: "you tap Home", OpenThread: "you open the thread", OpenApp: "you open the phone app", Finish: "" };
-            words[a]
-        }
+        export const state = (v) => v.s;
+        const WORDS = { TapPay: "you tap Pay", TapBack: "you tap Back", TapHome: "you tap Home", OpenThread: "you open the thread", OpenApp: "you open the phone app", Finish: "" };
+        export const step = (a) => WORDS[a];
     "#;
     const NATURAL_WIDTH: &str = "---\nconfig:\n  markdownAutoWrap: false\n  state:\n    useMaxWidth: false\n---\nstateDiagram-v2\n";
 
@@ -2248,9 +2200,9 @@ mod tests {
         let drawing = one_chart(
             &model,
             r#"
-            fn reader_actions() { ["Tap"] }
-            fn state(v, facts) { if v.s == "Idle" { "Badge says \"Synced\"" } else if facts.settled { "Saved" } else { "Saving" } }
-            fn step(a) { if a == "Tap" { "you tap Save" } else { "" } }
+            export const readerActions = ["Tap"];
+            export const state = (v, facts) => v.s === "Idle" ? "Badge says \"Synced\"" : facts.settled ? "Saved" : "Saving";
+            export const step = (a) => a === "Tap" ? "you tap Save" : "";
             "#,
             &ChartOptions::default(),
         );
@@ -2292,7 +2244,7 @@ This is the only way to get here in the model.
 
     #[test]
     fn each_bug_is_drawn_in_every_view_the_mapping_has() {
-        let map = format!("{PAY_MAP}\nfn detail(v) {{ `charges = ${{v.charges}}` }}");
+        let map = format!("{PAY_MAP}\nexport const detail = (v) => `charges = ${{v.charges}}`;");
         let spec = Spec::new("Pay", &pay("Pay", CHARGE_AGAIN, true), PAY_CFG, &map);
 
         let charts = spec.draw();
@@ -2336,8 +2288,8 @@ NeverSyncedWhileOffline == ~(conn = "Offline" /\ badge = "Synced")
 ===="#,
             "SPECIFICATION Spec\nINVARIANT NeverSyncedWhileOffline\n",
             r#"
-            fn state(v) { `${v.conn} | ${v.badge}` }
-            fn step(a) { "the network drops" }
+            export const state = (v) => `${v.conn} | ${v.badge}`;
+            export const step = () => "the network drops";
             "#,
         );
 
@@ -2418,14 +2370,13 @@ NoReplyWhileClosed == ~(where = "Window closed" /\ reply = "shown")
 ===="#,
             "SPECIFICATION Spec\nINVARIANT NoReplyWhileClosed\n",
             r#"
-            fn state(v) {
-                let replies = #{ none: "no question", pending: "reply on its way", shown: "reply shown" };
-                let place = v["where"];
-                `${place}: ${if place == "Starting" { "loading" } else { replies[v.reply] }}`
+            const REPLIES = { none: "no question", pending: "reply on its way", shown: "reply shown" };
+            export function state(v) {
+                const place = v.where;
+                return `${place}: ${place === "Starting" ? "loading" : REPLIES[v.reply]}`;
             }
-            fn step(a) {
-                #{ Boot: "the app starts", Ask: "you ask", Answer: "the reply arrives", Close: "you close the window", Open: "you open the window" }[a]
-            }
+            export const step = (a) =>
+                ({ Boot: "the app starts", Ask: "you ask", Answer: "the reply arrives", Close: "you close the window", Open: "you open the window" })[a];
             "#,
         );
         let opening = |mermaid: &str| -> Vec<String> {
@@ -2492,32 +2443,28 @@ NoLostReply == reply # "lost"
 NoShownWhileClosed == ~(where = "Closed" /\ reply = "shown")
 ===="#;
     const DOOR_MAP: &str = r#"
-        fn region_names() { ["Where you are", "Your reply"] }
-        fn state(v) {
-            let places = #{ Open: "Window open", Closed: "Window closed" };
-            let replies = #{ none: "no question", pending: "reply on its way", shown: "reply shown", lost: "reply lost" };
-            `${places[v["where"]]}: ${replies[v.reply]}`
-        }
-        fn step(a) {
-            #{ Ask: "you ask", Answer: "the reply arrives", Drop: "the app drops the reply", Close: "you close the window", Reopen: "you open the window" }[a]
-        }
+        export const regionNames = ["Where you are", "Your reply"];
+        const PLACES = { Open: "Window open", Closed: "Window closed" };
+        const REPLIES = { none: "no question", pending: "reply on its way", shown: "reply shown", lost: "reply lost" };
+        export const state = (v) => `${PLACES[v.where]}: ${REPLIES[v.reply]}`;
+        export const step = (a) =>
+            ({ Ask: "you ask", Answer: "the reply arrives", Drop: "the app drops the reply", Close: "you close the window", Reopen: "you open the window" })[a];
     "#;
     const DOOR_GUARD: &str = r#"
-        fn guard(a, before) {
-            if a == "Answer" { "window open" }
-            else if a == "Drop" { "window closed" }
-            else if a == "Ask" && before["where"] == "Open" { "window open" }
-            else { "" }
+        export function guard(a, before) {
+            if (a === "Answer") return "window open";
+            if (a === "Drop") return "window closed";
+            if (a === "Ask" && before.where === "Open") return "window open";
+            return "";
         }
     "#;
-    const DOOR_TIMER: &str = r#"fn timer(a) { if a == "Drop" { 30 } }"#;
+    const DOOR_TIMER: &str = r#"export const timer = (a) => (a === "Drop" ? 30 : undefined);"#;
     const DOOR_GROUP: &str = r##"
-        fn group(v) {
-            #{ none: "Nothing to show", pending: "Waiting", shown: "Reply shown", lost: "Reply shown" }[v.reply]
-        }
-        fn group_colors() { [["Reply shown", "#d1f2eb"], ["Waiting", ()], ["Never drawn", "#ffffff"]] }
+        export const group = (v) =>
+            ({ none: "Nothing to show", pending: "Waiting", shown: "Reply shown", lost: "Reply shown" })[v.reply];
+        export const groupColors = { "Reply shown": "#d1f2eb", Waiting: null, "Never drawn": "#ffffff" };
     "##;
-    const DOOR_MAP_NAME: &str = "Door.map.rhai";
+    const DOOR_MAP_NAME: &str = "Door.map.mjs";
     const NO_LOST_REPLY: &str = "NoLostReply";
     const NO_SHOWN_WHILE_CLOSED: &str = "NoShownWhileClosed";
 
@@ -2797,8 +2744,8 @@ NoShownWhileClosed == ~(where = "Closed" /\ reply = "shown")
     fn a_group_cannot_hide_a_broken_rule() {
         let hidden = door_spec(&format!(
             r##"{DOOR_MAP}
-            fn group(v) {{ "All good" }}
-            fn group_colors() {{ [["All good", "#e9f7ef"]] }}
+            export const group = () => "All good";
+            export const groupColors = {{ "All good": "#e9f7ef" }};
             "##
         ))
         .chart(&ChartOptions {
@@ -2836,8 +2783,8 @@ NoShownWhileClosed == ~(where = "Closed" /\ reply = "shown")
     fn a_group_wider_than_a_state_counts_as_mixed() {
         let coarse = door_spec(
             r#"
-            fn state(v) { #{ Open: "Window open", Closed: "Window closed" }[v["where"]] }
-            fn group(v) { if v.reply == "shown" { "Reply shown" } else { "Waiting" } }
+            export const state = (v) => ({ Open: "Window open", Closed: "Window closed" })[v.where];
+            export const group = (v) => (v.reply === "shown" ? "Reply shown" : "Waiting");
             "#,
         )
         .chart(&ChartOptions::default());
@@ -2864,12 +2811,12 @@ NoShownWhileClosed == ~(where = "Closed" /\ reply = "shown")
         );
     }
 
-    #[test_case(r#"fn group(v) { if v.reply == "lost" { "Breaks a rule" } else { "Fine" } }"# => matches ChartError::StatusGroup(group) if group == "Breaks a rule"; "the wrong legend")]
-    #[test_case(r#"fn group(v) { "fixed" }"# => matches ChartError::StatusGroup(group) if group == "fixed"; "a status name")]
-    #[test_case(r##"fn group(v) { "All good" } fn group_colors() { [["All good", "#123"]] }"## => matches ChartError::GroupColor { color, .. } if color == "#123"; "a dark color")]
-    #[test_case(r#"fn group(v) { "All good" } fn group_colors() { [["All good", "red"]] }"# => matches ChartError::GroupColor { color, .. } if color == "red"; "not a hex color")]
-    #[test_case(r##"fn group(v) { "All good" } fn group_colors() { ["#ffffff"] }"## => matches ChartError::Mapping(_); "colors that are not pairs")]
-    #[test_case("fn group(v) { 1 }" => matches ChartError::Mapping(MappingError::Returned { function: "group", got, .. }) if got == "1"; "a group that is not a name")]
+    #[test_case(r#"export const group = (v) => (v.reply === "lost" ? "Breaks a rule" : "Fine");"# => matches ChartError::StatusGroup(group) if group == "Breaks a rule"; "the wrong legend")]
+    #[test_case(r#"export const group = () => "fixed";"# => matches ChartError::StatusGroup(group) if group == "fixed"; "a status name")]
+    #[test_case(r##"export const group = () => "All good"; export const groupColors = { "All good": "#123" };"## => matches ChartError::GroupColor { color, .. } if color == "#123"; "a dark color")]
+    #[test_case(r#"export const group = () => "All good"; export const groupColors = { "All good": "red" };"# => matches ChartError::GroupColor { color, .. } if color == "red"; "not a hex color")]
+    #[test_case(r##"export const group = () => "All good"; export const groupColors = ["#ffffff"];"## => matches ChartError::Mapping(MappingError::Constant { .. }); "colors that are not an object")]
+    #[test_case("export const group = () => 1;" => matches ChartError::Mapping(MappingError::Returned { function, got, .. }) if function == "group" && got == "1"; "a group that is not a name")]
     fn refused_groups(group: &str) -> ChartError {
         let mapping = match Mapping::parse(DOOR_MAP_NAME, &format!("{DOOR_MAP}{group}")) {
             Ok(mapping) => mapping,
@@ -2907,11 +2854,12 @@ NeverLost == screen \notin {"Failed", "Stuck"}
 ===="#,
             "SPECIFICATION Spec\nINVARIANT NeverLost\n",
             r#"
-            fn reader_actions() { ["Look", "Scroll", "Pay"] }
-            fn state(v) { v.screen }
-            fn step(a) { #{ Look: "you look", Scroll: "you scroll", Pay: "you pay", Fail: "the payment fails", Hang: "the payment hangs" }[a] }
-            fn cause() { () }
-            fn legend() { #{ works: "Works on main", wrong: "Wrong on main" } }
+            export const readerActions = ["Look", "Scroll", "Pay"];
+            export const state = (v) => v.screen;
+            export const step = (a) =>
+                ({ Look: "you look", Scroll: "you scroll", Pay: "you pay", Fail: "the payment fails", Hang: "the payment hangs" })[a];
+            export const cause = () => null;
+            export const legend = { works: "Works on main", wrong: "Wrong on main" };
             "#,
         );
         let loops = |mermaid: &str| -> Vec<String> {
