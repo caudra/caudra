@@ -102,7 +102,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 49;
+const SCHEMA_VERSION: i64 = 50;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1016,6 +1016,11 @@ const MIGRATIONS: &[Migration] = &[
         from: 48,
         to: 49,
         sql: crate::workflow::DROP_RHAI_RUNS,
+    },
+    Migration {
+        from: 49,
+        to: 50,
+        sql: crate::automation::DROP_RHAI_AUTOMATIONS,
     },
 ];
 
@@ -7957,6 +7962,15 @@ mod tests {
     const MIGRATED_LOG: &str = "logged before 49";
     const WORKFLOW_CHILD_TABLES: [&str; 3] =
         ["workflow_calls", "workflow_run_events", "workflow_receipts"];
+    const RHAI_AUTOMATIONS_PREVIOUS_SCHEMA: i64 = 49;
+    const RHAI_AUTOMATION: &str = "rhai-automation";
+    const AUTOMATION_TABLES: [&str; 4] = [
+        "automation_bindings",
+        "automation_sources",
+        "automation_firings",
+        "automation_actions",
+    ];
+    const RHAI_AUTOMATIONS_DROPPED: &str = "schema 50 must drop every Rhai-era automation row";
     const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
     const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
     const RUNNING_SCRIPT_RUN: &str = "running-before-48";
@@ -14797,7 +14811,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test]
-    fn bundled_scope_migrates_from_schema_thirty_six_keeping_bindings() {
+    fn bundled_scope_rebuild_keeps_bindings_and_migrates_to_the_fresh_schema() {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -14825,18 +14839,22 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let bindings = database.load_automation_bindings(session.id).unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA)
+            .execute_batch(crate::automation::BUNDLED_SCOPE_MIGRATION)
+            .unwrap();
+        assert_eq!(
+            database.load_automation_bindings(session.id).unwrap(),
+            bindings,
+            "{MIGRATION_KEEPS_BINDINGS}"
+        );
+        database
+            .connection
+            .pragma_update(None, "user_version", BUNDLED_SCOPE_PREVIOUS_SCHEMA + 1)
             .unwrap();
         drop(database);
 
         let migrated = SessionDatabase::open_state(&state).unwrap();
 
         assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
-        assert_eq!(
-            migrated.load_automation_bindings(session.id).unwrap(),
-            bindings,
-            "{MIGRATION_KEEPS_BINDINGS}"
-        );
         migrated
             .upsert_automation_binding(&AutomationArming {
                 session_id: session.id,
@@ -14858,7 +14876,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     }
 
     #[test_case((); "version_44")]
-    fn session_scope_migration_preserves_bindings_actions_and_backup(_: ()) {
+    fn session_scope_rebuild_preserves_bindings_and_actions(_: ()) {
         let (_temp, state) = state_dir();
         let mut database = SessionDatabase::open_state(&state).unwrap();
         let session = TestSession::new(MODEL, CWD);
@@ -14925,23 +14943,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let firing = database.load_automation_firing(RELOCATION_FIRING).unwrap();
         database
             .connection
-            .pragma_update(None, "user_version", SESSION_SCOPE_PREVIOUS_SCHEMA)
+            .execute_batch(crate::automation::SESSION_SCOPE_MIGRATION)
             .unwrap();
-        drop(database);
-
-        let migrated = SessionDatabase::open_state(&state).unwrap();
-        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         assert_eq!(
-            migrated.load_automation_bindings(session.id).unwrap(),
+            database.load_automation_bindings(session.id).unwrap(),
             bindings
         );
         assert_eq!(
-            migrated.load_automation_firing(RELOCATION_FIRING).unwrap(),
+            database.load_automation_firing(RELOCATION_FIRING).unwrap(),
             firing
         );
-        migrated.upsert_automation_binding(&arming).unwrap();
+        database.upsert_automation_binding(&arming).unwrap();
         assert_eq!(
-            migrated
+            database
                 .load_automation_binding(session.id, SESSION_AUTOMATION)
                 .unwrap()
                 .unwrap()
@@ -14949,12 +14963,21 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             AutomationScope::Session
         );
         assert_eq!(
-            migrated
+            database
                 .connection
                 .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
                 .unwrap(),
             1
         );
+        let rebuilt_schema = SESSION_SCOPE_PREVIOUS_SCHEMA + 1;
+        database
+            .connection
+            .pragma_update(None, "user_version", rebuilt_schema)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
         let (_fresh_temp, fresh_state) = state_dir();
         let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
         assert_eq!(
@@ -14962,21 +14985,19 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
         );
-        let backup_path = state.path().join(BACKUPS_DIR).join(format!(
-            "{SESSIONS_DB_FILE}.v{SESSION_SCOPE_PREVIOUS_SCHEMA}.bak"
-        ));
-        assert!(backup_path.is_file());
-        let backup = Connection::open(backup_path).unwrap();
+        let backup = Connection::open(
+            state
+                .path()
+                .join(BACKUPS_DIR)
+                .join(format!("{SESSIONS_DB_FILE}.v{rebuilt_schema}.bak")),
+        )
+        .unwrap();
         assert_eq!(
             backup
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
                 .unwrap(),
-            SESSION_SCOPE_PREVIOUS_SCHEMA
-        );
-        assert!(
-            backup
-                .execute(change_kind, params![DONE_ACTION, RELOCATION_FIRING])
-                .is_err()
+            rebuilt_schema,
+            "{BACKUP_KEEPS_ORIGIN}"
         );
     }
 
@@ -15164,6 +15185,71 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             migrated.load_workflow_run(MIGRATED_RUN).unwrap().is_some(),
             WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&migrated.connection, table)),
         )
+    }
+
+    fn automation_rows(connection: &Connection) -> [u32; 4] {
+        AUTOMATION_TABLES.map(|table| {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn rhai_automations_migration_drops_every_automation_row() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        for insert in [
+            "INSERT INTO automation_bindings (session_id, automation, scope, origin, armed, \
+             created_ms, updated_ms, args, state, limiter, schedule, work_cursor) \
+             VALUES (?1, ?2, 'user', 'manual', 1, 0, 0, '{}', '{}', '{}', '{}', '{}')",
+            "INSERT INTO automation_sources (session_id, digest, created_ms, source) \
+             VALUES (?1, ?2, 0, 'let meta = #{};')",
+            "INSERT INTO automation_firings (fire_id, session_id, automation, digest, \
+             trigger_kind, trigger_index, consumed, status, event_cut, queued_ms, event) \
+             VALUES (?2, ?1, ?2, ?2, 'idle', 0, 0, 'queued', 0, 0, '{}')",
+        ] {
+            database
+                .connection
+                .execute(
+                    insert,
+                    params![session.id.as_bytes().as_slice(), RHAI_AUTOMATION],
+                )
+                .unwrap();
+        }
+        database
+            .connection
+            .execute(
+                "INSERT INTO automation_actions (fire_id, seq, kind, request_hash, request_cut, \
+                 status, started_ms, request) VALUES (?1, 0, 'message', '', 0, 'queued', 0, '{}')",
+                params![RHAI_AUTOMATION],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", RHAI_AUTOMATIONS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        assert_eq!(
+            automation_rows(&migrated.connection),
+            [0; 4],
+            "{RHAI_AUTOMATIONS_DROPPED}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{RHAI_AUTOMATIONS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(automation_rows(&backup), [1; 4], "{BACKUP_KEEPS_ORIGIN}");
     }
 
     #[test]

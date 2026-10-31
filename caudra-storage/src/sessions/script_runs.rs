@@ -318,6 +318,13 @@ impl SessionDatabase {
         Ok(())
     }
 
+    /// Forgets a run and its journal, as a run that starts again under the same id does.
+    pub fn delete_script_run(&self, run_id: &str) -> Result<(), SessionError> {
+        self.connection()
+            .execute("DELETE FROM script_runs WHERE run_id = ?1", params![run_id])?;
+        Ok(())
+    }
+
     pub fn load_script_run(&self, run_id: &str) -> Result<Option<ScriptRunRow>, SessionError> {
         let mut statement = self.connection().prepare(&format!(
             "SELECT {RUN_COLUMNS} FROM script_runs WHERE run_id = ?1"

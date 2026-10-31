@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::id::CaudraId;
+use crate::script_runs::{ScriptRunStatus, ScriptSurface};
 use crate::sessions::{SESSIONS_DIR, SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
 use crate::workflow::{UnknownVariant, parse_column, text_enum};
 use crate::{StateDir, StorageError};
@@ -60,6 +61,8 @@ pub const AUTOMATION_ACTION_END_INVALID: &str =
 pub const SUPERSEDED_ON_RESUME: &str = "resume fires armed and schedules catch up";
 /// Why waiting firings end when their session moves to another directory.
 pub const INTERRUPTED_BY_RELOCATION: &str = "the session moved to another directory";
+/// How the script run of a firing that was running when its session stopped ends.
+pub const INTERRUPTED_FIRING_RUN: &str = "the session stopped while the firing ran";
 const EMPTY_OBJECT: &str = "{}";
 const DONE_APPLIED_RESULT: &str = r#"{"disarmed":true}"#;
 const NOW_MS: &str = "CAST(unixepoch('subsec') * 1000 AS INTEGER)";
@@ -305,6 +308,15 @@ pub(crate) const SESSION_SCOPE_MIGRATION: &str = concat!(
     rebuild_bindings!(current, "automation_bindings_v44"),
     rebuild_actions!(current, "automation_actions_v44")
 );
+/// Schema 50: automations run as TypeScript, so every Rhai-era row goes: the
+/// bindings that armed Rhai scripts with their Rhai-encoded state, the stored
+/// sources, and the firings with their actions and queued deliveries.
+pub(crate) const DROP_RHAI_AUTOMATIONS: &str = "
+DELETE FROM automation_actions;
+DELETE FROM automation_firings;
+DELETE FROM automation_sources;
+DELETE FROM automation_bindings;
+";
 /// Per-session automation row bytes, as a scalar over the `sessions` alias.
 pub(crate) const SESSION_AUTOMATION_BYTES: &str = "coalesce((SELECT sum(bytes) \
         FROM automation_bindings WHERE session_id = sessions.id), 0) \
@@ -1655,7 +1667,8 @@ impl SessionDatabase {
     }
 
     /// Applies the startup rules before a session arms anything: running
-    /// firings and their running actions become `interrupted`, and waiting
+    /// firings and their running actions become `interrupted`, their script
+    /// runs end as failed rather than resume, and waiting
     /// `armed`, `idle`, `needs_input` and `schedule` events are dropped,
     /// because resume fires `armed` and schedules catch up. Returns the
     /// consumed messages finished firings still have to release, those just
@@ -1688,6 +1701,17 @@ impl SessionDatabase {
                 session.as_slice(),
                 AutomationFiringStatus::Interrupted.as_str(),
                 AutomationFiringStatus::Running.as_str(),
+            ],
+        )?;
+        transaction.execute(
+            "UPDATE script_runs SET status = ?2, detail = ?3, updated_at = unixepoch() \
+             WHERE session_id = ?1 AND surface = ?4 AND status = ?5",
+            params![
+                session.as_slice(),
+                ScriptRunStatus::Failed.as_str(),
+                INTERRUPTED_FIRING_RUN,
+                ScriptSurface::Automation.as_str(),
+                ScriptRunStatus::Running.as_str(),
             ],
         )?;
         let dropped = transaction.execute(
@@ -2330,6 +2354,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::script_runs::ScriptRunStart;
     use crate::sessions::{Session, SessionLease, StoredPeerControls, TitleSource};
 
     const CWD: &str = "/project";
@@ -3215,6 +3240,16 @@ mod tests {
         database
             .defer_automation_firing(AutomationTrigger::MessageReceived.as_str(), DEFER_UNTIL_MS)
             .unwrap();
+        database
+            .insert_script_run(&ScriptRunStart {
+                run_id: FIRE_ID.to_owned(),
+                session_id,
+                surface: ScriptSurface::Automation,
+                owner: None,
+                start: EMPTY_OBJECT.to_owned(),
+                tool_use_id: None,
+            })
+            .unwrap();
 
         let startup = database.interrupt_automation_firings(session_id).unwrap();
 
@@ -3280,6 +3315,11 @@ mod tests {
             database.load_automation_outbox(session_id).unwrap().len(),
             1,
             "{OUTBOX_SURVIVES}"
+        );
+        let run = database.load_script_run(FIRE_ID).unwrap().unwrap();
+        assert_eq!(
+            (run.status, run.detail.as_deref()),
+            (ScriptRunStatus::Failed, Some(INTERRUPTED_FIRING_RUN))
         );
     }
 
