@@ -22,6 +22,7 @@ pub(crate) const META_DELIVERY: &str = "delivery";
 pub(crate) const META_STEERING: &str = "steering";
 pub(crate) const META_STEERED_INTO: &str = "steeredInto";
 pub(crate) const DELIVERY_STEER: &str = "steer";
+pub(crate) const DELIVERY_QUEUE: &str = "queue";
 pub(crate) const META_MESSAGE_ID: &str = "messageId";
 const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
 /// The longest `_meta.promptId` a client may give a prompt, which every
@@ -60,11 +61,22 @@ impl PromptIdentity {
     }
 }
 
+/// What a prompt sent while a turn runs does, as `_meta.caudra.delivery` asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    /// Refused while a turn runs.
+    Start,
+    /// Joins the running turn.
+    Steer,
+    /// Waits in the session's queue for a turn of its own.
+    Queue,
+}
+
 /// What a `session/prompt` asks for in its `_meta`: the id the client gave it,
-/// whether it steers a running turn, and the id its message is stored under.
+/// how it is delivered, and the id its message is stored under.
 pub(crate) struct PromptDirective {
     pub(crate) identity: PromptIdentity,
-    pub(crate) steer: bool,
+    pub(crate) delivery: Delivery,
     /// `None` leaves the session to pick one.
     pub(crate) message: Option<CaudraId>,
 }
@@ -85,10 +97,14 @@ impl PromptDirective {
         }
         let id = given.map_or_else(|| CaudraId::generate().to_string(), str::to_owned);
         let caudra = meta.and_then(|meta| meta.get(META_NAMESPACE));
-        let steer = caudra
+        let delivery = match caudra
             .and_then(|caudra| caudra.get(META_DELIVERY))
             .and_then(Value::as_str)
-            == Some(DELIVERY_STEER);
+        {
+            Some(DELIVERY_STEER) => Delivery::Steer,
+            Some(DELIVERY_QUEUE) => Delivery::Queue,
+            _ => Delivery::Start,
+        };
         let message = caudra
             .and_then(|caudra| caudra.get(META_MESSAGE_ID))
             .map(|id| {
@@ -99,7 +115,7 @@ impl PromptDirective {
             .transpose()?;
         Ok(Self {
             identity: PromptIdentity::new(id),
-            steer,
+            delivery,
             message,
         })
     }
@@ -207,28 +223,20 @@ impl OwedPrompt {
         }
     }
 
-    /// Answers the prompt and every steer its turn took with how the turn
-    /// ended, and hands back what starts the next turn: the prompt sent after
-    /// a cancel, or the steers a turn that stopped uncancelled never took.
-    /// Any other steer leaves the queue and is answered with this turn.
-    pub(crate) fn finish(
-        self,
-        outbound: &Outbound,
-        steering: &SteeringQueue,
-        end: TurnEnd,
-    ) -> Vec<Leftover> {
-        self.settle(outbound, steering, end).1
-    }
-
     /// Answers the prompt and everything waiting behind it, starting nothing.
     pub(crate) fn abandon(self, outbound: &Outbound, steering: &SteeringQueue, end: TurnEnd) {
-        let (end, leftovers) = self.settle(outbound, steering, end);
+        let (end, leftovers) = self.finish(outbound, steering, end);
         for leftover in leftovers {
             leftover.answer(outbound, &end);
         }
     }
 
-    fn settle(
+    /// Answers the prompt and every steer its turn took with how the turn
+    /// ended, and hands back that end and what starts the next turn: the
+    /// prompt sent after a cancel, or the steers a turn that stopped
+    /// uncancelled never took. Any other steer leaves the queue and is
+    /// answered with this turn.
+    pub(crate) fn finish(
         self,
         outbound: &Outbound,
         steering: &SteeringQueue,
@@ -250,7 +258,7 @@ impl OwedPrompt {
                 Err(error)
             }
         };
-        let resumable = matches!(end, Ok(stop) if stop != StopReason::Cancelled);
+        let resumable = resumes(&end);
         let mut leftovers: Vec<Leftover> = self.next.into_iter().collect();
         for steer in self.steers {
             let untaken = (!steer.consumed)
@@ -271,6 +279,12 @@ impl OwedPrompt {
         outbound.turn_ended(&end);
         (end, leftovers)
     }
+}
+
+/// Whether a turn that ended so lets what waits behind it run: one the client
+/// cancelled, or that failed, does not.
+pub(crate) fn resumes(end: &Result<StopReason, AcpError>) -> bool {
+    matches!(end, Ok(stop) if *stop != StopReason::Cancelled)
 }
 
 /// Starts the next turn with the first prompt the last one never took; the
@@ -343,15 +357,16 @@ mod tests {
     const CLIENT_PROMPT_ID: &str = "client-prompt-1";
     const MESSAGE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
 
-    #[test_case(json!({META_PROMPT_ID: CLIENT_PROMPT_ID, META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}}), Some(CLIENT_PROMPT_ID), true ; "client_id_and_steer")]
-    #[test_case(json!({META_NAMESPACE: {META_DELIVERY: "queue"}}), None, false ; "other_delivery")]
-    #[test_case(json!({META_PROMPT_ID: 7}), None, false ; "non_string_id")]
-    fn a_prompt_reads_its_id_and_delivery(meta: Value, id: Option<&str>, steer: bool) {
+    #[test_case(json!({META_PROMPT_ID: CLIENT_PROMPT_ID, META_NAMESPACE: {META_DELIVERY: DELIVERY_STEER}}), Some(CLIENT_PROMPT_ID), Delivery::Steer ; "client_id_and_steer")]
+    #[test_case(json!({META_NAMESPACE: {META_DELIVERY: DELIVERY_QUEUE}}), None, Delivery::Queue ; "queue")]
+    #[test_case(json!({META_NAMESPACE: {META_DELIVERY: "later"}}), None, Delivery::Start ; "other_delivery")]
+    #[test_case(json!({META_PROMPT_ID: 7}), None, Delivery::Start ; "non_string_id")]
+    fn a_prompt_reads_its_id_and_delivery(meta: Value, id: Option<&str>, delivery: Delivery) {
         let Value::Object(meta) = meta else {
             panic!("meta is an object");
         };
         let directive = PromptDirective::of(Some(&meta)).unwrap();
-        assert_eq!(directive.steer, steer);
+        assert_eq!(directive.delivery, delivery);
         match id {
             Some(id) => assert_eq!(directive.identity.id, id),
             None => assert!(directive.identity.id.parse::<CaudraId>().is_ok()),

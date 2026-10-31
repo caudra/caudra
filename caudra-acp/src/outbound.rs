@@ -32,6 +32,7 @@ use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::errors::{replay_changed, still_replaying};
 use crate::locked;
+use crate::prompt_queue::PromptQueue;
 use crate::structured::{OutputCache, OutputRequest};
 use crate::turn::{CancelSignal, OwedPrompt};
 
@@ -112,6 +113,8 @@ pub(crate) struct Caller {
 #[derive(Default)]
 pub(crate) struct Pending {
     pub(crate) prompt: Option<OwedPrompt>,
+    /// What runs once the owed prompt's turn ends.
+    pub(crate) queue: PromptQueue,
     pub(crate) asks: HashMap<i64, AskKind>,
     pub(crate) cancel_signal: CancelSignal,
     /// The agent's events stopped, so no turn will answer another prompt.

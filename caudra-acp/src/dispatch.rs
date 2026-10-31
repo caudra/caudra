@@ -44,6 +44,7 @@ use crate::methods;
 use crate::outbound::{
     Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
 };
+use crate::prompt_queue::{QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE};
 use crate::restore::{read_stored, replay_stored, size_stored};
 use crate::rewind;
 use crate::server::{Incoming, Queued, Server, SessionSlot};
@@ -250,6 +251,9 @@ impl Server {
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),
+            QUEUE_LIST | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE => {
+                self.queue_request(method, caller, &raw)
+            }
             _ => self.respond(caller, Err(AcpError::method_not_found())),
         }
     }
@@ -1007,6 +1011,7 @@ impl Server {
         }
         for slot in self.sessions.values_mut() {
             match slot {
+                SessionSlot::Active(state) if state.withdraw_queued(&caller) => return,
                 SessionSlot::Active(state) if state.owes(&caller) => return state.cancel(),
                 SessionSlot::Active(_) | SessionSlot::Stopping { .. } => {}
                 SessionSlot::Starting { queued, .. } | SessionSlot::Closing { queued, .. } => {

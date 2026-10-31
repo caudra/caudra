@@ -55,7 +55,10 @@ use crate::outbound::{Caller, ConnectionId, INTERRUPTION_ENDED_METHOD, Outbound,
 use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
-use crate::turn::{DRAIN_TIMEOUT, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit};
+use crate::turn::{
+    DRAIN_TIMEOUT, Delivery, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit,
+    resumes,
+};
 use crate::{AcpRuntime, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
@@ -73,7 +76,7 @@ const BETWEEN_TURNS: [u64; 5] = [
 ];
 
 /// What a prompt asks the agent for.
-enum Submission {
+pub(crate) enum Submission {
     Turn(Box<AgentInput>),
     Compact,
 }
@@ -213,7 +216,8 @@ impl SessionState {
 
     /// Registers `caller` as the turn's answer before the agent can finish it.
     /// While one is still owed an answer, a prompt delivered as a steer joins
-    /// the running turn and any other is refused.
+    /// the running turn, one delivered to the queue waits for a turn of its
+    /// own, and any other is refused.
     pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
         let directive = PromptDirective::of(request.meta.as_ref())?;
         let mut pending = locked(&self.pending);
@@ -224,7 +228,7 @@ impl SessionState {
             // A client steers by cancelling and prompting again at once, so
             // that prompt waits for the cancelled turn instead of being refused.
             if owed.cancelled
-                && !directive.steer
+                && directive.delivery != Delivery::Steer
                 && owed.next.is_none()
                 && let Submission::Turn(input) =
                     self.submission(&request.prompt, directive.message)?
@@ -233,7 +237,10 @@ impl SessionState {
                 owed.next = Some(Leftover::new(caller, directive.identity, *input, echo));
                 return Ok(());
             }
-            if !directive.steer || owed.cancelled {
+            if directive.delivery == Delivery::Queue {
+                return self.enqueue(&pending, caller, directive, &request.prompt);
+            }
+            if directive.delivery != Delivery::Steer || owed.cancelled {
                 return Err(invalid_request(PROMPT_ACTIVE));
             }
             let Submission::Turn(input) = self.submission(&request.prompt, directive.message)?
@@ -267,7 +274,7 @@ impl SessionState {
 
     /// What shows `input` to the session's other connections, unless no
     /// other could see it.
-    fn echo(&self, prompter: &Caller, input: &AgentInput) -> Vec<SessionUpdate> {
+    pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput) -> Vec<SessionUpdate> {
         if self.outbound.reaches_beyond(prompter.connection) {
             translate::prompt_echo(input)
         } else {
@@ -278,7 +285,7 @@ impl SessionState {
     /// A prompt naming an offered slash command runs it as the TUI does;
     /// any other text is a turn as typed, stored under `message_id` when the
     /// client named one.
-    fn submission(
+    pub(crate) fn submission(
         &self,
         blocks: &[ContentBlock],
         message_id: Option<CaudraId>,
@@ -391,7 +398,8 @@ impl SessionState {
     /// Withdraws every question the turn still has before the client, whose
     /// answers are dropped on arrival, and stops the agent. A prompt no run
     /// took yet is withdrawn too and answered at once; otherwise the event
-    /// pump answers it `cancelled` once the turn drains.
+    /// pump answers it `cancelled` once the turn drains. The queue empties,
+    /// as the TUI's does, each prompt in it answered `cancelled`.
     pub(crate) fn cancel(&self) {
         withdraw_asks(self);
         let mut pending = locked(&self.pending);
@@ -410,6 +418,9 @@ impl SessionState {
             }
             None => {}
         }
+        pending
+            .queue
+            .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         drop(pending);
         let _ = self.handle.cancel_tx.try_send(());
     }
@@ -458,8 +469,14 @@ impl SessionState {
     /// client waits on it forever. Answers the runtime it ran on, and the
     /// session's lease, for the caller to keep until that has stopped too.
     pub(crate) async fn stop(self) -> (AcpRuntime, Arc<SessionLease>) {
-        if let Some(owed) = locked(&self.pending).prompt.take() {
-            owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
+        {
+            let mut pending = locked(&self.pending);
+            if let Some(owed) = pending.prompt.take() {
+                owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
+            }
+            pending
+                .queue
+                .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         }
         let InteractiveHandle {
             input_tx,
@@ -712,6 +729,8 @@ impl EventPump {
                     if let Some(prompt) = owed.prompt.take() {
                         prompt.abandon(&outbound, &steering, TurnEnd::Failed(session_ended()));
                     }
+                    owed.queue
+                        .answer_all(&outbound, &sid, &Err(session_ended()));
                     return;
                 }
             };
@@ -1049,18 +1068,30 @@ impl TurnOutput<'_> {
     }
 
     /// Answers the owed prompt, under the same lock that hands a steer the
-    /// turn never took the next turn, so no prompt slips in between.
+    /// turn never took, or else the front of the queue, the next turn, so no
+    /// prompt slips in between. A turn that ends cancelled or failed answers
+    /// the queue the same way, unless a prompt sent after the cancel runs
+    /// next and the queue waits behind it.
     fn answer(&self, end: TurnEnd) {
         let mut pending = locked(self.pending);
-        if let Some(owed) = pending.prompt.take() {
-            let leftovers = owed.finish(self.outbound, self.steering, end);
-            pending.prompt = resubmit(
-                leftovers,
-                self.sid,
-                self.outbound,
-                self.steering,
-                self.input,
-            );
+        let Some(owed) = pending.prompt.take() else {
+            return;
+        };
+        let (end, mut leftovers) = owed.finish(self.outbound, self.steering, end);
+        if leftovers.is_empty() && resumes(&end) {
+            leftovers.extend(pending.queue.next(self.outbound, self.sid));
+        }
+        let waiting = !leftovers.is_empty();
+        pending.prompt = resubmit(
+            leftovers,
+            self.sid,
+            self.outbound,
+            self.steering,
+            self.input,
+        );
+        if pending.prompt.is_none() {
+            let end = if waiting { Err(session_ended()) } else { end };
+            pending.queue.answer_all(self.outbound, self.sid, &end);
         }
     }
 }

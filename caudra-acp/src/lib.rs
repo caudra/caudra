@@ -20,6 +20,7 @@ pub mod methods;
 mod outbound;
 pub mod permissions;
 mod plan_drafts;
+mod prompt_queue;
 mod restore;
 mod rewind;
 mod server;
