@@ -56,7 +56,7 @@ pub enum ScriptInvocation {
     Deferred(ScriptFuture),
 }
 
-/// The exception a refused or failed call raises inside the snippet.
+/// The error a refused or failed call throws inside the snippet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScriptErrorKind {
     /// A tool reported an error, a server is unreachable, or a result is too large.
@@ -214,7 +214,7 @@ pub enum ReplNote {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScriptStatus {
     Completed,
-    /// The snippet raised.
+    /// The snippet threw.
     Exception,
     /// The snippet never ran: type checking or the parser refused it.
     Rejected,

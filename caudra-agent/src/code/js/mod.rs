@@ -5,7 +5,7 @@
 //! [`PRELUDE`]. The prelude is the same for every run: each namespace is a proxy whose members are
 //! async host calls, resolved by name when first read. Every such call, `help()` among them, is
 //! journaled before the gateway makes it, so a run a crash stopped resumes (see
-//! [`JsRunner::resume`]) without making again anything that was not safe to repeat. `console`,
+//! [`JsRunner::resume`]) without repeating a call that was not safe to repeat. `console`,
 //! `store` and `load` are answered synchronously, identically on every attempt, and need no
 //! journal.
 

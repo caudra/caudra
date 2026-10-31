@@ -3,7 +3,7 @@
 //!
 //! Host modules describe the calls they offer. Every call they plan passes the checks a direct
 //! tool call always did: plan and read-only modes, then the permission prompt, under an id of its
-//! own (`<run>:<n>`) so the prompt and the run's card can find each other. A refusal raises
+//! own (`<run>:<n>`) so the prompt and the run's card can find each other. A refusal throws
 //! `PermissionError` where the call was made; only the user cancelling stops the run.
 
 use std::mem;
@@ -53,7 +53,7 @@ use crate::tools::registry::PermissionIntent;
 use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolFailure};
 use crate::{AgentEvent, ToolStartEvent};
 
-/// A result larger than this raises rather than reaching the snippet.
+/// A result larger than this throws rather than reaching the snippet.
 pub const MAX_RESULT_BYTES: usize = 8 * 1024 * 1024;
 /// What a call's card keeps of its result; the rest becomes an excerpt.
 pub const MAX_CALL_DISPLAY_BYTES: usize = 64 * 1024;
@@ -71,7 +71,7 @@ const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module
 const AVAILABLE: &str = "available";
 const NO_RUNNER: &str =
     "The `code` tool is unavailable: no code runner is installed in this process";
-const GONE_NOTE: &str = "The values earlier `code` runs in this conversation kept with `store()` are gone (Caudra restarted, or the conversation was resumed, rewound or forked). This run started empty. Fetch again what you need.";
+const GONE_NOTE: &str = "The values earlier `code` runs in this conversation kept with `store()` are gone (Caudra restarted, or the conversation was resumed, rewound or forked). This run started empty. Fetch what you need again.";
 const RESTORE_FAILED_NOTE: &str =
     "The values earlier runs kept with `store()` could not be restored, so this run started empty.";
 const RUN_DISCARDED_NOTE: &str =
@@ -834,7 +834,7 @@ impl Gateway {
             })
     }
 
-    /// A read-first call this agent has not been shown the reference of raises with it instead of
+    /// A read-first call this agent has not been shown the reference of throws with it instead of
     /// running, before any row, prompt or spend. It counts as read from then on, so the retry
     /// runs: the gate guides the model, it does not guard anything.
     fn unread(&self, doc: &ModuleDoc, call: &ScriptCall) -> Option<ScriptError> {
@@ -1413,7 +1413,7 @@ mod tests {
     }
 
     /// A tool a recognised server annotates read-only stays callable in plan mode and under a
-    /// read-only policy, and still answers to the permission mode there. Any other tool raises
+    /// read-only policy, and still answers to the permission mode there. Any other tool throws
     /// `PermissionError` there, even in Yolo.
     #[test_case(AgentMode::Plan(PathBuf::from(PLAN_FILE)), PermissionMode::Yolo, HOME_ASSISTANT, true, Verdict::Ran ; "plan_runs_a_read_only_tool")]
     #[test_case(AgentMode::ReadOnly, PermissionMode::Yolo, HOME_ASSISTANT, true, Verdict::Ran ; "read_only_policy_runs_a_read_only_tool")]
@@ -1977,7 +1977,7 @@ mod tests {
     }
 
     /// The names resolve and type-check in every session, so a snippet reads the same with or
-    /// without an engine; without one, a call raises why and `help()` says so.
+    /// without an engine; without one, a call throws why and `help()` says so.
     #[test_case(DECIDE_HELPER ; "decide")]
     #[test_case(RERANK_HELPER ; "rerank")]
     fn without_an_engine_a_decision_call_raises_why(helper: &str) {
@@ -2278,7 +2278,7 @@ mod tests {
         ))
     }
 
-    /// A read-first call made before its reference was shown raises with the reference instead
+    /// A read-first call made before its reference was shown throws with the reference instead
     /// of running, leaving no row; the call after it runs.
     #[test]
     fn a_read_first_call_raises_with_its_reference_then_runs() {

@@ -82,8 +82,8 @@ pub fn interrupted_runs(
     Ok(found)
 }
 
-/// What a load does with the `code` runs `work` found: the runs a call of the main transcript left
-/// open, `dangling`, with its snippet resume, and the ids of the rest, which nothing resumes.
+/// Splits the `code` runs `work` found into the runs to resume, each a call of the main transcript
+/// left open in `dangling` with its snippet, and the ids of the rest, which nothing resumes.
 pub fn plan(work: &RestoredWork, dangling: &[DanglingCall]) -> (Vec<CodeResume>, Vec<String>) {
     let mut resumes = Vec::new();
     let mut abandoned = Vec::new();

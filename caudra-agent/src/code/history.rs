@@ -256,7 +256,7 @@ Example: `const { hits } = await history.search(\"flaky snapshot test\", { kinds
 };
 
 /// The stored history one run reaches. Without a store the session is not saved, and every call
-/// raises.
+/// throws.
 pub struct HistoryModule {
     store: Option<HistoryStore>,
 }
@@ -900,7 +900,7 @@ fn highlighted(snippet: &Snippet) -> String {
     text
 }
 
-/// A list of strings, or `None`.
+/// An array of strings, or `None`.
 fn strings(
     arguments: &Map<String, Value>,
     helper: &str,
@@ -909,7 +909,7 @@ fn strings(
     let type_error = || {
         ScriptError::new(
             ScriptErrorKind::Type,
-            format!("{helper}() argument '{param}' must be a list of strings"),
+            format!("{helper}() argument '{param}' must be an array of strings"),
         )
     };
     match arguments.get(param) {
@@ -933,7 +933,7 @@ fn flag(
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(ScriptError::new(
             ScriptErrorKind::Type,
-            format!("{helper}() argument '{param}' must be a bool"),
+            format!("{helper}() argument '{param}' must be a boolean"),
         )),
     }
 }
@@ -1135,7 +1135,7 @@ mod tests {
         assert_eq!(calls[0].server, HISTORY_MODULE);
     }
 
-    /// A run held to its project reads that project and its conversation, and raises before it
+    /// A run held to its project reads that project and its conversation, and throws before it
     /// could ask for any other.
     #[test_case(Target::Project, true ; "this_project")]
     #[test_case(Target::Session, true ; "this_conversation")]

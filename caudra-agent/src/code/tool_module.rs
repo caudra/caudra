@@ -248,7 +248,7 @@ Example: `const run = await workflow.start(\"review\", { args: { objective: \"re
             returns: Type::Any,
             replay_safe: true,
             read_first: false,
-            page: "One run's snapshot as an object, or a list of every run of this session when `run_id` is omitted: current phase, phases so far, agent roster, usage, and once it ended its `result` or `error`.",
+            page: "One run's snapshot as an object, or an array of every run of this session when `run_id` is omitted: current phase, phases so far, agent roster, usage, and once it ended its `result` or `error`.",
         },
         MemberDoc {
             name: "inspect",

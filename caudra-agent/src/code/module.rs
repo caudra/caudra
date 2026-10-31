@@ -18,7 +18,7 @@ use crate::tools::{ToolContext, ToolFailure};
 const MODULE_INTERFACE: &str = "Module";
 const OPTIONS_SUFFIX: &str = "Options";
 const OPTIONS_PARAM: &str = "options";
-/// Follows the call's name in what a read-first call raises before its reference was read.
+/// Follows the call's name in what a read-first call throws before its reference was read.
 pub const UNREAD_NOTE: &str =
     " did not run: its reference comes first, and follows. Call it again with what it says.";
 
@@ -47,7 +47,7 @@ pub struct MemberDoc {
     /// Whether a call still in flight when its run stopped may be made again when the run resumes:
     /// it changes nothing and bills nothing.
     pub replay_safe: bool,
-    /// Whether its reference must be read before its first call: an agent's first call raises
+    /// Whether its reference must be read before its first call: an agent's first call throws
     /// with the page instead of running, unless `help` already showed it.
     pub read_first: bool,
     /// What `help("<namespace>.<name>")` returns after the signature.
@@ -212,7 +212,7 @@ impl ModuleDoc {
         self.members.iter().filter(|member| member.read_first)
     }
 
-    /// What a read-first member's first call raises instead of running.
+    /// What a read-first member's first call throws instead of running.
     pub fn unread(&self, member: &MemberDoc) -> String {
         format!(
             "`{}`{UNREAD_NOTE}\n\n{}",
@@ -234,7 +234,7 @@ impl ModuleDoc {
 pub trait HostModule: Send + Sync {
     fn doc(&self) -> &'static ModuleDoc;
     /// Why the module's own namespace cannot answer calls in this session, with what fixes it;
-    /// `None` when it can. The gateway raises it for every call, before `prepare`.
+    /// `None` when it can. The gateway throws it for every call, before `prepare`.
     fn unavailable(&self) -> Option<String> {
         None
     }
@@ -272,7 +272,7 @@ pub trait HostModule: Send + Sync {
 }
 
 /// A module this session cannot have at all, such as `mcp` with no server enabled: its names
-/// still resolve, so a snippet type-checks the same everywhere, and every call raises why.
+/// still resolve, so a snippet type-checks the same everywhere, and every call throws why.
 pub struct AbsentModule {
     doc: &'static ModuleDoc,
     reason: &'static str,
@@ -304,7 +304,7 @@ impl HostModule for AbsentModule {
 pub enum Prepared {
     /// Answered from what the module already holds: it asks nothing and leaves no row.
     Answer(ScriptInvocation),
-    /// Awaited, then authorized, recorded and run by the gateway. An `Err` raises when awaited,
+    /// Awaited, then authorized, recorded and run by the gateway. An `Err` throws when awaited,
     /// before the call has a row.
     Plan(Result<Box<HostCallPlan>, ScriptError>),
     /// A plan that needs reads off the executor first, such as which project a call reaches,

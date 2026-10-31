@@ -24,7 +24,7 @@ const WHILE_WAITING: &str = "while you were waiting on background work";
 const REOPENED: &str = "The session has been reopened.";
 const INTERRUPTED_HEADING: &str = "Interrupted:";
 pub const CALL_INTERRUPTED: &str = "Interrupted: Caudra stopped while this call ran. Its effects are unknown and it was not run again.";
-pub const CODE_RESUMES: &str = "Interrupted: Caudra stopped while this `code` run ran. It resumes from its journal without making again the calls it finished, and its result arrives as a report.";
+pub const CODE_RESUMES: &str = "Interrupted: Caudra stopped while this `code` run ran. It resumes from its journal and skips the calls it already finished. Its result arrives as a report.";
 const TASK_TOOL: &str = "task";
 const MAIN_TURN: &str = "main turn";
 const MAIN_CHAT: &str = "main chat";
@@ -361,7 +361,7 @@ pub fn interrupted_call_result(call_id: &str, work: &RestoredWork) -> String {
         return match &run.refused {
             None => CODE_RESUMES.to_owned(),
             Some(why) => format!(
-                "Interrupted: Caudra stopped while this `code` run ran, and it cannot resume from its journal: {why}. Calls it made may have had effects, and it was not run again."
+                "Interrupted: Caudra stopped while this `code` run ran, and it cannot resume from its journal: {why}. Caudra did not run it again, and the calls it made may have had effects."
             ),
         };
     }

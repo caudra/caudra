@@ -163,7 +163,7 @@ const JS_GLOBALS: &[&str] = &[
     "unescape",
 ];
 
-/// What an old global raises: the call that replaced it.
+/// What an old global throws: the call that replaced it.
 pub fn renamed(name: &str) -> Option<String> {
     RENAMED_GLOBALS
         .iter()

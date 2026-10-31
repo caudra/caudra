@@ -523,7 +523,7 @@ impl HostModule for McpModule {
     }
 
     /// Type checking rejects a call to a tool a server lacks before the host can answer for it,
-    /// so the rejection gets the "did you mean" the call would have raised at runtime.
+    /// so the rejection gets the "did you mean" the call would have thrown at runtime.
     fn rejection_hints(&self, errors: &str) -> Vec<String> {
         errors
             .split(NO_PROPERTY)
@@ -558,8 +558,8 @@ fn no_tool_message(names: &Names, namespace: &str, method: &str) -> String {
     )
 }
 
-/// A tool call's arguments: keywords, or one positional dict, checked against what the tool's
-/// schema requires and allows.
+/// A tool call's one object of arguments, whether it arrives as the call's options or as its only
+/// argument, checked against what the tool's schema requires and allows.
 fn tool_arguments(
     method: &str,
     call: ScriptCall,
