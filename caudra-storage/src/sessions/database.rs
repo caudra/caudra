@@ -102,7 +102,7 @@ use crate::{
 pub const SESSIONS_DB_FILE: &str = "caudra.db";
 pub const SESSIONS_DB_LOCK_FILE: &str = "caudra.db.lock";
 
-const SCHEMA_VERSION: i64 = 48;
+const SCHEMA_VERSION: i64 = 49;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -1011,6 +1011,11 @@ const MIGRATIONS: &[Migration] = &[
         from: 47,
         to: 48,
         sql: crate::script_runs::STORE_COLUMNS,
+    },
+    Migration {
+        from: 48,
+        to: 49,
+        sql: crate::workflow::DROP_RHAI_RUNS,
     },
 ];
 
@@ -7945,6 +7950,13 @@ mod tests {
     const OTHER_CHILD_INVOCATION: &str = "other-child-invocation";
     const CHILD_TASK: &str = "child-task";
     const OTHER_CHILD_TASK: &str = "other-child-task";
+    const RHAI_RUNS_PREVIOUS_SCHEMA: i64 = 48;
+    const RHAI_LANGUAGE_VERSION: u32 = 1;
+    const SCRIPT_LANGUAGE_VERSION: u32 = 2;
+    const MIGRATED_RUN: &str = "run-before-49";
+    const MIGRATED_LOG: &str = "logged before 49";
+    const WORKFLOW_CHILD_TABLES: [&str; 3] =
+        ["workflow_calls", "workflow_run_events", "workflow_receipts"];
     const SCRIPT_RUN_STORES_PREVIOUS_SCHEMA: i64 = 47;
     const SCRIPT_RUN_STORE_COLUMNS: [&str; 2] = ["tool_use_id", "end_store"];
     const RUNNING_SCRIPT_RUN: &str = "running-before-48";
@@ -10805,8 +10817,8 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, source_kind, \
              source_digest, language_version, abi_version, source, args, launch_mode, status, \
              agent_budget, usage, roster, result, error, created_at, updated_at) \
-             VALUES (?1, ?2, ?1, ?1, 'project', ?1, 1, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
-            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE],
+             VALUES (?1, ?2, ?1, ?1, 'project', ?1, ?6, 1, ?4, '{}', 'build', ?3, 1, '{}', '[]', '{}', ?5, 0, 0)",
+            params![RELOCATION_RUN, session_id.as_bytes().as_slice(), status.as_str(), RELOCATION_PLAN, RELOCATION_FAILURE, SCRIPT_LANGUAGE_VERSION],
         ).unwrap();
         database.connection.execute(
             "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, result, started_at) \
@@ -15063,6 +15075,95 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 .unwrap();
             assert!(!present, "{BACKUP_KEEPS_ORIGIN}");
         }
+    }
+
+    fn rows_for_run(connection: &Connection, table: &str) -> u32 {
+        connection
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE run_id = ?1"),
+                params![MIGRATED_RUN],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Run row, then one count per `WORKFLOW_CHILD_TABLES` entry.
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (false, [0, 0, 0]); "unfinished_rhai_run_goes_whole")]
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Failed => (false, [0, 0, 0]); "failed_rhai_run_goes_whole")]
+    #[test_case(RHAI_LANGUAGE_VERSION, WorkflowRunStatus::Completed => (true, [0, 1, 1]); "completed_rhai_run_keeps_all_but_its_journal")]
+    #[test_case(SCRIPT_LANGUAGE_VERSION, WorkflowRunStatus::Paused => (true, [1, 1, 1]); "script_run_is_untouched")]
+    fn rhai_runs_migration_drops_the_rhai_journal(
+        language_version: u32,
+        status: WorkflowRunStatus,
+    ) -> (bool, [u32; 3]) {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let session = TestSession::new(MODEL, CWD);
+        database.save(&session, None).unwrap();
+        let session_id = session.id.as_bytes();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_runs (run_id, session_id, display_name, workflow_name, \
+                 source_kind, source_digest, language_version, abi_version, source, args, \
+                 launch_mode, status, agent_budget, usage, roster, created_at, updated_at) \
+                 VALUES (?1, ?2, ?1, ?1, 'user', ?1, ?3, 1, '', '{}', 'build', ?4, 1, '{}', '[]', 0, 0)",
+                params![
+                    MIGRATED_RUN,
+                    session_id.as_slice(),
+                    language_version,
+                    status.as_str()
+                ],
+            )
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_calls (run_id, call_key, kind, request_hash, request, state, \
+                 result, started_at) VALUES (?1, 1, 'agent', ?1, '{}', 'completed', '{}', 0)",
+                params![MIGRATED_RUN],
+            )
+            .unwrap();
+        database
+            .append_workflow_event(MIGRATED_RUN, WorkflowEventKind::Log, MIGRATED_LOG)
+            .unwrap();
+        database
+            .connection
+            .execute(
+                "INSERT INTO workflow_receipts (session_id, run_id, revision) VALUES (?1, ?2, 0)",
+                params![session_id.as_slice(), MIGRATED_RUN],
+            )
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", RHAI_RUNS_PREVIOUS_SCHEMA)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(migrated.stats().unwrap().schema_version, SCHEMA_VERSION);
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.id, session.id);
+        let (_fresh_temp, fresh_state) = state_dir();
+        let fresh = SessionDatabase::open_state(&fresh_state).unwrap();
+        assert_eq!(
+            schema_objects(&migrated),
+            schema_objects(&fresh),
+            "{MIGRATED_MATCHES_FRESH}"
+        );
+        let backup = Connection::open(state.path().join(BACKUPS_DIR).join(format!(
+            "{SESSIONS_DB_FILE}.v{RHAI_RUNS_PREVIOUS_SCHEMA}.bak"
+        )))
+        .unwrap();
+        assert_eq!(
+            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&backup, table)),
+            [1, 1, 1],
+            "{BACKUP_KEEPS_ORIGIN}"
+        );
+        (
+            migrated.load_workflow_run(MIGRATED_RUN).unwrap().is_some(),
+            WORKFLOW_CHILD_TABLES.map(|table| rows_for_run(&migrated.connection, table)),
+        )
     }
 
     #[test]
