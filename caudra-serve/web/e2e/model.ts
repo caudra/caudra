@@ -24,6 +24,9 @@ export const QUEUE_SECOND_PROMPT = "Run the second server-queued prompt."
 export const QUEUE_SECOND_REPLY = "The second server-queued prompt reached the model."
 export const MENTION_PROMPT = "Read the selected composer file context."
 export const MENTION_REPLY = "The selected file context reached the model."
+export const RETRY_PROMPT = "Replace this reply when the turn is retried."
+export const RETRY_FIRST_REPLY = "This is the original reply before retry."
+export const RETRY_NEXT_REPLY = "This is the replacement reply after retry."
 export const TIMELINE_PROMPT = "Exercise the structured timeline cards."
 export const CHILD_PROMPT = "Reply with the timeline child result."
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
@@ -91,6 +94,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: QUEUE_PROMPT, turns: [{ text: QUEUE_REPLY }] },
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
   { prompt: MENTION_PROMPT, turns: [{ text: MENTION_REPLY }] },
+  { prompt: RETRY_PROMPT, turns: [{ text: RETRY_FIRST_REPLY }] },
   { prompt: TIMELINE_PROMPT, turns: [
     { thinking: "I will write a fixture, patch it, read it, search it, and check the result.", tool: { name: "file_write", arguments: { filePath: "timeline.ts", content: "export const answer = 41\n" } } },
     { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },
@@ -114,6 +118,7 @@ function text(message: Message) {
 
 export function scriptedModel(record: (entry: unknown) => void) {
   const held = new Set<() => void>()
+  const retried = new Set<string>()
   return Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -131,7 +136,12 @@ export function scriptedModel(record: (entry: unknown) => void) {
       const promptIndex = body.messages.findLastIndex((message) => message.role === "user" && SCENARIOS.some((scenario) => text(message).includes(scenario.prompt)))
       const scenario = SCENARIOS.find((scenario) => promptIndex >= 0 && text(body.messages[promptIndex]).includes(scenario.prompt))
       const completedTools = body.messages.slice(promptIndex + 1).filter((message) => message.role === "tool").length
-      const turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: "Web smoke session" }
+      let turn = body.tools?.length && scenario ? scenario.turns[Math.min(completedTools, scenario.turns.length - 1)] : { text: "Web smoke session" }
+      if (body.stream && body.tools?.length && scenario?.prompt === RETRY_PROMPT) {
+        const prompt = text(body.messages[promptIndex])
+        turn = { text: retried.has(prompt) ? RETRY_NEXT_REPLY : RETRY_FIRST_REPLY }
+        retried.add(prompt)
+      }
       record({ path: url.pathname, promptIndex, completedTools, turn, streamed: body.stream, userMessages: body.messages.filter((message) => message.role === "user") })
       if (!body.stream) return Response.json({ id: "scripted", object: "chat.completion", model: "scripted", choices: [{ index: 0, message: { role: "assistant", content: turn.text ?? "" }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } })
       const encoder = new TextEncoder()
