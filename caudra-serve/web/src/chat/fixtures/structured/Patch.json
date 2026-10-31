@@ -1,0 +1,14 @@
+{
+  "output": {
+    "Patch": {
+      "files": [
+        {
+          "path": "src/main.rs",
+          "patch": "@@ -1 +1 @@\n-old\n+new\n",
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "output": {
+    "ReadCode": {
+      "path": "src/main.rs",
+      "start_line": 1,
+      "lines": [
+        "fn main() {}"
+      ],
+      "total_lines": 1,
+      "instructions": null
+    }
+  }
+}

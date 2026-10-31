@@ -54,7 +54,7 @@ use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
 use crate::turn::{DRAIN_TIMEOUT, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit};
-use crate::{AcpRuntime, locked, methods, translate};
+use crate::{AcpRuntime, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 /// The runs the agent tags its work between turns with, which no stored turn
@@ -588,6 +588,7 @@ impl EventPump {
         // When a cancelled turn stops waiting for its own end.
         let mut drain_deadline: Option<Instant> = None;
         let mut runs_announced = true;
+        let mut cards = structured::Stream::new(&cwd);
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
@@ -714,7 +715,8 @@ impl EventPump {
                 turn.echo_prompt(run_id);
             }
 
-            let update = match event {
+            let card_fields = cards.observe(&event, &registry, &outbound, &sid, run);
+            let mut update = match event {
                 AgentEvent::MessageStarted { id, .. } => {
                     reply = Some(MessageCursor::new(id.to_string()));
                     continue;
@@ -742,7 +744,10 @@ impl EventPump {
                     ..
                 } => {
                     let plan = plans.advance(&id, todos, complete);
-                    if plan.is_none() && preview.is_none() {
+                    if plan.is_none()
+                        && preview.is_none()
+                        && (!announced.contains_key(&id) || card_fields.get("preview").is_none())
+                    {
                         continue;
                     }
                     interrupt(&mut reply);
@@ -750,6 +755,12 @@ impl EventPump {
                         turn.update(plan, answers, run);
                     }
                     let Some(preview) = preview else {
+                        if card_fields.get("preview").is_some() && announced.contains_key(&id) {
+                            let mut update = translate::tool_delta(&id, &name);
+                            structured::extend(&mut update, card_fields);
+                            structured::extend(&mut update, json!({ "structuredOnly": true }));
+                            turn.update(update, answers, run);
+                        }
                         continue;
                     };
                     let first = announced
@@ -903,6 +914,7 @@ impl EventPump {
                 }
                 _ => continue,
             };
+            structured::extend(&mut update, card_fields);
             turn.update(update, answers, run);
         }
     }
@@ -1108,7 +1120,7 @@ mod tests {
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
     use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
-    use caudra_agent::types::{ToolStartEvent, TurnCompleteEvent};
+    use caudra_agent::types::{ToolDoneEvent, ToolStartEvent, TurnCompleteEvent};
     use caudra_agent::{DoneReason, History, SubagentInfo, steering_queue};
     use caudra_config::FeatureFlags;
     use caudra_providers::{
@@ -1289,6 +1301,50 @@ mod tests {
                 format!("{} {detail}", update["sessionUpdate"].as_str().unwrap())
             })
             .collect()
+    }
+
+    #[test_case(true; "structured_client")]
+    #[test_case(false; "plain_client")]
+    fn structured_live_outputs_are_capability_gated(enabled: bool) {
+        for output in structured::tests::outputs() {
+            let kind = structured::tests::variant(&output);
+            let expected = serde_json::to_value(&output).unwrap();
+            let mut start = shell_start(kind);
+            if let AgentEvent::ToolStart(start) = &mut start {
+                start.output = Some(output.clone());
+            }
+            let mut finished = ToolDoneEvent::error(kind.into(), String::new());
+            finished.tool = Arc::from(SHELL_TOOL);
+            finished.output = output;
+            finished.is_error = false;
+            let frames = pump_frames(
+                |pump| {
+                    pump.outbound.structured(enabled);
+                    pump
+                },
+                vec![start, AgentEvent::ToolDone(Box::new(finished))],
+            );
+            let update = frames
+                .iter()
+                .find(|frame| frame["params"]["update"]["status"] == "completed")
+                .unwrap();
+            let output = update.pointer("/params/update/_meta/caudra/output");
+            assert_eq!(output, enabled.then_some(&expected), "{kind}");
+            assert_eq!(
+                update.pointer("/params/update/_meta/caudra/card").is_some(),
+                enabled,
+                "{kind}"
+            );
+            let start = frames
+                .iter()
+                .find(|frame| frame["params"]["update"]["sessionUpdate"] == "tool_call")
+                .unwrap();
+            assert_eq!(
+                start.pointer("/params/update/_meta/caudra/output"),
+                enabled.then_some(&expected),
+                "{kind}"
+            );
+        }
     }
 
     /// A pump owing `PROMPT_ID` an answer, and the receiver its cancel lands on.

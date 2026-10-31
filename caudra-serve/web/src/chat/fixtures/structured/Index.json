@@ -1,0 +1,13 @@
+{
+  "output": {
+    "Index": {
+      "kind": "directory",
+      "path": "/project",
+      "relative_path": ".",
+      "entries": [],
+      "total_count": 0,
+      "truncated": false,
+      "listing": "empty"
+    }
+  }
+}

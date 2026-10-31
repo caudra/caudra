@@ -1,0 +1,26 @@
+{
+  "output": {
+    "Shell": {
+      "model_text": "hello\n",
+      "relative_workdir": ".",
+      "timeout_ms": 1000,
+      "duration_ms": 12,
+      "exit_code": 0,
+      "signal": null,
+      "timed_out": false,
+      "output_limit_exceeded": false,
+      "final_sequence": 1,
+      "stdout_utf8_bytes": 6,
+      "stderr_utf8_bytes": 0,
+      "stdout": "hello\n",
+      "stderr": "",
+      "stdout_capture_truncated": false,
+      "stderr_capture_truncated": false,
+      "stdout_preview_truncated": false,
+      "stderr_preview_truncated": false,
+      "stdout_redraws_collapsed": 0,
+      "stderr_redraws_collapsed": 0,
+      "filter": null
+    }
+  }
+}

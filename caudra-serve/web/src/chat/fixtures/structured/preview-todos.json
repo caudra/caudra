@@ -1,0 +1,18 @@
+{
+  "preview": {
+    "preview": null,
+    "size": null,
+    "body": null,
+    "roster": null,
+    "todos": [
+      {
+        "content": "Verify the output",
+        "status": "in_progress",
+        "priority": "high"
+      }
+    ],
+    "patch": null,
+    "delegations": [],
+    "complete": false
+  }
+}

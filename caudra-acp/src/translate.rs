@@ -380,6 +380,10 @@ pub fn tool_status(id: &str, name: Option<&str>, status: ToolCallStatus) -> Sess
     call_update(id, name, ToolCallUpdateFields::new().status(status))
 }
 
+pub(crate) fn tool_delta(id: &str, name: &str) -> SessionUpdate {
+    call_update(id, Some(name), ToolCallUpdateFields::new())
+}
+
 pub fn tool_cancelled(id: &str, name: &str) -> SessionUpdate {
     let fields = ToolCallUpdateFields::new()
         .status(ToolCallStatus::Failed)

@@ -1,0 +1,19 @@
+{
+  "preview": {
+    "preview": null,
+    "size": null,
+    "body": null,
+    "roster": null,
+    "todos": null,
+    "patch": [
+      {
+        "path": "src/main.rs",
+        "patch": "@@ -1 +1 @@\n-old\n+new\n",
+        "additions": 1,
+        "deletions": 1
+      }
+    ],
+    "delegations": [],
+    "complete": false
+  }
+}

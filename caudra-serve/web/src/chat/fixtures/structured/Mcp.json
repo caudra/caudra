@@ -1,0 +1,18 @@
+{
+  "output": {
+    "Mcp": {
+      "blocks": [
+        {
+          "kind": "text",
+          "text": "hello\n"
+        },
+        {
+          "kind": "structured",
+          "value": {
+            "answer": 42
+          }
+        }
+      ]
+    }
+  }
+}

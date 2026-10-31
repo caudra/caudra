@@ -1,4 +1,15 @@
 use super::{DisplayMessage, ToolProgress, ToolStatus, escape_terminal_controls, task_card};
+pub(crate) use caudra_agent::card::names_tool;
+#[cfg(test)]
+pub(crate) use caudra_agent::card::{
+    COMPACT_TOOLS, DRAW, READ, RUN, WRITING_BRIEF, WRITING_CODE, WRITING_COMMAND, WRITING_PROMPT,
+    WRITING_SCRIPT,
+};
+use caudra_agent::card::{
+    SUBCOMMANDS, compact_row, compact_tool, drafting_label, draws_live_markdown, live_script,
+    renders_as_markdown, same_key,
+};
+pub(crate) use caudra_agent::card::{Tense, draws_live_script};
 
 use super::card_decisions::{self, CardDecision, Chips};
 use super::code_view;
@@ -20,7 +31,6 @@ use code_view::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
-use std::iter;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -45,7 +55,6 @@ use caudra_agent::tools::native::peers::{
     READ_NAME as READ_TOPIC_TOOL_NAME, SEND_NAME as SEND_MESSAGE_TOOL_NAME,
     WORK_NAME as WORK_ASSIGNMENT_TOOL_NAME,
 };
-use caudra_agent::tools::native::plan;
 use caudra_agent::{
     ActivityChild, BatchToolStatus, BufferSnapshot, CallStage, IndexOutput, InstructionBlock,
     MCP_SUMMARY_PREFIX, McpOutput, NO_FILES_FOUND, PeerOutput, ShellOutput, SnapshotSpan,
@@ -53,9 +62,8 @@ use caudra_agent::{
     format_live_duration, format_settled_duration, mcp_tool_parts, pretty_json,
     tools::{
         AUTOMATION_TOOL_NAME, CODE_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME,
-        IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME,
-        TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, WORKFLOW_TOOL_NAME, humanize_duration,
-        timeout_annotation,
+        IMAGE_GENERATE_TOOL_NAME, MEMORY_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME,
+        TOOL_OUTPUT_TOOL_NAME, WORKFLOW_TOOL_NAME, humanize_duration, timeout_annotation,
     },
 };
 use caudra_workcell::{CURRENT_WORKDIR, effective_timeout, requested_workdir};
@@ -350,10 +358,7 @@ const COMPACT_ARG_LIMIT: usize = 3;
 /// payload argument cannot become the row.
 const COMPACT_ARG_MAX_CHARS: usize = 40;
 const ELLIPSIS: char = '…';
-const EDIT_KEYS: &[&str] = &["file_path", "old_string", "new_string"];
 const READ_RESULT_KEYS: &[&str] = &["offset", "limit"];
-/// Extensions whose file is worth more rendered than quoted.
-const MARKDOWN_EXTENSIONS: &[&str] = &["md", "markdown", "mdx"];
 /// The inputs a tool's header spells verbatim, in the order it writes them:
 /// the literal the model searched for, then the path, note, skill, run, or task
 /// the call names.
@@ -380,48 +385,6 @@ const SHELL_COMMAND_KEY: &str = "command";
 /// The tools whose card keeps a clock: a command, and a `code` run, which can
 /// wait or poll for as long as its deadline allows.
 const CLOCKED_TOOLS: [&str; 2] = [SHELL_TOOL_NAME, CODE_TOOL_NAME];
-/// The tools whose streaming body is a source the call carries entire rather
-/// than a file it names, and whether the header is a summary of that same
-/// source. All three draw the body as numbered lines whole, so it is rendered
-/// here the way the settled card renders it and never through the window
-/// their output is drawn in, and it does not move when the call stamps the
-/// same value at dispatch.
-///
-/// A command's header is its own first line with the newlines spent as
-/// spaces, so an open card defers it to the body about to spell it out. A
-/// generation's header is the file it writes, which its prompt never repeats,
-/// so the row keeps it and the prompt is drawn beneath. That is also why an
-/// image prompt belongs here at all despite being prose: what makes the group
-/// is that the argument *is* the call, so the reader watches one body from
-/// the first token to the settled card.
-const LIVE_SCRIPT_TOOLS: &[(&str, bool)] = &[
-    (SHELL_TOOL_NAME, true),
-    (PYTHON_EXECUTION_TOOL_NAME, true),
-    (CODE_TOOL_NAME, true),
-    (IMAGE_GENERATE_TOOL_NAME, false),
-];
-/// A delegation is the one member whose live body is not what its settled card
-/// draws: the prompt arrives while the subagent works, and the answer replaces
-/// it on `ToolDone`. The two are different documents rather than one drawn
-/// twice, so the swap is the card reporting progress, not the flicker the rule
-/// against a mismatched live draw exists to prevent. Leave it.
-const LIVE_MARKDOWN_TOOLS: &[&str] = &[MEMORY_TOOL_NAME, plan::NAME, TASK_TOOL_NAME];
-pub(super) const WRITING_PROMPT: &str = "Writing prompt";
-pub(super) const WRITING_COMMAND: &str = "Writing command";
-pub(super) const WRITING_SCRIPT: &str = "Writing script";
-pub(super) const WRITING_CODE: &str = "Writing code";
-pub(super) const WRITING_BRIEF: &str = "Writing brief";
-/// What a call is doing while the model still writes its arguments, for the
-/// tools whose arguments take long enough to watch arrive. Every other tool
-/// keeps its present verb: its arguments are over before a stage could be
-/// read, and a generic "Writing" would pass for a file write.
-const DRAFTING_LABELS: &[(&str, &str)] = &[
-    (IMAGE_GENERATE_TOOL_NAME, WRITING_PROMPT),
-    (SHELL_TOOL_NAME, WRITING_COMMAND),
-    (PYTHON_EXECUTION_TOOL_NAME, WRITING_SCRIPT),
-    (CODE_TOOL_NAME, WRITING_CODE),
-    (TASK_TOOL_NAME, WRITING_BRIEF),
-];
 /// What any call whose permission prompt is open is doing.
 pub(super) const AWAITING_APPROVAL: &str = "Awaiting approval";
 const MILLIS_PER_SECOND: u64 = 1_000;
@@ -444,46 +407,6 @@ const DURATION_ARGS: &[(&str, &str, u64)] = &[
 /// Arguments that only spell out what the call would do anyway, so the
 /// brackets leave them out: a task on the built-in prompt is the common case.
 const DEFAULT_ARGS: &[(&str, &str, &str)] = &[(TASK_TOOL_NAME, "profile", BUILTIN_PROFILE_NAME)];
-/// What separates a server or namespace from the tool it qualifies.
-const QUALIFIER: [char; 3] = ['_', '.', '-'];
-
-/// How a tool names itself on a compact row. The `name> ` prefix is gone
-/// there, so the label is what identifies the call, and `header_keys` are the
-/// inputs the row already shows elsewhere -- in the header text, or in the
-/// annotation a timeout or a workdir is named by -- so the `[k=v]` suffix can
-/// skip them.
-/// Tools missing from the table fall back to their registered name.
-///
-/// The label is inflected, so the row says what the call is doing rather than
-/// only what it is. `memory` and `sessions` keep a noun in all three slots:
-/// their verb is the sub-command, which the `[k=v]` suffix already shows.
-struct CompactTool {
-    sigil: char,
-    plain: &'static str,
-    present: &'static str,
-    past: &'static str,
-    header_keys: &'static [&'static str],
-}
-
-/// Which form of a tool's name a row wants. The past tense asserts the call
-/// happened, so anything that has not finished well uses the plain verb.
-#[derive(Clone, Copy)]
-pub(super) enum Tense {
-    Plain,
-    Present,
-    Past,
-}
-
-impl CompactTool {
-    fn label(&self, tense: Tense) -> &'static str {
-        match tense {
-            Tense::Plain => self.plain,
-            Tense::Present => self.present,
-            Tense::Past => self.past,
-        }
-    }
-}
-
 impl From<Indicator> for Tense {
     fn from(indicator: Indicator) -> Self {
         match indicator {
@@ -492,243 +415,6 @@ impl From<Indicator> for Tense {
             Indicator::Error => Self::Plain,
         }
     }
-}
-
-impl From<BatchToolStatus> for Tense {
-    fn from(status: BatchToolStatus) -> Self {
-        match status {
-            BatchToolStatus::Running => Self::Present,
-            BatchToolStatus::Success => Self::Past,
-            BatchToolStatus::Drafting
-            | BatchToolStatus::Pending
-            | BatchToolStatus::AwaitingApproval
-            | BatchToolStatus::Error => Self::Plain,
-        }
-    }
-}
-
-/// Plain, present, past — the order a verb is usually taught in. Named rather
-/// than written into the table so each row stays one line, and because the
-/// irregular forms are the point: a suffix rule would say "Writed" and "Runned".
-type Inflection = (&'static str, &'static str, &'static str);
-
-const READ: Inflection = ("Read", "Reading", "Read");
-const FIND: Inflection = ("Find", "Finding", "Found");
-const GREP: Inflection = ("Grep", "Grepping", "Grepped");
-const WRITE: Inflection = ("Write", "Writing", "Wrote");
-const EDIT: Inflection = ("Edit", "Editing", "Edited");
-const PATCH: Inflection = ("Patch", "Patching", "Patched");
-const INDEX: Inflection = ("Index", "Indexing", "Indexed");
-const SEARCH: Inflection = ("Search", "Searching", "Searched");
-const FETCH: Inflection = ("Fetch", "Fetching", "Fetched");
-const RETRIEVE: Inflection = ("Retrieve output", "Retrieving output", "Retrieved output");
-const RUN: Inflection = ("Run", "Running", "Ran");
-const COMPUTE: Inflection = ("Compute", "Computing", "Computed");
-const INSPECT: Inflection = ("Inspect", "Inspecting", "Inspected");
-const DELEGATE: Inflection = ("Delegate", "Delegating", "Delegated");
-const BATCH: Inflection = ("Batch", "Batching", "Batched");
-const UPDATE: Inflection = ("Update", "Updating", "Updated");
-const LOAD_SKILL: Inflection = ("Load skill", "Loading skill", "Skill loaded");
-const ASK: Inflection = ("Ask", "Asking", "Asked");
-const REPORT: Inflection = ("Report", "Reporting", "Reported");
-const RETURN_RESULT: Inflection = ("Return result", "Returning result", "Returned result");
-const VIEW: Inflection = ("View", "Viewing", "Viewed");
-const DRAW: Inflection = ("Generate image", "Generating image", "Generated image");
-/// A store reached by sub-command. The verb is the `command` argument, which
-/// the `[k=v]` suffix already shows, so the row names the store instead.
-const LOCATE: Inflection = ("Locate", "Locating", "Located");
-const TRACE: Inflection = ("Trace", "Tracing", "Traced");
-const MEMORY: Inflection = ("Memory", "Memory", "Memory");
-const SESSIONS: Inflection = ("Sessions", "Sessions", "Sessions");
-const PEERS: Inflection = ("Peers", "Peers", "Peers");
-const JOBS: Inflection = ("Jobs", "Jobs", "Jobs");
-const WORKFLOW: Inflection = ("Workflow", "Workflow", "Workflow");
-const AUTOMATION: Inflection = ("Automation", "Automation", "Automation");
-
-const LIST_ACTION: Inflection = ("list", "listing", "listed");
-const VALIDATE_ACTION: Inflection = ("validate", "validating", "validated");
-const CHECK_ACTION: Inflection = ("check", "checking", "checked");
-const HISTORY_ACTION: Inflection = ("read history", "reading history", "read history");
-
-/// The verbs the header of a tool reached by sub-command opens with. It is the
-/// one case where the label cannot carry the tense, because the verb is an
-/// argument and varies per call; the header carries it instead, and the tool
-/// emits the plain form once for the row to conjugate.
-const SUBCOMMANDS: &[(&str, &[(&str, Inflection)])] = &[
-    (
-        MEMORY_TOOL_NAME,
-        &[
-            ("view", ("view", "viewing", "viewed")),
-            ("zoom", ("zoom", "zooming", "zoomed")),
-            ("search", ("search", "searching", "searched")),
-            ("read", ("read", "reading", "read")),
-            ("write", ("write", "writing", "wrote")),
-            ("delete", ("delete", "deleting", "deleted")),
-        ],
-    ),
-    (
-        TASK_CONTROL_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("status", CHECK_ACTION),
-            ("cancel", ("cancel", "cancelling", "cancelled")),
-            (
-                "background",
-                ("background", "backgrounding", "backgrounded"),
-            ),
-        ],
-    ),
-    (
-        WORKFLOW_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("validate", VALIDATE_ACTION),
-            ("start", ("start", "starting", "started")),
-            ("status", CHECK_ACTION),
-            ("inspect", ("inspect", "inspecting", "inspected")),
-            ("history", HISTORY_ACTION),
-            ("pause", ("pause", "pausing", "paused")),
-            ("resume", ("resume", "resuming", "resumed")),
-            ("stop", ("stop", "stopping", "stopped")),
-        ],
-    ),
-    (
-        AUTOMATION_TOOL_NAME,
-        &[
-            ("list", LIST_ACTION),
-            ("validate", VALIDATE_ACTION),
-            ("history", HISTORY_ACTION),
-        ],
-    ),
-];
-
-/// Header keys are matched ignoring case and underscores, so one spelling
-/// covers Workcell's camelCase wire names and the snake_case the legacy tools
-/// still carry in restored sessions.
-/// A sigil names its tool, because the label beside it already names the
-/// operation: family-coding both spends the only per-tool identifier on what
-/// the row repeats two columns right. Families survive only where the tools
-/// really are one tool with several verbs — the source-code graph, the two stores,
-/// and the cold members of read and write.
-const COMPACT_TOOLS: &[(&str, CompactTool)] = &[
-    tool_row("file_read", '→', READ, &["file_path"]),
-    tool_row("file_glob", '✱', FIND, &["pattern", "path"]),
-    tool_row("file_grep", '⌕', GREP, &["pattern", "path"]),
-    tool_row("file_write", '←', WRITE, &["file_path", "content"]),
-    tool_row("file_edit", '✎', EDIT, EDIT_KEYS),
-    tool_row("file_apply_patch", '±', PATCH, &["patch_text"]),
-    tool_row("file_index", '≡', INDEX, &["path"]),
-    tool_row("websearch", '◈', SEARCH, &["query"]),
-    tool_row("webfetch", '↓', FETCH, &["url"]),
-    tool_row(TOOL_OUTPUT_TOOL_NAME, '↩', RETRIEVE, &[]),
-    tool_row("shell", '$', RUN, &["command", "timeoutSec", "workdir"]),
-    tool_row("python_execution", 'λ', COMPUTE, &["code", "timeoutSec"]),
-    tool_row("source_code_context", '◇', LOCATE, &["task", "path"]),
-    tool_row("source_code_refs", '◇', TRACE, &["symbol", "path"]),
-    tool_row("execution_environment", '⌂', INSPECT, &[]),
-    // `model` is what the caller asked for, often a short name; the header
-    // names the model the subagent actually runs on instead.
-    tool_row("task", '❖', DELEGATE, &["prompt", "description", "model"]),
-    // `action` is folded by name for the reason `memory` folds `command`.
-    tool_row(TASK_CONTROL_TOOL_NAME, '◷', JOBS, &["action", "task_id"]),
-    tool_row(
-        WORKFLOW_TOOL_NAME,
-        '⑂',
-        WORKFLOW,
-        &["action", "name", "run_id"],
-    ),
-    tool_row(
-        AUTOMATION_TOOL_NAME,
-        '↻',
-        AUTOMATION,
-        &["action", "name", "fire_id"],
-    ),
-    tool_row("batch", '⇶', BATCH, &["invocations"]),
-    tool_row("todo_write", '✓', UPDATE, &["todos"]),
-    tool_row("skill", '→', LOAD_SKILL, &["name"]),
-    tool_row("question", '?', ASK, &["questions"]),
-    tool_row(
-        "request_secret",
-        '*',
-        ASK,
-        &["name", "label", "reason", "placeholder"],
-    ),
-    tool_row(
-        REPORT_TOOL_NAME,
-        '↑',
-        REPORT,
-        &["title", "message", "blocked"],
-    ),
-    tool_row(STRUCTURED_OUTPUT_TOOL, '↵', RETURN_RESULT, &[]),
-    // `command` is folded by name rather than left to the containment check,
-    // because the header spells the verb in a tense the argument never had.
-    tool_row(
-        "memory",
-        '▤',
-        MEMORY,
-        &["content", "command", "path", "query", "id", "n"],
-    ),
-    tool_row("sessions", '▤', SESSIONS, &[]),
-    tool_row(LIST_SESSIONS_TOOL_NAME, '⇄', PEERS, &[]),
-    tool_row(SEND_MESSAGE_TOOL_NAME, '⇄', PEERS, &["text"]),
-    tool_row(PUBLISH_MESSAGE_TOOL_NAME, '⇄', PEERS, &["text"]),
-    tool_row(READ_TOPIC_TOOL_NAME, '⇄', PEERS, &[]),
-    tool_row(
-        WORK_ASSIGNMENT_TOOL_NAME,
-        '⇄',
-        PEERS,
-        &["action", "work", "summary", "reason"],
-    ),
-    tool_row("view_image", '→', VIEW, &["path"]),
-    tool_row("image_generate", '←', DRAW, &["out", "prompt"]),
-];
-
-const fn tool_row(
-    tool: &'static str,
-    sigil: char,
-    (plain, present, past): Inflection,
-    header_keys: &'static [&'static str],
-) -> (&'static str, CompactTool) {
-    (
-        tool,
-        CompactTool {
-            sigil,
-            plain,
-            present,
-            past,
-            header_keys,
-        },
-    )
-}
-
-/// The row a tool answers to, with the name it is tabled under. A tool
-/// reaching the UI qualified still deserves its row: the same call wrapped by
-/// an MCP server arrives as `mcp_File_read`, and an exact match would hand it
-/// the fallback sigil, its own name in place of a label, and an empty
-/// `header_keys` that repeats the whole header back in brackets. Leading
-/// segments are dropped one at a time rather than the name matched as a bare
-/// suffix, so the qualifier has to end where the tool name begins and an
-/// unrelated `myfile_read` cannot pass for `file_read`.
-fn compact_row(name: &str) -> Option<(&'static str, &'static CompactTool)> {
-    qualifier_suffixes(name)
-        .find_map(|rest| COMPACT_TOOLS.iter().find(|(tool, _)| same_key(tool, rest)))
-        .map(|(tool, entry)| (*tool, entry))
-}
-
-/// The name, then the name with each leading qualifier segment dropped in
-/// turn. Longest first, so a row matching the whole name beats one matching a
-/// tail of it.
-fn qualifier_suffixes(name: &str) -> impl Iterator<Item = &str> {
-    iter::successors(Some(name), |rest| {
-        rest.split_once(QUALIFIER).map(|(_, tail)| tail)
-    })
-}
-
-/// Whether `name` is the tool `pattern` names, matched the way the compact
-/// table matches its rows. Config lists a tool by its bare name, and the call
-/// may still arrive qualified by the server that wrapped it.
-pub(crate) fn names_tool(pattern: &str, name: &str) -> bool {
-    qualifier_suffixes(name).any(|rest| same_key(pattern, rest))
 }
 
 /// What a window can say about its tail beyond the counts. `following` and
@@ -769,10 +455,6 @@ pub(crate) fn scroll_footer_text(above: usize, below: usize, tail: ScrollTail) -
         (ScrollTail::Live, _) => parts.push(PAUSED.to_owned()),
     }
     Some(format!("{NOTICE_PREFIX}{}", parts.join(FOOTER_SEPARATOR)))
-}
-
-fn compact_tool(name: &str) -> Option<&'static CompactTool> {
-    compact_row(name).map(|(_, entry)| entry)
 }
 
 fn literal_keys(name: &str) -> &'static [&'static str] {
@@ -1200,10 +882,7 @@ pub(super) fn compact_sigil_label(name: &str, tense: Tense) -> (char, &str) {
 /// already says as much.
 fn stage_label(tool: &str, stage: CallStage) -> Option<&'static str> {
     match stage {
-        CallStage::Drafting => DRAFTING_LABELS
-            .iter()
-            .find(|(known, _)| names_tool(known, tool))
-            .map(|(_, label)| *label),
+        CallStage::Drafting => drafting_label(tool),
         CallStage::AwaitingApproval => Some(AWAITING_APPROVAL),
     }
 }
@@ -1223,30 +902,6 @@ pub(super) fn title(tool: &str, tense: Tense, stage: Option<CallStage>) -> (char
     };
     let (sigil, verb) = compact_sigil_label(tool, tense);
     (sigil, staged.unwrap_or(verb), tense)
-}
-
-/// Whether a write to `path` is drawn as the document it is rather than as its
-/// source. A markdown file's rendering *is* what the write produced, so the
-/// gutter costs the thing the card is for.
-fn renders_as_markdown(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            MARKDOWN_EXTENSIONS
-                .iter()
-                .any(|md| ext.eq_ignore_ascii_case(md))
-        })
-}
-
-fn same_key(left: &str, right: &str) -> bool {
-    let normalize = |key: &str| {
-        key.chars()
-            .filter(|c| *c != '_')
-            .flat_map(char::to_lowercase)
-            .collect::<String>()
-    };
-    normalize(left) == normalize(right)
 }
 
 /// The literals the model wrote, set apart from the words around them: the
@@ -3075,32 +2730,6 @@ fn header_repeats_script(header: &str, input: Option<&ToolInput>) -> bool {
     })
 }
 
-/// Whether this tool's streaming body is a script, which an open card draws
-/// whole rather than through the window its output is given, and whether the
-/// header summarises that same script. `None` for every tool whose live body
-/// is neither.
-fn live_script(tool_name: &str) -> Option<bool> {
-    LIVE_SCRIPT_TOOLS
-        .iter()
-        .find(|(known, _)| names_tool(known, tool_name))
-        .map(|(_, names_header)| *names_header)
-}
-
-pub(super) fn draws_live_script(tool_name: &str) -> bool {
-    live_script(tool_name).is_some()
-}
-
-/// Whether a still-arriving body is drawn as the document it is rather than as
-/// its source. A tool that settles to rendered markdown says so by name, since
-/// its header is a sub-command or an opaque reference and has no extension to
-/// read; everything else is judged by the path the header has spelled so far.
-fn draws_live_markdown(tool_name: &str, header: &str) -> bool {
-    LIVE_MARKDOWN_TOOLS
-        .iter()
-        .any(|known| names_tool(known, tool_name))
-        || renders_as_markdown(header)
-}
-
 pub(super) fn keeps_clock(tool_name: &str) -> bool {
     CLOCKED_TOOLS
         .iter()
@@ -3887,9 +3516,10 @@ mod tests {
     use caudra_agent::code::output::CodeOutput;
     use caudra_agent::decisions::DecisionFeature;
     use caudra_agent::peers::SendReceipt;
+    use caudra_agent::tools::native::plan;
     use caudra_agent::tools::{
         BATCH_TOOL_NAME, FILE_APPLY_PATCH_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME,
-        SHELL_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
+        PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
     };
     use caudra_agent::{
         BatchToolEntry, BatchToolStatus, GrepFileEntry, GrepMatchGroup, McpBlock, McpServerKind,

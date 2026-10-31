@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{
     Error as AcpError, SessionId, SessionInfoUpdate, SessionUpdate,
@@ -9,7 +10,7 @@ use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::follow::Epoch;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::{AgentMode, History, StoredSession, open_stored_session};
+use caudra_agent::{AgentMode, History, StoredSession, ToolOutput, open_stored_session};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
@@ -35,6 +36,7 @@ use crate::{AcpRuntime, translate};
 
 #[derive(Debug)]
 pub(crate) struct Restored {
+    pub(crate) outputs: HashMap<String, Arc<ToolOutput>>,
     pub(crate) history: Vec<HistoryItem>,
     original_messages: Vec<CaudraId>,
     /// Only set when the session recorded an absolute cwd.
@@ -159,6 +161,7 @@ fn restored(session: StoredSession) -> Result<Restored, AcpError> {
         .filter_map(|item| item.happened_at().and_then(|id| groups.get(&id).copied()))
         .collect();
     Ok(Restored {
+        outputs: session.tool_outputs().clone(),
         original_messages,
         cwd: recorded,
         usage: session.token_usage,
@@ -188,14 +191,23 @@ pub(crate) fn replay(
     history: &History,
     cwd: &Path,
     storage: &StateDir,
+    outputs: &HashMap<String, Arc<ToolOutput>>,
 ) -> Vec<SessionUpdate> {
-    translate::replay_history(
+    let mut updates = translate::replay_history(
         registry,
         history,
         cwd,
         paths::home().as_deref(),
         Some(&MediaStore::new(storage)),
-    )
+    );
+    crate::structured::replay(
+        &mut updates,
+        outputs,
+        history,
+        registry,
+        &crate::structured::policy(cwd),
+    );
+    updates
 }
 
 /// Replays a session this process already runs, from what it has stored so far.
@@ -212,6 +224,7 @@ pub(crate) fn replay_stored(
         &history,
         restored.cwd.as_deref().unwrap_or(request_cwd),
         storage,
+        &restored.outputs,
     ))
 }
 
@@ -233,6 +246,7 @@ pub(crate) fn size_stored(
 /// A stored conversation as read now: what it holds, the directory its
 /// paths resolve against, and the bytes it takes as stored.
 pub(crate) struct StoredView {
+    pub(crate) outputs: HashMap<String, Arc<ToolOutput>>,
     pub(crate) original_messages: Vec<CaudraId>,
     pub(crate) history: History,
     pub(crate) cwd: PathBuf,
@@ -264,6 +278,7 @@ pub(crate) fn read_view(
         history.truncate(history.len() - 1);
     }
     Ok(StoredView {
+        outputs: restored.outputs,
         original_messages: restored.original_messages,
         history,
         cwd,
@@ -297,7 +312,7 @@ pub(crate) fn read_stored(
 ) -> Result<ReservedReplay, AcpError> {
     let view = read_view(storage, session.id(), request_cwd, false)?;
     let mut reserved = sized.recount(view.bytes).ok_or_else(still_replaying)?;
-    let updates = replay(tools, &view.history, &view.cwd, storage);
+    let updates = replay(tools, &view.history, &view.cwd, storage, &view.outputs);
     reserved.hold(&SessionId::from(session.to_string()), updates);
     Ok(reserved)
 }

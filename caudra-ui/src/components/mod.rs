@@ -113,8 +113,8 @@ use std::time::{Duration, Instant};
 use caudra_agent::AgentInput;
 use caudra_agent::decisions::{DecisionFeature, NoteOutcome};
 use caudra_agent::peers::{PeerDecision, PeerReviewToken};
+use caudra_agent::tools::ToolEffect;
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::tools::{SHELL_TOOL_NAME, ToolEffect};
 use caudra_agent::worktree::Request as WorktreeRequest;
 use caudra_agent::{
     BufferSnapshot, CallStage, ImageSource, SubagentActivity, SubagentProgress, ToolInput,
@@ -1664,25 +1664,11 @@ impl ToolRole {
     /// A call whose card is the only record of what it changed, which a shell
     /// command is not: its header names it in full.
     pub fn is_write(&self) -> bool {
-        self.effect == ToolEffect::Mutating && !self.is_collapsible()
+        caudra_agent::card::is_write(self.effect, &self.name)
     }
 }
 
-/// Whether a call can be put away behind its header without losing the record
-/// of what it did.
-///
-/// `ToolEffect` alone cannot answer this. It says whether a call may change
-/// something, which is what permissions need, and a write and a shell command
-/// are both `Mutating`. What matters here is where the record lives. A write's
-/// diff exists nowhere but the body, so hiding it loses the change. A shell
-/// command is named in full by its own header, down to its exit status, and
-/// what its body holds is what the command printed rather than what it did.
-///
-/// Taken loose from `ToolRole` because a batch child is the same call without
-/// a card of its own, and it has to fold by the same rule or the two drift.
-pub(crate) fn is_collapsible(effect: ToolEffect, tool: &str) -> bool {
-    effect.is_collapsible() || tool == SHELL_TOOL_NAME
-}
+pub(crate) use caudra_agent::card::is_collapsible;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DisplayRole {

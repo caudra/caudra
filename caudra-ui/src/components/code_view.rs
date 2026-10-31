@@ -1,3 +1,4 @@
+pub use caudra_agent::card::{CardPolicy, ScrollWindow};
 use std::collections::{HashMap, HashSet};
 use std::iter;
 use std::ops::Range;
@@ -21,7 +22,7 @@ use super::tool_display::{
     ACTIVITY_BODY_PAD, ScrollTail, TREE_BRANCH, TREE_GAP, TREE_LAST, TREE_TRUNK, annotation_spans,
     append_annotation, batch_sigil_style, call_header, compact_args_for, header_spans,
     header_timeout, header_workdir, inflected_header, keeps_clock, label_spans, names_job,
-    names_tool, progress_lines, raw_toggle_label, repeats_tool, report_markdown, report_message,
+    progress_lines, raw_toggle_label, repeats_tool, report_markdown, report_message,
     returned_result, returned_result_size, scroll_footer_text, subagent_annotation, title,
 };
 use super::{
@@ -29,10 +30,7 @@ use super::{
     memory_card, peer_card, task_card, workflow_card,
 };
 use caudra_agent::code::output::CodeOutput;
-use caudra_agent::tools::{
-    CODE_TOOL_NAME, PYTHON_EXECUTION_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, ToolEffect,
-    VIEW_IMAGE_TOOL_NAME, timeout_annotation,
-};
+use caudra_agent::tools::timeout_annotation;
 use caudra_agent::types::{AnswerSheet, TodoItem, TodoStatus};
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, GrepFileEntry, INDEX_TRUNCATED, IndexDirectoryEntryKind,
@@ -41,7 +39,7 @@ use caudra_agent::{
     SubagentProgress, ToolInput, ToolOutput, format_live_duration, format_settled_duration,
     pretty_json,
 };
-use caudra_config::{READ_ENTRIES, ToolOutputLines};
+use caudra_config::ToolOutputLines;
 use caudra_diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
@@ -78,10 +76,6 @@ const CHILD_ACTIVITY_SEPARATOR: &str = " · ";
 /// one whose body was hidden.
 const BATCH_FOLDED_MARK: &str = " \u{2026}";
 pub(crate) const IMAGE_MISSING_PREFIX: &str = "[image missing: ";
-/// The tools whose card is a row with its picture under it, folded and opened
-/// from that row the way a read's is, rather than a card that rests open with
-/// no row to fold back to.
-const PICTURE_ROW_TOOLS: &[&str] = &[VIEW_IMAGE_TOOL_NAME];
 const QUEUED_ANNOTATION: &str = "queued";
 /// What the markdown renderer calls a width it should not wrap to.
 pub(super) const UNCONSTRAINED_WIDTH: u16 = 0;
@@ -3644,32 +3638,6 @@ pub struct SubagentModels {
     pub children: HashMap<String, ChildModels>,
 }
 
-/// A fixed-height window onto a body that may be longer than it. `follow`
-/// pins the window to the tail, so a body still arriving keeps its newest
-/// lines on screen; scrolling up drops the pin and `offset` takes over.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ScrollWindow {
-    pub height: usize,
-    pub offset: usize,
-    pub follow: bool,
-}
-
-impl ScrollWindow {
-    /// The half-open range of `total` lines this window shows. Following
-    /// takes the tail; a paused window is clamped so a body that shrank
-    /// cannot leave it pointing past the end.
-    pub fn range(self, total: usize) -> (usize, usize) {
-        let height = self.height.min(total);
-        let max_start = total - height;
-        let start = if self.follow {
-            max_start
-        } else {
-            self.offset.min(max_start)
-        };
-        (start, start + height)
-    }
-}
-
 /// The rows a window shows, with the counts it hides above and below. `None`
 /// for a body drawn to a budget instead, which keeps every row it painted.
 ///
@@ -3688,81 +3656,6 @@ pub(crate) fn window_rows<T>(
     let (start, end) = window.range(total);
     rows.truncate(end);
     (rows.split_off(start), Some((start, total - end)))
-}
-
-/// The tools whose body reports on work rather than being the work, and is
-/// long, arrives over time, or both. They are drawn in a fixed window that
-/// follows the tail rather than abridged with a notice offering the rest.
-///
-/// A write is deliberately absent. Its body is the file it wrote, so a window
-/// on the tail hides the head of what it just did, which is the part worth
-/// reading.
-///
-/// `python_execution` is no longer offered and stays only for the cards of
-/// restored sessions, which drew its output in a window too.
-const SCROLL_CARD_TOOLS: &[&str] = &[
-    SHELL_TOOL_NAME,
-    CODE_TOOL_NAME,
-    PYTHON_EXECUTION_TOOL_NAME,
-    TASK_TOOL_NAME,
-];
-
-/// What the reader's configuration and view mode say about a tool. Carried
-/// with the limits rather than looked up at the card, because a batch child is
-/// the same call without a card of its own and has to answer these the same
-/// way or the two drift.
-#[derive(Clone, Default)]
-pub struct CardPolicy {
-    pub always_collapsed: Arc<[String]>,
-    pub scroll_card_lines: u32,
-    /// Whether the reader asked for one row per call. Held here so a child
-    /// folds by the same answer its own card would give.
-    pub compact: bool,
-    /// Whether the reader asked for the whole transcript open. A card small
-    /// enough to draw entire answers to it the way it answers a click.
-    pub expanded: bool,
-}
-
-impl CardPolicy {
-    /// Whether no view mode opens this call's body. An entry names a tool,
-    /// except one of [`READ_ENTRIES`], which names only the calls of a tool
-    /// that read, so the effect the call ran with is asked as well.
-    pub fn stays_collapsed(&self, tool: &str, effect: ToolEffect) -> bool {
-        let reads = effect.is_collapsible();
-        self.always_collapsed.iter().any(|pattern| {
-            match READ_ENTRIES.iter().find(|(entry, _)| pattern == entry) {
-                Some((_, of)) => reads && names_tool(of, tool),
-                None => names_tool(pattern, tool),
-            }
-        })
-    }
-
-    /// Whether this call's card is drawn as a row in every view: one no mode
-    /// opens, or a picture's, which rests open under its row so a click there
-    /// can fold it.
-    pub fn draws_as_row(&self, tool: &str, effect: ToolEffect) -> bool {
-        self.stays_collapsed(tool, effect)
-            || PICTURE_ROW_TOOLS
-                .iter()
-                .any(|known| names_tool(known, tool))
-    }
-
-    /// Whether this tool's body is drawn in a fixed window rather than
-    /// abridged to a budget.
-    pub fn scrolls(&self, tool: &str) -> bool {
-        self.scroll_card_lines > 0
-            && SCROLL_CARD_TOOLS
-                .iter()
-                .any(|known| names_tool(known, tool))
-    }
-
-    pub fn window(&self, tool: &str, offset: usize, follow: bool) -> Option<ScrollWindow> {
-        self.scrolls(tool).then_some(ScrollWindow {
-            height: self.scroll_card_lines as usize,
-            offset,
-            follow,
-        })
-    }
 }
 
 #[derive(Clone, Default)]
@@ -4807,9 +4700,10 @@ mod tests {
     use caudra_agent::tools::native::peers::{LIST_NAME, READ_NAME};
     use caudra_agent::tools::profile_policy::PLAN_TOOL_NAME;
     use caudra_agent::tools::{
-        AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME,
+        AUTOMATION_TOOL_NAME, BATCH_TOOL_NAME, CODE_TOOL_NAME, EXECUTION_ENVIRONMENT_TOOL_NAME,
         FILE_GREP_TOOL_NAME, FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME, SKILL_TOOL_NAME,
-        TOOL_OUTPUT_TOOL_NAME, ToolEffect, WORKFLOW_TOOL_NAME,
+        TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, VIEW_IMAGE_TOOL_NAME,
+        WORKFLOW_TOOL_NAME,
     };
     use caudra_agent::types::{Answer, Answerer, QuestionOption};
     use caudra_agent::{

@@ -557,13 +557,20 @@ impl Follower {
             }
         };
         self.show(&view, incarnation);
-        let updates = self.live.amend(replay_history(
+        let mut updates = self.live.amend(replay_history(
             &self.tools,
             &view.history,
             &view.cwd,
             self.home.as_deref(),
             Some(&MediaStore::new(&self.storage)),
         ));
+        crate::structured::replay(
+            &mut updates,
+            &view.outputs,
+            &view.history,
+            &self.tools,
+            &crate::structured::policy(&view.cwd),
+        );
         reserved.hold(&self.sid, updates);
         reserved.send();
         self.tell_ownership(&outbound);
@@ -914,7 +921,14 @@ impl Follower {
                 )
             }
         };
-        let updates = self.live.amend(updates);
+        let mut updates = self.live.amend(updates);
+        crate::structured::replay(
+            &mut updates,
+            &view.outputs,
+            &view.history,
+            &self.tools,
+            &crate::structured::policy(&view.cwd),
+        );
         let meta = Meta::from_iter([(META_NAMESPACE.to_owned(), mark)]);
         for outbound in self.members.values() {
             let mut updates = updates.iter().cloned();

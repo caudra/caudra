@@ -1,0 +1,15 @@
+{
+  "output": {
+    "Memory": {
+      "kind": "lines",
+      "heading": "Project memory",
+      "lines": [
+        {
+          "id": 1,
+          "count": 1,
+          "text": "Use the shared policy"
+        }
+      ]
+    }
+  }
+}
