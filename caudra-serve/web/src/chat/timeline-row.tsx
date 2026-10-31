@@ -1,16 +1,17 @@
-import { memo, useEffect, useRef, useState } from "react"
+import { memo, useContext, useEffect, useRef, useState } from "react"
 
 import type { TimelineRow } from "@/chat/timeline"
 import type { MessageItem, ToolItem } from "@/chat/types"
 import { Markdown } from "@/chat/markdown"
 import { BoundedText, ToolCard } from "@/chat/tool-card"
-import { ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
+import { CardContext, ChildControls, StructuredOutput, SubagentCard } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MediaRow } from "@/media/row"
 import { documentMedia, mediaKey } from "@/media/model"
+import { EditPromptAction, RetryPromptAction } from "@/composer/prompt-actions"
 
 const THINKING_LINES = 8
 const THINKING_CHARS = 4096
@@ -61,6 +62,7 @@ function Thinking({ item }: { item: MessageItem }) {
 }
 
 export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineRow }) {
+  const { sessionId } = useContext(CardContext)
   const [expanded, setExpanded] = useState<boolean | null>(null)
   const [copied, setCopied] = useState(false)
   if (row.kind === "work-group") {
@@ -222,6 +224,8 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
           >
             {copied ? "Copied" : "Copy"}
           </Button>
+          {item.role === "user" && sessionId && <EditPromptAction sessionId={sessionId} messageKey={item.key} />}
+          {item.role === "user" && sessionId && <RetryPromptAction sessionId={sessionId} messageKey={item.key} />}
         </article>
       )
   }

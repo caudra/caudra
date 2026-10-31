@@ -154,7 +154,10 @@ function appendText(session: ChatSession, role: Role, messageId: string | null, 
     return
   }
   const message = session.items[position] as MessageItem
-  session.items[position] = { ...message, text: message.text + text, ...(media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}) }
+  const merged = media.length ? { media: [...new Map([...(message.media ?? []), ...media].map(item => [mediaKey(item), item])).values()] } : {}
+  session.items[position] = message.local === "pending"
+    ? { ...message, local: "echoed", text, ...merged }
+    : { ...message, text: message.text + text, ...merged }
 }
 
 function defined<T extends object>(fields: T): Partial<T> {
@@ -377,8 +380,9 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       const media = event.content?.flatMap(block => promptMedia(block)) ?? []
       push(session, {
         type: "message",
-        key: `prompt:${event.promptId}`,
+        key: event.messageId ? `user:${event.messageId}` : `prompt:${event.promptId}`,
         role: "user",
+        local: "pending",
         text: event.text,
         ...(media.length ? { media } : {}),
       })

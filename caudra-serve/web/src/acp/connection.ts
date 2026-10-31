@@ -29,6 +29,15 @@ import {
 } from "@/acp/meta"
 import type { AcpSocket } from "@/acp/socket"
 import {
+  queueSchema,
+  queueChangedSchema,
+  rewoundSchema,
+  rewindSchema,
+  serverFeatures,
+  type QueueItem,
+  type QueueChange
+} from "@/acp/composer"
+import {
   CHILD_WORK_METHODS,
   CLIENT_CAPABILITIES,
   INTERRUPTION_ENDED,
@@ -55,6 +64,9 @@ const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
 export interface AcpEvents {
+  queueChanged?: (sessionId: string, items: QueueItem[]) => void
+  rewound?: (sessionId: string, messageId: string) => void
+  features?: (features: string[]) => void
   structured?: (notification: StructuredNotification) => void
   backgroundTask?: (notification: TaskReport) => void
   models: (catalog: ModelCatalog) => void
@@ -79,6 +91,11 @@ export type AskAnswer = RequestPermissionResponse | CreateElicitationResponse
 
 /** The requests the chat sends over one socket. */
 export interface AcpChannel {
+  listQueue: (sessionId: string) => Promise<QueueItem[]>
+  changeQueue: (sessionId: string, change: QueueChange) => Promise<unknown>
+  favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
+  rewind: (sessionId: string, messageId: string) => Promise<ContentBlock[]>
+  retry: (sessionId: string) => Promise<unknown>
   outputPage: (sessionId: string, toolCallId: string, handle: string, offset: number, limit: number) => Promise<OutputPage>
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<unknown>
   listModels: () => Promise<ModelCatalog | null>
@@ -94,7 +111,14 @@ export interface AcpChannel {
   readSession: (sessionId: string, cwd: string) => Promise<unknown>
   /** Stops following a session read here. */
   unfollow: (sessionId: string) => Promise<unknown>
-  prompt: (sessionId: string, promptId: string, content: ContentBlock[], steer: boolean) => Promise<PromptResponse>
+  prompt: (
+    sessionId: string,
+    promptId: string,
+    content: ContentBlock[],
+    steer: boolean,
+    messageId?: string,
+    queue?: boolean
+  ) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
   /** Closes a session for every client, which lets go of its lease. */
   closeSession: (sessionId: string) => Promise<unknown>
@@ -177,6 +201,14 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       const sessionId = noticedSession(params)
       if (sessionId !== null) events.interruptionEnded(sessionId)
     })
+    .onNotification("_caudra/queue/changed", identity, ({ params }) => {
+      const parsed = queueChangedSchema.safeParse(params)
+      if (parsed.success) events.queueChanged?.(parsed.data.sessionId, parsed.data.items)
+    })
+    .onNotification("_caudra/session/rewound", identity, ({ params }) => {
+      const parsed = rewoundSchema.safeParse(params)
+      if (parsed.success) events.rewound?.(parsed.data.sessionId, parsed.data.messageId)
+    })
   for (const method of CHILD_WORK_METHODS) {
     app.onNotification(method, identity, ({ params }) => {
       const report = subagentReport(params)
@@ -192,6 +224,15 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
   const connection = app.connect(socket.stream)
   const agent: ClientContext = connection.agent
   return {
+    listQueue: async (sessionId) =>
+      queueSchema.parse(await agent.request("_caudra/queue/list", { sessionId })).items,
+    changeQueue: (sessionId, { kind, ...change }) =>
+      agent.request(`_caudra/queue/${kind}`, { sessionId, ...change }),
+    favoriteModel: async (modelId, favorite) =>
+      readCatalog(await agent.request("_caudra/models/favorite", { modelId, favorite })),
+    rewind: async (sessionId, messageId) =>
+      rewindSchema.parse(await agent.request("_caudra/session/rewind", { sessionId, messageId })).prompt,
+    retry: (sessionId) => agent.request("_caudra/session/retry", { sessionId }),
     outputPage: async (sessionId, toolCallId, handle, offset, limit) =>
       outputPageSchema.parse(await agent.request("_caudra/tool/output", { sessionId, toolCallId, handle, offset, limit })),
     stopChild: (sessionId, id, kind) => kind === "subagent"
@@ -205,6 +246,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       })
       const catalog = readCatalog(initialized._meta?.caudra)
       if (catalog) events.models(catalog)
+      events.features?.(serverFeatures(initialized))
       return initialized
     },
     listModels: async () => readCatalog(await agent.request(MODELS_LIST, {})),
@@ -214,11 +256,17 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     listSessions: (cursor, cwd) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }) }),
     readSession: (sessionId, cwd) => agent.request(SESSION_READ, { sessionId, cwd, follow: true }),
     unfollow: (sessionId) => agent.request(SESSION_UNFOLLOW, { sessionId }),
-    prompt: (sessionId, promptId, content, steer) =>
+    prompt: (sessionId, promptId, content, steer, messageId, queue = false) =>
       agent.request("session/prompt", {
         sessionId,
         prompt: content,
-        _meta: steer ? { promptId, caudra: { delivery: STEER_DELIVERY } } : { promptId },
+        _meta: {
+          promptId,
+          caudra: {
+            ...(messageId ? { messageId } : {}),
+            ...(queue ? { delivery: "queue" } : steer ? { delivery: STEER_DELIVERY } : {})
+          }
+        }
       }),
     cancel: (sessionId) => agent.notify("session/cancel", { sessionId }),
     closeSession: (sessionId) => agent.request(SESSION_CLOSE, { sessionId }),

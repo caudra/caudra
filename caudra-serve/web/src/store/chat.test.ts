@@ -269,6 +269,8 @@ class ScriptedAgent {
         return { sessionId: `s${++this.opened}` }
       case "session/load":
         return { configOptions: this.loadedOptions, _meta: this.loadedMeta }
+      case "_caudra/queue/list":
+        return { items: [] }
       case SESSION_READ:
         return this.readResult
       case SESSION_UNFOLLOW:
@@ -649,8 +651,9 @@ test("a prompt sent while a turn runs steers it", async () => {
   await until(() => agent.methods().filter((method) => method === "session/prompt").length === 2)
 
   const [first, steer] = agent.received.filter((request) => request.method === "session/prompt")
-  expect(first!.params._meta).toEqual({ promptId: expect.any(String) })
-  expect(steer!.params._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY } })
+  const messageId = expect.stringMatching(/^[1-9A-HJ-NP-Za-km-z]{16,22}$/)
+  expect(first!.params._meta).toEqual({ promptId: expect.any(String), caudra: { messageId } })
+  expect(steer!.params._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })
 })
 
 test("stop cancels the running turn", async () => {
@@ -676,7 +679,7 @@ test("a dropped socket backs off, reconnects, and loads the session again", asyn
 
   expect(retries).toEqual([RETRY_FIRST_MS])
   expect(store.getState().chatConnection).toBe("open")
-  expect(agent.methods()).toEqual(["initialize", "session/new", "initialize", "session/load"])
+  expect(agent.methods()).toEqual(["initialize", "session/new", "initialize", "session/load", "_caudra/queue/list"])
 })
 
 test("a session whose load closed the socket as too big shows why and loads again only once opened again", async () => {
@@ -1370,7 +1373,7 @@ test("opening a held session again loads it, and it takes prompts once its holde
   store.getState().open({ id: HELD_SESSION, cwd: DIR, title: null })
   await until(() => heldSession(store).readiness === "ready")
 
-  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ) + 1)).toEqual([SESSION_UNFOLLOW, "session/load"])
+  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ) + 1)).toEqual([SESSION_UNFOLLOW, "session/load", "_caudra/queue/list"])
   expect(agent.loads().length).toBe(2)
   expect(heldSession(store).heldBy).toBeNull()
   expect(heldTranscript(store)).toEqual([
@@ -1418,7 +1421,7 @@ test("taking over a held session asks its terminal to let go as asked, then load
 
   expect(asked).toEqual([["POST", { when: "now" }]])
   expect(agent.loads().length).toBe(2)
-  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ) + 1)).toEqual([SESSION_UNFOLLOW, "session/load"])
+  expect(agent.methods().slice(agent.methods().indexOf(SESSION_READ) + 1)).toEqual([SESSION_UNFOLLOW, "session/load", "_caudra/queue/list"])
   expect(heldSession(store).heldBy).toBeNull()
   expect(heldTranscript(store)).toEqual([
     ["user", SAID],

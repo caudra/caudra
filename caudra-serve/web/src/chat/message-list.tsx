@@ -47,8 +47,9 @@ export function MessageList({
   const [finding, setFinding] = useState(false)
   const [query, setQuery] = useState("")
   const [hit, setHit] = useState(0)
-  const lastPrompt = items.findLast((item) => item.type === "message" && item.role === "user")?.key
-  const previousPrompt = useRef(lastPrompt)
+  const lastPromptItem = items.findLast((item) => item.type === "message" && item.role === "user")
+  const lastPrompt = lastPromptItem?.key
+  const previousPrompt = useRef({ key: lastPrompt, length: items.length })
   const search = useMemo(
     () =>
       query.trim()
@@ -98,8 +99,7 @@ export function MessageList({
     [setFollow, scrollToRow]
   )
   useLayoutEffect(() => {
-    if (lastPrompt && lastPrompt !== previousPrompt.current && lastPrompt.startsWith("prompt:")) {
-      previousPrompt.current = lastPrompt
+    if (lastPromptItem?.type === "message" && lastPromptItem.local && lastPrompt !== previousPrompt.current.key && items.length > previousPrompt.current.length) {
       const index = rows.findIndex((row) => row.key === lastPrompt)
       const prompt = root.current?.querySelector<HTMLElement>(`[data-row-index="${index}"]`)
       setAnchorSpace(
@@ -111,11 +111,12 @@ export function MessageList({
       )
       setFollow("anchored")
     }
+    previousPrompt.current = { key: lastPrompt, length: items.length }
     if (state.current === "following") {
       seen.current = items.length
       setUnseen(0)
     } else setUnseen(Math.max(0, items.length - seen.current))
-  }, [items, rows, lastPrompt, setFollow])
+  }, [items, rows, lastPrompt, lastPromptItem, setFollow])
   useLayoutEffect(() => {
     if (followState === "anchored") {
       const index = rows.findIndex((row) => row.key === lastPrompt)

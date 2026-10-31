@@ -17,10 +17,24 @@ import {
   imageRefusal,
   largePaste,
   promptBlocks,
+  fileMention,
+  draftFromBlocks,
+  readAttachment,
+  MAX_PDF_BYTES,
+  PDF_TOO_LARGE,
   textAttachment,
-  type Attachment,
+  type Attachment
 } from "@/composer/draft"
-import { readCatalog } from "@/composer/catalog"
+import { readCatalog, modelGroups } from "@/composer/catalog"
+import {
+  NEWER_SERVER,
+  PDF_FEATURE,
+  RETRY_FEATURE,
+  messageId,
+  queueSchema,
+  changeQueue,
+  serverFeatures
+} from "@/acp/composer"
 import { commandSuggestions, complete, fileProvider, triggerAt } from "@/composer/suggestions"
 import { Refused } from "@/lib/api"
 
@@ -30,7 +44,7 @@ const IMAGE: Attachment = {
   name: "sample.png",
   size: 3,
   mimeType: "image/png",
-  data: "YWJj",
+  data: "YWJj"
 }
 const TEXT = "Keep this text intact."
 const COMMAND = { name: "skill", description: "Load a skill", input: { hint: "optional instructions" } }
@@ -44,7 +58,7 @@ test.each([
   ["read /tmp/file", 14, null, ""],
   ["/tmp/file", 9, null, ""],
   ["/skill instructions", 19, null, ""],
-  ["@path next", 10, null, ""],
+  ["@path next", 10, null, ""]
 ] as const)("trigger in %s at %i", (text, cursor, kind, query) => {
   const trigger = triggerAt(text, cursor)
   expect(trigger?.kind ?? null).toBe(kind)
@@ -77,7 +91,7 @@ test.each([
   ["image/jpeg", MAX_IMAGE_BYTES + 1, IMAGE_TOO_LARGE],
   ["image/heic", 1, UNSUPPORTED_IMAGE],
   ["image/svg+xml", 1, UNSUPPORTED_IMAGE],
-  ["text/plain", 1, UNSUPPORTED_IMAGE],
+  ["text/plain", 1, UNSUPPORTED_IMAGE]
 ])("image rules for %s of %i bytes", (type, size, refusal) => {
   expect(imageRefusal({ type: type as string, size: size as number })).toBe(refusal)
 })
@@ -90,8 +104,8 @@ test("attachments send image bytes and embedded text, not their chip labels", ()
     { type: "image", data: IMAGE.data, mimeType: IMAGE.mimeType },
     {
       type: "resource",
-      resource: { uri: `attachment:${attachment.id}/Pasted%20text.txt`, mimeType: "text/plain", text: TEXT },
-    },
+      resource: { uri: `attachment:${attachment.id}/Pasted%20text.txt`, mimeType: "text/plain", text: TEXT }
+    }
   ])
   expect(hasPrompt({ text: "", attachments: [IMAGE] })).toBe(true)
   expect(hasPrompt({ text: " \n", attachments: [] })).toBe(false)
@@ -113,7 +127,7 @@ test("wire size includes base64 and JSON escapes before a prompt is sent", () =>
   const image = {
     ...IMAGE,
     size: MAX_IMAGE_BYTES - MAX_TEXT_BYTES,
-    data: "A".repeat(Math.ceil((MAX_IMAGE_BYTES - MAX_TEXT_BYTES) / 3) * 4),
+    data: "A".repeat(Math.ceil((MAX_IMAGE_BYTES - MAX_TEXT_BYTES) / 3) * 4)
   }
   const escaped = { text: "\u0000".repeat(MAX_TEXT_BYTES), attachments: [image] }
   expect(byteLength(JSON.stringify(promptBlocks(escaped)))).toBeGreaterThan(MAX_PROMPT_WIRE_BYTES)
@@ -128,7 +142,7 @@ test("file suggestions use the authenticated quick-open interface and preserve r
   })
   expect(await provider("tree id", "src/", new AbortController().signal)).toEqual([
     "src/lib.ts",
-    "src/main.ts",
+    "src/main.ts"
   ])
   expect(requests).toEqual(["/api/worktrees/tree%20id/quick-open?q=src%2F"])
 })
@@ -147,8 +161,82 @@ test("only a missing file endpoint falls back to no results", async () => {
 test("model catalog accepts the server shape and rejects malformed entries", () => {
   const catalog = {
     defaultModel: "p/m",
-    models: [{ id: "p/m", name: "m", provider: "p", contextWindow: 128000, efforts: ["high"], fast: false }],
+    models: [{ id: "p/m", name: "m", provider: "p", contextWindow: 128000, efforts: ["high"], fast: false }]
   }
   expect(readCatalog(catalog)).toEqual(catalog)
   expect(readCatalog({ models: [{ id: "p/m" }] })).toBeNull()
+})
+
+test("favourites lead the filtered model picker without duplicate models", () => {
+  const model = { id: "p/one", name: "One", provider: "p", contextWindow: 128000, efforts: [], fast: false }
+  const favorite = { ...model, id: "p/two", name: "Two", favorite: true }
+  const catalog = { defaultModel: model.id, models: [model, favorite] }
+  expect(modelGroups(catalog, "")).toEqual([
+    { name: "Favorites", models: [favorite] },
+    { name: "All models", models: [model] }
+  ])
+  expect(modelGroups(catalog, "one")).toEqual([{ name: "All models", models: [model] }])
+})
+
+test.each(["../secret", "/outside", "src/../secret", "a\\b", "", "a\0b"])(
+  "file mentions refuse unsafe paths",
+  (path) => {
+    expect(fileMention("/project", path)).toBeNull()
+  }
+)
+
+test("file mention links encode paths and survive a rewind with image and document blocks", () => {
+  const mention = fileMention("/project space", "src/a #?.ts")!
+  const blocks = promptBlocks({ text: TEXT, attachments: [IMAGE, mention, textAttachment(TEXT)] })
+  expect(blocks[2]).toEqual({
+    type: "resource_link",
+    name: "src/a #?.ts",
+    uri: "file:///project%20space/src/a%20%23%3F.ts"
+  })
+  expect(promptBlocks(draftFromBlocks(blocks))).toEqual(blocks)
+})
+
+test("PDF gates and size limits refuse before reading file bytes", async () => {
+  await expect(
+    readAttachment(new File(["pdf"], "test.pdf", { type: "application/pdf" }), false)
+  ).rejects.toThrow(NEWER_SERVER)
+  await expect(
+    readAttachment(
+      new File([new Uint8Array(MAX_PDF_BYTES + 1)], "test.pdf", { type: "application/pdf" }),
+      true
+    )
+  ).rejects.toThrow(PDF_TOO_LARGE)
+  expect(serverFeatures({ protocolVersion: 1, agentCapabilities: {} })).toEqual([])
+  expect(
+    serverFeatures({
+      protocolVersion: 1,
+      agentCapabilities: { _meta: { caudra: { features: [RETRY_FEATURE, PDF_FEATURE] } } }
+    })
+  ).toEqual([RETRY_FEATURE, PDF_FEATURE])
+})
+
+test("queue validation keeps resource metadata and move preserves prompt identity", () => {
+  const prompt = [
+    {
+      type: "image" as const,
+      data: "",
+      mimeType: "image/png",
+      _meta: { caudra: { media: { sha256: "hash" } } }
+    }
+  ]
+  const items = queueSchema.parse({
+    items: [
+      { promptId: "one", messageId: "message", prompt },
+      { promptId: "two", prompt: [{ type: "text", text: TEXT }] }
+    ]
+  }).items
+  const moved = changeQueue(items, { kind: "move", promptId: "one", index: 1 })
+  expect(moved.map((item) => item.promptId)).toEqual(["two", "one"])
+  expect(moved[1]).toEqual(items[0])
+  expect(moved[1].prompt).toEqual(prompt)
+})
+
+test("message ids use the server's base58 encoding of sixteen bytes", () => {
+  expect(messageId(new Uint8Array(16))).toBe("1111111111111111")
+  expect(messageId(new Uint8Array(16).fill(255))).toBe("YcVfxkQb6JRzqk5kF2tNLv")
 })

@@ -1,6 +1,8 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
-import { ChevronDownIcon, SlidersHorizontalIcon } from "lucide-react"
+import { ChevronDownIcon, SlidersHorizontalIcon, StarIcon } from "lucide-react"
 import { useState } from "react"
+import { toast } from "sonner"
+import { modelGroups } from "@/composer/catalog"
 
 import { omittedCount } from "@/acp/meta"
 import { EFFORT_OPTION, MODE_OPTION, MODEL_OPTION, PERMISSIONS_OPTION } from "@/acp/wire"
@@ -14,7 +16,7 @@ import {
   SelectItem,
   SelectLabel,
   SelectTrigger,
-  SelectValue,
+  SelectValue
 } from "@/components/ui/select"
 import { useApp } from "@/store"
 
@@ -81,14 +83,13 @@ function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
 function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }) {
   const catalog = useApp((state) => state.modelCatalog)
   const refreshModels = useApp((state) => state.refreshModels)
+  const favoriteModel = useApp((state) => state.favoriteModel)
   const setOption = useApp((state) => state.setOption)
   const [open, setOpen] = useState(false)
   const [search, setSearch] = useState("")
   if (!catalog) return <Picker option={option} ready={ready} />
   const current = catalog.models.find((model) => model.id === option.currentValue)
-  const models = catalog.models.filter((model) =>
-    `${model.name} ${model.provider}`.toLowerCase().includes(search.toLowerCase())
-  )
+  const groups = modelGroups(catalog, search)
   return (
     <Dialog
       open={open}
@@ -121,27 +122,48 @@ function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }
           onChange={(event) => setSearch(event.target.value)}
         />
         <ul className="max-h-72 overflow-y-auto overscroll-contain" aria-label="Models">
-          {models.map((model) => (
-            <li key={model.id} className="flex min-w-0 items-center gap-1">
-              <Button
-                type="button"
-                variant={model.id === option.currentValue ? "secondary" : "ghost"}
-                className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
-                onClick={() => {
-                  void setOption(MODEL_OPTION, model.id)
-                  setOpen(false)
-                }}
-              >
-                <span className="min-w-0">
-                  <span className="block truncate">{model.name}</span>
-                  <span className="block truncate text-xs text-muted-foreground">
-                    {model.provider} · {model.contextWindow.toLocaleString()} context
-                  </span>
-                </span>
-              </Button>
+          {groups.map((group) => (
+            <li key={group.name}>
+              <h3 className="px-3 py-2 text-xs font-medium text-muted-foreground">{group.name}</h3>
+              <ul aria-label={group.name}>
+                {group.models.map((model) => (
+                  <li key={model.id} className="flex min-w-0 items-center gap-1">
+                    <Button
+                      type="button"
+                      variant={model.id === option.currentValue ? "secondary" : "ghost"}
+                      className="h-auto min-h-11 min-w-0 flex-1 justify-start py-2 text-left"
+                      onClick={() => {
+                        void setOption(MODEL_OPTION, model.id)
+                        setOpen(false)
+                      }}
+                    >
+                      <span className="min-w-0">
+                        <span className="block truncate">{model.name}</span>
+                        <span className="block truncate text-xs text-muted-foreground">
+                          {model.provider} · {model.contextWindow.toLocaleString()} context
+                        </span>
+                      </span>
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className="size-11 shrink-0"
+                      aria-label={`${model.favorite ? "Unstar" : "Star"} ${model.name}`}
+                      aria-pressed={model.favorite ?? false}
+                      onClick={() => {
+                        void favoriteModel(model.id, !model.favorite).catch((error) =>
+                          toast.error(error instanceof Error ? error.message : "Could not update favorites.")
+                        )
+                      }}
+                    >
+                      <StarIcon className={model.favorite ? "fill-current" : ""} />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
             </li>
           ))}
-          {models.length === 0 && <li className="p-3 text-sm text-muted-foreground">No matching models.</li>}
+          {groups.length === 0 && <li className="p-3 text-sm text-muted-foreground">No matching models.</li>}
         </ul>
       </DialogContent>
     </Dialog>
@@ -163,7 +185,7 @@ function Options({ options, ready }: { options: SessionConfigOption[]; ready: bo
 export function Pickers({
   options,
   omitted,
-  ready,
+  ready
 }: {
   options: SessionConfigOption[]
   omitted: number | null

@@ -1,0 +1,116 @@
+import { useContext, useState } from "react"
+import { toast } from "sonner"
+
+import { NEWER_SERVER, RETRY_FEATURE } from "@/acp/composer"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { StoreContext, useApp } from "@/store"
+
+export function EditPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
+  const store = useContext(StoreContext)!
+  const rewind = useApp((state) => state.rewindPrompt)
+  const ready = useApp(
+    (state) =>
+      state.chatConnection === "open" &&
+      state.sessions[sessionId]?.readiness === "ready" &&
+      state.sessions[sessionId]?.turn === null &&
+      state.sessions[sessionId]?.asks.length === 0
+  )
+  const [open, setOpen] = useState(false)
+  const [pending, setPending] = useState(false)
+  if (!messageKey.startsWith("user:")) return null
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="mt-1 min-h-11 px-2 text-xs text-muted-foreground"
+          disabled={!ready || pending}
+          title="Edit this prompt. Files are not reverted."
+        >
+          Edit
+        </Button>
+      </DialogTrigger>
+      <DialogContent
+        onCloseAutoFocus={(event) => {
+          if (pending) event.preventDefault()
+        }}
+      >
+        <DialogTitle>Edit this prompt?</DialogTitle>
+        <DialogDescription>
+          This removes the prompt and everything after it from the conversation in every tab. It replaces your
+          current draft. Files are not reverted.
+        </DialogDescription>
+        <div className="flex justify-end gap-2">
+          <Button variant="outline" className="min-h-11" disabled={pending} onClick={() => setOpen(false)}>
+            Cancel
+          </Button>
+          <Button
+            className="min-h-11"
+            disabled={pending || !ready}
+            onClick={async () => {
+              setPending(true)
+              try {
+                await rewind(sessionId, messageKey.slice("user:".length))
+                setOpen(false)
+                if (store.getState().activeSessionId === sessionId)
+                  requestAnimationFrame(() =>
+                    document.querySelector<HTMLTextAreaElement>('[data-testid="prompt"]')?.focus()
+                  )
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : "Could not edit this prompt.")
+              } finally {
+                setPending(false)
+              }
+            }}
+          >
+            Edit prompt
+          </Button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+export function RetryPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
+  const supported = useApp((state) => state.serverFeatures.includes(RETRY_FEATURE))
+  const last = useApp(
+    (state) =>
+      state.sessions[sessionId]?.items.findLast((item) => item.type === "message" && item.role === "user")
+        ?.key === messageKey
+  )
+  const ready = useApp(
+    (state) =>
+      state.chatConnection === "open" &&
+      state.sessions[sessionId]?.readiness === "ready" &&
+      state.sessions[sessionId]?.turn === null &&
+      state.sessions[sessionId]?.asks.length === 0
+  )
+  const retry = useApp((state) => state.retryPrompt)
+  const [pending, setPending] = useState(false)
+  if (!last) return null
+  return (
+    <span title={supported ? "Retry the last prompt. Files are not reverted." : NEWER_SERVER}>
+      <Button
+        size="sm"
+        variant="ghost"
+        className="mt-1 min-h-11 px-2 text-xs text-muted-foreground"
+        disabled={!supported || !ready || pending}
+        aria-label={supported ? "Retry" : `Retry · ${NEWER_SERVER}`}
+        onClick={async () => {
+          setPending(true)
+          try {
+            await retry(sessionId)
+          } catch (error) {
+            toast.error(error instanceof Error ? error.message : "Could not retry this prompt.")
+          } finally {
+            setPending(false)
+          }
+        }}
+      >
+        Retry
+      </Button>
+    </span>
+  )
+}

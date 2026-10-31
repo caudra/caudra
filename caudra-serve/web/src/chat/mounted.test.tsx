@@ -257,6 +257,36 @@ describe("a transcript the reader follows", () => {
     expect(container.textContent).toContain(MORE)
     expect(scroller.top()).toBe(scroller.height())
   })
+
+  test.each(["pending", "echoed", undefined] as const)("only a newly sent local prompt anchors the viewport, local=%s", (local) => {
+    const before = reply(MORE)
+    const { container, render } = mount(<MessageList items={before} />)
+    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
+    const promptOffset = 100
+    spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      return new DOMRect(0, this.dataset.rowIndex === "1" ? promptOffset - scroller.top() : 0, 0, 0)
+    })
+    const sent: ChatItem = { type: "message", key: "user:message-id", role: "user", text: DRAFT, ...(local ? { local } : {}) }
+    render(<MessageList items={[...before, sent]} running />)
+    settle()
+    expect(scroller.top()).toBe(local ? promptOffset : scroller.height())
+    render(<MessageList items={[...before, sent, { type: "message", key: "reply-2", role: "agent", text: MORE }]} running />)
+    settle()
+    expect(scroller.top()).toBe(local ? promptOffset : scroller.height())
+  })
+
+  test("replayed prompts and a rewind to an older local prompt keep following", () => {
+    const earlier: ChatItem = { type: "message", key: "user:earlier", role: "user", text: DRAFT, local: "echoed" }
+    const replayed: ChatItem = { type: "message", key: "user:replayed", role: "user", text: MORE }
+    const { container, render } = mount(<MessageList items={[earlier, replayed]} />)
+    const scroller = measured(container.querySelector<HTMLElement>('[data-testid="message-list"]')!)
+    render(<MessageList items={[earlier, replayed, ...reply(MORE)]} />)
+    settle()
+    expect(scroller.top()).toBe(scroller.height())
+    render(<MessageList items={[earlier]} />)
+    settle()
+    expect(scroller.top()).toBe(scroller.height())
+  })
 })
 
 describe("a session's composer", () => {

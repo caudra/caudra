@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
@@ -11,19 +11,34 @@ import {
   IMAGE_REPLY,
   QUEUE_PROMPT,
   QUEUE_REPLY,
+  QUEUE_SECOND_PROMPT,
+  QUEUE_SECOND_REPLY,
+  MENTION_PROMPT,
+  MENTION_REPLY,
   STEER_PROMPT,
-  STEER_REPLY,
+  STEER_REPLY
 } from "./model"
 import { UNSUPPORTED_IMAGE } from "../src/composer/draft"
+import { NEWER_SERVER, QUEUE_MESSAGE_IDS_FEATURE } from "../src/acp/composer"
 
 const UNSENT = "Keep this per-session draft."
 const LARGE_TEXT = "Large pasted context.\n".repeat(1800)
 const REMOVED_PROMPT = "Remove this queued prompt."
+const FILE_CONTEXT = "composer-mention-context-624718"
 
-test("composer sends images, commands, steering and an editable queue", async ({ page }, info) => {
+test("composer shares its server queue, favourites, file context and rewind across tabs", async ({
+  page,
+  context
+}, info) => {
+  test.setTimeout(120_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const project = join(runtime.project, `composer-${info.project.name}`)
+  await mkdir(project, { recursive: true })
+  await writeFile(join(project, "fixture.txt"), FILE_CONTEXT)
+  await promisify(execFile)("git", ["init", "-b", "composer-test"], { cwd: project, env: runtime.env })
+  let features: string[] = []
   const prompts: {
-    prompt: { type: string; text?: string; data?: string; mimeType?: string }[]
+    prompt: { type: string; text?: string; data?: string; mimeType?: string; uri?: string }[]
     _meta?: { caudra?: { delivery: string } }
   }[] = []
   const errors: string[] = []
@@ -32,19 +47,24 @@ test("composer sends images, commands, steering and an editable queue", async ({
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
       errors.push(message.text())
   })
-  page.on("websocket", (socket) =>
+  page.on("websocket", (socket) => {
+    socket.on("framereceived", ({ payload }) => {
+      const frame = JSON.parse(payload.toString())
+      if (frame.result?.agentCapabilities)
+        features = frame.result.agentCapabilities._meta?.caudra?.features ?? []
+    })
     socket.on("framesent", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
       if (frame.method === "session/prompt") prompts.push(frame.params)
     })
-  )
+  })
   const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], {
     env: runtime.env,
-    cwd: runtime.project,
+    cwd: runtime.project
   })
   const login = stdout.match(/#code=[A-Za-z0-9_-]+/)![0]
   await page.goto(`/${login}`)
-  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("cwd").fill(project)
   await page.getByTestId("new-session").click()
   const input = page.getByTestId("prompt")
   await expect(input).toBeVisible()
@@ -57,7 +77,14 @@ test("composer sends images, commands, steering and an editable queue", async ({
   if (phone) await page.getByRole("button", { name: "Session settings", exact: true }).click()
   await page.getByRole("button", { name: "Model", exact: true }).click()
   await page.getByRole("textbox", { name: "Search models" }).fill("scripted")
-  await page.getByRole("list", { name: "Models" }).getByRole("button").click()
+  const star = page.getByRole("button", { name: /^Star / })
+  if (await star.count()) await star.click()
+  await expect(page.getByRole("list", { name: "Favorites", exact: true })).toContainText("scripted")
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-favourites.png`),
+    animations: "disabled"
+  })
+  await page.getByRole("list", { name: "Models" }).getByRole("button").first().click()
   await expect(page.getByRole("dialog", { name: "Choose a model" })).not.toBeVisible()
   if (phone)
     await page
@@ -65,6 +92,7 @@ test("composer sends images, commands, steering and an editable queue", async ({
       .getByRole("button", { name: "Close", exact: true })
       .click()
   await expect(page.getByRole("dialog", { name: "Session settings", exact: true })).not.toBeVisible()
+  await expect(page.getByRole("button", { name: `Attach PDF · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
 
   await input.click()
   await input.fill("/comp")
@@ -72,7 +100,7 @@ test("composer sends images, commands, steering and an editable queue", async ({
   await expect(page.getByRole("option", { name: /\/compact/ })).toBeVisible()
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-commands.png`),
-    animations: "disabled",
+    animations: "disabled"
   })
   await input.press("Enter")
   await expect(input).toHaveValue("/compact ")
@@ -103,7 +131,7 @@ test("composer sends images, commands, steering and an editable queue", async ({
   await expect(page.getByTestId("attachment-chip")).toContainText("clipboard.png")
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-image.png`),
-    animations: "disabled",
+    animations: "disabled"
   })
   await input.press("Enter")
   await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
@@ -143,18 +171,18 @@ test("composer sends images, commands, steering and an editable queue", async ({
   await expect(input).toHaveValue("")
   await page.getByRole("button", { name: "Remove Pasted text.txt", exact: true }).click()
 
-  const upload = page.locator('input[type="file"]')
+  const upload = page.locator('input[type="file"][aria-label="Attach images"]')
   await upload.setInputFiles({
     name: "unsupported.heic",
     mimeType: "image/heic",
-    buffer: Buffer.from("unsupported"),
+    buffer: Buffer.from("unsupported")
   })
   await expect(page.getByText(UNSUPPORTED_IMAGE, { exact: true })).toBeVisible()
   await expect(page.getByTestId("attachment-chip")).toHaveCount(0)
   await upload.setInputFiles({
     name: "upload.png",
     mimeType: "image/png",
-    buffer: Buffer.from(png, "base64"),
+    buffer: Buffer.from(png, "base64")
   })
   await expect(page.getByTestId("attachment-chip")).toContainText("upload.png")
   await page.getByRole("button", { name: "Remove upload.png", exact: true }).click()
@@ -167,23 +195,71 @@ test("composer sends images, commands, steering and an editable queue", async ({
   await expect(page.getByTestId("attachment-chip")).toContainText("drop.png")
   await page.getByRole("button", { name: "Remove drop.png", exact: true }).click()
 
+  await input.fill(`${MENTION_PROMPT} @fixture`)
+  await input.focus()
+  await expect(page.getByRole("option", { name: /fixture.txt/ })).toBeVisible()
+  await input.press("Enter")
+  await expect(page.getByTestId("attachment-chip")).toContainText("fixture.txt")
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-mention.png`),
+    animations: "disabled"
+  })
+  await input.press("Enter")
+  await expect(page.getByText(MENTION_REPLY, { exact: true })).toBeVisible()
+  expect(
+    prompts.find((entry) => entry.prompt.some((block) => block.text?.includes(MENTION_PROMPT)))?.prompt
+  ).toContainEqual(expect.objectContaining({ type: "resource_link", uri: `file://${project}/fixture.txt` }))
+  await expect
+    .poll(async () =>
+      (await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8"))
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line))
+        .some(
+          (entry) =>
+            JSON.stringify(entry.userMessages).includes(MENTION_PROMPT) &&
+            JSON.stringify(entry.userMessages).includes(FILE_CONTEXT)
+        )
+    )
+    .toBe(true)
+
   await input.fill(HOLD_PROMPT)
   await input.press("Enter")
   await expect(page.getByText(HOLD_STATUS, { exact: true })).toBeVisible()
   await expect(page.getByTestId("send")).toHaveText("Queue")
   await input.fill("Edit this queued prompt.")
   await input.press("Enter")
-  await page.getByRole("button", { name: "Edit queued prompt", exact: true }).click()
-  await page.getByRole("textbox", { name: "Queued message" }).fill(QUEUE_PROMPT)
-  await page.getByRole("button", { name: "Save", exact: true }).click()
+  await input.fill(QUEUE_SECOND_PROMPT)
+  await input.press("Enter")
   await input.fill(REMOVED_PROMPT)
   await input.press("Enter")
+  await expect(page.getByTestId("queued-prompt")).toHaveCount(3)
+  const second = await context.newPage()
+  await second.goto(page.url())
+  await expect(second.getByTestId("queued-prompt")).toHaveCount(3)
+  await page.reload()
+  await expect(page.getByTestId("queued-prompt")).toHaveCount(3)
+  await expect(page.getByTestId("send")).toHaveText("Queue")
+  await page.getByRole("button", { name: "Edit queued prompt", exact: true }).first().click()
+  await page.getByRole("textbox", { name: "Queued prompt", exact: true }).fill(QUEUE_PROMPT)
+  await page.getByRole("button", { name: "Save queued prompt", exact: true }).click()
+  await expect(second.getByTestId("queued-prompt").first()).toContainText(QUEUE_PROMPT)
+  await page.getByRole("button", { name: "Reorder queued prompt 1", exact: true }).press("ArrowDown")
+  await expect(second.getByTestId("queued-prompt").first()).toContainText(QUEUE_SECOND_PROMPT)
+  const dragged = await page.evaluateHandle(() => new DataTransfer())
   await page
+    .getByRole("button", { name: "Reorder queued prompt 2", exact: true })
+    .dispatchEvent("dragstart", { dataTransfer: dragged })
+  await page.getByTestId("queued-prompt").first().dispatchEvent("drop", { dataTransfer: dragged })
+  await expect(second.getByTestId("queued-prompt").first()).toContainText(QUEUE_PROMPT)
+  await dragged.dispose()
+  await second
     .getByTestId("queued-prompt")
     .filter({ hasText: REMOVED_PROMPT })
     .getByRole("button", { name: "Remove queued prompt" })
     .click()
-  expect(prompts.some((entry) => entry.prompt.some((block) => block.text === QUEUE_PROMPT))).toBe(false)
+  await expect(page.getByTestId("queued-prompt")).toHaveCount(2)
+  expect(prompts.filter((entry) => entry._meta?.caudra?.delivery === "queue")).toHaveLength(3)
   await input.fill(STEER_PROMPT)
   await input.press("Control+Enter")
   await expect
@@ -195,23 +271,52 @@ test("composer sends images, commands, steering and an editable queue", async ({
       )
     )
     .toBe(true)
-  await expect(page.getByTestId("queued-prompt")).toHaveCount(1)
+  await expect(page.getByTestId("queued-prompt")).toHaveCount(2)
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-queue.png`),
-    animations: "disabled",
+    animations: "disabled"
   })
   await fetch(`${runtime.modelOrigin}/release`, { method: "POST" })
   await expect(page.getByText(STEER_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByText(QUEUE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByText(QUEUE_SECOND_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("queued-prompt")).toHaveCount(0)
-  expect(prompts.some((entry) => entry.prompt.some((block) => block.text === REMOVED_PROMPT))).toBe(false)
+  if (features.includes(QUEUE_MESSAGE_IDS_FEATURE))
+    await expect(page.getByTestId("user-message").filter({ hasText: QUEUE_PROMPT })).toBeVisible()
+  else
+    info.annotations.push({
+      type: "server-gap",
+      description: "Queue sender echo requires queue/messageId; today's server shows it after reload."
+    })
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  await expect(page.getByRole("button", { name: `Retry · ${NEWER_SERVER}`, exact: true })).toBeDisabled()
+  await page
+    .getByTestId("user-message")
+    .filter({ hasText: imagePrompt })
+    .getByRole("button", { name: "Edit", exact: true })
+    .click()
+  await expect(page.getByRole("dialog", { name: "Edit this prompt?" })).toContainText(
+    "Files are not reverted."
+  )
+  await page.getByRole("button", { name: "Edit prompt", exact: true }).click()
+  await expect(input).toHaveValue(imagePrompt)
+  await expect(input).toBeFocused()
+  await expect(page.getByTestId("attachment-chip")).toContainText("Image")
+  await expect(second.getByText(QUEUE_SECOND_REPLY, { exact: true })).not.toBeVisible()
+  await expect(second.getByText(IMAGE_REPLY, { exact: true })).not.toBeVisible()
+  await page.screenshot({
+    path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer-rewind.png`),
+    animations: "disabled"
+  })
+  await second.close()
+  await page.getByRole("button", { name: "Remove Image", exact: true }).click()
 
   await input.fill(UNSENT)
   await input.press("Shift+Enter")
   await expect(input).toHaveValue(`${UNSENT}\n`)
   await page.screenshot({
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-composer.png`),
-    animations: "disabled",
+    animations: "disabled"
   })
   if (phone) {
     await page.setViewportSize({ width: 390, height: 500 })
@@ -223,7 +328,7 @@ test("composer sends images, commands, steering and an editable queue", async ({
     ).toBeGreaterThanOrEqual(16)
     await page.screenshot({
       path: join(process.env.E2E_ARTIFACTS!, "phone-composer-keyboard.png"),
-      animations: "disabled",
+      animations: "disabled"
     })
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)

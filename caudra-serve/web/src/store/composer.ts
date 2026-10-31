@@ -3,6 +3,7 @@ import type { StateCreator } from "zustand/vanilla"
 import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
+import { changeQueue, type QueueItem, type QueueChange } from "@/acp/composer"
 import {
   EMPTY_DRAFT,
   MAX_TEXT_BYTES,
@@ -12,7 +13,7 @@ import {
   promptBlocks,
   promptLabel,
   type Draft,
-  type Delivery,
+  type Delivery
 } from "@/composer/draft"
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
 import { signedIn } from "@/lib/api"
@@ -22,7 +23,6 @@ import type { Fetch, TokenStorage } from "@/store/shell"
 export const COMPOSER_STORAGE = "caudra-composer-drafts-v1"
 export const HISTORY_LIMIT = 40
 export const DRAFT_SESSION_LIMIT = 30
-export const QUEUE_LIMIT = 20
 const PERSISTED_TEXT_LIMIT = 32 * 1024
 const STORAGE_LIMIT = 2 * 1024 * 1024
 const savedSchema = z
@@ -30,22 +30,18 @@ const savedSchema = z
     z.string(),
     z.object({
       text: z.string().max(MAX_TEXT_BYTES),
-      history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT),
+      history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT)
     })
   )
   .refine((value) => Object.keys(value).length <= DRAFT_SESSION_LIMIT)
 type SavedDrafts = z.infer<typeof savedSchema>
-export interface QueuedPrompt {
-  id: string
-  draft: Draft
-  editText: string | null
-}
+export type QueuedPrompt = QueueItem
 
 export interface ComposerState {
   drafts: Record<string, Draft>
   promptHistory: Record<string, string[]>
   queuedPrompts: Record<string, QueuedPrompt[]>
-  pausedQueues: Record<string, boolean>
+  serverFeatures: string[]
   commands: Record<string, AvailableCommand[]>
   modelCatalog: ModelCatalog | null
   delivery: Delivery
@@ -53,12 +49,8 @@ export interface ComposerState {
   findFiles: FileProvider
   setDraft: (sessionId: string, draft: Draft) => void
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
-  removeQueued: (sessionId: string, id: string) => void
-  editQueued: (sessionId: string, id: string, text: string) => boolean
-  setQueuedEdit: (sessionId: string, id: string, text: string | null) => void
-  drainQueue: (sessionId: string) => void
-  pauseQueue: (sessionId: string) => void
-  resumeQueue: (sessionId: string) => void
+  receiveQueue: (sessionId: string, items: QueueItem[]) => void
+  mutateQueue: (sessionId: string, change: QueueChange) => Promise<void>
   setDelivery: (delivery: Delivery) => void
 }
 
@@ -94,7 +86,7 @@ export function createComposerSlice(
       for (const id of ids) {
         const entry: SavedDrafts[string] = {
           text: drafts[id]?.text ?? "",
-          history: [],
+          history: []
         }
         if (entry.text.length > MAX_TEXT_BYTES) continue
         let entrySize = byteLength(JSON.stringify(entry)) + byteLength(JSON.stringify(id)) + 2
@@ -114,7 +106,7 @@ export function createComposerSlice(
         set({
           draftStorageError: entries[sessionId]
             ? null
-            : "This draft is too large to save. Keep this tab open.",
+            : "This draft is too large to save. Keep this tab open."
         })
       } catch {
         set({ draftStorageError: "This browser could not save the draft. Keep this tab open." })
@@ -127,7 +119,7 @@ export function createComposerSlice(
       ),
       promptHistory: Object.fromEntries(Object.entries(saved).map(([id, entry]) => [id, entry.history])),
       queuedPrompts: {},
-      pausedQueues: {},
+      serverFeatures: [],
       commands: {},
       modelCatalog: null,
       delivery: "queue",
@@ -149,14 +141,8 @@ export function createComposerSlice(
         )
           return false
         if (session.turn !== null && delivery === "queue") {
-          const queue = state.queuedPrompts[sessionId] ?? []
-          if (queue.length >= QUEUE_LIMIT) return false
-          set({
-            queuedPrompts: {
-              ...state.queuedPrompts,
-              [sessionId]: [...queue, { id: crypto.randomUUID(), draft, editText: null }],
-            },
-          })
+          if (draft.text.trim().split(/\s/)[0] === "/compact") return false
+          if (!state.queuePrompt(sessionId, promptBlocks(draft))) return false
         } else {
           const sent =
             draft.attachments.length === 0 && state.activeSessionId === sessionId
@@ -167,71 +153,27 @@ export function createComposerSlice(
         set({
           promptHistory: {
             ...get().promptHistory,
-            [sessionId]: remember(get().promptHistory[sessionId] ?? [], draft.text),
-          },
+            [sessionId]: remember(get().promptHistory[sessionId] ?? [], draft.text)
+          }
         })
         get().setDraft(sessionId, EMPTY_DRAFT)
         return true
       },
-      removeQueued: (sessionId, id) => {
-        set({
-          queuedPrompts: {
-            ...get().queuedPrompts,
-            [sessionId]: (get().queuedPrompts[sessionId] ?? []).filter((item) => item.id !== id),
-          },
-        })
-        get().drainQueue(sessionId)
+      receiveQueue: (sessionId, items) =>
+        set({ queuedPrompts: { ...get().queuedPrompts, [sessionId]: items } }),
+      mutateQueue: async (sessionId, change) => {
+        const previous = get().queuedPrompts[sessionId] ?? []
+        const optimistic = changeQueue(previous, change)
+        get().receiveQueue(sessionId, optimistic)
+        try {
+          await get().changeServerQueue(sessionId, change)
+        } catch (error) {
+          if (get().queuedPrompts[sessionId] === optimistic) get().receiveQueue(sessionId, previous)
+          void get().refreshQueue(sessionId)
+          throw error
+        }
       },
-      setQueuedEdit: (sessionId, id, editText) => {
-        set({
-          queuedPrompts: {
-            ...get().queuedPrompts,
-            [sessionId]: (get().queuedPrompts[sessionId] ?? []).map((item) =>
-              item.id === id ? { ...item, editText } : item
-            ),
-          },
-        })
-        if (editText === null) get().drainQueue(sessionId)
-      },
-      editQueued: (sessionId, id, text) => {
-        const queue = get().queuedPrompts[sessionId] ?? []
-        const item = queue.find((item) => item.id === id)
-        if (!item || !hasPrompt({ ...item.draft, text }) || draftRefusal({ ...item.draft, text }))
-          return false
-        set({
-          queuedPrompts: {
-            ...get().queuedPrompts,
-            [sessionId]: queue.map((item) =>
-              item.id === id ? { ...item, draft: { ...item.draft, text }, editText: null } : item
-            ),
-          },
-        })
-        get().drainQueue(sessionId)
-        return true
-      },
-      drainQueue: (sessionId) => {
-        const state = get()
-        const session = state.sessions[sessionId]
-        const first = state.queuedPrompts[sessionId]?.[0]
-        if (
-          !first ||
-          first.editText !== null ||
-          !session ||
-          session.turn !== null ||
-          session.failure ||
-          state.connection === "signed-out" ||
-          state.pausedQueues[sessionId]
-        )
-          return
-        if (state.sendContent(sessionId, promptLabel(first.draft), promptBlocks(first.draft)))
-          state.removeQueued(sessionId, first.id)
-      },
-      pauseQueue: (sessionId) => set({ pausedQueues: { ...get().pausedQueues, [sessionId]: true } }),
-      resumeQueue: (sessionId) => {
-        set({ pausedQueues: { ...get().pausedQueues, [sessionId]: false } })
-        get().drainQueue(sessionId)
-      },
-      setDelivery: (delivery) => set({ delivery }),
+      setDelivery: (delivery) => set({ delivery })
     }
   }
 }

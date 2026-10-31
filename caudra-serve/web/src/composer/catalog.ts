@@ -10,10 +10,21 @@ export const modelCatalogSchema = z.object({
       contextWindow: z.number(),
       efforts: z.array(z.string()),
       fast: z.boolean(),
+      favorite: z.boolean().optional()
     })
-  ),
+  )
 })
 export type ModelCatalog = z.infer<typeof modelCatalogSchema>
+
+export function modelGroups(catalog: ModelCatalog, query: string) {
+  const models = catalog.models.filter((model) =>
+    `${model.name} ${model.provider}`.toLowerCase().includes(query.toLowerCase())
+  )
+  return [
+    { name: "Favorites", models: models.filter((model) => model.favorite) },
+    { name: "All models", models: models.filter((model) => !model.favorite) }
+  ].filter((group) => group.models.length > 0)
+}
 
 export function readCatalog(value: unknown): ModelCatalog | null {
   const parsed = modelCatalogSchema.safeParse(value)
