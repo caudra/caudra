@@ -30,6 +30,8 @@ The bundled model list (`models/bundled.json`, embedded through `caudra-provider
 
 The bundled Monty interpreter is copyright (c) Pydantic Services Inc., licensed under the MIT License. See `THIRD_PARTY_LICENSES/Monty.txt`.
 
+The built-in browser's DOM view records pages with `caudra-browser/assets/rrweb-record.js`, which holds `dist/record.umd.min.cjs` from the npm package `@rrweb/record` 2.2.0, published from [rrweb](https://github.com/rrweb-io/rrweb) at tag `@rrweb/record@2.2.0` (commit `e051ddbf36cc9abdecd33933511967ea055fe3a4`), copyright (c) 2018 Contributors (https://github.com/rrweb-io/rrweb/graphs/contributors), licensed under the MIT License. See `THIRD_PARTY_LICENSES/Rrweb.txt`. Caudra did not build, minify, or trim the file. The copy is byte-identical to the published file, whose SHA-256 is `2367677ce53cda568394c3a60260b1c0ce7c1e14dc0224ecf1d2e080e725448e`, and Caudra adds only a comment above it with the version, that SHA-256, and the license.
+
 The statechart model checker is [tla-checker](https://github.com/fabracht/tla-rs), built from Caudra's fork at [tensorninja/tla-rs](https://github.com/tensorninja/tla-rs), copyright (c) 2026 Fabrício Bracht, licensed under the MIT License or the Apache License, Version 2.0, at your option. Caudra uses it under the MIT License. See `THIRD_PARTY_LICENSES/TlaChecker.txt`.
 
 The file, shell, web, code, and Python tools are built on [Workcell](https://github.com/caudra/caudra/tree/main/workcell), copyright The Workcell MCP authors, licensed under the Apache License, Version 2.0. See `THIRD_PARTY_LICENSES/Workcell.txt`.

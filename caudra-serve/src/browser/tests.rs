@@ -1,23 +1,28 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use caudra_agent::tools::native::browser::BrowserReach;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
+use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::wire::{
     BrowserStatus, ClientMessage, ConsoleEntry, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
-    Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress,
-    InstallRequest, KeyEvent, MouseButton, MouseEvent, Owner, Picker, PickerOption,
-    STREAM_PROTOCOL_VERSION, ServerMessage, TabSummary, TicketRequest, TouchEvent, TouchPoint,
-    UploadFile, ViewerKind, encode_frame,
+    DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
+    DomTarget, DomTouchPoint, Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser,
+    FrameHeader, InstallProgress, InstallRequest, KeyEvent, KeyInput, MouseButton, MouseEvent,
+    Owner, Picker, PickerOption, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, TabSummary,
+    TicketRequest, TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_storage::StateDir;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
+use http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ORIGIN};
 use http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -28,9 +33,15 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
+use super::dom::{
+    CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, REPLAYER_SCRIPT, RESOURCE_CSP, frame_policy,
+};
 use super::reach::{NOT_SERVING, OverSocket};
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
-use super::{ALREADY_INSTALLING, Browsers, CONSENT_REQUIRED, DEVICE_ONLY, NOT_A_PROJECT};
+use super::{
+    ALREADY_INSTALLING, ANY_ORIGIN, Browsers, CONSENT_REQUIRED, DEVICE_ONLY, DEVTOOLS_CSP,
+    NOT_A_PROJECT,
+};
 use crate::SERVE_LIMITS;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::projects::PROJECTS_PATH;
@@ -51,6 +62,20 @@ const UPDATE_FIXTURES: &str = "UPDATE_BROWSER_FIXTURES";
 const MISSING_EXECUTABLE: &str = "is not an executable file";
 const OLD_PROTOCOL: u32 = 0;
 const SKIPPED: &str = "skipped: no Chrome or Chromium on this machine";
+const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
+const DOC: &str = "d1";
+const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
+const SVG: &str = "image/svg+xml";
+const HTML: &str = "text/html";
+const DOT: &str = "/dot.svg";
+const IMAGE_PAGE: &str = "<!doctype html><title>Fixture</title><img src=\"/dot.svg\">";
+const FULL_SNAPSHOT: u64 = 2;
+const NONCE_ATTRIBUTE: &str = "nonce=\"";
+const UNKNOWN_CAPABILITY: &str = "c0000000000000000000000000000000";
+const OUT_OF_RANGE: u32 = 999_999;
+const POLL: Duration = Duration::from_millis(50);
+const NOT_PROXIED: &str = "the copy loads its image through no capability URL";
+const CAPABILITY_OUTLIVED: &str = "a closed viewer's capability still serves";
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -146,13 +171,11 @@ impl Fixture {
         }
     }
 
-    fn viewer_ticket(&self) -> String {
+    fn viewer_ticket(&self, kind: ViewerKind) -> String {
         let reply = self.device(
             Method::POST,
             &self.path("ticket"),
-            Some(json!(TicketRequest {
-                kind: ViewerKind::Screencast
-            })),
+            Some(json!(TicketRequest { kind })),
         );
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         body(&reply)["ticket"].as_str().unwrap().to_owned()
@@ -171,9 +194,9 @@ impl Fixture {
         request
     }
 
-    fn viewer_request(&self, ticket: &str, origin: &str) -> Request<()> {
+    fn viewer_request(&self, ticket: &str, origin: &str, kind: ViewerKind) -> Request<()> {
         self.socket_request(
-            &self.path("viewer/screencast"),
+            &self.path(&format!("viewer/{}", json!(kind).as_str().unwrap())),
             origin,
             Some(format!(
                 "{VIEWER_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}"
@@ -361,7 +384,7 @@ fn an_agent_call_names_the_protocol_and_the_project() {
 #[test]
 fn a_viewer_socket_from_another_origin_is_refused() {
     let fixture = Fixture::without_browser();
-    let request = fixture.viewer_request(BOGUS_TICKET, FOREIGN_ORIGIN);
+    let request = fixture.viewer_request(BOGUS_TICKET, FOREIGN_ORIGIN, ViewerKind::Screencast);
 
     let status = fixture.server.block_on(refused(request));
 
@@ -435,10 +458,10 @@ fn the_agent_and_a_viewer_share_a_real_browser() {
         panic!("the agent could not open a page");
     };
     let tab = opened["tab"].as_str().unwrap().to_owned();
-    let ticket = fixture.viewer_ticket();
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
 
     fixture.server.block_on(async {
-        let (mut socket, _) = connect_async(fixture.viewer_request(&ticket, &fixture.server.origin()))
+        let (mut socket, _) = connect_async(fixture.viewer_request(&ticket, &fixture.server.origin(), ViewerKind::Screencast))
             .await
             .unwrap();
         let hello = until(&mut socket, |message| matches!(message, ServerMessage::Hello { .. })).await;
@@ -446,7 +469,7 @@ fn the_agent_and_a_viewer_share_a_real_browser() {
             matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && summary.title == PAGE_TITLE))
         })
         .await;
-        let reused = refused(fixture.viewer_request(&ticket, &fixture.server.origin())).await;
+        let reused = refused(fixture.viewer_request(&ticket, &fixture.server.origin(), ViewerKind::Screencast)).await;
 
         assert!(matches!(hello, ServerMessage::Hello { kind: ViewerKind::Screencast, protocol: STREAM_PROTOCOL_VERSION, .. }), "{hello:?}");
         let ServerMessage::Tabs { tabs, .. } = listed else { unreachable!() };
@@ -460,6 +483,186 @@ fn the_agent_and_a_viewer_share_a_real_browser() {
     )
     .unwrap();
     assert!(status.running && status.tabs.iter().any(|summary| summary.id == tab));
+}
+
+#[test]
+fn devtools_files_allow_any_origin_and_tickets_do_not() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let AgentReply::Ok(opened) = fixture.agent(&fixture.call(AgentRequest::Open {
+        url: PAGE.to_owned(),
+    })) else {
+        panic!("the agent could not open a page");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+
+    let devtools_ticket = fixture.device(
+        Method::POST,
+        &fixture.path("devtools-ticket"),
+        Some(json!(DevtoolsTicketRequest { tab })),
+    );
+    if devtools_ticket.status == StatusCode::CONFLICT && error_of(&devtools_ticket) == NO_FRONTEND {
+        eprintln!("skipped: {NO_FRONTEND}");
+        return;
+    }
+    let viewer_ticket = fixture.device(
+        Method::POST,
+        &fixture.path("ticket"),
+        Some(json!(TicketRequest {
+            kind: ViewerKind::Screencast
+        })),
+    );
+    let reply: DevtoolsTicketReply = serde_json::from_str(&devtools_ticket.body).unwrap();
+    let asset = fixture
+        .server
+        .send_without_origin(Method::GET, &reply.frontend, |request| {
+            request.header(ORIGIN, NULL_ORIGIN)
+        });
+
+    assert_eq!(asset.status, StatusCode::OK, "{}", asset.body);
+    assert_eq!(asset.headers[ACCESS_CONTROL_ALLOW_ORIGIN], ANY_ORIGIN);
+    assert_eq!(asset.headers[CONTENT_SECURITY_POLICY], DEVTOOLS_CSP);
+    for ticket in [devtools_ticket, viewer_ticket] {
+        assert_eq!(ticket.status, StatusCode::OK, "{}", ticket.body);
+        assert!(!ticket.headers.contains_key(ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
+}
+
+/// A site with [`IMAGE_PAGE`] and its image, [`DOT_SVG`]. A `data:` page may not load from
+/// loopback, so the page comes from the site too.
+fn serve_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut request = String::new();
+                BufReader::new(&stream)
+                    .read_line(&mut request)
+                    .unwrap_or_default();
+                let (content_type, body) = match request.contains(DOT) {
+                    true => (SVG, DOT_SVG),
+                    false => (HTML, IMAGE_PAGE),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    site
+}
+
+#[test]
+fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let AgentReply::Ok(opened) =
+        fixture.agent(&fixture.call(AgentRequest::Open { url: serve_site() }))
+    else {
+        panic!("the agent could not open a page");
+    };
+    let tab = opened["tab"].as_str().unwrap().to_owned();
+    let ticket = fixture.viewer_ticket(ViewerKind::Dom);
+    let origin = fixture.server.origin();
+    let (socket, capability, events) = fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request(&ticket, &origin, ViewerKind::Dom))
+            .await
+            .unwrap();
+        let attach = serde_json::to_string(&ClientMessage::Attach { id: Some(tab) }).unwrap();
+        socket.send(Message::Text(attach.into())).await.unwrap();
+        let ServerMessage::DomSession { capability } =
+            until(&mut socket, |message| matches!(message, ServerMessage::DomSession { .. })).await
+        else {
+            unreachable!()
+        };
+        let ServerMessage::DomBatch { events, .. } = until(&mut socket, |message| {
+            matches!(message, ServerMessage::DomBatch { events, .. } if events.iter().any(|event| event["type"] == FULL_SNAPSHOT))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        (socket, capability, events)
+    });
+    let served = fixture.path(&format!("dom/res/{capability}/"));
+    let copy = serde_json::to_string(&events).unwrap();
+    let at = copy.find(&served).expect(NOT_PROXIED) + served.len();
+    let number: String = copy[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let live = format!("{served}{number}");
+    let frame_ticket = |capability: &str| {
+        fixture.device(
+            Method::POST,
+            &fixture.path("dom/frame-ticket"),
+            Some(json!(DomFrameTicketRequest {
+                capability: capability.to_owned()
+            })),
+        )
+    };
+    let from_frame = |path: &str| {
+        fixture
+            .server
+            .send_without_origin(Method::GET, path, |request| {
+                request.header(ORIGIN, NULL_ORIGIN)
+            })
+    };
+
+    let minted = frame_ticket(&capability);
+    assert_eq!(minted.status, StatusCode::OK, "{}", minted.body);
+    let url = serde_json::from_str::<DomFrameTicketReply>(&minted.body)
+        .unwrap()
+        .url;
+    let frame = from_frame(&url);
+    let reused = from_frame(&url);
+    let resource = from_frame(&live);
+
+    let (_, rest) = frame.body.split_once(NONCE_ATTRIBUTE).unwrap();
+    let nonce = rest.split_once('"').unwrap().0;
+    let host = origin.trim_start_matches("http://").trim_end_matches('/');
+    assert_eq!(frame.status, StatusCode::OK, "{}", frame.body);
+    assert_eq!(
+        frame.headers[CONTENT_SECURITY_POLICY],
+        frame_policy(host, &fixture.id, &capability, nonce).as_str()
+    );
+    assert!(frame.body.contains(REPLAYER_SCRIPT), "{}", frame.body);
+    assert_eq!(reused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        (resource.status, resource.body.as_str()),
+        (StatusCode::OK, DOT_SVG)
+    );
+    for (name, value) in [
+        (CONTENT_TYPE, SVG),
+        (CONTENT_SECURITY_POLICY, RESOURCE_CSP),
+        (ACCESS_CONTROL_ALLOW_ORIGIN, ANY_ORIGIN),
+        (CROSS_ORIGIN_RESOURCE_POLICY, CROSS_ORIGIN),
+    ] {
+        assert_eq!(resource.headers[&name], value, "{name}");
+    }
+    for path in [
+        format!("{served}{OUT_OF_RANGE}"),
+        fixture.path(&format!("dom/res/{UNKNOWN_CAPABILITY}/{number}")),
+    ] {
+        assert_eq!(from_frame(&path).status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(
+        frame_ticket(UNKNOWN_CAPABILITY).status,
+        StatusCode::NOT_FOUND
+    );
+
+    drop(socket);
+    let deadline = Instant::now() + SOCKET_DEADLINE;
+    while from_frame(&live).status != StatusCode::NOT_FOUND {
+        assert!(Instant::now() < deadline, "{CAPABILITY_OUTLIVED}");
+        thread::sleep(POLL);
+    }
+    assert_eq!(frame_ticket(&capability).status, StatusCode::NOT_FOUND);
 }
 
 fn tab_summary() -> TabSummary {
@@ -574,7 +777,116 @@ fn server_messages() -> Vec<ServerMessage> {
         ServerMessage::Error {
             message: "no tab 8A1F".to_owned(),
         },
+        ServerMessage::Hello {
+            protocol: STREAM_PROTOCOL_VERSION,
+            frame_format: FRAME_FORMAT_VERSION,
+            kind: ViewerKind::Dom,
+            devtools: false,
+        },
+        ServerMessage::DomSession {
+            capability: CAPABILITY.to_owned(),
+        },
+        ServerMessage::DomBatch {
+            doc: DOC.to_owned(),
+            generation: 2,
+            events: vec![
+                json!({"type": 4, "data": {"href": "http://localhost:5173/", "width": 1280, "height": 800}, "timestamp": 1_730_000_000_000_u64}),
+                json!({"type": 2, "data": {"node": {"type": 0, "childNodes": [], "id": 1}, "initialOffset": {"left": 0, "top": 0}}, "timestamp": 1_730_000_000_001_u64}),
+            ],
+        },
+        ServerMessage::DomInputResult {
+            seq: 7,
+            error: None,
+        },
+        ServerMessage::DomInputResult {
+            seq: 8,
+            error: Some(DomInputError::Stale),
+        },
+        ServerMessage::DomFallback {
+            reason: DomFallbackReason::NoSnapshot,
+        },
     ]
+}
+
+fn dom_target(node: u32) -> DomTarget {
+    DomTarget {
+        doc: DOC.to_owned(),
+        generation: 2,
+        node,
+        fx: 0.25,
+        fy: 0.75,
+    }
+}
+
+fn dom_inputs() -> Vec<DomInputKind> {
+    vec![
+        DomInputKind::Mouse {
+            target: dom_target(7),
+            event: MouseEvent::Pressed,
+            button: MouseButton::Left,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 0,
+        },
+        DomInputKind::Wheel {
+            target: dom_target(7),
+            dx: 0.0,
+            dy: 120.0,
+            modifiers: 0,
+        },
+        DomInputKind::Scroll {
+            target: dom_target(1),
+            left: 0.0,
+            top: 320.0,
+        },
+        DomInputKind::Value {
+            target: dom_target(9),
+            value: "2026-10-31".to_owned(),
+        },
+        DomInputKind::Focus {
+            target: dom_target(9),
+        },
+        DomInputKind::Select {
+            target: dom_target(9),
+            start: 0,
+            end: 4,
+            direction: Some("forward".to_owned()),
+        },
+        DomInputKind::Key(key_input()),
+        DomInputKind::Text {
+            text: "日本".to_owned(),
+        },
+        DomInputKind::Ime {
+            text: "にほ".to_owned(),
+            sel_start: 2,
+            sel_end: 2,
+        },
+        DomInputKind::Drag {
+            target: dom_target(7),
+            to: dom_target(8),
+        },
+        DomInputKind::Touch {
+            event: TouchEvent::TouchStart,
+            points: vec![DomTouchPoint {
+                target: dom_target(7),
+                id: 0,
+            }],
+        },
+    ]
+}
+
+fn key_input() -> KeyInput {
+    KeyInput {
+        event: KeyEvent::KeyDown,
+        key: "a".to_owned(),
+        code: "KeyA".to_owned(),
+        key_code: 65,
+        text: "a".to_owned(),
+        modifiers: 2,
+        location: 0,
+        repeat: false,
+        commands: vec!["selectAll".to_owned()],
+    }
 }
 
 fn client_messages() -> Vec<ClientMessage> {
@@ -604,17 +916,7 @@ fn client_messages() -> Vec<ClientMessage> {
             dy: 120.0,
             modifiers: 0,
         },
-        ClientMessage::Key {
-            event: KeyEvent::KeyDown,
-            key: "a".to_owned(),
-            code: "KeyA".to_owned(),
-            key_code: 65,
-            text: "a".to_owned(),
-            modifiers: 2,
-            location: 0,
-            repeat: false,
-            commands: vec!["selectAll".to_owned()],
-        },
+        ClientMessage::Key(key_input()),
         ClientMessage::Touch {
             event: TouchEvent::TouchStart,
             points: vec![TouchPoint {
@@ -660,6 +962,19 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Release,
         ClientMessage::Ping { t: 12.5 },
     ]
+    .into_iter()
+    .chain(
+        (0..)
+            .zip(dom_inputs())
+            .map(|(seq, input)| ClientMessage::DomInput { seq, input }),
+    )
+    .chain([
+        ClientMessage::DomRegions {
+            nodes: vec![12, 14],
+        },
+        ClientMessage::DomSnapshot,
+    ])
+    .collect()
 }
 
 /// Every message and reply the Browser panel reads or sends, as the server writes them. The web
@@ -677,6 +992,14 @@ fn golden_wire_fixtures_match() {
         scroll_y: 320.0,
         still: false,
     };
+    let region = RegionHeader {
+        node: 12,
+        doc: DOC.to_owned(),
+        generation: 2,
+        width: 300,
+        height: 150,
+        part: [0.0, 0.0, 1.0, 0.5],
+    };
     let found = Found {
         path: PathBuf::from("/opt/chrome/chrome"),
         source: Source::Config,
@@ -689,6 +1012,27 @@ fn golden_wire_fixtures_match() {
         "client": client_messages(),
         "frameHeader": header,
         "frame": encode_frame(&header, &[0xFF, 0xD8, 0xFF, 0xD9]),
+        "regionHeader": region,
+        "region": encode_frame(&region, &[0xFF, 0xD8, 0xFF, 0xD9]),
+        "domInputErrors": [
+            DomInputError::Document,
+            DomInputError::Generation,
+            DomInputError::Stale,
+            DomInputError::Detached,
+            DomInputError::NotFormControl,
+            DomInputError::Blocked,
+            DomInputError::Failed,
+        ],
+        "domFallbackReasons": [
+            DomFallbackReason::TooLarge,
+            DomFallbackReason::NoSnapshot,
+            DomFallbackReason::NotHtml,
+            DomFallbackReason::RecorderFailed,
+        ],
+        "domFrameTicketRequest": DomFrameTicketRequest { capability: CAPABILITY.to_owned() },
+        "domFrameTicketReply": DomFrameTicketReply {
+            url: format!("/api/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
+        },
         "ticketRequest": TicketRequest { kind: ViewerKind::Screencast },
         "devtoolsTicketRequest": DevtoolsTicketRequest { tab: "8A1F".to_owned() },
         "devtoolsTicketReply": DevtoolsTicketReply {

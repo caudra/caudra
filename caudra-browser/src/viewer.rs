@@ -19,7 +19,7 @@ use crate::cdp::Event;
 use crate::supervisor::{Hold, Supervisor};
 use crate::tabs::{Browser, ViewerSession};
 use crate::wire::{
-    ClientMessage, FRAME_FORMAT_VERSION, FrameHeader, KeyEvent, MouseEvent, Owner,
+    ClientMessage, FRAME_FORMAT_VERSION, FrameHeader, KeyEvent, KeyInput, MouseEvent, Owner,
     STREAM_PROTOCOL_VERSION, ServerMessage, ViewerKind, encode_frame,
 };
 
@@ -51,8 +51,13 @@ const MAX_DPR: f64 = 4.0;
 const MAX_TOUCH_POINTS: u32 = 5;
 const MAX_INSERT_CHARS: usize = 100_000;
 const GRAB_SCRIPT: &str = include_str!("../assets/grab.js");
-const BLANK: &str = "about:blank";
-const MOUSE_EVENT: &str = "Input.dispatchMouseEvent";
+pub(crate) const BLANK: &str = "about:blank";
+pub(crate) const MOUSE_EVENT: &str = "Input.dispatchMouseEvent";
+pub(crate) const KEY_EVENT: &str = "Input.dispatchKeyEvent";
+pub(crate) const TOUCH_EVENT: &str = "Input.dispatchTouchEvent";
+pub(crate) const IME_EVENT: &str = "Input.imeSetComposition";
+pub(crate) const INSERT_TEXT: &str = "Input.insertText";
+const NOT_FOR_SCREENCAST: &str = "the screencast viewer takes no DOM view messages";
 
 /// What the viewer hands its socket: text JSON, or one binary frame.
 #[derive(Debug, PartialEq)]
@@ -90,17 +95,86 @@ struct Stats {
     rtt_min: Option<f64>,
 }
 
-struct Viewport {
-    width: u32,
-    height: u32,
-    dpr: f64,
-    mobile: bool,
+pub(crate) struct Viewport {
+    pub width: u32,
+    pub height: u32,
+    pub dpr: f64,
+    pub mobile: bool,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            dpr: MIN_DPR,
+            mobile: false,
+        }
+    }
+}
+
+impl Viewport {
+    pub(crate) fn clamped(width: u32, height: u32, dpr: f64, mobile: bool) -> Self {
+        Self {
+            width: width.clamp(MIN_SIDE, MAX_SIDE),
+            height: height.clamp(MIN_SIDE, MAX_SIDE),
+            dpr: dpr.clamp(MIN_DPR, MAX_DPR),
+            mobile,
+        }
+    }
+
+    /// Emulates this viewport on `session`'s tab, and tells the viewer. `false` when a JavaScript
+    /// dialog held the tab, which leaves the emulation to the viewer's next attach.
+    pub(crate) async fn apply(
+        &self,
+        session: &ViewerSession,
+        out: &mpsc::UnboundedSender<Outgoing>,
+    ) -> bool {
+        let Self {
+            width,
+            height,
+            dpr,
+            mobile,
+        } = *self;
+        let emulate = async {
+            let _ = session
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": width, "height": height, "deviceScaleFactor": dpr, "mobile": mobile }),
+                )
+                .await;
+            let _ = session
+                .call(
+                    "Emulation.setTouchEmulationEnabled",
+                    json!({ "enabled": mobile, "maxTouchPoints": MAX_TOUCH_POINTS }),
+                )
+                .await;
+        };
+        let emulated = session
+            .browser()
+            .unless_dialog(session.tab(), emulate)
+            .await
+            .is_some();
+        send(
+            out,
+            &ServerMessage::Viewport {
+                width,
+                height,
+                dpr,
+                mobile,
+            },
+        );
+        emulated
+    }
 }
 
 struct Viewer {
     supervisor: Arc<Supervisor>,
     browser: Arc<Browser>,
     session: Option<ViewerSession>,
+    /// A JavaScript dialog held the tab while the viewer prepared it, so the viewer attaches again
+    /// once the dialog closes.
+    held: bool,
     viewport: Viewport,
     level: usize,
     good_ticks: u32,
@@ -140,12 +214,8 @@ pub async fn run(
         supervisor,
         browser,
         session: None,
-        viewport: Viewport {
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-            dpr: MIN_DPR,
-            mobile: false,
-        },
+        held: false,
+        viewport: Viewport::default(),
         level: 0,
         good_ticks: 0,
         rtt_floor: f64::MAX,
@@ -191,29 +261,150 @@ pub async fn run(
     }
 }
 
-async fn next_event(session: &mut Option<ViewerSession>) -> Option<Event> {
+pub(crate) async fn next_event(session: &mut Option<ViewerSession>) -> Option<Event> {
     match session {
         Some(session) => session.events.recv().await,
         None => future::pending().await,
     }
 }
 
-async fn finished(still: &mut Option<JoinHandle<Captured>>) -> Result<Captured, JoinError> {
-    let Some(capture) = still else {
+/// The outcome of `job` once it ends, and never while there is none.
+pub(crate) async fn finished<T>(job: &mut Option<JoinHandle<T>>) -> Result<T, JoinError> {
+    let Some(running) = job else {
         return future::pending().await;
     };
-    let captured = capture.await;
-    *still = None;
-    captured
+    let outcome = running.await;
+    *job = None;
+    outcome
 }
 
-fn send(out: &mpsc::UnboundedSender<Outgoing>, message: &ServerMessage) {
+pub(crate) fn send(out: &mpsc::UnboundedSender<Outgoing>, message: &ServerMessage) {
     if let Ok(text) = serde_json::to_string(message) {
         let _ = out.send(Outgoing::Text(text));
     }
 }
 
-fn now_seconds() -> f64 {
+/// Whether input from a viewer showing `session`'s tab may reach it: an unclaimed tab becomes the
+/// user's, and a tab the agent drives refuses it.
+pub(crate) fn claim(
+    browser: &Browser,
+    session: Option<&ViewerSession>,
+    out: &mpsc::UnboundedSender<Outgoing>,
+) -> Option<String> {
+    let tab = session?.tab().to_owned();
+    match browser.claim_for_user(&tab) {
+        Ok(()) => Some(tab),
+        Err(_) => {
+            send(out, &ServerMessage::OwnerBlocked { tab });
+            None
+        }
+    }
+}
+
+/// Whether a viewer showing `shown` passes `event` on: news of another tab stays back.
+pub(crate) fn concerns(shown: Option<&str>, event: &ServerMessage) -> bool {
+    match event {
+        ServerMessage::Console { tab, .. }
+        | ServerMessage::Picker { tab, .. }
+        | ServerMessage::Selection { tab, .. }
+        | ServerMessage::OwnerBlocked { tab } => shown == Some(tab.as_str()),
+        _ => true,
+    }
+}
+
+/// Handles what every viewer kind does alike: a message about `session`'s tab rather than how
+/// the viewer shows it. Any other message comes back.
+pub(crate) async fn control(
+    browser: &Browser,
+    session: Option<&ViewerSession>,
+    out: &mpsc::UnboundedSender<Outgoing>,
+    message: ClientMessage,
+) -> Result<Option<ClientMessage>, BrowserError> {
+    let claimed = || claim(browser, session, out);
+    match message {
+        ClientMessage::Ping { t } => send(out, &ServerMessage::Pong { t }),
+        ClientMessage::CloseTab { id } => browser.close_tab(&id).await?,
+        ClientMessage::TakeControl => {
+            if let Some(session) = session {
+                browser.take_control(session.tab());
+            }
+        }
+        ClientMessage::Release => {
+            if let Some(session) = session {
+                browser.release(session.tab());
+            }
+        }
+        ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
+            if claimed().is_some()
+                && let Some(session) = session
+            {
+                session.notify(INSERT_TEXT, json!({ "text": clipped(&text) }));
+            }
+        }
+        ClientMessage::Navigate { url } => {
+            if let Some(tab) = claimed() {
+                browser.navigate(&tab, &url).await?;
+            }
+        }
+        ClientMessage::Back | ClientMessage::Forward => {
+            if let Some(tab) = claimed() {
+                let forward = matches!(message, ClientMessage::Forward);
+                browser.history_step(&tab, forward).await?;
+            }
+        }
+        ClientMessage::Reload | ClientMessage::Stop => {
+            if let Some(tab) = claimed() {
+                let method = match message {
+                    ClientMessage::Reload => "Page.reload",
+                    _ => "Page.stopLoading",
+                };
+                browser.page_call(&tab, method).await?;
+            }
+        }
+        ClientMessage::Dialog { accept, text } => {
+            if let Some(tab) = claimed() {
+                browser.answer_dialog(&tab, accept, &text).await?;
+            }
+        }
+        ClientMessage::Files { files } => {
+            if let Some(tab) = claimed() {
+                browser.choose_files(&tab, &files).await?;
+            }
+        }
+        ClientMessage::Pick { index } => {
+            if let Some(tab) = claimed() {
+                browser.pick(&tab, index).await?;
+            }
+        }
+        message => return Ok(Some(message)),
+    }
+    Ok(None)
+}
+
+/// `text` cut to the most a viewer may insert at once.
+pub(crate) fn clipped(text: &str) -> String {
+    text.chars().take(MAX_INSERT_CHARS).collect()
+}
+
+/// `Input.dispatchKeyEvent`'s parameters for `key`: a press with text types it.
+pub(crate) fn key_params(key: &KeyInput) -> Value {
+    let kind = match (key.event, key.text.is_empty()) {
+        (KeyEvent::KeyUp, _) => "keyUp",
+        (KeyEvent::KeyDown, true) => "rawKeyDown",
+        (KeyEvent::KeyDown, false) => "keyDown",
+    };
+    let mut params = json!({ "type": kind, "key": key.key, "code": key.code, "windowsVirtualKeyCode": key.key_code, "modifiers": key.modifiers, "location": key.location, "autoRepeat": key.repeat });
+    if kind == "keyDown" {
+        params["text"] = json!(key.text);
+        params["unmodifiedText"] = json!(key.text);
+    }
+    if !key.commands.is_empty() {
+        params["commands"] = json!(key.commands);
+    }
+    params
+}
+
+pub(crate) fn now_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -436,39 +627,38 @@ impl Viewer {
                 }
                 return;
             }
-            ServerMessage::Tabs { tabs, active } => {
-                if let Some(shown) = self.tab()
-                    && !tabs.iter().any(|tab| tab.id == shown)
-                {
-                    self.session = None;
-                    self.send(&ServerMessage::NeedSwitch { id: active.clone() });
+            ServerMessage::Tabs { active, .. } => {
+                if let Some(shown) = self.tab().map(str::to_owned) {
+                    if !self.browser.has_tab(&shown) {
+                        self.session = None;
+                        self.send(&ServerMessage::NeedSwitch { id: active.clone() });
+                    } else if self.held && !self.browser.dialog_open(&shown) {
+                        self.attach(Some(shown)).await;
+                    }
                 }
-            }
-            ServerMessage::Console { tab, .. }
-            | ServerMessage::Picker { tab, .. }
-            | ServerMessage::Selection { tab, .. }
-            | ServerMessage::OwnerBlocked { tab }
-                if self.tab() != Some(tab.as_str()) =>
-            {
-                return;
             }
             _ => {}
         }
-        self.send(event);
+        if concerns(self.tab(), event) {
+            self.send(event);
+        }
     }
 
     async fn attach(&mut self, requested: Option<String>) {
         self.session = None;
+        self.held = false;
         let Some(tab) = requested.or_else(|| self.browser.active()) else {
             return;
         };
         match self.browser.attach(&tab).await {
             Ok(session) => {
-                let _ = session.call("Page.enable", json!({})).await;
+                let applied = self.viewport.apply(&session, &self.out).await;
+                let enabled = self
+                    .browser
+                    .unless_dialog(&tab, session.call("Page.enable", json!({})))
+                    .await;
+                self.held = !applied || enabled.is_none();
                 self.session = Some(session);
-                self.in_flight.clear();
-                self.pending = None;
-                self.apply_viewport().await;
                 self.start_screencast().await;
             }
             Err(error) => self.send(&ServerMessage::Error {
@@ -477,67 +667,35 @@ impl Viewer {
         }
     }
 
-    async fn apply_viewport(&self) {
-        let Some(session) = &self.session else {
-            return;
-        };
-        let Viewport {
-            width,
-            height,
-            dpr,
-            mobile,
-        } = self.viewport;
-        let _ = session
-            .call(
-                "Emulation.setDeviceMetricsOverride",
-                json!({ "width": width, "height": height, "deviceScaleFactor": dpr, "mobile": mobile }),
-            )
-            .await;
-        let _ = session
-            .call(
-                "Emulation.setTouchEmulationEnabled",
-                json!({ "enabled": mobile, "maxTouchPoints": MAX_TOUCH_POINTS }),
-            )
-            .await;
-        self.send(&ServerMessage::Viewport {
-            width,
-            height,
-            dpr,
-            mobile,
-        });
-    }
-
     async fn start_screencast(&mut self) {
-        let Some(session) = &self.session else {
+        let Some(session) = self.session.as_ref().filter(|_| !self.held) else {
             return;
         };
         let (quality, scale) = LADDER[self.level];
         let side =
             |css: u32| (f64::from(css) * self.viewport.dpr.min(MAX_STREAM_DPR) * scale).round();
-        let _ = session.call("Page.stopScreencast", json!({})).await;
-        let _ = session
-            .call(
-                "Page.startScreencast",
-                json!({ "format": "jpeg", "quality": quality, "maxWidth": side(self.viewport.width), "maxHeight": side(self.viewport.height) }),
-            )
-            .await;
+        let restart = async {
+            let _ = session.call("Page.stopScreencast", json!({})).await;
+            let _ = session
+                .call(
+                    "Page.startScreencast",
+                    json!({ "format": "jpeg", "quality": quality, "maxWidth": side(self.viewport.width), "maxHeight": side(self.viewport.height) }),
+                )
+                .await;
+        };
+        self.held = self
+            .browser
+            .unless_dialog(session.tab(), restart)
+            .await
+            .is_none();
         self.in_flight.clear();
         self.pending = None;
         self.still_sent = false;
         self.last_frame_at = Instant::now();
     }
 
-    /// Whether this viewer's input may reach its tab: an unclaimed tab becomes the user's, and a
-    /// tab the agent drives drops it.
     fn may_input(&self) -> Option<String> {
-        let tab = self.tab()?.to_owned();
-        match self.browser.claim_for_user(&tab) {
-            Ok(()) => Some(tab),
-            Err(_) => {
-                self.send(&ServerMessage::OwnerBlocked { tab });
-                None
-            }
-        }
+        claim(&self.browser, self.session.as_ref(), &self.out)
     }
 
     fn input(&self, method: &str, params: Value) {
@@ -568,9 +726,13 @@ impl Viewer {
     }
 
     async fn dispatch(&mut self, message: ClientMessage) -> Result<(), BrowserError> {
+        let Some(message) =
+            control(&self.browser, self.session.as_ref(), &self.out, message).await?
+        else {
+            return Ok(());
+        };
         match message {
             ClientMessage::Ack { seq } => self.on_ack(seq),
-            ClientMessage::Ping { t } => self.send(&ServerMessage::Pong { t }),
             ClientMessage::Attach { id } => self.attach(id).await,
             ClientMessage::SwitchTab { id } => self.attach(Some(id)).await,
             ClientMessage::Resize {
@@ -579,13 +741,10 @@ impl Viewer {
                 dpr,
                 mobile,
             } => {
-                self.viewport = Viewport {
-                    width: width.clamp(MIN_SIDE, MAX_SIDE),
-                    height: height.clamp(MIN_SIDE, MAX_SIDE),
-                    dpr: dpr.clamp(MIN_DPR, MAX_DPR),
-                    mobile,
-                };
-                self.apply_viewport().await;
+                self.viewport = Viewport::clamped(width, height, dpr, mobile);
+                if let Some(session) = self.session.as_ref().filter(|_| !self.held) {
+                    self.held = !self.viewport.apply(session, &self.out).await;
+                }
                 self.start_screencast().await;
             }
             ClientMessage::NewTab { url } => {
@@ -594,17 +753,6 @@ impl Viewer {
                     .open(url.as_deref().unwrap_or(BLANK), Owner::User)
                     .await?;
                 self.attach(Some(id)).await;
-            }
-            ClientMessage::CloseTab { id } => self.browser.close_tab(&id).await?,
-            ClientMessage::TakeControl => {
-                if let Some(tab) = self.tab() {
-                    self.browser.take_control(tab);
-                }
-            }
-            ClientMessage::Release => {
-                if let Some(tab) = self.tab() {
-                    self.browser.release(tab);
-                }
             }
             ClientMessage::Mouse {
                 event,
@@ -631,34 +779,9 @@ impl Viewer {
                 MOUSE_EVENT,
                 json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy, "modifiers": modifiers }),
             ),
-            ClientMessage::Key {
-                event,
-                key,
-                code,
-                key_code,
-                text,
-                modifiers,
-                location,
-                repeat,
-                commands,
-            } => {
-                let kind = match (event, text.is_empty()) {
-                    (KeyEvent::KeyUp, _) => "keyUp",
-                    (KeyEvent::KeyDown, true) => "rawKeyDown",
-                    (KeyEvent::KeyDown, false) => "keyDown",
-                };
-                let mut params = json!({ "type": kind, "key": key, "code": code, "windowsVirtualKeyCode": key_code, "modifiers": modifiers, "location": location, "autoRepeat": repeat });
-                if kind == "keyDown" {
-                    params["text"] = json!(text);
-                    params["unmodifiedText"] = json!(text);
-                }
-                if !commands.is_empty() {
-                    params["commands"] = json!(commands);
-                }
-                self.input("Input.dispatchKeyEvent", params);
-            }
+            ClientMessage::Key(key) => self.input(KEY_EVENT, key_params(&key)),
             ClientMessage::Touch { event, points } => self.input(
-                "Input.dispatchTouchEvent",
+                TOUCH_EVENT,
                 json!({ "type": event, "touchPoints": points, "modifiers": 0 }),
             ),
             ClientMessage::Ime {
@@ -666,48 +789,9 @@ impl Viewer {
                 sel_start,
                 sel_end,
             } => self.input(
-                "Input.imeSetComposition",
+                IME_EVENT,
                 json!({ "text": text, "selectionStart": sel_start, "selectionEnd": sel_end }),
             ),
-            ClientMessage::InsertText { text } | ClientMessage::Paste { text } => {
-                let text: String = text.chars().take(MAX_INSERT_CHARS).collect();
-                self.input("Input.insertText", json!({ "text": text }));
-            }
-            ClientMessage::Navigate { url } => {
-                if let Some(tab) = self.may_input() {
-                    self.browser.navigate(&tab, &url).await?;
-                }
-            }
-            ClientMessage::Back | ClientMessage::Forward => {
-                if let Some(tab) = self.may_input() {
-                    let forward = matches!(message, ClientMessage::Forward);
-                    self.browser.history_step(&tab, forward).await?;
-                }
-            }
-            ClientMessage::Reload | ClientMessage::Stop => {
-                if let Some(tab) = self.may_input() {
-                    let method = match message {
-                        ClientMessage::Reload => "Page.reload",
-                        _ => "Page.stopLoading",
-                    };
-                    self.browser.page_call(&tab, method).await?;
-                }
-            }
-            ClientMessage::Dialog { accept, text } => {
-                if let Some(tab) = self.may_input() {
-                    self.browser.answer_dialog(&tab, accept, &text).await?;
-                }
-            }
-            ClientMessage::Files { files } => {
-                if let Some(tab) = self.may_input() {
-                    self.browser.choose_files(&tab, &files).await?;
-                }
-            }
-            ClientMessage::Pick { index } => {
-                if let Some(tab) = self.may_input() {
-                    self.browser.pick(&tab, index).await?;
-                }
-            }
             ClientMessage::Grab { on } => {
                 if self.may_input().is_some()
                     && let Some(session) = &self.session
@@ -733,6 +817,9 @@ impl Viewer {
                         .await?;
                 }
             }
+            _ => self.send(&ServerMessage::Error {
+                message: NOT_FOR_SCREENCAST.to_owned(),
+            }),
         }
         Ok(())
     }

@@ -12,6 +12,7 @@ use tokio::sync::broadcast;
 
 use crate::BrowserError;
 use crate::discover::Found;
+use crate::dom::Capabilities;
 use crate::launch::launch;
 use crate::tabs::{Browser, Files};
 use crate::wire::{Owner, ServerMessage};
@@ -44,6 +45,7 @@ pub struct Supervisor {
     holds: AtomicUsize,
     last_used: Mutex<Instant>,
     crashes: Mutex<VecDeque<Instant>>,
+    capabilities: Capabilities,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -70,7 +72,13 @@ impl Supervisor {
             holds: AtomicUsize::default(),
             last_used: Mutex::new(Instant::now()),
             crashes: Mutex::default(),
+            capabilities: Capabilities::default(),
         })
+    }
+
+    /// The DOM viewers' live resource capabilities, across restarts.
+    pub fn capabilities(&self) -> &Capabilities {
+        &self.capabilities
     }
 
     pub fn executable(&self) -> &Found {

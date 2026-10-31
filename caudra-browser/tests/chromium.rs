@@ -17,14 +17,18 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_REF};
 use caudra_browser::discover::{Places, discover};
+use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing};
 use caudra_browser::wire::{
-    ClientMessage, MouseButton, MouseEvent, Owner, ServerMessage, ViewerKind, decode_frame,
+    ClientMessage, DomInputError, DomInputKind, DomTarget, DomTouchPoint, FrameHeader, MouseButton,
+    MouseEvent, Owner, RegionHeader, ServerMessage, TabSummary, TouchEvent, ViewerKind,
+    decode_frame,
 };
-use caudra_browser::{BrowserError, CdpError, Launch, Supervisor};
+use caudra_browser::{Browser, BrowserError, CdpError, Launch, Supervisor};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use test_case::test_case;
 use tokio::sync::mpsc;
 use tokio::time;
 
@@ -44,6 +48,7 @@ const LAB_PAGE: &str = r#"<!doctype html><title>Lab</title>
 <input aria-label="Name" style="position:fixed;bottom:0">
 <script>console.log('lab ready')</script>"#;
 const SECOND_PAGE: &str = "<!doctype html><title>Second</title><p>second page</p>";
+const SECOND_TEXT: &str = "second page";
 const HIDDEN: &str = "hidden";
 const VISIBLE: &str = "visible";
 const VISIBILITY: &str = "document.visibilityState";
@@ -59,6 +64,50 @@ const ICON_REQUESTED: &str = "typeof releaseIcon == 'function'";
 const RENAME: &str = "document.title = 'After'";
 const RENAMED: &str = "After";
 const RELEASE_ICON: &str = "releaseIcon()";
+const HTML: &str = "text/html";
+const CSS: &str = "text/css";
+const SVG: &str = "image/svg+xml";
+const DOM: &str = "/dom";
+const DOM_STYLES_PATH: &str = "/dom.css";
+const DOT: &str = "/dot.svg";
+/// A page with handlers and a script the copy must never carry, a stylesheet and an image the
+/// copy loads through the proxy, a canvas it paints from captures, and a touch target.
+const DOM_PAGE: &str = r#"<!doctype html><meta name="viewport" content="width=device-width"><title>Dom</title>
+<link rel="stylesheet" href="/dom.css">
+<button id="go" onclick="document.title = 'clicked'; this.insertAdjacentHTML('afterend', '<p id=done>done</p>')">Go</button>
+<input id="name" oninput="document.title = 'typed:' + this.value">
+<div id="pad"></div>
+<canvas id="paint" width="200" height="100"></canvas>
+<img id="dot" src="/dot.svg" width="20" height="20">
+<script>
+pad.addEventListener('touchend', () => { document.title = 'touched' });
+const paint = document.getElementById('paint').getContext('2d');
+paint.fillStyle = '#e33';
+paint.fillRect(0, 0, 200, 100);
+</script>"#;
+const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
+const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
+const RESOURCES: &str = "/api/browser/p1/dom/res";
+const FULL_SNAPSHOT: u64 = 2;
+const PAGE_ONLY: [&str; 4] = ["onclick", "oninput", "addEventListener", "fillRect"];
+const DONE: &str = "done";
+const TOUCHED: &str = "touched";
+const UNKNOWN_DOC: &str = "not-a-document";
+const UNKNOWN_NODE: u32 = 999_999;
+const UNKNOWN_RESOURCE: u32 = 999_999;
+const REGION_SIDE: (u32, u32) = (200, 100);
+const JPEG_MAGIC: &[u8] = &[0xFF, 0xD8];
+const ALERT: &str = "/alert";
+/// Opens an alert while it loads: the image is HTML, which fails to decode.
+const ALERT_PAGE: &str = r#"<!doctype html><title>Alert</title><img src="/not-an-image" onerror="alert('loading')"><input id="name">"#;
+const ALERT_TEXT: &str = "loading";
+/// How soon a viewer opening a page that alerts while loading shows the tab and its dialog: well
+/// before a call the dialog holds would time out.
+const DIALOG_WITHIN: Duration = Duration::from_secs(10);
+const VIEWER_ENDED: &str = "the DOM viewer ended";
+const NO_MESSAGE: &str = "the DOM viewer sent no such message in time";
+const DOM_VIEWER_STUCK: &str = "the DOM viewer stopped answering";
+const INPUT_QUEUE: usize = 16;
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -107,19 +156,28 @@ fn serve_site() -> String {
                 BufReader::new(&stream)
                     .read_line(&mut request)
                     .unwrap_or_default();
-                let body = match request.contains(SECOND) {
-                    true => SECOND_PAGE,
-                    false => LAB_PAGE,
-                };
+                let (content_type, body) = page(&request);
                 let _ = write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
             });
         }
     });
     site
+}
+
+/// The type and body the site answers a request line with.
+fn page(request: &str) -> (&'static str, &'static str) {
+    match request.split_whitespace().nth(1).unwrap_or_default() {
+        SECOND => (HTML, SECOND_PAGE),
+        DOM => (HTML, DOM_PAGE),
+        DOM_STYLES_PATH => (CSS, DOM_STYLES),
+        DOT => (SVG, DOT_SVG),
+        ALERT => (HTML, ALERT_PAGE),
+        _ => (HTML, LAB_PAGE),
+    }
 }
 
 async fn run(lab: &Lab, request: AgentRequest) -> Result<Value, BrowserError> {
@@ -303,7 +361,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
     let tab = open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
     browser.release(&tab);
-    let (to_viewer, incoming) = mpsc::channel(16);
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
     tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
     to_viewer
@@ -325,7 +383,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
                     }
                 }
                 Outgoing::Frame(bytes) => {
-                    let (header, jpeg) = decode_frame(&bytes).unwrap();
+                    let (header, jpeg) = decode_frame::<FrameHeader>(&bytes).unwrap();
                     assert!(jpeg.starts_with(&[0xFF, 0xD8]));
                     to_viewer
                         .send(ClientMessage::Ack { seq: header.seq })
@@ -462,7 +520,7 @@ async fn a_capture_a_navigation_overtakes_holds_up_neither_viewer_nor_agent() {
     let Some(lab) = lab() else { return };
     let tab = open(&lab, LAB).await;
     let browser = lab.supervisor.current().unwrap();
-    let (to_viewer, incoming) = mpsc::channel(16);
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
     let (out, mut outgoing) = mpsc::unbounded_channel();
     tokio::spawn(viewer::run(Arc::clone(&lab.supervisor), incoming, out));
     to_viewer
@@ -551,4 +609,539 @@ fn kill_browser(profile: &Path) {
             .unwrap()
             .success()
     );
+}
+
+/// A full snapshot one DOM viewer received.
+struct Snapshot {
+    doc: String,
+    generation: u32,
+    node: Value,
+}
+
+impl Snapshot {
+    /// The node of the element whose `id` attribute is `element`.
+    fn node_of(&self, element: &str) -> u32 {
+        find_node(&self.node, &|node: &Value| {
+            node["attributes"]["id"] == element
+        })
+        .unwrap_or_else(|| panic!("no #{element} in the copy"))
+    }
+
+    fn target(&self, element: &str) -> DomTarget {
+        DomTarget {
+            doc: self.doc.clone(),
+            generation: self.generation,
+            node: self.node_of(element),
+            fx: 0.5,
+            fy: 0.5,
+        }
+    }
+
+    /// The attribute `name` of element `element`.
+    fn attribute(&self, element: &str, name: &str) -> String {
+        let id = self.node_of(element);
+        let node = find(&self.node, &|node: &Value| node["id"] == id).unwrap();
+        node["attributes"][name]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+fn find<'a>(node: &'a Value, test: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    if test(node) {
+        return Some(node);
+    }
+    node["childNodes"]
+        .as_array()?
+        .iter()
+        .find_map(|child| find(child, test))
+}
+
+fn find_node(node: &Value, test: &impl Fn(&Value) -> bool) -> Option<u32> {
+    find(node, test)
+        .and_then(|found| found["id"].as_u64())
+        .and_then(|id| u32::try_from(id).ok())
+}
+
+/// One DOM viewer driven the way its socket would, with every message kept until a test asks.
+struct DomViewer {
+    input: mpsc::Sender<ClientMessage>,
+    output: mpsc::UnboundedReceiver<Outgoing>,
+    backlog: Vec<ServerMessage>,
+    seq: u64,
+}
+
+impl DomViewer {
+    fn start(lab: &Lab) -> Self {
+        let (input, incoming) = mpsc::channel(INPUT_QUEUE);
+        let (out, output) = mpsc::unbounded_channel();
+        tokio::spawn(dom::run(
+            Arc::clone(&lab.supervisor),
+            incoming,
+            out,
+            RESOURCES.to_owned(),
+        ));
+        Self {
+            input,
+            output,
+            backlog: Vec::new(),
+            seq: 0,
+        }
+    }
+
+    async fn open(lab: &Lab, tab: &str) -> Self {
+        let viewer = Self::start(lab);
+        viewer
+            .send(ClientMessage::Attach {
+                id: Some(tab.to_owned()),
+            })
+            .await;
+        viewer
+    }
+
+    async fn send(&self, message: ClientMessage) {
+        self.input.send(message).await.unwrap();
+    }
+
+    /// The first message, kept or new, that `pick` takes.
+    async fn until<T>(&mut self, pick: impl Fn(&ServerMessage) -> Option<T>) -> T {
+        if let Some(at) = self
+            .backlog
+            .iter()
+            .position(|message| pick(message).is_some())
+        {
+            return pick(&self.backlog.remove(at)).unwrap();
+        }
+        let found = time::timeout(DEADLINE, async {
+            loop {
+                let Outgoing::Text(text) = self.output.recv().await.expect(VIEWER_ENDED) else {
+                    continue;
+                };
+                let message: ServerMessage = serde_json::from_str(&text).unwrap();
+                match pick(&message) {
+                    Some(found) => return found,
+                    None => self.backlog.push(message),
+                }
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("{NO_MESSAGE}, only {:?}", self.backlog))
+    }
+
+    async fn capability(&mut self) -> String {
+        self.until(|message| match message {
+            ServerMessage::DomSession { capability } => Some(capability.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    async fn snapshot(&mut self) -> Snapshot {
+        self.until(|message| match message {
+            ServerMessage::DomBatch {
+                doc,
+                generation,
+                events,
+            } => events
+                .iter()
+                .find(|event| event["type"] == FULL_SNAPSHOT)
+                .map(|event| Snapshot {
+                    doc: doc.clone(),
+                    generation: *generation,
+                    node: event["data"]["node"].clone(),
+                }),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Waits for a batch whose events hold `text`.
+    async fn batch_with(&mut self, text: &str) {
+        self.until(|message| match message {
+            ServerMessage::DomBatch { events, .. } => serde_json::to_string(events)
+                .unwrap()
+                .contains(text)
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    async fn input(&mut self, input: DomInputKind) -> Option<DomInputError> {
+        self.seq += 1;
+        let seq = self.seq;
+        self.send(ClientMessage::DomInput { seq, input }).await;
+        self.until(|message| match message {
+            ServerMessage::DomInputResult {
+                seq: answered,
+                error,
+            } if *answered == seq => Some(*error),
+            _ => None,
+        })
+        .await
+    }
+
+    /// The next region frame of document `doc`.
+    async fn region(&mut self, doc: &str) -> (RegionHeader, Vec<u8>) {
+        time::timeout(DEADLINE, async {
+            loop {
+                match self.output.recv().await.expect(VIEWER_ENDED) {
+                    Outgoing::Frame(bytes) => {
+                        let (header, jpeg) = decode_frame::<RegionHeader>(&bytes).unwrap();
+                        if header.doc == doc {
+                            return (header, jpeg.to_vec());
+                        }
+                    }
+                    Outgoing::Text(text) => self.backlog.push(serde_json::from_str(&text).unwrap()),
+                }
+            }
+        })
+        .await
+        .expect(NO_MESSAGE)
+    }
+
+    /// The docs of every batch received and not yet taken.
+    fn docs(&self) -> Vec<String> {
+        self.backlog
+            .iter()
+            .filter_map(|message| match message {
+                ServerMessage::DomBatch { doc, .. } => Some(doc.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+async fn title_is(browser: &Browser, tab: &str, title: &str) {
+    eventually(|| async {
+        browser
+            .summaries()
+            .iter()
+            .any(|summary| summary.id == tab && summary.title == title)
+            .then_some(())
+    })
+    .await;
+}
+
+fn mouse(target: &DomTarget, event: MouseEvent, buttons: u32) -> DomInputKind {
+    DomInputKind::Mouse {
+        target: target.clone(),
+        event,
+        button: MouseButton::Left,
+        buttons,
+        click_count: 1,
+        modifiers: 0,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dom_viewer_copies_a_page_without_its_scripts_and_aims_input_at_nodes() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, DOM).await;
+    let browser = lab.supervisor.current().unwrap();
+    browser.release(&tab);
+    let mut viewer = DomViewer::open(&lab, &tab).await;
+
+    let capability = viewer.capability().await;
+    let copy = viewer.snapshot().await;
+    let text = copy.node.to_string();
+    let served = format!("{RESOURCES}/{capability}/");
+    for page_only in PAGE_ONLY.into_iter().chain([lab.site.as_str()]) {
+        assert!(
+            !text.contains(page_only),
+            "{page_only} reached the copy: {text}"
+        );
+    }
+    assert!(text.contains(&served), "{text}");
+    let image = copy.attribute("dot", "src");
+    let number: u32 = image.strip_prefix(&served).unwrap().parse().unwrap();
+    let proxy = lab.supervisor.capabilities().get(&capability).unwrap();
+    let resource = proxy.fetch(number).await.unwrap();
+    assert_eq!(
+        (resource.content_type.as_str(), resource.body.as_slice()),
+        (SVG, DOT_SVG.as_bytes())
+    );
+    assert_eq!(
+        proxy.fetch(UNKNOWN_RESOURCE).await.err(),
+        Some(ResourceError::Unknown)
+    );
+
+    let go = copy.target("go");
+    assert_eq!(viewer.input(mouse(&go, MouseEvent::Pressed, 1)).await, None);
+    assert_eq!(
+        viewer.input(mouse(&go, MouseEvent::Released, 0)).await,
+        None
+    );
+    title_is(&browser, &tab, CLICKED).await;
+    viewer.batch_with(DONE).await;
+    assert_eq!(browser.owner(&tab), Some(Owner::User));
+
+    let typed = DomInputKind::Value {
+        target: copy.target("name"),
+        value: TYPED.to_owned(),
+    };
+    assert_eq!(viewer.input(typed).await, None);
+    title_is(&browser, &tab, &format!("typed:{TYPED}")).await;
+
+    viewer
+        .send(ClientMessage::Resize {
+            width: 800,
+            height: 600,
+            dpr: 1.0,
+            mobile: true,
+        })
+        .await;
+    let pad = copy.target("pad");
+    let touch = |event, points| DomInputKind::Touch { event, points };
+    let pressed = touch(
+        TouchEvent::TouchStart,
+        vec![DomTouchPoint { target: pad, id: 0 }],
+    );
+    assert_eq!(viewer.input(pressed).await, None);
+    assert_eq!(
+        viewer.input(touch(TouchEvent::TouchEnd, Vec::new())).await,
+        None
+    );
+    title_is(&browser, &tab, TOUCHED).await;
+
+    let focus = |target: DomTarget| DomInputKind::Focus { target };
+    let elsewhere = |change: fn(&mut DomTarget)| {
+        let mut target = copy.target("name");
+        change(&mut target);
+        focus(target)
+    };
+    for (input, error) in [
+        (
+            elsewhere(|target| target.doc = UNKNOWN_DOC.to_owned()),
+            DomInputError::Document,
+        ),
+        (
+            elsewhere(|target| target.generation += 1),
+            DomInputError::Generation,
+        ),
+        (
+            elsewhere(|target| target.node = UNKNOWN_NODE),
+            DomInputError::Stale,
+        ),
+    ] {
+        assert_eq!(viewer.input(input).await, Some(error));
+    }
+
+    viewer
+        .send(ClientMessage::Navigate {
+            url: format!("{}{SECOND}", lab.site),
+        })
+        .await;
+    let navigated = viewer.snapshot().await;
+    assert_ne!(navigated.doc, copy.doc);
+    assert!(navigated.node.to_string().contains(SECOND_TEXT));
+
+    drop(viewer);
+    eventually(|| async {
+        lab.supervisor
+            .capabilities()
+            .get(&capability)
+            .is_none()
+            .then_some(())
+    })
+    .await;
+}
+
+fn active_tab(message: &ServerMessage) -> Option<&TabSummary> {
+    let ServerMessage::Tabs { tabs, active } = message else {
+        return None;
+    };
+    tabs.iter().find(|tab| Some(&tab.id) == active.as_ref())
+}
+
+/// A page that alerts while it loads blocks its main thread until the dialog closes, and the
+/// viewer must neither wait for it nor hide the dialog from the user.
+#[test_case(ViewerKind::Screencast ; "screencast")]
+#[test_case(ViewerKind::Dom ; "dom")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_shows_a_dialog_a_loading_page_opens(kind: ViewerKind) {
+    let Some(lab) = lab() else { return };
+    let (to_viewer, incoming) = mpsc::channel(INPUT_QUEUE);
+    let (out, mut outgoing) = mpsc::unbounded_channel();
+    let supervisor = Arc::clone(&lab.supervisor);
+    match kind {
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, out)),
+        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, out, RESOURCES.to_owned())),
+    };
+    let mut next = async || match outgoing.recv().await.expect(VIEWER_ENDED) {
+        Outgoing::Text(text) => Some(serde_json::from_str::<ServerMessage>(&text).unwrap()),
+        Outgoing::Frame(_) => None,
+    };
+    while !matches!(next().await, Some(ServerMessage::Hello { .. })) {}
+    to_viewer
+        .send(ClientMessage::NewTab {
+            url: Some(format!("{}{ALERT}", lab.site)),
+        })
+        .await
+        .unwrap();
+
+    let copy = |copied: &mut bool, message: &Option<ServerMessage>| {
+        if let Some(ServerMessage::DomBatch { events, .. }) = message {
+            *copied |= events.iter().any(|event| event["type"] == FULL_SNAPSHOT);
+        }
+    };
+    let (mut viewport, mut dialog, mut copied) = (false, None, kind == ViewerKind::Screencast);
+    let shown = time::timeout(DIALOG_WITHIN, async {
+        while !viewport || dialog.is_none() {
+            let message = next().await;
+            copy(&mut copied, &message);
+            match message {
+                Some(ServerMessage::Viewport { .. }) => viewport = true,
+                Some(message) => {
+                    dialog = dialog
+                        .take()
+                        .or_else(|| active_tab(&message).and_then(|tab| tab.dialog.clone()));
+                }
+                None => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        shown.is_ok(),
+        "viewport shown: {viewport}, dialog: {dialog:?}"
+    );
+    assert_eq!(dialog.unwrap().message, ALERT_TEXT);
+
+    to_viewer
+        .send(ClientMessage::Dialog {
+            accept: true,
+            text: String::new(),
+        })
+        .await
+        .unwrap();
+    let mut loaded = false;
+    let finished = time::timeout(DEADLINE, async {
+        while !loaded || !copied {
+            let message = next().await;
+            copy(&mut copied, &message);
+            loaded |= message.as_ref().and_then(active_tab).is_some_and(|tab| {
+                tab.url.ends_with(ALERT) && !tab.loading && tab.dialog.is_none()
+            });
+        }
+    })
+    .await;
+    assert!(finished.is_ok(), "loaded: {loaded}, copied: {copied}");
+}
+
+/// Tab lists published while the viewer opened its tab still lack it, and must not end the view.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dom_viewer_keeps_showing_the_tab_it_opened() {
+    let Some(lab) = lab() else { return };
+    let mut viewer = DomViewer::start(&lab);
+    viewer
+        .send(ClientMessage::NewTab {
+            url: Some(format!("{}{DOM}", lab.site)),
+        })
+        .await;
+
+    let copy = viewer.snapshot().await;
+    viewer.send(ClientMessage::Ping { t: PING }).await;
+    viewer
+        .until(|message| matches!(message, ServerMessage::Pong { .. }).then_some(()))
+        .await;
+
+    assert!(
+        !viewer
+            .backlog
+            .iter()
+            .any(|message| matches!(message, ServerMessage::NeedSwitch { .. })),
+        "{:?}",
+        viewer.backlog
+    );
+    let focus = DomInputKind::Focus {
+        target: copy.target("name"),
+    };
+    assert_eq!(viewer.input(focus).await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_dom_viewers_of_one_tab_keep_their_own_recorders() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, DOM).await;
+    lab.supervisor.current().unwrap().release(&tab);
+    let mut first = DomViewer::open(&lab, &tab).await;
+    let mut second = DomViewer::open(&lab, &tab).await;
+    let (first_capability, second_capability) =
+        (first.capability().await, second.capability().await);
+    let (first_copy, second_copy) = (first.snapshot().await, second.snapshot().await);
+
+    for viewer in [&first, &second] {
+        viewer.send(ClientMessage::DomSnapshot).await;
+    }
+    let (first_again, second_again) = (first.snapshot().await, second.snapshot().await);
+
+    assert_ne!(first_capability, second_capability);
+    assert_ne!(first_copy.doc, second_copy.doc);
+    assert_eq!(
+        (first_again.doc.as_str(), first_again.generation),
+        (first_copy.doc.as_str(), first_copy.generation + 1)
+    );
+    assert_eq!(second_again.doc, second_copy.doc);
+    assert!(first.docs().iter().all(|doc| *doc == first_copy.doc));
+    assert!(second.docs().iter().all(|doc| *doc == second_copy.doc));
+    let foreign = DomInputKind::Focus {
+        target: second_again.target("name"),
+    };
+    assert_eq!(first.input(foreign).await, Some(DomInputError::Document));
+}
+
+/// Regions share the tab's capture queue, which a capture a navigation overtakes must not hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn dom_regions_outlast_a_capture_a_navigation_overtakes() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, DOM).await;
+    let browser = lab.supervisor.current().unwrap();
+    let mut viewer = DomViewer::open(&lab, &tab).await;
+    let copy = viewer.snapshot().await;
+    let canvas = copy.node_of("paint");
+
+    viewer
+        .send(ClientMessage::DomRegions {
+            nodes: vec![canvas],
+        })
+        .await;
+    let (header, jpeg) = viewer.region(&copy.doc).await;
+    assert_eq!(
+        (
+            header.node,
+            header.doc.as_str(),
+            (header.width, header.height)
+        ),
+        (canvas, copy.doc.as_str(), REGION_SIDE)
+    );
+    assert!(jpeg.starts_with(JPEG_MAGIC));
+
+    let watcher = browser.attach(&tab).await.unwrap();
+    let capture = tokio::spawn(watcher.capture(
+        json!({ "format": "png", "clip": { "x": 0, "y": 0, "width": CLIP_SIDE, "height": CLIP_SIDE, "scale": 1 } }),
+    ));
+    browser
+        .navigate(&tab, &format!("{}{DOM}", lab.site))
+        .await
+        .unwrap();
+    viewer.send(ClientMessage::Ping { t: PING }).await;
+    time::timeout(
+        ANSWER_WITHIN,
+        viewer.until(|message| matches!(message, ServerMessage::Pong { .. }).then_some(())),
+    )
+    .await
+    .expect(DOM_VIEWER_STUCK);
+    let reloaded = viewer.snapshot().await;
+    assert_ne!(reloaded.doc, copy.doc);
+    let canvas = reloaded.node_of("paint");
+    viewer
+        .send(ClientMessage::DomRegions {
+            nodes: vec![canvas],
+        })
+        .await;
+    let (header, _) = viewer.region(&reloaded.doc).await;
+    assert_eq!(header.node, canvas);
+    let _ = capture.await;
 }

@@ -6,6 +6,7 @@ pub mod agent;
 mod cdp;
 pub mod devtools;
 pub mod discover;
+pub mod dom;
 pub mod download;
 mod launch;
 pub mod ports;

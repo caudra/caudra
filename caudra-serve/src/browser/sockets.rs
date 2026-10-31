@@ -10,7 +10,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::{IntoResponse, Response};
 use caudra_browser::viewer::{self, Outgoing};
 use caudra_browser::wire::{ClientMessage, ServerMessage, ViewerKind};
-use caudra_browser::{Browser, Supervisor, devtools};
+use caudra_browser::{Browser, Supervisor, devtools, dom};
 use futures_util::StreamExt;
 use http::header::{CONNECTION, SEC_WEBSOCKET_ACCEPT, UPGRADE};
 use http::{HeaderValue, StatusCode};
@@ -22,6 +22,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+use super::dom::resources;
 use super::{ApiError, NOT_RUNNING, devtools_scope, viewer_scope};
 use crate::acp_socket::{
     CONNECTION_UPGRADE, Handshake, TOO_MANY_SOCKETS, WEBSOCKET, accept, handshake_key, send,
@@ -84,7 +85,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind) => (),
+                _ = watch(socket, supervisor, kind, resources(&project)) => (),
             }
         }
         drop(slot);
@@ -93,13 +94,15 @@ pub(super) async fn viewer(
 }
 
 /// Serves one viewer of `kind` until either side ends. A new kind is one more arm here and a
-/// module beside `caudra_browser::viewer` that takes the same channels.
-async fn watch(socket: Socket, supervisor: Arc<Supervisor>, kind: ViewerKind) {
+/// module beside `caudra_browser::viewer` that takes the same channels. A DOM viewer's copy loads
+/// its resources under `resources`.
+async fn watch(socket: Socket, supervisor: Arc<Supervisor>, kind: ViewerKind, resources: String) {
     let (input, incoming) = mpsc::channel(INPUT_QUEUE);
     let (output, mut outgoing) = mpsc::unbounded_channel();
-    let viewing = tokio::spawn(match kind {
-        ViewerKind::Screencast => viewer::run(supervisor, incoming, output),
-    });
+    let viewing = match kind {
+        ViewerKind::Screencast => tokio::spawn(viewer::run(supervisor, incoming, output)),
+        ViewerKind::Dom => tokio::spawn(dom::run(supervisor, incoming, output, resources)),
+    };
     let (mut sink, mut stream) = socket.split();
     loop {
         tokio::select! {
