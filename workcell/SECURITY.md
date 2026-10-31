@@ -203,7 +203,7 @@ I/O kind, and numeric OS error. Native error messages and path lists are never s
 
 Project-asset discovery is a fixed, versioned server allowlist. It covers recognized project
 instruction files, one-level skill `SKILL.md` sources in the documented compatibility directories,
-`.caudra/workflows/*.rhai`, immediate Markdown files in exactly `.caudra/commands`,
+`.caudra/workflows/*.ts` and `*.js`, immediate Markdown files in exactly `.caudra/commands`,
 `.claude/commands`, and `.opencode/commands`, and the exact `.caudra/permissions.toml` source; it has no
 project-controlled extension mechanism. Discovery and reads reuse confined traversal, stat, symlink
 rejection, protected-path policy, text bounds, and content revisions. Discovery admits at most 256

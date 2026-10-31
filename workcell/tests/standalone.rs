@@ -2075,7 +2075,7 @@ async fn authenticated_watch_replays_changes_and_assets_remain_allowlisted_bytes
         .await
         .unwrap();
     tokio::fs::write(
-        root.path().join(".caudra/workflows/review.rhai"),
+        root.path().join(".caudra/workflows/review.ts"),
         "untrusted workflow",
     )
     .await

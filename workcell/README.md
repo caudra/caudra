@@ -519,7 +519,7 @@ shaped: recognized instruction basenames (`AGENTS.md`, `AGENTS.local.md`, `CLAUD
 `.cursorrules`, `.windsurfrules`, `.clinerules`, `CONVENTIONS.md`, `GEMINI.md`, and
 `CODING_AGENT.md`), `.github/copilot-instructions.md`, `.caudra/instructions`, one-level `SKILL.md`
 sources below `.caudra/skills`, `.claude/skills`, `.opencode/skills`, or `.agents/skills`, and
-`.caudra/workflows/*.rhai`. It also includes immediate Markdown files under exactly
+`.caudra/workflows/*.ts` and `*.js`. It also includes immediate Markdown files under exactly
 `.caudra/commands`, `.claude/commands`, and `.opencode/commands`, plus the exact declarative permission
 source `.caudra/permissions.toml`. Command, skill, and instruction sources are marked `declarative`.
 Workflow scripts are marked `clientApprovalRequired`. Permissions are marked `mixedReviewRequired`:
