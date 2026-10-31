@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test"
 import fixture from "../chat/fixtures/structured/HtmlRender.json"
 import frameTicket from "./frame-ticket.json"
-import { documentSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, promptMediaSchema } from "./schema"
+import playTickets from "./play-ticket.json"
+import svgFrameTickets from "./svg-frame-ticket.json"
+import { documentSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
 
 test("parses the Rust HTML render fixture", () => {
   const page = htmlRenderSchema.parse(fixture.output.HtmlRender)
@@ -27,4 +29,19 @@ test("parses the Rust single-use frame ticket fixture", () => {
   expect(frameTicketUrl(hash)).toBe(`/api/media/${hash}/frame-ticket`)
   expect(frameTicketSchema.safeParse({ url: `https://example.test${frameTicket.url}` }).success).toBe(false)
   expect(frameTicketSchema.safeParse({ url: `${frameTicket.url}&other=1` }).success).toBe(false)
+})
+
+test.each(playTickets)("parses the Rust playback ticket fixture $url", (ticket) => {
+  expect(playTicketSchema.parse(ticket)).toEqual(ticket)
+  expect(playTicketSchema.safeParse({ url: ticket.url }).success).toBe(false)
+  expect(playTicketSchema.safeParse({ ...ticket, expiresAt: "soon" }).success).toBe(false)
+  expect(playTicketSchema.safeParse({ ...ticket, url: `https://example.test${ticket.url}` }).success).toBe(false)
+  expect(playTicketSchema.safeParse({ ...ticket, url: ticket.url.replace("/play?", "/frame?") }).success).toBe(false)
+})
+
+test.each(svgFrameTickets)("parses the Rust SVG frame ticket fixture $url", (ticket) => {
+  expect(svgFrameTicketSchema.parse(ticket)).toEqual(ticket)
+  expect(frameTicketSchema.safeParse(ticket).success).toBe(false)
+  expect(svgFrameTicketSchema.safeParse({ url: `${ticket.url}&other=1` }).success).toBe(false)
+  expect(svgFrameTicketSchema.safeParse({ url: ticket.url.replace("/svg-frame?", "/play?") }).success).toBe(false)
 })

@@ -18,11 +18,20 @@ use caudra_files::scm::repo::ScmError;
 use http::StatusCode;
 use serde::Serialize;
 use tokio::task;
+use url::form_urlencoded;
 
 use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
 use crate::routes::AppState;
 
+pub(crate) const PLAY_PATH: &str = "/api/worktrees/{id}/play";
+pub(crate) const SVG_FRAME_PATH: &str = "/api/worktrees/{id}/svg-frame";
+const PLAY_TICKET_PATH: &str = "/api/worktrees/{id}/play-ticket";
+const SVG_FRAME_TICKET_PATH: &str = "/api/worktrees/{id}/svg-frame-ticket";
+const ID_SEGMENT: &str = "{id}";
+const PATH_FIELD: &str = "path";
+const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
+const INCLUDED: &str = "true";
 const BUSY: &str = "This worktree is busy or being removed; retry after the operation finishes";
 const STOPPING: &str = "The server is stopping";
 const BODY_LIMIT: usize = MAX_FILE_BYTES as usize * 2;
@@ -82,6 +91,12 @@ impl From<confined::Error> for ApiError {
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         Self::new(status, error)
+    }
+}
+
+impl From<StatusCode> for ApiError {
+    fn from(status: StatusCode) -> Self {
+        Self::new(status, status)
     }
 }
 
@@ -174,12 +189,29 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/worktrees/{id}/git/pull", post(git::pull))
         .route("/api/worktrees/{id}/git/branches", get(git::branches))
         .route("/api/worktrees/{id}/{stream}/ticket", post(streams::ticket))
+        .route(PLAY_TICKET_PATH, post(files::play_ticket))
+        .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
-pub(crate) fn socket_routes() -> Router<Arc<AppState>> {
-    Router::new().route(
-        "/api/worktrees/{id}/{stream}/connect",
-        get(streams::connect),
-    )
+/// The routes a ticket opens instead of a bearer token.
+pub(crate) fn ticketed_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/api/worktrees/{id}/{stream}/connect",
+            get(streams::connect),
+        )
+        .route(PLAY_PATH, get(files::play))
+        .route(SVG_FRAME_PATH, get(files::svg_frame))
+}
+
+/// Where `route` serves the file at `path`, which a ticket for that file is
+/// minted for.
+pub(crate) fn file_scope(route: &str, id: &str, path: &str, include_ignored: bool) -> String {
+    let mut query = form_urlencoded::Serializer::new(String::new());
+    query.append_pair(PATH_FIELD, path);
+    if include_ignored {
+        query.append_pair(INCLUDE_IGNORED_FIELD, INCLUDED);
+    }
+    format!("{}?{}", route.replace(ID_SEGMENT, id), query.finish())
 }
