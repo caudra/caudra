@@ -3172,6 +3172,13 @@ pub enum AgentEvent {
     UserExchangeAdmitted {
         group_id: CaudraId,
     },
+    /// The PDFs an admitted user's message carries once the media store holds
+    /// them, the ones it was sent with and the ones its mentions attached.
+    /// Follows its [`AgentEvent::UserExchangeAdmitted`], when it carries any.
+    UserDocumentsStored {
+        group_id: CaudraId,
+        documents: Vec<DocumentSource>,
+    },
     TaskAdmitted(TaskCard),
     /// The assistant message the deltas that follow belong to, under the id
     /// its history items are committed with, and the model and level its

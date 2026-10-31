@@ -166,8 +166,10 @@ fn chunk(content: ContentBlock, message_id: &str) -> ContentChunk {
     ContentChunk::new(content).message_id(message_id)
 }
 
-/// A prompt as a replay of the stored conversation shows it: its text, then
-/// its images, then its PDFs, under the id it is stored with.
+/// A prompt as a replay of the stored conversation shows it, without its
+/// PDFs: its text, then its images, under the id it is stored with. Its PDFs,
+/// mentioned ones included, follow as [`documents_update`] once the agent
+/// stores them.
 pub(crate) fn prompt_echo(input: &AgentInput, store: &MediaStore) -> Vec<SessionUpdate> {
     let id = input
         .message_id
@@ -181,19 +183,9 @@ pub(crate) fn prompt_echo(input: &AgentInput, store: &MediaStore) -> Vec<Session
         let _ = source.store_in(store);
         Some(image_content(&source, data))
     });
-    let documents: Vec<_> = input
-        .documents
-        .iter()
-        .map(|document| {
-            let mut document = document.clone();
-            let _ = document.store_in(store);
-            document
-        })
-        .collect();
     text.into_iter()
         .chain(images)
         .map(|block| SessionUpdate::UserMessageChunk(chunk(block, &id)))
-        .chain(documents_update(&documents, &id))
         .collect()
 }
 
@@ -1110,8 +1102,9 @@ mod tests {
         assert_eq!(json[0]["content"]["data"], "b64data");
     }
 
-    /// The web shows a prompt's PDF from `_meta.caudra.documents`, alike in
-    /// its echo and in a reload's replay, with the bytes left in the store.
+    /// The web shows a prompt's PDF from `_meta.caudra.documents`. Its echo
+    /// and the chunk sent once the agent stores the PDF match a reload's
+    /// replay, with the bytes left in the store.
     #[test]
     fn a_prompts_pdf_echoes_and_replays_as_the_web_reads_it() {
         let temp = TempDir::new().unwrap();
@@ -1134,13 +1127,15 @@ mod tests {
             resume: false,
         };
 
-        let echo = json!(prompt_echo(&input, &store));
-
         document.store_in(&store).unwrap();
         let message = Message {
             documents: vec![document],
             ..Message::user(PDF_QUESTION.into())
         };
+        let mut live = prompt_echo(&input, &store);
+        live.extend(documents_update(&message.documents, FIXTURE_MESSAGE_ID));
+        let live = json!(live);
+
         let history = History::restored(expand_message_in(&message, None, message_id)).unwrap();
         let replay = replay_history(
             &ToolRegistry::default(),
@@ -1149,9 +1144,9 @@ mod tests {
             None,
             Some(&store),
         );
-        assert_eq!(json!(replay), echo);
-        assert!(!echo.to_string().contains(PDF_DATA));
-        web_fixture("prompt-echo", &echo);
+        assert_eq!(json!(replay), live);
+        assert!(!live.to_string().contains(PDF_DATA));
+        web_fixture("prompt-echo", &live);
     }
 
     #[test_case("read", ToolKind::Read ; "read")]

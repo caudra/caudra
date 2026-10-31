@@ -812,6 +812,13 @@ impl EventPump {
                     turn.consume_steers(&ids, run);
                     continue;
                 }
+                AgentEvent::UserDocumentsStored {
+                    group_id,
+                    documents,
+                } => match translate::documents_update(&documents, &group_id.to_string()) {
+                    Some(update) => update,
+                    None => continue,
+                },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
                 // The call is announced once its arguments name it, so a bare
@@ -1180,6 +1187,7 @@ fn is_run_activity(event: &AgentEvent) -> bool {
     matches!(
         event,
         AgentEvent::MessageStarted { .. }
+            | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::ToolStart(_)
             | AgentEvent::TurnComplete(_)
             | AgentEvent::Done { .. }

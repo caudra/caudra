@@ -2595,6 +2595,60 @@ mod tests {
         });
     }
 
+    /// The session's other connections see a linked PDF by its stored hash
+    /// once the turn stores it, under the prompt's message id, and a load
+    /// shows it once.
+    #[test]
+    fn a_linked_pdf_shows_live_to_other_connections_and_once_on_load() {
+        isolated_with(&[(ANTHROPIC_KEY_ENV, FAKE_API_KEY)], || {
+            let reading = |models: &Models| reading_files(params(FAST_SPEC, models));
+            let structured = json!({"_meta": {STRUCTURED_OUTPUT: 1}});
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, reading);
+            let mut opener = host.connect();
+            let mut observer = host.connect_as(&structured);
+            let (cwd, script) = opener.project(PROJECT);
+            fs::write(cwd.join(LINKED_PDF), pdf_bytes(LINKED_PDF_PAGES)).unwrap();
+            let link = Url::from_file_path(cwd.canonicalize().unwrap().join(LINKED_PDF)).unwrap();
+            let (sid, _) = opener.open(&cwd);
+            observer.load(&sid, &cwd);
+            let message = CaudraId::generate().to_string();
+            script.reply(Reply::Text(REPLY));
+            let id = opener.request(
+                methods::SESSION_PROMPT,
+                json!({
+                    "sessionId": sid,
+                    "prompt": [
+                        {"type": "text", "text": PDF_QUESTION},
+                        {"type": "resource_link", "name": LINKED_PDF, "uri": link.as_str()},
+                    ],
+                    "_meta": {"caudra": {"messageId": message}},
+                }),
+            );
+            opener.until_response(id);
+            let watched =
+                observer.until(|frame| frame["params"]["update"]["content"]["text"] == REPLY);
+            until_stored(&sid, &cwd, &[REPLY]);
+            host.shutdown();
+
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, reading);
+            script_for(&host.models, &cwd);
+            let loaded = host.connect_as(&structured).load(&sid, &cwd);
+            host.shutdown();
+
+            let shown = shown_pdfs(&watched);
+            assert_eq!(shown.len(), 1, "{watched:#?}");
+            assert_eq!(shown_pdfs(&loaded), shown, "{loaded:#?}");
+            let listed: Vec<_> = watched
+                .iter()
+                .filter(|frame| {
+                    frame["params"]["update"]["_meta"][META_NAMESPACE][META_DOCUMENTS].is_array()
+                })
+                .map(|frame| &frame["params"]["update"]["messageId"])
+                .collect();
+            assert_eq!(listed, [message.as_str()]);
+        });
+    }
+
     /// Stores `prompt` as the one turn of a session, then loads it after a
     /// restart on a connection that takes lines of at most
     /// [`BROWSER_LINE_BYTES`], as a browser does, and returns every update
