@@ -372,7 +372,7 @@ impl ToolInvocation for LuaToolInvocation {
         })
     }
 
-    fn session_permission_scopes<'a>(
+    fn permission_scopes<'a>(
         &'a self,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Option<PermissionScopes>> {
@@ -2160,7 +2160,7 @@ mod tests {
         let inv = tool
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        let scopes = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)));
+        let scopes = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)));
         assert_eq!(
             scopes.unwrap().scopes,
             vec!["https://example.com".to_string()]
@@ -2174,7 +2174,7 @@ mod tests {
         let inv = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from(field))))
             .parse(&input)
             .unwrap();
-        let scopes = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+        let scopes = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)))
             .expect("should fail closed");
         assert!(scopes.force_prompt);
         assert_eq!(scopes.scopes, vec![input.to_string()]);
@@ -2186,8 +2186,7 @@ mod tests {
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
         assert!(
-            smol::block_on(unconfigured.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
-                .is_none()
+            smol::block_on(unconfigured.permission_scopes(&stub_ctx(&AgentMode::Build))).is_none()
         );
     }
 
@@ -2260,7 +2259,7 @@ mod tests {
             start_annotation: None,
             has_start_fn: false,
         };
-        let scopes = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+        let scopes = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)))
             .expect("should fallback");
         assert!(scopes.force_prompt);
         assert!(!scopes.scopes.is_empty());
@@ -2286,7 +2285,7 @@ mod tests {
                 let _ = reply.send(None);
             }
         });
-        let scopes2 = smol::block_on(inv2.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+        let scopes2 = smol::block_on(inv2.permission_scopes(&stub_ctx(&AgentMode::Build)))
             .expect("should fallback");
         assert!(scopes2.force_prompt);
     }
@@ -2317,7 +2316,7 @@ mod tests {
                 }));
             }
         });
-        let result = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)));
+        let result = smol::block_on(inv.permission_scopes(&stub_ctx(&AgentMode::Build)));
         let scopes = result.unwrap();
         assert_eq!(scopes.scopes, vec!["cargo", "test"]);
         assert!(!scopes.force_prompt);

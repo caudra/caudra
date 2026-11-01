@@ -303,7 +303,10 @@ impl ToolInvocation for SendCall {
         PlanModeAccess::Prompted
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async { Some(PermissionScopes::single(self.target.clone())) })
     }
 
@@ -410,7 +413,10 @@ impl ToolInvocation for PublishCall {
         PlanModeAccess::Prompted
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async { Some(PermissionScopes::single(self.scope())) })
     }
 
@@ -601,7 +607,10 @@ impl ToolInvocation for WorkCall {
         }
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async {
             self.report()
                 .map(|(work, _)| PermissionScopes::single(work.to_owned()))

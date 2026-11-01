@@ -1965,7 +1965,7 @@ async fn enforce_permission(
             .await
             .map_err(|error| permission_refusal(ctx, &error))?;
     } else {
-        let scopes = inv.session_permission_scopes(ctx).await.unwrap_or_else(|| {
+        let scopes = inv.permission_scopes(ctx).await.unwrap_or_else(|| {
             crate::tools::PermissionScopes::single(crate::permissions::canonical_json(input))
         });
         ctx.permissions
@@ -2473,7 +2473,10 @@ mod tests {
         fn permission_input(&self) -> Option<&Value> {
             Some(&self.input)
         }
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 SHELL_COMMAND.into(),
             ))))
@@ -5238,7 +5241,10 @@ mod tests {
             self.started.store(true, Ordering::SeqCst);
             Box::pin(std::future::ready(()))
         }
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 "probe".into(),
             ))))
@@ -6240,7 +6246,10 @@ mod tests {
             HeaderFuture::Ready(HeaderResult::plain(RECORDED_PROBE.into()))
         }
 
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             Box::pin(std::future::ready(Some(PermissionScopes::single(
                 RECORDED_PROBE.into(),
             ))))

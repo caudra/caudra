@@ -208,7 +208,10 @@ impl ToolInvocation for BrowserCall {
         }
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(std::future::ready(
             self.save_to.clone().map(PermissionScopes::single),
         ))

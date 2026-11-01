@@ -490,7 +490,10 @@ impl ToolInvocation for MemoryCall {
         }))
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async move {
             let dir = local_dir(self.cwd.get()?).ok()?;
             // A call naming a note approves that file; the rest read the whole
@@ -1915,7 +1918,10 @@ mod tests {
         let cwd = tempdir();
         let dir = local_dir(cwd.path()).unwrap();
 
-        let scopes = smol::block_on(call_at(input, cwd.path()).permission_scopes()).unwrap();
+        let scopes = smol::block_on(
+            call_at(input, cwd.path()).permission_scopes(&stub_ctx(&AgentMode::Build)),
+        )
+        .unwrap();
 
         assert_eq!(
             scopes.scopes,
@@ -1929,7 +1935,7 @@ mod tests {
         let dir = local_dir(cwd.path()).unwrap();
         let read = call_at(json!({ "command": "read", "path": NOTE }), cwd.path());
 
-        let scopes = smol::block_on(read.permission_scopes()).unwrap();
+        let scopes = smol::block_on(read.permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
 
         assert_eq!(
             scopes.scopes,
