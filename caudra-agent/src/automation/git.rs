@@ -140,8 +140,8 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        FailureKind, GitOperation, INVALID_BASE, Instant, MAX_GIT_COMMITS, ObjectId, Path,
-        QUERY_TIMEOUT, Repository, TIMED_OUT, Untrusted, branch_ref, compare, compare_at, count,
+        Duration, FailureKind, GitOperation, INVALID_BASE, Instant, MAX_GIT_COMMITS, ObjectId,
+        Path, Repository, TIMED_OUT, Untrusted, branch_ref, compare, compare_at, count,
     };
 
     const BASE: &str = "main";
@@ -161,6 +161,9 @@ mod tests {
     const BENCH_ANCESTOR: &str = "HEAD~50";
     const PERCENTILE: usize = 95;
     const PERCENT: usize = 100;
+    /// Far past how long walking the cap's worth of loose commits takes on a
+    /// loaded host, so only the cap ends the walk.
+    const UNREACHED_DEADLINE: Duration = Duration::from_secs(60 * 60);
 
     fn commit(repo: &Repository, reference: &str, message: &str, parents: &[ObjectId]) -> ObjectId {
         let signature = SignatureRef {
@@ -305,7 +308,7 @@ mod tests {
                 &repo,
                 repo.head_id().unwrap().detach(),
                 base,
-                Instant::now() + QUERY_TIMEOUT
+                Instant::now() + UNREACHED_DEADLINE
             )
             .unwrap(),
             MAX_GIT_COMMITS

@@ -87,6 +87,9 @@ struct SessionEntry {
 
 struct Follower {
     events: Sender<Told>,
+    /// The follower's own queue, which a revocation empties of what went
+    /// stale.
+    queued: Receiver<Told>,
     gap: Arc<AtomicBool>,
     revocations: Arc<AtomicU64>,
     ownership_revision: Arc<AtomicU64>,
@@ -106,12 +109,12 @@ impl Follower {
         }
     }
 
-    /// Makes everything told so far stale, then wakes the follower; were
-    /// its queue full, it still finds the revocation on the next event it
-    /// takes.
+    /// Makes everything told so far stale and drops it, so a follower that
+    /// fell behind has room for what the next holder streams, then wakes it.
     fn revoke(&self) {
         self.ownership_revision.fetch_add(1, Ordering::AcqRel);
         let revocations = self.revocations.fetch_add(1, Ordering::AcqRel) + 1;
+        self.queued.drain().for_each(drop);
         let _ = self.events.try_send(Told {
             revocations,
             event: FollowEvent::Revoked,
@@ -249,6 +252,7 @@ impl FollowHub {
         let ownership_revision = Arc::new(AtomicU64::new(0));
         entry.follower = Some(Follower {
             events,
+            queued: received.clone(),
             gap: Arc::clone(&gap),
             revocations: Arc::clone(&revocations),
             ownership_revision: Arc::clone(&ownership_revision),
@@ -716,7 +720,37 @@ mod tests {
 
         assert!(follower.take_revoked());
         assert!(!follower.take_revoked());
-        assert!(current(&follower).is_empty());
+        assert_eq!(current(&follower), [FollowEvent::Revoked]);
+    }
+
+    /// A revocation over a full queue leaves room for what the next holder
+    /// streams, which a follower that fell behind would otherwise miss.
+    #[test]
+    fn the_next_holder_streams_past_a_revocation_over_a_full_queue() {
+        let hub = FollowHub::new();
+        let session = CaudraId::generate();
+        let revoked = hub.attach(PID).unwrap();
+        revoked.hold(&[session], &[]);
+        revoked.begin(session, 0);
+        let follower = hub.follow(session).unwrap();
+        for _ in 0..=FOLLOWER_QUEUE {
+            revoked.publish(session, 0, Epoch::default(), text(session));
+        }
+        revoked.revoke(&[session]);
+        let next = hub.attach(PID + 1).unwrap();
+
+        next.hold(&[session], &[]);
+        next.begin(session, 0);
+        next.publish(session, 0, Epoch::default(), text(session));
+
+        assert_eq!(
+            current(&follower),
+            [
+                FollowEvent::Revoked,
+                FollowEvent::Held,
+                FollowEvent::Stream(Epoch::default(), text(session))
+            ]
+        );
     }
 
     #[test_case::test_case(false; "available_queue")]

@@ -1037,16 +1037,23 @@ impl Decisions {
         let provider = self
             .endpoint()
             .map_or(UNKNOWN_USAGE_PROVIDER, |endpoint| endpoint.name.as_str());
-        let spent: Vec<_> = billed
-            .iter()
-            .map(|billed| {
-                let usage = token_usage(&billed.usage);
-                let cost = self.endpoint().and_then(|endpoint| {
-                    decision_cost(&endpoint.protocol, &[&billed.model, model], &usage)
-                });
-                (usage, cost)
-            })
-            .collect();
+        let service = self.clone();
+        let requested = model.to_owned();
+        // Pricing reads the model catalog, and its first reader builds it,
+        // which on the executor would stall every call polled beside this one.
+        let spent: Vec<_> = smol::unblock(move || {
+            billed
+                .iter()
+                .map(|billed| {
+                    let usage = token_usage(&billed.usage);
+                    let cost = service.endpoint().and_then(|endpoint| {
+                        decision_cost(&endpoint.protocol, &[&billed.model, &requested], &usage)
+                    });
+                    (usage, cost)
+                })
+                .collect()
+        })
+        .await;
         let turns: Vec<_> = spent
             .iter()
             .map(|(usage, cost)| TurnUsage {
