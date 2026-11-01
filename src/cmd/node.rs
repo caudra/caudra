@@ -42,18 +42,52 @@ pub fn run(
         Err(refused) => return Ok(failed(&refused.into())),
     };
     let hold = hold_instance(&storage).context("register this Caudra as running")?;
+    let served = acp::prepare(None, cli, storage, setup::MODE_NODE, started)?;
+    let (
+        parts,
+        ServedGuards {
+            ephemeral_root,
+            logging,
+        },
+    ) = node_parts(served, roots, hubs, name)?;
+    let node = match HeadlessNode::start(store, parts) {
+        Ok(node) => node,
+        Err(error) => return Ok(failed(&error)),
+    };
+    print_line(node.ready_lines());
+    match node.wait() {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => {
+            if error.sessions_may_run() {
+                if let Some(root) = ephemeral_root {
+                    root.leave_behind();
+                }
+                held.hold((logging, hold));
+            }
+            Ok(failed(&error))
+        }
+    }
+}
+
+/// What `caudra node` serves its hubs with, from what `acp::prepare` set up,
+/// and the guards to hold while it runs: the host of its sessions, held to
+/// its `[link]` policy inside `roots`, else `[link] roots`, else the current
+/// directory.
+fn node_parts(
+    served: Served,
+    roots: Vec<PathBuf>,
+    hubs: Vec<String>,
+    name: Option<NodeLabel>,
+) -> Result<(NodeParts, ServedGuards)> {
     let Served {
         params,
         storage,
         worktrees,
-        guards: ServedGuards {
-            ephemeral_root,
-            logging,
-        },
+        guards,
         serve: _,
         browser,
         link,
-    } = acp::prepare(None, cli, storage, setup::MODE_NODE, started)?;
+    } = served;
     let roots = match (roots.is_empty(), link.roots.is_empty()) {
         (false, _) => roots,
         (true, false) => link.roots,
@@ -96,21 +130,8 @@ pub fn run(
         auto_local: link.auto_local,
         label: name,
     };
-    let node = match HeadlessNode::start(store, parts) {
-        Ok(node) => node,
-        Err(error) => return Ok(failed(&error)),
-    };
-    print_line(node.ready_lines());
-    match node.wait() {
-        Ok(()) => Ok(ExitCode::SUCCESS),
-        Err(error) => {
-            if error.sessions_may_run() {
-                if let Some(root) = ephemeral_root {
-                    root.leave_behind();
-                }
-                held.hold((logging, hold));
-            }
-            Ok(failed(&error))
-        }
-    }
+    Ok((parts, guards))
 }
+
+#[cfg(all(test, unix))]
+mod e2e;

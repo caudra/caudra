@@ -70,7 +70,10 @@ workspace-hack.workspace = true
 async-lock = { workspace = true }
 caudra-acp = { workspace = true, features = ["test-support"] }
 caudra-agent = { workspace = true, features = ["test-support"] }
+futures-util = { workspace = true, features = ["sink"] }
 test-case = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
 wait-timeout = { workspace = true }
 
 [workspace]

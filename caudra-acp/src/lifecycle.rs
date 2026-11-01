@@ -993,7 +993,7 @@ impl Starter<'_> {
         let prepared = headless::prepare_interactive(interactive)
             .await
             .map_err(|e| agent_failure(&e.to_string()));
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         let prepared = prepared.map(|mut prepared| {
             if let Some(provider) = &runtime.provider {
                 prepared.set_provider(Arc::clone(provider));

@@ -96,6 +96,10 @@ fn stored_tools(features: FeatureFlags) -> Result<Arc<ToolRegistry>> {
     Ok(tools)
 }
 
+#[allow(
+    clippy::needless_update,
+    reason = "with caudra-acp's test-support, AcpRuntime has a scripted-model field this leaves unset"
+)]
 fn runtime_resolver(
     storage: StateDir,
     selection: WorkcellSelectorArgs,
@@ -181,6 +185,7 @@ fn runtime_resolver(
                         plugin_host: Some(plugin_host),
                         _runtime: runtime,
                     })),
+                    ..AcpRuntime::default()
                 })
             };
             resolve().map_err(|error| {

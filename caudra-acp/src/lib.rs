@@ -52,7 +52,7 @@ use caudra_agent::{AgentConfig, PermissionsConfig};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
 use caudra_providers::model::Model;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use caudra_providers::provider::Provider;
 use caudra_providers::{ThinkingConfig, Timeouts};
 use caudra_storage::local_documents::LocalDocumentStore;
@@ -126,8 +126,8 @@ pub struct AcpRuntime {
         Option<Arc<caudra_agent::remote_project_context::RemoteProjectContext>>,
     pub local_documents: Option<Arc<LocalDocumentStore>>,
     /// Answers in place of the provider the session's model names.
-    #[cfg(test)]
-    pub(crate) provider: Option<Arc<dyn Provider>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub provider: Option<Arc<dyn Provider>>,
 }
 
 pub fn run(params: AcpParams) -> color_eyre::Result<()> {
