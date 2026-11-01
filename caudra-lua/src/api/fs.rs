@@ -10,6 +10,7 @@ use mlua::{Buffer, Lua, Result as LuaResult, Table, Value};
 
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
+use crate::runtime::working_dir;
 
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -24,15 +25,27 @@ pub(crate) fn expand_tilde(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-fn make_absolute(path: &str) -> LuaResult<PathBuf> {
+fn cwd(lua: &Lua) -> LuaResult<PathBuf> {
+    working_dir(lua).map_err(|e| mlua::Error::runtime(format!("cannot resolve cwd: {e}")))
+}
+
+/// Relative to the session directory inside a tool call, so a plugin acts on
+/// the path its permission check judged.
+pub(crate) fn make_absolute(lua: &Lua, path: &str) -> LuaResult<PathBuf> {
     let p = expand_tilde(path);
     if p.is_absolute() {
         Ok(p)
     } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(&p))
-            .map_err(|e| mlua::Error::runtime(format!("cannot resolve cwd: {e}")))
+        cwd(lua).map(|cwd| cwd.join(&p))
     }
+}
+
+fn search_root(lua: &Lua, opts: Option<&Table>) -> LuaResult<String> {
+    let root = match opts.and_then(|t| t.get::<String>("path").ok()) {
+        Some(path) => make_absolute(lua, &path)?,
+        None => cwd(lua)?,
+    };
+    path_to_string(&root)
 }
 
 fn path_to_string(p: &Path) -> LuaResult<String> {
@@ -105,8 +118,8 @@ fn collect_dir_entries(
 ///   return
 /// end
 #[lua_fn(guard = FsRead)]
-async fn read(_lua: Lua, path: String) -> LuaResult<Pair<String>> {
-    let abs = make_absolute(&path)?;
+async fn read(lua: Lua, path: String) -> LuaResult<Pair<String>> {
+    let abs = make_absolute(&lua, &path)?;
     match smol::fs::read_to_string(&abs).await {
         Ok(s) => Ok((Some(s), None)),
         Err(e) if e.kind() == ErrorKind::InvalidData => {
@@ -127,7 +140,7 @@ async fn read(_lua: Lua, path: String) -> LuaResult<Pair<String>> {
 /// local encoded = caudra.base64.encode(buf)
 #[lua_fn(guard = FsRead)]
 async fn read_bytes(lua: Lua, path: String) -> LuaResult<Pair<Buffer>> {
-    let abs = make_absolute(&path)?;
+    let abs = make_absolute(&lua, &path)?;
     let bytes = try_pair!(smol::fs::read(&abs).await);
     Ok((Some(lua.create_buffer(bytes)?), None))
 }
@@ -147,7 +160,7 @@ async fn read_bytes(lua: Lua, path: String) -> LuaResult<Pair<Buffer>> {
 /// end
 #[lua_fn(guard = FsRead)]
 async fn metadata(lua: Lua, path: String) -> LuaResult<Pair<Table>> {
-    let abs = make_absolute(&path)?;
+    let abs = make_absolute(&lua, &path)?;
     match smol::fs::metadata(&abs).await {
         Ok(meta) => {
             let tbl = lua.create_table()?;
@@ -217,8 +230,8 @@ fn joinpath(_lua: &Lua, parts: mlua::Variadic<String>) -> LuaResult<String> {
 /// @example
 /// caudra.fs.normalize("src/../src/api") -- "/home/user/project/src/api"
 #[lua_fn]
-fn normalize(_lua: &Lua, path: String) -> LuaResult<String> {
-    let abs = make_absolute(&path)?;
+fn normalize(lua: &Lua, path: String) -> LuaResult<String> {
+    let abs = make_absolute(lua, &path)?;
     let mut components = Vec::new();
     for comp in abs.components() {
         match comp {
@@ -233,7 +246,8 @@ fn normalize(_lua: &Lua, path: String) -> LuaResult<String> {
     path_to_string(&result)
 }
 
-/// Make {path} absolute by prepending the current working directory when needed.
+/// Make {path} absolute by prepending the working directory when needed: the
+/// session's directory inside a tool call, the process's elsewhere.
 /// Unlike `normalize`, this does not resolve `.` or `..` segments.
 ///
 /// @param path string Relative or absolute path. `~/` is expanded.
@@ -241,8 +255,8 @@ fn normalize(_lua: &Lua, path: String) -> LuaResult<String> {
 /// @example
 /// caudra.fs.abspath("src/main.rs") -- "/home/user/project/src/main.rs"
 #[lua_fn]
-fn abspath(_lua: &Lua, path: String) -> LuaResult<String> {
-    path_to_string(&make_absolute(&path)?)
+fn abspath(lua: &Lua, path: String) -> LuaResult<String> {
+    path_to_string(&make_absolute(lua, &path)?)
 }
 
 /// Return all ancestor directories of {path}, from the immediate parent up to the root.
@@ -280,7 +294,7 @@ fn parents(lua: &Lua, path: String) -> LuaResult<Table> {
 /// local root = caudra.fs.root("src/main.rs", { ".git", "Cargo.toml" })
 /// if root then print("project root: " .. root) end
 #[lua_fn(guard = FsRead)]
-async fn root(_lua: Lua, source: String, marker: Value) -> LuaResult<Option<String>> {
+async fn root(lua: Lua, source: String, marker: Value) -> LuaResult<Option<String>> {
     let markers: Vec<String> = match marker {
         Value::String(s) => vec![s.to_str()?.to_owned()],
         Value::Table(t) => {
@@ -297,15 +311,12 @@ async fn root(_lua: Lua, source: String, marker: Value) -> LuaResult<Option<Stri
         }
     };
 
+    let start = make_absolute(&lua, &source)?;
     smol::unblock(move || {
-        let start = Path::new(&source);
-        let start = if start.is_file() || !start.exists() {
-            start.parent().unwrap_or(start)
-        } else {
-            start
+        let mut dir = match start.parent() {
+            Some(parent) if start.is_file() || !start.exists() => parent.to_path_buf(),
+            _ => start,
         };
-
-        let mut dir = make_absolute(start.to_str().unwrap_or_default())?;
 
         loop {
             for m in &markers {
@@ -379,7 +390,7 @@ fn ext(_lua: &Lua, path: String) -> LuaResult<Option<String>> {
 /// end
 #[lua_fn(guard = FsRead)]
 async fn dir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
-    let abs = make_absolute(&path)?;
+    let abs = make_absolute(&lua, &path)?;
     let max_depth: u32 = match &opts {
         Some(t) => t.get::<u32>("depth").unwrap_or(1),
         None => 1,
@@ -420,8 +431,8 @@ async fn dir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<Tabl
 /// local ok, err = caudra.fs.write("out.txt", "hello world")
 /// if err then print("write failed: " .. err) end
 #[lua_fn(guard = FsWrite)]
-async fn write(_lua: Lua, path: String, content: String) -> LuaResult<Pair<bool>> {
-    let abs = make_absolute(&path)?;
+async fn write(lua: Lua, path: String, content: String) -> LuaResult<Pair<bool>> {
+    let abs = make_absolute(&lua, &path)?;
     Ok(pair(smol::fs::write(&abs, content).await.map(|()| true)))
 }
 
@@ -436,8 +447,8 @@ async fn write(_lua: Lua, path: String, content: String) -> LuaResult<Pair<bool>
 /// local ok, err = caudra.fs.atomic_write("state.json", encoded)
 /// if err then print("atomic write failed: " .. err) end
 #[lua_fn(guard = FsWrite)]
-async fn atomic_write(_lua: Lua, path: String, content: String) -> LuaResult<Pair<bool>> {
-    let abs = make_absolute(&path)?;
+async fn atomic_write(lua: Lua, path: String, content: String) -> LuaResult<Pair<bool>> {
+    let abs = make_absolute(&lua, &path)?;
     let result =
         smol::unblock(move || caudra_storage::atomic_write(&abs, content.as_bytes())).await;
     Ok(pair(result.map(|()| true)))
@@ -456,8 +467,8 @@ async fn atomic_write(_lua: Lua, path: String, content: String) -> LuaResult<Pai
 /// if err then print("rm failed: " .. err) end
 /// caudra.fs.rm("stale_dir", { recursive = true, force = true })
 #[lua_fn(guard = FsWrite)]
-async fn rm(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
-    let abs = make_absolute(&path)?;
+async fn rm(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
+    let abs = make_absolute(&lua, &path)?;
     let recursive = opts
         .as_ref()
         .and_then(|t| t.get::<bool>("recursive").ok())
@@ -499,8 +510,8 @@ async fn rm(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool
 /// @example
 /// caudra.fs.mkdir("a/b/c", { parents = true })
 #[lua_fn(guard = FsWrite)]
-async fn mkdir(_lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
-    let abs = make_absolute(&path)?;
+async fn mkdir(lua: Lua, path: String, opts: Option<Table>) -> LuaResult<Pair<bool>> {
+    let abs = make_absolute(&lua, &path)?;
     let parents = opts
         .as_ref()
         .and_then(|t| t.get::<bool>("parents").ok())
@@ -542,7 +553,7 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
         }
     };
 
-    let path = opts.as_ref().and_then(|t| t.get::<String>("path").ok());
+    let root = search_root(&lua, opts.as_ref())?;
     let limit = opts.as_ref().and_then(|t| t.get::<usize>("limit").ok());
     let gitignore = opts
         .as_ref()
@@ -552,7 +563,6 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
     let sort_mtime = sort.as_deref() == Some("mtime");
 
     let result: Result<Vec<String>, String> = smol::unblock(move || {
-        let root = caudra_agent::tools::resolve_search_path(path.as_deref())?;
         let pattern_refs: Vec<&str> = patterns.iter().map(|s| s.as_str()).collect();
 
         let walker =
@@ -619,10 +629,8 @@ async fn glob(lua: Lua, pattern: Value, opts: Option<Table>) -> LuaResult<Pair<T
 #[lua_fn(guard = FsRead)]
 async fn grep(lua: Lua, pattern: String, opts: Option<Table>) -> LuaResult<Pair<Table>> {
     let mut params = caudra_agent::tools::grep::GrepParams::new(pattern);
+    params.path = Some(search_root(&lua, opts.as_ref())?);
     if let Some(ref opts) = opts {
-        if let Ok(v) = opts.get::<String>("path") {
-            params.path = Some(v);
-        }
         if let Ok(v) = opts.get::<String>("include") {
             params.include = Some(v);
         }
@@ -671,7 +679,8 @@ lua_table! {
     /// File-system utilities, modelled after `vim.fs` and `vim.uv`.
     ///
     /// Fallible operations return `(value, err)` pairs and never throw.
-    /// Paths support `~/` expansion. Relative paths resolve from the current working directory.
+    /// Paths support `~/` expansion. Relative paths resolve from the session's directory
+    /// inside a tool call, and from the process working directory elsewhere.
     ///
     /// ```lua
     /// local text, err = caudra.fs.read("init.lua")

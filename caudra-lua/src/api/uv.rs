@@ -2,16 +2,18 @@ use caudra_lua_macro::{lua_fn, lua_table};
 use mlua::{Lua, Result as LuaResult};
 
 use crate::plugin_permissions::PluginPermissions;
+use crate::runtime::working_dir;
 
-/// Return the current working directory as an absolute path. Like `vim.uv.cwd`.
+/// Return the working directory as an absolute path. Like `vim.uv.cwd`.
+/// Inside a tool call this is the session's directory, elsewhere the process's.
 ///
-/// @return (string?) Current working directory, or nil if it cannot be determined.
+/// @return (string?) Working directory, or nil if it cannot be determined.
 /// @example
 /// local cwd = caudra.uv.cwd()
 /// if cwd then print("working in: " .. cwd) end
 #[lua_fn(guard = Env)]
-fn cwd(_lua: &Lua) -> LuaResult<Option<String>> {
-    Ok(std::env::current_dir()
+fn cwd(lua: &Lua) -> LuaResult<Option<String>> {
+    Ok(working_dir(lua)
         .ok()
         .and_then(|p| p.to_str().map(String::from)))
 }

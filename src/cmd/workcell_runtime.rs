@@ -362,7 +362,7 @@ impl WorkcellRuntime {
         let host = WorkcellHost::new(client_cwd).map_err(WorkcellRuntimeError::Embedded)?;
         host.register(registry)
             .map_err(WorkcellRuntimeError::Registry)?;
-        caudra_agent::tools::native::register(registry, features)
+        caudra_agent::tools::native::register_in(registry, features, client_cwd)
             .map_err(WorkcellRuntimeError::Registry)?;
         install_code_runner();
         for warning in host.warnings() {

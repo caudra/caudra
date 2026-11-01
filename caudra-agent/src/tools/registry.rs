@@ -699,6 +699,15 @@ pub trait ToolInvocation: Send + Sync {
     fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
         Box::pin(std::future::ready(None))
     }
+    /// What dispatch asks for: [`Self::permission_scopes`] unless the scopes
+    /// depend on the session `ctx` runs in, as a Lua callback's do on its
+    /// directory.
+    fn session_permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
+        self.permission_scopes()
+    }
     fn permission_input(&self) -> Option<&Value> {
         None
     }

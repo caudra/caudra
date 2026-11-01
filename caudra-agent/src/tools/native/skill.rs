@@ -231,13 +231,14 @@ pub struct SkillTool {
     scanned: ArcSwapOption<Scanned>,
 }
 
-impl Default for SkillTool {
-    fn default() -> Self {
-        Self::new(skill_dirs, None)
-    }
-}
-
 impl SkillTool {
+    /// Project skills come from `project`, the session's directory, and its
+    /// ancestors, never from wherever this process runs.
+    pub fn in_project(project: &Path) -> Self {
+        let project = project.to_path_buf();
+        Self::new(move || skill_dirs(&project), None)
+    }
+
     fn new(
         locate: impl Fn() -> Vec<SkillDirCandidate> + Send + Sync + 'static,
         remote_skills: Option<Arc<[RemoteSkill]>>,
@@ -653,9 +654,9 @@ fn resolve_group(
 /// project skill shadows a global one of the same name. The global tier is one
 /// group; each project ancestor is a group of its own, so levels still merge
 /// and a repo-root skill still shadows a nested one.
-fn skill_dirs() -> Vec<SkillDirCandidate> {
+fn skill_dirs(project: &Path) -> Vec<SkillDirCandidate> {
     let mut dirs = global_skill_dirs();
-    for ancestor in project_ancestors() {
+    for ancestor in project_ancestors(project) {
         let level = PROJECT_SKILL_DIRS.iter().map(|rel| ancestor.join(rel));
         resolve_group(level, SkillScope::Project, &mut dirs);
     }
@@ -679,15 +680,12 @@ fn global_skill_dirs() -> Vec<SkillDirCandidate> {
 
 /// Stops at the repository root: past it the directories belong to an
 /// unrelated project, or to the whole filesystem.
-fn project_ancestors() -> Vec<PathBuf> {
-    let Ok(cwd) = std::env::current_dir() else {
-        return Vec::new();
-    };
-    let mut dirs = vec![cwd.clone()];
-    if cwd.join(".git").exists() {
+fn project_ancestors(project: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![project.to_path_buf()];
+    if project.join(".git").exists() {
         return dirs;
     }
-    for parent in cwd.ancestors().skip(1) {
+    for parent in project.ancestors().skip(1) {
         dirs.push(parent.to_path_buf());
         if parent.join(".git").exists() {
             break;
@@ -1046,6 +1044,30 @@ mod tests {
                 .contains("- deploy: ship safely")
         );
         assert!(!tool.scanned().catalog.description.contains("later"));
+    }
+
+    /// One process serves sessions in many directories, so a session's
+    /// project skills cannot come from the process's own.
+    #[test]
+    fn project_skills_come_from_the_session_directory() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join(".git")).unwrap();
+        let skill = project.path().join(LATE_SKILLS_DIR).join(LATE_SKILL);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(skill.join(SKILL_FILE), LATE_SKILL_FILE).unwrap();
+        assert_ne!(
+            std::env::current_dir().ok().as_deref(),
+            Some(project.path())
+        );
+
+        let project_skills: Vec<String> = SkillTool::in_project(project.path())
+            .inventory()
+            .into_iter()
+            .filter(|entry| entry.scope == SkillScope::Project)
+            .map(|entry| entry.name)
+            .collect();
+
+        assert_eq!(project_skills, [LATE_SKILL]);
     }
 
     #[test]
