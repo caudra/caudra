@@ -14,7 +14,9 @@ import {
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { usePanel } from "@/router"
-import { ADDING, useApp } from "@/store"
+import { nodeOf, type NodeId } from "@/lib/node"
+import { MachineName } from "@/nodes/machine"
+import { ADDING, projectsOf, sessionNode, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import type { ConnectionState } from "./connection"
 import { consoleContext, type ConsoleLine } from "./console"
@@ -50,7 +52,8 @@ const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 export default function BrowserPanel() {
   const { sessionId, search } = usePanel()
   const online = useApp((state) => state.connection === "online")
-  const projects = useApp((state) => state.projectTree)
+  const node = useApp((state) => (sessionId ? sessionNode(state, sessionId) : nodeOf(state.group)))
+  const projects = useApp((state) => projectsOf(state, node))
   const cwd = useApp((state) =>
     sessionId ? (state.sessions[sessionId]?.cwd ?? null) : (state.group?.root ?? null)
   )
@@ -70,6 +73,7 @@ export default function BrowserPanel() {
           key={project.id}
           project={project.id}
           name={project.name}
+          node={node}
           requested={search.tab}
         />
       ) : (
@@ -97,10 +101,12 @@ export default function BrowserPanel() {
 function ProjectBrowser({
   project,
   name,
+  node,
   requested
 }: {
   project: string
   name: string
+  node: NodeId
   requested?: string
 }) {
   const { setPanel, sessionId } = usePanel()
@@ -112,7 +118,7 @@ function ProjectBrowser({
         ? undefined
         : { action: { label: "Open chat", onClick: () => setPanel("chat") } }
     )
-  const browser = useBrowser(project, requested, (payload, error) => {
+  const browser = useBrowser(project, node, requested, (payload, error) => {
     if (!sessionId) return
     const outcome = receiveGrab(payload, error, (context) => addContext(sessionId, context))
     if (outcome && "error" in outcome) toast.error(outcome.error)
@@ -193,6 +199,7 @@ function ProjectBrowser({
         <span className="truncate" title={name}>
           {name}
         </span>
+        <MachineName node={node} />
         <span>Experimental</span>
       </div>
       {status?.unsandboxed && <UnsandboxedNotice cause={status.unsandboxed} />}

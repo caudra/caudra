@@ -36,11 +36,15 @@ import {
   type StoreDeps,
   type TokenStorage,
 } from "@/store"
-import { HELD_PATH, sessionPath, takeOverPath } from "@/sessions/api"
-import { TERMINALS_PATH } from "@/terminal/api"
+import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import { projectsPath } from "@/projects/api"
+import { heldPath, sessionPath, takeOverPath } from "@/sessions/api"
+import { terminalsPath } from "@/terminal/api"
 import {
   CLOSE_UNANSWERED,
   DIRECTORY_ASKS_AT_ONCE,
+  linkEndedText,
   NOT_CONNECTED,
   openFailure,
   SESSION_IN_USE,
@@ -49,6 +53,10 @@ import {
   TRY_AGAIN,
   TOO_BIG_TO_SHOW,
 } from "@/store/chat"
+
+const HELD_PATH = heldPath()
+const TERMINALS_PATH = terminalsPath()
+const LINKED = nodeIdSchema.parse("L".repeat(43))
 
 const SESSION = "s1"
 const REFUSED = "still sending an earlier replay"
@@ -2244,4 +2252,83 @@ test("signing out clears what failed while signed in", async () => {
   await store.getState().refresh()
 
   expect(store.getState()).toMatchObject({ connection: "signed-out", chatError: null, listError: null, devicesError: null })
+})
+
+/** A page talking to the server's own agent and to `linked`, on `LINKED`. */
+function startLinked(own: ScriptedAgent, linked: ScriptedAgent) {
+  const nodes: NodeId[] = []
+  const started = start(own, {
+    fetch: (async (path: string | URL | Request) =>
+      String(path) === projectsPath(LINKED) ? Response.json([]) : Response.json({ ticket: "ticket" })) as typeof globalThis.fetch,
+    openSocket: async (_, node) => {
+      nodes.push(node)
+      return node === LINKED ? linked.socket() : own.socket()
+    },
+  })
+  return { ...started, nodes }
+}
+
+async function openLinked(store: AppStore) {
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+}
+
+test("a session on a linked node loads over that node's socket, and its asks answer there", async () => {
+  const own = new ScriptedAgent()
+  const linked = new ScriptedAgent()
+  const { store, nodes } = startLinked(own, linked)
+
+  await openLinked(store)
+  linked.push(permission(SESSION))
+  await until(() => store.getState().sessions[SESSION]!.asks.length === 1)
+  const [ask] = store.getState().sessions[SESSION]!.asks
+  store.getState().answer(ask!.requestId, ALLOWED)
+
+  expect(nodes).toEqual([LINKED])
+  expect(linked.loads().map((params) => params.sessionId)).toEqual([SESSION])
+  expect(own.methods()).toEqual([])
+  expect(ask!.requestId).toBe(`${LINKED}:${ASKED}`)
+  expect(await answered(linked)).toEqual([{ jsonrpc: "2.0", id: ASKED, result: ALLOWED }])
+  expect(store.getState().chatConnection).toBe("idle")
+  expect(store.getState().nodeChats[LINKED]?.connection).toBe("open")
+})
+
+test("a linked node's lost link reconnects with backoff", async () => {
+  const own = new ScriptedAgent()
+  const linked = new ScriptedAgent()
+  const { store, retries, fireTimers, nodes } = startLinked(own, linked)
+  await openLinked(store)
+
+  linked.dropLatest(LINK_LOST_CLOSE)
+  await until(() => retries.length === 1)
+  expect(store.getState().nodeChats[LINKED]).toMatchObject({ connection: "reconnecting", ended: null })
+  fireTimers()
+  await until(() => linked.loads().length === 2)
+
+  expect(retries).toEqual([RETRY_FIRST_MS])
+  expect(nodes).toEqual([LINKED, LINKED])
+  expect(store.getState().nodeChats[LINKED]?.connection).toBe("open")
+})
+
+test.each([
+  [LINK_REFUSED_CLOSE, "refused" as const],
+  [LINK_VERSION_CLOSE, "version" as const],
+])("a linked node's socket closed with %d says why and stops until the session is opened again", async (code, end) => {
+  const own = new ScriptedAgent()
+  const linked = new ScriptedAgent()
+  const { store, retries, nodes } = startLinked(own, linked)
+  await openLinked(store)
+
+  linked.dropLatest(code)
+  await until(() => store.getState().nodeChats[LINKED]?.ended === end)
+
+  expect(retries).toEqual([])
+  expect(store.getState().nodeChats[LINKED]?.connection).toBe("idle")
+  expect(linkEndedText(store.getState(), LINKED)).toBe(LINK_END_TEXT[end])
+  expect(linkEndedText(store.getState(), SELF_NODE)).toBeNull()
+
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: LINKED })
+  await until(() => linked.loads().length === 2)
+  expect(nodes).toEqual([LINKED, LINKED])
+  expect(store.getState().nodeChats[LINKED]).toMatchObject({ connection: "open", ended: null })
 })

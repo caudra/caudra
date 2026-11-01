@@ -8,6 +8,7 @@ import { createBtwSlice, type BtwState } from "@/store/btw"
 import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
+import { createNodesSlice, type NodesState } from "@/store/nodes"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
 import { createSessionsSlice, type SessionsState } from "@/store/sessions"
 import { createShellSlice, type ShellState } from "@/store/shell"
@@ -20,6 +21,7 @@ export * from "@/store/btw"
 export * from "@/store/changes"
 export * from "@/store/composer"
 export * from "@/store/devices"
+export * from "@/store/nodes"
 export * from "@/store/projects"
 export * from "@/store/sessions"
 export * from "@/store/shell"
@@ -28,8 +30,8 @@ export * from "@/store/terminals"
 
 /** The page's one store: the server connection, the chat over it, the
  * sessions the sidebar lists, the projects and worktrees it groups them
- * under, what each session does, the terminals beside the chat, and the
- * browsers signed in. */
+ * under, what each session does, the terminals beside the chat, the
+ * browsers signed in, and the nodes linked. */
 export type AppState = ShellState &
   BrowserState &
   BtwState &
@@ -40,7 +42,8 @@ export type AppState = ShellState &
   ProjectsState &
   StatusState &
   TerminalsState &
-  DevicesState
+  DevicesState &
+  NodesState
 export type AppStore = StoreApi<AppState>
 export type StoreDeps = ChatDeps & Partial<Pick<TerminalDeps, "openTerminalSocket" | "tabStorage">>
 
@@ -57,6 +60,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     ...createStatusSlice(deps)(...slice),
     ...createTerminalsSlice(deps)(...slice),
     ...createDevicesSlice(deps.fetch, deps.storage)(...slice),
+    ...createNodesSlice(deps.fetch, deps.storage)(...slice),
   }))
   store.subscribe((state, previous) => {
     if (state.connection === "online" && previous.connection !== "online") {
@@ -65,7 +69,7 @@ export function createAppStore(deps: StoreDeps): AppStore {
     }
     if (state.connection === "signed-out" && previous.connection !== "signed-out") {
       state.stopStatus()
-      store.setState({ chatError: null, listError: null, devicesError: null, search: null })
+      store.setState({ chatError: null, listError: null, devicesError: null, nodesError: null, search: null })
     }
   })
   return store

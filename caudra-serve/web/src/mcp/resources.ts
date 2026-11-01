@@ -4,7 +4,7 @@ import { MCP_RESOURCES_FEATURE, type McpRead, type McpResource, type McpResource
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, type Attachment, type Context } from "@/composer/draft"
 import { MAX_SUGGESTIONS, type Suggestion } from "@/composer/suggestions"
 import { randomId } from "@/lib/random-id"
-import { useApp } from "@/store"
+import { sessionFeatures, useApp } from "@/store"
 
 const MCP_SUGGESTION = "mcp:"
 const TARGET_SEPARATOR = "\n"
@@ -106,7 +106,7 @@ export function resourceSuggestions(listing: McpResources | null, query: string)
 /** The session's MCP resources, asked for once `wanted`, and again each time
  * it turns on while a server is still starting. */
 export function useMcpResources(sessionId: string, wanted: boolean): McpResources | null {
-  const supported = useApp((state) => state.serverFeatures.includes(MCP_RESOURCES_FEATURE))
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(MCP_RESOURCES_FEATURE))
   const mcpResources = useApp((state) => state.mcpResources)
   const [listing, setListing] = useState<McpResources | null>(null)
   const stale = listing === null || listing.connecting

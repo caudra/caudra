@@ -1,3 +1,4 @@
+import type { NodeId } from "@/lib/node"
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const STATUS_PATH = "/api/status"
@@ -22,10 +23,21 @@ export interface Subagent {
   started_at_ms: number
 }
 
+export type ProcessKind = "tui" | "headless" | "server"
+
+/** The process of a linked node that holds a session. */
+export interface HeldBy {
+  node: NodeId
+  instance: string
+  kind: ProcessKind
+}
+
 /** One session as the server tells it. `holder` is null once the session
  * is open nowhere; `state` is null where its holder does not say. */
 export interface SessionStatus {
   session: string
+  /** The node that holds the session, the server's own when absent. */
+  node?: NodeId
   state: PaneState | null
   subagents: Subagent[]
   /** The subagents still running that are not listed. */
@@ -33,6 +45,9 @@ export interface SessionStatus {
   holder: Holder | null
   /** The server closed the session, which has not stopped yet. */
   stopping?: boolean
+  held_by?: HeldBy
+  /** The link of the process that holds it ended; it may still run there. */
+  offline?: boolean
 }
 
 export type StatusEvent =

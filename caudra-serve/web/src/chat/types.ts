@@ -15,6 +15,7 @@ import type {
 import type { Interrupted, SubagentReport, SubagentState } from "@/acp/meta"
 import type { StructuredTool, StructuredEvent, StructuredNotification } from "@/acp/structured"
 import type { TaskReport } from "@/acp/tasks"
+import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
 
 export type RequestId = string | number | null
@@ -127,6 +128,8 @@ export type TakeOverWhen = "idle" | "now"
 
 export interface ChatSession {
   id: string
+  /** The node that holds the session, which every request about it goes to. */
+  node: NodeId
   /** Where the session runs; `null` while the server's list is consulted. */
   cwd: string | null
   /** The server does not list the session the address named. */

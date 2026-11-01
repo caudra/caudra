@@ -9,6 +9,7 @@ import {
   type SessionStatus,
   type StatusEvent,
 } from "@/status/stream"
+import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import type { AppState } from "@/store"
 import { UNAUTHORIZED, type Fetch, type TokenStorage } from "@/store/shell"
 
@@ -57,6 +58,16 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
     /** The server ended the stream at its age, so the next opens at once and
      * what was heard stays live until its snapshot replaces it. */
     let renewed = false
+    /** The linked nodes the page asked the hub about, so rows of their
+     * sessions can name their machine. */
+    const named = new Set<NodeId>()
+
+    function nameNodes(statuses: SessionStatus[]) {
+      const unnamed = statuses.map(nodeOf).filter((node) => node !== SELF_NODE && !named.has(node))
+      if (unnamed.length === 0) return
+      for (const node of unnamed) named.add(node)
+      void get().refreshNodes()
+    }
 
     function hear(event: StatusEvent) {
       if (event.kind === SNAPSHOT_EVENT) {
@@ -65,7 +76,9 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
           statuses: Object.fromEntries(event.sessions.map((status) => [status.session, status])),
           statusLive: true,
         })
+        nameNodes(event.sessions)
       } else if (event.kind === STATUS_EVENT) {
+        nameNodes([event.status])
         const state = get()
         const previous = state.statuses[event.status.session]
         const finished =

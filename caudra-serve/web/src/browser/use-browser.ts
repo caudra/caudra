@@ -8,6 +8,7 @@ import {
   useState
 } from "react"
 import { signedIn } from "@/lib/api"
+import type { NodeId } from "@/lib/node"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import { browserClient, type Frame, type Viewer } from "./client"
@@ -25,10 +26,11 @@ const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
 export function useBrowser(
   project: string,
+  node: NodeId,
   requested: string | undefined,
   onGrab: (payload: unknown, error: string | null) => void
 ) {
-  const client = useMemo(() => browserClient(project, signedIn(fetch, localStorage)), [project])
+  const client = useMemo(() => browserClient(project, signedIn(fetch, localStorage), location, node), [project, node])
   const [visible, setVisible] = useState(!document.hidden)
   const [status, setStatus] = useState<BrowserStatus | null>(null)
   const [connection, setConnection] = useState<ConnectionState>("connecting")

@@ -3,7 +3,7 @@ import { z } from "zod"
 
 import { Refused, type Send } from "@/lib/api"
 import type { ListedSession } from "@/sessions/api"
-import { SELF_PREFIX } from "@/lib/node"
+import { nodePrefix, type NodeId } from "@/lib/node"
 
 export const MAX_SUGGESTIONS = 30
 const COMMAND_TOKEN = /^\/(\S+)/
@@ -24,7 +24,7 @@ export interface Suggestion {
   /** The heading the suggestion lists under, when it differs from the one before. */
   group?: string
 }
-export type FileProvider = (worktreeId: string, query: string, signal: AbortSignal) => Promise<string[]>
+export type FileProvider = (worktreeId: string, query: string, signal: AbortSignal, node?: NodeId) => Promise<string[]>
 export interface TokenRange {
   kind: "command" | "mention"
   start: number
@@ -120,10 +120,10 @@ export function sessionSuggestions(
 const pathsSchema = z.array(z.string()).max(1000)
 
 export function fileProvider(send: Send): FileProvider {
-  return async (worktreeId, query, signal) => {
+  return async (worktreeId, query, signal, node) => {
     try {
       const response = await send(
-        `${SELF_PREFIX}/worktrees/${encodeURIComponent(worktreeId)}/quick-open?q=${encodeURIComponent(query)}`,
+        `${nodePrefix(node)}/worktrees/${encodeURIComponent(worktreeId)}/quick-open?q=${encodeURIComponent(query)}`,
         { signal }
       )
       return pathsSchema

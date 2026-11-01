@@ -1,6 +1,7 @@
 import type { z } from "zod"
 
 import { Refused, signedIn, type Send } from "@/lib/api"
+import type { NodeId } from "@/lib/node"
 import { SignedOut } from "@/store/shell"
 import {
   frameTicketSchema,
@@ -28,12 +29,14 @@ export function mediaRequest(path: string, init?: RequestInit) {
 
 export function sourceUrl(
   source: MediaSource,
-  tree: { id: string; root: string } | null = null
+  tree: { id: string; root: string } | null = null,
+  node?: NodeId
 ): string {
-  if (source.type === "media") return mediaUrl(source.sha256)
+  if (source.type === "media") return mediaUrl(source.sha256, node)
   const url = worktreeImageUrl(
     source.path,
-    source.worktreeId ? { id: source.worktreeId, root: "" } : tree
+    source.worktreeId ? { id: source.worktreeId, root: "" } : tree,
+    node
   )
   if (!url) throw new Error("This file is outside the current worktree.")
   return source.includeIgnored ? `${url}&include_ignored=true` : url
@@ -54,11 +57,12 @@ export function mediaError(error: unknown): string {
 export async function frameTicket(
   hash: string,
   signal: AbortSignal,
-  send: Send = mediaRequest
+  send: Send = mediaRequest,
+  node?: NodeId
 ): Promise<string> {
-  const response = await send(frameTicketUrl(hash), { method: "POST", signal })
+  const response = await send(frameTicketUrl(hash, node), { method: "POST", signal })
   const { url } = frameTicketSchema.parse(await response.json())
-  if (!url.startsWith(`${mediaUrl(hash)}/frame?`))
+  if (!url.startsWith(`${mediaUrl(hash, node)}/frame?`))
     throw new Error("The preview ticket belongs to another media item.")
   return url
 }
@@ -69,9 +73,10 @@ async function sourceTicket<T extends { url: string }>(
   schema: z.ZodType<T>,
   signal: AbortSignal,
   tree: { id: string; root: string } | null,
-  send: Send
+  send: Send,
+  node?: NodeId
 ): Promise<T> {
-  const sourcePath = new URL(sourceUrl(source, tree), location.origin)
+  const sourcePath = new URL(sourceUrl(source, tree, node), location.origin)
   const base =
     source.type === "media" ? sourcePath.pathname : sourcePath.pathname.replace(/\/read$/, "")
   const path = sourcePath.searchParams.get("path")
@@ -99,24 +104,27 @@ export function playTicket(
   source: MediaSource,
   signal: AbortSignal,
   tree: { id: string; root: string } | null = null,
-  send: Send = mediaRequest
+  send: Send = mediaRequest,
+  node?: NodeId
 ) {
-  return sourceTicket(source, "play", playTicketSchema, signal, tree, send)
+  return sourceTicket(source, "play", playTicketSchema, signal, tree, send, node)
 }
 
 export async function svgFrameTicket(
   source: MediaSource,
   signal: AbortSignal,
   tree: { id: string; root: string } | null = null,
-  send: Send = mediaRequest
+  send: Send = mediaRequest,
+  node?: NodeId
 ) {
-  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send)).url
+  return (await sourceTicket(source, "svg-frame", svgFrameTicketSchema, signal, tree, send, node)).url
 }
 
 export async function imageBlob(
   source: ImageSource,
   signal: AbortSignal,
-  tree: { id: string; root: string } | null = null
+  tree: { id: string; root: string } | null = null,
+  node?: NodeId
 ): Promise<Blob> {
   let blob: Blob
   if (source.type === "base64") {
@@ -126,7 +134,7 @@ export async function imageBlob(
       type: source.media_type
     })
   } else {
-    const url = sourceUrl(source, tree)
+    const url = sourceUrl(source, tree, node)
     blob = await (await mediaRequest(url, { signal })).blob()
   }
   if (!IMAGE_TYPES.has(blob.type.split(";")[0]))

@@ -16,7 +16,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { usePhoneLayout } from "@/hooks/use-mobile"
-import { useApp } from "@/store"
+import { chatOpenFor, useApp } from "@/store"
 
 const NEAR_END_PX = 80
 
@@ -76,7 +76,7 @@ export default function BtwPanel({ sessionId }: { sessionId: string }) {
   const btwCancel = useApp((state) => state.btwCancel)
   const receiveBtw = useApp((state) => state.receiveBtw)
   const ready = useApp(
-    (state) => state.chatConnection === "open" && state.sessions[sessionId]?.readiness === "ready"
+    (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
   )
   const phone = usePhoneLayout()
   const titleId = useId()

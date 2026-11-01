@@ -8,6 +8,7 @@ import {
 } from "@/components/ui/sidebar"
 import { DevicesPanel } from "@/devices/devices-panel"
 import { serverVersion } from "@/lib/server-status"
+import { NodesPanel } from "@/nodes/nodes-panel"
 import { ProjectTree } from "@/projects/project-tree"
 import { SearchBox, SessionList } from "@/sessions/session-list"
 import { useApp } from "@/store"
@@ -70,6 +71,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
       </SidebarContent>
       <SidebarFooter className="gap-1 px-2 py-3">
         {online && <DevicesPanel />}
+        {online && <NodesPanel />}
         <span className="px-2 text-xs text-muted-foreground" data-testid="server-version">
           {version}
         </span>

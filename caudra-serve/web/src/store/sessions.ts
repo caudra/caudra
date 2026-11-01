@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
+import { nodeOf } from "@/lib/node"
 import { undoToast } from "@/lib/toast"
 import type { SessionGroup } from "@/projects/api"
 import {
@@ -61,7 +62,8 @@ export function createSessionsSlice(
   storage: TokenStorage
 ): StateCreator<AppState, [], [], SessionsState> {
   return (set, get) => {
-    const api = sessionsApi(fetch, storage)
+    /** The session routes of the node the picked row is on. */
+    const api = (group = get().group) => sessionsApi(fetch, storage, nodeOf(group))
     const message = (error: unknown) => failureText(error, get().refresh)
     /** Counts lists and searches asked for, so only the latest one shows. */
     let listing = 0
@@ -90,10 +92,11 @@ export function createSessionsSlice(
     }
 
     async function apply(row: ListedSession, change: SessionPatch) {
+      const group = get().group
       if (change.title !== undefined) {
         const title = await renameSession(
           { sessionId: row.id, title: change.title },
-          api.patch,
+          api(group).patch,
           get().sessions[row.id]?.readiness === "ready" ||
             get().statuses[row.id]?.holder === "server",
           () => get().canRenameSession(),
@@ -102,8 +105,7 @@ export function createSessionsSlice(
         get().sessionRenamed(row.id, title)
         return
       }
-      const group = get().group
-      const placement = await api.patch(row.id, change)
+      const placement = await api(group).patch(row.id, change)
       const updated = { ...row, ...placement }
       const { listed, archived, search } = get()
       const replace = (rows: ListedSession[] | null, belongs: boolean) => {
@@ -186,7 +188,7 @@ export function createSessionsSlice(
         ? archived
           ? get().listSessions(cursor, true)
           : get().listSessions(cursor)
-        : api.grouped(group.sessions, cursor, archived)
+        : api(group).grouped(group.sessions, cursor, archived)
     }
 
     async function refreshSessions() {
@@ -195,7 +197,7 @@ export function createSessionsSlice(
       try {
         const [page, held] = await Promise.all([
           listPage(group),
-          api.held().catch((): HeldSession[] => []),
+          api(group).held().catch((): HeldSession[] => []),
         ])
         if (attempt !== listing) {
           return
@@ -342,7 +344,7 @@ export function createSessionsSlice(
         const attempt = ++searching
         set({ search: { words: trimmed, matches: null, error: null } })
         try {
-          const matches = await api.search(trimmed, get().group?.root ?? null)
+          const matches = await api().search(trimmed, get().group?.root ?? null)
           if (attempt === searching) {
             set({ search: { words: trimmed, matches, error: null } })
           }

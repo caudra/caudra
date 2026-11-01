@@ -1,6 +1,7 @@
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import { type Closed, type FlowEffect, type FlowEvent, startFlow, step } from "@/terminal/flow"
-import { SELF_PREFIX } from "@/lib/node"
+import { LINK_END_TEXT, linkEnd } from "@/lib/link-end"
+import { nodePrefix, type NodeId } from "@/lib/node"
 
 export const TERMINAL_PROTOCOL = "caudra.terminal"
 /** The first byte of each frame the server sends says what the rest is. */
@@ -59,9 +60,14 @@ interface Resumed {
 
 const decoder = new TextDecoder()
 
-export function terminalSocketUrl(location: Pick<Location, "protocol" | "host">, id: number, cursor: number): string {
+export function terminalSocketUrl(
+  location: Pick<Location, "protocol" | "host">,
+  id: number,
+  cursor: number,
+  node?: NodeId
+): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:"
-  return `${scheme}//${location.host}${SELF_PREFIX}/terminals/${id}/connect?cursor=${cursor}`
+  return `${scheme}//${location.host}${nodePrefix(node)}/terminals/${id}/connect?cursor=${cursor}`
 }
 
 /** Opens a terminal's WebSocket; output and the control frame arrive as binary frames. */
@@ -219,6 +225,9 @@ export class TerminalLink {
       case "ended":
         this.deps.ended(this.id)
         break
+      case "stopped":
+        this.screen.write(this.encoder.encode(`\r\n[${LINK_END_TEXT[effect.why]}]\r\n`), () => undefined)
+        break
     }
   }
 
@@ -257,9 +266,9 @@ function closedBy(code: number): Closed {
       return "exited"
     case FELL_BEHIND_CLOSE:
       return "behind"
-    default:
-      return "dropped"
   }
+  const end = linkEnd(code)
+  return end ?? "dropped"
 }
 
 /** The server no longer runs the terminal a ticket was asked for. */

@@ -56,7 +56,7 @@ import {
 import McpPicker from "@/mcp/picker"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { recall, StoreContext, useApp } from "@/store"
+import { projectsOf, recall, sessionFeatures, StoreContext, useApp } from "@/store"
 import type { ListedSession } from "@/sessions/api"
 
 import "@/composer/composer.css"
@@ -95,7 +95,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
   const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
-  const btw = useApp((state) => state.serverFeatures.includes(BTW_FEATURE))
+  const btw = useApp((state) => sessionFeatures(state, session.id).includes(BTW_FEATURE))
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const askBtw = useApp((state) => state.askBtw)
   const commands = useMemo(
@@ -106,15 +106,15 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     [btw, listedCommands]
   )
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
-  const projectTree = useApp((state) => state.projectTree)
+  const projectTree = useApp((state) => projectsOf(state, session.node))
   const findFiles = useApp((state) => state.findFiles)
   const history = useApp((state) => state.promptHistory[session.id] ?? NO_HISTORY)
   const storageError = useApp((state) => state.draftStorageError)
   const delivery = useApp((state) => state.delivery)
   const setDelivery = useApp((state) => state.setDelivery)
-  const pdf = useApp((state) => state.serverFeatures.includes(PDF_FEATURE))
+  const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
   const stop = useApp((state) => state.stop)
-  const mcp = useApp((state) => state.serverFeatures.includes(MCP_RESOURCES_FEATURE))
+  const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
   const mcpRead = useApp((state) => state.mcpRead)
   const addContext = useApp((state) => state.addContext)
   const [mcpOpen, setMcpOpen] = useState(false)
@@ -183,7 +183,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     const prefix = session.cwd === worktree.root ? "" : `${session.cwd.slice(worktree.root.length + 1)}/`
     const abort = new AbortController()
     const timer = setTimeout(() => {
-      void findFiles(worktree.id, fileQuery, abort.signal)
+      void findFiles(worktree.id, fileQuery, abort.signal, worktree.node)
         .then((found) => {
           if (abort.signal.aborted) return
           const visible = found.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length))

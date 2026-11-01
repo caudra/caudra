@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test"
 
+import { LINK_END_TEXT, LINK_LOST_CLOSE, LINK_REFUSED_CLOSE, LINK_VERSION_CLOSE } from "@/lib/link-end"
+import { nodeIdSchema } from "@/lib/node"
 import { HIGH_WATERMARK, LOW_WATERMARK, REPLAY_ALL } from "@/terminal/flow"
 import {
   CONTROL_TAG,
@@ -13,6 +15,7 @@ import {
   SCREEN_RESET,
   TerminalGone,
   TerminalLink,
+  terminalSocketUrl,
   type LinkDeps,
   type Screen,
   type SocketEvents,
@@ -517,4 +520,41 @@ test("a control frame's other fields change nothing but where live output starts
   expect(ended).toEqual([])
   expect(shown).toEqual([EARLIER])
   expect(socket!.closed).toBe(false)
+})
+
+test("a terminal whose node's link was lost reconnects with backoff", async () => {
+  const { opened, timers, settled, fire } = rig()
+  await settled()
+
+  opened[0]!.events.closed(LINK_LOST_CLOSE)
+  const delays = timers.map((timer) => timer.ms)
+  await fire()
+
+  expect(delays).toEqual([RETRY_FIRST_MS])
+  expect(opened).toHaveLength(2)
+})
+
+test.each([
+  [LINK_REFUSED_CLOSE, LINK_END_TEXT.refused],
+  [LINK_VERSION_CLOSE, LINK_END_TEXT.version],
+])("a terminal closed with %d says why and connects no more", async (code, why) => {
+  const { shown, opened, ended, timers, settled } = rig()
+  await settled()
+
+  opened[0]!.events.closed(code)
+
+  expect(shown.join("")).toContain(why)
+  expect(timers).toEqual([])
+  expect(ended).toEqual([])
+  expect(opened).toHaveLength(1)
+})
+
+test("a terminal's socket is addressed through its node", () => {
+  const location = { protocol: "https:", host: "hub.test" }
+  const linked = nodeIdSchema.parse("n".repeat(43))
+
+  expect(terminalSocketUrl(location, TERMINAL, 0)).toBe(`wss://hub.test/api/n/self/terminals/${TERMINAL}/connect?cursor=0`)
+  expect(terminalSocketUrl(location, TERMINAL, 0, linked)).toBe(
+    `wss://hub.test/api/n/${linked}/terminals/${TERMINAL}/connect?cursor=0`
+  )
 })

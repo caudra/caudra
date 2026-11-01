@@ -5,7 +5,7 @@ import { useNear } from "@/chat/near"
 import { promptMessageId } from "@/chat/timeline"
 import type { ChatItem } from "@/chat/types"
 import { changeTotals, MAY_MISS_EDITS } from "@/changes/tree"
-import { useApp } from "@/store"
+import { sessionFeatures, useApp } from "@/store"
 
 const TurnFiles = lazy(() => import("@/changes/turn-files"))
 
@@ -15,7 +15,7 @@ export function changedFilesLabel(count: number, additions: number, deletions: n
 
 /** Reads again what the session's last turn changed once it ends. */
 export function useTurnEndRefresh(sessionId: string, items: readonly ChatItem[], running: boolean) {
-  const supported = useApp((state) => state.serverFeatures.includes(CHANGES_FEATURE))
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(CHANGES_FEATURE))
   const refreshTurnChanges = useApp((state) => state.refreshTurnChanges)
   const ran = useRef(running)
   const prompt = items.findLast((item) => item.type === "message" && item.role === "user")
@@ -29,7 +29,7 @@ export function useTurnEndRefresh(sessionId: string, items: readonly ChatItem[],
 
 /** What the turn its prompt `messageId` started changed, under its last row. */
 export function TurnChanges({ sessionId, messageId }: { sessionId: string; messageId: string }) {
-  const supported = useApp((state) => state.serverFeatures.includes(CHANGES_FEATURE))
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(CHANGES_FEATURE))
   const complete = useApp((state) => state.turnChanges[sessionId]?.complete ?? false)
   const turn = useApp((state) => state.turnChanges[sessionId]?.turns[messageId])
   const loadChanges = useApp((state) => state.loadChanges)

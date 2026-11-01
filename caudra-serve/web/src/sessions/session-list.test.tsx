@@ -6,8 +6,8 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { SidebarProvider } from "@/components/ui/sidebar"
 import type { SessionGroup } from "@/projects/api"
 import {
-  HELD_PATH,
-  SEARCH_PATH,
+  heldPath,
+  searchPath,
   type ListedSession,
   type SessionMatch,
   type SessionPage,
@@ -22,6 +22,9 @@ import {
   SHOW_MORE,
 } from "@/sessions/session-list"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+const HELD_PATH = heldPath()
+const SEARCH_PATH = searchPath()
 
 const APP = "/work/app"
 const DOCS = "/work/docs"

@@ -1,8 +1,7 @@
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
-import { SELF_PREFIX } from "@/lib/node"
+import { nodePrefix, type NodeId } from "@/lib/node"
 
-export const TERMINALS_PATH = `${SELF_PREFIX}/terminals`
 const NOT_FOUND = 404
 
 /** A terminal the server runs, as it lists them. */
@@ -24,12 +23,17 @@ export interface TerminalsApi {
   ticket: (id: number) => Promise<string>
 }
 
-export function terminalPath(id: number): string {
-  return `${TERMINALS_PATH}/${id}`
+export function terminalsPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/terminals`
 }
 
-/** The terminal routes, as the signed-in browser. */
-export function terminalsApi(fetch: Fetch, storage: TokenStorage): TerminalsApi {
+export function terminalPath(id: number, node?: NodeId): string {
+  return `${terminalsPath(node)}/${id}`
+}
+
+/** A node's terminal routes, as the signed-in browser. */
+export function terminalsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): TerminalsApi {
+  const terminals = terminalsPath(node)
   async function call(path: string, method: string, body?: unknown): Promise<Response> {
     const token = storage.getItem(DEVICE_TOKEN)
     const response = await fetch(path, {
@@ -40,7 +44,7 @@ export function terminalsApi(fetch: Fetch, storage: TokenStorage): TerminalsApi 
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
-    if (response.status === NOT_FOUND && path !== TERMINALS_PATH) {
+    if (response.status === NOT_FOUND && path !== terminals) {
       throw new TerminalGone((await response.text()) || `${response.status}`)
     }
     if (!response.ok) {
@@ -49,16 +53,16 @@ export function terminalsApi(fetch: Fetch, storage: TokenStorage): TerminalsApi 
     return response
   }
   return {
-    list: async () => (await (await call(TERMINALS_PATH, "GET")).json()) as TerminalInfo[],
+    list: async () => (await (await call(terminals, "GET")).json()) as TerminalInfo[],
     open: async (cwd, resume) =>
-      (await (await call(TERMINALS_PATH, "POST", { cwd, resume })).json()) as TerminalInfo,
+      (await (await call(terminals, "POST", { cwd, resume })).json()) as TerminalInfo,
     resize: async (id, cols, rows) => {
-      await call(terminalPath(id), "PUT", { cols, rows })
+      await call(terminalPath(id, node), "PUT", { cols, rows })
     },
     close: async (id) => {
-      await call(terminalPath(id), "DELETE")
+      await call(terminalPath(id, node), "DELETE")
     },
     ticket: async (id) =>
-      ((await (await call(`${terminalPath(id)}/ticket`, "POST")).json()) as { ticket: string }).ticket,
+      ((await (await call(`${terminalPath(id, node)}/ticket`, "POST")).json()) as { ticket: string }).ticket,
   }
 }

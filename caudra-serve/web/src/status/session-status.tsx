@@ -1,9 +1,11 @@
-import { CircleAlertIcon, CircleIcon, LoaderCircleIcon, TerminalIcon } from "lucide-react"
+import { CircleAlertIcon, CircleIcon, CloudOffIcon, LoaderCircleIcon, MonitorIcon, TerminalIcon } from "lucide-react"
 import type { ReactNode } from "react"
 
 import { SidebarMenuSub, SidebarMenuSubItem } from "@/components/ui/sidebar"
+import type { NodeId } from "@/lib/node"
+import { OFFLINE } from "@/nodes/nodes-panel"
 import type { PaneState, SessionStatus as Status } from "@/status/stream"
-import { useApp, type AppState } from "@/store"
+import { nodeLabel, useApp, type AppState } from "@/store"
 import { TaskLink } from "@/orchestration/task-link"
 
 export const IN_A_TERMINAL = "In a terminal"
@@ -66,17 +68,42 @@ export function useHasStatus(id: string): boolean {
   return useApp((state) => Object.hasOwn(state.statuses, id) || heldWhileNotLive(state, id))
 }
 
+function HolderNode({ node }: { node: NodeId }) {
+  const label = useApp((state) => nodeLabel(state, node))
+  return (
+    <>
+      <span aria-hidden>·</span>
+      <MonitorIcon aria-hidden className="size-3" />
+      <span className="truncate" data-testid="status-node">
+        {label}
+      </span>
+    </>
+  )
+}
+
 /** What the session does and who holds it open, as one line of a sidebar
  * row. A session open in a terminal that does not say what it does, as on
- * Windows, shows only where it is open. */
+ * Windows, shows only where it is open. A linked node's session whose
+ * holder went offline may still run there, so it says only that. */
 export function SessionStatus({ id }: { id: string }) {
   const status = useApp((state) => statusOf(state.statuses, id))
   const held = useApp((state) => heldWhileNotLive(state, id))
+  const holderNode = status?.held_by && <HolderNode node={status.held_by.node} />
+  if (status?.offline) {
+    return (
+      <StatusLine testId="session-status" holder={status.holder} offline>
+        <CloudOffIcon aria-hidden className="size-3" />
+        <span data-testid="status-label">{OFFLINE}</span>
+        {holderNode}
+      </StatusLine>
+    )
+  }
   if (status === undefined || status.state === null) {
     return status !== undefined || held ? (
       <StatusLine testId="session-status" holder="terminal">
         <TerminalIcon aria-hidden className="size-3" />
         <span>{IN_A_TERMINAL}</span>
+        {holderNode}
       </StatusLine>
     ) : null
   }
@@ -93,6 +120,7 @@ export function SessionStatus({ id }: { id: string }) {
           <span>{IN_TERMINAL}</span>
         </>
       )}
+      {holderNode}
     </StatusLine>
   )
 }
@@ -100,10 +128,12 @@ export function SessionStatus({ id }: { id: string }) {
 function StatusLine({
   testId,
   holder,
+  offline = false,
   children,
 }: {
   testId: string
   holder: Status["holder"]
+  offline?: boolean
   children: ReactNode
 }) {
   return (
@@ -111,6 +141,7 @@ function StatusLine({
       className="flex items-center gap-1 truncate text-xs text-muted-foreground"
       data-testid={testId}
       data-holder={holder ?? undefined}
+      data-offline={offline || undefined}
     >
       {children}
     </span>

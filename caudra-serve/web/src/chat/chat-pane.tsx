@@ -18,9 +18,10 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { baseName } from "@/lib/paths"
+import { MachineChip } from "@/nodes/machine"
 import { HeldBanner } from "@/sessions/held-banner"
 import { SessionTitle } from "@/sessions/session-title"
-import { terminalRefusal, useApp } from "@/store"
+import { chatConnectionOf, chatOpenFor, linkEndedText, sessionFeatures, sessionNode, terminalRefusal, useApp } from "@/store"
 import { TaskLink } from "@/orchestration/task-link"
 
 export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
@@ -178,7 +179,7 @@ export const SIDE_QUESTION = "Side question"
 
 /** Opens the side question panel, which loads the first time it opens. */
 function SideQuestion({ sessionId }: { sessionId: string }) {
-  const supported = useApp((state) => state.serverFeatures.includes(BTW_FEATURE))
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(BTW_FEATURE))
   const open = useApp((state) => state.btwOpen === sessionId)
   const setBtwOpen = useApp((state) => state.setBtwOpen)
   const [loaded, setLoaded] = useState(open)
@@ -216,7 +217,7 @@ function TurnAnnouncer({ session }: { session: ChatSession }) {
 
 function Session({ session }: { session: ChatSession }) {
   const running = session.turn !== null
-  const ready = useApp((state) => state.chatConnection === "open") && session.readiness === "ready"
+  const ready = useApp((state) => chatOpenFor(state, session.id)) && session.readiness === "ready"
   const outputPage = useApp((state) => state.outputPage)
   const stopChild = useApp((state) => state.stopChild)
   const context = useMemo(() => {
@@ -240,9 +241,12 @@ function Session({ session }: { session: ChatSession }) {
       <header className="chat-header flex flex-wrap items-center gap-3 border-b px-4 py-2">
         <div className="min-w-0 flex-1">
           <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
-          <p className="truncate font-mono text-xs text-muted-foreground" data-testid="session-cwd">
-            {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
-          </p>
+          <div className="flex min-w-0 items-center gap-2">
+            <MachineChip node={session.node} sessionId={session.id} />
+            <p className="truncate font-mono text-xs text-muted-foreground" data-testid="session-cwd">
+              {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
+            </p>
+          </div>
         </div>
         <SideQuestion sessionId={session.id} />
         <OpenInTerminal session={session} />
@@ -286,13 +290,25 @@ export function ChatPane({ intro }: { intro: ReactNode }) {
   )
   const newSession = useApp((state) => state.newSession)
   const error = useApp((state) => session?.failure ?? state.chatError)
-  const connection = useApp((state) => state.chatConnection)
+  const node = useApp((state) => sessionNode(state, state.activeSessionId))
+  const connection = useApp((state) => chatConnectionOf(state, node))
+  const ended = useApp((state) => linkEndedText(state, node))
+  const reconnectNode = useApp((state) => state.reconnectNode)
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {(error || connection === "reconnecting") && (
-        <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="chat-status">
-          {connection === "reconnecting" ? "Reconnecting to the chat…" : error}
-        </p>
+      {ended !== null ? (
+        <div role="alert" className="flex flex-wrap items-center gap-2 border-b px-4 py-1 text-xs" data-testid="link-ended">
+          <span>{ended}</span>
+          <Button size="sm" variant="outline" onClick={() => reconnectNode(node)} data-testid="reconnect-node">
+            Connect again
+          </Button>
+        </div>
+      ) : (
+        (error || connection === "reconnecting") && (
+          <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="chat-status">
+            {connection === "reconnecting" ? "Reconnecting to the chat…" : error}
+          </p>
+        )
       )}
       {session === null ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center text-sm">

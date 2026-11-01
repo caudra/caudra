@@ -1,0 +1,120 @@
+import { expect, test } from "bun:test"
+import { renderToStaticMarkup } from "react-dom/server"
+
+import { nodeIdSchema, SELF_NODE } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import { MachineChip, MachineName, REACH_TEXT } from "@/nodes/machine"
+import { createAppStore, machineOf, StoreContext, type AppStore, type Reach } from "@/store"
+
+const SESSION = "s1"
+const LABEL = "build box"
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const SHORT_LABEL = "rrrrrrrr…"
+
+const LISTED: LinkedNode = {
+  id: NODE,
+  label: LABEL,
+  kind: "remote",
+  online: true,
+  instances: [],
+  sessions: { total: 1, offline: 0 },
+  scopes: ["sessions"],
+  policy: null,
+  created_at: null,
+  last_seen: null,
+  revoked_at: null,
+}
+
+interface Seen {
+  ended?: "refused" | "version"
+  connection?: "open" | "reconnecting"
+  offline?: boolean
+  listed?: Partial<LinkedNode> | null
+}
+
+function store({ ended, connection = "open", offline = false, listed = {} }: Seen = {}): AppStore {
+  const app = createAppStore({
+    fetch: () => new Promise(() => undefined),
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  app.setState({
+    nodeChats: { [NODE]: { connection, ended: ended ?? null, features: [], models: null } },
+    nodeListing: { kind: "listed", nodes: listed === null ? [] : [{ ...LISTED, ...listed }] },
+    statuses: {
+      [SESSION]: { session: SESSION, node: NODE, state: "working", subagents: [], more: 0, holder: "server", offline },
+    },
+  })
+  app.getInitialState = app.getState
+  return app
+}
+
+function reach(app: AppStore): Reach | undefined {
+  return machineOf(app.getState(), NODE, SESSION)?.reach
+}
+
+test.each([
+  ["a link the hub refused", { ended: "refused", offline: true }, "refused"],
+  ["a version the hub does not speak", { ended: "version" }, "version"],
+  ["a holder that went offline", { offline: true, connection: "reconnecting" }, "offline"],
+  ["a node the hub lists offline", { listed: { online: false } }, "offline"],
+  ["a chat socket reconnecting", { connection: "reconnecting", listed: { policy: paused() } }, "reconnecting"],
+  ["a node whose owner paused control", { listed: { policy: paused() } }, "paused"],
+  ["an open link", {}, "online"],
+] as const)("%s reads as %p", (_, seen, expected) => {
+  expect(reach(store(seen))).toBe(expected)
+})
+
+function paused(): LinkedNode["policy"] {
+  return { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [] }
+}
+
+test("the server's own node names no machine", () => {
+  expect(machineOf(store().getState(), SELF_NODE, SESSION)).toBeNull()
+})
+
+test.each([
+  ["listed", {}, LABEL],
+  ["not listed yet", { listed: null }, SHORT_LABEL],
+] as const)("a machine %s is named %p", (_, seen, label) => {
+  expect(machineOf(store(seen).getState(), NODE)?.label).toBe(label)
+})
+
+test("the chip says what keeps a session's machine from reaching the page", () => {
+  const markup = renderToStaticMarkup(
+    <StoreContext.Provider value={store({ offline: true })}>
+      <MachineChip node={NODE} sessionId={SESSION} />
+    </StoreContext.Provider>
+  )
+
+  expect(markup).toContain(LABEL)
+  expect(markup).toContain(REACH_TEXT.offline)
+  expect(markup).toContain('data-reach="offline"')
+})
+
+test("an online machine's chip and a panel name only the machine", () => {
+  const markup = renderToStaticMarkup(
+    <StoreContext.Provider value={store()}>
+      <MachineChip node={NODE} sessionId={SESSION} />
+      <MachineName node={NODE} />
+    </StoreContext.Provider>
+  )
+
+  expect(markup).toContain(`On ${LABEL}`)
+  expect(markup).not.toContain(`· ${REACH_TEXT.online}`)
+})
+
+test("the server's own node shows no chip or panel name", () => {
+  const markup = renderToStaticMarkup(
+    <StoreContext.Provider value={store()}>
+      <MachineChip node={SELF_NODE} sessionId={SESSION} />
+      <MachineName node={SELF_NODE} />
+    </StoreContext.Provider>
+  )
+
+  expect(markup).toBe("")
+})

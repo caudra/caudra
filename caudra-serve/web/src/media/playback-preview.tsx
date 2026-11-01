@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
-import { mediaError, playTicket } from "./client"
-import { useMediaWorktree } from "./context"
+import { mediaError, mediaRequest, playTicket } from "./client"
+import { useMediaNode, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "./model"
 
@@ -98,6 +98,7 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
   const player = useRef<HTMLMediaElement | null>(null)
   const session = useRef<ReturnType<typeof playbackSession> | null>(null)
   const worktree = useMediaWorktree()
+  const node = useMediaNode()
   const [error, setError] = useState("")
   const key = mediaKey(item)
   const source = useRef(item.source)
@@ -109,12 +110,12 @@ export default function PlaybackPreview({ item }: { item: FileMedia }) {
     if (!player.current) return
     const playback = playbackSession(
       player.current,
-      (signal) => playTicket(source.current, signal, worktree()),
+      (signal) => playTicket(source.current, signal, worktree(), mediaRequest, node),
       setError
     )
     session.current = playback
     return () => playback.dispose()
-  }, [key, item.kind, worktree])
+  }, [key, item.kind, worktree, node])
   return (
     <section
       className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 overflow-auto p-4"

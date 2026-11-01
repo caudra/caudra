@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { SELF_NODE } from "@/lib/node"
 import { rankSessions, readVisits } from "@/palette/ranking"
 import { usePanel } from "@/router"
 import { sessionsApi, type ListedSession, type SessionMatch } from "@/sessions/api"
@@ -35,7 +36,7 @@ export default function Palette({
   const listed = useApp((state) => state.listed)
   const list = useApp((state) => state.listSessions)
   const worktree = useWorktree()
-  const client = useWorkbenchClient(worktree?.id ?? "")
+  const client = useWorkbenchClient(worktree?.id ?? "", worktree?.node)
   const { setPanel } = usePanel()
   const [query, setQuery] = useState("")
   const [selection, setSelection] = useState(0)
@@ -47,7 +48,7 @@ export default function Palette({
   const results = useRef<HTMLDivElement>(null)
   const trigger = useRef(document.activeElement)
   const visits = useMemo(() => readVisits(localStorage), [])
-  const api = useMemo(() => sessionsApi(fetch, localStorage), [])
+  const api = useMemo(() => sessionsApi(fetch, localStorage, SELF_NODE), [])
   const actionQuery = query.trimStart().startsWith(">")
   useEffect(() => {
     let disposed = false

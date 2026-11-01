@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import type { ChatSession } from "@/chat/types"
+import { nodeOf, SELF_NODE } from "@/lib/node"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { terminalsApi, type TerminalInfo } from "@/terminal/api"
@@ -50,6 +51,7 @@ export const EPHEMERAL_REFUSAL =
   "This server keeps its sessions only while it runs, and Caudra in a terminal does not find them."
 export const RECONNECTING_REFUSAL = "The chat is reconnecting to the server. Try again once it is back."
 export const CLOSED_REFUSAL = "The server closed it so its worktree could be removed. Reopen it first."
+export const ELSEWHERE_REFUSAL = "It runs on another machine, and the terminals here run on the server's."
 
 /** Why the session cannot open in a terminal now, or `null` when it can.
  * A session the chat holds opens once it let go, which takes the chat's
@@ -60,6 +62,9 @@ export function terminalRefusal(
 ): string | null {
   if (state.info?.ephemeral === true) {
     return EPHEMERAL_REFUSAL
+  }
+  if (nodeOf(session) !== SELF_NODE) {
+    return ELSEWHERE_REFUSAL
   }
   if (session.readiness === "ready" && state.chatConnection !== "open") {
     return RECONNECTING_REFUSAL
@@ -86,12 +91,13 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** The panel lists and opens the terminals of the server's own node. */
 const defaultSocket: OpenTerminalSocket = (id, cursor, ticket, events) =>
-  openTerminalSocket(terminalSocketUrl(location, id, cursor), ticket, events)
+  openTerminalSocket(terminalSocketUrl(location, id, cursor, SELF_NODE), ticket, events)
 
 export function createTerminalsSlice(deps: TerminalDeps): StateCreator<AppState, [], [], TerminalsState> {
   return (set, get) => {
-    const api = terminalsApi(deps.fetch, deps.storage)
+    const api = terminalsApi(deps.fetch, deps.storage, SELF_NODE)
     const openSocket = deps.openTerminalSocket ?? defaultSocket
     let restored = false
 

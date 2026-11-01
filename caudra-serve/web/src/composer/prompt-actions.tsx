@@ -4,14 +4,14 @@ import { toast } from "sonner"
 import { NEWER_SERVER, RETRY_FEATURE } from "@/acp/composer"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { StoreContext, useApp } from "@/store"
+import { chatOpenFor, sessionFeatures, StoreContext, useApp } from "@/store"
 
 export function EditPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
   const store = useContext(StoreContext)!
   const rewind = useApp((state) => state.rewindPrompt)
   const ready = useApp(
     (state) =>
-      state.chatConnection === "open" &&
+      chatOpenFor(state, sessionId) &&
       state.sessions[sessionId]?.readiness === "ready" &&
       state.sessions[sessionId]?.turn === null &&
       state.sessions[sessionId]?.asks.length === 0
@@ -74,7 +74,7 @@ export function EditPromptAction({ sessionId, messageKey }: { sessionId: string;
 }
 
 export function RetryPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
-  const supported = useApp((state) => state.serverFeatures.includes(RETRY_FEATURE))
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(RETRY_FEATURE))
   const last = useApp(
     (state) =>
       state.sessions[sessionId]?.items.findLast((item) => item.type === "message" && item.role === "user")
@@ -82,7 +82,7 @@ export function RetryPromptAction({ sessionId, messageKey }: { sessionId: string
   )
   const ready = useApp(
     (state) =>
-      state.chatConnection === "open" &&
+      chatOpenFor(state, sessionId) &&
       state.sessions[sessionId]?.readiness === "ready" &&
       state.sessions[sessionId]?.turn === null &&
       state.sessions[sessionId]?.asks.length === 0

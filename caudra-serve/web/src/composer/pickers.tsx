@@ -18,7 +18,7 @@ import {
   SelectTrigger,
   SelectValue
 } from "@/components/ui/select"
-import { useApp } from "@/store"
+import { modelsOf, sessionNode, useApp } from "@/store"
 
 const PICKERS = [MODEL_OPTION, EFFORT_OPTION, MODE_OPTION, PERMISSIONS_OPTION]
 type SelectOption = Extract<SessionConfigOption, { type: "select" }>
@@ -81,7 +81,7 @@ function Picker({ option, ready }: { option: SelectOption; ready: boolean }) {
 }
 
 function ModelPicker({ option, ready }: { option: SelectOption; ready: boolean }) {
-  const catalog = useApp((state) => state.modelCatalog)
+  const catalog = useApp((state) => modelsOf(state, sessionNode(state, state.activeSessionId)))
   const refreshModels = useApp((state) => state.refreshModels)
   const favoriteModel = useApp((state) => state.favoriteModel)
   const setOption = useApp((state) => state.setOption)

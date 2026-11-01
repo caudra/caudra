@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { DownloadIcon } from "lucide-react"
 
 import { downloadBlob, mediaError, mediaRequest, sourceUrl } from "./client"
-import { useMediaWorktree } from "./context"
+import { useMediaNode, useMediaWorktree } from "./context"
 import type { MediaSource } from "./model"
 import { boundedBlob, DOWNLOAD_BYTES } from "./resource"
 
@@ -16,6 +16,7 @@ export function Download({
   contents?: string
 }) {
   const worktree = useMediaWorktree()
+  const node = useMediaNode()
   const pending = useRef<AbortController | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -34,7 +35,7 @@ export function Download({
             const result =
               contents === undefined
                 ? await boundedBlob(
-                    await mediaRequest(sourceUrl(source, worktree()), {
+                    await mediaRequest(sourceUrl(source, worktree(), node), {
                       signal: controller.signal
                     }),
                     DOWNLOAD_BYTES

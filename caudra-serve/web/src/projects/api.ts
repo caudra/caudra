@@ -1,15 +1,17 @@
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
-import { SELF_PREFIX } from "@/lib/node"
+import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 
-export const PROJECTS_PATH = `${SELF_PREFIX}/projects`
-
-export function projectWorktreesPath(projectId: string): string {
-  return `${PROJECTS_PATH}/${encodeURIComponent(projectId)}/worktrees`
+export function projectsPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/projects`
 }
 
-export function worktreePath(worktreeId: string): string {
-  return `${SELF_PREFIX}/worktrees/${encodeURIComponent(worktreeId)}`
+export function projectWorktreesPath(projectId: string, node?: NodeId): string {
+  return `${projectsPath(node)}/${encodeURIComponent(projectId)}/worktrees`
+}
+
+export function worktreePath(worktreeId: string, node?: NodeId): string {
+  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(worktreeId)}`
 }
 
 /** A project's or a worktree's row: its root, and where the server lists
@@ -17,14 +19,18 @@ export function worktreePath(worktreeId: string): string {
 export interface SessionGroup {
   root: string
   sessions: string
+  /** The node the row is on, the server's own when absent. */
+  node?: NodeId
 }
 
 export function projectGroup(project: Project): SessionGroup {
-  return { root: project.root, sessions: `${PROJECTS_PATH}/${encodeURIComponent(project.id)}/sessions` }
+  const sessions = `${projectsPath(project.node)}/${encodeURIComponent(project.id)}/sessions`
+  return { root: project.root, sessions, ...(project.node ? { node: project.node } : {}) }
 }
 
 export function worktreeGroup(worktree: Worktree): SessionGroup {
-  return { root: worktree.root, sessions: `${worktreePath(worktree.id)}/sessions` }
+  const sessions = `${worktreePath(worktree.id, worktree.node)}/sessions`
+  return { root: worktree.root, sessions, ...(worktree.node ? { node: worktree.node } : {}) }
 }
 
 export interface ProjectSession {
@@ -42,6 +48,8 @@ export interface Worktree {
   /** The main checkout, which is never removed. */
   main: boolean
   sessions: ProjectSession[]
+  /** The node that listed it, the server's own when absent. */
+  node?: NodeId
 }
 
 /** A directory sessions work in or a user added, a git repository once
@@ -54,6 +62,8 @@ export interface Project {
   worktrees: Worktree[] | null
   /** The sessions in none of its checkouts. */
   sessions: ProjectSession[]
+  /** The node that listed it, the server's own when absent. */
+  node?: NodeId
 }
 
 /** Whether a listed checkout, or a project outside git, holds `cwd`. */
@@ -73,19 +83,28 @@ export interface ProjectsApi {
 
 const JSON_BODY = { "Content-Type": "application/json" }
 
-/** Reads and changes the projects, as the signed-in browser. */
-export function projectsApi(fetch: Fetch, storage: TokenStorage): ProjectsApi {
+/** What `node` listed, naming the node when it is not the server's own. */
+function placed(project: Project, node: NodeId): Project {
+  if (node === SELF_NODE) return project
+  return { ...project, node, worktrees: project.worktrees?.map((tree) => ({ ...tree, node })) ?? null }
+}
+
+/** Reads and changes a node's projects, as the signed-in browser. */
+export function projectsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): ProjectsApi {
   const send = signedIn(fetch, storage)
   async function post<T>(path: string, body: object): Promise<T> {
     const response = await send(path, { method: "POST", headers: JSON_BODY, body: JSON.stringify(body) })
     return (await response.json()) as T
   }
   return {
-    list: async () => (await (await send(PROJECTS_PATH)).json()) as Project[],
-    add: (path) => post(PROJECTS_PATH, { path }),
-    createWorktree: (projectId, branch, base) => post(projectWorktreesPath(projectId), { branch, ...(base ? { base } : {}) }),
+    list: async () => ((await (await send(projectsPath(node))).json()) as Project[]).map((project) => placed(project, node)),
+    add: async (path) => placed(await post(projectsPath(node), { path }), node),
+    createWorktree: async (projectId, branch, base) => {
+      const created = await post<Worktree>(projectWorktreesPath(projectId, node), { branch, ...(base ? { base } : {}) })
+      return node === SELF_NODE ? created : { ...created, node }
+    },
     removeWorktree: async (worktreeId) => {
-      await send(worktreePath(worktreeId), { method: "DELETE" })
+      await send(worktreePath(worktreeId, node), { method: "DELETE" })
     },
   }
 }

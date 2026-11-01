@@ -3,8 +3,10 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { TERMINALS_PATH, type TerminalInfo } from "@/terminal/api"
+import { terminalsPath, type TerminalInfo } from "@/terminal/api"
 import { EXITED, TerminalTabs, NO_DIRECTORY } from "@/terminal/terminal-tabs"
+
+const TERMINALS_PATH = terminalsPath()
 
 const DIR = "/work/app"
 const RUNNING = 1

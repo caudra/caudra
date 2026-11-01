@@ -6,7 +6,7 @@ import type { QueueChange, QueueItem } from "@/acp/composer"
 import { draftFromBlocks, draftRefusal, hasPrompt, promptLabel } from "@/composer/draft"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { useApp } from "@/store"
+import { chatOpenFor, useApp } from "@/store"
 
 const NO_QUEUE: QueueItem[] = []
 const QUEUE_DRAG = "application/x-caudra-queued-prompt"
@@ -182,7 +182,7 @@ function QueueRow({
 export function PromptQueue({ sessionId }: { sessionId: string }) {
   const queue = useApp((state) => state.queuedPrompts[sessionId] ?? NO_QUEUE)
   const ready = useApp(
-    (state) => state.chatConnection === "open" && state.sessions[sessionId]?.readiness === "ready"
+    (state) => chatOpenFor(state, sessionId) && state.sessions[sessionId]?.readiness === "ready"
   )
   const mutate = useApp((state) => state.mutateQueue)
   if (!queue.length) return null

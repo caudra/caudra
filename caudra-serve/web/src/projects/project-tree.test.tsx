@@ -3,8 +3,9 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import {
-  PROJECTS_PATH,
+  projectsPath,
   projectGroup,
   projectWorktreesPath,
   worktreeGroup,
@@ -14,6 +15,8 @@ import {
 } from "@/projects/api"
 import { NO_PROJECTS, ProjectTree, removalQuestion } from "@/projects/project-tree"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+
+const PROJECTS_PATH = projectsPath()
 
 const MAIN = "/work/app"
 const LINKED = "/work/app.worktrees/login"
@@ -98,7 +101,7 @@ function projectsStore(answer: Answer) {
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  const newSession = mock(async (_cwd: string) => undefined)
+  const newSession = mock(async (_cwd: string, _model?: string, _node?: NodeId) => undefined)
   const listSessions = mock(async (_cursor?: string) => NO_SESSIONS)
   store.setState({ listSessions, newSession })
   return {
@@ -198,7 +201,7 @@ test("picking a worktree lists the sessions in its directory, and its new chat o
   await settle()
 
   expect(store.getState().group).toEqual(APP_GROUP)
-  expect(newSession.mock.calls).toEqual([[MAIN]])
+  expect(newSession.mock.calls).toEqual([[MAIN, undefined, SELF_NODE]])
 })
 
 test("a project added by path is listed and picked", async () => {
@@ -239,7 +242,7 @@ test("a new worktree is created on its branch, picked, and opens a chat there", 
 
   expect(changes()).toEqual([{ path: projectWorktreesPath(APP.id), method: "POST", body: { branch: NEW_BRANCH } }])
   expect(store.getState().group).toEqual(worktreeGroup(created))
-  expect(newSession.mock.calls).toEqual([[CREATED]])
+  expect(newSession.mock.calls).toEqual([[CREATED, undefined, SELF_NODE]])
 })
 
 test("removing a worktree asks first, and Cancel removes nothing", async () => {

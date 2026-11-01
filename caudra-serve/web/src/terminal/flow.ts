@@ -1,3 +1,5 @@
+import type { LinkEnd } from "@/lib/link-end"
+
 /** Asks the server for all the output it still holds. */
 export const REPLAY_ALL = 0
 /** Undrawn output past which a link holds one more frame, and the next
@@ -23,9 +25,12 @@ export type Socket =
   | "backoff"
   /** The terminal exited, or the server no longer runs it. */
   | "ended"
+  /** Its node's link refuses it until the person acts. */
+  | "stopped"
 
-/** Why a socket went. */
-export type Closed = "exited" | "behind" | "dropped"
+/** Why a socket went: as the terminal's server said, or as the node's link
+ * ended when no retry mends it. */
+export type Closed = "exited" | "behind" | "dropped" | LinkEnd
 
 /** How far a terminal's output got on its way to the screen. */
 export interface Flow {
@@ -59,6 +64,7 @@ export type FlowEffect =
   | { kind: "connect" }
   | { kind: "backoff" }
   | { kind: "ended" }
+  | { kind: "stopped"; why: LinkEnd }
 
 export function startFlow(): Flow {
   return { cursor: REPLAY_ALL, undrawn: 0, replay: null, held: null, socket: "open" }
@@ -134,6 +140,9 @@ function closed(flow: Flow, why: Closed): [Flow, FlowEffect[]] {
       return [{ ...gone, held: null, socket: "backoff" }, [{ kind: "backoff" }]]
     case "dropped":
       return [{ ...gone, held: null, socket: "backoff" }, [{ kind: "backoff" }]]
+    case "refused":
+    case "version":
+      return [{ ...gone, held: null, socket: "stopped" }, [{ kind: "stopped", why }]]
   }
 }
 

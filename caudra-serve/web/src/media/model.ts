@@ -4,7 +4,7 @@ import { z } from "zod"
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type StoredMedia } from "./schema"
-import { SELF_PREFIX } from "@/lib/node"
+import { nodePrefix, type NodeId } from "@/lib/node"
 
 export type StoredSource = StoredMedia & { type: "media" }
 export type FileSource = {
@@ -246,7 +246,8 @@ export function markdownImagePath(src: string, cwd: string | null): string | nul
 
 export function worktreeImageUrl(
   path: string,
-  tree: { id: string; root: string } | null
+  tree: { id: string; root: string } | null,
+  node?: NodeId
 ): string | null {
   if (!tree) return null
   const relative =
@@ -257,5 +258,5 @@ export function worktreeImageUrl(
     relative.split("/").some((part) => part === "..")
   )
     return null
-  return `${SELF_PREFIX}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
+  return `${nodePrefix(node)}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
 }

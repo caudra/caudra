@@ -3,6 +3,7 @@ import { useContext, useEffect, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { newTerminalDirectory } from "@/lib/session-directory"
+import { nodeOf } from "@/lib/node"
 import { projectsApi, type Worktree } from "@/projects/api"
 import { StoreContext, useApp } from "@/store"
 import { workbenchClient } from "@/workbench/client"
@@ -54,7 +55,7 @@ export default function NewSession({
     setBranches([])
     const main = project?.worktrees?.find((tree) => tree.main)
     if (main)
-      void workbenchClient(main.id, { token: () => localStorage.getItem(DEVICE_TOKEN) })
+      void workbenchClient(main.id, { node: main.node, token: () => localStorage.getItem(DEVICE_TOKEN) })
         .branches()
         .then((result) => {
           if (!disposed) setBranches(result.branches)
@@ -81,7 +82,7 @@ export default function NewSession({
       if (!advanced && worktreeId === NEW_WORKTREE && project) {
         const tree =
           created ??
-          (await projectsApi(fetch, localStorage).createWorktree(
+          (await projectsApi(fetch, localStorage, nodeOf(project)).createWorktree(
             project.id,
             branch.trim(),
             base || undefined

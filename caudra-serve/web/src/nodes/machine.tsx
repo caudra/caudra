@@ -1,0 +1,61 @@
+import { CloudOffIcon, LoaderCircleIcon, MonitorIcon, OctagonXIcon, PauseIcon } from "lucide-react"
+import type { ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
+
+import { Badge } from "@/components/ui/badge"
+import type { NodeId } from "@/lib/node"
+import { OFFLINE, ONLINE, PAUSED } from "@/nodes/nodes-panel"
+import { machineOf, useApp, type Reach } from "@/store"
+
+export const REACH_TEXT: Record<Reach, string> = {
+  online: ONLINE,
+  reconnecting: "Reconnecting",
+  offline: OFFLINE,
+  paused: PAUSED,
+  refused: "Revoked or denied",
+  version: "Version mismatch",
+}
+
+const REACH_ICONS: Record<Reach, ReactNode> = {
+  online: <MonitorIcon aria-hidden />,
+  reconnecting: <LoaderCircleIcon aria-hidden className="animate-spin" />,
+  offline: <CloudOffIcon aria-hidden />,
+  paused: <PauseIcon aria-hidden />,
+  refused: <OctagonXIcon aria-hidden />,
+  version: <OctagonXIcon aria-hidden />,
+}
+
+/** The linked machine a session works on and how it reaches the page;
+ * nothing for the server's own. */
+export function MachineChip({ node, sessionId }: { node: NodeId; sessionId: string }) {
+  const machine = useApp(useShallow((state) => machineOf(state, node, sessionId)))
+  if (machine === null) return null
+  return (
+    <Badge
+      variant={machine.reach === "online" ? "secondary" : "outline"}
+      title={REACH_TEXT[machine.reach]}
+      data-testid="node-chip"
+      data-reach={machine.reach}
+    >
+      {REACH_ICONS[machine.reach]}
+      <span className="max-w-40 truncate">{machine.label}</span>
+      {machine.reach !== "online" && <span>· {REACH_TEXT[machine.reach]}</span>}
+    </Badge>
+  )
+}
+
+/** Names the machine a panel shows, when it is not the server's own. */
+export function MachineName({ node }: { node: NodeId }) {
+  const machine = useApp(useShallow((state) => machineOf(state, node)))
+  if (machine === null) return null
+  return (
+    <span
+      className="flex min-w-0 shrink-0 items-center gap-1 px-1 text-xs text-muted-foreground"
+      data-testid="panel-machine"
+      data-reach={machine.reach}
+    >
+      <MonitorIcon aria-hidden className="size-3" />
+      <span className="max-w-40 truncate">On {machine.label}</span>
+    </span>
+  )
+}

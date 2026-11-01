@@ -3,6 +3,8 @@ import type { ReactNode } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
+import { nodeIdSchema } from "@/lib/node"
+import { OFFLINE } from "@/nodes/nodes-panel"
 import {
   IDLE,
   IN_A_TERMINAL,
@@ -22,6 +24,9 @@ const MARKUP_NAME = "<b>explore</b>"
 const STATUS_LINE = 'data-testid="session-status"'
 const SUBAGENTS = 'data-testid="subagents"'
 const NOT_LISTED = 3
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const NODE_SHORT = "rrrrrrrr…"
+const NODE_NAME = 'data-testid="status-node"'
 
 function store(statuses: Record<string, Status>, held: Record<string, number | null> = {}, statusLive = false): AppStore {
   const app = createAppStore({
@@ -93,6 +98,42 @@ test("a live stream that says a held session closed outweighs the held list", ()
   const markup = render(store({}, { [ID]: null }, true), <SessionStatus id={ID} />)
 
   expect(markup).not.toContain(STATUS_LINE)
+})
+
+const heldOnNode = (state: PaneState | null, kind: "tui" | "headless", offline = false) => ({
+  [ID]: {
+    session: ID,
+    node: NODE,
+    state,
+    subagents: [],
+    more: 0,
+    holder: kind === "tui" ? ("terminal" as const) : ("server" as const),
+    held_by: { node: NODE, instance: "i1", kind },
+    offline,
+  },
+})
+
+test("a session a linked node holds names that node until the hub lists its label", () => {
+  const markup = render(store(heldOnNode("working", "tui")), <SessionStatus id={ID} />)
+
+  expect(markup).toContain(WORKING)
+  expect(markup).toContain(IN_TERMINAL)
+  expect(markup).toContain(NODE_NAME)
+  expect(markup).toContain(NODE_SHORT)
+})
+
+test("a linked node's session whose holder went offline says only that", () => {
+  const markup = render(store(heldOnNode("working", "headless", true)), <SessionStatus id={ID} />)
+
+  expect(markup).toContain(OFFLINE)
+  expect(markup).toContain('data-offline="true"')
+  expect(markup).toContain(NODE_NAME)
+  expect(markup).not.toContain(WORKING)
+  expect(markup).not.toContain(SPINNER)
+})
+
+test("a session the server's own node holds names no node", () => {
+  expect(render(store(status("working", "server")), <SessionStatus id={ID} />)).not.toContain(NODE_NAME)
 })
 
 test("a session open nowhere shows no status", () => {

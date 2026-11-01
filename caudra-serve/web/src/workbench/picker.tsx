@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import type { SearchLink } from "@/lib/layout"
+import type { NodeId } from "@/lib/node"
 import { usePanel } from "@/router"
 import { sendSearch } from "./client"
 import { errorMessage } from "./model"
@@ -23,13 +24,13 @@ export default function WorkbenchPicker({ kind, link, close }: { kind: PickerKin
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench wb-picker flex max-h-[85dvh] flex-col sm:max-w-xl" showCloseButton={!busy}>
       <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : "Choose a session in a Git worktree to browse its files."}</DialogDescription></DialogHeader>
-      {worktree && <Picker key={worktree.id} id={worktree.id} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} />}
+      {worktree && <Picker key={worktree.id} id={worktree.id} node={worktree.node} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} />}
     </DialogContent>
   </Dialog>
 }
 
-function Picker({ id, kind, link = {}, close, busy, setBusy }: { id: string; kind: PickerKind; link?: SearchLink; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
-  const client = useWorkbenchClient(id)
+function Picker({ id, node, kind, link = {}, close, busy, setBusy }: { id: string; node?: NodeId; kind: PickerKind; link?: SearchLink; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
+  const client = useWorkbenchClient(id, node)
   const { setPanel } = usePanel()
   const [query, setQuery] = useState(link.search ?? "")
   const [replacing, setReplacing] = useState(false)

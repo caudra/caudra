@@ -4,7 +4,7 @@ import { BoundedText } from "@/chat/tool-card"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { usePanel } from "@/router"
-import { useApp } from "@/store"
+import { chatConnectionOf, sessionFeatures, sessionNode, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import { Guide } from "./guide"
 import {
@@ -230,7 +230,7 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
   const listTasks = useApp((state) => state.listTasks)
   const revision = useApp((state) => state.orchestrationRevision[sessionId] ?? 0)
   const session = useApp((state) => state.sessions[sessionId])
-  const features = useApp((state) => state.serverFeatures)
+  const features = useApp((state) => sessionFeatures(state, sessionId))
   const load = useCallback(() => listTasks(sessionId), [listTasks, sessionId])
   const { data, error, refresh } = useRemote(load, revision)
   const [shown, setShown] = useState(PAGE_ENTRIES)
@@ -459,8 +459,8 @@ function ConnectedPanel({ sessionId }: { sessionId: string }) {
 
 export default function OrchestrationPanel() {
   const sessionId = useApp((state) => state.activeSessionId)
-  const supported = useApp((state) => state.serverFeatures.includes(LIST_FEATURE))
-  const connection = useApp((state) => state.chatConnection)
+  const supported = useApp((state) => sessionFeatures(state, sessionId).includes(LIST_FEATURE))
+  const connection = useApp((state) => chatConnectionOf(state, sessionNode(state, sessionId)))
   const readiness = useApp((state) =>
     sessionId ? state.sessions[sessionId]?.readiness : undefined
   )

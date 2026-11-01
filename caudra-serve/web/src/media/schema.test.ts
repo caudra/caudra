@@ -3,7 +3,17 @@ import fixture from "../chat/fixtures/structured/HtmlRender.json"
 import frameTicket from "./frame-ticket.json"
 import playTickets from "./play-ticket.json"
 import svgFrameTickets from "./svg-frame-ticket.json"
+import { nodeIdSchema } from "@/lib/node"
 import { documentSchema, frameTicketSchema, frameTicketUrl, htmlRenderSchema, mediaUrl, playTicketSchema, promptMediaSchema, svgFrameTicketSchema } from "./schema"
+
+const LINKED = nodeIdSchema.parse("Ab0_-".repeat(8) + "xyz")
+/** Ids no node has: too short, too long, a character outside base64url, and
+ * a path segment. */
+const MALFORMED_NODES = ["a".repeat(42), "a".repeat(44), `${"a".repeat(42)}=`, "self/..", ""]
+
+function onNode(url: string, node: string): string {
+  return url.replace("/api/n/self/", `/api/n/${node}/`)
+}
 
 test("parses the Rust HTML render fixture", () => {
   const page = htmlRenderSchema.parse(fixture.output.HtmlRender)
@@ -44,4 +54,23 @@ test.each(svgFrameTickets)("parses the Rust SVG frame ticket fixture $url", (tic
   expect(frameTicketSchema.safeParse(ticket).success).toBe(false)
   expect(svgFrameTicketSchema.safeParse({ url: `${ticket.url}&other=1` }).success).toBe(false)
   expect(svgFrameTicketSchema.safeParse({ url: ticket.url.replace("/svg-frame?", "/play?") }).success).toBe(false)
+})
+
+test.each([
+  ["frame", frameTicketSchema, [frameTicket]],
+  ["playback", playTicketSchema, playTickets],
+  ["SVG frame", svgFrameTicketSchema, svgFrameTickets],
+] as const)("a %s ticket of a linked node parses, and one of a malformed node id does not", (_, schema, tickets) => {
+  for (const ticket of tickets) {
+    expect(schema.safeParse({ ...ticket, url: onNode(ticket.url, LINKED) }).success).toBe(true)
+    for (const node of MALFORMED_NODES) {
+      expect(schema.safeParse({ ...ticket, url: onNode(ticket.url, node) }).success).toBe(false)
+    }
+  }
+})
+
+test("media URLs are addressed through the node that holds the media", () => {
+  const hash = fixture.output.HtmlRender.media.sha256
+  expect(mediaUrl(hash, LINKED)).toBe(`/api/n/${LINKED}/media/${hash}`)
+  expect(frameTicketUrl(hash, LINKED)).toBe(`/api/n/${LINKED}/media/${hash}/frame-ticket`)
 })

@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
 import { CLEARED_SEARCH_LINK, type SearchLink } from "@/lib/layout"
+import { nodeOf } from "@/lib/node"
+import { MachineName } from "@/nodes/machine"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -32,7 +34,7 @@ export default function WorkbenchPanel() {
 
 function WorktreePanel({ worktree, active }: { worktree: Worktree; active: boolean }) {
   const { panel, search, setPanel } = usePanel()
-  const client = useWorkbenchClient(worktree.id)
+  const client = useWorkbenchClient(worktree.id, worktree.node)
   const workbench = useWorkbench(client, active)
   const [file, setFile] = useState<{ path: string; line: number } | null>(() => {
     const path = Object.keys(workbench.documents).at(-1)
@@ -60,6 +62,7 @@ function WorktreePanel({ worktree, active }: { worktree: Worktree; active: boole
   return <>
     <div className="flex min-h-11 shrink-0 items-center border-b px-2">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={worktree.root}>{worktree.root.split("/").at(-1)}</span>
+      <MachineName node={nodeOf(worktree)} />
       <button className="wb-action" onClick={() => setPicker({ kind: "quick" })}>Quick open</button>
       <button className="wb-action" onClick={() => setPicker({ kind: "search" })}>Search</button>
     </div>

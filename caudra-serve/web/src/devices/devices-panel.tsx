@@ -41,8 +41,9 @@ const HOUR_MS = 60 * 60 * 1000
 export const RECENT = "in the last hour"
 const TIME_FORMAT: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" }
 
-export function formatTime(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, TIME_FORMAT)
+/** An ISO time, or UTC milliseconds. */
+export function formatTime(time: string | number): string {
+  return new Date(time).toLocaleString(undefined, TIME_FORMAT)
 }
 
 /** The server keeps a device's last use to the hour. */

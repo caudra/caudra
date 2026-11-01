@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
 import type { ChatItem } from "@/chat/types"
+import { useMediaNode } from "./context"
 import { mediaError, mediaRequest } from "./client"
 import { previewKind, sessionMedia, type MediaItem } from "./model"
 import { mediaUrl } from "./schema"
@@ -11,6 +12,7 @@ const EMPTY_ITEMS: ChatItem[] = []
 
 export default function PreviewPanel() {
   const { search, sessionId } = usePanel()
+  const node = useMediaNode(sessionId)
   const online = useApp((state) => state.connection === "online")
   const items = useApp(
     (state) => (sessionId ? state.sessions[sessionId]?.items : null) ?? EMPTY_ITEMS
@@ -31,7 +33,7 @@ export default function PreviewPanel() {
     if (!search.media || known || !online) return
     const hash = search.media
     const controller = new AbortController()
-    void mediaRequest(mediaUrl(hash), { method: "HEAD", signal: controller.signal })
+    void mediaRequest(mediaUrl(hash, node), { method: "HEAD", signal: controller.signal })
       .then((response) => {
         const type = response.headers.get("content-type")?.split(";")[0]
         const source = {
@@ -50,7 +52,7 @@ export default function PreviewPanel() {
         if (!controller.signal.aborted) setResolved({ hash, error: mediaError(error) })
       })
     return () => controller.abort()
-  }, [search.media, known, online])
+  }, [search.media, known, online, node])
   const result = resolved?.hash === search.media ? resolved : null
   const item = known ?? result?.item
   if (!online) return <p className="media-placeholder">Sign in to view media.</p>

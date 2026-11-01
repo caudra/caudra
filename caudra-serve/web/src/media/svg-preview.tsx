@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 import { MinusIcon, PlusIcon, RotateCwIcon } from "lucide-react"
 
-import { mediaError, svgFrameTicket } from "./client"
-import { useMediaWorktree } from "./context"
+import { mediaError, mediaRequest, svgFrameTicket } from "./client"
+import { useMediaNode, useMediaWorktree } from "./context"
 import { Download } from "./download"
 import { mediaKey, type FileMedia } from "./model"
 
@@ -11,6 +11,7 @@ const ZOOM_STEP = 1.25
 
 export default function SvgPreview({ item }: { item: FileMedia }) {
   const worktree = useMediaWorktree()
+  const node = useMediaNode()
   const [url, setUrl] = useState("")
   const [error, setError] = useState("")
   const [reload, setReload] = useState(0)
@@ -22,7 +23,7 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
     const controller = new AbortController()
     setUrl("")
     setError("")
-    void svgFrameTicket(source.current, controller.signal, worktree()).then(
+    void svgFrameTicket(source.current, controller.signal, worktree(), mediaRequest, node).then(
       (frameUrl) => {
         if (!controller.signal.aborted) setUrl(frameUrl)
       },
@@ -31,7 +32,7 @@ export default function SvgPreview({ item }: { item: FileMedia }) {
       }
     )
     return () => controller.abort()
-  }, [key, worktree, reload])
+  }, [key, worktree, reload, node])
   return (
     <section className="flex min-h-0 flex-1 flex-col" aria-label="SVG preview">
       <div className="media-toolbar">

@@ -2,8 +2,10 @@ import { expect, test } from "bun:test"
 
 import { emptySession } from "@/chat/reducer"
 import { createAppStore, SHOWN_TERMINAL, type AppStore, type TokenStorage } from "@/store"
-import { terminalPath, TERMINALS_PATH, type TerminalInfo } from "@/terminal/api"
+import { terminalPath, terminalsPath, type TerminalInfo } from "@/terminal/api"
 import { newTerminalDirectory } from "@/lib/session-directory"
+
+const TERMINALS_PATH = terminalsPath()
 
 const DIR = "/work/app"
 const PICKED = "/work/picked"

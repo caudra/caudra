@@ -10,7 +10,7 @@ import {
   type SessionChange,
 } from "@/sessions/meta"
 import type { Fetch, TokenStorage } from "@/store/shell"
-import { SELF_PREFIX } from "@/lib/node"
+import { nodePrefix, type NodeId } from "@/lib/node"
 
 /** A session as the sidebar lists it, named by its first prompt. */
 export interface ListedSession extends Partial<SessionArrangement> {
@@ -53,15 +53,20 @@ export interface SessionPage {
   nextCursor: string | null
 }
 
-export const SEARCH_PATH = `${SELF_PREFIX}/sessions/search`
-export const HELD_PATH = `${SELF_PREFIX}/sessions/held`
-
-export function sessionPath(sessionId: string): string {
-  return `${SELF_PREFIX}/sessions/${encodeURIComponent(sessionId)}`
+export function searchPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/sessions/search`
 }
 
-export function takeOverPath(sessionId: string): string {
-  return `${sessionPath(sessionId)}/take-over`
+export function heldPath(node?: NodeId): string {
+  return `${nodePrefix(node)}/sessions/held`
+}
+
+export function sessionPath(sessionId: string, node?: NodeId): string {
+  return `${nodePrefix(node)}/sessions/${encodeURIComponent(sessionId)}`
+}
+
+export function takeOverPath(sessionId: string, node?: NodeId): string {
+  return `${sessionPath(sessionId, node)}/take-over`
 }
 
 /** A session another process holds open, that process where the platform
@@ -111,15 +116,15 @@ export interface SessionsApi {
 
 export type SessionPatch = SessionChange
 
-/** Reads the session routes beside the chat, as the signed-in browser. */
-export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
+/** Reads a node's session routes beside the chat, as the signed-in browser. */
+export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): SessionsApi {
   const send = signedIn(fetch, storage)
   async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
     return (await (await send(path, { signal })).json()) as T
   }
   return {
-    held: () => get(HELD_PATH),
-    directory: (sessionId, signal) => get(sessionPath(sessionId), signal),
+    held: () => get(heldPath(node)),
+    directory: (sessionId, signal) => get(sessionPath(sessionId, node), signal),
     grouped: (path, cursor, archived = false) => {
       const query = new URLSearchParams()
       if (cursor !== undefined) query.set("cursor", cursor)
@@ -132,12 +137,12 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
         query.set("project", project)
       }
       if (archived) query.set("archived", "true")
-      return get(`${SEARCH_PATH}?${query}`)
+      return get(`${searchPath(node)}?${query}`)
     },
     patch: async (id, patch) => {
       return sessionPlacementSchema.parse(
         await (
-          await send(sessionPath(id), {
+          await send(sessionPath(id, node), {
             method: "PATCH",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(patch),
@@ -146,7 +151,7 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage): SessionsApi {
       )
     },
     takeOver: async (sessionId, when) => {
-      await send(takeOverPath(sessionId), {
+      await send(takeOverPath(sessionId, node), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ when }),

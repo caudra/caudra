@@ -6,6 +6,7 @@ import type {
 
 import { caudraMeta, omittedCount } from "@/acp/meta"
 import { structuredTool, type StructuredNotification } from "@/acp/structured"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { mediaKey, promptMedia, type MediaItem } from "@/media/model"
 import type {
   ChatEvent,
@@ -33,9 +34,10 @@ const CHUNK_ROLES = {
   agent_thought_chunk: "thought",
 } as const satisfies Record<string, Role>
 
-export function emptySession(id: string, cwd: string | null): ChatSession {
+export function emptySession(id: string, cwd: string | null, node: NodeId = SELF_NODE): ChatSession {
   return {
     id,
+    node,
     cwd,
     missing: false,
     catchingUp: false,
@@ -62,7 +64,7 @@ export function emptySession(id: string, cwd: string | null): ChatSession {
  * session, with its transcript and live state to be fetched again. */
 export function clearedSession(session: ChatSession): ChatSession {
   return {
-    ...emptySession(session.id, session.cwd),
+    ...emptySession(session.id, session.cwd, session.node),
     title: session.title,
     configOptions: session.configOptions,
     configOmitted: session.configOmitted,

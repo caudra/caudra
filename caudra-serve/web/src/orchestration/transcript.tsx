@@ -4,7 +4,7 @@ import { CardContext } from "@/chat/cards"
 import { TimelineItem } from "@/chat/timeline-row"
 import { timelineProjection } from "@/chat/timeline"
 import { Button } from "@/components/ui/button"
-import { useApp } from "@/store"
+import { sessionFeatures, useApp } from "@/store"
 import {
   TRANSCRIPT_PAGE_MESSAGES,
   TRANSCRIPT_TAIL_FEATURE,
@@ -34,7 +34,7 @@ interface ScrollSnapshot {
 }
 
 export function Transcript(props: TranscriptProps) {
-  const tail = useApp((state) => state.serverFeatures.includes(TRANSCRIPT_TAIL_FEATURE))
+  const tail = useApp((state) => sessionFeatures(state, props.sessionId).includes(TRANSCRIPT_TAIL_FEATURE))
   return tail ? (
     <TailTranscript key={`${props.sessionId}:${props.taskId}:${props.invocationId}`} {...props} />
   ) : (

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react"
 import { CopyIcon, DownloadIcon, MinusIcon, PlusIcon, ScanIcon } from "lucide-react"
 
 import { downloadBlob, imageBlob, mediaError } from "./client"
-import { useMediaWorktree } from "./context"
+import { useMediaNode, useMediaWorktree } from "./context"
 import { mediaKey, type ImageMedia } from "./model"
 
 const MAX_IMAGE_EDGE = 4096
@@ -22,6 +22,7 @@ export default function ImageViewer({
 }) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const worktree = useMediaWorktree()
+  const node = useMediaNode()
   const [status, setStatus] = useState("Loading image…")
   const [blob, setBlob] = useState<Blob | null>(null)
   const [copyStatus, setCopyStatus] = useState("")
@@ -37,7 +38,7 @@ export default function ImageViewer({
     setStatus("Loading image…")
     setBlob(null)
     setCopyStatus("")
-    void imageBlob(source.current, controller.signal, worktree())
+    void imageBlob(source.current, controller.signal, worktree(), node)
       .then(async (blob) => {
         const bitmap = await createImageBitmap(blob)
         try {
@@ -61,7 +62,7 @@ export default function ImageViewer({
       controller.abort()
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, worktree])
+  }, [key, worktree, node])
   const zoom = (factor: number) =>
     setTransform((value) => ({ ...value, zoom: clampZoom(value.zoom * factor) }))
   return (
