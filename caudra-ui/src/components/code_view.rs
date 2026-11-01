@@ -41,7 +41,9 @@ use caudra_agent::{
     pretty_json,
 };
 use caudra_config::ToolOutputLines;
-use caudra_diff::{ChangeKind, DiffHunk, DiffLine, DiffSpan, SpanKind, diff};
+use caudra_diff::{
+    ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff,
+};
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::TokenScale;
@@ -126,6 +128,11 @@ const MARK_ADDED: char = '+';
 /// A line the alignment matched whose whitespace moved. Neither side of it is
 /// new, so neither `-` nor `+` describes it.
 const MARK_REINDENTED: char = '~';
+/// A line whose block moved elsewhere in the file, on either end of the move.
+const MARK_MOVED: char = '>';
+/// The least room between a moved line's code and the note naming the other
+/// end of its move.
+const MOVE_NOTE_GAP: usize = 2;
 /// Parts a card's source blocks by the blank row drawn between them, so a
 /// selection spanning both copies the gap it saw rather than closing it.
 const BLOCK_GAP: &str = "\n\n";
@@ -623,7 +630,7 @@ fn render_diff(
     after: &str,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let hunks = diff(Some(path), before, after).hunks;
+    let Diff { hunks, moves, .. } = diff(Some(path), before, after);
     if hunks.is_empty() {
         return Vec::new();
     }
@@ -650,6 +657,7 @@ fn render_diff(
                 Some(&mut cursor),
                 gutter,
                 width,
+                &moves,
             ));
         }
     }
@@ -660,12 +668,14 @@ fn render_diff(
 /// Unchanged and re-indented lines step both walkers but take spans from
 /// `after`. Removed and added lines only step their own side. A hunk with no
 /// `cursor` does not know where it sits in its file, and numbers nothing.
+/// `moves` is numbered the way `cursor` is.
 fn render_hunk_line(
     dl: &DiffLine,
     walkers: Option<&mut (FileWalker<'_>, FileWalker<'_>)>,
     cursor: Option<&mut (usize, usize)>,
     gutter: DiffGutter,
     width: u16,
+    moves: &[MovePair],
 ) -> Line<'static> {
     let theme = theme::current();
     let (on_before, on_after) = dl.sides();
@@ -699,26 +709,59 @@ fn render_hunk_line(
         }
         DiffLine::Removed(ds) => {
             let syntax = walkers.and_then(|(before, _)| before.highlight_next());
+            let (mark, base) = change_look(ds, MARK_REMOVED, theme.diff_old);
             (
-                MARK_REMOVED,
-                theme.diff_old,
-                diff_change_spans(ds, syntax, theme.diff_old, theme.diff_old_emphasis),
+                mark,
+                base,
+                diff_change_spans(ds, syntax, base, theme.diff_old_emphasis),
             )
         }
         DiffLine::Added(ds) => {
             let syntax = walkers.and_then(|(_, after)| after.highlight_next());
+            let (mark, base) = change_look(ds, MARK_ADDED, theme.diff_new);
             (
-                MARK_ADDED,
-                theme.diff_new,
-                diff_change_spans(ds, syntax, theme.diff_new, theme.diff_new_emphasis),
+                mark,
+                base,
+                diff_change_spans(ds, syntax, base, theme.diff_new_emphasis),
             )
         }
     };
 
     let mut row = vec![gutter.span(numbers.0, numbers.1, mark, base)];
     row.extend(spans);
+    if let Some(other_end) = counterpart(moves, numbers.0, numbers.1) {
+        push_move_note(&mut row, other_end.to_string(), width, base, theme.tool_dim);
+    }
     fill_row(&mut row, width, base);
     Line::from(row)
+}
+
+/// A line of a moved block is marked and banded as moved on whichever side
+/// it sits, so the move reads apart from an ordinary removal or addition.
+fn change_look(spans: &[DiffSpan], mark: char, base: Style) -> (char, Style) {
+    match spans
+        .iter()
+        .any(|span| matches!(span.kind, SpanKind::Moved(_)))
+    {
+        true => (MARK_MOVED, theme::current().diff_moved),
+        false => (mark, base),
+    }
+}
+
+/// Names the other end of a move at the card's right edge, or after the code
+/// when the card has no edge. Left out where it would crowd the code, since a
+/// row that wrapped for it would cost more than the note says.
+fn push_move_note(row: &mut Vec<Span<'static>>, note: String, width: u16, base: Style, dim: Style) {
+    let drawn: usize = row.iter().map(|span| span.content.width()).sum();
+    let padding = match width {
+        UNCONSTRAINED_WIDTH => MOVE_NOTE_GAP,
+        width => match usize::from(width).checked_sub(drawn + note.width()) {
+            Some(padding) if padding >= MOVE_NOTE_GAP => padding,
+            _ => return,
+        },
+    };
+    row.push(Span::styled(" ".repeat(padding), base));
+    row.push(Span::styled(note, base.patch(dim)));
 }
 
 /// Runs a changed row's tint out to the edge of the card, so a diff reads as
@@ -843,6 +886,25 @@ impl PatchHunk<'_> {
         (before, after)
     }
 
+    /// Moves found within the hunk's own sides, renumbered to the file lines
+    /// its gutter counts. A hunk that does not say where it lands numbers
+    /// nothing, so the moves keep the hunk's own numbering.
+    fn placed(&self, moves: Vec<MovePair>) -> Vec<MovePair> {
+        let Some((before, after)) = self.start else {
+            return moves;
+        };
+        let place =
+            |lines: Range<usize>, start: usize| start + lines.start - 1..start + lines.end - 1;
+        moves
+            .into_iter()
+            .map(|pair| MovePair {
+                before_lines: place(pair.before_lines, before),
+                after_lines: place(pair.after_lines, after),
+                ..pair
+            })
+            .collect()
+    }
+
     /// The hunk in the order the wire wrote it, for one too large to diff
     /// again.
     fn wire_lines(&self) -> Vec<DiffLine> {
@@ -918,15 +980,17 @@ fn render_unified_patch(
         // line either way.
         let (before, after) = hunk.sides();
         let mut walkers = syntax.map(|s| (FileWalker::new(&before, s), FileWalker::new(&after, s)));
-        let groups = if hunk.body.len() > MAX_REDIFF_LINES {
-            vec![DiffHunk {
+        let (groups, moves) = if hunk.body.len() > MAX_REDIFF_LINES {
+            let wire = DiffHunk {
                 before_start: 1,
                 after_start: 1,
                 lines: hunk.wire_lines(),
                 kind: ChangeKind::Edited,
-            }]
+            };
+            (vec![wire], Vec::new())
         } else {
-            diff(None, &before, &after).hunks
+            let Diff { hunks, moves, .. } = diff(None, &before, &after);
+            (hunks, hunk.placed(moves))
         };
         for group in groups {
             if !lines.is_empty() {
@@ -951,6 +1015,7 @@ fn render_unified_patch(
                     cursor.as_mut(),
                     gutter,
                     width,
+                    &moves,
                 ));
             }
         }
@@ -4758,6 +4823,7 @@ mod tests {
         TextOutput,
     };
     use caudra_config::UiConfig;
+    use caudra_diff::Counterpart;
     use caudra_storage::media::{MediaHash, StoredMedia};
     use serde_json::json;
     use std::{slice::from_ref, time::Duration};
@@ -5582,6 +5648,64 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains(MARK_REINDENTED) && row.ends_with("        work();")),
             "{MARGIN_ONLY}: {rows:?}"
+        );
+    }
+
+    const MOVE_DRAWN: &str = "a moved block is marked, banded as moved, and names its other end";
+    const MOVED_BEFORE: &str =
+        "fn moved() {\n    work();\n}\nlet a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n";
+    const MOVED_AFTER: &str =
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nfn moved() {\n    work();\n}\n";
+    const MOVED_WIDTH: u16 = 60;
+
+    #[test]
+    fn a_moved_block_names_its_other_end() {
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            MOVED_BEFORE,
+            MOVED_AFTER,
+            MOVED_WIDTH,
+        );
+        let moved: Vec<&Line> = lines
+            .iter()
+            .filter(|line| line.spans[0].content.contains(MARK_MOVED))
+            .collect();
+        let rows: Vec<String> = moved.iter().map(|line| line_text(line)).collect();
+        let band = theme::current().diff_moved.bg;
+
+        assert!(band.is_some(), "{MOVE_DRAWN}");
+        assert_eq!(moved.len(), 6, "{MOVE_DRAWN}: {rows:?}");
+        assert!(
+            rows[0].ends_with(&Counterpart::To(5).to_string()),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            rows[3].ends_with(&Counterpart::From(1).to_string()),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            moved.iter().all(|line| line.spans[1].style.bg == band
+                && line_width(line) == usize::from(MOVED_WIDTH)),
+            "{MOVE_DRAWN}: {moved:?}"
+        );
+    }
+
+    /// A patch's moves are found within its hunk, but named by file line.
+    #[test]
+    fn a_patch_hunk_names_moves_by_file_line() {
+        let patch = "@@ -10,7 +10,7 @@\n-fn moved() {\n-    work();\n-}\n let a = 1;\n let b = 2;\n let c = 3;\n let d = 4;\n+fn moved() {\n+    work();\n+}\n";
+        let rows = patch_text(&one_file(patch));
+
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with(&Counterpart::To(14).to_string())),
+            "{MOVE_DRAWN}: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.ends_with(&Counterpart::From(10).to_string())),
+            "{MOVE_DRAWN}: {rows:?}"
         );
     }
 

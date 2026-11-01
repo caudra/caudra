@@ -12,7 +12,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 
-use caudra_diff::{DiffHunk, DiffLine, diff, emphasis_ranges, span_text};
+use caudra_diff::{
+    Counterpart, DiffHunk, DiffLine, MovePair, counterpart, diff, emphasis_ranges, moved_ranges,
+    span_text,
+};
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
 
@@ -27,7 +30,8 @@ const GAP: &str = "@@ \u{2026} @@";
 const MAX_HIGHLIGHT_LINES: usize = 20_000;
 
 /// One row of a rendered diff: the text without any `-`/`+` prefix, which side
-/// or sides it belongs to, and the characters within it that changed.
+/// or sides it belongs to, the characters within it that changed or moved, and
+/// the other end of a move the row opens.
 #[derive(Debug, Default, PartialEq)]
 pub struct DiffRow {
     pub text: String,
@@ -35,6 +39,8 @@ pub struct DiffRow {
     pub before: Option<usize>,
     pub after: Option<usize>,
     pub emphasis: Vec<Range<usize>>,
+    pub moved: Vec<Range<usize>>,
+    pub counterpart: Option<Counterpart>,
     pub segments: Vec<StyledSegment>,
 }
 
@@ -133,7 +139,8 @@ type SideColours = HashMap<usize, Vec<StyledSegment>>;
 type Sides = (SideColours, SideColours);
 
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
-    let hunks = diff(Some(Path::new(path)), old, new).hunks;
+    let computed = diff(Some(Path::new(path)), old, new);
+    let hunks = computed.hunks;
     let mut diff = Diff::default();
     if hunks.is_empty() {
         diff.push(IDENTICAL.to_owned(), DiffKind::Header);
@@ -155,7 +162,8 @@ pub fn unified(path: &str, old: &str, new: &str) -> Diff {
         }
         let mut cursor = (hunk.before_start, hunk.after_start);
         for line in &hunk.lines {
-            diff.rows.push(row(line, &mut cursor, colours.as_ref()));
+            diff.rows
+                .push(row(line, &mut cursor, colours.as_ref(), &computed.moves));
         }
     }
     diff
@@ -210,8 +218,8 @@ pub fn structured(
             kind,
             before: line.old_line.map(|line| line as usize),
             after: line.new_line.map(|line| line as usize),
-            emphasis: Vec::new(),
             segments,
+            ..DiffRow::default()
         });
     }
     if incomplete {
@@ -220,45 +228,42 @@ pub fn structured(
     diff
 }
 
-fn row(line: &DiffLine, cursor: &mut (usize, usize), colours: Option<&Sides>) -> DiffRow {
+fn row(
+    line: &DiffLine,
+    cursor: &mut (usize, usize),
+    colours: Option<&Sides>,
+    moves: &[MovePair],
+) -> DiffRow {
     let (before, after) = *cursor;
     let (on_before, on_after) = line.sides();
     cursor.0 += usize::from(on_before);
     cursor.1 += usize::from(on_after);
 
-    let (kind, text, emphasis, from_before) = match line {
-        DiffLine::Unchanged(text) => (DiffKind::Context, text.clone(), Vec::new(), false),
-        DiffLine::Reindented { after, .. } => (
-            DiffKind::Reindented,
-            span_text(after),
-            emphasis_ranges(after),
-            false,
-        ),
-        DiffLine::Added(spans) => (
-            DiffKind::Added,
-            span_text(spans),
-            emphasis_ranges(spans),
-            false,
-        ),
-        DiffLine::Removed(spans) => (
-            DiffKind::Removed,
-            span_text(spans),
-            emphasis_ranges(spans),
-            true,
-        ),
+    let (kind, spans, from_before) = match line {
+        DiffLine::Unchanged(_) => (DiffKind::Context, &[][..], false),
+        DiffLine::Reindented { after, .. } => (DiffKind::Reindented, after.as_slice(), false),
+        DiffLine::Added(spans) => (DiffKind::Added, spans.as_slice(), false),
+        DiffLine::Removed(spans) => (DiffKind::Removed, spans.as_slice(), true),
+    };
+    let text = match line {
+        DiffLine::Unchanged(text) => text.clone(),
+        _ => span_text(spans),
     };
 
     let segments = colours.map_or_else(Vec::new, |(old, new)| match from_before {
         true => colours_at(old, before),
         false => colours_at(new, after),
     });
+    let (before, after) = (on_before.then_some(before), on_after.then_some(after));
 
     DiffRow {
         text,
         kind,
-        before: on_before.then_some(before),
-        after: on_after.then_some(after),
-        emphasis,
+        before,
+        after,
+        emphasis: emphasis_ranges(spans),
+        moved: moved_ranges(spans),
+        counterpart: counterpart(moves, before, after),
         segments,
     }
 }

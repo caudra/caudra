@@ -728,6 +728,7 @@ fn row<'a>(text: &'a str, base: Style, overlays: &'a [(Range<usize>, Style)]) ->
         base,
         fill: None,
         overlays,
+        note: None,
     }
 }
 

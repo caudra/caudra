@@ -1787,6 +1787,7 @@ fn caret_spans(
         base: styles.text,
         fill: None,
         overlays: &overlays,
+        note: None,
     }
     .paint(0, UNCLIPPED)
     .spans
