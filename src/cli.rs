@@ -358,6 +358,8 @@ impl Cli {
                 command.hide(off(Feature::CrossSessionMessaging))
             })
             .mut_subcommand("serve", |command| command.hide(off(Feature::Serve)))
+            .mut_subcommand("node", |command| command.hide(off(Feature::Serve)))
+            .mut_subcommand("link", |command| command.hide(off(Feature::Serve)))
             .mut_subcommand("auth", |auth| {
                 auth.mut_subcommand("sandbox", |command| command.hide(sandboxes_off))
                     .mut_subcommand("workcell", |command| command.hide(direct_off))
@@ -658,6 +660,33 @@ pub enum Command {
         /// Stop the running server and start this one in its place
         #[arg(long)]
         replace: bool,
+    },
+    /// Serve this machine's sessions, files, and terminals to the hubs it
+    /// paired with, until stopped
+    Node {
+        /// A directory hubs may start sessions in and reach files,
+        /// terminals, and browser file URLs under. Repeat for more.
+        /// Replaces [link] roots; the current directory without either
+        #[arg(long = "root", value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// A paired hub to link to, by the id or label caudra link list
+        /// prints. Repeat for more. Replaces [link] hubs; every paired hub
+        /// without either
+        #[arg(long = "hub", value_name = "HUB")]
+        hubs: Vec<String>,
+    },
+    /// Pair this machine with a hub, or list, check, and forget the hubs it
+    /// paired with
+    #[command(args_conflicts_with_subcommands = true)]
+    Link {
+        #[command(subcommand)]
+        action: Option<LinkAction>,
+        /// The pairing URL that caudra serve pair --node printed on the hub
+        #[arg(value_name = "URL")]
+        url: Option<String>,
+        /// What caudra link list calls the hub; its address by default
+        #[arg(long, requires = "url")]
+        label: Option<String>,
     },
     /// Show the rendered system prompt or tool definitions
     Prompt {
@@ -1030,6 +1059,23 @@ pub enum ServeAction {
     Nodes {
         #[command(subcommand)]
         action: NodesAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum LinkAction {
+    /// List the id, label, and address of each hub this machine paired with
+    List,
+    /// Show whether this machine still links to a hub, or to each one
+    Status {
+        /// The hub's id or label, as caudra link list prints it
+        hub: Option<String>,
+    },
+    /// Forget a hub: caudra node closes its link and never dials it again,
+    /// and a new invitation pairs it again
+    Remove {
+        /// The hub's id or label, as caudra link list prints it
+        hub: String,
     },
 }
 

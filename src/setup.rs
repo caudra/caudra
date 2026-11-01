@@ -29,6 +29,7 @@ const EVENT_STARTED: &str = "caudra_started";
 pub const MODE_TUI: &str = "tui";
 pub const MODE_ACP: &str = "acp";
 pub const MODE_SERVE: &str = "serve";
+pub const MODE_NODE: &str = "node";
 /// Long enough for a queued burst to reach the disk, short enough that a
 /// wedged filesystem does not hold up exit.
 const LOG_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);

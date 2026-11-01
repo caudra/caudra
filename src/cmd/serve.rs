@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_acp::{AcpHost, Activity, ActivityChange, ActivitySink, IdleClose as HostClose};
+use caudra_acp::{
+    AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
+};
 use caudra_agent::follow::FollowHub;
 use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
 use caudra_agent::worktree::Backend;
@@ -45,10 +47,12 @@ const PLAIN_HTTP: &str = "Warning: other devices reach this server over plain HT
 /// the stop takes it. `stopping` is set before the stop takes it, so a
 /// removal that finds no host, or a host that answers as it stops, hears the
 /// host is stopping, never that it has nothing open.
-struct SharedHost {
+pub(super) struct SharedHost {
     host: Mutex<Option<AcpHost>>,
     stopping: Arc<AtomicBool>,
     follow: Option<Arc<FollowHub>>,
+    /// What every client is held to, when each one is a hub's.
+    policy: Option<ConnectionPolicy>,
 }
 
 impl SharedHost {
@@ -57,6 +61,16 @@ impl SharedHost {
             host: Mutex::new(Some(host)),
             stopping: Arc::default(),
             follow,
+            policy: None,
+        }
+    }
+
+    /// The host of `caudra node`, whose every client comes from a hub and is
+    /// held to `policy`.
+    pub(super) fn for_hubs(host: AcpHost, policy: ConnectionPolicy) -> Self {
+        Self {
+            policy: Some(policy),
+            ..Self::new(host, None)
         }
     }
 
@@ -186,7 +200,12 @@ fn holders(activity: Vec<(CaudraId, Activity)>) -> Holders {
 impl AcpConnector for SharedHost {
     fn connect(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
         let host = self.host();
-        Some(host.as_ref()?.connect(input, output, max_line).into())
+        let host = host.as_ref()?;
+        let connection = match &self.policy {
+            Some(policy) => host.connect_under(input, output, max_line, policy.clone()),
+            None => host.connect(input, output, max_line),
+        };
+        Some(connection.into())
     }
 
     fn follow_hub(&self) -> Option<Arc<FollowHub>> {
@@ -205,7 +224,7 @@ impl AcpConnector for SharedHost {
 
 /// The sessions the TUIs of this user list through their peer hosts, with
 /// what each does.
-struct PeerTerminals;
+pub(super) struct PeerTerminals;
 
 impl TerminalSessions for PeerTerminals {
     fn listed(&self) -> Vec<ListedSession> {
@@ -241,7 +260,7 @@ impl TerminalSessions for PeerTerminals {
 
 /// Hands what each hosted session does, and that it ended, to the status
 /// stream.
-fn told_to(status: &StatusFeed) -> ActivitySink {
+pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
     let status = status.clone();
     Arc::new(move |change: ActivityChange| {
         let (session, doing) = match change {
@@ -291,6 +310,7 @@ pub fn run(
         },
         serve,
         browser,
+        link: _,
     } = acp::prepare(None, cli, storage, setup::MODE_SERVE, started)?;
     let status = StatusFeed::new(Arc::new(PeerTerminals));
     let follow = FollowHub::new();
