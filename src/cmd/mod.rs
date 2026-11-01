@@ -105,15 +105,20 @@ fn permission_mode_seed(config: &Config) -> PermissionMode {
 
 /// Every entry point builds its Lua host here, so none can boot a VM the
 /// startup policy left off. A disabled host runs no VM, thread, or watchdog.
-fn plugin_host(runs_lua: bool, no_jit: bool, registry: Arc<ToolRegistry>) -> Result<PluginHost> {
+fn plugin_host(
+    runs_lua: bool,
+    no_jit: bool,
+    registry: Arc<ToolRegistry>,
+    session_dir: Option<PathBuf>,
+) -> Result<PluginHost> {
     if !runs_lua {
         return Ok(PluginHost::disabled());
     }
-    PluginHost::with_jit(registry, !no_jit).context("initialize lua plugin host")
+    PluginHost::with_jit(registry, !no_jit, session_dir).context("initialize lua plugin host")
 }
 
 fn cli_plugin_host(cli: &Cli, registry: Arc<ToolRegistry>) -> Result<PluginHost> {
-    plugin_host(cli.runs_lua(), cli.no_jit, registry)
+    plugin_host(cli.runs_lua(), cli.no_jit, registry, None)
 }
 
 /// What the `init.lua` files contributed to the settings, kept so a reload

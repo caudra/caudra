@@ -1004,7 +1004,10 @@ pub mod test_support {
         fn start_header(&self) -> registry::HeaderFuture {
             registry::HeaderFuture::Ready(registry::HeaderResult::plain("mock".into()))
         }
-        fn permission_scopes(&self) -> registry::BoxFuture<'_, Option<registry::PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> registry::BoxFuture<'a, Option<registry::PermissionScopes>> {
             Box::pin(std::future::ready(Some(
                 registry::PermissionScopes::single("guarded".into()),
             )))

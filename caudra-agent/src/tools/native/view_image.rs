@@ -89,7 +89,10 @@ impl ToolInvocation for ViewImageCall {
         HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_path)))
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(std::future::ready(
             self.local_path.get().cloned().map(PermissionScopes::single),
         ))
@@ -495,7 +498,7 @@ mod tests {
         write(&session, SESSION_IMAGE, &png(4, 3));
         let call = session_call(&ctx, &json!({ "path": SESSION_IMAGE }));
 
-        let scopes = smol::block_on(call.permission_scopes()).unwrap().scopes;
+        let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap().scopes;
         let output = smol::block_on(call.execute(&ctx)).output.unwrap();
 
         assert_eq!(scopes, [project.join(SESSION_IMAGE).display().to_string()]);
@@ -522,7 +525,7 @@ mod tests {
         );
         let input = json!({ "path": path });
         let call = session_call(&ctx, &input);
-        let scopes = smol::block_on(call.permission_scopes()).unwrap();
+        let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap();
 
         let verdict = smol::block_on(ctx.permissions.enforce(
             &ToolKey::native(crate::tools::VIEW_IMAGE_TOOL_NAME),

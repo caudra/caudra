@@ -434,7 +434,10 @@ mod tests {
             HeaderFuture::Ready(HeaderResult::plain(RAN.into()))
         }
 
-        fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+        fn permission_scopes<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Option<PermissionScopes>> {
             let scope = self
                 .command
                 .clone()

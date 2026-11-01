@@ -237,7 +237,10 @@ impl ToolInvocation for AutomationCall {
         }
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(async {
             if let Some(reviewed) = self.reviewed.get() {
                 return Some(PermissionScopes::single(reviewed.scope.clone()));
@@ -926,7 +929,7 @@ mod tests {
             .parse(&json!({"action": action, "name": GREETER}))
             .unwrap();
         assert_eq!(call.call_effect(ToolEffect::Mutating), effect);
-        let scopes = smol::block_on(call.permission_scopes()).unwrap();
+        let scopes = smol::block_on(call.permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
         assert_eq!(scopes.scopes, [scope]);
         assert!(!scopes.force_prompt);
         assert!(!scopes.plan_scoped);
@@ -1056,12 +1059,12 @@ mod tests {
                 .parse(&json!({ACTION_FIELD: action, NAME_FIELD: GREETER}))
                 .unwrap();
             assert_eq!(
-                call.permission_scopes().await.unwrap().scopes,
+                call.permission_scopes(&ctx).await.unwrap().scopes,
                 [format!("{action}:{GREETER}")]
             );
             call.preflight(&ctx).await.unwrap();
             assert_eq!(
-                call.permission_scopes().await.unwrap().scopes,
+                call.permission_scopes(&ctx).await.unwrap().scopes,
                 [format!("{prefix}:{GREETER}")]
             );
             assert_eq!(call.permission_input().unwrap()["scope"], json!(scope));
@@ -1097,7 +1100,7 @@ mod tests {
             let project_call = AutomationTool.parse(&input).unwrap();
             project_call.preflight(&ctx).await.unwrap();
             assert_eq!(
-                project_call.permission_scopes().await.unwrap().scopes,
+                project_call.permission_scopes(&ctx).await.unwrap().scopes,
                 [format!("{action}:{GREETER}")]
             );
             runtime.shutdown().await;

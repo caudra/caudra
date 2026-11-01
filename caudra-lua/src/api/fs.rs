@@ -29,8 +29,8 @@ fn cwd(lua: &Lua) -> LuaResult<PathBuf> {
     working_dir(lua).map_err(|e| mlua::Error::runtime(format!("cannot resolve cwd: {e}")))
 }
 
-/// Relative to the session directory inside a tool call, so a plugin acts on
-/// the path its permission check judged.
+/// Relative to [`working_dir`], so a plugin acts on the path its permission
+/// check judged.
 pub(crate) fn make_absolute(lua: &Lua, path: &str) -> LuaResult<PathBuf> {
     let p = expand_tilde(path);
     if p.is_absolute() {
@@ -246,8 +246,8 @@ fn normalize(lua: &Lua, path: String) -> LuaResult<String> {
     path_to_string(&result)
 }
 
-/// Make {path} absolute by prepending the working directory when needed: the
-/// session's directory inside a tool call, the process's elsewhere.
+/// Make {path} absolute by prepending the working directory that
+/// `caudra.uv.cwd` returns, when the path is relative.
 /// Unlike `normalize`, this does not resolve `.` or `..` segments.
 ///
 /// @param path string Relative or absolute path. `~/` is expanded.
@@ -679,8 +679,10 @@ lua_table! {
     /// File-system utilities, modelled after `vim.fs` and `vim.uv`.
     ///
     /// Fallible operations return `(value, err)` pairs and never throw.
-    /// Paths support `~/` expansion. Relative paths resolve from the session's directory
-    /// inside a tool call, and from the process working directory elsewhere.
+    /// Paths support `~/` expansion. Relative paths resolve from the session's
+    /// directory. Code that runs for no session, such as the `init.lua` run that
+    /// `caudra serve` and `caudra acp` make at startup, resolves them from the
+    /// process working directory.
     ///
     /// ```lua
     /// local text, err = caudra.fs.read("init.lua")

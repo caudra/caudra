@@ -129,7 +129,8 @@ fn runtime_resolver(
                         runtime.stored_binding(),
                     )?;
                 }
-                let plugin_host = super::plugin_host(runs_lua, no_jit, Arc::clone(&registry))?;
+                let plugin_host =
+                    super::plugin_host(runs_lua, no_jit, Arc::clone(&registry), Some(cwd.clone()))?;
                 let mut config =
                     super::load_settings(&plugin_host, &startup, &cwd, runtime.is_remote())?
                         .into_config(false)?;

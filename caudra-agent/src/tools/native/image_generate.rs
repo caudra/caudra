@@ -247,7 +247,10 @@ impl ToolInvocation for ImageGenerateCall {
         PlanModeAccess::Refused
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn permission_scopes<'a>(
+        &'a self,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         Box::pin(std::future::ready(
             self.local
                 .get()
@@ -1412,7 +1415,7 @@ mod tests {
         .expect("parse should succeed");
 
         assert!(smol::block_on(call.preflight(&ctx)).unwrap().is_none());
-        let scopes = smol::block_on(call.permission_scopes()).unwrap().scopes;
+        let scopes = smol::block_on(call.permission_scopes(&ctx)).unwrap().scopes;
 
         assert_eq!(scopes, [project.join(SESSION_OUT).display().to_string()]);
         assert_eq!(call.mutation_targets(&ctx), [project.join(SESSION_OUT)]);

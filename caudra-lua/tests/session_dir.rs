@@ -1,6 +1,7 @@
 //! A plugin tool call in a session whose directory is not the process's, as in
 //! `caudra serve` or `caudra acp`, acts on the session's files and asks about
-//! the same path it acts on.
+//! the same path it acts on. Plugin code outside a call acts in the directory
+//! of the session its host serves, or in the process's when it serves none.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::sync::Arc;
 
 use caudra_agent::agent::tool_dispatch::{self, Emit};
 use caudra_agent::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
-use caudra_agent::tools::test_support::stub_ctx_asking;
+use caudra_agent::tools::test_support::{stub_ctx, stub_ctx_asking};
 use caudra_agent::tools::{ToolContext, ToolRegistry};
 use caudra_agent::{AgentEvent, AgentMode, Envelope, EventSender};
 use caudra_config::PermissionsConfig;
@@ -24,6 +25,9 @@ const CONTENT: &str = "written by the plugin";
 const CALL_ID: &str = "session-dir-1";
 const UNANSWERED: &str = "the call asked more permission questions than expected";
 const STRAY_WRITE: &str = "the plugin wrote into the process directory";
+const PROBE: &str = "session_dir_resolved";
+const EVENT: &str = "SessionStatusChanged";
+const OUTSIDE_PROCESS_DIR: &str = "the session must run outside the process directory";
 
 fn plugin(writer: &str) -> String {
     format!(
@@ -80,7 +84,7 @@ impl Session {
         assert_ne!(
             Some(ctx.permissions.project_cwd()),
             std::env::current_dir().ok(),
-            "the session must run outside the process directory"
+            "{OUTSIDE_PROCESS_DIR}"
         );
         Self {
             _dir: dir,
@@ -207,5 +211,98 @@ caudra.api.register_tool({{
     assert_eq!(
         Path::new(output.trim()),
         session.ctx.permissions.project_cwd()
+    );
+}
+
+/// A plugin whose `record` resolves `FILE` when `trigger` runs it, and whose
+/// probe tool returns what it resolved. Event callbacks cannot yield, so
+/// `record` sticks to calls that do not.
+fn recorder(trigger: &str) -> String {
+    format!(
+        r#"
+local resolved = "never recorded"
+local function record()
+    resolved = caudra.fs.abspath("{FILE}")
+end
+{trigger}
+caudra.api.register_tool({{
+    name = "{PROBE}",
+    description = "returns where record resolved the file",
+    schema = {{ type = "object", properties = {{}} }},
+    handler = function() return resolved end,
+}})
+"#
+    )
+}
+
+/// Requests run in order, so the probe sees every event sent before it.
+fn probe(registry: &ToolRegistry) -> PathBuf {
+    let invocation = registry.get(PROBE).unwrap().tool.parse(&json!({})).unwrap();
+    let result = smol::block_on(invocation.execute(&stub_ctx(&AgentMode::Build)));
+    PathBuf::from(result.output.unwrap().as_text().to_string())
+}
+
+fn session_host(session: &TempDir) -> (Arc<ToolRegistry>, PluginHost) {
+    assert_ne!(
+        Some(session.path().to_path_buf()),
+        std::env::current_dir().ok(),
+        "{OUTSIDE_PROCESS_DIR}"
+    );
+    let registry = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_jit(
+        Arc::clone(&registry),
+        true,
+        Some(session.path().to_path_buf()),
+    )
+    .unwrap();
+    (registry, host)
+}
+
+#[test_case("record()", false ; "at_load")]
+#[test_case(
+    &format!(r#"caudra.api.create_autocmd("{EVENT}", {{ callback = record }})"#),
+    true
+    ; "in_an_autocmd"
+)]
+fn plugin_code_outside_a_call_resolves_paths_in_its_hosts_session(trigger: &str, fire: bool) {
+    let session = TempDir::new().unwrap();
+    let (registry, host) = session_host(&session);
+    host.load_source(PLUGIN, &recorder(trigger)).unwrap();
+
+    if fire {
+        host.event_handle().fire_autocmd(EVENT, json!({}));
+    }
+
+    assert_eq!(probe(&registry), session.path().join(FILE));
+}
+
+#[test]
+fn a_plugin_load_writes_into_its_hosts_session() {
+    let session = TempDir::new().unwrap();
+    let (_registry, host) = session_host(&session);
+
+    host.load_source(
+        PLUGIN,
+        &format!(r#"caudra.fs.write("{FILE}", "{CONTENT}")"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        fs::read_to_string(session.path().join(FILE)).unwrap(),
+        CONTENT
+    );
+    assert!(!Path::new(FILE).exists(), "{STRAY_WRITE}");
+}
+
+#[test]
+fn plugin_code_on_a_process_host_resolves_paths_in_the_process_directory() {
+    let registry = Arc::new(ToolRegistry::new());
+    let host = PluginHost::new(Arc::clone(&registry)).unwrap();
+
+    host.load_source(PLUGIN, &recorder("record()")).unwrap();
+
+    assert_eq!(
+        probe(&registry),
+        std::env::current_dir().unwrap().join(FILE)
     );
 }
