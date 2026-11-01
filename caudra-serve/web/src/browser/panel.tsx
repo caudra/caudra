@@ -1,7 +1,9 @@
 import { useEffect, useEffectEvent, useState } from "react"
+import { toast } from "sonner"
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
+  CrosshairIcon,
   GlobeIcon,
   LoaderCircleIcon,
   PlusIcon,
@@ -14,13 +16,35 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { usePanel } from "@/router"
 import { ADDING, useApp } from "@/store"
 import { errorMessage } from "@/workbench/model"
+import type { ConnectionState } from "./connection"
+import { consoleContext, type ConsoleLine } from "./console"
+import { ConsoleDrawer } from "./console-drawer"
+import { Control } from "./control"
 import { fallbackText } from "./dom-messages"
+import { receiveGrab } from "./grab"
 import { installing, selectedProject } from "./model"
 import { Favicon } from "./favicon"
 import type { Flavor, InstallProgress, ListeningPort, Tab } from "./schema"
 import { useBrowser, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
 import "./browser.css"
+
+const COMPOSER = ".composer"
+const OFFLINE: Record<Exclude<ConnectionState, "live"> | "paused", string> = {
+  connecting: "The browser is still connecting.",
+  reconnecting: "The browser is reconnecting.",
+  failed: "The browser connection failed. Choose Retry.",
+  paused: "The browser pauses while this page is in the background."
+}
+const NO_TAB = "Open a tab first."
+const AGENT_TAB = "The agent is using this tab. Take over first."
+const NO_BACK = "This tab has no earlier page."
+const NO_FORWARD = "This tab has no later page."
+const NO_DEVTOOLS =
+  "DevTools is unavailable with headless shell. It needs a full Chrome or Chromium."
+const NO_SESSION = "Open a session first. Grab and Cite add to its composer."
+const GRAB_IN_DOM = "Grab works in the screencast view."
+const AGENT_PICKER = "The agent is using this tab. Take over to choose."
 
 export default function BrowserPanel() {
   const { sessionId, search } = usePanel()
@@ -78,8 +102,21 @@ function ProjectBrowser({
   name: string
   requested?: string
 }) {
-  const browser = useBrowser(project, requested)
-  const { setPanel } = usePanel()
+  const { setPanel, sessionId } = usePanel()
+  const addContext = useApp((state) => state.addContext)
+  const added = (label: string) =>
+    toast.success(
+      `Added ${label} to the composer`,
+      document.querySelector(COMPOSER)?.getClientRects().length
+        ? undefined
+        : { action: { label: "Open chat", onClick: () => setPanel("chat") } }
+    )
+  const browser = useBrowser(project, requested, (payload, error) => {
+    if (!sessionId) return
+    const outcome = receiveGrab(payload, error, (context) => addContext(sessionId, context))
+    if (outcome && "error" in outcome) toast.error(outcome.error)
+    else if (outcome) added(outcome.added)
+  })
   const [url, setUrl] = useState("")
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
@@ -89,6 +126,39 @@ function ProjectBrowser({
   const live = browser.connection === "live" && browser.visible
   const devtoolsOpen = !!devtools && devtools.tab === current?.id && live
   const controlled = current?.owner === "agent"
+  const offline = !browser.visible
+    ? OFFLINE.paused
+    : browser.connection === "live"
+      ? null
+      : OFFLINE[browser.connection]
+  const tabBlocked = offline ?? (current ? null : NO_TAB)
+  const inputBlocked = tabBlocked ?? (controlled ? AGENT_TAB : null)
+  const addressBlocked = offline ?? (controlled ? AGENT_TAB : null)
+  const grabBlocked = sessionId
+    ? (tabBlocked ?? (browser.kind === "dom" ? GRAB_IN_DOM : null) ?? inputBlocked)
+    : NO_SESSION
+  const grabFix =
+    grabBlocked === GRAB_IN_DOM
+      ? { label: "Use screencast", run: () => browser.chooseView("screencast") }
+      : grabBlocked === AGENT_TAB
+        ? { label: "Take over to grab", run: () => send({ type: "takeControl" }) }
+        : null
+  const cancelGrab = useEffectEvent((event: KeyboardEvent) => {
+    if (event.key !== "Escape") return
+    event.preventDefault()
+    event.stopPropagation()
+    browser.grab(false)
+  })
+  useEffect(() => {
+    if (!browser.grabbing) return
+    window.addEventListener("keydown", cancelGrab, true)
+    return () => window.removeEventListener("keydown", cancelGrab, true)
+  }, [browser.grabbing])
+  const cite = (line: ConsoleLine) => {
+    if (!sessionId || !current) return
+    const context = consoleContext(line, current.url)
+    if (addContext(sessionId, context)) added(context.label)
+  }
   useEffect(() => {
     setUrl(current?.url === "about:blank" ? "" : (current?.url ?? ""))
   }, [current?.url, current?.id])
@@ -104,12 +174,6 @@ function ProjectBrowser({
   const openDevtools = async () => {
     if (devtools && devtools.tab === current?.id) {
       setDevtools(null)
-      return
-    }
-    if (!status?.devtools) {
-      browser.setError(
-        "DevTools is unavailable with headless shell. It needs a full Chrome or Chromium."
-      )
       return
     }
     if (!current) return
@@ -172,24 +236,22 @@ function ProjectBrowser({
                     {tab.owner === "agent" ? "Agent" : tab.owner === "user" ? "You" : "Free"}
                   </span>
                 </button>
-                <button
-                  className="browser-button"
+                <Control
                   aria-label={`Close ${tab.title || "tab"}`}
-                  disabled={!live}
+                  unavailable={offline}
                   onClick={() => send({ type: "closeTab", id: tab.id })}
                 >
                   <XIcon />
-                </button>
+                </Control>
               </div>
             ))}
-            <button
-              className="browser-button"
+            <Control
               aria-label="New browser tab"
-              disabled={!live}
+              unavailable={offline}
               onClick={() => send({ type: "newTab" })}
             >
               <PlusIcon />
-            </button>
+            </Control>
           </div>
           <form
             className="browser-address"
@@ -202,48 +264,44 @@ function ProjectBrowser({
             }}
           >
             <div className="browser-navigation">
-              <button
+              <Control
                 type="button"
-                className="browser-button"
                 aria-label="Back"
-                disabled={!live || controlled || !current?.canBack}
+                unavailable={inputBlocked ?? (current?.canBack ? null : NO_BACK)}
                 onClick={() => send({ type: "back" })}
               >
                 <ArrowLeftIcon />
-              </button>
-              <button
+              </Control>
+              <Control
                 type="button"
-                className="browser-button"
                 aria-label="Forward"
-                disabled={!live || controlled || !current?.canForward}
+                unavailable={inputBlocked ?? (current?.canForward ? null : NO_FORWARD)}
                 onClick={() => send({ type: "forward" })}
               >
                 <ArrowRightIcon />
-              </button>
-              <button
+              </Control>
+              <Control
                 type="button"
-                className="browser-button"
                 aria-label={current?.loading ? "Stop loading" : "Reload page"}
-                disabled={!live || controlled || !current}
+                unavailable={inputBlocked}
                 onClick={() => send({ type: current?.loading ? "stop" : "reload" })}
               >
                 {current?.loading ? <SquareIcon /> : <RotateCwIcon />}
-              </button>
+              </Control>
             </div>
             <input
               aria-label="Browser address"
               placeholder="Enter a URL"
               value={url}
               onChange={(event) => setUrl(event.target.value)}
-              disabled={!live || controlled}
+              disabled={!!addressBlocked}
+              title={addressBlocked ?? undefined}
               autoCapitalize="off"
               autoCorrect="off"
               spellCheck={false}
               inputMode="url"
             />
-            <button className="browser-button" disabled={!live || controlled}>
-              Go
-            </button>
+            <Control unavailable={addressBlocked}>Go</Control>
           </form>
           <div className="browser-toolbar">
             <Tabs
@@ -272,13 +330,26 @@ function ProjectBrowser({
             >
               {portsLoading ? "Finding ports…" : "Local ports"}
             </button>
-            <button
-              className="browser-button"
-              disabled={!live || !current || devtoolsLoading}
+            <Control
+              unavailable={tabBlocked ?? (status.devtools ? null : NO_DEVTOOLS)}
+              disabled={devtoolsLoading}
               onClick={() => void openDevtools()}
             >
               {devtoolsOpen ? "Close DevTools" : "DevTools"}
-            </button>
+            </Control>
+            <Control
+              unavailable={grabBlocked}
+              aria-pressed={browser.grabbing}
+              onClick={() => browser.grab(!browser.grabbing)}
+            >
+              <CrosshairIcon />
+              Grab
+            </Control>
+            {grabFix && (
+              <button className="browser-button" onClick={grabFix.run}>
+                {grabFix.label}
+              </button>
+            )}
             <span role="status" className="browser-connection">
               {live
                 ? current?.loading
@@ -295,6 +366,11 @@ function ProjectBrowser({
               (experimental) again.
             </p>
           )}
+          {browser.grabbing && (
+            <p className="browser-dom-notice" role="status">
+              Click or tap an element in the page to add it to the composer. Press Escape to cancel.
+            </p>
+          )}
           {current && (
             <div className="browser-ownership" data-owner={current.owner}>
               <span>
@@ -304,9 +380,8 @@ function ProjectBrowser({
                     ? "You control this tab"
                     : "Ready for you or the agent"}
               </span>
-              <button
-                className="browser-button"
-                disabled={!live}
+              <Control
+                unavailable={offline}
                 onClick={() => {
                   browser.setError(null)
                   send({
@@ -315,7 +390,7 @@ function ProjectBrowser({
                 }}
               >
                 {current.owner === "user" ? "Hand back to agent" : "Take over"}
-              </button>
+              </Control>
             </div>
           )}
           {current && live ? (
@@ -329,12 +404,21 @@ function ProjectBrowser({
               cursor={browser.cursor?.tab === current.id ? browser.cursor : null}
               selection={browser.selection}
               dom={browser.dom}
+              grabbing={browser.grabbing}
             />
           ) : (
             <div className="browser-empty">
               <GlobeIcon />
               <p>{live ? "Open a tab or enter a URL." : "Connecting to the project's browser…"}</p>
             </div>
+          )}
+          {current && (
+            <ConsoleDrawer
+              lines={browser.consoleLines}
+              clear={browser.clearConsole}
+              cite={cite}
+              citeBlocked={sessionId ? null : NO_SESSION}
+            />
           )}
           {devtools && devtoolsOpen && (
             <iframe
@@ -419,10 +503,11 @@ function ProjectBrowser({
             <DialogDescription>Options from the browser page.</DialogDescription>
             <div className="browser-port-list">
               {browser.picker.picker.options.map((option, index) => (
-                <button
+                <Control
                   key={index}
                   className="browser-port"
-                  disabled={option.disabled || controlled}
+                  disabled={option.disabled}
+                  unavailable={controlled ? AGENT_PICKER : null}
                   onClick={() => {
                     send({ type: "pick", index })
                     browser.dismissPicker()
@@ -430,7 +515,7 @@ function ProjectBrowser({
                 >
                   {option.group ? `${option.group}: ` : ""}
                   {option.label}
-                </button>
+                </Control>
               ))}
             </div>
           </DialogContent>

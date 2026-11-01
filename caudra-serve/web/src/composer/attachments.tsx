@@ -1,4 +1,4 @@
-import { FileTextIcon, LinkIcon, TextQuoteIcon, XIcon } from "lucide-react"
+import { FileTextIcon, GlobeIcon, LinkIcon, TextQuoteIcon, XIcon } from "lucide-react"
 import { useEffect, useRef } from "react"
 
 import type { Attachment } from "@/composer/draft"
@@ -64,7 +64,11 @@ export function Attachments({
           {attachment.kind === "image" ? (
             <Thumbnail attachment={attachment} />
           ) : attachment.kind === "context" ? (
-            <TextQuoteIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
+            attachment.source?.kind === "browser" ? (
+              <GlobeIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
+            ) : (
+              <TextQuoteIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
+            )
           ) : attachment.kind === "resource" && attachment.block.type === "resource_link" ? (
             <LinkIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
           ) : (
@@ -74,7 +78,9 @@ export function Attachments({
             <span className="block max-w-36 truncate text-xs">{attachment.name}</span>
             {attachment.kind === "context" ? (
               <span className="block max-w-48 truncate text-xs text-muted-foreground">
-                {attachment.text.slice(0, QUOTE_PREVIEW_CHARS)}
+                {attachment.source?.kind === "browser"
+                  ? attachment.source.uri
+                  : attachment.text.slice(0, QUOTE_PREVIEW_CHARS)}
               </span>
             ) : (
               <span className="text-xs text-muted-foreground">

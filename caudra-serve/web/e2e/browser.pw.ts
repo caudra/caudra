@@ -5,6 +5,9 @@ import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+/** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
+const AGENT_PROTOCOL_VERSION = 2
+
 interface Runtime {
   binary: string
   env: Record<string, string>
@@ -111,7 +114,7 @@ async function agent(runtime: Runtime, request: object) {
   const response = await fetch(`${record.url}/api/browser/agent`, {
     method: "POST",
     headers: { Authorization: `Bearer ${record.secret}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ version: 1, directory: runtime.project, request })
+    body: JSON.stringify({ version: AGENT_PROTOCOL_VERSION, directory: runtime.project, request })
   })
   expect(response.ok).toBe(true)
   const reply = await response.json()
@@ -296,11 +299,13 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     })
     await page.getByRole("button", { name: "Close panel", exact: true }).click()
     await browserPanel(page, phone)
-    await expect(page.getByRole("button", { name: "DevTools", exact: true })).toBeEnabled()
-    await page.getByRole("button", { name: "DevTools", exact: true }).click()
-    await expect(page.getByRole("alert")).toContainText(
-      "DevTools is unavailable with headless shell"
-    )
+    const devtools = page.getByRole("button", { name: "DevTools", exact: true })
+    await expect(devtools).toBeDisabled()
+    await expect(devtools).toHaveAccessibleDescription(/DevTools is unavailable with headless shell/)
+    await devtools.click({ force: true })
+    await expect(
+      page.locator("[data-sonner-toast]").filter({ hasText: "DevTools is unavailable with headless shell" })
+    ).toBeVisible()
     await expect(page.getByTitle("Browser DevTools")).toHaveCount(0)
     await page.getByRole("button", { name: "Close Agent changed title", exact: true }).click()
     const closeFixture = page.getByRole("button", { name: "Close Browser fixture", exact: true })

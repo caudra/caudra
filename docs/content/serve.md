@@ -399,6 +399,12 @@ Each tab is **Agent**, **You**, or **Free**. An agent-controlled tab stays read-
 
 Click the page to send it mouse and keyboard input. Press Escape twice to release the keyboard. On a phone, touch input reaches the page. Choose **Keyboard** to type into its focused field. Text paste and IME composition work through the viewer. Page alerts, confirmations, prompts, and select menus appear as controls above the viewer. The download list shows transfers on the server. File upload is not available in this panel yet.
 
+Choose **Grab**, then click or tap an element in the page to add it to the composer as a chip. The page highlights the element under the pointer, and Escape cancels. The chip gives the model the element's selector, tag, size and position, visible text, the styles that differ from browser defaults, and up to 2,000 characters of its HTML. On a React page in development, it also names the component stack and the source file and line. Grab needs control of the tab and works only in the screencast. On a phone, the confirmation offers **Open chat**.
+
+**Console** below the page lists the tab's console messages and uncaught exceptions, with a count of errors and warnings. Filter it by level, clear it, or choose **Cite** to add a message to the composer. It keeps the newest 300 messages logged while the tab is open in the panel.
+
+A control that cannot act right now is dimmed. Its tooltip says why, and pressing it shows the reason again.
+
 The server looks for a browser in this order: `[browser] executable` in the global `caudra.toml`, the `CAUDRA_BROWSER`, `CHROME_PATH`, and `BROWSER_EXECUTABLE` variables, Chrome, Chromium, Edge, or Brave on `PATH` or in their usual install directories, then a Chrome for Testing or Playwright download. A project `caudra.toml` cannot set `[browser]`. The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
 
 When the server finds no browser, the panel offers the headless shell or full Chrome and downloads nothing until you choose **Download browser**. The download is 100 to 200 MB, depending on platform and version, and the panel shows its progress.
