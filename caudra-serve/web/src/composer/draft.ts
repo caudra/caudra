@@ -29,7 +29,7 @@ const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
 }
 
 export interface ContextSource {
-  kind: "selection" | "file" | "browser"
+  kind: "selection" | "file" | "browser" | "resource"
   uri?: string
   line?: number
 }

@@ -317,6 +317,10 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
 
   await expandMedia(page)
   const inline = page.getByTestId("html-preview").first()
+  await expect(async () => {
+    await page.locator(".media-placeholder", { hasText: "Build activity" }).evaluateAll((placeholders) => placeholders[0]?.scrollIntoView({ block: "center" }))
+    await expect(inline).toBeAttached({ timeout: 1_000 })
+  }).toPass()
   await inline.scrollIntoViewIfNeeded()
   const frame = inline.locator("iframe")
   await expect(frame).toHaveAttribute("sandbox", "allow-scripts")

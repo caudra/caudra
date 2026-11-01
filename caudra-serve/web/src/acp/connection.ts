@@ -60,6 +60,9 @@ import { outputPageSchema, structuredEventNotificationSchema, type OutputPage, t
 import { TASK_METHODS, taskReportSchema, type TaskReport } from "@/acp/tasks"
 import { FORK_METHOD, RENAME_METHOD, RENAME_FEATURE, ARRANGEMENT_FEATURE, RENAMED_NOTIFICATION, sessionFeatures, type ForkParams, type RenameParams } from "@/sessions/rename"
 import { taskGuideResultSchema, taskListResultSchema, taskTranscriptResultSchema } from "@/sessions/meta"
+import { BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, btwAskedSchema, btwCancelledSchema, btwEndedSchema, btwUpdateSchema, type BtwEnded, type BtwUpdate } from "@/acp/btw"
+import { SESSION_CHANGES, SESSION_CHANGES_DIFF, changeDiffSchema, changesPageSchema, type ChangeDiff, type ChangesPage, type ChangesRequest } from "@/acp/changes"
+import { MCP_RESOURCES, MCP_RESOURCE_READ, mcpReadSchema, mcpResourcesSchema, type McpRead, type McpResources } from "@/acp/mcp"
 import type { Guidance, TaskList, TranscriptPage, TranscriptPosition } from "@/orchestration/model"
 
 const CLIENT_NAME = "caudra-web"
@@ -77,6 +80,8 @@ export interface AcpEvents {
   sessionRenamed?: (params: RenameParams) => void
   structured?: (notification: StructuredNotification) => void
   backgroundTask?: (notification: TaskReport) => void
+  btwUpdate?: (update: BtwUpdate) => void
+  btwEnded?: (ended: BtwEnded) => void
   models: (catalog: ModelCatalog) => void
   update: (notification: SessionNotification) => void
   /** Settles with the person's answer. `signal` aborts when the agent
@@ -103,6 +108,12 @@ export interface AcpChannel {
   guideTask: (sessionId: string, taskId: string, message: string, interrupt: boolean) => Promise<Guidance>
   taskTranscript: (sessionId: string, taskId: string, cursor: TranscriptPosition) => Promise<TranscriptPage>
   listQueue: (sessionId: string) => Promise<QueueItem[]>
+  btwAsk: (sessionId: string, question: string, newThread: boolean) => Promise<string>
+  btwCancel: (sessionId: string) => Promise<boolean>
+  sessionChanges: (sessionId: string, request: ChangesRequest) => Promise<ChangesPage>
+  changeDiff: (sessionId: string, messageId: string, path: string) => Promise<ChangeDiff>
+  mcpResources: (sessionId: string) => Promise<McpResources>
+  mcpRead: (sessionId: string, server: string, uri: string) => Promise<McpRead>
   changeQueue: (sessionId: string, change: QueueChange) => Promise<unknown>
   favoriteModel: (modelId: string, favorite: boolean) => Promise<ModelCatalog | null>
   rewind: (sessionId: string, messageId: string) => Promise<ContentBlock[]>
@@ -237,6 +248,14 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (parsed.success) events.backgroundTask?.(parsed.data)
     })
   }
+  app.onNotification(BTW_UPDATE, identity, ({ params }) => {
+    const parsed = btwUpdateSchema.safeParse(params)
+    if (parsed.success) events.btwUpdate?.(parsed.data)
+  })
+  app.onNotification(BTW_ENDED, identity, ({ params }) => {
+    const parsed = btwEndedSchema.safeParse(params)
+    if (parsed.success) events.btwEnded?.(parsed.data)
+  })
   app.onNotification(RENAMED_NOTIFICATION, identity, ({ params }) => {
     const parsed = renamedSchema.safeParse(params)
     if (parsed.success) events.sessionRenamed?.(parsed.data)
@@ -252,6 +271,16 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       taskTranscriptResultSchema.parse(await agent.request("_caudra/task/transcript", { sessionId, taskId, ...(cursor === "end" ? { from: "end" } : { cursor }) })),
     listQueue: async (sessionId) =>
       queueSchema.parse(await agent.request("_caudra/queue/list", { sessionId })).items,
+    btwAsk: async (sessionId, question, newThread) =>
+      btwAskedSchema.parse(await agent.request(BTW_ASK, { sessionId, question, ...(newThread ? { newThread } : {}) })).asideId,
+    btwCancel: async (sessionId) => btwCancelledSchema.parse(await agent.request(BTW_CANCEL, { sessionId })).cancelled,
+    sessionChanges: async (sessionId, request) =>
+      changesPageSchema.parse(await agent.request(SESSION_CHANGES, { sessionId, ...request })),
+    changeDiff: async (sessionId, messageId, path) =>
+      changeDiffSchema.parse(await agent.request(SESSION_CHANGES_DIFF, { sessionId, messageId, path })),
+    mcpResources: async (sessionId) => mcpResourcesSchema.parse(await agent.request(MCP_RESOURCES, { sessionId })),
+    mcpRead: async (sessionId, server, uri) =>
+      mcpReadSchema.parse(await agent.request(MCP_RESOURCE_READ, { sessionId, server, uri })),
     changeQueue: (sessionId, { kind, ...change }) =>
       agent.request(`_caudra/queue/${kind}`, { sessionId, ...change }),
     favoriteModel: async (modelId, favorite) =>

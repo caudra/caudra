@@ -20,6 +20,8 @@ export interface Suggestion {
   label: string
   detail: string
   insert: string
+  /** The heading the suggestion lists under, when it differs from the one before. */
+  group?: string
 }
 export type FileProvider = (worktreeId: string, query: string, signal: AbortSignal) => Promise<string[]>
 export interface TokenRange {

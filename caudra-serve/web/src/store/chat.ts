@@ -22,6 +22,7 @@ export const RETRY_FIRST_MS = 500
 export const RETRY_MAX_MS = 8000
 const NO_TICKET = "The Caudra server gave no chat ticket"
 export const NOT_CONNECTED = "The chat is not connected, so it cannot let go of the session"
+export const NOT_OPEN = "The chat is not connected to this session"
 export const CLOSE_UNANSWERED = "The chat lost the server before it let go of the session"
 export const TOO_BIG_TO_SHOW =
   "The server had more of this session to send at once than the browser takes, so it stopped loading. Open it again to try once more."
@@ -69,6 +70,12 @@ export interface ChatState {
   listTasks: AcpChannel["listTasks"]
   guideTask: AcpChannel["guideTask"]
   taskTranscript: AcpChannel["taskTranscript"]
+  btwAsk: AcpChannel["btwAsk"]
+  btwCancel: AcpChannel["btwCancel"]
+  sessionChanges: AcpChannel["sessionChanges"]
+  changeDiff: AcpChannel["changeDiff"]
+  mcpResources: AcpChannel["mcpResources"]
+  mcpRead: AcpChannel["mcpRead"]
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
   queuePrompt: (sessionId: string, content: ContentBlock[]) => boolean
@@ -361,6 +368,8 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       sessionRenamed: ({ sessionId, title }) => get().sessionRenamed(sessionId, title),
       structured: (notification) => deliver(notification.sessionId, { type: "structured", notification }),
       backgroundTask: (report) => deliver(report.sessionId, { type: "background-task", report }),
+      btwUpdate: (update) => get().receiveBtw(update.sessionId, { type: "update", update }),
+      btwEnded: (ended) => get().receiveBtw(ended.sessionId, { type: "ended", ended }),
       models: (modelCatalog) => set({ modelCatalog }),
       update: ({ sessionId, update, _meta }) => {
         if (update.sessionUpdate === "available_commands_update") {
@@ -876,6 +885,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       return activeSessionId === null ? null : (sessions[activeSessionId] ?? null)
     }
 
+    /** The channel to `sessionId` while it takes prompts, for a request about it. */
+    function opened(sessionId: string): AcpChannel {
+      if (!channel || get().sessions[sessionId]?.readiness !== "ready") throw new Error(NOT_OPEN)
+      return channel
+    }
+
     /** The open session and the channel to it, while it takes prompts. */
     function ready(): [ChatSession, AcpChannel] | null {
       const session = active()
@@ -955,6 +970,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         if (!get().serverFeatures.includes(TRANSCRIPT_FEATURE)) throw new Error(NEWER_SERVER)
         return explained(channel.taskTranscript(sessionId, taskId, cursor))
       },
+      btwAsk: async (sessionId, question, newThread) => explained(opened(sessionId).btwAsk(sessionId, question, newThread)),
+      btwCancel: async (sessionId) => explained(opened(sessionId).btwCancel(sessionId)),
+      sessionChanges: async (sessionId, request) => explained(opened(sessionId).sessionChanges(sessionId, request)),
+      changeDiff: async (sessionId, messageId, path) => explained(opened(sessionId).changeDiff(sessionId, messageId, path)),
+      mcpResources: async (sessionId) => explained(opened(sessionId).mcpResources(sessionId)),
+      mcpRead: async (sessionId, server, uri) => explained(opened(sessionId).mcpRead(sessionId, server, uri)),
       orchestrationRevision: {},
       taskTranscriptSaves: {},
       chatConnection: "idle",

@@ -8,16 +8,18 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible"
-import { brief, clipLines, clipText } from "@/chat/budget"
+import { brief, clipLines } from "@/chat/budget"
 import { toolCiteLabel } from "@/chat/cite-source"
 import { lineDiff } from "@/chat/diff"
 import { Markdown } from "@/chat/markdown"
-import { More } from "@/chat/show-more"
+import { BoundedText, More } from "@/chat/show-more"
 import type { ToolItem } from "@/chat/types"
 import { cn } from "@/lib/utils"
 import { StructuredOutput } from "@/chat/cards"
 import { CodeBlock } from "@/chat/code-block"
 import { DeferredBody } from "@/chat/deferred-output"
+
+export { BoundedText }
 
 const STATUS_LABELS = {
   pending: "Pending",
@@ -33,18 +35,6 @@ const DIFF_STYLES = {
   removed: "bg-red-500/10 text-red-700 dark:text-red-300",
 } as const
 const DIFF_MARKS = { same: " ", added: "+", removed: "-" } as const
-
-/** Text in a scrolling block, a page at a time. */
-export function BoundedText({ text, className }: { text: string; className: string }) {
-  const [pages, setPages] = useState(1)
-  const { shown, hidden, uncounted } = clipText(text, pages)
-  return (
-    <div className="flex flex-col">
-      <pre className={className}>{shown}</pre>
-      <More hidden={hidden} uncounted={uncounted} onMore={() => setPages(pages + 1)} />
-    </div>
-  )
-}
 
 export function Diff({ path, oldText, newText }: { path: string; oldText?: string | null; newText: string }) {
   const [pages, setPages] = useState(1)

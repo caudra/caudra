@@ -1,0 +1,39 @@
+import { z } from "zod"
+
+export const BTW_FEATURE = "btw"
+export const BTW_ASK = "_caudra/btw/ask"
+export const BTW_CANCEL = "_caudra/btw/cancel"
+export const BTW_UPDATE = "_caudra/btw/update"
+export const BTW_ENDED = "_caudra/btw/ended"
+
+const aside = { sessionId: z.string(), asideId: z.string() }
+export const btwAskSchema = z.object({
+  sessionId: z.string(),
+  question: z.string(),
+  newThread: z.boolean().optional()
+})
+export const btwAskedSchema = z.object({ asideId: z.string() })
+export const btwCancelledSchema = z.object({ cancelled: z.boolean() })
+const toolStatusSchema = z.enum(["running", "completed", "failed"])
+export const btwUpdateSchema = z.discriminatedUnion("type", [
+  z.object({ ...aside, type: z.literal("text"), text: z.string() }),
+  z.object({ ...aside, type: z.literal("thinking"), text: z.string() }),
+  z.object({
+    ...aside,
+    type: z.literal("tool"),
+    toolCallId: z.string(),
+    tool: z.string(),
+    status: toolStatusSchema,
+    summary: z.string().optional()
+  })
+])
+export const btwEndedSchema = z.object({
+  ...aside,
+  outcome: z.enum(["answered", "cancelled", "failed"]),
+  answer: z.string().optional(),
+  error: z.string().optional()
+})
+
+export type BtwToolStatus = z.infer<typeof toolStatusSchema>
+export type BtwUpdate = z.infer<typeof btwUpdateSchema>
+export type BtwEnded = z.infer<typeof btwEndedSchema>

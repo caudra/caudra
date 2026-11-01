@@ -1,9 +1,9 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
 import { FollowOutput } from "@/chat/follow"
-import { timelineProjection, rowText, type TimelineRow } from "@/chat/timeline"
+import { promptMessageId, timelineProjection, rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
 import type { ChatItem } from "@/chat/types"
 import { Button } from "@/components/ui/button"
@@ -19,17 +19,22 @@ const MAX_SCROLL_POSITIONS = 50
 const scrollPositions = new Map<string, { offset: number; following: boolean }>()
 type FollowState = "following" | "reading" | "anchored"
 const rowKey = (row: TimelineRow) => row.key
+const isPrompt = (row: TimelineRow) =>
+  row.kind === "message" && row.item.type === "message" && row.item.role === "user"
 /** `TurnAnnouncer` announces turns, so the streamed text stays silent. */
 const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": "off" } as const
 
 export function MessageList({
   items,
   sessionId = "",
-  running = false
+  running = false,
+  turnFooter
 }: {
   items: ChatItem[]
   sessionId?: string
   running?: boolean
+  /** What shows under the last row of the turn the prompt `messageId` started. */
+  turnFooter?: (messageId: string) => ReactNode
 }) {
   const derive = useMemo(timelineProjection, [sessionId])
   const rows = useMemo(() => derive(items), [derive, items])
@@ -76,6 +81,18 @@ export function MessageList({
       ),
     [rows]
   )
+  /** The prompt each turn's last row ends, by that row's key. */
+  const turnEnds = useMemo(() => {
+    const ends = new Map<string, string>()
+    if (!turnFooter) return ends
+    let messageId: string | null = null
+    rows.forEach((row, index) => {
+      if (isPrompt(row)) messageId = promptMessageId(row.key)
+      const next = rows[index + 1]
+      if (messageId && (!next || isPrompt(next))) ends.set(row.key, messageId)
+    })
+    return ends
+  }, [rows, turnFooter])
   const setFollow = useCallback((next: FollowState) => {
     state.current = next
     setFollowState(next)
@@ -185,12 +202,16 @@ export function MessageList({
     goTo(search[index])
   }
   const renderRow = useCallback(
-    ({ item: row, index }: { item: TimelineRow; index: number }) => (
-      <div className="timeline-row px-4 pb-3" data-row-key={row.key} data-row-index={index}>
-        <TimelineItem row={row} />
-      </div>
-    ),
-    []
+    ({ item: row, index }: { item: TimelineRow; index: number }) => {
+      const ended = turnEnds.get(row.key)
+      return (
+        <div className="timeline-row px-4 pb-3" data-row-key={row.key} data-row-index={index}>
+          <TimelineItem row={row} />
+          {ended && turnFooter?.(ended)}
+        </div>
+      )
+    },
+    [turnEnds, turnFooter]
   )
   return (
     <MediaProvider key={sessionId} items={items} sessionId={sessionId}><FollowOutput value={follow}>

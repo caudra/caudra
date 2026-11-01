@@ -26,11 +26,16 @@ export type TimelineRow =
     }
 
 const GROUP_LIMIT = 50
+const PROMPT_KEY = "user:"
 const WORK_LABELS: Record<string, [string, string, string]> = {
   file_read: ["Read", "file", "files"],
   file_grep: ["Searched", "time", "times"],
   file_glob: ["Listed", "directory", "directories"],
   file_index: ["Indexed", "file", "files"]
+}
+
+export function promptMessageId(key: string): string | null {
+  return key.startsWith(PROMPT_KEY) ? key.slice(PROMPT_KEY.length) : null
 }
 
 export function workSummary(tools: readonly ToolItem[]): string {

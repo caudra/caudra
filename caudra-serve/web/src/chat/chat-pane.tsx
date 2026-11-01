@@ -1,6 +1,9 @@
 import type { PlanEntryStatus } from "@agentclientprotocol/sdk"
-import { SquareTerminalIcon } from "lucide-react"
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { MessageSquareIcon, SquareTerminalIcon } from "lucide-react"
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
+
+import { BTW_FEATURE } from "@/acp/btw"
+import { TurnChanges, useTurnEndRefresh } from "@/changes/turn-changes"
 
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
@@ -33,6 +36,7 @@ const SUBAGENT_LABELS: Record<Subagent["state"], string> = {
   failed: "Failed",
   stopped: "Stopped",
 }
+const BtwPanel = lazy(() => import("@/btw/panel"))
 const CWD_PLACEHOLDER = "/path/to/project"
 export const UNTITLED_SESSION = "New session"
 
@@ -170,6 +174,31 @@ export function sessionTitle({ title }: Pick<ChatSession, "title">): string {
   return brief(title || UNTITLED_SESSION)
 }
 
+export const SIDE_QUESTION = "Side question"
+
+/** Opens the side question panel, which loads the first time it opens. */
+function SideQuestion({ sessionId }: { sessionId: string }) {
+  const supported = useApp((state) => state.serverFeatures.includes(BTW_FEATURE))
+  const open = useApp((state) => state.btwOpen === sessionId)
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const [loaded, setLoaded] = useState(open)
+  if (open && !loaded) setLoaded(true)
+  if (!supported) return null
+  return (
+    <>
+      <Button size="sm" variant="outline" onClick={() => setBtwOpen(sessionId)} data-testid="open-btw">
+        <MessageSquareIcon />
+        <span className="max-md:sr-only">{SIDE_QUESTION}</span>
+      </Button>
+      {loaded && (
+        <Suspense fallback={null}>
+          <BtwPanel sessionId={sessionId} />
+        </Suspense>
+      )}
+    </>
+  )
+}
+
 function TurnAnnouncer({ session }: { session: ChatSession }) {
   const [said, setSaid] = useState("")
   const previous = useRef({ running: session.turn !== null, asks: session.asks.length })
@@ -200,6 +229,11 @@ function Session({ session }: { session: ChatSession }) {
     }
     return { sessionId: session.id, outputPage: (id: string, handle: string, offset: number) => outputPage(session.id, id, handle, offset), stopChild: ready ? (id: string, kind: "subagent" | "task") => stopChild(session.id, id, kind) : undefined, childTools }
   }, [session.id, session.items, outputPage, stopChild, ready])
+  const turnFooter = useCallback(
+    (messageId: string) => <TurnChanges sessionId={session.id} messageId={messageId} />,
+    [session.id]
+  )
+  useTurnEndRefresh(session.id, session.items, running)
   const totals = useMemo(() => session.items.reduce((sum, item) => item.type === "usage" ? { tokens: sum.tokens + item.event.usage.input_tokens + item.event.usage.output_tokens, cost: sum.cost + (item.event.costUsd ?? 0), priced: sum.priced + (item.event.costUsd === null ? 0 : 1), turns: sum.turns + 1 } : sum, { tokens: 0, cost: 0, priced: 0, turns: 0 }), [session.items])
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
@@ -210,10 +244,11 @@ function Session({ session }: { session: ChatSession }) {
             {session.cwd ?? (session.missing ? "Directory unknown" : "Looking up the session…")}
           </p>
         </div>
+        <SideQuestion sessionId={session.id} />
         <OpenInTerminal session={session} />
         {totals.turns > 0 && <details className="relative text-xs"><summary className="cursor-pointer py-2">Usage</summary><div className="absolute right-0 z-20 mt-1 w-56 rounded-lg border bg-popover p-3 shadow-md"><p>{totals.turns} reported turns</p><p>{totals.tokens.toLocaleString()} tokens{totals.priced > 0 && ` · $${totals.cost.toFixed(4)}`}</p>{totals.priced < totals.turns && <p>Some turns have no reported price.</p>}{session.usage && <p>Context · {session.usage.used.toLocaleString()} / {session.usage.size.toLocaleString()}</p>}</div></details>}
       </header>
-      <CardContext value={context}><MessageList key={session.id} items={session.items} sessionId={session.id} running={running} /></CardContext>
+      <CardContext value={context}><MessageList key={session.id} items={session.items} sessionId={session.id} running={running} turnFooter={turnFooter} /></CardContext>
       <div className="flex flex-col gap-2 px-4 empty:hidden">
         {session.readiness === "held" && session.heldBy !== null && (
           <HeldBanner session={session} holder={session.heldBy} />

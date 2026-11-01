@@ -4,6 +4,8 @@ import { createStore, type StoreApi } from "zustand/vanilla"
 
 import { createChatSlice, type ChatDeps, type ChatState } from "@/store/chat"
 import { createBrowserSlice, type BrowserState } from "@/store/browser"
+import { createBtwSlice, type BtwState } from "@/store/btw"
+import { createChangesSlice, type ChangesState } from "@/store/changes"
 import { createComposerSlice, type ComposerState } from "@/store/composer"
 import { createDevicesSlice, type DevicesState } from "@/store/devices"
 import { createProjectsSlice, type ProjectsState } from "@/store/projects"
@@ -14,6 +16,8 @@ import { createTerminalsSlice, type TerminalDeps, type TerminalsState } from "@/
 
 export * from "@/store/chat"
 export * from "@/store/browser"
+export * from "@/store/btw"
+export * from "@/store/changes"
 export * from "@/store/composer"
 export * from "@/store/devices"
 export * from "@/store/projects"
@@ -28,6 +32,8 @@ export * from "@/store/terminals"
  * browsers signed in. */
 export type AppState = ShellState &
   BrowserState &
+  BtwState &
+  ChangesState &
   ComposerState &
   ChatState &
   SessionsState &
@@ -42,6 +48,8 @@ export function createAppStore(deps: StoreDeps): AppStore {
   const store = createStore<AppState>()((...slice) => ({
     ...createShellSlice(deps.fetch, deps.storage)(...slice),
     ...createBrowserSlice(deps.storage)(...slice),
+    ...createBtwSlice()(...slice),
+    ...createChangesSlice()(...slice),
     ...createChatSlice(deps)(...slice),
     ...createComposerSlice(deps.fetch, deps.storage)(...slice),
     ...createSessionsSlice(deps.fetch, deps.storage)(...slice),

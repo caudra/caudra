@@ -1,5 +1,5 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
-import { ArrowUpIcon, FileTextIcon, PaperclipIcon, SquareIcon } from "lucide-react"
+import { ArrowUpIcon, PlusIcon, FileTextIcon, PaperclipIcon, SquareIcon } from "lucide-react"
 import {
   useContext,
   useEffect,
@@ -15,6 +15,8 @@ import { toast } from "sonner"
 
 import type { ChatSession } from "@/chat/types"
 import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
+import { BTW_FEATURE } from "@/acp/btw"
+import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { Attachments } from "@/composer/attachments"
 import {
   ATTACHMENTS_TOO_LARGE,
@@ -42,6 +44,16 @@ import {
   type Suggestion,
   type TokenRange
 } from "@/composer/suggestions"
+import {
+  findResource,
+  MCP_CONNECTING,
+  mcpTarget,
+  resourceAttachments,
+  resourceSuggestions,
+  useMcpResources,
+  type McpTarget
+} from "@/mcp/resources"
+import McpPicker from "@/mcp/picker"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { recall, StoreContext, useApp } from "@/store"
@@ -56,6 +68,12 @@ const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 const SEARCH_DELAY_MS = 120
+const BTW_PROMPT = /^\/btw(?:\s+([\s\S]*))?$/
+const BTW_COMMAND: AvailableCommand = {
+  name: "btw",
+  description: "Ask a side question that never enters the conversation",
+  input: { hint: "question" }
+}
 
 function Highlights({ text, tokens, ref }: { text: string; tokens: TokenRange[]; ref: Ref<HTMLDivElement> }) {
   return (
@@ -76,7 +94,17 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const draft = useApp((state) => state.drafts[session.id] ?? EMPTY_DRAFT)
   const setDraft = useApp((state) => state.setDraft)
   const submitDraft = useApp((state) => state.submitDraft)
-  const commands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
+  const listedCommands = useApp((state) => state.commands[session.id] ?? NO_COMMANDS)
+  const btw = useApp((state) => state.serverFeatures.includes(BTW_FEATURE))
+  const setBtwOpen = useApp((state) => state.setBtwOpen)
+  const askBtw = useApp((state) => state.askBtw)
+  const commands = useMemo(
+    () =>
+      btw && !listedCommands.some((command) => command.name === BTW_COMMAND.name)
+        ? [...listedCommands, BTW_COMMAND]
+        : listedCommands,
+    [btw, listedCommands]
+  )
   const listed = useApp((state) => state.listed ?? NO_SESSIONS)
   const projectTree = useApp((state) => state.projectTree)
   const findFiles = useApp((state) => state.findFiles)
@@ -86,6 +114,10 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const setDelivery = useApp((state) => state.setDelivery)
   const pdf = useApp((state) => state.serverFeatures.includes(PDF_FEATURE))
   const stop = useApp((state) => state.stop)
+  const mcp = useApp((state) => state.serverFeatures.includes(MCP_RESOURCES_FEATURE))
+  const mcpRead = useApp((state) => state.mcpRead)
+  const addContext = useApp((state) => state.addContext)
+  const [mcpOpen, setMcpOpen] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const backdrop = useRef<HTMLDivElement>(null)
@@ -113,6 +145,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     .filter((tree) => session.cwd === tree.root || session.cwd?.startsWith(`${tree.root}/`))
     .toSorted((a, b) => b.root.length - a.root.length)[0]
   const fileQuery = trigger?.kind === "mention" ? trigger.query : null
+  const resources = useMcpResources(session.id, fileQuery !== null || mcpOpen)
   const known = useMemo(
     () => ({
       commands: new Set(commands.map((command) => command.name)),
@@ -221,6 +254,22 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     }
   }, [session.id, locked, pdf])
 
+  async function attachResource(target: McpTarget) {
+    try {
+      const read = await mcpRead(session.id, target.server, target.uri)
+      const { contexts, images } = resourceAttachments(
+        target.server,
+        findResource(resources, target) ?? { uri: target.uri, name: target.uri },
+        read
+      )
+      if (!contexts.length && !images.length) toast.error("The resource is empty.")
+      for (const context of contexts) addContext(session.id, context)
+      if (images.length) attach(images)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Could not read the resource.")
+    }
+  }
+
   const suggestions: Suggestion[] = !trigger
     ? []
     : trigger.kind === "command"
@@ -232,6 +281,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             detail: "File",
             insert: `@${path.includes(" ") ? JSON.stringify(path) : path}`
           })),
+          ...resourceSuggestions(resources, trigger.query),
           ...sessionSuggestions(listed, trigger.query, session.id)
         ]
   const activeIndex = Math.min(selected, Math.max(0, suggestions.length - 1))
@@ -250,6 +300,13 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   function choose(suggestion: Suggestion) {
     if (!trigger) return
+    const resource = mcpTarget(suggestion)
+    if (resource) {
+      updateText(draft.text.slice(0, trigger.start) + draft.text.slice(trigger.end), trigger.start)
+      setDismissed(true)
+      void attachResource(resource)
+      return
+    }
     if (suggestion.detail === "File" && session.cwd) {
       const attachment = fileMention(session.cwd, suggestion.id)
       if (!attachment) {
@@ -283,6 +340,14 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   function submit(opposite = false) {
     if (!ready || reading > 0) return
+    const aside = btw ? BTW_PROMPT.exec(draft.text.trim()) : null
+    if (aside) {
+      setDraft(session.id, { ...draft, text: "" })
+      setCursor(0)
+      setBtwOpen(session.id)
+      if (aside[1]?.trim()) void askBtw(session.id, aside[1].trim())
+      return
+    }
     const refusal = draftRefusal(draft)
     if (refusal) {
       toast.error(refusal)
@@ -354,6 +419,9 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           <ul id={listId} role="listbox" aria-label={trigger.kind === "command" ? "Commands" : "Mentions"}>
             {suggestions.map((item, index) => (
               <li key={item.id} role="presentation">
+                {item.group && item.group !== suggestions[index - 1]?.group && (
+                  <p className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{item.group}</p>
+                )}
                 <button
                   id={`${listId}-${index}`}
                   type="button"
@@ -369,6 +437,11 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
               </li>
             ))}
           </ul>
+          {trigger.kind === "mention" && resources?.connecting && (
+            <p className="px-3 pb-2 text-xs text-muted-foreground" role="status">
+              {MCP_CONNECTING}
+            </p>
+          )}
           {!suggestions.length && (
             <p className="px-3 pb-3 text-sm text-muted-foreground">
               {filesError ??
@@ -487,6 +560,20 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
               <FileTextIcon />
             </Button>
           </span>
+          {mcp && (
+            <Button
+              type="button"
+              variant="ghost"
+              className="size-11 shrink-0"
+              disabled={locked !== null}
+              aria-label="Attach MCP resource"
+              title="Attach MCP resource"
+              onClick={() => setMcpOpen(true)}
+            >
+              <PlusIcon />
+            </Button>
+          )}
+          <McpPicker open={mcpOpen} onOpenChange={setMcpOpen} listing={resources} pick={(target) => void attachResource(target)} />
           <Pickers options={session.configOptions} omitted={session.configOmitted} ready={ready} />
           {running && locked === null && (
             <>
