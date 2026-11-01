@@ -12,6 +12,7 @@ import type { Workbench } from "./use-workbench"
 
 const ROW_HEIGHT = 44
 const INDENT = 14
+const TREE_MOVES = new Map<string, number | "first" | "last">([["ArrowDown", 1], ["ArrowUp", -1], ["Home", "first"], ["End", "last"]])
 
 export function FileTree({ workbench, client, open }: { workbench: Workbench; client: ReturnType<typeof workbenchClient>; open: (path: string) => void }) {
   const { children, expanded, setExpanded, loadChildren, includeIgnored, setIncludeIgnored } = workbench
@@ -21,6 +22,17 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
   const [menu, setMenu] = useState<TreeRow | "root" | null>(null)
   const [action, setAction] = useState<ActionDialog | null>(null)
   const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => scroll.current, estimateSize: () => ROW_HEIGHT, overscan: 8, getItemKey: index => rows[index].path })
+  const [active, setActive] = useState<string | null>(null)
+  const activeIndex = Math.max(0, rows.findIndex(row => row.path === active))
+  const virtualItems = virtualizer.getVirtualItems()
+  const activeShown = virtualItems.some(item => item.index === activeIndex)
+  const focusRow = (index: number) => {
+    const target = Math.max(0, Math.min(rows.length - 1, index))
+    if (!rows[target]) return
+    setActive(rows[target].path)
+    virtualizer.scrollToIndex(target)
+    requestAnimationFrame(() => scroll.current?.querySelector<HTMLButtonElement>(`[data-row="${target}"]`)?.focus())
+  }
   const toggle = (row: TreeRow) => {
     setExpanded(previous => {
       const next = new Set(previous)
@@ -48,31 +60,31 @@ export function FileTree({ workbench, client, open }: { workbench: Workbench; cl
     <div ref={scroll} className="min-h-0 flex-1 overflow-auto overscroll-contain" aria-label="File tree">
       {!children[""] && <p className="wb-empty">Loading files…</p>}
       {children[""] && rows.length === 0 && <p className="wb-empty">No files in this folder.</p>}
-      <div role="tree" aria-label="Worktree files" style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
-        {virtualizer.getVirtualItems().map(item => {
+      <div role="tree" aria-label="Worktree files" tabIndex={activeShown || rows.length === 0 ? undefined : 0} onFocus={event => { if (event.target === event.currentTarget) focusRow(activeIndex) }}
+        style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
+        {virtualItems.map(item => {
           const row = rows[item.index]
           const status = decoration.get(row.path)
-          return <div key={row.path} role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
+          return <div key={row.path} role="none"
             className="absolute left-0 flex w-full items-center hover:bg-accent" style={{ top: item.start, height: ROW_HEIGHT, paddingLeft: row.depth * INDENT }}
             onContextMenu={event => { event.preventDefault(); setMenu(row) }}>
-            <button className="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring" title={row.path}
-              onClick={() => row.kind === "directory" ? toggle(row) : open(row.path)}
+            <button role="treeitem" aria-level={row.depth + 1} aria-expanded={row.kind === "directory" ? row.expanded : undefined}
+              tabIndex={item.index === activeIndex ? 0 : -1}
+              className="flex h-full min-w-0 flex-1 items-center gap-2 px-3 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring" title={row.path}
+              onClick={() => { setActive(row.path); if (row.kind === "directory") toggle(row); else open(row.path) }}
               onKeyDown={event => {
-                if (event.key === "ArrowRight" && row.kind === "directory" && !row.expanded) { event.preventDefault(); toggle(row) }
-                if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
-                if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-                  event.preventDefault()
-                  const index = Math.max(0, Math.min(rows.length - 1, item.index + (event.key === "ArrowDown" ? 1 : -1)))
-                  virtualizer.scrollToIndex(index)
-                  requestAnimationFrame(() => scroll.current?.querySelector<HTMLButtonElement>(`[data-row="${index}"]`)?.focus())
-                }
+                const move = TREE_MOVES.get(event.key)
+                if (move !== undefined) { event.preventDefault(); focusRow(move === "first" ? 0 : move === "last" ? rows.length - 1 : item.index + move) }
+                else if (event.key === "ArrowRight" && row.kind === "directory") { event.preventDefault(); if (row.expanded) focusRow(item.index + 1); else toggle(row) }
+                else if (event.key === "ArrowLeft" && row.expanded) { event.preventDefault(); toggle(row) }
+                else if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) { event.preventDefault(); setMenu(row) }
               }} data-row={item.index}>
               {row.kind === "directory" ? row.expanded ? <ChevronDownIcon className="size-3 shrink-0" /> : <ChevronRightIcon className="size-3 shrink-0" /> : <span className="w-3 shrink-0" />}
               {row.kind === "directory" ? <FolderIcon className="size-4 shrink-0 text-muted-foreground" /> : <FileIcon className="size-4 shrink-0 text-muted-foreground" />}
               <span className="truncate">{row.label}{row.symlink && <span className="text-muted-foreground"> ↗</span>}</span>
               {status && <span className="ml-auto font-mono text-xs" aria-label={`Git status ${status}`}>{status}</span>}
             </button>
-            <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11 shrink-0" aria-label={`Actions for ${row.path}`} onClick={() => setMenu(row)}><MoreHorizontalIcon /></Button>
+            <Button variant="ghost" size="icon-sm" tabIndex={-1} className="min-h-11 min-w-11 shrink-0" aria-label={`Actions for ${row.path}`} onClick={() => setMenu(row)}><MoreHorizontalIcon /></Button>
           </div>
         })}
       </div>

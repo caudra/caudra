@@ -44,6 +44,10 @@ export const ORCHESTRATION_WAIT = "The child is waiting for browser guidance."
 export const ORCHESTRATION_PAGE_MESSAGES = 50
 const ORCHESTRATION_CHECKPOINTS = 28
 export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```typescript\nconst answer = 42\n```\n\nThe value is $6 \\times 7 = 42$.\n\n```mermaid\nflowchart LR\n  Read --> Patch --> Verify\n```"
+export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
+export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
+export const MOBILE_WIDE_LINE = `export const wideLine = "${"phone-layout-".repeat(24)}end"`
+const MOBILE_REPLY = `${MOBILE_REPLY_START}\n\n\`\`\`typescript\n${MOBILE_WIDE_LINE}\n\`\`\`\n\n| Viewport | Width | Height | Touch | Keyboard | Bottom bar | Composer | Diff style | Terminal keys |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| Small phone | 375 | 812 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Phone | 390 | 844 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Tablet | 768 | 1024 | yes | soft | hidden | sticky | split or unified | Esc Ctrl Tab arrows |\n\nA long unbroken token: ${"x".repeat(160)}`
 export const LONG_PROMPT = "Replay the long timeline fixture."
 export const LONG_REPLY = "Long timeline stream finished."
 export const MEDIA_PROMPT = "Exercise the browser media viewers."
@@ -136,6 +140,13 @@ export const SCENARIOS: Scenario[] = [{
   ] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
+  { prompt: MOBILE_PROMPT, turns: [
+    { tool: { name: "file_read", arguments: { filePath: "wide.ts" } } },
+    { tool: { name: "file_edit", arguments: { filePath: "wide.ts", oldString: "end\"", newString: "edited\"" } } },
+    { tool: { name: "view_image", arguments: { path: "mobile-fixture.png" } } },
+    { tool: { name: "shell", arguments: { command: `printf '%s\\n' '${"wide-shell-output-".repeat(20)}'` } } },
+    { text: MOBILE_REPLY },
+  ] },
 ]
 
 interface Message { role: string; content?: string | { text?: string; type?: string; image_url?: { url: string } }[]; tool_calls?: unknown[] }

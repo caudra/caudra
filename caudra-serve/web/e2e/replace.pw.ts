@@ -41,7 +41,7 @@ test("preview and replace saved files without losing drafts or stale edits", asy
   const clean = page.getByRole("textbox", { name: "Editor for a.txt", exact: true })
   await expect(clean).toContainText(ORIGINAL.trim())
   await page.getByRole("button", { name: "Browse files", exact: true }).click()
-  await page.getByRole("tree", { name: "Worktree files" }).getByRole("button", { name: "draft.txt", exact: true }).click()
+  await page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: "draft.txt", exact: true }).click()
   const draft = page.getByRole("textbox", { name: "Editor for draft.txt", exact: true })
   await expect(draft).toContainText(ORIGINAL.trim())
   await draft.press("Control+a")

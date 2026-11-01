@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { useSidebar } from "@/components/ui/sidebar"
+import { useFocusReturn } from "@/hooks/use-focus-return"
 import {
   dispatchKey,
   keyContext,
@@ -37,6 +38,8 @@ export function Shortcuts() {
   const [palette, setPalette] = useState(false)
   const [creating, setCreating] = useState(false)
   const [starting, setStarting] = useState(false)
+  const returnFromHelp = useFocusReturn(help)
+  const returnFromCreating = useFocusReturn(creating)
   const { panel, setPanel } = usePanel()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
@@ -181,12 +184,16 @@ export function Shortcuts() {
         variant="ghost"
         size="icon-sm"
         aria-label="Keyboard shortcuts"
+        className="max-md:hidden"
         onClick={() => setHelp(true)}
       >
         <KeyboardIcon />
       </Button>
       <Dialog open={help} onOpenChange={setHelp}>
-        <DialogContent className="max-h-[90dvh] overflow-auto sm:max-w-lg">
+        <DialogContent
+          className="max-h-[90dvh] overflow-auto sm:max-w-lg"
+          onCloseAutoFocus={returnFromHelp}
+        >
           <DialogHeader>
             <DialogTitle>Keyboard shortcuts</DialogTitle>
             <DialogDescription>
@@ -229,6 +236,7 @@ export function Shortcuts() {
       >
         <DialogContent
           showCloseButton={!starting}
+          onCloseAutoFocus={returnFromCreating}
           className="max-h-[90dvh] overflow-auto sm:max-w-lg"
         >
           <DialogHeader>

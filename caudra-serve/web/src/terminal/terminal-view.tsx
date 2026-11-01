@@ -5,9 +5,10 @@ import { Unicode11Addon } from "@xterm/addon-unicode11"
 import { WebglAddon } from "@xterm/addon-webgl"
 import { Terminal as XTerm } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
-import { useEffect, useRef } from "react"
+import { useEffect, useRef, useState } from "react"
 
 import { useApp } from "@/store"
+import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { webLinkHandler } from "@/terminal/links"
 import { pageRenderer } from "@/terminal/renderer"
 
@@ -20,6 +21,8 @@ const NONCE_ATTRIBUTE = "nonce"
 const UNICODE_VERSION = "11"
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"], dialog[open]'
 const VISIBLE = "visible"
+const COARSE_POINTER = "(pointer: coarse)"
+const REDUCED_MOTION = "(prefers-reduced-motion: reduce)"
 
 /** Whether the page coming back may hand the keyboard to the terminal on
  * `screen`: not while a dialog is open, nor away from a field the reader was
@@ -83,6 +86,10 @@ function drawWithWebgl(xterm: XTerm) {
 export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
   const host = useRef<HTMLDivElement>(null)
   const focus = useRef<() => void>(() => undefined)
+  const press = useRef<(key: ExtraKey) => void>(() => undefined)
+  const control = useRef(false)
+  const [controlHeld, setControlHeld] = useState(false)
+  const [touch] = useState(() => matchMedia(COARSE_POINTER).matches)
   const linkTerminal = useApp((state) => state.linkTerminal)
   const resizeTerminal = useApp((state) => state.resizeTerminal)
   useEffect(() => {
@@ -91,7 +98,7 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
       return
     }
     const xterm = new XTerm({
-      cursorBlink: true,
+      cursorBlink: !matchMedia(REDUCED_MOTION).matches,
       fontFamily: FONT_FAMILY,
       fontSize: FONT_SIZE,
       scrollback: SCROLLBACK_LINES,
@@ -107,7 +114,11 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
     const link = linkTerminal(id, {
       write: (output, drawn) => xterm.write(output, drawn),
     })
-    const typed = xterm.onData((data) => link.input(data))
+    const typed = xterm.onData((data) => {
+      link.input(control.current ? withControl(data) : data)
+      control.current = false
+      setControlHeld(false)
+    })
     const binary = xterm.onBinary((data) => link.input(Uint8Array.from(data, (char) => char.charCodeAt(0))))
     let size = ""
     const refit = () => {
@@ -125,8 +136,17 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
     observer.observe(element)
     refit()
     focus.current = () => xterm.focus()
+    press.current = (key) =>
+      xterm.input(
+        extraKeyBytes(key, {
+          applicationCursor: xterm.modes.applicationCursorKeysMode,
+          control: control.current
+        }),
+        true
+      )
     return () => {
       focus.current = () => undefined
+      press.current = () => undefined
       observer.disconnect()
       typed.dispose()
       binary.dispose()
@@ -156,8 +176,37 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
     }
   }, [shown])
   return (
-    <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen">
-      <div ref={host} className="absolute inset-1" />
-    </div>
+    <>
+      <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-black" data-testid="terminal-screen">
+        <div ref={host} className="absolute inset-1" />
+      </div>
+      {touch && (
+        <div
+          role="group"
+          aria-label="Terminal keys"
+          className="flex shrink-0 overflow-x-auto border-t bg-background"
+          onPointerDown={(event) => event.preventDefault()}
+        >
+          {KEY_ROW.map(({ key, label, name }) => (
+            <button
+              key={key}
+              type="button"
+              aria-label={name}
+              aria-pressed={key === "Control" ? controlHeld : undefined}
+              className="min-h-11 min-w-11 shrink-0 px-3 font-mono text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+              onClick={() => {
+                if (key === "Control") {
+                  control.current = !control.current
+                  setControlHeld(control.current)
+                } else press.current(key)
+                focus.current()
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+    </>
   )
 }
