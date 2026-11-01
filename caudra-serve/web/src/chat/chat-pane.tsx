@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } 
 import { Composer } from "@/composer/composer"
 import { turnAnnouncement } from "@/chat/announce"
 import { AskCard } from "@/chat/ask-card"
+import { CiteSelection } from "@/chat/cite"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
 import { MessageList } from "@/chat/message-list"
@@ -238,6 +239,7 @@ function Session({ session }: { session: ChatSession }) {
       </div>
       <TurnAnnouncer key={session.id} session={session} />
       <Composer key={session.id} session={session} ready={ready} />
+      <CiteSelection sessionId={session.id} />
     </div>
   )
 }

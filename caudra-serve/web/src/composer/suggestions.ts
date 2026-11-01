@@ -5,6 +5,10 @@ import { Refused, type Send } from "@/lib/api"
 import type { ListedSession } from "@/sessions/api"
 
 export const MAX_SUGGESTIONS = 30
+const COMMAND_TOKEN = /^\/(\S+)/
+const MENTION_TOKEN = /(^|\s)@("[^"\n]+"|\S+)/g
+const LINE_RANGE = /:\d+(?:-\d+)?$/
+const SESSION_PREFIX = "session:"
 export interface Trigger {
   kind: "command" | "mention"
   query: string
@@ -18,6 +22,44 @@ export interface Suggestion {
   insert: string
 }
 export type FileProvider = (worktreeId: string, query: string, signal: AbortSignal) => Promise<string[]>
+export interface TokenRange {
+  kind: "command" | "mention"
+  start: number
+  end: number
+}
+export interface KnownTokens {
+  commands: ReadonlySet<string>
+  sessions: ReadonlySet<string>
+  files: ReadonlySet<string>
+}
+
+function mentionTarget(token: string): string | null {
+  if (!token.startsWith('"')) return token
+  try {
+    const target: unknown = JSON.parse(token)
+    return typeof target === "string" ? target : null
+  } catch {
+    return null
+  }
+}
+
+function resolves(target: string, known: KnownTokens): boolean {
+  if (target.startsWith(SESSION_PREFIX)) return known.sessions.has(target.slice(SESSION_PREFIX.length))
+  return known.files.has(target) || known.files.has(target.replace(LINE_RANGE, ""))
+}
+
+export function tokenRanges(text: string, known: KnownTokens): TokenRange[] {
+  const command = COMMAND_TOKEN.exec(text)
+  const ranges: TokenRange[] =
+    command && known.commands.has(command[1]) ? [{ kind: "command", start: 0, end: command[0].length }] : []
+  for (const match of text.matchAll(MENTION_TOKEN)) {
+    const target = mentionTarget(match[2])
+    if (target === null || !resolves(target, known)) continue
+    const start = match.index + match[1].length
+    ranges.push({ kind: "mention", start, end: start + 1 + match[2].length })
+  }
+  return ranges
+}
 
 export function triggerAt(text: string, cursor: number): Trigger | null {
   const before = text.slice(0, cursor)

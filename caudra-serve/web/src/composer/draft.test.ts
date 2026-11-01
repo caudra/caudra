@@ -2,9 +2,13 @@ import { expect, test } from "bun:test"
 
 import {
   ATTACHMENTS_TOO_LARGE,
+  CONTEXTS_TOO_LARGE,
+  CONTEXT_TOO_LARGE,
   IMAGE_TOO_LARGE,
   LARGE_PASTE_BYTES,
   MAX_ATTACHMENTS,
+  MAX_CONTEXT_BYTES,
+  MAX_CONTEXT_TOTAL_BYTES,
   MAX_IMAGE_BYTES,
   MAX_PROMPT_WIRE_BYTES,
   MAX_TEXT_BYTES,
@@ -12,6 +16,7 @@ import {
   PROMPT_TOO_LARGE,
   UNSUPPORTED_IMAGE,
   byteLength,
+  contextAttachment,
   draftRefusal,
   hasPrompt,
   imageRefusal,
@@ -35,7 +40,14 @@ import {
   changeQueue,
   serverFeatures
 } from "@/acp/composer"
-import { commandSuggestions, complete, fileProvider, triggerAt } from "@/composer/suggestions"
+import {
+  commandSuggestions,
+  complete,
+  fileProvider,
+  tokenRanges,
+  triggerAt,
+  type KnownTokens
+} from "@/composer/suggestions"
 import { Refused } from "@/lib/api"
 
 const IMAGE: Attachment = {
@@ -48,6 +60,12 @@ const IMAGE: Attachment = {
 }
 const TEXT = "Keep this text intact."
 const COMMAND = { name: "skill", description: "Load a skill", input: { hint: "optional instructions" } }
+const QUOTE = "Quoted reply text."
+const KNOWN: KnownTokens = {
+  commands: new Set(["compact", "review"]),
+  sessions: new Set(["s1"]),
+  files: new Set(["src/main.rs", "docs/a b.md"])
+}
 
 test.each([
   ["/", 1, "command", ""],
@@ -239,4 +257,51 @@ test("queue validation keeps resource metadata and move preserves prompt identit
 test("message ids use the server's base58 encoding of sixteen bytes", () => {
   expect(messageId(new Uint8Array(16))).toBe("1111111111111111")
   expect(messageId(new Uint8Array(16).fill(255))).toBe("YcVfxkQb6JRzqk5kF2tNLv")
+})
+
+test.each([
+  ["/compact now", [["command", 0, 8]]],
+  ["/unknown now", []],
+  [" /compact", []],
+  ["read @src/main.rs please", [["mention", 5, 17]]],
+  ["read @src/main.rs:10-20", [["mention", 5, 23]]],
+  ["read @src/other.rs", []],
+  ['open @"docs/a b.md" now', [["mention", 5, 19]]],
+  ['open @"docs/a b.md', []],
+  ["user@src/main.rs", []],
+  ["ask @session:s1 and @session:s2", [["mention", 4, 15]]],
+  ["/review @src/main.rs", [["command", 0, 7], ["mention", 8, 20]]],
+  ["مرحبا @src/main.rs", [["mention", 6, 18]]]
+] as const)("token ranges in %p", (text, expected) => {
+  expect(tokenRanges(text, KNOWN).map(({ kind, start, end }) => [kind, start, end])).toEqual(
+    expected.map((range) => [...range])
+  )
+})
+
+test("quotes travel as embedded text resources named by their source", () => {
+  const reply = contextAttachment({ label: "Reply", text: QUOTE, source: { kind: "selection" } })
+  const file = contextAttachment({ label: "src/a.ts:3-4", text: QUOTE, source: { kind: "file", uri: "src/a.ts", line: 3 } })
+  const page = contextAttachment({ label: "button", text: QUOTE, source: { kind: "browser", uri: "http://127.0.0.1/" } })
+  expect(promptBlocks({ text: "", attachments: [reply, file, page] })).toEqual(
+    ["context:Reply", "src/a.ts#L3", "http://127.0.0.1/"].map((uri) => ({
+      type: "resource",
+      resource: { uri, mimeType: "text/plain", text: QUOTE }
+    }))
+  )
+  expect(hasPrompt({ text: "", attachments: [reply] })).toBe(true)
+})
+
+test.each([
+  [[MAX_CONTEXT_BYTES], null],
+  [[MAX_CONTEXT_BYTES + 1], CONTEXT_TOO_LARGE],
+  [Array(MAX_CONTEXT_TOTAL_BYTES / MAX_CONTEXT_BYTES).fill(MAX_CONTEXT_BYTES), null],
+  [[...Array(MAX_CONTEXT_TOTAL_BYTES / MAX_CONTEXT_BYTES).fill(MAX_CONTEXT_BYTES), 1], CONTEXTS_TOO_LARGE]
+] as const)("quote limits for sizes %p", (sizes, refusal) => {
+  const attachments = sizes.map((size) => contextAttachment({ label: "Reply", text: "é".repeat(size / 2) + "a".repeat(size % 2) }))
+  expect(draftRefusal({ text: "", attachments })).toBe(refusal)
+})
+
+test("quotes do not count against the file attachment limit", () => {
+  const quotes = Array.from({ length: 2 }, () => contextAttachment({ label: "Reply", text: QUOTE }))
+  expect(draftRefusal({ text: "", attachments: [...Array(MAX_ATTACHMENTS).fill(IMAGE), ...quotes] })).toBeNull()
 })

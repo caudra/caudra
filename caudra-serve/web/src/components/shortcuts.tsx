@@ -2,6 +2,8 @@ import { lazy, Suspense, useEffect, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
 import { KeyboardIcon, PlusIcon, SearchIcon } from "lucide-react"
 
+import { cite } from "@/chat/cite"
+import { CITE_KEYS, selectedContext } from "@/chat/cite-source"
 import { Button } from "@/components/ui/button"
 import {
   Dialog,
@@ -47,6 +49,7 @@ export function Shortcuts() {
   const listed = useApp((state) => state.listed)
   const open = useApp((state) => state.open)
   const seeSession = useApp((state) => state.seeSession)
+  const addContext = useApp((state) => state.addContext)
   const start = () => setCreating(true)
   const next = (direction: -1 | 1) => {
     const rows = (listed ?? []).filter((row) => row.archivedAt == null)
@@ -132,6 +135,15 @@ export function Shortcuts() {
       label: "Search project",
       when: (context) => context.online && !context.terminal && !context.dialog,
       run: () => setPicker("search"),
+    },
+    {
+      id: "cite",
+      keys: CITE_KEYS,
+      label: "Cite selection in composer",
+      when: (context) => !context.terminal && !context.dialog && active !== null && selectedContext() !== null,
+      run: () => {
+        if (active) cite(addContext, active)
+      },
     },
     ...RESERVED_KEYS.filter((binding) => binding.id !== "quick-open").map((binding) => ({
       ...binding,

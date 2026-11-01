@@ -151,8 +151,9 @@ Press `?` or select **Keyboard shortcuts** in the header to list the shortcuts. 
 | `Mod+P` | Open a file picker |
 | `Mod+Shift+F` | Search project files |
 | `Mod+F` | Search the loaded conversation |
+| `Mod+Shift+L` | Quote the selected text in the composer |
 
-Search shortcuts work while typing. Other shortcuts leave text fields and editors alone. Terminals and open dialogs keep their keys. Undo in a text field, editor, or terminal belongs to that control.
+Search shortcuts work while typing, and `Mod+Shift+L` works in the file editor. Other shortcuts leave text fields and editors alone. Terminals and open dialogs keep their keys. Undo in a text field, editor, or terminal belongs to that control.
 
 The **Search everything** button opens the same palette as `Mod+K`. Its session results favor recent and frequent visits, recorded as layout data in this browser. **In messages** searches saved conversations across projects. **Files** searches names in the current worktree. Start a query with `>` to find an action. Arrow keys select a result and Enter opens it. On a phone, the palette fills the screen.
 
@@ -258,6 +259,10 @@ The composer is part of the experimental web UI. It grows with the text and stay
 
 Start with `/` to choose a command advertised by the session, including skills and MCP prompts. The list shows argument hints when the command supplies them. Type `@` to choose a listed session or a file inside the session's directory. A selected file becomes a chip and is sent as a resource link. The server reads the file as context when it accepts the prompt, and attaches a PDF to the prompt instead. Session mentions insert `@session:<id>` as a reference, not the session's transcript. File suggestions require a listed project and the server's quick-open endpoint.
 
+The composer highlights a command at the start of the prompt when the session offers it, including skills. It also highlights each `@` mention it can resolve: a listed session, or a file that the file suggestions returned. Other `/` and `@` text stays plain.
+
+To quote part of a reply, a prompt, tool output, or an open file, select the text and choose **Cite in composer**, or press `Mod+Shift+L`. The quote becomes a chip named after its source, such as **Reply** or the file path and line numbers. The model receives each quote after the prompt text, under a header that names its source. A quote holds up to 16 KiB of text, and the quotes in one message hold up to 64 KiB. On a phone, the button appears below the selection. Citing from the Files panel on a phone shows a confirmation, because the composer is out of view.
+
 Paste an image, drop it anywhere in the chat, or use **Attach images**. PNG, JPEG, WebP, and GIF are supported. Thumbnails show above the prompt, with a remove button on each chip. **Attach PDF**, PDF drops, and PDF pastes require a server that advertises PDF prompt support. Otherwise the PDF control is disabled with **Needs a newer server**. A model that cannot read PDFs gets a note naming each attached PDF instead. The server refuses a prompt whose PDFs have more pages than the model reads in one request. PDFs show as document chips. Each message takes up to eight attachments, with a combined limit of 5 MiB. HEIC and other file types are refused. A text paste of 32 KiB or more becomes a text attachment. The text still goes to the model as context. Messages have a 512 KiB text limit, including text attachments.
 
 While a turn runs, **Queue** is the default. Switch to **Steer** beside the send button to send into the running turn. Ctrl+Enter or Cmd+Enter uses the opposite action. The queue lives on the server and survives a tab reload or close. Every tab attached to the session sees its changes. Queued prompts appear above the composer, where you can edit or remove them. Drag a prompt's handle to reorder it, use ArrowUp and ArrowDown while the handle has focus, or use its **Up** and **Down** buttons. Unsaved edits do not hold a prompt in the queue. If it starts before you save, the server refuses the edit. **Stop** empties the queue, and a failed turn also clears waiting prompts. `/compact` cannot be queued.
@@ -266,7 +271,7 @@ The model picker puts starred models in **Favorites** above the rest of the cata
 
 **Edit** on an earlier prompt asks before removing that prompt and everything after it from the conversation. Every attached tab sees the rewind. The returned text and attachments replace the current draft, and the composer receives focus. Files are not reverted. Editing is unavailable while a turn runs or a question waits for an answer. **Retry** reruns the last prompt when the server supports it. Otherwise it is disabled with **Needs a newer server**.
 
-Text drafts and prompt history are saved per session in this browser's local storage. Unsent attachments stay in memory and are lost on reload. History keeps up to 40 prompts per session, with prompts longer than 32,768 characters kept only until reload. Local storage keeps up to 30 sessions within a 2 MiB text budget. Drafts and prompt history do not sync to other browsers or the TUI.
+Text drafts, quotes, and prompt history are saved per session in this browser's local storage. Other unsent attachments stay in memory and are lost on reload. History keeps up to 40 prompts per session, with prompts longer than 32,768 characters kept only until reload. Local storage keeps up to 30 sessions within a 2 MiB text budget. Drafts and prompt history do not sync to other browsers or the TUI.
 
 ### Background work (experimental)
 

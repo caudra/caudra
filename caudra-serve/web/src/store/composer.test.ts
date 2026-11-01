@@ -2,11 +2,18 @@ import { expect, test } from "bun:test"
 import type { AnyMessage, ContentBlock } from "@agentclientprotocol/sdk"
 
 import { MODELS_CHANGED, MODELS_LIST, TURN_ENDED } from "@/acp/wire"
-import { EMPTY_DRAFT, type Draft } from "@/composer/draft"
+import { EMPTY_DRAFT, MAX_CONTEXT_BYTES, type Draft } from "@/composer/draft"
 import { changeQueue, type QueueItem, type QueueChange } from "@/acp/composer"
 import { emptySession, reduce } from "@/chat/reducer"
 import { promptBlocks } from "@/composer/draft"
-import { COMPOSER_STORAGE, HISTORY_LIMIT, createAppStore, recall, remember, type TokenStorage } from "@/store"
+import {
+  COMPOSER_STORAGE,
+  HISTORY_LIMIT,
+  createAppStore,
+  recall,
+  remember,
+  type TokenStorage
+} from "@/store"
 
 const SESSION = "composer-session"
 const OTHER = "other-session"
@@ -141,6 +148,24 @@ test("drafts and history survive store creation but attachments do not enter sto
   expect(restored.drafts[OTHER]).toEqual(draft(EDITED))
   expect(restored.promptHistory[SESSION]).toEqual([FIRST])
   expect(memory.get(COMPOSER_STORAGE)).not.toContain("YWJj")
+})
+
+test("quotes join the draft once, survive store creation and are refused past their limit", () => {
+  const { store, saved } = fixture()
+  const reply = { label: "Reply", text: FIRST, source: { kind: "selection" as const } }
+  const file = { label: "src/a.ts:2", text: FOLLOWUP, source: { kind: "file" as const, uri: "src/a.ts", line: 2 } }
+  expect(store.getState().addContext(SESSION, reply)).toBe(true)
+  expect(store.getState().addContext(SESSION, reply)).toBe(true)
+  expect(store.getState().addContext(SESSION, file)).toBe(true)
+  expect(store.getState().addContext(SESSION, { label: "Reply", text: " \n" })).toBe(false)
+  expect(store.getState().addContext(SESSION, { label: "Reply", text: "a".repeat(MAX_CONTEXT_BYTES + 1) })).toBe(false)
+  const quotes = (state: ReturnType<typeof store.getState>) =>
+    state.drafts[SESSION].attachments.map((item) =>
+      item.kind === "context" ? { label: item.name, text: item.text, source: item.source } : null
+    )
+  expect(quotes(store.getState())).toEqual([reply, file])
+  expect(quotes(fixture(saved).store.getState())).toEqual([reply, file])
+  expect(store.getState().draftStorageError).toBeNull()
 })
 
 test("history deduplicates, bounds entries and recalls in both directions", () => {
