@@ -1,0 +1,23 @@
+{
+  "servers": [
+    {
+      "server": "docs",
+      "resources": [
+        {
+          "uri": "docs://guide/intro/0",
+          "name": "intro-0",
+          "mimeType": "text/markdown"
+        }
+      ],
+      "templates": [
+        {
+          "uriTemplate": "docs://guide/{page}",
+          "name": "page",
+          "description": "A page of the guide"
+        }
+      ],
+      "truncated": false
+    }
+  ],
+  "connecting": false
+}

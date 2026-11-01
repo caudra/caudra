@@ -1,7 +1,9 @@
 mod activity;
 mod asks;
 mod auth;
+mod btw;
 mod catalog;
+mod changes;
 mod child_work;
 mod claims;
 mod commands;
@@ -15,6 +17,7 @@ mod errors;
 mod follow;
 mod lifecycle;
 mod listing;
+mod mcp_resources;
 mod mcp_servers;
 pub mod methods;
 mod outbound;

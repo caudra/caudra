@@ -64,7 +64,7 @@ use crate::cancel::{CancelMap, CancelToken};
 use crate::code::CodeSession;
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextPublisher, ContextReadiness,
-    ContextSnapshot, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
+    ContextSnapshot, MainPrefix, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
 };
 use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
@@ -556,6 +556,7 @@ pub struct Agent<'h> {
     plan: Option<PlanTarget>,
     user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
     interrupt_source: Option<Arc<dyn InterruptSource>>,
+    main_prefix: Option<MainPrefix>,
     cancel: CancelToken,
     retry_now: Nudge,
     stream_retry: StreamRetry,
@@ -743,6 +744,7 @@ impl<'h> Agent<'h> {
             plan: None,
             user_response_rx: None,
             interrupt_source: None,
+            main_prefix: None,
             cancel: CancelToken::none(),
             retry_now: Nudge::default(),
             stream_retry: StreamRetry::default(),
@@ -978,6 +980,13 @@ impl<'h> Agent<'h> {
 
     pub fn with_cache_warmer(mut self, warmer: CacheWarmer) -> Self {
         self.cache_warmer = Some(warmer);
+        self
+    }
+
+    /// Keeps the main conversation's prefix in `slot` as each request binds
+    /// it, for a host with no prefix of its own to offer a side question.
+    pub fn with_main_prefix(mut self, slot: MainPrefix) -> Self {
+        self.main_prefix = Some(slot);
         self
     }
 
@@ -2541,24 +2550,29 @@ impl<'h> Agent<'h> {
         }));
     }
 
-    /// A task's prefix, as the request about to go out binds it, for a side
-    /// question over that task. The main session's is published by its host.
+    /// The prefix the request about to go out binds, for a side question over
+    /// this conversation: a task's in its publisher, the main session's in
+    /// the slot a headless host gave it. The TUI publishes its own.
     fn publish_request_prefix(&self) {
-        let Some(publisher) = self
-            .context_publisher
-            .as_ref()
-            .filter(|_| !self.is_main_session())
-        else {
+        let main = self.is_main_session();
+        let slot = self.main_prefix.as_ref().filter(|_| main);
+        let publisher = self.context_publisher.as_ref().filter(|_| !main);
+        if slot.is_none() && publisher.is_none() {
             return;
-        };
-        publisher.publish_prefix(RequestPrefix {
+        }
+        let prefix = RequestPrefix {
             provider: Arc::clone(&self.provider),
             model: Model::clone(&self.model),
             system: self.system.clone(),
             tools: self.tools.clone(),
             opts: self.opts.clone(),
             cache_key: self.cache_key.clone(),
-        });
+        };
+        if let Some(slot) = slot {
+            slot.store(Some(Arc::new(prefix)));
+        } else if let Some(publisher) = publisher {
+            publisher.publish_prefix(prefix);
+        }
     }
 
     fn publish_prepared_context(&self) {

@@ -33,6 +33,7 @@ use smol::{Task, Timer, future};
 use tracing::error;
 
 use crate::asks::ClientProfile;
+use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
 use crate::errors::{
@@ -1009,6 +1010,7 @@ impl Starter<'_> {
             remote,
             runtime,
             model_policy: Arc::clone(&self.ctx.params.model_policy),
+            btw: Btw::default(),
         };
         state.fit_reasoning();
         Ok(state)

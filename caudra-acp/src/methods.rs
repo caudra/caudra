@@ -49,7 +49,7 @@ pub(crate) const META_FEATURES: &str = "features";
 pub(crate) const PROMPT_PDF_FEATURE: &str = "prompt/pdf";
 /// The `_caudra` extensions a structured client can build controls on; a
 /// server that sends no list predates every one of them.
-pub(crate) const FEATURES: [&str; 13] = [
+pub(crate) const FEATURES: [&str; 16] = [
     "queue",
     "queue/messageId",
     "session/fork",
@@ -63,6 +63,9 @@ pub(crate) const FEATURES: [&str; 13] = [
     "task/transcript",
     PROMPT_PDF_FEATURE,
     "task/transcript/tail",
+    "btw",
+    "session/changes",
+    "mcp/resources",
 ];
 
 struct PermissionChoice {

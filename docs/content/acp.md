@@ -118,6 +118,37 @@ A rewind leaves the files as they are. The messages after the prompt stay stored
 
 A retry also sends `_caudra/session/rewound`. Then every connection, including the one that sent the retry, gets the prompt it runs as a `user_message_chunk`. No other prompt can start a turn between the rewind and the new turn. A prompt sent meanwhile steers, waits in the queue, or is refused, as it would during any turn. A retry fails with `invalid_request` while a turn runs, while a permission prompt or a question waits for an answer, while prompts wait in the queue, when the conversation has no prompt yet, and when `prompt` is `/compact`.
 
+### Side questions (experimental)
+
+A side question asks about a session's conversation without adding to it, as `/btw` does in the TUI. The answer runs beside any running turn, with read-only tools, and never enters the transcript.
+
+| Method | What it does |
+| --- | --- |
+| `_caudra/btw/ask` | Takes `sessionId`, `question`, and optionally `newThread`. Answers `{"asideId": "…"}` at once, then streams the answer as notifications. A follow-up continues the earlier questions and answers while the conversation has not moved. Once it has moved, the side conversation starts again from the conversation as it stands and quotes the earlier side questions, as the TUI does. `newThread: true` starts it again without them |
+| `_caudra/btw/cancel` | Takes `sessionId`. Stops the side question being answered and answers `{"cancelled": true}`, or `{"cancelled": false}` when none was running |
+
+Every connection attached to the session gets `_caudra/btw/update` with `sessionId`, `asideId`, and one step of the answer: `{"type": "text", "text"}`, `{"type": "thinking", "text"}`, or `{"type": "tool", "toolCallId", "tool", "status", "summary"}`, where `status` is `running`, `completed`, or `failed`. The answer ends with `_caudra/btw/ended`, which carries `outcome` (`answered`, `cancelled`, or `failed`), the `answer` text when answered, and the `error` when failed. A tool call that needs approval asks through `session/request_permission`, as a turn's calls do. The session's usage counts the side question's requests.
+
+One side question runs at a time per session, and a second fails with `invalid_request`. A side question reuses the request settings of the session's last request, so one asked before the session has sent a request in this process fails with `invalid_request` and asks you to send a prompt first. An empty question, or one over 64 KiB, fails with `invalid_params`.
+
+### Changed files (experimental)
+
+| Method | What it does |
+| --- | --- |
+| `_caudra/session/changes` | Takes `sessionId`, and optionally `cursor` or `messageId`. Answers `{"source", "turns", "nextCursor"}`: the turns that changed files, oldest first, 50 per page. Each turn has the `messageId` of the prompt that started it, its `files` with `path`, `kind` (`added`, `modified`, or `deleted`), `additions`, and `deletions`, the count of `omittedFiles` past 500, and `mayMissEdits`. Pass `nextCursor` back as `cursor` for the next page. It is left out on the last page. With `messageId`, the answer holds only that turn |
+| `_caudra/session/changes/diff` | Takes `sessionId`, `messageId`, and `path`. Answers `{"source", "path", "kind", "patches", "truncated"}`: a unified diff for each edit that turn made to the file, in order, up to 256 KiB in total |
+
+Both read the session as saved. `source` is `toolOutputs`: the list comes from the results that file edit tools saved, including those inside `batch`. A shell command, a task, or a `code` snippet can change files without saying which, so a turn that ran one has `mayMissEdits: true`, and lists even when it shows no files. A `messageId` that names no prompt of the session fails with `invalid_params`, and so does a diff of a path that turn did not edit.
+
+### MCP resources (experimental)
+
+| Method | What it does |
+| --- | --- |
+| `_caudra/mcp/resources` | Takes `sessionId`. Answers `{"servers", "connecting"}`: for each of the session's MCP servers that offers resources, its `server` name, up to 500 `resources` with `uri`, `name`, and optionally `title`, `description`, `mimeType`, and `size`, its resource `templates`, and `truncated` when it listed more. `connecting` is `true` while a server is still starting |
+| `_caudra/mcp/resource/read` | Takes `sessionId`, `server`, and `uri`. Reads the resource and answers `{"contents", "truncated"}`. Each content has `type` (`text` or `blob`), `uri`, optionally `mimeType`, and its `text`, or a blob's base64 `data`. Text stops at 256 KiB in total and blob data at 1 MiB in total. A blob past that comes without `data` |
+
+A read is the user's own, as an `@server:uri` mention in the TUI is, so it asks no approval. The `uri` must be one the server lists or one its templates match, or the read fails with `invalid_params`. A session without MCP servers lists none and fails a read with `invalid_request`.
+
 ## Config options
 
 Every session offers these ACP config options, always in this order. Editors such as Zed and Orca draw their pickers from them.
@@ -264,6 +295,9 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `task/transcript` | `_caudra/task/transcript` |
 | `prompt/pdf` | PDFs in prompts, as `application/pdf` blob resources |
 | `task/transcript/tail` | `from: "end"`, `prevCursor`, and `total` on `_caudra/task/transcript`, and the `task_transcript_saved` event |
+| `btw` | [Side questions](#side-questions-experimental): `_caudra/btw/*` |
+| `session/changes` | [Changed files](#changed-files-experimental): `_caudra/session/changes` and `_caudra/session/changes/diff` |
+| `mcp/resources` | [MCP resources](#mcp-resources-experimental): `_caudra/mcp/resources` and `_caudra/mcp/resource/read` |
 
 ### Bounded output pages
 

@@ -875,6 +875,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "similar",
  "smol",
  "tempfile",
  "test-case",

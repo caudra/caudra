@@ -1,0 +1,31 @@
+[
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "type": "thinking",
+    "text": "Looking for the loop"
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "type": "tool",
+    "toolCallId": "toolu_01",
+    "tool": "file_read",
+    "status": "running",
+    "summary": "src/retry.rs"
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "type": "tool",
+    "toolCallId": "toolu_01",
+    "tool": "file_read",
+    "status": "completed"
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "type": "text",
+    "text": "Thirty seconds, doubling from one."
+  }
+]
