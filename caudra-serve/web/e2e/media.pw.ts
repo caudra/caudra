@@ -5,7 +5,16 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
-import { MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
+import { IMAGE_PROMPT, IMAGE_REPLY, MEDIA_PROMPT, MEDIA_REPLY, PREVIEW_SVG, previewWav } from "./model"
+import { NEAR_MARGIN } from "../src/chat/near"
+
+/** Rows that keep the timeline a plain scroller, and the total that makes it virtual (past 100). */
+const PLAIN_FILLER_ROWS = 30
+const VIRTUAL_FILLER_ROWS = 120
+/** Within the timeline's loading margin, and well past it. */
+const NEAR_GAP_PX = Number.parseInt(NEAR_MARGIN) / 2
+const FAR_GAP_PX = Number.parseInt(NEAR_MARGIN) * 2.5
+const ATTACHED_IMAGE = "Open image: Attached image"
 
 interface MediaWindow extends Window {
   mediaSocket: WebSocket
@@ -56,6 +65,31 @@ async function expandMedia(page: Page) {
     await summary.click()
 }
 
+/** Opens a new session in the runtime's project, keeping its ACP socket on `window.mediaSocket`. */
+async function openSession(page: Page, runtime: { binary: string; env: NodeJS.ProcessEnv; project: string }) {
+  await page.addInitScript(() => {
+    const NativeSocket = WebSocket
+    window.WebSocket = class extends NativeSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols)
+        if (String(url).endsWith("/api/acp")) (window as unknown as MediaWindow).mediaSocket = this
+      }
+    }
+  })
+  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], {
+    env: runtime.env,
+    cwd: runtime.project
+  })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(runtime.project)
+  await page.getByTestId("new-session").click()
+  const input = page.getByTestId("prompt")
+  await expect(input).toBeVisible()
+  return input
+}
+
 test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   page,
   context
@@ -83,26 +117,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     if (response.url().includes("/play?") && response.status() === 206 && response.request().headers().range)
       playbackRanges.push(response.url())
   })
-  await page.addInitScript(() => {
-    const NativeSocket = WebSocket
-    window.WebSocket = class extends NativeSocket {
-      constructor(url: string | URL, protocols?: string | string[]) {
-        super(url, protocols)
-        if (String(url).endsWith("/api/acp")) (window as unknown as MediaWindow).mediaSocket = this
-      }
-    }
-  })
-  const { stdout } = await promisify(execFile)(runtime.binary, ["serve"], {
-    env: runtime.env,
-    cwd: runtime.project
-  })
-  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
-  await expect(page.getByTestId("new-session-flow")).toBeVisible()
-  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
-  await page.getByTestId("cwd").fill(runtime.project)
-  await page.getByTestId("new-session").click()
-  const input = page.getByTestId("prompt")
-  await expect(input).toBeVisible()
+  const input = await openSession(page, runtime)
   const images = await input.evaluate((element) => {
     const output: string[] = []
     for (let image = 0; image < 2; image++) {
@@ -375,4 +390,74 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-results.json`),
     JSON.stringify({ errors, external, rangeRequests: ranges.length, playbackRanges: playbackRanges.length, frameLoads: tickets.length })
   )
+})
+
+test("timeline images load once they come within the margin of the visible timeline", async ({ page }, info) => {
+  const input = await openSession(page, JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8")))
+  await input.evaluate((element) => {
+    const canvas = document.createElement("canvas")
+    canvas.width = 720
+    canvas.height = 420
+    const context = canvas.getContext("2d")!
+    context.fillStyle = "#184f46"
+    context.fillRect(0, 0, 720, 420)
+    context.fillStyle = "#eef4ee"
+    context.font = "bold 36px sans-serif"
+    context.fillText("Loaded before it scrolled into view", 40, 65)
+    const bytes = Uint8Array.from(atob(canvas.toDataURL("image/png").split(",")[1]), (char) => char.charCodeAt(0))
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([bytes], "near.png", { type: "image/png" }))
+    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }))
+  })
+  await input.fill(IMAGE_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+  const timeline = page.getByTestId("message-list")
+  const addFiller = (from: number, to: number) =>
+    page.evaluate(({ from, to }) => {
+      const socket = (window as unknown as MediaWindow).mediaSocket
+      const sessionId = decodeURIComponent(location.pathname.split("/").at(-1)!)
+      for (let row = from; row < to; row++)
+        socket.dispatchEvent(new MessageEvent("message", {
+          data: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+            sessionId,
+            update: { sessionUpdate: "user_message_chunk", messageId: `filler-${row}`, content: { type: "text", text: `Filler row ${row}.\n\nIt pushes the image above the visible timeline.\n\nOne more line.` } }
+          } })
+        }))
+    }, { from, to })
+  /** Keeps the image's bottom edge `gap` px above the visible timeline until it shows the expected state there.
+   * A virtual list settles its rows' positions as it measures them, so each poll scrolls again. */
+  const expectAbove = (gap: number, loaded: boolean) =>
+    expect(async () => {
+      const placed = await timeline.evaluate((list, { gap, label }) => {
+        list.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, bubbles: true }))
+        const image = list.querySelector(`[aria-label="${label}"]`)
+        if (!image) {
+          list.scrollTop = 0
+          return null
+        }
+        const offset = () => list.getBoundingClientRect().top - image.getBoundingClientRect().bottom
+        list.scrollTop -= offset() - gap
+        const canvas = image.querySelector("canvas") !== null
+        return { offset: Math.round(offset()), loaded: canvas && !image.querySelector(".media-placeholder"), canvas }
+      }, { gap, label: ATTACHED_IMAGE })
+      expect(placed).toEqual({ offset: gap, loaded, canvas: loaded })
+    }).toPass()
+
+  await addFiller(0, PLAIN_FILLER_ROWS)
+  await expectAbove(FAR_GAP_PX, false)
+  await expectAbove(NEAR_GAP_PX, true)
+
+  await addFiller(PLAIN_FILLER_ROWS, VIRTUAL_FILLER_ROWS)
+  await timeline.evaluate((list) => { list.scrollTop = list.scrollHeight })
+  const image = page.getByTestId("user-message").getByRole("button", { name: ATTACHED_IMAGE })
+  await expect(image).toHaveCount(0)
+  await expectAbove(NEAR_GAP_PX, true)
+
+  await expect(async () => {
+    await timeline.evaluate((list) => { list.scrollTop = 0 })
+    await expect(image.locator("canvas")).toBeVisible({ timeout: 1_000 })
+  }).toPass()
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-near.png`) })
 })

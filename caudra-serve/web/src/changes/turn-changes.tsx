@@ -1,13 +1,13 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 
 import { CHANGES_FEATURE } from "@/acp/changes"
+import { useNear } from "@/chat/near"
 import { promptMessageId } from "@/chat/timeline"
 import type { ChatItem } from "@/chat/types"
 import { changeTotals, MAY_MISS_EDITS } from "@/changes/tree"
 import { useApp } from "@/store"
 
 const TurnFiles = lazy(() => import("@/changes/turn-files"))
-const NEAR_VIEWPORT = "600px"
 
 export function changedFilesLabel(count: number, additions: number, deletions: number): string {
   return `${count} ${count === 1 ? "file" : "files"} changed (+${additions} −${deletions})`
@@ -34,20 +34,11 @@ export function TurnChanges({ sessionId, messageId }: { sessionId: string; messa
   const turn = useApp((state) => state.turnChanges[sessionId]?.turns[messageId])
   const loadChanges = useApp((state) => state.loadChanges)
   const [expanded, setExpanded] = useState(false)
-  const sentinel = useRef<HTMLDivElement>(null)
+  const { ref: sentinel, near } = useNear()
 
   useEffect(() => {
-    const element = sentinel.current
-    if (!supported || complete || !element) return
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) void loadChanges(sessionId)
-      },
-      { rootMargin: NEAR_VIEWPORT }
-    )
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [supported, complete, sessionId, loadChanges])
+    if (supported && near && !complete) void loadChanges(sessionId)
+  }, [supported, near, complete, sessionId, loadChanges])
 
   if (!supported) return null
   if (!turn || (turn.files.length === 0 && !turn.mayMissEdits)) return <div ref={sentinel} />

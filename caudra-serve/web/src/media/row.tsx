@@ -1,16 +1,16 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { FileTextIcon, ImageIcon } from "lucide-react"
 
+import { useNear } from "@/chat/near"
 import { imageBlob, mediaError } from "./client"
 import { useMedia, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { mediaKey, type ImageMedia, type MediaItem } from "./model"
-import { useNearMedia } from "./visibility"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
 const THUMBNAIL_WIDTH = 640
 
 export function ImageThumbnail({ item }: { item: ImageMedia }) {
-  const { ref, near } = useNearMedia<HTMLSpanElement>()
+  const { ref, near } = useNear<HTMLSpanElement>()
   const canvas = useRef<HTMLCanvasElement>(null)
   const [status, setStatus] = useState("Loading image…")
   const media = useMedia()
@@ -71,7 +71,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
 
 export function MediaRow({ item }: { item: MediaItem }) {
   const media = useMedia()
-  const { ref, near } = useNearMedia()
+  const { ref, near } = useNear()
   if (item.kind === "image") return <ImageThumbnail item={item} />
   if (item.kind !== "html")
     return (
