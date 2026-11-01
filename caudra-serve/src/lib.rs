@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use axum::serve::Listener;
 use axum::{Extension, Router};
+use caudra_link::LinkError;
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
@@ -82,6 +83,7 @@ use devices::Devices;
 use holder::{PortHolder, by_holder, port_holder};
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use lifetime::Lifetime;
+use link::LinkHub;
 use node::{LocalNode, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
@@ -293,6 +295,8 @@ pub enum ServeError {
     WorkStillRunning { budget: Duration },
     #[error("a worktree change, or the git it ran, was still running when the server stopped")]
     ChangesUnfinished,
+    #[error("could not open the server's link key or its list of paired nodes: {0}")]
+    Links(#[from] LinkError),
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -422,6 +426,11 @@ impl Server {
             Timestamp::now(),
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
+        let links = Arc::new(LinkHub::open(
+            state_dir.persistent_path(),
+            Arc::clone(&auth),
+            stop.clone(),
+        )?);
         let listens_beyond_loopback = !bound.ip().is_loopback();
         let reachable = reachable_addresses(bound.ip(), dual_stack);
         let pair_addresses: Vec<SocketAddr> = reachable
@@ -439,8 +448,13 @@ impl Server {
         let take_overs = TakeOvers::new(status.terminals());
         let (serving, signals, status) = {
             let _context = runtime.enter();
-            let status =
-                StatusHub::start(status, Arc::clone(&acp), state_dir.clone(), stop.clone());
+            let status = StatusHub::start(
+                status,
+                Arc::clone(&acp),
+                state_dir.clone(),
+                Some(Arc::clone(&links)),
+                stop.clone(),
+            );
             let expiring = Arc::clone(&auth);
             tokio::spawn(async move { expiring.devices().expire_when_due(Timestamp::now).await });
             #[cfg(windows)]
@@ -495,13 +509,14 @@ impl Server {
             },
             stop: stop.clone(),
             sockets,
-            nodes: Nodes::of_self(Arc::new(own_node)),
+            nodes: Nodes::linked(Arc::new(own_node), links),
             follow: acp.follow_hub(),
             state_dir,
             status,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
             pair_addresses: pair_addresses.clone(),
+            bound,
             listens_beyond_loopback,
         });
         if let Some(instance) = &serving.claim {

@@ -17,6 +17,7 @@ use axum::extract::State;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use caudra_agent::peers::{ReleaseFailure, ReleaseWhen, bound_label};
+use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::session_holders;
@@ -35,6 +36,8 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::AcpConnector;
 use crate::auth::{Principal, unauthorized};
 use crate::lifetime::{Hold, Lifetime};
+use crate::link::LinkHub;
+use crate::node::SELF_NODE;
 use crate::routes::AppState;
 use crate::sessions::split_holders;
 
@@ -173,6 +176,17 @@ impl StatusFeed {
         }
     }
 
+    /// What `session`, which the server hosts, last told it does.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "a node tells its hub what each session does")
+    )]
+    pub(crate) fn activity(&self, session: CaudraId) -> Option<Activity> {
+        self.hosted_sessions()
+            .get(&session)
+            .map(|hosted| hosted.activity.clone())
+    }
+
     pub(crate) fn terminals(&self) -> Arc<dyn TerminalSessions> {
         Arc::clone(&self.0.terminals)
     }
@@ -191,11 +205,22 @@ pub(crate) enum Holder {
     Terminal,
 }
 
+/// The process of a linked node that holds a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+pub(crate) struct HeldBy {
+    pub node: String,
+    pub instance: String,
+    pub kind: ProcessKind,
+}
+
 /// One session, as a stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct SessionStatus {
     pub session: CaudraId,
+    /// The node that holds the session, [`SELF_NODE`] for the server's own.
+    pub node: String,
     /// `None` where the holder does not say, as a terminal on Windows, and
     /// once the session is open nowhere.
     pub state: Option<PaneState>,
@@ -206,6 +231,13 @@ pub(crate) struct SessionStatus {
     /// The server closed the session, which has not stopped yet.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub stopping: bool,
+    /// Which process of a linked node holds the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<HeldBy>,
+    /// The link of the process that holds it ended. The session may still
+    /// run there; it is not stopped.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub offline: bool,
 }
 
 impl SessionStatus {
@@ -215,22 +247,54 @@ impl SessionStatus {
         });
         Self {
             session,
+            node: SELF_NODE.to_owned(),
             state,
             subagents,
             more,
             holder: Some(holder),
             stopping: false,
+            held_by: None,
+            offline: false,
         }
     }
 
-    fn closed(session: CaudraId) -> Self {
+    /// A session of a linked node, which a terminal holds when a TUI does
+    /// and the server otherwise.
+    pub(crate) fn held(
+        session: CaudraId,
+        held_by: HeldBy,
+        state: Option<PaneState>,
+        offline: bool,
+    ) -> Self {
+        let holder = match held_by.kind {
+            ProcessKind::Tui => Holder::Terminal,
+            ProcessKind::Headless | ProcessKind::Server => Holder::Server,
+        };
         Self {
             session,
+            node: held_by.node.clone(),
+            state,
+            subagents: Vec::new(),
+            more: 0,
+            holder: Some(holder),
+            stopping: false,
+            held_by: Some(held_by),
+            offline,
+        }
+    }
+
+    /// The session once it is open nowhere on its node.
+    fn closed(&self) -> Self {
+        Self {
+            session: self.session,
+            node: self.node.clone(),
             state: None,
             subagents: Vec::new(),
             more: 0,
             holder: None,
             stopping: false,
+            held_by: None,
+            offline: false,
         }
     }
 }
@@ -296,6 +360,7 @@ struct Sources {
     feed: StatusFeed,
     host: Arc<dyn AcpConnector>,
     state_dir: StateDir,
+    links: Option<Arc<LinkHub>>,
 }
 
 /// The sessions open anywhere as last asked.
@@ -309,11 +374,13 @@ struct Seen {
 
 impl StatusHub {
     /// Starts the hub on the current runtime. It asks nothing until a stream
-    /// opens, and stops with `stop`.
+    /// opens, and stops with `stop`. The sessions of the nodes linked to
+    /// `links` are told as they announce them.
     pub(crate) fn start(
         feed: StatusFeed,
         host: Arc<dyn AcpConnector>,
         state_dir: StateDir,
+        links: Option<Arc<LinkHub>>,
         stop: CancellationToken,
     ) -> Self {
         let (joins, joined) = mpsc::unbounded_channel();
@@ -321,6 +388,7 @@ impl StatusHub {
             feed,
             host,
             state_dir,
+            links,
         };
         tokio::spawn(sources.run(joined, stop));
         Self {
@@ -379,6 +447,7 @@ impl Sources {
                 }
                 () = time::sleep_until(next_poll), if open && polls.is_empty() => {}
                 () = self.feed.0.changed.notified(), if open => {}
+                () = linked_changes(self.links.as_deref()), if open => {}
                 Some(asked) = polls.join_next() => {
                     if let Some(asked) = self.settle(asked) {
                         seen = asked;
@@ -396,7 +465,7 @@ impl Sources {
                 self.ask(&mut polls);
                 next_poll = now + POLL_EVERY;
             }
-            let current = seen.statuses(&self.feed);
+            let current = seen.statuses(&self.feed, self.links.as_deref());
             tell(&mut streams, &sent, &current);
             sent = current;
         }
@@ -445,6 +514,14 @@ impl Sources {
     }
 }
 
+/// Wakes as the sessions a node announced change; never without links.
+async fn linked_changes(links: Option<&LinkHub>) {
+    match links {
+        Some(links) => links.changed().await,
+        None => future::pending().await,
+    }
+}
+
 /// Waits until the device of one of `streams` is signed out, so the hub
 /// frees its slot and connection though hyper, stuck writing to a client
 /// that stopped reading, never polls the stream's body again.
@@ -458,8 +535,13 @@ async fn any_closed<'a>(streams: impl Iterator<Item = &'a Joined>) {
 
 impl Seen {
     /// Every session open anywhere: the host's own as it told them, then
-    /// those a terminal lists, then those only a lease names.
-    fn statuses(&self, feed: &StatusFeed) -> BTreeMap<CaudraId, SessionStatus> {
+    /// those a terminal lists, then those only a lease names, then those the
+    /// nodes linked to `links` announced.
+    fn statuses(
+        &self,
+        feed: &StatusFeed,
+        links: Option<&LinkHub>,
+    ) -> BTreeMap<CaudraId, SessionStatus> {
         let hosted = feed.hosted_sessions();
         let mut statuses: BTreeMap<CaudraId, SessionStatus> = self
             .own
@@ -487,6 +569,9 @@ impl Seen {
                 .entry(session)
                 .or_insert_with(|| SessionStatus::new(session, Holder::Terminal, None));
         }
+        for status in links.map(LinkHub::statuses).unwrap_or_default() {
+            statuses.entry(status.session).or_insert(status);
+        }
         statuses
     }
 }
@@ -501,9 +586,9 @@ fn changes(
         .filter(|status| sent.get(&status.session) != Some(*status))
         .map(json);
     let closed = sent
-        .keys()
-        .filter(|session| !current.contains_key(session))
-        .map(|&session| json(&SessionStatus::closed(session)));
+        .values()
+        .filter(|status| !current.contains_key(&status.session))
+        .map(|status| json(&status.closed()));
     changed.chain(closed).collect()
 }
 
@@ -903,7 +988,10 @@ mod tests {
 
         drop(holder);
 
-        assert_eq!(events.change(&server), SessionStatus::closed(theirs));
+        assert_eq!(
+            events.change(&server),
+            SessionStatus::new(theirs, Holder::Terminal, None).closed()
+        );
     }
 
     #[test]
@@ -1011,6 +1099,7 @@ mod tests {
             feed: no_status(),
             host,
             state_dir: StateDir::from_path(state.path().to_owned()),
+            links: None,
         };
         let slots = Arc::new(Semaphore::new(1));
         let (events, _unread) = mpsc::channel(STREAM_BUFFER);
@@ -1056,6 +1145,7 @@ mod tests {
             feed: no_status(),
             host,
             state_dir: StateDir::from_path(state.path().to_owned()),
+            links: None,
         };
         let slots = Arc::new(Semaphore::new(1));
         let closed = CancellationToken::new();
@@ -1101,6 +1191,7 @@ mod tests {
             feed: no_status(),
             host,
             state_dir: StateDir::from_path(state.path().to_owned()),
+            links: None,
         };
         let slots = Arc::new(Semaphore::new(1));
         let join = |events| {

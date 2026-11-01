@@ -1,0 +1,322 @@
+//! The node's side of a link: each channel the hub opens served by the
+//! node, an `acp` one as one more ACP client and an `http` one as one HTTP
+//! connection, and the node's sessions told to the hub on control as they
+//! change.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::mem;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use caudra_link::control::{Counter, Holder, InventorySession, Message};
+use caudra_link::{
+    Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, PIPE_CAPACITY, PublicIdentity,
+    Responder,
+};
+use caudra_storage::id::CaudraId;
+use caudra_terminal_host::status::{BlockKind, PaneState};
+use futures_lite::future;
+use futures_lite::io::{AsyncWriteExt, BufReader, copy, split};
+use futures_util::FutureExt;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::task;
+use tokio::time::{self, MissedTickBehavior};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+
+use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::registry::node_id;
+use super::{
+    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_QUESTION, DONE, ERROR, IDLE,
+    WORKING,
+};
+use crate::SERVE_LIMITS;
+use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
+use crate::auth::Principal;
+use crate::lifetime::Lifetime;
+use crate::node::{AcpClient, Caller, Node};
+use crate::status::StatusFeed;
+
+/// How often a node asks its sources what its sessions do, as the hub's
+/// own status stream asks its terminals.
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(1);
+
+/// One session a node holds, as it tells its hub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeSession {
+    pub id: CaudraId,
+    pub title: String,
+    pub project: String,
+    pub state: Option<PaneState>,
+}
+
+/// Where a node learns which sessions it holds and what each does.
+pub(crate) trait SessionSource: Send + Sync {
+    /// Every session the node holds, private ones left out. Blocks.
+    fn sessions(&self) -> Vec<NodeSession>;
+}
+
+/// The sessions an ACP host runs, each doing what its status feed told.
+pub(crate) struct HostedSessions {
+    pub host: Arc<dyn AcpConnector>,
+    pub feed: StatusFeed,
+}
+
+impl SessionSource for HostedSessions {
+    fn sessions(&self) -> Vec<NodeSession> {
+        self.host
+            .open_sessions()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|open| NodeSession {
+                id: open.id,
+                title: String::new(),
+                project: open
+                    .cwd
+                    .map(|cwd| cwd.display().to_string())
+                    .unwrap_or_default(),
+                state: self.feed.activity(open.id).map(|activity| activity.state),
+            })
+            .collect()
+    }
+}
+
+/// What a node serves its hub over a link.
+pub(crate) struct Served {
+    pub node: Arc<dyn Node>,
+    pub sessions: Arc<dyn SessionSource>,
+    /// The process that serves, as its inventory names it.
+    pub holder: Holder,
+}
+
+/// Serves the hub at the other end of `link`, whose key is `hub`, until the
+/// link ends: every channel the hub opens, and the node's sessions as they
+/// change.
+pub(crate) async fn serve_link(link: Link, hub: &PublicIdentity, served: Served) {
+    let served = Arc::new(served);
+    let hub = node_id(hub);
+    let accepting = async {
+        loop {
+            let (header, responder) = match link.accept().await {
+                Ok(opened) => opened,
+                Err(error) => return error,
+            };
+            tokio::spawn(serve_channel(
+                header,
+                responder,
+                Arc::clone(&served),
+                hub.clone(),
+            ));
+        }
+    };
+    let ended = future::or(accepting, future::or(announce(&link, &served), hear(&link))).await;
+    tracing::debug!(error = %ended, "stopped serving a hub");
+    link.close(ended.close_code());
+}
+
+async fn serve_channel(header: OpenHeader, responder: Responder, served: Arc<Served>, hub: String) {
+    let kind = header.kind.as_str();
+    let acp = kind == ChannelKind::Acp.as_str();
+    let opened = if acp || kind == ChannelKind::Http.as_str() {
+        responder.accept().await
+    } else {
+        responder
+            .refuse(CloseCode::PolicyDenied)
+            .and(Err(LinkError::Closed(CloseCode::PolicyDenied)))
+    };
+    match opened {
+        Ok(channel) if acp => serve_acp(channel, served.node.as_ref(), header.controller).await,
+        Ok(channel) => serve_http(channel, Arc::clone(&served.node), hub).await,
+        Err(error) => tracing::debug!(%error, kind, "a channel from the hub did not open"),
+    }
+}
+
+/// Bridges an ACP channel to the node's host through two pipes, as a
+/// browser socket is, until the host's side ends.
+async fn serve_acp(channel: Channel, node: &dyn Node, controller: String) {
+    let (input, mut to_host) = piper::pipe(PIPE_CAPACITY);
+    let (mut from_host, output) = piper::pipe(PIPE_CAPACITY);
+    node.connect_acp(AcpClient {
+        input: Box::new(BufReader::new(input)),
+        output: Box::new(output),
+        max_line: SOCKET_LIMITS.max_frame_bytes,
+        controller,
+    });
+    let (from_hub, mut to_hub) = split(channel);
+    let upstream = async {
+        let _ = copy(from_hub, &mut to_host).await;
+        drop(to_host);
+        future::pending().await
+    };
+    let downstream = async {
+        if copy(&mut from_host, &mut to_hub).await.is_ok() {
+            let _ = to_hub.close().await;
+        }
+    };
+    future::or(downstream, upstream).await;
+}
+
+/// Serves an HTTP channel as one connection to the node's services, each
+/// request from the hub, and from a credentialed caller only where the hub
+/// says so.
+async fn serve_http(channel: Channel, node: Arc<dyn Node>, hub: String) {
+    let lifetime = Lifetime::starting_now(SERVE_LIMITS.lifetime);
+    let service = service_fn(move |request: http::Request<Incoming>| {
+        let headers = request.headers();
+        let caller = Caller {
+            principal: headers
+                .contains_key(CONTROLLER_HEADER)
+                .then(|| Principal::Node(hub.clone())),
+            same_origin: headers
+                .get(SAME_ORIGIN_HEADER)
+                .is_some_and(|value| value == SAME_ORIGIN),
+        };
+        let mut request = request.map(Body::new);
+        request.extensions_mut().insert(caller);
+        request.extensions_mut().insert(lifetime.clone());
+        node.http(request).map(Ok::<_, Infallible>)
+    });
+    if let Err(error) = http1::Builder::new()
+        .serve_connection(TokioIo::new(channel.compat()), service)
+        .with_upgrades()
+        .await
+    {
+        tracing::debug!(%error, "a request from the hub ended with an error");
+    }
+}
+
+/// Tells the hub the node's sessions, then what changes, until the link
+/// ends.
+async fn announce(link: &Link, served: &Served) -> LinkError {
+    let control = link.control();
+    let mut told: BTreeMap<CaudraId, NodeSession> = BTreeMap::new();
+    let mut revision = 0;
+    let mut ticks = time::interval(ANNOUNCE_EVERY);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let source = Arc::clone(&served.sessions);
+        let current: BTreeMap<CaudraId, NodeSession> =
+            match task::spawn_blocking(move || source.sessions()).await {
+                Ok(sessions) => sessions
+                    .into_iter()
+                    .map(|session| (session.id, session))
+                    .collect(),
+                Err(error) => {
+                    tracing::error!(%error, "could not ask which sessions a node holds");
+                    continue;
+                }
+            };
+        let listed = |sessions: &BTreeMap<CaudraId, NodeSession>| {
+            sessions
+                .values()
+                .map(|session| (session.id, session.title.clone(), session.project.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut told_now = Ok(());
+        if revision == 0 || listed(&told) != listed(&current) {
+            revision += 1;
+            told_now = inventory(&current, &served.holder, Counter(revision))
+                .into_iter()
+                .try_for_each(|part| control.send(part));
+        }
+        for session in current.values() {
+            let Some(state) = session.state else {
+                continue;
+            };
+            if told_now.is_ok()
+                && told
+                    .get(&session.id)
+                    .is_none_or(|told| told.state != session.state)
+            {
+                revision += 1;
+                told_now = control.send(Message::Status {
+                    session: session.id.to_string(),
+                    revision: Counter(revision),
+                    run_id: Counter(0),
+                    epoch: Counter(0),
+                    state: state_name(state).to_owned(),
+                    needs_attention: matches!(state, PaneState::Blocked(_)),
+                    queue_revision: Counter(0),
+                });
+            }
+        }
+        if let Err(error) = told_now {
+            return error;
+        }
+        told = current;
+    }
+}
+
+/// `sessions` as the parts of one inventory, each within a control
+/// message's limit. A session too large for a part of its own is left out.
+fn inventory(
+    sessions: &BTreeMap<CaudraId, NodeSession>,
+    holder: &Holder,
+    revision: Counter,
+) -> Vec<Message> {
+    let part = |index: usize, last: bool, sessions: Vec<InventorySession>| Message::Inventory {
+        revision,
+        part: Counter(index as u64),
+        last,
+        sessions,
+    };
+    let mut parts = Vec::new();
+    let mut current: Vec<InventorySession> = Vec::new();
+    for session in sessions.values() {
+        let entry = InventorySession {
+            session: session.id.to_string(),
+            title: session.title.clone(),
+            project: session.project.clone(),
+            holder: holder.clone(),
+            private: false,
+        };
+        current.push(entry.clone());
+        if part(parts.len(), false, current.clone()).encode().is_ok() {
+            continue;
+        }
+        current.pop();
+        if !current.is_empty() {
+            parts.push(part(parts.len(), false, mem::take(&mut current)));
+        }
+        if part(parts.len(), false, vec![entry.clone()])
+            .encode()
+            .is_ok()
+        {
+            current.push(entry);
+        } else {
+            tracing::warn!(session = %session.id, "left a session too large to announce out of the inventory");
+        }
+    }
+    parts.push(part(parts.len(), true, current));
+    parts
+}
+
+/// Notes each control message the hub sends until the link ends.
+async fn hear(link: &Link) -> LinkError {
+    let mut control = link.control();
+    loop {
+        match control.recv().await {
+            Ok(message) => tracing::debug!(?message, "heard a control message from the hub"),
+            Err(error) => return error,
+        }
+    }
+}
+
+/// How a status message names `state`.
+pub(crate) fn state_name(state: PaneState) -> &'static str {
+    match state {
+        PaneState::Idle => IDLE,
+        PaneState::Working => WORKING,
+        PaneState::Blocked(None) => BLOCKED,
+        PaneState::Blocked(Some(BlockKind::Permission)) => BLOCKED_ON_PERMISSION,
+        PaneState::Blocked(Some(BlockKind::Question)) => BLOCKED_ON_QUESTION,
+        PaneState::Blocked(Some(BlockKind::Auth)) => BLOCKED_ON_AUTH,
+        PaneState::Done => DONE,
+        PaneState::Error => ERROR,
+    }
+}

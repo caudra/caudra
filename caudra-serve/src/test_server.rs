@@ -1,5 +1,9 @@
+#[cfg(unix)]
+use std::fs::{self, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
@@ -41,6 +45,8 @@ use crate::{
     IdleClose, Limits, ListedSession, Projects, SERVE_LIMITS, ServeRecord, Server, StatusFeed,
     TerminalSessions, VERSION,
 };
+#[cfg(unix)]
+use crate::{Claim, Instance};
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
@@ -48,6 +54,12 @@ const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
 const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 #[cfg(unix)]
 const FAKE_SOCKET: &str = "fake.sock";
+#[cfg(unix)]
+const PRIVATE_MODE: u32 = 0o700;
+#[cfg(unix)]
+const CLAIM_BUDGET: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const CLAIMED_ALREADY: &str = "another server holds a fresh state directory";
 const TOKEN_FIELD: &str = "token";
 const ID_FIELD: &str = "id";
 const CURRENT_FIELD: &str = "current";
@@ -201,7 +213,7 @@ impl TestServer {
 
     /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
     pub(crate) fn start_ephemeral() -> Self {
-        let state = TempDir::new().unwrap();
+        let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let state_dir = StateDir::split(root.join(VOLATILE_ROOT), root);
         Self::start_over(
@@ -252,19 +264,44 @@ impl TestServer {
     ) -> Self {
         let any_port = SocketAddr::new(ip, 0);
         let projects = projects(&state_dir);
-        Self {
-            server: Server::start(
-                any_port,
-                state_dir.clone(),
-                None,
-                limits,
-                socket_limits,
-                access,
-                acp,
-                projects,
-                status,
+        let server = Server::start(
+            any_port,
+            state_dir.clone(),
+            None,
+            limits,
+            socket_limits,
+            access,
+            acp,
+            projects,
+            status,
+        )
+        .unwrap();
+        Self::around(server, state, state_dir)
+    }
+
+    /// A server that claimed its state directory, as `caudra serve` does, so
+    /// it also listens on the state's socket.
+    #[cfg(unix)]
+    pub(crate) fn start_claimed() -> Self {
+        let (state, state_dir) = fresh_state();
+        let Claim::Won(instance) = Instance::claim(&state_dir, CLAIM_BUDGET).unwrap() else {
+            panic!("{CLAIMED_ALREADY}");
+        };
+        let server = instance
+            .serve(
+                SocketAddr::new(LOOPBACK, 0),
+                Access::default(),
+                echo(),
+                projects_of(&state_dir),
+                no_status(),
             )
-            .unwrap(),
+            .unwrap();
+        Self::around(server, state, state_dir)
+    }
+
+    fn around(server: Server, state: TempDir, state_dir: StateDir) -> Self {
+        Self {
+            server,
             state_dir,
             client: Client::builder()
                 .no_proxy()
@@ -679,9 +716,18 @@ impl TerminalSessions for NoTerminals {
 /// A state directory of its own, canonical so paths under it compare equal
 /// to the ones the server resolves.
 fn fresh_state() -> (TempDir, StateDir) {
-    let state = TempDir::new().unwrap();
+    let state = private_dir();
     let state_dir = StateDir::from_path(state.path().canonicalize().unwrap());
     (state, state_dir)
+}
+
+/// A temporary directory as private as Caudra keeps its state, which the
+/// keys a server links with need.
+pub(crate) fn private_dir() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(dir.path(), Permissions::from_mode(PRIVATE_MODE)).unwrap();
+    dir
 }
 
 pub(crate) fn no_status() -> StatusFeed {

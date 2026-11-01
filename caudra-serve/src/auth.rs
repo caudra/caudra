@@ -60,6 +60,9 @@ pub(crate) const PLAYBACK_TICKET_LIFETIME: Duration = Duration::from_secs(10 * 6
 pub(crate) const FOREIGN_ORIGIN_REFUSED: &str = "refused a request from another origin";
 pub(crate) const NO_CREDENTIAL_REFUSED: &str = "refused a request without a credential";
 pub(crate) const CLI_ONLY_REFUSED: &str = "refused a browser a command-line route";
+/// How a node hears of the command line and of a device signed out since.
+const COMMAND_LINE: &str = "command line";
+const SIGNED_OUT_DEVICE: &str = "signed-out device";
 
 pub(crate) type Fingerprint = [u8; SHA256_BYTES];
 
@@ -243,6 +246,10 @@ pub(crate) enum Principal {
     /// The process at the other end of an authenticated link, by its key's
     /// fingerprint. No bearer token names one, so it reaches only what
     /// comes over its link, never `/api`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only a node's side of a link names one")
+    )]
     Node(String),
 }
 
@@ -346,6 +353,19 @@ impl Auth {
         now: Instant,
     ) -> Result<Ticket, ServeError> {
         self.sign_in().tickets.mint(now, holder).map(Ticket)
+    }
+
+    /// How the hub names `principal` to a node: a device by the label it
+    /// signed in under.
+    pub(crate) fn attribution(&self, principal: &Principal) -> String {
+        match principal {
+            Principal::Cli => COMMAND_LINE.to_owned(),
+            Principal::Device(id) => self
+                .devices()
+                .label(id)
+                .unwrap_or_else(|| SIGNED_OUT_DEVICE.to_owned()),
+            Principal::Node(id) => id.clone(),
+        }
     }
 
     /// Whom a fresh `ticket` was minted for, leaving it unspent.

@@ -4,7 +4,6 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
@@ -12,16 +11,19 @@ use axum::extract::Request;
 use axum::middleware;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
+use caudra_link::CloseCode;
 use caudra_storage::StateDir;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+use crate::link::LinkHub;
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
@@ -40,8 +42,10 @@ pub(crate) const SELF_PREFIX: &str = "/api/n/self";
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
 pub(crate) trait Node: Send + Sync {
-    /// Serves one more ACP client, as [`AcpConnector::connect`] does.
-    fn connect_acp(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64>;
+    /// Serves one more ACP client, as [`AcpConnector::connect`] does. A node
+    /// across a link answers why the client's link ended, once that is what
+    /// detached it, before it ends the client's output.
+    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>>;
 
     /// Answers one request the hub admitted, its path relative to the node's
     /// prefix and its [`Caller`] attached. A request that upgrades to a
@@ -58,17 +62,59 @@ pub(crate) struct Caller {
     pub same_origin: bool,
 }
 
-/// The nodes the hub routes to, by id.
-pub(crate) struct Nodes(HashMap<String, Arc<dyn Node>>);
+/// One ACP client: requests in on `input`, frames out on `output`, each a
+/// line of at most `max_line` bytes, for `controller`, as the hub names who
+/// holds the socket.
+pub(crate) struct AcpClient {
+    pub input: AcpInput,
+    pub output: AcpOutput,
+    pub max_line: usize,
+    pub controller: String,
+}
+
+/// What the hub knows of a node id.
+pub(crate) enum NodeLookup {
+    Found(Arc<dyn Node>),
+    /// Paired, and not linked now.
+    Offline,
+    Unknown,
+}
+
+/// The nodes the hub routes to: its own, and those linked to it.
+pub(crate) struct Nodes {
+    own: Arc<dyn Node>,
+    links: Option<Arc<LinkHub>>,
+}
 
 impl Nodes {
     /// The hub with only its own node.
+    #[cfg(test)]
     pub(crate) fn of_self(node: Arc<dyn Node>) -> Self {
-        Self(HashMap::from([(SELF_NODE.to_owned(), node)]))
+        Self {
+            own: node,
+            links: None,
+        }
     }
 
-    pub(crate) fn get(&self, id: &str) -> Option<Arc<dyn Node>> {
-        self.0.get(id).cloned()
+    /// The hub with its own node and those that link to `links`.
+    pub(crate) fn linked(own: Arc<dyn Node>, links: Arc<LinkHub>) -> Self {
+        Self {
+            own,
+            links: Some(links),
+        }
+    }
+
+    pub(crate) fn lookup(&self, id: &str) -> NodeLookup {
+        if id == SELF_NODE {
+            return NodeLookup::Found(Arc::clone(&self.own));
+        }
+        self.links
+            .as_ref()
+            .map_or(NodeLookup::Unknown, |links| links.lookup(id))
+    }
+
+    pub(crate) fn links(&self) -> Option<&Arc<LinkHub>> {
+        self.links.as_ref()
     }
 }
 
@@ -102,8 +148,10 @@ impl LocalNode {
 }
 
 impl Node for LocalNode {
-    fn connect_acp(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
-        self.host.connect(input, output, max_line)
+    fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
+        self.host
+            .connect(client.input, client.output, client.max_line);
+        None
     }
 
     fn http(&self, request: Request) -> BoxFuture<'static, Response> {

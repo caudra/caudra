@@ -11,9 +11,10 @@ use axum::{Extension, Json, Router};
 use caudra_agent::follow::FollowHub;
 use caudra_storage::StateDir;
 use http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, COOKIE, PROXY_AUTHORIZATION,
+    REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
+use http::{Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode, Uri};
 use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -29,7 +30,8 @@ use crate::auth::{
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::follow::{self, FOLLOW_PATH};
 use crate::lifetime::Lifetime;
-use crate::node::{Caller, NODES_PREFIX, Node, Nodes};
+use crate::link::{self, HUB_HEADER_PREFIX};
+use crate::node::{Caller, NODES_PREFIX, Node, NodeLookup, Nodes};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
 use crate::status::{self, STATUS_PATH, StatusHub};
@@ -48,7 +50,9 @@ pub(crate) const NO_SNIFF: &str = "nosniff";
 pub(crate) const NO_REFERRER: &str = "no-referrer";
 const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
-pub(crate) const UNKNOWN_NODE: &str = "No node by this id is linked to this server\n";
+pub(crate) const UNKNOWN_NODE: &str = "No node with this id is linked to this server\n";
+pub(crate) const NODE_OFFLINE: &str =
+    "This node is paired but not linked now; start Caudra on it and try again\n";
 const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
 
 #[derive(Clone, Serialize)]
@@ -99,6 +103,8 @@ pub(crate) struct AppState {
     pub allowed_origins: Vec<String>,
     /// Where other devices reach the server: none for one on loopback.
     pub pair_addresses: Vec<SocketAddr>,
+    /// The address the server listens on.
+    pub bound: SocketAddr,
     pub listens_beyond_loopback: bool,
 }
 
@@ -124,6 +130,7 @@ pub(crate) fn router(state: AppState) -> Router {
             get(devices::list).delete(devices::sign_out_all),
         )
         .route(DEVICE_PATH, delete(devices::sign_out))
+        .merge(link::routes())
         .merge(command_line)
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -144,6 +151,7 @@ pub(crate) fn router(state: AppState) -> Router {
         ));
     Router::new()
         .route(NODE_ROUTE, any(forward))
+        .route(link::LINK_PATH, get(link::upgrade))
         .with_state(Arc::clone(&state))
         .merge(same_origin)
         .layer(middleware::from_fn_with_state(state, require_known_host))
@@ -155,34 +163,34 @@ async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Respon
     let caller = auth::caller(&state, &request);
     match addressed(&state.nodes, caller, request) {
         Ok((node, request)) => node.http(request).await,
-        Err(refusal) => refusal,
+        Err(refusal) => *refusal,
     }
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
-/// its path made relative to the node's prefix, and `caller` attached in
-/// place of everything else the hub's stack put on it but the connection's
-/// lifetime and the upgrade. A caller without a credential hears only that,
-/// whether the node is linked or not, so no one learns which ids are.
+/// its path made relative to the node's prefix, `caller` attached in place
+/// of everything else the hub's stack put on it but the connection's
+/// lifetime and the upgrade, and none of the browser's credentials or of
+/// the headers only the hub may set.
 fn addressed(
     nodes: &Nodes,
     caller: Caller,
     request: Request,
-) -> Result<(Arc<dyn Node>, Request), Response> {
-    let (node, path) = request
+) -> Result<(Arc<dyn Node>, Request), Box<Response>> {
+    let (id, path) = request
         .uri()
         .path()
         .strip_prefix(NODES_PREFIX)
         .and_then(|within| within.split_once('/'))
-        .and_then(|(node, path)| Some((nodes.get(node)?, path)))
-        .ok_or_else(|| unknown_node(caller.principal.as_ref()))?;
+        .unwrap_or_default();
+    let node = reach(nodes, id, caller.principal.as_ref())?;
     let relative = match request.uri().query() {
         Some(query) => format!("/{path}?{query}"),
         None => format!("/{path}"),
     };
     let uri = relative
         .parse::<Uri>()
-        .map_err(|_| (StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response())?;
+        .map_err(|_| Box::new((StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response()))?;
     let (mut parts, body) = request.into_parts();
     let mut extensions = Extensions::new();
     extensions.insert(caller);
@@ -192,17 +200,44 @@ fn addressed(
     if let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() {
         extensions.insert(upgrade);
     }
+    strip_credentials(&mut parts.headers);
     parts.uri = uri;
     parts.extensions = extensions;
     Ok((node, Request::from_parts(parts, body)))
 }
 
-/// What a request for a node the hub has none by that id hears: only that
-/// it lacks a credential, unless it carries one.
-pub(crate) fn unknown_node(principal: Option<&Principal>) -> Response {
-    match principal {
-        Some(_) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
-        None => auth::unauthorized(),
+/// The node `id` names, or what a request for one the hub cannot reach
+/// hears: only that it lacks a credential, unless it carries one, so no one
+/// learns which ids are paired.
+pub(crate) fn reach(
+    nodes: &Nodes,
+    id: &str,
+    principal: Option<&Principal>,
+) -> Result<Arc<dyn Node>, Box<Response>> {
+    let refusal = match (nodes.lookup(id), principal) {
+        (NodeLookup::Found(node), _) => return Ok(node),
+        (_, None) => auth::unauthorized(),
+        (NodeLookup::Offline, Some(_)) => {
+            (StatusCode::SERVICE_UNAVAILABLE, NODE_OFFLINE).into_response()
+        }
+        (NodeLookup::Unknown, Some(_)) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
+    };
+    Err(Box::new(refusal))
+}
+
+/// Drops what proves who the browser is to the hub, which no node needs,
+/// and every header only the hub may set for a node.
+fn strip_credentials(headers: &mut HeaderMap) {
+    for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION] {
+        headers.remove(name);
+    }
+    let reserved: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with(HUB_HEADER_PREFIX))
+        .cloned()
+        .collect();
+    for name in reserved {
+        headers.remove(name);
     }
 }
 
@@ -288,10 +323,13 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-    use crate::acp_socket::{AcpInput, AcpOutput, BEARER_SCHEME, WEBSOCKET};
+    use caudra_link::CloseCode;
+    use tokio::sync::oneshot;
+
+    use crate::acp_socket::{BEARER_SCHEME, WEBSOCKET};
     use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
     use crate::media::PREFIX;
-    use crate::node::SELF_PREFIX;
+    use crate::node::{AcpClient, SELF_PREFIX};
     #[cfg(not(feature = "web-ui"))]
     use crate::placeholder::SCRIPT_PATH;
     #[cfg(not(feature = "web-ui"))]
@@ -313,6 +351,9 @@ mod tests {
     const SELF_PROJECTS: &str = "/api/n/self/projects";
     const UNPREFIXED_PROJECTS: &str = "/api/projects";
     const NODE_TARGET: &str = "/terminals/1/ticket?cursor=3";
+    const SPOOFED_CONTROLLER: &str = "caudra-controller";
+    const KEPT_HEADER: &str = "x-kept";
+    const SOME_VALUE: &str = "someone";
 
     /// The command line's answer when a server has no link to print: a
     /// server on a wildcard may yet have no address another device reaches,
@@ -477,6 +518,11 @@ mod tests {
         let request = Request::builder()
             .uri(format!("{SELF_PREFIX}{NODE_TARGET}"))
             .extension(HubOnly)
+            .header(AUTHORIZATION, SOME_VALUE)
+            .header(COOKIE, SOME_VALUE)
+            .header(PROXY_AUTHORIZATION, SOME_VALUE)
+            .header(SPOOFED_CONTROLLER, SOME_VALUE)
+            .header(KEPT_HEADER, SOME_VALUE)
             .body(Body::empty())
             .unwrap();
         let caller = Caller {
@@ -495,6 +541,8 @@ mod tests {
             (Some(&Principal::Cli), true)
         );
         assert!(handed.extensions().get::<HubOnly>().is_none());
+        let headers: Vec<&str> = handed.headers().keys().map(HeaderName::as_str).collect();
+        assert_eq!(headers, [KEPT_HEADER]);
     }
 
     /// What the hub's stack puts on a request and no node may see.
@@ -506,7 +554,7 @@ mod tests {
     struct Probe(Mutex<Option<Request>>);
 
     impl Node for Probe {
-        fn connect_acp(&self, _: AcpInput, _: AcpOutput, _: usize) -> Option<u64> {
+        fn connect_acp(&self, _: AcpClient) -> Option<oneshot::Receiver<CloseCode>> {
             None
         }
 

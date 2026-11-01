@@ -13,6 +13,7 @@ use axum::{Extension, Json};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_agent::follow::FollowHub;
+use caudra_link::CloseCode as LinkCloseCode;
 use futures_lite::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -36,8 +37,8 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, Ticket};
-use crate::node::Node;
-use crate::routes::{AppState, unknown_node};
+use crate::node::{AcpClient, Node};
+use crate::routes::{AppState, reach};
 use crate::sessions::HostSessions;
 
 pub(crate) const ACP_PATH: &str = "/api/acp";
@@ -278,11 +279,13 @@ pub(crate) async fn upgrade(
     let Some(node) = target.node else {
         return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
     };
-    let Some(node) = state.nodes.get(&node) else {
-        let holder = offered_ticket(request.headers())
-            .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
-        return unknown_node(holder.as_ref());
+    let holder = offered_ticket(request.headers())
+        .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
+    let node = match reach(&state.nodes, &node, holder.as_ref()) {
+        Ok(node) => node,
+        Err(refusal) => return *refusal,
     };
+    let controller = holder.map(|holder| state.auth.attribution(&holder));
     let accepted = match accept(&mut request, &ACP_HANDSHAKE, |ticket| {
         state.auth.redeem_ticket(ticket, Instant::now())
     }) {
@@ -297,7 +300,10 @@ pub(crate) async fn upgrade(
     let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.await {
-            Ok(upgraded) => serve(upgraded, node.as_ref(), &limits, closed).await,
+            Ok(upgraded) => {
+                let controller = controller.unwrap_or_default();
+                serve(upgraded, node.as_ref(), controller, &limits, closed).await;
+            }
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
         drop(slot);
@@ -401,6 +407,7 @@ fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
 async fn serve(
     upgraded: Upgraded,
     node: &dyn Node,
+    controller: String,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
@@ -410,7 +417,7 @@ async fn serve(
         Some(config(limits)),
     )
     .await;
-    bridge(socket, node, limits, stop).await;
+    bridge(socket, node, controller, limits, stop).await;
 }
 
 /// The write buffer holds one frame past what the socket writes out at once,
@@ -428,20 +435,23 @@ fn config(limits: &SocketLimits) -> WebSocketConfig {
 /// becomes one line of the host's input, and each line of its output, of
 /// which one write may carry several, becomes one text message out. Input
 /// and output run apart, so frames keep going out while the host is slow to
-/// take input, and either side ending ends both.
+/// take input, and either side ending ends both. A socket whose node's link
+/// ended closes with the code the link ended with.
 async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     socket: WebSocketStream<S>,
     node: &dyn Node,
+    controller: String,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
     let (input_reader, mut input) = piper::pipe(PIPE_BYTES);
     let (output, output_writer) = piper::pipe(PIPE_BYTES);
-    node.connect_acp(
-        Box::new(BufReader::new(input_reader)),
-        Box::new(output_writer),
-        limits.max_frame_bytes,
-    );
+    let link_ended = node.connect_acp(AcpClient {
+        input: Box::new(BufReader::new(input_reader)),
+        output: Box::new(output_writer),
+        max_line: limits.max_frame_bytes,
+        controller,
+    });
     let (queue, mut frames) = mpsc::channel(QUEUED_FRAMES);
     let room = Arc::new(Semaphore::new(limits.queued_bytes));
     let pump = tokio::spawn(split_frames(output, queue, room, limits.max_frame_bytes));
@@ -462,8 +472,13 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     );
     pump.abort();
     drop(input);
+    let link_code = link_ended
+        .and_then(|mut ended| ended.try_recv().ok())
+        .filter(|code| *code != LinkCloseCode::Normal);
     let close = if stop.is_cancelled() {
         Some(CloseCode::Away)
+    } else if let Some(code) = link_code {
+        Some(CloseCode::from(code.websocket_code()))
     } else {
         sent.or(heard)
     };
@@ -704,7 +719,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt as _, DuplexStream, duplex};
     use tokio::net::TcpStream;
     use tokio::runtime::{Builder, Runtime};
-    use tokio::sync::watch;
+    use tokio::sync::{oneshot, watch};
     use tokio::task::JoinHandle;
     use tokio_tungstenite::client_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -771,6 +786,9 @@ mod tests {
     const FLUSH_OUTLIVED_STOP: &str = "a socket's last flush outlived the server's stop";
     const HOST_PINNED_SOCKET: &str = "a host that took no input kept its socket open";
     const UNBOUNDED_PONGS: &str = "the server buffered pongs past its write buffer cap";
+    const LINK_LOST_CODE: u16 = 4001;
+    const REVOKED_CODE: u16 = 4003;
+    const VERSION_SKEW_CODE: u16 = 4006;
 
     type Client = WebSocketStream<TcpStream>;
 
@@ -938,7 +956,7 @@ mod tests {
                 let socket =
                     WebSocketStream::from_raw_socket(server, Role::Server, Some(config(&limits)))
                         .await;
-                bridge(socket, &AcpOnly(host), &limits, stopped).await;
+                bridge(socket, &AcpOnly(host), String::new(), &limits, stopped).await;
             });
             (page, served)
         });
@@ -955,8 +973,9 @@ mod tests {
     struct AcpOnly(Arc<dyn AcpConnector>);
 
     impl Node for AcpOnly {
-        fn connect_acp(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
-            self.0.connect(input, output, max_line)
+        fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<LinkCloseCode>> {
+            self.0.connect(client.input, client.output, client.max_line);
+            None
         }
 
         fn http(&self, _: Request) -> BoxFuture<'static, Response> {
@@ -1682,5 +1701,65 @@ mod tests {
         ));
 
         assert!(buffered <= bound, "{buffered} > {bound}: {UNBOUNDED_PONGS}");
+    }
+
+    /// A node whose link ended with `0` as the socket opened: it says why,
+    /// then ends the client's output.
+    struct LinkEnded(LinkCloseCode);
+
+    impl Node for LinkEnded {
+        fn connect_acp(&self, client: AcpClient) -> Option<oneshot::Receiver<LinkCloseCode>> {
+            let (ended, end) = oneshot::channel();
+            let _ = ended.send(self.0.clone());
+            drop(client);
+            Some(end)
+        }
+
+        fn http(&self, _: Request) -> BoxFuture<'static, Response> {
+            future::ready(StatusCode::NOT_FOUND.into_response()).boxed()
+        }
+    }
+
+    #[test_case(LinkCloseCode::LinkLost, LINK_LOST_CODE ; "link_lost")]
+    #[test_case(LinkCloseCode::Revoked, REVOKED_CODE ; "revoked")]
+    #[test_case(LinkCloseCode::VersionMismatch, VERSION_SKEW_CODE ; "version_skew")]
+    fn socket_of_a_node_whose_link_ended_closes_with_the_links_code(
+        ended: LinkCloseCode,
+        expected: u16,
+    ) {
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+
+        let closed = runtime.block_on(async {
+            let (page, server) = duplex(PIPE_BETWEEN_BYTES);
+            tokio::spawn(async move {
+                let socket = WebSocketStream::from_raw_socket(
+                    server,
+                    Role::Server,
+                    Some(config(&SOCKET_LIMITS)),
+                )
+                .await;
+                let stop = CancellationToken::new();
+                bridge(
+                    socket,
+                    &LinkEnded(ended),
+                    String::new(),
+                    &SOCKET_LIMITS,
+                    stop,
+                )
+                .await;
+            });
+            let mut page = WebSocketStream::from_raw_socket(page, Role::Client, None).await;
+            time::timeout(DETACH_TIMEOUT, async {
+                while let Some(Ok(message)) = page.next().await {
+                    if let Message::Close(frame) = message {
+                        return frame.map(|frame| u16::from(frame.code));
+                    }
+                }
+                None
+            })
+            .await
+        });
+
+        assert_eq!(closed.ok().flatten(), Some(expected));
     }
 }
