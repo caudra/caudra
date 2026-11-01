@@ -251,6 +251,11 @@ const = "AGENT_PROTOCOL_VERSION"
 kind = "protocol"
 
 [[exempt]]
+path = "caudra-browser/src/render.rs"
+const = "THEME_VERSION"
+reason = "Version of the theme message posted to a page being screenshotted, the web UI frame's own message, never persisted or sent to another Caudra"
+
+[[exempt]]
 path = "caudra-serve/src/take_over.rs"
 const = "PROTOCOL_VERSION"
 reason = "ACP protocol version the server's own client announces, set by the ACP spec"
