@@ -370,6 +370,7 @@ async function running(store: AppStore, agent: ScriptedAgent) {
 }
 
 const OPENED_TERMINAL = 7
+const CHOSEN_MODEL = "local/qwen"
 
 test.each([
   ["created", (store: AppStore) => store.getState().newSession(DIR)],
@@ -384,6 +385,18 @@ test.each([
   await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
 
   expect(covered).toEqual([DIR])
+})
+
+test.each([
+  ["the server's default", undefined, {}],
+  ["the chosen model", CHOSEN_MODEL, { _meta: { caudra: { model: CHOSEN_MODEL } } }],
+])("a new session opens on %s", async (_, model, meta) => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+
+  await store.getState().newSession(DIR, model)
+
+  expect(agent.requests("session/new")).toEqual([{ cwd: DIR, mcpServers: [], ...meta }])
 })
 
 test("the originating tab shows sent images before the server replays the prompt", async () => {

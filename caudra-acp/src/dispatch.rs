@@ -74,7 +74,7 @@ const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
 const UNKNOWN_CONFIG_OPTION: &str = "this session offers no config option";
 const UNKNOWN_EFFORT: &str = "the session's model offers no effort level";
 const UNKNOWN_PERMISSION_MODE: &str = "unknown permission mode";
-const MODEL_NOT_ALLOWED: &str = "model is not allowed by policy";
+pub(crate) const MODEL_NOT_ALLOWED: &str = "model is not allowed by policy";
 const RELATIVE_DIRECTORY: &str = "additionalDirectories entries must be absolute paths";
 pub(crate) const MAX_STARTS_IN_FLIGHT: usize = 64;
 
@@ -1283,8 +1283,8 @@ mod tests {
         TRY_AGAIN_ERROR_CODE, UNKNOWN_SESSION,
     };
     use crate::lifecycle::{
-        META_INTERRUPTED, META_LEAVE_INTERRUPTED, NO_DIRECTORY, STOP_WITHIN, StartOutcome,
-        StartStep, close_session,
+        META_INTERRUPTED, META_LEAVE_INTERRUPTED, META_MODEL, MODEL_NOT_A_SPEC, NO_DIRECTORY,
+        STOP_WITHIN, StartOutcome, StartStep, close_session,
     };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
@@ -3559,6 +3559,25 @@ mod tests {
             (i32::from(ErrorCode::AuthRequired), LOGIN_MISSING)
         );
         assert_eq!(refused["error"]["data"][DATA_DETAILS], LOGIN_MISSING);
+        assert!(test.server.sessions.is_empty());
+    }
+
+    #[test]
+    fn a_new_session_naming_its_model_by_anything_but_a_spec_is_invalid_params() {
+        let mut test = TestServer::initialized();
+        let params = json!({
+            "cwd": project_dir(),
+            "mcpServers": [],
+            "_meta": {META_NAMESPACE: {META_MODEL: 1}},
+        });
+
+        test.server
+            .handle_message(request(PROMPT_ID, SESSION_NEW, params));
+        test.settle_next();
+
+        let refused = test.next_message();
+        assert_eq!(error_of(&refused).0, i32::from(ErrorCode::InvalidParams));
+        assert_eq!(refused["error"]["data"], MODEL_NOT_A_SPEC);
         assert!(test.server.sessions.is_empty());
     }
 

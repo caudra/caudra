@@ -36,6 +36,7 @@ use crate::asks::ClientProfile;
 use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::{ClaimedRoot, resolved_holder};
+use crate::dispatch::MODEL_NOT_ALLOWED;
 use crate::errors::{
     START_FAILED, agent_failure, auth_required, being_removed, internal, invalid_params, json_str,
     still_replaying, still_stopping, unknown_session,
@@ -69,6 +70,9 @@ pub(crate) const META_LEAVE_INTERRUPTED: &str = "leaveInterrupted";
 /// answer while no run has started since the session opened on work Caudra
 /// stopping cut off.
 pub(crate) const META_INTERRUPTION_OPEN: &str = "interruptionOpen";
+/// `_meta.caudra.model` on a `session/new`: the spec of the model it opens on.
+pub(crate) const META_MODEL: &str = "model";
+pub(crate) const MODEL_NOT_A_SPEC: &str = "_meta.caudra.model must be a model spec string";
 pub(crate) const RUNTIME_SHUTDOWN_FAILED: &str = "Session runtime did not shut down; its lease is retained. Restart the ACP server before loading this session again.";
 const WORKSPACE_IDENTITY_CHANGED: &str =
     "session workspace identity changed; runtime detached, no local fallback";
@@ -708,7 +712,8 @@ impl Starter<'_> {
         request: NewSessionRequest,
     ) -> Result<Started, AcpError> {
         let ctx = self.ctx;
-        require_credentials(ctx, &ctx.default_model).await?;
+        let model = requested_model(ctx, request.meta.as_ref())?;
+        require_credentials(ctx, &model).await?;
         #[cfg(test)]
         reached(ctx, session, StartStep::Opening);
         let lease = acquire_session_lease(&ctx.storage, session.id())?;
@@ -728,7 +733,7 @@ impl Starter<'_> {
                 mcp_servers: request.mcp_servers,
                 runtime,
                 stored_profile: None,
-                model: ctx.default_model.clone(),
+                model,
                 thinking: ctx.params.thinking.clone(),
                 fast: false,
                 expected_write_version: None,
@@ -1177,6 +1182,24 @@ fn resolve_prompt_profile(
         requested_name.unwrap_or(BUILTIN_PROFILE_NAME).to_owned(),
         profile,
     ))
+}
+
+/// `_meta.caudra.model` on a `session/new`, so a session opens on the model
+/// its client chose rather than on the default, which may have no account.
+fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, AcpError> {
+    let Some(requested) = meta
+        .and_then(|meta| meta.get(META_NAMESPACE))
+        .and_then(|caudra| caudra.get(META_MODEL))
+    else {
+        return Ok(ctx.default_model.clone());
+    };
+    let spec = requested
+        .as_str()
+        .ok_or_else(|| invalid_params(MODEL_NOT_A_SPEC))?;
+    if !ctx.params.model_policy.allows(spec) {
+        return Err(invalid_params(MODEL_NOT_ALLOWED));
+    }
+    Model::from_spec(spec).map_err(|error| invalid_params(&error))
 }
 
 /// Refuses a start whose model no account can serve before anything is

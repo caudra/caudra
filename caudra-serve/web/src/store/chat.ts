@@ -93,8 +93,8 @@ export interface ChatState {
   sessions: Record<string, ChatSession>
   activeSessionId: string | null
   chatError: string | null
-  /** Opens a fresh session in `cwd` and shows it. */
-  newSession: (cwd: string) => Promise<void>
+  /** Opens a fresh session in `cwd`, on `model` when given, and shows it. */
+  newSession: (cwd: string, model?: string) => Promise<void>
   /** Prompts the open session, or steers its running turn. False when the
    * session takes no prompt yet, so the text is not sent. */
   send: (text: string) => boolean
@@ -814,11 +814,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
 
     /** Opens a session in `cwd`, again after a wait while the server cannot
      * start one yet, on the next channel when this one drops meanwhile. */
-    async function started(cwd: string) {
+    async function started(cwd: string, model?: string) {
       for (let attempt = 1; ; attempt++) {
         const through = await connect()
         try {
-          return await through.newSession(cwd)
+          return await through.newSession(cwd, model)
         } catch (error) {
           if (!refusedForNow(error) || attempt >= TRY_AGAIN_ATTEMPTS) {
             throw error
@@ -983,9 +983,9 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       sessions: {},
       activeSessionId: null,
       chatError: null,
-      newSession: async (cwd) => {
+      newSession: async (cwd, model) => {
         try {
-          const opened = await started(cwd)
+          const opened = await started(cwd, model)
           const session = {
             ...emptySession(opened.sessionId, cwd),
             configOptions: opened.configOptions ?? [],

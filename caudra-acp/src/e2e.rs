@@ -1006,7 +1006,7 @@ mod tests {
         TRY_AGAIN_ERROR_CODE,
     };
     use crate::lifecycle::{
-        META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, StartStep,
+        META_INTERRUPTED, META_INTERRUPTION_OPEN, META_LEAVE_INTERRUPTED, META_MODEL, StartStep,
     };
     use crate::outbound::shape::NOT_SHOWN_IN_THE_BROWSER;
     use crate::outbound::{
@@ -1190,6 +1190,24 @@ mod tests {
             assert_eq!(capabilities["_meta"]["caudra"]["steering"], true);
             assert_eq!(result["authMethods"][0]["id"], LOGIN_METHOD);
             assert_eq!(result["_meta"]["caudra"]["defaultModel"], SELECTED_SPEC);
+        });
+    }
+
+    #[test]
+    fn a_new_session_opens_on_the_model_its_client_chose() {
+        isolated(|| {
+            let mut client = Client::start();
+            client.initialize();
+            let (cwd, _script) = client.project(PROJECT);
+
+            let id = client.request(
+                methods::SESSION_NEW,
+                json!({"cwd": cwd, "mcpServers": [], "_meta": {META_NAMESPACE: {META_MODEL: OFFLINE_SPEC}}}),
+            );
+            let result = client.response(id)["result"].take();
+
+            let model = option(&result["configOptions"], "category", MODEL_CATEGORY);
+            assert_eq!(model["currentValue"], OFFLINE_SPEC);
         });
     }
 

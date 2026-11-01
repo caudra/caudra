@@ -17,6 +17,7 @@
     "task/transcript/tail",
     "btw",
     "session/changes",
-    "mcp/resources"
+    "mcp/resources",
+    "session/new/model"
   ]
 }

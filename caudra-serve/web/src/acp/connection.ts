@@ -126,7 +126,8 @@ export interface AcpChannel {
   stopChild: (sessionId: string, id: string, kind: "subagent" | "task") => Promise<unknown>
   listModels: () => Promise<ModelCatalog | null>
   initialize: () => Promise<InitializeResponse>
-  newSession: (cwd: string) => Promise<NewSessionResponse>
+  /** Opens a session in `cwd`, on `model` when given, else the server's default. */
+  newSession: (cwd: string, model?: string) => Promise<NewSessionResponse>
   loadSession: (sessionId: string, cwd: string) => Promise<LoadSessionResponse>
   /** The server's sessions, newest first, a page at a time; only those in
    * `cwd` when it is given. */
@@ -310,7 +311,8 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       return initialized
     },
     listModels: async () => readCatalog(await agent.request(MODELS_LIST, {})),
-    newSession: (cwd) => agent.request("session/new", { cwd, mcpServers: [] }),
+    newSession: (cwd, model) =>
+      agent.request("session/new", { cwd, mcpServers: [], ...(model === undefined ? {} : { _meta: { caudra: { model } } }) }),
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
     listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),

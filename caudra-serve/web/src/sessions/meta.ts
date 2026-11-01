@@ -26,7 +26,7 @@ export const TASK_TRANSCRIPT = "_caudra/task/transcript"
 export const FEATURES = [
   "queue", "queue/messageId", "session/fork", "session/rewind", "session/retry", "session/rename",
   "session/list/arrangement", "models/favorite", "task/guide", "task/list", "task/transcript", "prompt/pdf",
-  "task/transcript/tail", "btw", "session/changes", "mcp/resources",
+  "task/transcript/tail", "btw", "session/changes", "mcp/resources", "session/new/model",
 ] as const
 export type Feature = (typeof FEATURES)[number]
 

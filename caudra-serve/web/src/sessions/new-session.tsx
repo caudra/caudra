@@ -9,6 +9,7 @@ import { workbenchClient } from "@/workbench/client"
 import { DEVICE_TOKEN } from "@/store/shell"
 
 const NEW_WORKTREE = "__new__"
+const MODEL_KEY = "caudra.new-session-model"
 const SELECT = "h-11 w-full min-w-0 rounded-md border bg-background px-3 text-base sm:text-sm"
 
 export default function NewSession({
@@ -37,7 +38,8 @@ export default function NewSession({
   const [branch, setBranch] = useState("")
   const [base, setBase] = useState("")
   const [branches, setBranches] = useState<string[]>([])
-  const [model, setModel] = useState("")
+  const [model, setModel] = useState(() => localStorage.getItem(MODEL_KEY) ?? "")
+  const chosen = catalog?.models.some((row) => row.id === model) ? model : (catalog?.defaultModel ?? "")
   const [advanced, setAdvanced] = useState(!initial)
   const [cwd, setCwd] = useState(directory ?? "")
   const [busy, setBusy] = useState(false)
@@ -90,11 +92,11 @@ export default function NewSession({
       }
       if (!target) throw new Error("Choose a project or enter its directory")
       const previous = store.getState().activeSessionId
-      await store.getState().newSession(target)
+      await store.getState().newSession(target, chosen || undefined)
       const state = store.getState()
       if (state.chatError || !state.activeSessionId || state.activeSessionId === previous)
         throw new Error(state.chatError ?? "Could not start the session")
-      if (model && model !== catalog?.defaultModel) await state.setOption("model", model)
+      if (model) localStorage.setItem(MODEL_KEY, model)
       complete?.(state.activeSessionId)
     } catch (error) {
       setError(error instanceof Error ? error.message : "Could not start the session")
@@ -200,7 +202,7 @@ export default function NewSession({
           <select
             aria-label="Model for new session"
             className={SELECT}
-            value={model || catalog?.defaultModel || ""}
+            value={chosen}
             onChange={(event) => setModel(event.target.value)}
           >
             {!catalog && <option value="">Server default</option>}
