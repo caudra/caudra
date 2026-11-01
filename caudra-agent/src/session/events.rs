@@ -1,0 +1,849 @@
+use std::fmt;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use caudra_storage::id::CaudraId;
+use flume::{Receiver, RecvError, RecvTimeoutError, Selector, SendError, Sender, TryRecvError};
+use tracing::warn;
+
+use crate::types::LEARNING_EVENT_RUN_ID;
+use crate::{AgentEvent, Envelope};
+
+use super::{EnvelopeSender, SessionSnapshot};
+
+const LOCAL_BACKLOG_ALARM: usize = 8_192;
+
+#[derive(Debug, Clone)]
+pub enum SessionEvent {
+    Envelope(SequencedEnvelope),
+    Boundary(SessionSnapshot),
+}
+
+impl SessionEvent {
+    pub fn sequence(&self) -> u64 {
+        match self {
+            Self::Envelope(event) => event.sequence,
+            Self::Boundary(snapshot) => snapshot.sequence,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        match self {
+            Self::Envelope(event) => event.epoch,
+            Self::Boundary(snapshot) => snapshot.epoch,
+        }
+    }
+
+    pub fn into_envelope(self) -> Option<SequencedEnvelope> {
+        match self {
+            Self::Envelope(event) => Some(event),
+            Self::Boundary(_) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SequencedEnvelope {
+    pub sequence: u64,
+    pub epoch: u64,
+    pub envelope: Arc<Envelope>,
+}
+
+impl SequencedEnvelope {
+    pub fn into_envelope(self) -> Envelope {
+        Arc::unwrap_or_clone(self.envelope)
+    }
+}
+
+#[derive(Debug)]
+pub enum RemoteEvent {
+    Envelope(RemoteEnvelope),
+    Resync { sequence: u64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteEnvelope {
+    pub sequence: u64,
+    pub epoch: u64,
+    pub bytes: Arc<[u8]>,
+}
+
+/// Writes a nonempty caller-owned wire projection inside the publication boundary.
+pub trait EventEncoder: Send + Sync {
+    fn encode(&self, event: &SessionEvent, output: &mut dyn Write) -> io::Result<()>;
+}
+
+pub struct NativeSubscription {
+    pub snapshot: SessionSnapshot,
+    receiver: Receiver<SessionEvent>,
+}
+
+impl NativeSubscription {
+    pub fn select<'a, T>(
+        &'a self,
+        selector: Selector<'a, T>,
+        handler: impl FnMut(Result<SessionEvent, RecvError>) -> T + 'a,
+    ) -> Selector<'a, T> {
+        selector.recv(&self.receiver, handler)
+    }
+
+    pub async fn recv_event_async(&self) -> Result<SessionEvent, RecvError> {
+        self.receiver.recv_async().await
+    }
+
+    pub fn try_recv_event(&self) -> Result<SessionEvent, TryRecvError> {
+        self.receiver.try_recv()
+    }
+
+    pub async fn recv_sequenced_async(&self) -> Result<SequencedEnvelope, RecvError> {
+        loop {
+            if let Some(event) = self.recv_event_async().await?.into_envelope() {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub fn try_recv_sequenced(&self) -> Result<SequencedEnvelope, TryRecvError> {
+        loop {
+            if let Some(event) = self.try_recv_event()?.into_envelope() {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub async fn recv_async(&self) -> Result<Envelope, RecvError> {
+        self.recv_sequenced_async()
+            .await
+            .map(SequencedEnvelope::into_envelope)
+    }
+
+    pub fn try_recv(&self) -> Result<Envelope, TryRecvError> {
+        self.try_recv_sequenced()
+            .map(SequencedEnvelope::into_envelope)
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Envelope, RecvTimeoutError> {
+        let started = Instant::now();
+        loop {
+            let event = self
+                .receiver
+                .recv_timeout(timeout.saturating_sub(started.elapsed()))?;
+            if let Some(event) = event.into_envelope() {
+                return Ok(event.into_envelope());
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.receiver.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.receiver.is_disconnected()
+    }
+
+    pub fn closed() -> Self {
+        Self {
+            snapshot: SessionSnapshot::default(),
+            receiver: flume::unbounded().1,
+        }
+    }
+}
+
+pub struct RemoteSubscription {
+    pub snapshot: SessionSnapshot,
+    receiver: Receiver<(RemoteEvent, usize)>,
+    pending_bytes: Arc<Mutex<usize>>,
+}
+
+impl RemoteSubscription {
+    pub async fn recv_async(&self) -> Result<RemoteEvent, RecvError> {
+        self.receiver
+            .recv_async()
+            .await
+            .map(|entry| self.received(entry))
+    }
+
+    pub fn try_recv(&self) -> Result<RemoteEvent, TryRecvError> {
+        self.receiver.try_recv().map(|entry| self.received(entry))
+    }
+
+    fn received(&self, (event, bytes): (RemoteEvent, usize)) -> RemoteEvent {
+        *lock(&self.pending_bytes) -= bytes;
+        event
+    }
+}
+
+enum Subscriber {
+    Native {
+        sender: Sender<SessionEvent>,
+        boundaries: bool,
+        alarm: bool,
+    },
+    Remote {
+        sender: Sender<(RemoteEvent, usize)>,
+        pending_bytes: Arc<Mutex<usize>>,
+        budget: usize,
+        encoder: Arc<dyn EventEncoder>,
+    },
+}
+
+struct State {
+    snapshot: SessionSnapshot,
+    subscribers: Vec<Subscriber>,
+    closed: bool,
+}
+
+impl State {
+    fn prune(&mut self) {
+        self.subscribers.retain(|subscriber| match subscriber {
+            Subscriber::Native { sender, .. } => !sender.is_disconnected(),
+            Subscriber::Remote { sender, .. } => !sender.is_disconnected(),
+        });
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionEvents(Arc<Mutex<State>>);
+
+impl fmt::Debug for SessionEvents {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionEvents")
+            .field("snapshot", &self.snapshot())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionEvents {
+    pub fn new(snapshot: SessionSnapshot) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            snapshot,
+            subscribers: Vec::new(),
+            closed: false,
+        })))
+    }
+
+    pub fn channel(snapshot: SessionSnapshot) -> (EnvelopeSender, Self, NativeSubscription) {
+        let hub = Self::new(snapshot);
+        let subscription = hub.subscribe_envelopes();
+        let sender = EnvelopeSender::session(hub.clone());
+        (sender, hub, subscription)
+    }
+
+    pub fn subscribe(&self) -> NativeSubscription {
+        self.subscribe_native(true)
+    }
+
+    pub fn subscribe_envelopes(&self) -> NativeSubscription {
+        self.subscribe_native(false)
+    }
+
+    fn subscribe_native(&self, boundaries: bool) -> NativeSubscription {
+        let mut state = lock(&self.0);
+        state.prune();
+        let (sender, receiver) = flume::unbounded();
+        if !state.closed {
+            state.subscribers.push(Subscriber::Native {
+                sender,
+                boundaries,
+                alarm: false,
+            });
+        }
+        NativeSubscription {
+            snapshot: state.snapshot.clone(),
+            receiver,
+        }
+    }
+
+    pub fn subscribe_remote(
+        &self,
+        byte_budget: usize,
+        encoder: Arc<dyn EventEncoder>,
+    ) -> RemoteSubscription {
+        let mut state = lock(&self.0);
+        state.prune();
+        let (sender, receiver) = flume::unbounded();
+        let pending_bytes = Arc::new(Mutex::new(0));
+        if !state.closed {
+            state.subscribers.push(Subscriber::Remote {
+                sender,
+                pending_bytes: Arc::clone(&pending_bytes),
+                budget: byte_budget,
+                encoder,
+            });
+        }
+        RemoteSubscription {
+            snapshot: state.snapshot.clone(),
+            receiver,
+            pending_bytes,
+        }
+    }
+
+    pub fn snapshot(&self) -> SessionSnapshot {
+        lock(&self.0).snapshot.clone()
+    }
+
+    pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {
+        let mut state = lock(&self.0);
+        state.snapshot.session_id = session_id;
+        state.snapshot.run_id = first_run_id;
+        state.snapshot.first_run_id = first_run_id;
+        state.snapshot.epoch = history_revision;
+        state.snapshot.history_revision = history_revision;
+        state.snapshot.sequence += 1;
+        let event = SessionEvent::Boundary(state.snapshot.clone());
+        state.broadcast(event);
+    }
+
+    pub fn publish(&self, envelope: Envelope) -> Result<(), Box<SendError<Envelope>>> {
+        let mut state = lock(&self.0);
+        if state.closed {
+            return Err(Box::new(SendError(envelope)));
+        }
+        let snapshot = &mut state.snapshot;
+        if envelope.run_id >= snapshot.first_run_id
+            && envelope.run_id < LEARNING_EVENT_RUN_ID
+            && envelope.subagent.is_none()
+            && envelope.task.is_none()
+            && envelope.workflow.is_none()
+        {
+            snapshot.run_id = snapshot.run_id.max(envelope.run_id);
+            if let AgentEvent::CompactionDone { rewrite_generation } = &envelope.event {
+                snapshot.epoch = *rewrite_generation;
+                snapshot.history_revision = *rewrite_generation;
+            }
+        }
+        snapshot.sequence += 1;
+        let event = SessionEvent::Envelope(SequencedEnvelope {
+            sequence: snapshot.sequence,
+            epoch: snapshot.epoch,
+            envelope: Arc::new(envelope),
+        });
+        state.broadcast(event);
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let mut state = lock(&self.0);
+        state.closed = true;
+        state.subscribers.clear();
+    }
+}
+
+impl State {
+    fn broadcast(&mut self, event: SessionEvent) {
+        self.subscribers.retain_mut(|subscriber| match subscriber {
+            Subscriber::Native {
+                sender,
+                boundaries,
+                alarm,
+            } => {
+                if !*boundaries && matches!(event, SessionEvent::Boundary(_)) {
+                    return !sender.is_disconnected();
+                }
+                if sender.send(event.clone()).is_err() {
+                    return false;
+                }
+                let backlog = sender.len();
+                if backlog > LOCAL_BACKLOG_ALARM && !*alarm {
+                    warn!(
+                        backlog,
+                        threshold = LOCAL_BACKLOG_ALARM,
+                        "native session subscriber backlog exceeds memory alarm threshold"
+                    );
+                }
+                *alarm = backlog > LOCAL_BACKLOG_ALARM;
+                true
+            }
+            Subscriber::Remote {
+                sender,
+                pending_bytes,
+                budget,
+                encoder,
+            } => {
+                if sender.is_disconnected() {
+                    return false;
+                }
+                let mut pending = lock(pending_bytes);
+                let Some(bytes) = encode(encoder.as_ref(), &event, budget.saturating_sub(*pending))
+                else {
+                    let _ = sender.send((
+                        RemoteEvent::Resync {
+                            sequence: event.sequence(),
+                        },
+                        0,
+                    ));
+                    return false;
+                };
+                let len = bytes.len();
+                *pending += len;
+                sender
+                    .send((
+                        RemoteEvent::Envelope(RemoteEnvelope {
+                            sequence: event.sequence(),
+                            epoch: event.epoch(),
+                            bytes: bytes.into(),
+                        }),
+                        len,
+                    ))
+                    .is_ok()
+            }
+        });
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn encode(encoder: &dyn EventEncoder, event: &SessionEvent, limit: usize) -> Option<Vec<u8>> {
+    struct BoundedOutput {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl Write for BoundedOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = BoundedOutput {
+        bytes: Vec::new(),
+        limit,
+    };
+    encoder.encode(event, &mut output).ok()?;
+    (!output.bytes.is_empty()).then_some(output.bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use caudra_storage::id::CaudraId;
+    use serde::Serialize;
+    use test_case::test_case;
+
+    use super::{
+        EventEncoder, LOCAL_BACKLOG_ALARM, RemoteEvent, SequencedEnvelope, SessionEvent,
+        SessionEvents,
+    };
+    use crate::session::SessionSnapshot;
+    use crate::types::HOST_EVENT_RUN_ID;
+    use crate::{AgentEvent, BufferSnapshot, Envelope, SharedBuf, SnapshotLine};
+
+    const EVENT_COUNT: u64 = 256;
+    const INITIAL_REVISION: u64 = 7;
+    const NEXT_REVISION: u64 = 8;
+    const FIRST_RUN: u64 = 10;
+    const NEXT_RUN: u64 = 11;
+    const TEXT: &str = "native session event";
+    const REMOTE_BUDGET: usize = 65_536;
+
+    struct Json;
+
+    impl EventEncoder for Json {
+        fn encode(&self, event: &SessionEvent, output: &mut dyn Write) -> io::Result<()> {
+            let event = match event {
+                SessionEvent::Envelope(event) => event,
+                SessionEvent::Boundary(snapshot) => {
+                    return serde_json::to_writer(
+                        output,
+                        &serde_json::json!({
+                            "sequence": snapshot.sequence,
+                            "epoch": snapshot.epoch,
+                            "session_id": snapshot.session_id,
+                            "first_run_id": snapshot.first_run_id,
+                            "history_revision": snapshot.history_revision,
+                        }),
+                    )
+                    .map_err(io::Error::other);
+                }
+            };
+            #[derive(Serialize)]
+            struct Projection<'a> {
+                sequence: u64,
+                epoch: u64,
+                envelope: &'a Envelope,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                live: Option<BufferSnapshot>,
+            }
+            serde_json::to_writer(
+                output,
+                &Projection {
+                    sequence: event.sequence,
+                    epoch: event.epoch,
+                    envelope: &event.envelope,
+                    live: match &event.envelope.event {
+                        AgentEvent::LiveToolBuf { body, .. } => Some(body.take()),
+                        _ => None,
+                    },
+                },
+            )
+            .map_err(io::Error::other)
+        }
+    }
+
+    fn encoded_len(event: &SequencedEnvelope) -> usize {
+        let mut bytes = Vec::new();
+        Json.encode(&SessionEvent::Envelope(event.clone()), &mut bytes)
+            .unwrap();
+        bytes.len()
+    }
+
+    fn envelope(run_id: u64) -> Envelope {
+        Envelope {
+            event: AgentEvent::TextDelta { text: TEXT.into() },
+            subagent: None,
+            run_id,
+            workflow: None,
+            task: None,
+        }
+    }
+
+    #[test_case(1; "one_event")]
+    #[test_case(EVENT_COUNT; "many_events")]
+    fn broadcasts_in_order_to_independent_subscribers(count: u64) {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let first = hub.subscribe();
+        let second = hub.subscribe();
+        for run in 1..=count {
+            hub.publish(envelope(run)).unwrap();
+        }
+        for sequence in 1..=count {
+            let a = first.try_recv_sequenced().unwrap();
+            let b = second.try_recv_sequenced().unwrap();
+            assert_eq!(a.sequence, sequence);
+            assert_eq!(b.sequence, sequence);
+            assert_eq!(a.envelope.run_id, sequence);
+            assert!(Arc::ptr_eq(&a.envelope, &b.envelope));
+        }
+        assert!(first.is_empty());
+        assert!(second.is_empty());
+    }
+
+    #[test]
+    fn concurrent_attach_has_no_gap_or_duplicate() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        hub.publish(envelope(1)).unwrap();
+        let barrier = Arc::new(Barrier::new(2));
+        let publisher = thread::spawn({
+            let hub = hub.clone();
+            let barrier = Arc::clone(&barrier);
+            move || {
+                barrier.wait();
+                for run in 2..=EVENT_COUNT {
+                    hub.publish(envelope(run)).unwrap();
+                }
+            }
+        });
+        barrier.wait();
+        let attached = hub.subscribe();
+        publisher.join().unwrap();
+        hub.publish(envelope(EVENT_COUNT + 1)).unwrap();
+        assert_eq!(attached.snapshot.sequence, attached.snapshot.run_id);
+        for sequence in (attached.snapshot.sequence + 1)..=(EVENT_COUNT + 1) {
+            let event = attached.try_recv_sequenced().unwrap();
+            assert_eq!(event.sequence, sequence);
+            assert_eq!(event.envelope.run_id, sequence);
+        }
+        assert!(attached.is_empty());
+    }
+
+    #[test]
+    fn slow_native_reader_survives_the_memory_alarm() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let slow = hub.subscribe();
+        let fast = hub.subscribe();
+        let count = LOCAL_BACKLOG_ALARM + 1;
+        for index in 1..=count {
+            hub.publish(envelope(index as u64)).unwrap();
+            assert_eq!(fast.try_recv_sequenced().unwrap().sequence, index as u64);
+        }
+        assert_eq!(slow.len(), count);
+        for index in 1..=count {
+            assert_eq!(slow.try_recv_sequenced().unwrap().sequence, index as u64);
+        }
+        assert!(!slow.is_disconnected());
+    }
+
+    #[test_case(0; "no_credit")]
+    #[test_case(1; "one_envelope")]
+    fn remote_overflow_sends_one_resync_and_allows_reattach(capacity: usize) {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let bytes = encoded_len(&SequencedEnvelope {
+            sequence: 1,
+            epoch: 0,
+            envelope: Arc::new(envelope(1)),
+        });
+        let remote = hub.subscribe_remote(bytes * capacity, Arc::new(Json));
+        hub.publish(envelope(1)).unwrap();
+        hub.publish(envelope(2)).unwrap();
+        if capacity != 0 {
+            assert!(matches!(
+                remote.try_recv().unwrap(),
+                RemoteEvent::Envelope(_)
+            ));
+        }
+        assert!(matches!(
+            remote.try_recv().unwrap(),
+            RemoteEvent::Resync { .. }
+        ));
+        assert!(matches!(
+            remote.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+        let reattached = hub.subscribe_remote(bytes, Arc::new(Json));
+        assert_eq!(reattached.snapshot.sequence, 2);
+        hub.publish(envelope(3)).unwrap();
+        let RemoteEvent::Envelope(event) = reattached.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(event.sequence, 3);
+        assert!(matches!(
+            reattached.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn receiving_remote_events_restores_byte_credit() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let bytes = encoded_len(&SequencedEnvelope {
+            sequence: 1,
+            epoch: 0,
+            envelope: Arc::new(envelope(1)),
+        });
+        let remote = hub.subscribe_remote(bytes, Arc::new(Json));
+        for run in 1..=2 {
+            hub.publish(envelope(run)).unwrap();
+            assert!(matches!(
+                remote.try_recv().unwrap(),
+                RemoteEvent::Envelope(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn remote_backlog_retains_encoded_bytes_not_live_native_buffers() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let remote = hub.subscribe_remote(REMOTE_BUDGET, Arc::new(Json));
+        let buffer = Arc::new(SharedBuf::new());
+        buffer.append(SnapshotLine::plain(TEXT.into()));
+        let mut event = envelope(FIRST_RUN);
+        event.event = AgentEvent::LiveToolBuf {
+            id: TEXT.into(),
+            body: Arc::clone(&buffer),
+        };
+        hub.publish(event).unwrap();
+        assert_eq!(Arc::strong_count(&buffer), 1);
+        buffer.append(SnapshotLine::plain(TEXT.into()));
+        let RemoteEvent::Envelope(event) = remote.try_recv().unwrap() else {
+            panic!()
+        };
+        assert!(event.bytes.len() <= REMOTE_BUDGET);
+        let json: serde_json::Value = serde_json::from_slice(&event.bytes).unwrap();
+        assert_eq!(json["sequence"], event.sequence);
+        assert_eq!(json["epoch"], event.epoch);
+        assert_eq!(json["live"]["lines"].as_array().unwrap().len(), 1);
+    }
+
+    #[test_case(TEXT.len(), false; "caller_projection")]
+    #[test_case(TEXT.len() - 1, false; "projection_exceeds_budget")]
+    #[test_case(TEXT.len(), true; "projection_failed")]
+    fn caller_encoder_controls_bytes_and_failure_resyncs(budget: usize, fail: bool) {
+        struct Projection(bool);
+        impl EventEncoder for Projection {
+            fn encode(&self, _: &SessionEvent, output: &mut dyn Write) -> io::Result<()> {
+                if self.0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                output.write_all(TEXT.as_bytes())
+            }
+        }
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let remote = hub.subscribe_remote(budget, Arc::new(Projection(fail)));
+        let local = hub.subscribe();
+        hub.publish(envelope(FIRST_RUN)).unwrap();
+        let received = remote.try_recv().unwrap();
+        if !fail && budget == TEXT.len() {
+            let RemoteEvent::Envelope(event) = received else {
+                panic!()
+            };
+            assert_eq!(event.bytes.as_ref(), TEXT.as_bytes());
+        } else {
+            assert!(matches!(received, RemoteEvent::Resync { sequence: 1 }));
+            assert!(matches!(
+                remote.try_recv(),
+                Err(flume::TryRecvError::Disconnected)
+            ));
+        }
+        assert_eq!(
+            local.try_recv_sequenced().unwrap().envelope.run_id,
+            FIRST_RUN
+        );
+    }
+
+    #[test]
+    fn empty_encoding_cannot_build_an_unaccounted_remote_backlog() {
+        struct Empty;
+        impl EventEncoder for Empty {
+            fn encode(&self, _: &SessionEvent, _: &mut dyn Write) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let remote = hub.subscribe_remote(0, Arc::new(Empty));
+        hub.publish(envelope(FIRST_RUN)).unwrap();
+        assert!(matches!(
+            remote.try_recv().unwrap(),
+            RemoteEvent::Resync { sequence: 1 }
+        ));
+        assert!(matches!(
+            remote.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn respawn_fence_preserves_subscription_and_compaction_epoch() {
+        let (sender, hub, original) = SessionEvents::channel(SessionSnapshot {
+            run_id: FIRST_RUN,
+            first_run_id: FIRST_RUN,
+            epoch: INITIAL_REVISION,
+            history_revision: INITIAL_REVISION,
+            ..SessionSnapshot::default()
+        });
+        sender.send(envelope(FIRST_RUN)).unwrap();
+        hub.reset(None, NEXT_RUN, NEXT_REVISION);
+        let attached = hub.subscribe();
+        assert_eq!(attached.snapshot.first_run_id, NEXT_RUN);
+        assert_eq!(attached.snapshot.history_revision, NEXT_REVISION);
+        let mut stale = envelope(FIRST_RUN);
+        stale.event = AgentEvent::CompactionDone {
+            rewrite_generation: INITIAL_REVISION,
+        };
+        sender.send(stale).unwrap();
+        sender.send(envelope(HOST_EVENT_RUN_ID)).unwrap();
+        assert_eq!(hub.snapshot().run_id, NEXT_RUN);
+        assert_eq!(hub.snapshot().epoch, NEXT_REVISION);
+        sender.send(envelope(NEXT_RUN)).unwrap();
+        assert_eq!(
+            original.try_recv_sequenced().unwrap().epoch,
+            INITIAL_REVISION
+        );
+        for sequence in 3..=5 {
+            let old = original.try_recv_sequenced().unwrap();
+            let new = attached.try_recv_sequenced().unwrap();
+            assert_eq!(old.sequence, sequence);
+            assert_eq!(new.sequence, sequence);
+            assert_eq!(new.epoch, NEXT_REVISION);
+        }
+    }
+
+    #[test_case(false; "same_session_respawn")]
+    #[test_case(true; "changed_session")]
+    fn reset_publishes_one_ordered_boundary_and_matching_attach_snapshot(changed_session: bool) {
+        let previous_session = CaudraId::generate();
+        let next_session = if changed_session {
+            CaudraId::generate()
+        } else {
+            previous_session
+        };
+        let (sender, hub, envelopes) = SessionEvents::channel(SessionSnapshot {
+            session_id: Some(previous_session),
+            run_id: FIRST_RUN,
+            first_run_id: FIRST_RUN,
+            epoch: INITIAL_REVISION,
+            history_revision: INITIAL_REVISION,
+            ..SessionSnapshot::default()
+        });
+        let observer = hub.subscribe();
+        let remote = hub.subscribe_remote(REMOTE_BUDGET, Arc::new(Json));
+        sender.send(envelope(FIRST_RUN)).unwrap();
+        hub.reset(Some(next_session), NEXT_RUN, NEXT_REVISION);
+        let late = hub.subscribe();
+        sender.send(envelope(NEXT_RUN)).unwrap();
+
+        let SessionEvent::Envelope(before) = observer.try_recv_event().unwrap() else {
+            panic!()
+        };
+        let SessionEvent::Boundary(boundary) = observer.try_recv_event().unwrap() else {
+            panic!()
+        };
+        let SessionEvent::Envelope(after) = observer.try_recv_event().unwrap() else {
+            panic!()
+        };
+        assert_eq!(before.envelope.run_id, FIRST_RUN);
+        assert_eq!(boundary.sequence, before.sequence + 1);
+        assert_eq!(boundary.session_id, Some(next_session));
+        assert_eq!(boundary.first_run_id, NEXT_RUN);
+        assert_eq!(boundary.epoch, NEXT_REVISION);
+        assert_eq!(late.snapshot, boundary);
+        assert_eq!(after.sequence, boundary.sequence + 1);
+        assert_eq!(after.envelope.run_id, NEXT_RUN);
+        assert_eq!(late.try_recv_event().unwrap().sequence(), after.sequence);
+        assert!(observer.is_empty());
+        assert!(late.is_empty());
+
+        assert_eq!(envelopes.len(), 2);
+        assert_eq!(envelopes.try_recv().unwrap().run_id, FIRST_RUN);
+        assert_eq!(envelopes.try_recv().unwrap().run_id, NEXT_RUN);
+        assert!(envelopes.is_empty());
+
+        remote.try_recv().unwrap();
+        let RemoteEvent::Envelope(encoded) = remote.try_recv().unwrap() else {
+            panic!()
+        };
+        let decoded: serde_json::Value = serde_json::from_slice(&encoded.bytes).unwrap();
+        assert_eq!(decoded["sequence"], boundary.sequence);
+        assert_eq!(decoded["session_id"], serde_json::json!(next_session));
+        assert_eq!(decoded["first_run_id"], NEXT_RUN);
+        assert_eq!(decoded["epoch"], NEXT_REVISION);
+    }
+
+    #[test]
+    fn compaction_event_belongs_to_the_new_epoch() {
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        let subscriber = hub.subscribe();
+        let mut event = envelope(FIRST_RUN);
+        event.event = AgentEvent::CompactionDone {
+            rewrite_generation: INITIAL_REVISION,
+        };
+        hub.publish(event).unwrap();
+        assert_eq!(
+            subscriber.try_recv_sequenced().unwrap().epoch,
+            INITIAL_REVISION
+        );
+        assert_eq!(hub.subscribe().snapshot.history_revision, INITIAL_REVISION);
+    }
+
+    #[test]
+    fn last_publisher_closes_subscribers_but_not_before_their_backlog() {
+        let (sender, hub, subscription) = SessionEvents::channel(SessionSnapshot::default());
+        let weak = sender.downgrade();
+        let other = sender.clone();
+        sender.send(envelope(1)).unwrap();
+        drop(sender);
+        assert!(weak.upgrade().is_some());
+        drop(other);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(subscription.try_recv_sequenced().unwrap().sequence, 1);
+        assert!(subscription.is_disconnected());
+        assert!(hub.subscribe().is_disconnected());
+    }
+}

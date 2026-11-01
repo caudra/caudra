@@ -1248,6 +1248,7 @@ mod tests {
     use caudra_agent::mentions::Mention;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
+    use caudra_agent::session::{EnvelopeSender, SessionEvents};
     use caudra_agent::tools::native;
     use caudra_agent::tools::native::plan::PlanTarget;
     use caudra_agent::tools::{PermissionScopes, ToolRegistry, VIEW_IMAGE_TOOL_NAME};
@@ -1725,9 +1726,9 @@ mod tests {
 
     /// The session's agent events come from the returned sender, and its
     /// pump answers prompts the way a live session does.
-    fn pumped(test: &TestServer) -> flume::Sender<Envelope> {
-        let (event_tx, events) = flume::unbounded();
-        let mut pump = test.session().event_pump(no_server(), None);
+    fn pumped(test: &mut TestServer) -> EnvelopeSender {
+        let (event_tx, _, events) = SessionEvents::channel(Default::default());
+        let mut pump = test.session_mut().event_pump(no_server(), None);
         pump.events = events;
         pump.spawn();
         event_tx
@@ -1753,7 +1754,7 @@ mod tests {
             Some(SESSION_CANCEL) => cancel(&sid),
             _ => cancelling,
         };
-        let events = pumped(&test);
+        let events = pumped(&mut test);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
         inputs.try_recv().expect("the agent took the prompt");
 
@@ -1893,7 +1894,7 @@ mod tests {
         let inputs = agent_inputs(&mut test);
         let boundary = agent_steering(&mut test);
         let sid = test.sid.clone();
-        let events = pumped(&test);
+        let events = pumped(&mut test);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
 
         test.server.handle_message(steer(SECOND_PROMPT_ID, &sid));
@@ -1938,7 +1939,7 @@ mod tests {
         let inputs = agent_inputs(&mut test);
         let boundary = agent_steering(&mut test);
         let sid = test.sid.clone();
-        let events = pumped(&test);
+        let events = pumped(&mut test);
         test.server.handle_message(prompt(PROMPT_ID, &sid));
         test.server.handle_message(steer(SECOND_PROMPT_ID, &sid));
         assert_eq!(inputs.try_recv().unwrap().message, PROMPT_TEXT);

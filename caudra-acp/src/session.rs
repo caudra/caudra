@@ -16,6 +16,7 @@ use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::NativeSubscription;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
@@ -513,7 +514,7 @@ impl SessionState {
     }
 
     pub(crate) fn event_pump(
-        &self,
+        &mut self,
         server: WeakSender<Incoming>,
         initial_cost: Option<f64>,
     ) -> EventPump {
@@ -523,7 +524,7 @@ impl SessionState {
             .filter(|_| self.child_tier == ChildTier::Vendor)
             .map(|tasks| TaskEnds::new(tasks, self.id()));
         EventPump {
-            events: self.handle.event_rx.clone(),
+            events: mem::replace(&mut self.handle.event_rx, NativeSubscription::closed()),
             runs: self.handle.run_rx.clone(),
             cancel: self.handle.cancel_tx.clone(),
             input: self.handle.input_tx.downgrade(),
@@ -561,7 +562,7 @@ enum Wake {
 
 /// Turns one session's agent events into the client's session updates.
 pub(crate) struct EventPump {
-    pub(crate) events: Receiver<Envelope>,
+    pub(crate) events: NativeSubscription,
     /// Each run as it starts, ahead of its events, saying whether a prompt
     /// started it or the agent did on its own.
     pub(crate) runs: Receiver<InteractiveRun>,
@@ -1356,6 +1357,7 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
+    use caudra_agent::session::SessionEvents;
     use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{ToolDoneEvent, ToolStartEvent, TurnCompleteEvent};
     use caudra_agent::{DoneReason, History, SubagentInfo, steering_queue};
@@ -1471,7 +1473,7 @@ mod tests {
         }
     }
 
-    fn test_pump(events: Receiver<Envelope>, outbound: Outbound) -> EventPump {
+    fn test_pump(events: NativeSubscription, outbound: Outbound) -> EventPump {
         let session_id = SessionId::from(SessionRef::generate().to_string());
         EventPump {
             events,
@@ -1506,7 +1508,7 @@ mod tests {
         events: Vec<AgentEvent>,
     ) -> Vec<Value> {
         smol::block_on(async {
-            let (event_tx, events_rx) = flume::unbounded();
+            let (event_tx, _, events_rx) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
             configure(test_pump(events_rx, outbound)).spawn();
             let end = AgentEvent::TextDelta {
@@ -1922,7 +1924,7 @@ mod tests {
     #[test]
     fn subagent_permission_is_forwarded_with_full_structured_details() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
             let pending = PendingState::default();
             let scope = format!("line one\n{}", "x".repeat(512));
@@ -2016,8 +2018,11 @@ mod tests {
                 (test.sid.clone(), Value::from(READ_KIND)),
                 (other, Value::Null),
             ] {
-                let (event_tx, events) = flume::unbounded();
-                let mut pump = test.active(&sid).event_pump(no_server(), None);
+                let (event_tx, _, events) = SessionEvents::channel(Default::default());
+                let Some(SessionSlot::Active(state)) = test.server.sessions.get_mut(&sid) else {
+                    panic!("active session")
+                };
+                let mut pump = state.event_pump(no_server(), None);
                 pump.events = events;
                 pump.spawn();
                 event_tx
@@ -2098,7 +2103,7 @@ mod tests {
     #[test]
     fn an_event_between_a_runs_events_leaves_the_run_kept_whole() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (opener, opener_frames) = Outbound::channel();
             let outbound = opener.session();
             outbound.keep_runs(SavedRun::default());
@@ -2137,7 +2142,7 @@ mod tests {
     #[test]
     fn a_subagents_event_naming_a_session_run_is_kept_for_no_connection_attaching_later() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (opener, opener_frames) = Outbound::channel();
             let outbound = opener.session();
             outbound.keep_runs(SavedRun::default());
@@ -2208,10 +2213,10 @@ mod tests {
         test.session()
             .outbound
             .report_activity(&sid, showing(&shown));
-        let (held, events) = flume::unbounded();
+        let (held, _, events) = SessionEvents::channel(Default::default());
         let pump = EventPump {
             events,
-            ..test.session().event_pump(no_server(), None)
+            ..test.session_mut().event_pump(no_server(), None)
         };
         let subagent = SubagentInfo {
             parent_tool_use_id: TASK_CALL.into(),
@@ -2276,7 +2281,7 @@ mod tests {
     #[test]
     fn a_title_landing_after_its_run_was_stored_reaches_every_connection() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (opener, opener_frames) = Outbound::channel();
             let outbound = opener.session();
             let saved = SavedRun::default();
@@ -2329,7 +2334,7 @@ mod tests {
     #[test_case(DoneReason::Cancelled ; "automatic_run_cancelled")]
     fn a_run_the_agent_started_on_its_own_answers_no_prompt(automatic_end: DoneReason) {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (run_tx, runs) = flume::unbounded();
             let (outbound, out_rx) = Outbound::channel();
             let pending = PendingState::default();
@@ -2383,7 +2388,7 @@ mod tests {
     #[test]
     fn an_automatic_run_that_closes_the_interruption_tells_every_connection() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (run_tx, runs) = flume::unbounded();
             let (opener, opener_frames) = Outbound::channel();
             let outbound = opener.session();
@@ -2434,7 +2439,7 @@ mod tests {
     #[test]
     fn a_cancelled_turn_that_never_ends_is_answered_after_the_drain_wait() {
         smol::block_on(async {
-            let (event_tx, events) = flume::unbounded();
+            let (event_tx, _, events) = SessionEvents::channel(Default::default());
             let (outbound, out_rx) = Outbound::channel();
             let (pending, _cancel_rx, cancel) = prompted();
             EventPump {

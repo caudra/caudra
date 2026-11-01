@@ -1227,6 +1227,7 @@ mod tests {
     use std::time::Duration;
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
+    use caudra_agent::session::SessionEvents;
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{Envelope, StoredSession};
     use caudra_providers::Message;
@@ -1557,9 +1558,10 @@ mod tests {
         let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&sid) else {
             panic!("active test session")
         };
-        let (_events, event_rx) = flume::unbounded();
+        let (_events, hub, event_rx) = SessionEvents::channel(Default::default());
         let (_runs, run_rx) = flume::unbounded();
         state.handle.event_rx = event_rx;
+        state.handle.events = hub;
         state.handle.run_rx = run_rx;
         test.server.activate(
             &sid,
@@ -2236,8 +2238,9 @@ mod tests {
     #[test]
     fn a_reroute_moves_the_model_option_to_where_the_agent_went() {
         let mut test = TestServer::with_session();
-        let (event_tx, events) = flume::unbounded();
-        let mut pump = test.session().event_pump(test.server.events.clone(), None);
+        let (event_tx, _, events) = SessionEvents::channel(Default::default());
+        let server = test.server.events.clone();
+        let mut pump = test.session_mut().event_pump(server, None);
         pump.events = events;
         pump.spawn();
         let reroute = Reroute {
@@ -2278,8 +2281,9 @@ mod tests {
         else {
             panic!("the session was active");
         };
-        let (event_tx, events) = flume::unbounded();
+        let (event_tx, hub, events) = SessionEvents::channel(Default::default());
         state.handle.event_rx = events;
+        state.handle.events = hub;
         event_tx
             .send(Envelope {
                 event: AgentEvent::TextDelta {

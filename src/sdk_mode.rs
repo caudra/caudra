@@ -31,6 +31,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
+use caudra_agent::session::NativeSubscription;
 use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{
@@ -1796,7 +1797,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         let cwd = cwd.clone();
         move || shared.lock().unwrap().agent_mode(&cwd)
     });
-    let handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
+    let mut handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
         model,
         config: config.clone(),
         permissions_config,
@@ -1923,7 +1924,10 @@ pub fn run(params: SdkParams) -> Result<()> {
         auxiliary_usage: TokenUsage::default(),
         request_counter: 0,
     }
-    .spawn(handle.event_rx.clone(), handle.automation_events.clone());
+    .spawn(
+        mem::replace(&mut handle.event_rx, NativeSubscription::closed()),
+        handle.automation_events.clone(),
+    );
 
     let prompts = PromptContext {
         shared: &shared,
@@ -3354,7 +3358,7 @@ impl EventPump {
     /// reading.
     fn spawn(
         mut self,
-        event_rx: Receiver<Envelope>,
+        event_rx: NativeSubscription,
         automation_rx: Receiver<AutomationEvent>,
     ) -> smol::Task<()> {
         smol::spawn(async move {
@@ -3924,6 +3928,7 @@ mod tests {
     use caudra_agent::autopilot::ActionName;
     use caudra_agent::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use caudra_agent::permissions::PermissionRequest;
+    use caudra_agent::session::SessionEvents;
     use caudra_agent::tools::PermissionScopes;
     use caudra_agent::types::{Answerer, WORKFLOW_EVENT_RUN_ID};
     use caudra_config::decisions::FeatureMode;
@@ -6921,7 +6926,7 @@ mod tests {
         smol::block_on(async {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
-            let (event_tx, event_rx) = flume::unbounded();
+            let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
             let (automation_tx, automation_rx) = flume::unbounded();
             let automation_tx = automations.then_some(automation_tx);
             let pump = pump.spawn(event_rx, automation_rx);
@@ -6953,7 +6958,7 @@ mod tests {
         smol::block_on(async {
             let (pump, out_rx, _) =
                 permission_event_pump(permission_manager(), PermissionMode::Default);
-            let (event_tx, event_rx) = flume::unbounded::<Envelope>();
+            let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
             let (automation_tx, automation_rx) = flume::unbounded();
             for text in [NOTICE_TEXT, AUTOMATION_PROMPT] {
                 automation_tx.send(notice(text)).unwrap();
@@ -7038,7 +7043,7 @@ mod tests {
         let (pump, out_rx, _) =
             permission_event_pump(permission_manager(), PermissionMode::Default);
         let writer = pump.writer.clone();
-        let (event_tx, event_rx) = flume::unbounded();
+        let (event_tx, _, event_rx) = SessionEvents::channel(Default::default());
         let pump = pump.spawn(event_rx, automations.events());
 
         send_control(&writer, &session, AUTOMATION_ARM, serde_json::json!({}));

@@ -28,7 +28,7 @@ use caudra_agent::tools::{PathLocks, ToolContext};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::{WorkflowHandle, WorkspaceRebind, prepare_workspace_transition};
 use caudra_agent::{
-    AgentConfig, AgentMode, CancelMap, CancelToken, ConversationControl, Envelope, EventSender,
+    AgentConfig, AgentMode, CancelMap, CancelToken, ConversationControl, EventSender,
     HistorySnapshot, McpCommand, McpConfigErrors, McpHandle, McpSnapshotReader, SessionMailbox,
     SharedHistory, SubagentHistoryStore, ToolOutputLines,
 };
@@ -48,6 +48,7 @@ use futures_lite::future;
 use jiff::Timestamp;
 
 use self::cancel_map::new_run_cancel_map;
+use caudra_agent::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionSnapshot};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
     AgentError, CacheKey, HistoryItem, Message, Model, RequestOptions, project_messages,
@@ -268,8 +269,9 @@ pub(crate) enum AgentCommand {
 /// Stale events are filtered by `run_id`, not by killing the channel.
 pub(crate) struct AgentHandles {
     pub(crate) cmd_tx: flume::Sender<AgentCommand>,
-    pub(crate) agent_rx: flume::Receiver<Envelope>,
-    pub(crate) agent_tx: flume::Sender<Envelope>,
+    pub(crate) agent_rx: NativeSubscription,
+    pub(crate) agent_tx: EnvelopeSender,
+    pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
     pub(crate) history: SharedHistory,
     /// The rewrite generation the agent's history was restored in.
@@ -373,7 +375,12 @@ impl AgentHandles {
         let interrupted =
             take_interrupted(background.as_ref(), &mut initial_history, &subagent_history);
         let mut handles = spawn_agent_internal(
-            flume::unbounded(),
+            SessionEvents::channel(SessionSnapshot {
+                session_id: session_id.as_ref().map(SessionRef::id),
+                epoch: rewrite_generation,
+                history_revision: rewrite_generation,
+                ..SessionSnapshot::default()
+            }),
             model_slot,
             Arc::new(ArcSwap::new(model_slot.load_full())),
             Arc::new(ArcSwap::from_pointee(AgentMode::default())),
@@ -725,8 +732,14 @@ impl AgentHandles {
             } else {
                 0
             });
+        self.events
+            .reset(Some(app.state.session.id), app.run_id, rewrite_generation);
         let mut new = spawn_agent_internal(
-            (self.agent_tx.clone(), self.agent_rx.clone()),
+            (
+                self.agent_tx.clone(),
+                self.events.clone(),
+                NativeSubscription::closed(),
+            ),
             model_slot,
             if same_session {
                 Arc::clone(&self.effective_model_slot)
@@ -773,6 +786,7 @@ impl AgentHandles {
             self.local_documents.clone(),
         );
         new.interrupted = interrupted;
+        mem::swap(&mut new.agent_rx, &mut self.agent_rx);
         let old = mem::replace(self, new);
         self.automation = match automation {
             Some(started_without) if !workflow_kept && self.workflow.is_some() => {
@@ -856,7 +870,7 @@ enum WorkflowSlot {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_agent_internal(
-    (agent_tx, agent_rx): (flume::Sender<Envelope>, flume::Receiver<Envelope>),
+    (agent_tx, events, agent_rx): (EnvelopeSender, SessionEvents, NativeSubscription),
     model_slot: &Arc<ArcSwap<ModelSlot>>,
     effective_model_slot: Arc<ArcSwap<ModelSlot>>,
     execution_mode: SharedMode,
@@ -1044,6 +1058,7 @@ fn spawn_agent_internal(
         cmd_tx,
         agent_rx,
         agent_tx,
+        events,
         answers,
         history: shared_history,
         rewrite_generation,
@@ -1263,6 +1278,7 @@ mod tests {
     use caudra_storage::sessions::{PermissionMode, hold_lease_catalog};
     use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
     use caudra_workspace::PlanRef;
+    use futures_lite::future;
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1280,6 +1296,7 @@ mod tests {
     const EXECUTOR_STALLED: &str = "letting go of the lease stalled the executor";
     const LEASE_KEPT: &str = "the agent task never let go of the session lease";
     const PROBE_TEXT: &str = "probe-through-old-sender";
+    const SUBSCRIBER_STALLED: &str = "native subscriber lost the respawn probe";
     const RESTORED_TEXT: &str = "restored-queued-message";
     const RESUMED_HISTORY_TEXT: &str = "resumed-conversation";
     const PLAN_PATH: &str = ".caudra/plans/runtime-mode.md";
@@ -2047,6 +2064,48 @@ mod tests {
         let mut app = crate::app::tests::test_app();
         respawn(&mut handles, &model_slot, &permissions, &mut app);
         assert!(Arc::ptr_eq(&handles.path_locks, &before));
+    }
+
+    #[test]
+    fn native_subscriber_survives_respawn_with_the_same_run_fence() {
+        let (mut handles, model_slot, permissions) = stub_spawn();
+        let subscriber = handles.events.subscribe();
+        let sender = handles.agent_tx.clone();
+        let mut app = crate::app::tests::test_app();
+        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        let attached = handles.events.subscribe();
+        assert_eq!(attached.snapshot.first_run_id, app.agent_first_run_id);
+        assert_eq!(attached.snapshot.run_id, app.run_id);
+        assert_eq!(attached.snapshot.epoch, app.agent_rewrite_generation);
+        assert_eq!(
+            attached.snapshot.history_revision,
+            handles.history.load().rewrite_generation
+        );
+        EventSender::new(sender, app.run_id)
+            .send(AgentEvent::TextDelta {
+                text: PROBE_TEXT.into(),
+            })
+            .unwrap();
+        smol::block_on(future::race(
+            async {
+                let next = attached.recv_sequenced_async().await.unwrap();
+                assert_eq!(next.envelope.run_id, app.run_id);
+                loop {
+                    let event = subscriber.recv_sequenced_async().await.unwrap();
+                    if matches!(&event.envelope.event, AgentEvent::TextDelta { text } if text == PROBE_TEXT)
+                    {
+                        assert_eq!(event.sequence, next.sequence);
+                        assert_eq!(event.epoch, next.epoch);
+                        assert_eq!(event.envelope.run_id, next.envelope.run_id);
+                        break;
+                    }
+                }
+            },
+            async {
+                Timer::after(LONG_TIMEOUT).await;
+                panic!("{SUBSCRIBER_STALLED}");
+            },
+        ));
     }
 
     #[test_case(0, 1, true, false, 1; "unsaved_compaction")]

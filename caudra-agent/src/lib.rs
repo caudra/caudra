@@ -69,6 +69,7 @@ pub mod restart;
 pub mod scratch;
 pub mod script_journal;
 pub mod secrets;
+pub mod session;
 pub mod session_fork;
 pub mod shell_environment;
 pub mod shell_eta;

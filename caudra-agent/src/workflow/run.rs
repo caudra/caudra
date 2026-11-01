@@ -40,8 +40,9 @@ use crate::agent::task_runner::{ModeResolver, TaskOutcome, TaskRequest, TaskRunn
 use crate::cancel::{CancelToken, CancelTrigger};
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
 use crate::script_journal::{ScriptJournalError, StoredJournal};
+use crate::session::EnvelopeSender;
 use crate::subagent_history::{SubagentHistoryLease, SubagentTaskMode};
-use crate::types::{AgentEvent, Envelope, EventSender, WORKFLOW_EVENT_RUN_ID, WorkflowProvenance};
+use crate::types::{AgentEvent, EventSender, WORKFLOW_EVENT_RUN_ID, WorkflowProvenance};
 
 const AGENT_LABEL_PREFIX: &str = "agent-";
 const TASK_ID_SEPARATOR: &str = "-";
@@ -69,7 +70,7 @@ pub(super) struct RunEnv {
     pub decisions: Option<Decisions>,
     pub project: String,
     pub runner: Arc<dyn TaskRunner>,
-    pub events: Sender<Envelope>,
+    pub events: EnvelopeSender,
     pub mode: ModeResolver,
     pub published: Published,
     pub health: Arc<ArcSwap<RuntimeHealth>>,

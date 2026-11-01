@@ -1230,7 +1230,7 @@ mod tests {
                     user_config_dir: Some(temp.path().join("config")),
                     remote_project_context: Some(context),
                     runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                    events,
+                    events: events.into(),
                     mode,
                     subagent_cancels: cancels,
                     features: FeatureFlags::NONE.with(Feature::Workflows),

@@ -2564,8 +2564,10 @@ impl<'t> EventLoop<'t> {
                 sel = sel.recv(&rt.handles.background_wake_rx, |_| Some(Wake::Background));
             }
             if !rt.handles.agent_rx.is_disconnected() {
-                sel = sel.recv(&rt.handles.agent_rx, move |res| {
-                    res.ok().map(|env| Wake::Agent(i, Box::new(env)))
+                sel = rt.handles.agent_rx.select(sel, move |res| {
+                    res.ok()
+                        .and_then(|event| event.into_envelope())
+                        .map(|env| Wake::Agent(i, Box::new(env.into_envelope())))
                 });
             }
             if let Some(events) = rt.handles.automation_events() {

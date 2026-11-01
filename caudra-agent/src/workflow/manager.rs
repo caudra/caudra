@@ -43,7 +43,8 @@ use crate::background::BackgroundTasks;
 use crate::background_reminder::RuntimeHealth;
 use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::decisions::Decisions;
-use crate::types::{AgentEvent, Envelope, EventSender, WORKFLOW_EVENT_RUN_ID, WorkflowProvenance};
+use crate::session::EnvelopeSender;
+use crate::types::{AgentEvent, EventSender, WORKFLOW_EVENT_RUN_ID, WorkflowProvenance};
 
 const OBJECTIVE_ARG: &str = "objective";
 const QUERY_ARG: &str = "query";
@@ -75,7 +76,7 @@ pub struct RuntimeDeps {
     pub user_config_dir: Option<PathBuf>,
     pub remote_project_context: Option<Arc<crate::remote_project_context::RemoteProjectContext>>,
     pub runner: Arc<dyn TaskRunner>,
-    pub events: flume::Sender<Envelope>,
+    pub events: EnvelopeSender,
     /// Read when each agent starts, so the user's current mode caps it.
     pub mode: ModeResolver,
     /// The map the runner's host context registers workflow agents in. It is
@@ -936,6 +937,7 @@ fn internal(error: impl std::fmt::Display) -> WorkflowError {
 
 #[cfg(test)]
 mod tests {
+    use crate::Envelope;
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use std::collections::HashSet;
     use std::fs;
@@ -1947,7 +1949,7 @@ return result;
                     user_config_dir: Some(self.config.clone()),
                     remote_project_context: None,
                     runner: Arc::clone(&self.runner) as Arc<dyn TaskRunner>,
-                    events: self.events_tx.clone(),
+                    events: self.events_tx.clone().into(),
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features,
@@ -2413,7 +2415,7 @@ return result;
                         entered,
                         label: blocked_label,
                     }),
-                    events: fixture.events_tx.clone(),
+                    events: fixture.events_tx.clone().into(),
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features: FeatureFlags::all(),
@@ -3571,7 +3573,7 @@ return result;
                     user_config_dir: Some(fixture.config.clone()),
                     remote_project_context: None,
                     runner: Arc::clone(&fixture.runner) as Arc<dyn TaskRunner>,
-                    events: fixture.events_tx.clone(),
+                    events: fixture.events_tx.clone().into(),
                     mode: Arc::new(|| AgentMode::Build),
                     subagent_cancels: Arc::new(CancelMap::new()),
                     features: FeatureFlags::all().without(Feature::Workflows),

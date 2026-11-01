@@ -1,4 +1,5 @@
 use caudra_agent::AnswerBroker;
+use caudra_agent::session::EnvelopeSender;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -50,8 +51,8 @@ use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     Agent, AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
     BackgroundReminderContext, CancelMap, CancelToken, CancelTrigger, ConversationControl,
-    DoneReason, Envelope, EventSender, GoalHandle, History, InstructionBaseline, Instructions,
-    McpCommand, SessionMailbox, SharedHistory, SubagentHistoryStore, ToolOutputLines,
+    DoneReason, EventSender, GoalHandle, History, InstructionBaseline, Instructions, McpCommand,
+    SessionMailbox, SharedHistory, SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::{ModelPolicy, ProfileToolPolicy};
 use caudra_lua::EventHandle;
@@ -421,7 +422,7 @@ pub(super) struct AgentLoop {
     file_tracker: Arc<FileReadTracker>,
     path_locks: Arc<PathLocks>,
     min_run_id: u64,
-    agent_tx: flume::Sender<Envelope>,
+    agent_tx: EnvelopeSender,
     answer_rx: Arc<AnswerBroker>,
     queue: Arc<QueueReceiver>,
     session_id: Option<SessionRef>,
@@ -477,7 +478,7 @@ impl AgentLoop {
         context_publisher: ContextPublisher,
         mcp_handle: Option<McpHandle>,
         permissions: Arc<PermissionManager>,
-        agent_tx: flume::Sender<Envelope>,
+        agent_tx: impl Into<EnvelopeSender>,
         answer_rx: Arc<AnswerBroker>,
         queue: Arc<QueueReceiver>,
         cancel_map: Arc<RunCancelMap>,
@@ -585,7 +586,7 @@ impl AgentLoop {
             file_tracker: FileReadTracker::fresh(),
             path_locks,
             min_run_id: 0,
-            agent_tx,
+            agent_tx: agent_tx.into(),
             answer_rx,
             queue,
             session_id,

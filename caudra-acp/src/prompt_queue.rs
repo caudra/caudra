@@ -284,10 +284,11 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use agent_client_protocol_schema::v1::{ErrorCode, RequestId};
+    use caudra_agent::session::{EnvelopeSender, SessionEvents};
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{DoneReason, Envelope};
     use caudra_providers::TokenUsage;
-    use flume::{Receiver, Sender};
+    use flume::Receiver;
     use test_case::test_case;
 
     use super::*;
@@ -360,9 +361,9 @@ mod tests {
 
     /// The session's agent events come from the returned sender, and its
     /// pump answers prompts the way a live session does.
-    fn pumped(test: &TestServer) -> Sender<Envelope> {
-        let (event_tx, events) = flume::unbounded();
-        let mut pump = test.session().event_pump(no_server(), None);
+    fn pumped(test: &mut TestServer) -> EnvelopeSender {
+        let (event_tx, _, events) = SessionEvents::channel(Default::default());
+        let mut pump = test.session_mut().event_pump(no_server(), None);
         pump.events = events;
         pump.spawn();
         event_tx
@@ -421,7 +422,7 @@ mod tests {
     #[test]
     fn a_queued_prompt_runs_once_the_turn_ahead_of_it_ends() {
         let (mut test, inputs) = running();
-        let events = pumped(&test);
+        let events = pumped(&mut test);
 
         queue_all(&mut test, &[FIRST]);
 
@@ -449,7 +450,7 @@ mod tests {
     #[test]
     fn a_queued_prompt_is_shown_to_its_sender_once_under_its_message_id() {
         let (mut test, inputs) = running();
-        let events = pumped(&test);
+        let events = pumped(&mut test);
         let sid = test.sid.clone();
         let mut sent = queued(SECOND_PROMPT_ID, &sid, FIRST);
         sent["params"]["_meta"][META_NAMESPACE][META_MESSAGE_ID] = json!(FIXTURE_MESSAGE_ID);
@@ -507,7 +508,7 @@ mod tests {
     #[test]
     fn a_turn_that_fails_answers_its_queue_with_the_failure() {
         let (mut test, inputs) = running();
-        let events = pumped(&test);
+        let events = pumped(&mut test);
         queue_all(&mut test, &[FIRST]);
 
         events

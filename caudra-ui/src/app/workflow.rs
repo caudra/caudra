@@ -1225,7 +1225,7 @@ mod tests {
                 user_config_dir: Some(app.storage.path().join("receipt-test-config")),
                 remote_project_context: None,
                 runner: Arc::new(NoAgent),
-                events: flume::unbounded().0,
+                events: flume::unbounded().0.into(),
                 mode: Arc::new(AgentMode::default),
                 subagent_cancels: Arc::new(CancelMap::default()),
                 features: FeatureFlags::NONE.with(Feature::Workflows),

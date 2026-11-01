@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::agent::cache_warming::{CacheWarmer, WarmStop, WarmerContext, WarmerRef};
 use crate::decisions::{DecisionNote, Decisions, resolve_active_decisions};
 use crate::secrets::SecretVaults;
+use crate::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionSnapshot};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
 use caudra_automation::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
@@ -2318,7 +2319,8 @@ pub struct AutomationParams {
 }
 
 pub struct InteractiveHandle {
-    pub event_rx: Receiver<Envelope>,
+    pub event_rx: NativeSubscription,
+    pub events: SessionEvents,
     pub run_rx: Receiver<InteractiveRun>,
     pub background: Option<BackgroundTasks>,
     /// What the previous process left cut off when this session opened,
@@ -3240,7 +3242,7 @@ async fn serve_automation_events(
     stop: Receiver<()>,
     store: Arc<Mutex<Option<SessionStore>>>,
     wake: flume::Sender<()>,
-    errors: flume::Sender<Envelope>,
+    errors: EnvelopeSender,
 ) {
     let events = automations.handle.events();
     loop {
@@ -3475,7 +3477,8 @@ impl InteractiveHandle {
         answers: Arc<AnswerBroker>,
     ) -> Self {
         Self {
-            event_rx: flume::unbounded().1,
+            event_rx: NativeSubscription::closed(),
+            events: SessionEvents::new(SessionSnapshot::default()),
             run_rx: flume::unbounded().1,
             background: None,
             interrupted: HeldNotice::default(),
@@ -4159,7 +4162,12 @@ async fn spawn_prepared_session(
     let goal = store.goal.clone();
     let goal_deferral = Arc::new(GoalDeferral::default());
 
-    let (raw_tx, event_rx) = flume::unbounded::<Envelope>();
+    let (raw_tx, events, event_rx) = SessionEvents::channel(SessionSnapshot {
+        session_id: Some(store.session.id),
+        epoch: store.session.meta.rewrite_generation,
+        history_revision: store.session.meta.rewrite_generation,
+        ..SessionSnapshot::default()
+    });
     let (run_tx, run_rx) = flume::unbounded();
     let (agent_tx, agent_rx) = flume::unbounded::<Envelope>();
     let host_events = agent_tx.downgrade();
@@ -4388,7 +4396,7 @@ async fn spawn_prepared_session(
                     user_config_dir: None,
                     remote_project_context: params.remote_project_context.clone(),
                     runner: Arc::new(SubagentTaskRunner::new(Arc::new(host))),
-                    events: agent_tx.clone(),
+                    events: agent_tx.clone().into(),
                     mode,
                     subagent_cancels,
                     features: params.config.features,
@@ -4542,6 +4550,7 @@ async fn spawn_prepared_session(
     }
     let task = smol::spawn({
         let mode_route = Arc::clone(&mode_route);
+        let events = events.clone();
         let permissions = Arc::clone(&permissions);
         let saved_run = saved_run.clone();
         let workflow = workflow.clone();
@@ -5155,6 +5164,11 @@ async fn spawn_prepared_session(
                         };
                         if rewound.is_ok() {
                             code = CodeSession::new(history.as_slice());
+                            events.reset(
+                                Some(params.session_id.id()),
+                                run_id,
+                                history.rewrite_generation(),
+                            );
                         }
                         let _ = request.response.send(rewound);
                         continue;
@@ -5913,6 +5927,7 @@ async fn spawn_prepared_session(
 
     Ok(InteractiveHandle {
         event_rx,
+        events,
         run_rx,
         background,
         interrupted,
@@ -8058,6 +8073,33 @@ return { report: first.output };
     }
 
     #[test]
+    fn interactive_events_broadcast_to_a_second_native_subscriber() {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, false).await;
+            let observer = handle.events.subscribe();
+            handle.input_tx.send(prompt(PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, async {
+                loop {
+                    let event = handle.event_rx.recv_sequenced_async().await.unwrap();
+                    if event.sequence <= observer.snapshot.sequence {
+                        continue;
+                    }
+                    let observed = observer.recv_sequenced_async().await.unwrap();
+                    assert_eq!(observed.sequence, event.sequence);
+                    assert_eq!(observed.epoch, event.epoch);
+                    assert!(Arc::ptr_eq(&observed.envelope, &event.envelope));
+                    if matches!(event.envelope.event, AgentEvent::Done { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test]
     fn background_reminders_do_not_repeat_by_default_or_wake_idle_parent() {
         const CHILD: &str = "reminder-child";
         const RESPONSE_GROUPS: u32 = 16;
@@ -8425,7 +8467,7 @@ return { report: first.output };
         response
     }
 
-    async fn turn_events(events: &Receiver<Envelope>) -> Vec<AgentEvent> {
+    async fn turn_events(events: &NativeSubscription) -> Vec<AgentEvent> {
         let mut seen = Vec::new();
         loop {
             let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
@@ -9187,7 +9229,7 @@ return { report: first.output };
         }
     }
 
-    async fn wait_for_run(events: &Receiver<Envelope>, run_id: &str, status: RunStatus) {
+    async fn wait_for_run(events: &NativeSubscription, run_id: &str, status: RunStatus) {
         loop {
             let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
             if let AgentEvent::Workflow(event) = &envelope.event
@@ -9205,7 +9247,7 @@ return { report: first.output };
         }
     }
 
-    async fn wait_for_task_injection(events: &Receiver<Envelope>) -> (String, TaskEventOrigin) {
+    async fn wait_for_task_injection(events: &NativeSubscription) -> (String, TaskEventOrigin) {
         loop {
             let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
             match envelope.event {
@@ -9224,7 +9266,7 @@ return { report: first.output };
     }
 
     #[cfg(unix)]
-    async fn tool_done(events: &Receiver<Envelope>, call: &str) -> ToolDoneEvent {
+    async fn tool_done(events: &NativeSubscription, call: &str) -> ToolDoneEvent {
         loop {
             let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
             match envelope.event {
@@ -9235,7 +9277,7 @@ return { report: first.output };
         }
     }
 
-    async fn wait_for_turn(events: &Receiver<Envelope>) {
+    async fn wait_for_turn(events: &NativeSubscription) {
         loop {
             let envelope = events.recv_async().await.expect(EVENTS_CLOSED);
             match &envelope.event {
@@ -10835,7 +10877,7 @@ return { report: first.output };
                 stopped,
                 Arc::clone(&store),
                 wake,
-                errors,
+                errors.into(),
             ));
 
             automations.handle.request(arm(GREETER)).await.unwrap();
@@ -10951,7 +10993,7 @@ return { report: first.output };
         }
     }
 
-    async fn next_autopilot_event(events: &Receiver<Envelope>) -> AutopilotEvent {
+    async fn next_autopilot_event(events: &NativeSubscription) -> AutopilotEvent {
         loop {
             if let AgentEvent::Autopilot(event) =
                 events.recv_async().await.expect(EVENTS_CLOSED).event

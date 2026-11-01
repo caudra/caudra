@@ -29,7 +29,6 @@ use caudra_workflow::{
     AgentRosterEntry, LogLine, PhaseRecord, RosterState, RunSnapshot, RunStatus, RunUsage,
 };
 use caudra_workspace::LocalDocumentRef;
-use flume::{Sender, WeakSender};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value, json};
@@ -49,6 +48,7 @@ use crate::peers::{
     handle_address, literal,
 };
 use crate::permissions::PermissionRequest;
+use crate::session::{EnvelopeSender, WeakEnvelopeSender};
 use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use crate::tools::{TASK_TOOL_NAME, TOOL_OUTPUT_TOOL_NAME, ToolEffect, ToolFailure};
 
@@ -3181,7 +3181,7 @@ pub enum AutopilotEvent {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
     UserExchangeAdmitted {
@@ -3591,7 +3591,7 @@ impl From<DecisionNote> for AgentEvent {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct QueueConsumedItem {
     pub id: crate::QueueItemId,
     pub text: String,
@@ -3811,7 +3811,7 @@ pub struct InlineStyle {
     pub reversed: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TurnCompleteEvent {
     pub message: Message,
     pub usage: TokenUsage,
@@ -4278,7 +4278,7 @@ pub struct WorkflowProvenance {
 
 #[derive(Debug, Clone)]
 pub struct EventSender {
-    tx: Sender<Envelope>,
+    tx: EnvelopeSender,
     run_id: u64,
     workflow: Option<WorkflowProvenance>,
     task: Option<Arc<TaskProvenance>>,
@@ -4292,9 +4292,9 @@ pub struct TaskProvenance {
 }
 
 impl EventSender {
-    pub fn new(tx: Sender<Envelope>, run_id: u64) -> Self {
+    pub fn new(tx: impl Into<EnvelopeSender>, run_id: u64) -> Self {
         Self {
-            tx,
+            tx: tx.into(),
             run_id,
             workflow: None,
             task: None,
@@ -4318,9 +4318,9 @@ impl EventSender {
     }
 
     /// The same run and provenance on another channel.
-    pub fn rebind(&self, tx: Sender<Envelope>) -> Self {
+    pub fn rebind(&self, tx: impl Into<EnvelopeSender>) -> Self {
         Self {
-            tx,
+            tx: tx.into(),
             run_id: self.run_id,
             workflow: self.workflow.clone(),
             task: self.task.clone(),
@@ -4358,7 +4358,7 @@ impl EventSender {
         self.workflow.as_ref()
     }
 
-    pub fn raw_tx(&self) -> &Sender<Envelope> {
+    pub fn raw_tx(&self) -> &EnvelopeSender {
         &self.tx
     }
 
@@ -4386,7 +4386,7 @@ impl EventSender {
 /// An [`EventSender`] whose channel closes once every [`EventSender`] on it
 /// is gone, whatever this one still has to say.
 pub struct WeakEventSender {
-    tx: WeakSender<Envelope>,
+    tx: WeakEnvelopeSender,
     run_id: u64,
     workflow: Option<WorkflowProvenance>,
     task: Option<Arc<TaskProvenance>>,
@@ -4404,7 +4404,7 @@ impl WeakEventSender {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Envelope {
     #[serde(flatten)]
     pub event: AgentEvent,

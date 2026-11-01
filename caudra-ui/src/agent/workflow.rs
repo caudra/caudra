@@ -3,6 +3,7 @@
 //! session id, so a run keeps going through a model switch or a revert.
 
 use caudra_agent::AnswerBroker;
+use caudra_agent::session::EnvelopeSender;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use caudra_agent::secrets::SecretVaults;
 use caudra_agent::tools::{FileReadTracker, PathLocks, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime};
 use caudra_agent::{
-    AgentConfig, AgentMode, AgentParams, CancelMap, Envelope, McpHandle, SubagentHistoryStore,
+    AgentConfig, AgentMode, AgentParams, CancelMap, McpHandle, SubagentHistoryStore,
     ToolOutputLines, agent,
 };
 use caudra_config::{Feature, ModelPolicy};
@@ -70,7 +71,7 @@ pub(crate) struct WorkflowSpawn<'a> {
     pub(crate) task_prompt_profile_name: Arc<str>,
     pub(crate) context_publisher: ContextPublisher,
     pub(crate) answer: AnswerChannel,
-    pub(crate) events: flume::Sender<Envelope>,
+    pub(crate) events: EnvelopeSender,
     /// The agent loop's own, or a workflow agent and the user's run could
     /// both edit one file at once and the later write would drop the other.
     pub(crate) path_locks: Arc<PathLocks>,
