@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, ControlError, ControlReply, Controller, LiveCommand,
-    QueueControl, QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
-    SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkflowControl,
+    AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, ControlError,
+    ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl, QueueDraft,
+    QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl, SessionCommand,
+    SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkflowControl,
 };
 use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_providers::HistoryItem;
@@ -125,6 +126,33 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::Goal(request) => self.apply_goal_request(request),
+            SessionCommand::Autopilot { request, reply } => {
+                let goal = match request {
+                    AutopilotRequest::Engage {
+                        goal: Some(condition),
+                    } => {
+                        let condition = condition.trim();
+                        let outcome = self.app.admit_goal(condition);
+                        let owns_goal =
+                            self.app.state.goal.active_condition().as_deref() == Some(condition);
+                        self.app.engage_autopilot(owns_goal);
+                        Some(self.finish_goal_submission(outcome))
+                    }
+                    AutopilotRequest::Engage { goal: None } => {
+                        self.app.engage_autopilot(false);
+                        None
+                    }
+                    AutopilotRequest::Stop => {
+                        self.app.stop_autopilot_by_command();
+                        None
+                    }
+                };
+                reply.send(Ok(AutopilotReceipt {
+                    engaged: self.app.state.autopilot.is_engaged(),
+                    goal,
+                }));
+            }
             SessionCommand::GuideTask {
                 task_id,
                 message,
@@ -317,6 +345,47 @@ impl SessionRuntime {
         }
     }
 
+    fn apply_goal_request(&mut self, request: GoalRequest) {
+        match request {
+            GoalRequest::Set { condition, reply } => {
+                let outcome = self.app.admit_goal(condition.trim());
+                reply.send(Ok(self.finish_goal_submission(outcome)));
+            }
+            GoalRequest::Clear { reply } => reply.send(Ok(self.app.clear_goal_state())),
+            GoalRequest::SetContinuationLimit { limit, reply } => {
+                self.app.state.goal.set_continuation_limit(limit);
+                self.app.checkpoint_now();
+                reply.send(Ok(()));
+            }
+        }
+    }
+
+    fn finish_goal_submission(&mut self, outcome: SubmitOutcome) -> GoalAdmission {
+        match outcome {
+            SubmitOutcome::Started(effects) => {
+                self.apply_submission_effects(effects);
+                GoalAdmission::Started {
+                    run_id: self.app.run_id,
+                }
+            }
+            SubmitOutcome::Queued(_) => GoalAdmission::Pending,
+            SubmitOutcome::Replacing { effects, .. } => {
+                self.apply_submission_effects(effects);
+                GoalAdmission::Pending
+            }
+            SubmitOutcome::NeedsModeDecision(_) => GoalAdmission::Refused(QueueRefusal::PlanChoice),
+            SubmitOutcome::Rejected(reason) => GoalAdmission::Refused(match reason {
+                NO_QUEUE_ERR => QueueRefusal::Closed,
+                HELD_QUEUE_ERR => QueueRefusal::Held,
+                REPLACE_BUSY_ERR => QueueRefusal::Busy,
+                reason => QueueRefusal::AdmissionBlocked(reason.into()),
+            }),
+            SubmitOutcome::RunRefused(error) => {
+                GoalAdmission::Refused(QueueRefusal::AdmissionBlocked(error))
+            }
+        }
+    }
+
     fn apply_submission_effects(&mut self, effects: Vec<SubmissionEffect>) {
         for effect in effects {
             match effect {
@@ -414,9 +483,10 @@ mod tests {
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
-        ControlError, ControlReply, Controller, LiveCommand, QueueControl, QueueItem, QueueOutcome,
-        QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage, SessionCommand, SessionControl,
-        SessionRequest, TaskOperation, TaskTarget,
+        AutopilotReceipt, AutopilotRequest, ControlError, ControlReply, Controller, GoalAdmission,
+        GoalRequest, LiveCommand, QueueControl, QueueItem, QueueOutcome, QueueReceipt,
+        QueueRefusal, QueueRequest, QueuedMessage, SessionCommand, SessionControl, SessionRequest,
+        TaskOperation, TaskTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, Envelope, PromptAdmission,
@@ -457,6 +527,139 @@ mod tests {
     const EDITED_PROMPT: &str = "edited queue prompt";
     const EXPECTED_QUEUED: &str = "prompt did not enter the visible queue";
     const NO_TASK_REPLY: &str = "task control did not reply";
+    const GOAL_CONDITION: &str = "verify the migration";
+    const PREVIOUS_GOAL: &str = "finish the current work";
+    const EXPECTED_GOAL_KICKOFF: &str = "the admitted goal did not enqueue its kickoff";
+
+    #[test_case(false; "idle_kickoff")]
+    #[test_case(true; "deferred_kickoff")]
+    fn goal_control_uses_native_admission_and_kickoff_timing(deferred: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        if !deferred {
+            runtime.app.status = Status::Idle;
+        }
+        let before = runtime.app.run_id;
+
+        let result = runtime.control(
+            |reply| {
+                SessionCommand::Goal(GoalRequest::Set {
+                    condition: GOAL_CONDITION.into(),
+                    reply,
+                })
+            },
+            &ctx,
+        );
+
+        assert_eq!(
+            result,
+            Ok(if deferred {
+                GoalAdmission::Pending
+            } else {
+                GoalAdmission::Started { run_id: before + 1 }
+            })
+        );
+        let goal = runtime.app.state.goal.snapshot().unwrap();
+        assert_eq!(goal.condition.as_ref(), GOAL_CONDITION);
+        assert_eq!(goal.kickoff_pending, deferred);
+        let claimed = receiver.claim_idle(runtime.app.run_id);
+        if deferred {
+            assert!(claimed.is_empty());
+            assert_eq!(runtime.app.run_id, before);
+        } else {
+            let [(_, QueueItem::Message { input, .. })] = claimed.as_slice() else {
+                panic!("{EXPECTED_GOAL_KICKOFF}")
+            };
+            assert_eq!(input.message, GOAL_CONDITION);
+            assert!(input.preamble.iter().any(|message| {
+                message
+                    .first_text_content()
+                    .is_some_and(|text| text.contains(GOAL_CONDITION))
+            }));
+        }
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn goal_control_plan_refusal_keeps_the_existing_goal() {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        runtime.app.state.goal.set(PREVIOUS_GOAL).unwrap();
+        runtime
+            .app
+            .execution_mode
+            .as_ref()
+            .unwrap()
+            .store(Arc::new(AgentMode::Build));
+        runtime.app.enter_plan();
+
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::Goal(GoalRequest::Set {
+                    condition: GOAL_CONDITION.into(),
+                    reply
+                }),
+                &ctx
+            ),
+            Ok(GoalAdmission::Refused(QueueRefusal::PlanChoice))
+        );
+        assert_eq!(
+            runtime.app.state.goal.active_condition().as_deref(),
+            Some(PREVIOUS_GOAL)
+        );
+        assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn autopilot_control_owns_its_goal_and_clear_relinquishes_only_ownership() {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::Autopilot {
+                    request: AutopilotRequest::Engage {
+                        goal: Some(GOAL_CONDITION.into())
+                    },
+                    reply
+                },
+                &ctx
+            ),
+            Ok(AutopilotReceipt {
+                engaged: true,
+                goal: Some(GoalAdmission::Pending)
+            })
+        );
+        assert!(runtime.app.state.autopilot.owns_goal());
+        assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
+                &ctx
+            ),
+            Ok(Some(GOAL_CONDITION.into()))
+        );
+        assert!(!runtime.app.state.autopilot.owns_goal());
+        assert!(runtime.app.state.autopilot.is_engaged());
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
+                &ctx
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::Autopilot {
+                    request: AutopilotRequest::Stop,
+                    reply
+                },
+                &ctx
+            ),
+            Ok(AutopilotReceipt {
+                engaged: false,
+                goal: None
+            })
+        );
+        runtime.handles.cancel();
+    }
 
     #[test_case(false; "guide")]
     #[test_case(true; "interrupt")]

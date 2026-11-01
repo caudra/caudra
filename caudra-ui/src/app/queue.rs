@@ -1536,6 +1536,11 @@ impl App {
     }
 
     pub(super) fn submit_goal(&mut self, condition: &str) -> Vec<Action> {
+        let outcome = self.admit_goal(condition);
+        self.handle_submit_outcome(outcome)
+    }
+
+    pub(crate) fn admit_goal(&mut self, condition: &str) -> SubmitOutcome {
         let msg = QueuedMessage {
             text: condition.to_owned(),
             images: Vec::new(),
@@ -1551,8 +1556,7 @@ impl App {
             .push(caudra_providers::Message::synthetic(
                 caudra_agent::goal_kickoff_message(condition),
             ));
-        let outcome = self.admit_submission(submission, PromptAdmission::Queue);
-        self.handle_submit_outcome(outcome)
+        self.admit_submission(submission, PromptAdmission::Queue)
     }
 
     /// Deferred path: the agent is busy, so park the message and let

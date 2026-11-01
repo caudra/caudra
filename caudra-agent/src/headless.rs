@@ -116,9 +116,10 @@ use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
 };
 use crate::session::control::{
-    AgentCommand, AutomationControl, AutomationFuture, ControlError, LiveCommand, RunControl,
-    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskOperation,
-    TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
+    ControlError, GoalRequest, LiveCommand, RunControl, SessionCommand, SessionControl,
+    SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl,
+    WorkflowControl, WorkflowFuture,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -3591,6 +3592,47 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            SessionCommand::Goal(request) => match request {
+                GoalRequest::Set { reply, .. } => reply.send(Err(ControlError::Unsupported(
+                    UnsupportedControl::GoalAdmission,
+                ))),
+                GoalRequest::Clear { reply } => {
+                    if let Some(autopilot) = &self.autopilot {
+                        autopilot.drop_goal_ownership();
+                    }
+                    let cleared = self.goal.clear().map(|goal| goal.condition.to_string());
+                    self.write_goal_log();
+                    reply.send(Ok(cleared));
+                }
+                GoalRequest::SetContinuationLimit { limit, reply } => {
+                    self.goal.set_continuation_limit(limit);
+                    reply.send(Ok(()));
+                }
+            },
+            SessionCommand::Autopilot { request, reply } => {
+                let Some(autopilot) = &self.autopilot else {
+                    reply.send(Err(ControlError::Unsupported(
+                        UnsupportedControl::Autopilot,
+                    )));
+                    return;
+                };
+                match request {
+                    AutopilotRequest::Engage { goal: Some(_) } => {
+                        reply.send(Err(ControlError::Unsupported(
+                            UnsupportedControl::GoalAdmission,
+                        )));
+                        return;
+                    }
+                    AutopilotRequest::Engage { goal: None } => self.engage_autopilot(false),
+                    AutopilotRequest::Stop => {
+                        self.end_autopilot(AutopilotStopper::Command);
+                    }
+                }
+                reply.send(Ok(AutopilotReceipt {
+                    engaged: autopilot.is_engaged(),
+                    goal: None,
+                }));
+            }
             SessionCommand::GuideTask {
                 task_id,
                 message,
@@ -6416,6 +6458,7 @@ mod tests {
     const OTHER_CONTROL_TASK_ID: &str = "other-control-task";
     const CONTROL_ANSWER: &str = "controller answer";
     const CONTROL_LABEL: &str = "test controller";
+    const CONTROL_GOAL_LIMIT: u32 = 3;
     const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
     const NO_CONTROL_REPLY: &str = "session control did not reply";
 
@@ -6432,6 +6475,100 @@ mod tests {
         let (sender, receiver) = flume::unbounded();
         handle.cancel_tx = sender;
         (temp, handle, receiver)
+    }
+
+    #[test_case(false; "set_goal")]
+    #[test_case(true; "engage_with_goal")]
+    fn goal_admission_without_host_prompt_context_is_unsupported(autopilot: bool) {
+        let (_temp, mut handle, cancel) = control_handle();
+        handle.autopilot = Some(AutopilotHandle::default());
+        handle.goal.set(CONTROL_LABEL).unwrap();
+        if autopilot {
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::Autopilot {
+                        request: AutopilotRequest::Engage {
+                            goal: Some(CONTROL_ANSWER.into()),
+                        },
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            assert_eq!(
+                response.try_recv(),
+                Ok(Err(ControlError::Unsupported(
+                    UnsupportedControl::GoalAdmission
+                )))
+            );
+        } else {
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::Goal(GoalRequest::Set {
+                        condition: CONTROL_ANSWER.into(),
+                        reply,
+                    })
+                    .into(),
+                )
+                .unwrap();
+            assert_eq!(
+                response.try_recv(),
+                Ok(Err(ControlError::Unsupported(
+                    UnsupportedControl::GoalAdmission
+                )))
+            );
+        }
+        assert_eq!(
+            handle.goal.active_condition().as_deref(),
+            Some(CONTROL_LABEL)
+        );
+        assert!(!handle.autopilot.as_ref().unwrap().is_engaged());
+        assert!(cancel.is_empty());
+    }
+
+    #[test]
+    fn headless_goal_and_autopilot_controls_delegate_existing_state_changes() {
+        let (_temp, mut handle, cancel) = control_handle();
+        handle.autopilot = Some(AutopilotHandle::default());
+        handle.goal.set(CONTROL_LABEL).unwrap();
+        handle.engage_autopilot(true);
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::Goal(GoalRequest::Clear { reply }).into())
+            .unwrap();
+        assert_eq!(response.try_recv(), Ok(Ok(Some(CONTROL_LABEL.into()))));
+        assert!(!handle.autopilot.as_ref().unwrap().owns_goal());
+        for (request, engaged) in [
+            (AutopilotRequest::Stop, false),
+            (AutopilotRequest::Engage { goal: None }, true),
+        ] {
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(SessionCommand::Autopilot { request, reply }.into())
+                .unwrap();
+            assert_eq!(
+                response.try_recv(),
+                Ok(Ok(AutopilotReceipt {
+                    engaged,
+                    goal: None
+                }))
+            );
+        }
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Goal(GoalRequest::SetContinuationLimit {
+                    limit: CONTROL_GOAL_LIMIT,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert_eq!(handle.goal.continuation_limit(), CONTROL_GOAL_LIMIT);
+        assert!(cancel.is_empty());
     }
 
     #[test_case(TaskOperation::Kill; "kill")]

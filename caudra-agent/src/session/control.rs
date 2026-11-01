@@ -46,6 +46,10 @@ pub enum UnsupportedControl {
     Tasks,
     #[error("attach images or references to task guidance")]
     TaskAttachments,
+    #[error("admit a goal without host prompt context")]
+    GoalAdmission,
+    #[error("control autopilot")]
+    Autopilot,
     #[error("replace the session history")]
     ResetHistory,
     #[error("switch the system prompt profile")]
@@ -246,7 +250,54 @@ impl<T> ControlReply<T> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum GoalAdmission {
+    Started { run_id: u64 },
+    Pending,
+    Refused(QueueRefusal),
+}
+
+pub enum GoalRequest {
+    Set {
+        condition: String,
+        reply: ControlReply<GoalAdmission>,
+    },
+    Clear {
+        reply: ControlReply<Option<String>>,
+    },
+    SetContinuationLimit {
+        limit: u32,
+        reply: ControlReply<()>,
+    },
+}
+
+impl GoalRequest {
+    pub fn reject(self, error: ControlError) {
+        match self {
+            Self::Set { reply, .. } => reply.send(Err(error)),
+            Self::Clear { reply } => reply.send(Err(error)),
+            Self::SetContinuationLimit { reply, .. } => reply.send(Err(error)),
+        }
+    }
+}
+
+pub enum AutopilotRequest {
+    Engage { goal: Option<String> },
+    Stop,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct AutopilotReceipt {
+    pub engaged: bool,
+    pub goal: Option<GoalAdmission>,
+}
+
 pub enum SessionCommand {
+    Goal(GoalRequest),
+    Autopilot {
+        request: AutopilotRequest,
+        reply: ControlReply<AutopilotReceipt>,
+    },
     Queue(QueueRequest),
     GuideTask {
         task_id: String,
@@ -338,6 +389,8 @@ pub struct SessionSettings {
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::Goal(request) => request.reject(error),
+            Self::Autopilot { reply, .. } => reply.send(Err(error)),
             Self::Queue(request) => request.reject(error),
             Self::GuideTask { reply, .. }
             | Self::Conversation { reply, .. }

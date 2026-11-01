@@ -299,7 +299,7 @@ impl App {
         }
     }
 
-    fn stop_autopilot_by_command(&mut self) {
+    pub(crate) fn stop_autopilot_by_command(&mut self) {
         if !self.end_autopilot(AutopilotEnd::Stopped {
             by: AutopilotStopper::Command,
         }) {

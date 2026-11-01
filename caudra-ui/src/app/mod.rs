@@ -6861,14 +6861,20 @@ impl App {
     }
 
     fn clear_goal(&mut self) -> Vec<Action> {
+        self.clear_goal_state();
+        vec![]
+    }
+
+    pub(crate) fn clear_goal_state(&mut self) -> Option<String> {
         self.state.autopilot.drop_goal_ownership();
-        let message = self.state.goal.clear().map_or_else(
+        let cleared = self.state.goal.clear();
+        let message = cleared.as_ref().map_or_else(
             || "No goal set".to_string(),
             |goal| format!("Goal cleared: {}", goal.condition),
         );
         self.flush_goal_log();
         self.flash(message);
-        vec![]
+        cleared.map(|goal| goal.condition.to_string())
     }
 
     fn execute_mcp_prompt(&mut self, name: &str, args: &str) -> Vec<Action> {
