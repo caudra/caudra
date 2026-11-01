@@ -111,6 +111,7 @@ pub mod files;
 pub mod global_file;
 pub mod images;
 pub mod interpolation;
+pub mod link;
 pub mod mcp;
 pub mod migration;
 pub mod models;
@@ -132,6 +133,7 @@ pub use browser::BrowserConfig;
 pub use caudra_proxy::{ProxyEnv, ProxyRoute};
 pub use decisions::{DecisionsConfig, FeatureMode};
 pub use experimental::{Feature, FeatureDisabled, FeatureFlags};
+pub use link::{LinkConfig, LinkFileConfig, LinkService};
 pub use profile_tools::{
     LAZY_REMOVED, ProfileToolDefault, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource,
     TOOL_POLICY_GROUPS, ToolPolicyGroup,
@@ -708,6 +710,8 @@ pub enum ConfigError {
     ProjectWeb,
     #[error("invalid project config: [serve] is global-only; move it to the global caudra.toml")]
     ProjectServe,
+    #[error("invalid project config: [link] is global-only; move it to the global caudra.toml")]
+    ProjectLink,
     #[error(
         "invalid project config: [images] is global-only because the image model decides what image calls cost; move it to the global caudra.toml"
     )]
@@ -742,6 +746,8 @@ pub enum ConfigError {
     Web(#[from] web::WebConfigError),
     #[error(transparent)]
     Serve(#[from] serve::ServeConfigError),
+    #[error(transparent)]
+    Link(#[from] link::LinkConfigError),
     #[error("invalid config: agent.steering.{field}: {message}")]
     InvalidSteering { field: String, message: String },
     #[error("invalid config: {section}.{field} = {value} is below minimum ({min})")]
@@ -884,6 +890,9 @@ pub struct RawConfig {
     pub project_serve_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
+    pub project_link_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
     pub project_images_override: bool,
     #[serde(skip)]
     #[doc(hidden)]
@@ -924,6 +933,9 @@ pub struct RawConfig {
     /// `Some` for any `[serve]` table, even an empty one, so a project layer
     /// that holds one is refused.
     pub serve: Option<ServeFileConfig>,
+    /// `Some` for any `[link]` table, even an empty one, so a project layer
+    /// that holds one is refused.
+    pub link: Option<LinkFileConfig>,
     /// `Some` for any `[websearch]` table, even an empty one, so a project
     /// layer that holds one is refused.
     pub websearch: Option<WebsearchConfig>,
@@ -945,6 +957,7 @@ impl RawConfig {
             overlay.project_autopilot_override || overlay.autopilot.is_some();
         self.project_web_override |= overlay.project_web_override || overlay.web.is_some();
         self.project_serve_override |= overlay.project_serve_override || overlay.serve.is_some();
+        self.project_link_override |= overlay.project_link_override || overlay.link.is_some();
         self.project_images_override |=
             overlay.project_images_override || overlay.images.take().is_some();
         self.project_browser_override |=
@@ -1013,6 +1026,7 @@ impl RawConfig {
         self.project_autopilot_override |= overlay.project_autopilot_override;
         self.project_web_override |= overlay.project_web_override;
         self.project_serve_override |= overlay.project_serve_override;
+        self.project_link_override |= overlay.project_link_override;
         self.project_images_override |= overlay.project_images_override;
         self.project_browser_override |= overlay.project_browser_override;
         self.project_shell_env_override |= overlay.project_shell_env_override;
@@ -1033,6 +1047,9 @@ impl RawConfig {
         }
         if let Some(serve) = overlay.serve.take() {
             self.serve.get_or_insert_default().merge(serve);
+        }
+        if let Some(link) = overlay.link.take() {
+            self.link.get_or_insert_default().merge(link);
         }
         if let Some(images) = overlay.images.take() {
             self.images.get_or_insert_default().merge(images);
@@ -1080,6 +1097,9 @@ impl RawConfig {
         }
         if self.project_serve_override {
             return Err(ConfigError::ProjectServe);
+        }
+        if self.project_link_override {
+            return Err(ConfigError::ProjectLink);
         }
         if self.project_images_override {
             return Err(ConfigError::ProjectImages);
@@ -1136,6 +1156,7 @@ impl RawConfig {
             autopilot: AutopilotConfig::from_file(self.autopilot.unwrap_or_default()),
             web: WebConfig::from_file(self.web.unwrap_or_default())?,
             serve: ServeConfig::from_file(self.serve.unwrap_or_default())?,
+            link: LinkConfig::from_file(self.link.unwrap_or_default())?,
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::from_plugins(self.plugins),
             websearch,
@@ -2435,6 +2456,7 @@ pub struct Config {
     pub autopilot: AutopilotConfig,
     pub web: WebConfig,
     pub serve: ServeConfig,
+    pub link: LinkConfig,
     pub permissions: PermissionsConfig,
     pub plugins: PluginsConfig,
     pub websearch: WebsearchConfig,
@@ -4917,6 +4939,7 @@ mod tests {
     use super::*;
     use crate::config_version::{CONFIG_VERSION_KEY, ConfigVersionError};
     use crate::decisions::{DecisionEndpoint, DecisionProtocol};
+    use caudra_storage::sessions::PermissionMode;
     use std::{env, fs};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -5357,6 +5380,27 @@ mod tests {
         assert_eq!(error.to_string(), PROJECT_SERVE_ERROR);
     }
 
+    #[test_case(""; "empty_table")]
+    #[test_case("auto_local = false"; "auto_local")]
+    fn project_layers_cannot_hold_link(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[link]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [link] refused");
+        assert!(matches!(error, ConfigError::ProjectLink), "{error}");
+    }
+
+    #[test]
+    fn global_layers_merge_link_key_by_key() {
+        let mut raw: RawConfig = toml::from_str("[link]\nauto_local = false").unwrap();
+        raw.merge_global(toml::from_str("[link]\nmax_permission_mode = 'ask'").unwrap());
+        let link = raw.into_config(false).unwrap().link;
+        assert!(!link.auto_local);
+        assert_eq!(link.max_permission_mode, PermissionMode::Ask);
+    }
+
     #[test]
     fn global_layers_merge_web_key_by_key() {
         let mut raw = web_layer(PRIVATE_HOSTS_ENTRY);
@@ -5528,6 +5572,7 @@ mod tests {
     #[test_case("storage", StorageConfig::FIELDS; "storage")]
     #[test_case("storage.retention", RetentionConfig::FIELDS; "storage_retention")]
     #[test_case("worktrees", WorktreesConfig::FIELDS; "worktrees")]
+    #[test_case("link", LinkConfig::FIELDS; "link")]
     fn every_listed_choice_parses_and_nothing_else(table: &str, fields: &[ConfigField]) {
         assert!(fields.iter().any(|field| !field.choices.is_empty()));
         for field in fields.iter().filter(|field| !field.choices.is_empty()) {
@@ -6724,6 +6769,7 @@ mod tests {
             autopilot: AutopilotConfig::default(),
             web: WebConfig::default(),
             serve: ServeConfig::default(),
+            link: LinkConfig::default(),
             permissions: PermissionsConfig::default(),
             plugins: PluginsConfig::default(),
             websearch: WebsearchConfig::default(),

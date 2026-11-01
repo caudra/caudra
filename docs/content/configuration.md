@@ -924,6 +924,26 @@ allowed_hosts = ["box.tailnet.ts.net"]
 allowed_origins = ["https://box.tailnet.ts.net"]
 ```
 
+### `[link]`
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `hubs` | string[] | `[]` | The hubs paired with `caudra link` that this process links to, each by the id or label `caudra link list` shows. Empty links to every hub not revoked |
+| `allow_new_sessions` | bool | `true` for `caudra node`, `false` for the TUI | Lets a hub start sessions here, each in one of `roots`. Off, a hub only reaches sessions this process already runs |
+| `roots` | string[] | the directory the process starts in | Absolute paths of the directories a hub may start sessions in and reach files, searches, terminals, and browser file URLs under. A symlink that leads out of them is refused. `caudra node --root` replaces them |
+| `max_permission_mode` | string | `auto` | The highest permission mode a session a hub starts or changes runs in. A hub asking for more is refused, and `caudra serve --yolo` or `--auto` never raises it |
+| `services` | string[] | `["workbench", "terminal", "browser"]` | What a hub reaches besides sessions: `workbench` for files, changes, and search, `terminal`, and `browser`. A hub asking for one left out gets 403 |
+| `auto_local` | bool | `true` | Links the TUI to a `caudra serve` of the same state on this machine through its socket |
+
+This table sets what a hub may do on this machine once it is [linked](/docs/serve/#linked-processes-experimental). Linking is experimental and needs `serve = true` under [`[experimental]`](#experimental-features). Only the global `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that contains it, even an empty one, so a repository cannot widen what a hub reaches. `caudra node` reads it when it starts.
+
+```toml
+[link]
+roots = ["/home/me/projects"]
+max_permission_mode = "ask"
+services = ["workbench", "terminal"]
+```
+
 ## Plugins
 
 The `plugins` table turns bundled features and plugins on or off and passes options to them. All bundled features are on by default. Set `enabled = false` to turn one off.

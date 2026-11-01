@@ -7,7 +7,7 @@
 # file is ~/.config/caudra/caudra.toml, or %APPDATA%\caudra\caudra.toml on
 # Windows. A project .caudra/caudra.toml takes the same settings, except
 # [experimental], [automations], [agent.shell_env], [images], [web],
-# [websearch], [browser], and the ones marked global-only.
+# [websearch], [browser], [link], and the ones marked global-only.
 #
 # caudra.toml holds the settings only you write. Other files hold what Caudra
 # writes itself, or what needs rules of its own: permissions.toml (permission
@@ -1298,6 +1298,44 @@ version = 6
 # `"https://box.tailnet.ts.net"`. Any other origin gets 403.
 # Type: string[].
 # allowed_origins = []
+
+[link]
+# What a hub this process links to may do here: `caudra node` on a machine of
+# its own, or the TUI. A session a hub starts, the files it reads, and the
+# terminals it opens stay inside `roots`. Only the global caudra.toml may hold
+# this table, and a change applies when the process starts.
+
+# The hubs paired with `caudra link` that this process links to, each by the id
+# or label `caudra link list` shows. Empty links to every hub not revoked.
+# Type: string[].
+# hubs = []
+
+# Lets a hub start sessions here, each in one of `roots`. Off, a hub only
+# reaches sessions this process already runs.
+# Type: bool. Default: `true` for `caudra node`, `false` for the TUI.
+# allow_new_sessions = <bool>
+
+# Absolute paths of the directories a hub may start sessions in and reach
+# files, searches, terminals, and browser file URLs under. A symlink that leads
+# out of them is refused. `caudra node --root` replaces them.
+# Type: string[]. Default: the directory the process starts in.
+# roots = <string[]>
+
+# The highest permission mode a session a hub starts or changes runs in. A hub
+# asking for more is refused, and `caudra serve --yolo` or `--auto` never
+# raises it.
+# Type: string.
+# max_permission_mode = "auto"
+
+# What a hub reaches besides sessions: `workbench` for files, changes, and
+# search, `terminal`, and `browser`. A hub asking for one left out gets 403.
+# Type: string[].
+# services = ["workbench", "terminal", "browser"]
+
+# Links the TUI to a `caudra serve` of the same state on this machine through
+# its socket.
+# Type: bool.
+# auto_local = true
 
 [browser]
 # The browser `caudra serve` runs for each project. Only the global caudra.toml

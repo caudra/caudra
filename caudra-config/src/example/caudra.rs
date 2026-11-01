@@ -4,12 +4,13 @@ use crate::decisions::{DecisionFeatures, DecisionThresholds, DecisionsConfig, Fe
 use crate::experimental::{Feature, FeatureFlags};
 use crate::files::{self, CONFIG_FILES};
 use crate::images::{IMAGES_TABLE, ImagesConfig};
+use crate::link::LINK_TABLE;
 use crate::models::ModelsConfig;
 use crate::shell_env::ShellEnvConfig;
 use crate::steering::{SteeringConfig, SteeringRule, SteeringRulesConfig};
 use crate::websearch::{WEBSEARCH_KEY, WebsearchBackendName, WebsearchConfig};
 use crate::{
-    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS,
+    AgentConfig, AutomationsConfig, AutopilotConfig, ConfigValue, DEFAULT_BUILTINS, LinkConfig,
     MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS, ProviderConfig, RetentionConfig,
     ServeConfig, SnapshotsConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
     ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
@@ -25,7 +26,7 @@ const USAGE: &str = "To change a setting, copy its line into your caudra.toml un
      <string>, marks a setting that has no default.";
 const PROJECT_SCOPE: &str = "A project .caudra/caudra.toml takes the same settings, except \
      [experimental], [automations], [agent.shell_env], [images], [web], [websearch], [browser], \
-     and the ones marked global-only.";
+     [link], and the ones marked global-only.";
 const SHELL_ENV_ABOUT: &str = "Variables local shell commands receive beyond the fixed \
      allowlist. Only the global caudra.toml may hold this table.";
 const EXPERIMENTAL_ABOUT: &str = "Experimental features stay off until you turn them on, and each \
@@ -68,6 +69,10 @@ const SERVE_ABOUT: &str = "More names and page origins `caudra serve` answers, b
      localhost and the addresses it listens on. The web server needs `serve = true` under \
      [experimental]. Only the global caudra.toml may hold this table, \
      and a change applies when the server starts.";
+const LINK_ABOUT: &str = "What a hub this process links to may do here: `caudra node` on \
+     a machine of its own, or the TUI. A session a hub starts, the files it reads, and the \
+     terminals it opens stay inside `roots`. Only the global caudra.toml may hold this table, and \
+     a change applies when the process starts.";
 const BROWSER_ABOUT: &str = "The browser `caudra serve` runs for each project. Only the global \
      caudra.toml may hold this table, because it names a program Caudra runs, and a change \
      applies when the server starts.";
@@ -175,6 +180,7 @@ fn tables() -> Vec<Table> {
             .about(AUTOPILOT_ABOUT),
         Table::of(Header::Fixed("web".into()), WebConfig::FIELDS).about(WEB_ABOUT),
         Table::of(Header::Fixed("serve".into()), ServeConfig::FIELDS).about(SERVE_ABOUT),
+        Table::of(Header::Fixed(LINK_TABLE.into()), LinkConfig::FIELDS).about(LINK_ABOUT),
         Table::of(Header::Fixed(BROWSER_TABLE.into()), BrowserConfig::FIELDS).about(BROWSER_ABOUT),
         Table::of(Header::Fixed(WEBSEARCH_KEY.into()), WebsearchConfig::FIELDS)
             .about(WEBSEARCH_ABOUT),

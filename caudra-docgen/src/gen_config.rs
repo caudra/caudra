@@ -24,10 +24,10 @@ use caudra_config::workcell::WORKCELL_FORMAT;
 use caudra_config::{
     AgentConfig, AutomationsConfig, AutopilotConfig, ConfigField, ConfigValue,
     DEFAULT_MAX_LOG_FILES, DEFAULT_MAX_OUTPUT_LINES, DEFAULT_MOUSE_SCROLL_LINES, DecisionsConfig,
-    Feature, FeatureFlags, MIN_TOOL_OUTPUT_LINES, MessagingConfig, NATIVE_PLUGIN_OPTIONS,
-    PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig, SnapshotsConfig,
-    SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig, ToolOutputLines, UiConfig,
-    WebConfig, WorktreesConfig,
+    Feature, FeatureFlags, LinkConfig, MIN_TOOL_OUTPUT_LINES, MessagingConfig,
+    NATIVE_PLUGIN_OPTIONS, PERMISSIONS_FORMAT, ProviderConfig, RetentionConfig, ServeConfig,
+    SnapshotsConfig, SteeringConfig, StorageConfig, TOP_LEVEL_FIELDS, TelemetryConfig,
+    ToolOutputLines, UiConfig, WebConfig, WorktreesConfig,
 };
 use caudra_lua::MANIFEST_FORMAT;
 use jiff::civil::{Date, date};
@@ -608,6 +608,24 @@ fn write_serve_section(out: &mut String) {
          [serve]\n\
          allowed_hosts = [\"box.tailnet.ts.net\"]\n\
          allowed_origins = [\"https://box.tailnet.ts.net\"]\n\
+         ```\n\n",
+    );
+}
+
+fn write_link_section(out: &mut String) {
+    write_section(out, "[link]", LinkConfig::FIELDS);
+    out.push_str(
+        "This table sets what a hub may do on this machine once it is \
+         [linked](/docs/serve/#linked-processes-experimental). Linking is experimental and needs \
+         `serve = true` under [`[experimental]`](#experimental-features). Only the global \
+         `caudra.toml` may hold this table. Caudra rejects a project `.caudra/caudra.toml` that \
+         contains it, even an empty one, so a repository cannot widen what a hub reaches. \
+         `caudra node` reads it when it starts.\n\n\
+         ```toml\n\
+         [link]\n\
+         roots = [\"/home/me/projects\"]\n\
+         max_permission_mode = \"ask\"\n\
+         services = [\"workbench\", \"terminal\"]\n\
          ```\n\n",
     );
 }
@@ -1440,6 +1458,7 @@ For every setting in one file, with its type, default, and description, see [Ref
     write_autopilot_section(&mut out);
     write_web_section(&mut out);
     write_serve_section(&mut out);
+    write_link_section(&mut out);
 
     writeln!(out, "## Plugins\n").unwrap();
     writeln!(
