@@ -240,6 +240,10 @@ struct SignIn {
 pub(crate) enum Principal {
     Cli,
     Device(DeviceId),
+    /// The process at the other end of an authenticated link, by its key's
+    /// fingerprint. No bearer token names one, so it reaches only what
+    /// comes over its link, never `/api`.
+    Node(String),
 }
 
 /// Who may call `/api`: the command line with the secret, or a browser with
@@ -342,6 +346,11 @@ impl Auth {
         now: Instant,
     ) -> Result<Ticket, ServeError> {
         self.sign_in().tickets.mint(now, holder).map(Ticket)
+    }
+
+    /// Whom a fresh `ticket` was minted for, leaving it unspent.
+    pub(crate) fn ticket_holder(&self, ticket: &str, now: Instant) -> Option<Principal> {
+        self.sign_in().tickets.admit(ticket, now).cloned()
     }
 
     /// What closes the socket a fresh `ticket` opens, while its holder is

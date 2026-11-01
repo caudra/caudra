@@ -23,8 +23,8 @@ use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, require_cli, require_credential,
-    require_known_host, require_same_origin,
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, Principal, require_cli,
+    require_credential, require_known_host, require_same_origin,
 };
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::follow::{self, FOLLOW_PATH};
@@ -50,9 +50,6 @@ const LOGIN_BODY_LIMIT: usize = 1024;
 const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
 pub(crate) const UNKNOWN_NODE: &str = "No node by this id is linked to this server\n";
 const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
-
-/// Why the hub hands a request to no node.
-type Refusal = (StatusCode, &'static str);
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ServerInfo {
@@ -158,33 +155,34 @@ async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Respon
     let caller = auth::caller(&state, &request);
     match addressed(&state.nodes, caller, request) {
         Ok((node, request)) => node.http(request).await,
-        Err(refusal) => refusal.into_response(),
+        Err(refusal) => refusal,
     }
 }
 
 /// The node `request`'s path names, and the request as that node takes it:
 /// its path made relative to the node's prefix, and `caller` attached in
 /// place of everything else the hub's stack put on it but the connection's
-/// lifetime and the upgrade.
+/// lifetime and the upgrade. A caller without a credential hears only that,
+/// whether the node is linked or not, so no one learns which ids are.
 fn addressed(
     nodes: &Nodes,
     caller: Caller,
     request: Request,
-) -> Result<(Arc<dyn Node>, Request), Refusal> {
+) -> Result<(Arc<dyn Node>, Request), Response> {
     let (node, path) = request
         .uri()
         .path()
         .strip_prefix(NODES_PREFIX)
         .and_then(|within| within.split_once('/'))
         .and_then(|(node, path)| Some((nodes.get(node)?, path)))
-        .ok_or((StatusCode::NOT_FOUND, UNKNOWN_NODE))?;
+        .ok_or_else(|| unknown_node(caller.principal.as_ref()))?;
     let relative = match request.uri().query() {
         Some(query) => format!("/{path}?{query}"),
         None => format!("/{path}"),
     };
     let uri = relative
         .parse::<Uri>()
-        .map_err(|_| (StatusCode::BAD_REQUEST, INVALID_NODE_PATH))?;
+        .map_err(|_| (StatusCode::BAD_REQUEST, INVALID_NODE_PATH).into_response())?;
     let (mut parts, body) = request.into_parts();
     let mut extensions = Extensions::new();
     extensions.insert(caller);
@@ -197,6 +195,15 @@ fn addressed(
     parts.uri = uri;
     parts.extensions = extensions;
     Ok((node, Request::from_parts(parts, body)))
+}
+
+/// What a request for a node the hub has none by that id hears: only that
+/// it lacks a credential, unless it carries one.
+pub(crate) fn unknown_node(principal: Option<&Principal>) -> Response {
+    match principal {
+        Some(_) => (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response(),
+        None => auth::unauthorized(),
+    }
 }
 
 /// Caching and the CSP default to the strictest values; only the web UI's
@@ -303,6 +310,7 @@ mod tests {
     const ANOTHER_ORIGIN: &str = "http://elsewhere.example";
     const OPAQUE_ORIGIN: &str = "null";
     const UNLINKED_NODE_PROJECTS: &str = "/api/n/elsewhere/projects";
+    const SELF_PROJECTS: &str = "/api/n/self/projects";
     const UNPREFIXED_PROJECTS: &str = "/api/projects";
     const NODE_TARGET: &str = "/terminals/1/ticket?cursor=3";
 
@@ -448,6 +456,18 @@ mod tests {
         });
 
         assert_eq!((reply.status, reply.body.as_str()), (status, said));
+    }
+
+    /// Whether a node by that id is linked or not, a request without a
+    /// credential hears only that it has none.
+    #[test_case(UNLINKED_NODE_PROJECTS ; "unknown_node")]
+    #[test_case(SELF_PROJECTS ; "own_node")]
+    fn node_service_without_a_credential_is_unauthorized_whatever_the_node(path: &str) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| request);
+
+        assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }
 
     #[test]

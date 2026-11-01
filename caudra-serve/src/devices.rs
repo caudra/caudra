@@ -381,11 +381,12 @@ impl Devices {
     }
 
     /// What closes the sockets `holder` opens: the server's stop for the
-    /// command line, and for a device, its sign-out. `None` for a device that
-    /// was signed out or has expired.
+    /// command line and for a link's peer, whose sockets also end with the
+    /// link, and for a device, its sign-out. `None` for a device that was
+    /// signed out or has expired.
     pub(crate) fn closer(&self, holder: &Principal, now: Timestamp) -> Option<CancellationToken> {
         match holder {
-            Principal::Cli => Some(self.stop.clone()),
+            Principal::Cli | Principal::Node(_) => Some(self.stop.clone()),
             Principal::Device(id) => self
                 .held()
                 .devices
@@ -393,6 +394,15 @@ impl Devices {
                 .find(|device| device.record.id == *id && now < device.record.expires_at)
                 .map(|device| device.signed_out.clone()),
         }
+    }
+
+    /// The label device `id` signed in under, while it is signed in.
+    pub(crate) fn label(&self, id: &DeviceId) -> Option<String> {
+        self.held()
+            .devices
+            .values()
+            .find(|device| device.record.id == *id)
+            .map(|device| device.record.label.clone())
     }
 
     /// Signs out each device as it expires, so a socket it opened closes
@@ -675,7 +685,7 @@ pub(crate) async fn list(
 ) -> Json<Vec<DeviceView>> {
     let current = match &principal {
         Principal::Device(id) => Some(id),
-        Principal::Cli => None,
+        Principal::Cli | Principal::Node(_) => None,
     };
     Json(state.auth.devices().list(current, Timestamp::now()))
 }

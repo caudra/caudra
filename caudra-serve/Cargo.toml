@@ -14,6 +14,7 @@ caudra-agent = { workspace = true }
 caudra-browser = { workspace = true }
 caudra-diff = { workspace = true }
 caudra-files = { workspace = true }
+caudra-link = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
 axum = { workspace = true }
@@ -37,14 +38,14 @@ subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "signal"] }
 tokio-tungstenite = { workspace = true }
-tokio-util = { workspace = true }
+tokio-util = { workspace = true, features = ["compat"] }
 tracing = { workspace = true }
 url = { workspace = true }
 workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
-rustix = { workspace = true, features = ["fs", "std"] }
+rustix = { workspace = true, features = ["fs", "net", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

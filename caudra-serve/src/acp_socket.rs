@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, Ticket};
 use crate::node::Node;
-use crate::routes::{AppState, UNKNOWN_NODE};
+use crate::routes::{AppState, unknown_node};
 use crate::sessions::HostSessions;
 
 pub(crate) const ACP_PATH: &str = "/api/acp";
@@ -279,7 +279,9 @@ pub(crate) async fn upgrade(
         return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
     };
     let Some(node) = state.nodes.get(&node) else {
-        return (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response();
+        let holder = offered_ticket(request.headers())
+            .and_then(|ticket| state.auth.ticket_holder(ticket, Instant::now()));
+        return unknown_node(holder.as_ref());
     };
     let accepted = match accept(&mut request, &ACP_HANDSHAKE, |ticket| {
         state.auth.redeem_ticket(ticket, Instant::now())
@@ -319,9 +321,7 @@ pub(crate) fn accept(
             (StatusCode::BAD_REQUEST, handshake.no_protocol).into_response(),
         ));
     }
-    let ticket = offered_protocols(headers)
-        .find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX));
-    let Some(closed) = ticket.and_then(redeem) else {
+    let Some(closed) = offered_ticket(headers).and_then(redeem) else {
         tracing::debug!("refused a socket without a fresh ticket");
         return Err(Box::new(
             (
@@ -392,6 +392,10 @@ fn offered_protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(PROTOCOL_SEPARATOR))
         .map(str::trim)
+}
+
+fn offered_ticket(headers: &HeaderMap) -> Option<&str> {
+    offered_protocols(headers).find_map(|protocol| protocol.strip_prefix(TICKET_PROTOCOL_PREFIX))
 }
 
 async fn serve(
@@ -708,7 +712,7 @@ mod tests {
     use super::*;
     use crate::auth::{FOREIGN_ORIGIN, LOCALHOST};
     use crate::instance::HTTP_SCHEME;
-    use crate::routes::INFO_PATH;
+    use crate::routes::{INFO_PATH, UNKNOWN_NODE};
     use crate::test_server::{
         Echo, TestServer, echo, own_acp_path, pongs_buffered_for_a_ping_flood, reads_watched,
     };
@@ -1110,6 +1114,25 @@ mod tests {
         assert_eq!(response.body().as_deref(), Some(said.as_bytes()));
         let (mut client, _) = rig.open(&protocols).unwrap();
         rig.round_trip(&mut client);
+    }
+
+    /// Without a fresh ticket, a socket for a node this server lacks hears
+    /// only that, as one for a node it has does.
+    #[test]
+    fn upgrade_for_an_unknown_node_without_a_ticket_is_unauthorized() {
+        let (rig, _) = echo_rig(SERVE_LIMITS);
+        let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{WRONG_TICKET}");
+        let origin = format!("{HTTP_SCHEME}{}", rig.server.server.url().addr());
+        let path = format!("{ACP_PATH}?{NODE_FIELD}={UNLINKED_NODE}");
+
+        let Err(error) = rig.open_from(&path, Some(&origin), &protocols) else {
+            panic!("upgraded for a node this server lacks");
+        };
+        let SocketError::Http(response) = *error else {
+            panic!("refused without an answer: {error}");
+        };
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test_case(None ; "no_origin")]

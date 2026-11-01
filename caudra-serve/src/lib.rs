@@ -13,6 +13,7 @@ mod grouped;
 mod holder;
 mod instance;
 mod lifetime;
+mod link;
 mod media;
 mod node;
 #[cfg(not(feature = "web-ui"))]
