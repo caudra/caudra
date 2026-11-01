@@ -16,12 +16,35 @@ export const IMAGE_TOO_LARGE = "Images must be 5 MiB or smaller."
 export const ATTACHMENTS_TOO_LARGE = "Keep attachments under 5 MiB in total, with at most 8 files."
 export const TEXT_TOO_LARGE = "Keep each message under 512 KiB of text."
 export const PROMPT_TOO_LARGE = "This message is too large to send. Remove an attachment or shorten the text."
+export const MAX_CONTEXT_BYTES = 16 * 1024
+export const MAX_CONTEXT_TOTAL_BYTES = 64 * 1024
+export const CONTEXT_TOO_LARGE = "Each quote must be 16 KiB or smaller. Select less text."
+export const CONTEXTS_TOO_LARGE = "Keep quotes under 64 KiB in total. Remove one first."
+const CONTEXT_SCHEME = "context:"
+const ATTACHMENT_LABELS: Record<Attachment["kind"], string> = {
+  image: "Image",
+  resource: "File",
+  text: "Text",
+  context: "Quote"
+}
 
+export interface ContextSource {
+  kind: "selection" | "file" | "browser"
+  uri?: string
+  line?: number
+}
+export interface Context {
+  label: string
+  text: string
+  source?: ContextSource
+}
 export type Attachment = { id: string; name: string; size: number } & (
   | { kind: "image"; mimeType: string; data: string }
   | { kind: "text"; text: string }
+  | { kind: "context"; text: string; source?: ContextSource }
   | { kind: "resource"; block: Exclude<ContentBlock, { type: "text" | "image" }> }
 )
+export type ContextAttachment = Extract<Attachment, { kind: "context" }>
 export interface Draft {
   text: string
   attachments: Attachment[]
@@ -49,14 +72,19 @@ export function draftRefusal(draft: Draft): string | null {
       (size, item) =>
         size +
         (item.kind === "text" ||
+        item.kind === "context" ||
         (item.kind === "resource" && item.block.type === "resource" && "text" in item.block.resource)
           ? item.size
           : 0),
       0
     )
   if (textBytes > MAX_TEXT_BYTES) return TEXT_TOO_LARGE
+  const contexts = draft.attachments.filter((item) => item.kind === "context")
+  if (contexts.some((item) => item.size > MAX_CONTEXT_BYTES)) return CONTEXT_TOO_LARGE
+  if (contexts.reduce((size, item) => size + item.size, 0) > MAX_CONTEXT_TOTAL_BYTES)
+    return CONTEXTS_TOO_LARGE
   if (
-    draft.attachments.length > MAX_ATTACHMENTS ||
+    draft.attachments.length - contexts.length > MAX_ATTACHMENTS ||
     draft.attachments.reduce((size, item) => size + item.size, 0) > MAX_ATTACHMENT_BYTES
   )
     return ATTACHMENTS_TOO_LARGE
@@ -79,7 +107,10 @@ export function promptBlocks(draft: Draft): ContentBlock[] {
           : {
               type: "resource",
               resource: {
-                uri: `attachment:${attachment.id}/${encodeURIComponent(attachment.name)}`,
+                uri:
+                  attachment.kind === "context"
+                    ? contextUri(attachment)
+                    : `attachment:${attachment.id}/${encodeURIComponent(attachment.name)}`,
                 mimeType: "text/plain",
                 text: attachment.text
               }
@@ -88,14 +119,17 @@ export function promptBlocks(draft: Draft): ContentBlock[] {
   ]
 }
 
+export function contextUri({ name, source }: ContextAttachment): string {
+  if (!source?.uri) return `${CONTEXT_SCHEME}${encodeURIComponent(name)}`
+  return source.line ? `${source.uri}#L${source.line}` : source.uri
+}
+
+export function contextAttachment({ label, text, source }: Context): ContextAttachment {
+  return { id: crypto.randomUUID(), kind: "context", name: label, size: byteLength(text), text, source }
+}
+
 export function promptLabel(draft: Draft): string {
-  return [
-    draft.text,
-    ...draft.attachments.map(
-      (item) =>
-        `[${item.kind === "image" ? "Image" : item.kind === "resource" ? "File" : "Text"}: ${item.name}]`
-    )
-  ]
+  return [draft.text, ...draft.attachments.map((item) => `[${ATTACHMENT_LABELS[item.kind]}: ${item.name}]`)]
     .filter(Boolean)
     .join("\n")
 }

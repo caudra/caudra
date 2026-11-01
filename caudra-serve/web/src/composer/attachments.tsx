@@ -1,10 +1,11 @@
-import { FileTextIcon, LinkIcon, XIcon } from "lucide-react"
+import { FileTextIcon, LinkIcon, TextQuoteIcon, XIcon } from "lucide-react"
 import { useEffect, useRef } from "react"
 
 import type { Attachment } from "@/composer/draft"
 import { Button } from "@/components/ui/button"
 
 const THUMBNAIL_SIZE = 40
+const QUOTE_PREVIEW_CHARS = 120
 
 function Thumbnail({ attachment }: { attachment: Extract<Attachment, { kind: "image" }> }) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -57,10 +58,13 @@ export function Attachments({
         <li
           key={attachment.id}
           className="flex max-w-full items-center gap-2 rounded-lg border pl-1"
-          data-testid="attachment-chip"
+          data-testid={attachment.kind === "context" ? "context-chip" : "attachment-chip"}
+          title={attachment.kind === "context" ? attachment.text.slice(0, QUOTE_PREVIEW_CHARS * 4) : undefined}
         >
           {attachment.kind === "image" ? (
             <Thumbnail attachment={attachment} />
+          ) : attachment.kind === "context" ? (
+            <TextQuoteIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
           ) : attachment.kind === "resource" && attachment.block.type === "resource_link" ? (
             <LinkIcon className="m-2 size-5 shrink-0 text-muted-foreground" />
           ) : (
@@ -68,11 +72,17 @@ export function Attachments({
           )}
           <span className="min-w-0">
             <span className="block max-w-36 truncate text-xs">{attachment.name}</span>
-            <span className="text-xs text-muted-foreground">
-              {attachment.kind === "resource" && attachment.block.type === "resource_link"
-                ? "File mention"
-                : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
-            </span>
+            {attachment.kind === "context" ? (
+              <span className="block max-w-48 truncate text-xs text-muted-foreground">
+                {attachment.text.slice(0, QUOTE_PREVIEW_CHARS)}
+              </span>
+            ) : (
+              <span className="text-xs text-muted-foreground">
+                {attachment.kind === "resource" && attachment.block.type === "resource_link"
+                  ? "File mention"
+                  : `${Math.max(1, Math.round(attachment.size / 1024))} KiB`}
+              </span>
+            )}
           </span>
           <Button
             type="button"

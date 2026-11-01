@@ -6,6 +6,8 @@ import { bracketMatching, defaultHighlightStyle, indentOnInput, syntaxHighlighti
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark"
 import { getNonce } from "get-nonce"
 
+import { watchEditorSelection } from "@/chat/cite-source"
+
 type Props = { path: string; value: string; line: number; onChange: (value: string) => void; save: () => void }
 
 async function language(path: string) {
@@ -62,11 +64,16 @@ export default function CodeEditor(props: Props) {
       ],
     }) })
     view.current = editor
+    const unwatch = watchEditorSelection(host.current, () => {
+      const { from, to, empty } = editor.state.selection.main
+      const { doc } = editor.state
+      return empty ? null : { text: editor.state.sliceDoc(from, to), from: doc.lineAt(from).number, to: doc.lineAt(Math.max(from, to - 1)).number }
+    })
     const theme = new MutationObserver(() => editor.dispatch({ effects: highlight.reconfigure(highlighting()) }))
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
     let disposed = false
     void language(props.path).then(extension => { if (!disposed) editor.dispatch({ effects: syntax.reconfigure(extension) }) })
-    return () => { disposed = true; theme.disconnect(); view.current = null; editor.destroy() }
+    return () => { disposed = true; unwatch(); theme.disconnect(); view.current = null; editor.destroy() }
   }, [props.path])
   useEffect(() => {
     const editor = view.current
@@ -78,5 +85,5 @@ export default function CodeEditor(props: Props) {
     const position = editor.state.doc.line(Math.min(props.line, editor.state.doc.lines)).from
     editor.dispatch({ selection: { anchor: position }, effects: EditorView.scrollIntoView(position, { y: "center" }) })
   }, [props.line, props.path])
-  return <div className="wb-editor min-h-0 flex-1" ref={host} />
+  return <div className="wb-editor min-h-0 flex-1" ref={host} data-cite={props.path} />
 }

@@ -1,5 +1,6 @@
 import { memo, useContext, useEffect, useRef, useState } from "react"
 
+import { CITE_PROMPT, CITE_REPLY, CITE_THINKING } from "@/chat/cite-source"
 import type { TimelineRow } from "@/chat/timeline"
 import type { MessageItem, ToolItem } from "@/chat/types"
 import { Markdown } from "@/chat/markdown"
@@ -34,6 +35,7 @@ function Thinking({ item }: { item: MessageItem }) {
     <section
       className="rounded-md border-l-2 pl-3 text-xs text-muted-foreground"
       data-testid="thought"
+      data-cite={CITE_THINKING}
     >
       <div className="flex items-center gap-2">
         <Button
@@ -210,6 +212,7 @@ export const TimelineItem = memo(function TimelineItem({ row }: { row: TimelineR
               : "text-sm leading-6"
           }
           data-testid={item.role === "user" ? "user-message" : "agent-message"}
+          data-cite={item.role === "user" ? CITE_PROMPT : CITE_REPLY}
         >
           <Markdown text={item.text} />
           {item.media?.map(media => <MediaRow key={mediaKey(media)} item={media} />)}

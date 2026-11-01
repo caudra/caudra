@@ -1,6 +1,7 @@
 import { LegendList, type LegendListRef } from "@legendapp/list/react"
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 
+import { CITE_CONVERSATION } from "@/chat/cite-source"
 import { FollowOutput } from "@/chat/follow"
 import { timelineProjection, rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
@@ -197,6 +198,7 @@ export function MessageList({
         ref={root}
         className="relative flex min-h-0 flex-1 flex-col"
         data-testid="timeline"
+        data-cite={CITE_CONVERSATION}
         onKeyDownCapture={(event) => {
           if (
             ["PageUp", "Home", "ArrowUp"].includes(event.key) &&

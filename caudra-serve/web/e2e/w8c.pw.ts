@@ -1,0 +1,148 @@
+import { test, expect, type Locator, type Page } from "@playwright/test"
+import { execFile } from "node:child_process"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
+import { join } from "node:path"
+import { promisify } from "node:util"
+
+import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
+import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, CITED_OUT_OF_VIEW } from "../src/chat/cite-source"
+
+const FILE_TEXT = "composer-cite-file-context-5521"
+const FILE_CHIP = "fixture.txt:1"
+const exec = promisify(execFile)
+
+async function select(target: Locator, phrase: string) {
+  await target.evaluate((element, phrase) => {
+    (document.activeElement as HTMLElement | null)?.blur()
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const index = node.textContent!.indexOf(phrase)
+      if (index < 0) continue
+      const range = document.createRange()
+      range.setStart(node, index)
+      range.setEnd(node, index + phrase.length)
+      document.getSelection()!.removeAllRanges()
+      document.getSelection()!.addRange(range)
+      return
+    }
+    throw new Error(`No text node holds ${phrase}`)
+  }, phrase)
+}
+
+async function shot(page: Page, name: string) {
+  await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${name}.png`), animations: "disabled" })
+}
+
+test("composer highlights tokens, quotes a selection and sends the quote with the next prompt", async ({ page }, info) => {
+  test.setTimeout(120_000)
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const project = join(runtime.project, `w8c-${info.project.name}`)
+  const phone = info.project.name !== "desktop"
+  await mkdir(project, { recursive: true })
+  await writeFile(join(project, "fixture.txt"), `${FILE_TEXT}\n`)
+  await exec("git", ["init", "-b", "w8c-test"], { cwd: project, env: runtime.env })
+  const prompts: { prompt: { type: string; text?: string; resource?: { uri: string; text?: string } }[] }[] = []
+  const errors: string[] = []
+  page.on("pageerror", (error) => errors.push(error.message))
+  page.on("console", (message) => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
+  page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
+    const frame = JSON.parse(payload.toString())
+    if (frame.method === "session/prompt") prompts.push(frame.params)
+  }))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow")).toBeVisible()
+  if (!await page.getByTestId("cwd").isVisible()) await page.getByText("Advanced directory", { exact: true }).click()
+  await page.getByTestId("cwd").fill(project)
+  await page.getByTestId("new-session").click()
+  const input = page.getByTestId("prompt")
+  await expect(input).toBeVisible()
+  const session = new URL(page.url()).pathname
+
+  const marks = page.locator(".composer-backdrop mark")
+  await page.reload()
+  await input.fill("/compact @fixture.txt")
+  await expect(page.getByRole("option", { name: /fixture\.txt/ })).toBeVisible()
+  await input.press("Escape")
+  await expect(marks.and(page.locator('[data-kind="command"]'))).toHaveText("/compact")
+  await expect(marks.and(page.locator('[data-kind="mention"]'))).toHaveText("@fixture.txt")
+  await input.fill("/unknown @missing.txt")
+  await expect(marks).toHaveCount(0)
+  await input.fill("/compact @fixture.txt")
+  await input.press("Escape")
+  await expect(marks).toHaveCount(2)
+  await shot(page, `${info.project.name}-w8c-highlight`)
+  await input.fill(CITE_PROMPT)
+  await expect(page.getByTestId("send")).toBeEnabled()
+  await input.press("Enter")
+  const reply = page.getByTestId("agent-message").filter({ hasText: CITE_REPLY })
+  await expect(reply).toBeVisible()
+  await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
+
+  const offer = page.getByRole("button", { name: CITE_LABEL, exact: true })
+  const chips = page.getByTestId("context-chip")
+  if (phone) await select(reply, CITE_QUOTE)
+  else await reply.getByText(CITE_REPLY).click({ clickCount: 3 })
+  await expect(offer).toBeVisible()
+  await shot(page, `${info.project.name}-w8c-cite`)
+  await offer.click()
+  await expect(offer).not.toBeVisible()
+  await expect(chips).toHaveCount(1)
+  await expect(chips).toContainText(CITE_REPLY_LABEL)
+  await expect(chips).toContainText(CITE_QUOTE)
+  if (!phone) {
+    await select(page.getByTestId("user-message").filter({ hasText: CITE_PROMPT }), CITE_PROMPT)
+    await page.keyboard.press("Control+Shift+L")
+    await expect(chips.filter({ hasText: CITE_PROMPT_LABEL })).toBeVisible()
+    await page.getByRole("button", { name: `Remove ${CITE_PROMPT_LABEL}`, exact: true }).click()
+  }
+
+  await page.goto(`${session}?panel=files`)
+  await page.getByRole("tree", { name: "Worktree files" }).getByRole("treeitem", { name: /^fixture\.txt/ }).click()
+  const editor = page.getByRole("textbox", { name: "Editor for fixture.txt", exact: true })
+  await expect(editor).toContainText(FILE_TEXT)
+  await editor.press("Control+a")
+  await expect(offer).toBeVisible()
+  await shot(page, `${info.project.name}-w8c-cite-editor`)
+  await offer.click()
+  if (phone) await expect(page.getByText(CITED_OUT_OF_VIEW, { exact: true })).toBeVisible()
+  await page.evaluate(() => localStorage.setItem("caudra-theme", "dark"))
+  await page.goto(`${session}?panel=chat`)
+  await expect(chips).toHaveCount(2)
+  await expect(chips.filter({ hasText: FILE_CHIP })).toContainText(FILE_TEXT)
+  await expect(reply).toBeVisible()
+  await shot(page, `${info.project.name}-w8c-chips-dark`)
+  await input.fill("/compact")
+  await input.press("Escape")
+  await expect(marks).toHaveCount(1)
+  await shot(page, `${info.project.name}-w8c-highlight-dark`)
+  await page.getByRole("button", { name: `Remove ${FILE_CHIP}`, exact: true }).click()
+  await expect(chips).toHaveCount(1)
+  await page.reload()
+  await expect(chips).toHaveCount(1)
+  await expect(chips).toContainText(CITE_REPLY_LABEL)
+
+  await input.fill(CITE_FOLLOWUP)
+  await expect(page.getByTestId("send")).toBeEnabled()
+  await input.press("Enter")
+  await expect(page.getByText(CITE_FOLLOWUP_REPLY, { exact: true })).toBeVisible()
+  await expect(chips).toHaveCount(0)
+  expect(prompts.find((entry) => entry.prompt.some((block) => block.text === CITE_FOLLOWUP))?.prompt).toContainEqual({
+    type: "resource",
+    resource: { uri: `context:${CITE_REPLY_LABEL}`, mimeType: "text/plain", text: expect.stringContaining(CITE_QUOTE) }
+  })
+  await expect
+    .poll(async () =>
+      (await readFile(join(process.env.E2E_ARTIFACTS!, "model.jsonl"), "utf8"))
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.stringify(JSON.parse(line).userMessages ?? []))
+        .some((messages) => messages.includes(CITE_FOLLOWUP) && messages.includes(CITE_QUOTE))
+    )
+    .toBe(true)
+  await page.reload()
+  await expect(input).toBeVisible()
+  await expect(chips).toHaveCount(0)
+  await page.evaluate(() => localStorage.removeItem("caudra-theme"))
+  expect(errors).toEqual([])
+})

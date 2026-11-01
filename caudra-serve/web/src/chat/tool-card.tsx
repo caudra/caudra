@@ -9,6 +9,7 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible"
 import { brief, clipLines, clipText } from "@/chat/budget"
+import { toolCiteLabel } from "@/chat/cite-source"
 import { lineDiff } from "@/chat/diff"
 import { Markdown } from "@/chat/markdown"
 import { More } from "@/chat/show-more"
@@ -105,6 +106,7 @@ export const ToolCard = memo(function ToolCard({ item }: { item: ToolItem }) {
       onOpenChange={setOpen}
       className="rounded-lg border bg-card text-sm"
       data-testid="tool-card"
+      data-cite={toolCiteLabel(call.toolName)}
       data-tool={call.toolName ?? ""}
       data-status={call.status}
     >

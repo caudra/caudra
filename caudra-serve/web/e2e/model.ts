@@ -50,6 +50,11 @@ export const MOBILE_WIDE_LINE = `export const wideLine = "${"phone-layout-".repe
 const MOBILE_REPLY = `${MOBILE_REPLY_START}\n\n\`\`\`typescript\n${MOBILE_WIDE_LINE}\n\`\`\`\n\n| Viewport | Width | Height | Touch | Keyboard | Bottom bar | Composer | Diff style | Terminal keys |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| Small phone | 375 | 812 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Phone | 390 | 844 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Tablet | 768 | 1024 | yes | soft | shown | sticky | split or unified | Esc Ctrl Tab arrows |\n\nA long unbroken token: ${"x".repeat(160)}`
 export const LONG_PROMPT = "Replay the long timeline fixture."
 export const LONG_REPLY = "Long timeline stream finished."
+export const CITE_PROMPT = "Write a reply for the composer citation check."
+export const CITE_QUOTE = "Cite this sentence from the scripted reply."
+export const CITE_REPLY = `${CITE_QUOTE} The rest stays out of the quote.`
+export const CITE_FOLLOWUP = "Answer using the quoted context."
+export const CITE_FOLLOWUP_REPLY = "The quoted context reached the model."
 export const MEDIA_PROMPT = "Exercise the browser media viewers."
 export const MEDIA_REPLY = "The media preview is ready."
 export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
@@ -128,6 +133,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: QUEUE_SECOND_PROMPT, turns: [{ text: QUEUE_SECOND_REPLY }] },
   { prompt: MENTION_PROMPT, turns: [{ text: MENTION_REPLY }] },
   { prompt: RETRY_PROMPT, turns: [{ text: RETRY_FIRST_REPLY }] },
+  { prompt: CITE_PROMPT, turns: [{ text: CITE_REPLY }] },
+  { prompt: CITE_FOLLOWUP, turns: [{ text: CITE_FOLLOWUP_REPLY }] },
   { prompt: TIMELINE_PROMPT, turns: [
     { thinking: "I will write a fixture, patch it, read it, search it, and check the result.", tool: { name: "file_write", arguments: { filePath: "timeline.ts", content: "export const answer = 41\n" } } },
     { tool: { name: "file_edit", arguments: { filePath: "timeline.ts", oldString: "answer = 41", newString: "answer = 42" } } },

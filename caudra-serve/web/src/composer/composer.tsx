@@ -1,6 +1,16 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import { ArrowUpIcon, FileTextIcon, PaperclipIcon, SquareIcon } from "lucide-react"
-import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react"
+import {
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type Ref
+} from "react"
 import { toast } from "sonner"
 
 import type { ChatSession } from "@/chat/types"
@@ -27,8 +37,10 @@ import {
   commandSuggestions,
   complete,
   sessionSuggestions,
+  tokenRanges,
   triggerAt,
-  type Suggestion
+  type Suggestion,
+  type TokenRange
 } from "@/composer/suggestions"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -44,6 +56,20 @@ const NO_COMMANDS: AvailableCommand[] = []
 const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 const SEARCH_DELAY_MS = 120
+
+function Highlights({ text, tokens, ref }: { text: string; tokens: TokenRange[]; ref: Ref<HTMLDivElement> }) {
+  return (
+    <div ref={ref} className="composer-backdrop" aria-hidden dir="auto">
+      {tokens.map((token, index) => [
+        text.slice(tokens[index - 1]?.end ?? 0, token.start),
+        <mark key={token.start} data-kind={token.kind}>
+          {text.slice(token.start, token.end)}
+        </mark>
+      ])}
+      {text.slice(tokens.at(-1)?.end ?? 0)}{" "}
+    </div>
+  )
+}
 
 export function Composer({ session, ready }: { session: ChatSession; ready: boolean }) {
   const store = useContext(StoreContext)!
@@ -62,6 +88,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const stop = useApp((state) => state.stop)
   const root = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
+  const backdrop = useRef<HTMLDivElement>(null)
   const upload = useRef<HTMLInputElement>(null)
   const uploadPdf = useRef<HTMLInputElement>(null)
   const listId = useId()
@@ -72,6 +99,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const [reading, setReading] = useState(0)
   const [paths, setPaths] = useState<string[]>([])
   const [filesError, setFilesError] = useState<string | null>(null)
+  const [knownFiles, setKnownFiles] = useState<ReadonlySet<string>>(() => new Set())
   const running = session.turn !== null
   const locked =
     session.readiness === "held"
@@ -85,6 +113,15 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     .filter((tree) => session.cwd === tree.root || session.cwd?.startsWith(`${tree.root}/`))
     .toSorted((a, b) => b.root.length - a.root.length)[0]
   const fileQuery = trigger?.kind === "mention" ? trigger.query : null
+  const known = useMemo(
+    () => ({
+      commands: new Set(commands.map((command) => command.name)),
+      sessions: new Set(listed.map((listedSession) => listedSession.id)),
+      files: knownFiles
+    }),
+    [commands, listed, knownFiles]
+  )
+  const tokens = useMemo(() => tokenRanges(draft.text, known), [draft.text, known])
 
   useLayoutEffect(() => {
     const textarea = input.current
@@ -92,6 +129,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     const resize = () => {
       textarea.style.height = "auto"
       textarea.style.height = `${textarea.scrollHeight}px`
+      if (backdrop.current) backdrop.current.scrollTop = textarea.scrollTop
     }
     resize()
     if (typeof ResizeObserver === "undefined") return
@@ -114,8 +152,10 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
     const timer = setTimeout(() => {
       void findFiles(worktree.id, fileQuery, abort.signal)
         .then((found) => {
-          if (!abort.signal.aborted)
-            setPaths(found.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length)))
+          if (abort.signal.aborted) return
+          const visible = found.filter((path) => path.startsWith(prefix)).map((path) => path.slice(prefix.length))
+          setPaths(visible)
+          setKnownFiles((previous) => new Set([...previous, ...visible]))
         })
         .catch(() => {
           if (!abort.signal.aborted)
@@ -139,7 +179,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   async function readFiles(files: File[]) {
     const current = store.getState().drafts[session.id] ?? EMPTY_DRAFT
     if (
-      current.attachments.length + files.length > MAX_ATTACHMENTS ||
+      current.attachments.filter((item) => item.kind !== "context").length + files.length > MAX_ATTACHMENTS ||
       [...current.attachments, ...files].reduce((size, item) => size + item.size, 0) > MAX_ATTACHMENT_BYTES
     ) {
       toast.error(ATTACHMENTS_TOO_LARGE)
@@ -352,41 +392,54 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
           submit()
         }}
       >
-        <Textarea
-          ref={input}
-          maxLength={MAX_TEXT_BYTES}
-          value={draft.text}
-          onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
-          onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
-          onKeyDown={onKeyDown}
-          onBlur={() => setDismissed(true)}
-          onFocus={() => setDismissed(false)}
-          disabled={locked !== null}
-          onPaste={(event) => {
-            const files = [...event.clipboardData.files]
-            if (files.length) {
-              event.preventDefault()
-              void readFiles(files)
-              return
+        <div className="composer-field">
+          <Highlights ref={backdrop} text={draft.text} tokens={tokens} />
+          <Textarea
+            ref={input}
+            dir="auto"
+            maxLength={MAX_TEXT_BYTES}
+            value={draft.text}
+            onChange={(event) => updateText(event.target.value, event.target.selectionStart)}
+            onSelect={(event) => setCursor(event.currentTarget.selectionStart)}
+            onKeyDown={onKeyDown}
+            onScroll={(event) => {
+              if (backdrop.current) backdrop.current.scrollTop = event.currentTarget.scrollTop
+            }}
+            onCompositionStart={(event) => {
+              event.currentTarget.dataset.composing = ""
+            }}
+            onCompositionEnd={(event) => {
+              delete event.currentTarget.dataset.composing
+            }}
+            onBlur={() => setDismissed(true)}
+            onFocus={() => setDismissed(false)}
+            disabled={locked !== null}
+            onPaste={(event) => {
+              const files = [...event.clipboardData.files]
+              if (files.length) {
+                event.preventDefault()
+                void readFiles(files)
+                return
+              }
+              const text = event.clipboardData.getData("text/plain")
+              if (largePaste(text)) {
+                event.preventDefault()
+                attach([textAttachment(text)])
+              }
+            }}
+            placeholder={
+              locked ?? (running ? "Add a follow-up. Queue for later or steer this turn." : PROMPT_PLACEHOLDER)
             }
-            const text = event.clipboardData.getData("text/plain")
-            if (largePaste(text)) {
-              event.preventDefault()
-              attach([textAttachment(text)])
-            }
-          }}
-          placeholder={
-            locked ?? (running ? "Add a follow-up. Queue for later or steer this turn." : PROMPT_PLACEHOLDER)
-          }
-          className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
-          data-testid="prompt"
-          aria-label="Message"
-          enterKeyHint="send"
-          aria-autocomplete="list"
-          aria-controls={trigger ? listId : undefined}
-          aria-expanded={trigger !== null}
-          aria-activedescendant={trigger && suggestions.length ? `${listId}-${activeIndex}` : undefined}
-        />
+            className="composer-input border-0 bg-transparent p-1 shadow-none focus-visible:ring-2"
+            data-testid="prompt"
+            aria-label="Message"
+            enterKeyHint="send"
+            aria-autocomplete="list"
+            aria-controls={trigger ? listId : undefined}
+            aria-expanded={trigger !== null}
+            aria-activedescendant={trigger && suggestions.length ? `${listId}-${activeIndex}` : undefined}
+          />
+        </div>
         <div className="mt-2 flex min-w-0 items-center gap-1">
           <input
             ref={upload}
@@ -480,7 +533,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             {storageError}
           </p>
         )}
-        {draft.attachments.length > 0 && (
+        {draft.attachments.some((item) => item.kind !== "context") && (
           <p className="pt-1 text-xs text-muted-foreground">Attachments stay in this tab until sent.</p>
         )}
       </form>

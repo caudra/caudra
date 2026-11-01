@@ -1,5 +1,6 @@
 import type { AvailableCommand } from "@agentclientprotocol/sdk"
 import type { StateCreator } from "zustand/vanilla"
+import { toast } from "sonner"
 import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
@@ -8,10 +9,12 @@ import {
   EMPTY_DRAFT,
   MAX_TEXT_BYTES,
   byteLength,
+  contextAttachment,
   draftRefusal,
   hasPrompt,
   promptBlocks,
   promptLabel,
+  type Context,
   type Draft,
   type Delivery
 } from "@/composer/draft"
@@ -25,11 +28,24 @@ export const HISTORY_LIMIT = 40
 export const DRAFT_SESSION_LIMIT = 30
 const PERSISTED_TEXT_LIMIT = 32 * 1024
 const STORAGE_LIMIT = 2 * 1024 * 1024
+const EMPTY_CONTEXT = "There is no text to quote."
+const contextSchema = z.object({
+  label: z.string(),
+  text: z.string(),
+  source: z
+    .object({
+      kind: z.enum(["selection", "file", "browser"]),
+      uri: z.string().optional(),
+      line: z.number().int().positive().optional()
+    })
+    .optional()
+})
 const savedSchema = z
   .record(
     z.string(),
     z.object({
       text: z.string().max(MAX_TEXT_BYTES),
+      contexts: z.array(contextSchema).optional(),
       history: z.array(z.string().max(PERSISTED_TEXT_LIMIT)).max(HISTORY_LIMIT)
     })
   )
@@ -48,6 +64,7 @@ export interface ComposerState {
   draftStorageError: string | null
   findFiles: FileProvider
   setDraft: (sessionId: string, draft: Draft) => void
+  addContext: (sessionId: string, context: Context) => boolean
   submitDraft: (sessionId: string, draft: Draft, delivery: Delivery) => boolean
   receiveQueue: (sessionId: string, items: QueueItem[]) => void
   mutateQueue: (sessionId: string, change: QueueChange) => Promise<void>
@@ -84,8 +101,12 @@ export function createComposerSlice(
       const entries: SavedDrafts = {}
       let size = 2
       for (const id of ids) {
+        const contexts = (drafts[id]?.attachments ?? []).flatMap((item) =>
+          item.kind === "context" ? [{ label: item.name, text: item.text, source: item.source }] : []
+        )
         const entry: SavedDrafts[string] = {
           text: drafts[id]?.text ?? "",
+          ...(contexts.length && { contexts }),
           history: []
         }
         if (entry.text.length > MAX_TEXT_BYTES) continue
@@ -115,7 +136,10 @@ export function createComposerSlice(
 
     return {
       drafts: Object.fromEntries(
-        Object.entries(saved).map(([id, entry]) => [id, { text: entry.text, attachments: [] }])
+        Object.entries(saved).map(([id, entry]) => [
+          id,
+          { text: entry.text, attachments: (entry.contexts ?? []).map(contextAttachment) }
+        ])
       ),
       promptHistory: Object.fromEntries(Object.entries(saved).map(([id, entry]) => [id, entry.history])),
       queuedPrompts: {},
@@ -128,6 +152,23 @@ export function createComposerSlice(
       setDraft: (sessionId, draft) => {
         set({ drafts: { ...get().drafts, [sessionId]: draft } })
         persist(sessionId)
+      },
+      addContext: (sessionId, context) => {
+        const draft = get().drafts[sessionId] ?? EMPTY_DRAFT
+        if (
+          draft.attachments.some(
+            (item) => item.kind === "context" && item.name === context.label && item.text === context.text
+          )
+        )
+          return true
+        const next = { ...draft, attachments: [...draft.attachments, contextAttachment(context)] }
+        const refusal = context.text.trim() ? draftRefusal(next) : EMPTY_CONTEXT
+        if (refusal) {
+          toast.error(refusal)
+          return false
+        }
+        get().setDraft(sessionId, next)
+        return true
       },
       submitDraft: (sessionId, draft, delivery) => {
         const state = get()
