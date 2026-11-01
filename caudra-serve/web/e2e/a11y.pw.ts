@@ -4,6 +4,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -41,7 +42,7 @@ const focused = (page: Page) => page.evaluate(() => {
 })
 
 test("keyboard reaches every region with a visible focus, focus returns, motion reduces, and the app installs", async ({ page }, info) => {
-  const phone = info.project.name !== "desktop" && info.project.name !== "tablet"
+  const phone = page.viewportSize()!.width < PHONE_LAYOUT_PX
   await page.addInitScript(() => {
     (window as unknown as CspWindow).violations = []
     document.addEventListener("securitypolicyviolation", (event) => (window as unknown as CspWindow).violations.push(`${event.violatedDirective} ${event.blockedURI}`))

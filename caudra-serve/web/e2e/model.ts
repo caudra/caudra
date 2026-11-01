@@ -47,7 +47,7 @@ export const TIMELINE_REPLY = "The structured timeline check is complete.\n\n```
 export const MOBILE_PROMPT = "Exercise the phone layout fixtures."
 export const MOBILE_REPLY_START = "The phone layout fixtures are ready."
 export const MOBILE_WIDE_LINE = `export const wideLine = "${"phone-layout-".repeat(24)}end"`
-const MOBILE_REPLY = `${MOBILE_REPLY_START}\n\n\`\`\`typescript\n${MOBILE_WIDE_LINE}\n\`\`\`\n\n| Viewport | Width | Height | Touch | Keyboard | Bottom bar | Composer | Diff style | Terminal keys |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| Small phone | 375 | 812 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Phone | 390 | 844 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Tablet | 768 | 1024 | yes | soft | hidden | sticky | split or unified | Esc Ctrl Tab arrows |\n\nA long unbroken token: ${"x".repeat(160)}`
+const MOBILE_REPLY = `${MOBILE_REPLY_START}\n\n\`\`\`typescript\n${MOBILE_WIDE_LINE}\n\`\`\`\n\n| Viewport | Width | Height | Touch | Keyboard | Bottom bar | Composer | Diff style | Terminal keys |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| Small phone | 375 | 812 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Phone | 390 | 844 | yes | soft | shown | sticky | unified | Esc Ctrl Tab arrows |\n| Tablet | 768 | 1024 | yes | soft | shown | sticky | split or unified | Esc Ctrl Tab arrows |\n\nA long unbroken token: ${"x".repeat(160)}`
 export const LONG_PROMPT = "Replay the long timeline fixture."
 export const LONG_REPLY = "Long timeline stream finished."
 export const MEDIA_PROMPT = "Exercise the browser media viewers."

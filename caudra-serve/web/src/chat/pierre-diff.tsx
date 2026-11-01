@@ -3,7 +3,7 @@ import { parsePatchFiles, type FileDiffMetadata, type FileContents } from "@pier
 
 import { Button } from "@/components/ui/button"
 import { BoundedText } from "@/chat/tool-card"
-import { useIsMobile } from "@/hooks/use-mobile"
+import { useSmallScreen } from "@/hooks/use-mobile"
 import { NoncedFileDiff } from "@/lib/pierre-csp"
 
 const MAX_DIFF_CHARS = 256 * 1024
@@ -64,9 +64,9 @@ export default function PierreDiff({
   after?: string
   patch?: string
 }) {
-  const phone = useIsMobile()
+  const smallScreen = useSmallScreen()
   const [wantSplit, setSplit] = useState(false)
-  const split = wantSplit && !phone
+  const split = wantSplit && !smallScreen
   const parsed = useMemo(() => {
     if (!patch || patch.length > MAX_DIFF_CHARS) return null
     try {
@@ -85,7 +85,7 @@ export default function PierreDiff({
     <section className="min-w-0 overflow-hidden rounded-md border" data-testid="pierre-diff">
       <div className="flex items-center justify-between gap-2 bg-muted/50 px-2 text-xs">
         <span className="truncate font-mono">{path}</span>
-        {!phone && (
+        {!smallScreen && (
           <Button variant="ghost" size="sm" onClick={() => setSplit(!split)} aria-pressed={split}>
             {split ? "Unified" : "Split"}
           </Button>

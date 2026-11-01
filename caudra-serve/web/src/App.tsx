@@ -5,14 +5,14 @@ import { PanelToggle, Workspace } from "@/components/workspace"
 import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/sonner"
-import { useIsMobile } from "@/hooks/use-mobile"
+import { usePhoneLayout } from "@/hooks/use-mobile"
 import { useVisualViewport } from "@/hooks/use-visual-viewport"
 
 const PHONE_TOAST_OFFSET = { bottom: "calc(4.5rem + env(safe-area-inset-bottom))" }
 
 export function App() {
   useVisualViewport()
-  const phone = useIsMobile()
+  const phone = usePhoneLayout()
   return (
     <TooltipProvider>
       <SidebarProvider className="app-shell min-h-0 flex-col">

@@ -129,7 +129,7 @@ The experimental web UI has a sidebar for projects and sessions, a central [chat
 
 The right panel has **Files**, **Changes**, **Browser**, **Terminal**, and **Preview** tabs. **Files** and **Changes** open the [workbench](#files-and-changes-experimental). **Terminal** holds the [terminal tabs](#terminals). **Preview** opens [images, PDFs, and HTML pages](#media-and-html-previews-experimental). **Browser** opens the project's [built-in browser](#built-in-browser-experimental). Closing the right panel offers an **Undo** button.
 
-Below 768 pixels wide, the page shows one panel at a time. The bottom bar switches between **Chat**, **Files**, **Changes**, **Browser**, and **Terminal**. The sidebar opens as a sheet. The composer follows the visible viewport when the keyboard opens, and the bottom bar leaves room for the phone's home indicator. While you type with the keyboard open, the session header hides to give the conversation more room. Swipe in from the left edge to go from a panel back to the chat, or from the chat to the sidebar. On a phone, a tablet, or any touch screen, buttons and rows have touch targets of at least 44 pixels.
+Below 1024 pixels wide, on phones and most tablets, the page shows one panel at a time. The bottom bar switches between **Chat**, **Files**, **Changes**, **Browser**, **Terminal**, and **Tasks**. The sidebar opens as a sheet. The composer follows the visible viewport when the keyboard opens, and the bottom bar leaves room for the phone's home indicator. While you type with the keyboard open, the session header hides to give the conversation more room. Swipe in from the left edge to go from a panel back to the chat, or from the chat to the sidebar. On a phone, a tablet, or any touch screen, buttons and rows have touch targets of at least 44 pixels.
 
 To install the web UI as an app, choose **Install** or **Add to Home Screen** in the browser menu. Browsers install apps only from HTTPS pages or from `localhost`, so a phone needs the server behind a TLS proxy, as [Another device](#another-device) describes. The installed app opens without the browser's address bar and works only while it reaches the server.
 
@@ -268,7 +268,7 @@ Text drafts and prompt history are saved per session in this browser's local sto
 
 ### Background work (experimental)
 
-Open **Tasks** in the right panel, or in the bottom bar on a phone, to see the session's subagents and background commands. A child task appears under the task that started it. Rows show status, elapsed time, reports, and the latest activity and model when the server supplies them. Workflow runs that the server reports are listed above the tasks. Select a run to see its phases, agent budget, token usage, and logs.
+Open **Tasks** in the right panel, or in the bottom bar below 1024 pixels wide, to see the session's subagents and background commands. A child task appears under the task that started it. Rows show status, elapsed time, reports, and the latest activity and model when the server supplies them. Workflow runs that the server reports are listed above the tasks. Select a run to see its phases, agent budget, token usage, and logs.
 
 Select a subagent to read its saved transcript and send guidance. **Send guidance**, or Enter in the field, queues your message for the next step. Shift+Enter adds a line. **Replace…** asks for confirmation, then ends the current turn and starts a new one with your message. Replacement and **Cancel subagent** do not undo work already done. A background command has **Stop task** instead. A finished task takes no guidance and cannot be cancelled. When the server refuses a request, its reason appears beside the controls.
 
@@ -321,7 +321,7 @@ In Search, **Show replace** opens a replacement field with the same filters. **P
 
 The **Changes** panel groups **Staged**, **Changes**, and **Untracked** files under the branch name. Stage or unstage one file or a whole group. Staging reads disk contents, not unsaved editor drafts. Discard asks first, restores tracked files to their staged contents, and deletes untracked files. It cannot be undone. The commit box commits staged files with `Mod+Enter` or its button. Git hooks and signing settings apply. A rejected commit keeps the message and shows the command output. **Push branch** uses the configured upstream. **Pull branch** permits only fast-forward updates. Both show their output.
 
-Select a changed file to open its diff. **Previous changed file** and **Next changed file** move through the groups. Desktop offers unified and split views. Phones use unified diffs and show one full-screen panel at a time. File rows and workbench action buttons have touch targets of at least 44 pixels.
+Select a changed file to open its diff. **Previous changed file** and **Next changed file** move through the groups. Screens at least 768 pixels wide offer unified and split views, and narrower screens use unified diffs. Below 1024 pixels wide, each panel fills the screen. File rows and workbench action buttons have touch targets of at least 44 pixels.
 
 ### Workbench API (experimental)
 
@@ -386,7 +386,7 @@ Each terminal streams over a WebSocket at `GET /api/terminals/<id>/connect?curso
 
 The server runs one Chromium per project, shared by you and the agent. The `browser` module of the `code` tool opens tabs, reads a page as an element list, clicks and types, runs JavaScript, and saves screenshots. Like the server, it needs `[experimental] serve = true`. A session in the server reaches the browser directly. A TUI session reaches it while a server runs for the same state directory, and otherwise the module says to start `caudra serve`.
 
-Open **Browser** in the right panel, or in the phone's bottom bar, to see the project's tabs. Enter a URL or choose **Local ports** to open a dev server on the machine running Caudra. Tabs show their title, loading state, and owner. Back, forward, reload, and stop work on the selected tab. Selecting a tab adds `?panel=browser&tab=<id>` to the session link. A reload reattaches to that tab while the server still has it.
+Open **Browser** in the right panel, or in the bottom bar below 1024 pixels wide, to see the project's tabs. Enter a URL or choose **Local ports** to open a dev server on the machine running Caudra. Tabs show their title, loading state, and owner. Back, forward, reload, and stop work on the selected tab. Selecting a tab adds `?panel=browser&tab=<id>` to the session link. A reload reattaches to that tab while the server still has it.
 
 Each tab is **Agent**, **You**, or **Free**. An agent-controlled tab stays read-only until you choose **Take over**. **Hand back to agent** makes a user-controlled tab available again. While you control it, the agent cannot read or act on it. Agent-created tabs and title changes appear live. Hiding the panel or the browser window disconnects the viewer and leaves the project's browser running. When you return, the viewer reattaches without replaying earlier clicks or keystrokes.
 
