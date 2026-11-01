@@ -239,17 +239,20 @@ pub(crate) struct SessionStatus {
     pub offline: bool,
 }
 
-/// Whether a node has a process linked now, and whether the server revoked
-/// it, as a stream tells it.
+/// Whether a node has a process linked now, whether the server revoked it,
+/// and the revision of the policy it shared, as a stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NodePresence {
     pub node: String,
     pub online: bool,
     pub revoked: bool,
+    /// `None` until a process of the node shares its policy.
+    pub policy: Option<u64>,
 }
 
 /// What the streams were told: every session open anywhere, and each node
-/// that linked, unlinked, or was revoked since the server started.
+/// that linked, unlinked, was revoked, or shared a policy since the server
+/// started.
 #[derive(Default)]
 struct Told {
     sessions: BTreeMap<CaudraId, SessionStatus>,
@@ -1438,6 +1441,7 @@ mod tests {
                         node: node.clone(),
                         online: true,
                         revoked: false,
+                        policy: None,
                     };
                     (node, presence)
                 })

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -92,6 +93,10 @@ const ID_FIELD: &str = "id";
 const URLS_FIELD: &str = "urls";
 const ONLINE_FIELD: &str = "online";
 const REVOKED_FIELD: &str = "revoked";
+const POLICY_FIELD: &str = "policy";
+const PAUSED_FIELD: &str = "paused";
+const SHARED_REVISION: u64 = 1;
+const PAUSED_REVISION: u64 = 2;
 const KIND_FIELD: &str = "kind";
 const REVOKED_AT_FIELD: &str = "revoked_at";
 const WORKTREES_FIELD: &str = "worktrees";
@@ -396,6 +401,7 @@ impl TestNode {
         };
         let (link, driver) = Link::start(session, options)?;
         let driven = self.runtime.spawn(driver);
+        let told = link.clone();
         let served = Served {
             node: Arc::clone(&self.node),
             sessions: Arc::clone(&self.sessions),
@@ -406,7 +412,7 @@ impl TestNode {
         };
         self.runtime
             .spawn(async move { serve_link(link, &hub, served).await });
-        Ok(OpenLink { driven })
+        Ok(OpenLink { driven, link: told })
     }
 
     /// The code the link `open` ended with, as this node heard it.
@@ -430,9 +436,26 @@ impl TestNode {
 /// A link a node opened, until it ends or is lost.
 struct OpenLink {
     driven: JoinHandle<caudra_link::Result<()>>,
+    link: Link,
 }
 
 impl OpenLink {
+    /// Tells the hub this node's policy at `revision`.
+    fn share_policy(&self, revision: u64, paused: bool) {
+        self.link
+            .control()
+            .send(ControlMessage::Policy {
+                revision: Counter(revision),
+                allow_new_sessions: true,
+                roots: Vec::new(),
+                max_permission_mode: String::new(),
+                services: BTreeSet::new(),
+                scopes: BTreeSet::new(),
+                paused,
+            })
+            .unwrap();
+    }
+
     /// Drops the transport as a crash or a network loss would, saying
     /// nothing to the hub.
     fn lose(&self) {
@@ -1027,7 +1050,9 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
     let id = node.id();
-    let presence = |online: bool, revoked: bool| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked });
+    let presence = |online: bool, revoked: bool| {
+        json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, POLICY_FIELD: null })
+    };
     let mut stream = StatusStream::open(&rig);
 
     let open = node.pair(&rig.invite()).unwrap();
@@ -1042,6 +1067,48 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     assert_eq!(unlinked, presence(false, false));
     assert_eq!(revoked, presence(false, true));
     assert_eq!(opened_later, presence(false, true));
+}
+
+#[test]
+fn the_status_stream_tells_each_policy_a_node_shares_after_it_links() {
+    let Linked { rig, open, id, .. } = &Linked::start(Arc::default());
+    let mut stream = StatusStream::open(rig);
+
+    let linked = stream.presence(rig, NODES_EVENT, id);
+    open.share_policy(SHARED_REVISION, false);
+    let shared = stream.presence(rig, NODE_EVENT, id);
+    open.share_policy(PAUSED_REVISION, true);
+    let paused = stream.presence(rig, NODE_EVENT, id);
+
+    assert_eq!(linked[POLICY_FIELD], Value::Null);
+    assert_eq!(shared[POLICY_FIELD], SHARED_REVISION);
+    assert_eq!(paused[POLICY_FIELD], PAUSED_REVISION);
+    assert_eq!(rig.node(id).unwrap()[POLICY_FIELD][PAUSED_FIELD], true);
+}
+
+#[test]
+fn a_node_linked_again_has_no_policy_until_it_shares_one() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    let mut stream = StatusStream::open(&rig);
+    stream.presence(&rig, NODES_EVENT, &id);
+
+    open.share_policy(SHARED_REVISION, false);
+    stream.presence(&rig, NODE_EVENT, &id);
+    node.lose(open);
+    let unlinked = stream.presence(&rig, NODE_EVENT, &id);
+    let again = node.reconnect(&rig.hub).unwrap();
+    let relinked = stream.presence(&rig, NODE_EVENT, &id);
+    again.share_policy(SHARED_REVISION, false);
+    let shared = stream.presence(&rig, NODE_EVENT, &id);
+
+    assert_eq!(unlinked[POLICY_FIELD], SHARED_REVISION);
+    assert_eq!(relinked[POLICY_FIELD], Value::Null);
+    assert_eq!(shared[POLICY_FIELD], SHARED_REVISION);
 }
 
 #[test]

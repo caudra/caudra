@@ -341,7 +341,7 @@ impl LinkHub {
                     attached.link.close(CloseCode::Revoked);
                 }
             }
-            self.note_presence(id, false, true);
+            self.note_presence(id, None, true);
             drop(linked);
             self.changed.notify_one();
         }
@@ -407,7 +407,9 @@ impl LinkHub {
 
     /// Adds the process `hello` names to node `id`, in place of a link it
     /// had open before, and names a paired node as its hello does when it
-    /// has no name yet. False when the node was revoked meanwhile.
+    /// has no name yet. A node that had no process linked forgets its
+    /// policy until the new one shares its own. False when the node was
+    /// revoked meanwhile.
     fn attach(&self, id: &str, kind: NodeKind, epoch: u64, hello: &Hello, link: &HubLink) -> bool {
         if kind == NodeKind::Remote {
             if self.pairing.registry.revoked(id) {
@@ -437,6 +439,9 @@ impl LinkHub {
                 .link
                 .close(CloseCode::Superseded);
         }
+        if node.instances.is_empty() {
+            node.policy = None;
+        }
         node.instances.push(Attached {
             instance: hello.instance.clone(),
             process_kind: hello.process_kind.clone(),
@@ -445,7 +450,7 @@ impl LinkHub {
             epoch,
             link: link.clone(),
         });
-        self.note_presence(id, true, false);
+        self.note_presence(id, Some(node), false);
         drop(linked);
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
@@ -473,7 +478,7 @@ impl LinkHub {
         if node.kind == NodeKind::Local && !online {
             linked.remove(id);
         }
-        self.note_presence(id, online, false);
+        self.note_presence(id, linked.get(id), false);
         drop(linked);
         self.changed.notify_one();
     }
@@ -592,20 +597,31 @@ impl LinkHub {
         self.changed.notify_one();
     }
 
-    fn note_presence(&self, id: &str, online: bool, revoked: bool) {
+    /// Notes how node `id` stands, as `node` holds it while the hub keeps
+    /// one, for the streams to tell. Called with `linked` held, so a newer
+    /// presence never lands before an older one.
+    fn note_presence(&self, id: &str, node: Option<&Linked>, revoked: bool) {
         let presence = NodePresence {
             node: id.to_owned(),
-            online,
+            online: node.is_some_and(|node| !node.instances.is_empty()),
             revoked,
+            policy: node
+                .and_then(|node| node.policy.as_ref())
+                .map(|policy| policy.revision),
         };
         self.noted_presences()
             .insert(presence.node.clone(), presence);
     }
 
     fn note_policy(&self, id: &str, policy: PolicyView) {
-        if let Some(node) = self.linked().get_mut(id) {
-            node.policy = Some(policy);
-        }
+        let mut linked = self.linked();
+        let Some(node) = linked.get_mut(id) else {
+            return;
+        };
+        node.policy = Some(policy);
+        self.note_presence(id, Some(node), false);
+        drop(linked);
+        self.changed.notify_one();
     }
 
     fn linked(&self) -> MutexGuard<'_, HashMap<String, Linked>> {
