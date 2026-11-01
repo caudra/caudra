@@ -21,7 +21,17 @@ import { baseName } from "@/lib/paths"
 import { MachineChip } from "@/nodes/machine"
 import { HeldBanner } from "@/sessions/held-banner"
 import { SessionTitle } from "@/sessions/session-title"
-import { chatConnectionOf, chatOpenFor, linkEndedText, sessionFeatures, sessionNode, terminalRefusal, useApp } from "@/store"
+import {
+  chatConnectionOf,
+  linkEndedText,
+  machineOf,
+  sessionFeatures,
+  sessionNode,
+  sessionWritable,
+  terminalRefusal,
+  useApp,
+  type Reach,
+} from "@/store"
 import { TaskLink } from "@/orchestration/task-link"
 
 export { HELD_PLACEHOLDER, CLOSED_PLACEHOLDER } from "@/composer/composer"
@@ -215,9 +225,18 @@ function TurnAnnouncer({ session }: { session: ChatSession }) {
   )
 }
 
+/** What the open session's machine means for it while the page cannot
+ * change it. */
+export const MACHINE_NOTICES: Partial<Record<Reach, string>> = {
+  revoked: "This server revoked this machine. Its sessions keep running there, but this server cannot reach them again.",
+  offline: "This machine is offline. Prompts and approvals work again once it links, and your draft stays here.",
+  paused: "This machine paused control from this server. Your draft stays here until it resumes.",
+}
+
 function Session({ session }: { session: ChatSession }) {
   const running = session.turn !== null
-  const ready = useApp((state) => chatOpenFor(state, session.id)) && session.readiness === "ready"
+  const writable = useApp((state) => sessionWritable(state, session.id))
+  const ready = writable && session.readiness === "ready"
   const outputPage = useApp((state) => state.outputPage)
   const stopChild = useApp((state) => state.stopChild)
   const context = useMemo(() => {
@@ -267,9 +286,11 @@ function Session({ session }: { session: ChatSession }) {
         )}
         {!session.items.some((item) => item.type === "plan") && <Plan session={session} />}
         {!session.items.some((item) => item.type === "subagent") && <Subagents rows={session.subagents} />}
-        {session.asks.map((ask) => (
-          <AskCard key={String(ask.requestId)} ask={ask} />
-        ))}
+        <fieldset disabled={!writable} className="contents">
+          {session.asks.map((ask) => (
+            <AskCard key={String(ask.requestId)} ask={ask} />
+          ))}
+        </fieldset>
         {running && session.asks.length === 0 && (
           <p className="text-xs text-muted-foreground" role="status" data-testid="working">
             Working…
@@ -293,10 +314,16 @@ export function ChatPane({ intro }: { intro: ReactNode }) {
   const node = useApp((state) => sessionNode(state, state.activeSessionId))
   const connection = useApp((state) => chatConnectionOf(state, node))
   const ended = useApp((state) => linkEndedText(state, node))
+  const reach = useApp((state) => machineOf(state, node, state.activeSessionId)?.reach ?? "online")
+  const notice = MACHINE_NOTICES[reach]
   const reconnectNode = useApp((state) => state.reconnectNode)
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {ended !== null ? (
+      {notice !== undefined ? (
+        <p role="status" className="border-b px-4 py-1 text-xs text-muted-foreground" data-testid="machine-notice" data-reach={reach}>
+          {notice}
+        </p>
+      ) : ended !== null ? (
         <div role="alert" className="flex flex-wrap items-center gap-2 border-b px-4 py-1 text-xs" data-testid="link-ended">
           <span>{ended}</span>
           <Button size="sm" variant="outline" onClick={() => reconnectNode(node)} data-testid="reconnect-node">

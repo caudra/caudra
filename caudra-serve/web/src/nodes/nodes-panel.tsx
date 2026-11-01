@@ -28,7 +28,7 @@ import { formatTime } from "@/devices/devices-panel"
 import type { LinkedNode, NodeInstance, NodePolicy } from "@/nodes/api"
 import { PairDialog } from "@/nodes/pair-dialog"
 import type { ProcessKind } from "@/status/stream"
-import { useApp } from "@/store"
+import { OFFLINE, PAUSED, useApp } from "@/store"
 
 export const NODES_DETAIL =
   "Caudra processes linked to this server. Their sessions, projects, files, and terminals show here as the server's own do."
@@ -36,8 +36,7 @@ export const NO_NODES = "No node is linked. Pair one to work with its sessions h
 export const UNAVAILABLE = "This server links no processes now."
 export const THIS_MACHINE = "This machine"
 export const ONLINE = "Online"
-export const OFFLINE = "Offline"
-export const PAUSED = "Control paused"
+export { OFFLINE, PAUSED }
 export const REVOKE_DETAIL =
   "Its links and sockets close, and it cannot link again, even with a new invitation. Its sessions keep running where it runs."
 export const PROCESS_KINDS: Record<ProcessKind, string> = { tui: "Terminal UI", headless: "Headless", server: "Server" }

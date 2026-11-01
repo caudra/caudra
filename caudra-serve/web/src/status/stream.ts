@@ -1,9 +1,13 @@
-import type { NodeId } from "@/lib/node"
+import { z } from "zod"
+
+import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const STATUS_PATH = "/api/status"
 export const SNAPSHOT_EVENT = "snapshot"
 export const STATUS_EVENT = "status"
+/** A node linked, dropped its link, or was revoked. */
+export const NODE_EVENT = "node"
 /** The last event of a stream the server ended at its age, to be opened
  * again at once. */
 export const RENEW_EVENT = "renew"
@@ -50,14 +54,19 @@ export interface SessionStatus {
   offline?: boolean
 }
 
+const nodePresenceSchema = z.object({ node: nodeIdSchema, online: z.boolean(), revoked: z.boolean() })
+/** Whether a node is linked now, and whether the hub revoked it. */
+export type NodePresence = z.infer<typeof nodePresenceSchema>
+
 export type StatusEvent =
   | { kind: typeof SNAPSHOT_EVENT; sessions: SessionStatus[] }
   | { kind: typeof STATUS_EVENT; status: SessionStatus }
+  | { kind: typeof NODE_EVENT; presence: NodePresence }
   | { kind: typeof RENEW_EVENT }
 
 /** Splits server-sent events off the front of `text`, and what is left of
- * an event still arriving. Comments, such as keep-alives, and events of
- * other names are skipped. */
+ * an event still arriving. Comments, such as keep-alives, events of other
+ * names, and node events of another shape are skipped. */
 export function parseEvents(text: string): { events: StatusEvent[]; rest: string } {
   const blocks = text.split(EVENT_END)
   const rest = blocks.pop() ?? ""
@@ -80,6 +89,9 @@ export function parseEvents(text: string): { events: StatusEvent[]; rest: string
       events.push({ kind: SNAPSHOT_EVENT, sessions: value as SessionStatus[] })
     } else if (name === STATUS_EVENT) {
       events.push({ kind: STATUS_EVENT, status: value as SessionStatus })
+    } else if (name === NODE_EVENT) {
+      const presence = nodePresenceSchema.safeParse(value)
+      if (presence.success) events.push({ kind: NODE_EVENT, presence: presence.data })
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }

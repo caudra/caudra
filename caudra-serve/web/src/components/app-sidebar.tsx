@@ -11,12 +11,13 @@ import { serverVersion } from "@/lib/server-status"
 import { NodesPanel } from "@/nodes/nodes-panel"
 import { ProjectTree } from "@/projects/project-tree"
 import { SearchBox, SessionList } from "@/sessions/session-list"
-import { useApp } from "@/store"
+import { linkedMachines, useApp } from "@/store"
 
 /** Lists the sessions and projects again once the server is reachable,
  * once the chat reconnects, and when the page comes back into focus, so a
- * session a terminal let go of, or a worktree it made, shows; and the
- * sessions when one opens that the list does not hold. */
+ * session a terminal let go of, or a worktree it made, shows; the projects
+ * when a machine links; and the sessions when one opens that the list does
+ * not hold. */
 function useListedSessions() {
   const online = useApp((state) => state.connection === "online")
   const chatOpen = useApp((state) => state.chatConnection === "open")
@@ -29,12 +30,18 @@ function useListedSessions() {
   )
   const refreshSessions = useApp((state) => state.refreshSessions)
   const refreshProjects = useApp((state) => state.refreshProjects)
+  const linked = useApp((state) => linkedMachines(state).map((node) => node.id).join(" "))
   useEffect(() => {
     if (online) {
       void refreshSessions()
       void refreshProjects()
     }
   }, [online, chatOpen, refreshSessions, refreshProjects])
+  useEffect(() => {
+    if (online && linked !== "") {
+      void refreshProjects()
+    }
+  }, [linked])
   // Only opening a session asks: a list that finds the open session on a
   // later page, or loses it to a refresh, must not list again from the top.
   useEffect(() => {

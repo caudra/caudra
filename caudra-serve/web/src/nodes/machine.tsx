@@ -5,9 +5,10 @@ import { useShallow } from "zustand/react/shallow"
 import { Badge } from "@/components/ui/badge"
 import type { NodeId } from "@/lib/node"
 import { OFFLINE, ONLINE, PAUSED } from "@/nodes/nodes-panel"
-import { machineOf, useApp, type Reach } from "@/store"
+import { machineOf, REVOKED, useApp, type Reach } from "@/store"
 
 export const REACH_TEXT: Record<Reach, string> = {
+  revoked: REVOKED,
   online: ONLINE,
   reconnecting: "Reconnecting",
   offline: OFFLINE,
@@ -17,6 +18,7 @@ export const REACH_TEXT: Record<Reach, string> = {
 }
 
 const REACH_ICONS: Record<Reach, ReactNode> = {
+  revoked: <OctagonXIcon aria-hidden />,
   online: <MonitorIcon aria-hidden />,
   reconnecting: <LoaderCircleIcon aria-hidden className="animate-spin" />,
   offline: <CloudOffIcon aria-hidden />,

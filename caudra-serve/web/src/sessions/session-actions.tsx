@@ -10,7 +10,8 @@ import { pinOrder } from "@/sessions/organization"
 import RenameSession from "@/sessions/rename-form"
 import { actionFailed, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { SessionSubagents } from "@/status/session-status"
-import { useApp } from "@/store"
+import { nodeOf } from "@/lib/node"
+import { machineReachable, useApp } from "@/store"
 
 const MENU_ITEM =
   "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
@@ -29,6 +30,8 @@ export default function SessionActions({
   const reorder = useApp((state) => state.reorderPin)
   const listed = useApp((state) => state.listed)
   const busy = useApp((state) => state.sessionActionBusy)
+  const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
+  const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
   const [menu, setMenu] = useState(initiallyOpen)
   const [renaming, setRenaming] = useState(false)
@@ -50,7 +53,7 @@ export default function SessionActions({
           event.preventDefault()
           setMenu(true)
         }}
-        draggable={session.pinned && !renaming && !busy}
+        draggable={session.pinned && !renaming && !blocked}
         onDragStart={(event) => {
           event.dataTransfer.setData(PIN_DRAG_TYPE, session.id)
           event.dataTransfer.effectAllowed = "move"
@@ -108,7 +111,7 @@ export default function SessionActions({
           >
             <DropdownMenu.Item
               className={MENU_ITEM}
-              disabled={busy}
+              disabled={blocked}
               onSelect={() =>
                 void change(
                   session,
@@ -123,14 +126,14 @@ export default function SessionActions({
               <>
                 <DropdownMenu.Item
                   className={MENU_ITEM}
-                  disabled={busy || index <= 0}
+                  disabled={blocked || index <= 0}
                   onSelect={() => move(-1)}
                 >
                   Move pin up
                 </DropdownMenu.Item>
                 <DropdownMenu.Item
                   className={MENU_ITEM}
-                  disabled={busy || index === pins.length - 1}
+                  disabled={blocked || index === pins.length - 1}
                   onSelect={() => move(1)}
                 >
                   Move pin down
@@ -139,14 +142,14 @@ export default function SessionActions({
             )}
             <DropdownMenu.Item
               className={MENU_ITEM}
-              disabled={busy}
+              disabled={blocked}
               onSelect={() => setRenaming(true)}
             >
               Rename
             </DropdownMenu.Item>
             <DropdownMenu.Item
               className={MENU_ITEM}
-              disabled={busy}
+              disabled={blocked}
               onSelect={() =>
                 void change(
                   session,
@@ -159,6 +162,7 @@ export default function SessionActions({
             </DropdownMenu.Item>
             <DropdownMenu.Item
               className={MENU_ITEM}
+              disabled={!reachable}
               onSelect={() => {
                 void fork(session.id)
                   .then(() => {

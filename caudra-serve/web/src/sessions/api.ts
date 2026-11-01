@@ -10,7 +10,7 @@ import {
   type SessionChange,
 } from "@/sessions/meta"
 import type { Fetch, TokenStorage } from "@/store/shell"
-import { nodePrefix, type NodeId } from "@/lib/node"
+import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 
 /** A session as the sidebar lists it, named by its first prompt. */
 export interface ListedSession extends Partial<SessionArrangement> {
@@ -19,6 +19,8 @@ export interface ListedSession extends Partial<SessionArrangement> {
   title: string | null
   name: string
   updatedAt?: string
+  /** The node that listed it, the server's own when absent. */
+  node?: NodeId
 }
 
 export function listedSession(info: SessionInfo): ListedSession {
@@ -90,6 +92,8 @@ export interface SessionMatch extends Partial<SessionArrangement> {
   cwd: string
   time: string
   snippet: Segment[]
+  /** The node that found it, the server's own when absent. */
+  node?: NodeId
 }
 
 /** Where the server has a saved session working, and whether that is a
@@ -122,22 +126,27 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
   async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
     return (await (await send(path, { signal })).json()) as T
   }
+  /** What `node` listed, naming the node when it is not the server's own. */
+  function placed<T extends object>(rows: T[]): T[] {
+    return node === SELF_NODE ? rows : rows.map((row) => ({ ...row, node }))
+  }
   return {
     held: () => get(heldPath(node)),
     directory: (sessionId, signal) => get(sessionPath(sessionId, node), signal),
-    grouped: (path, cursor, archived = false) => {
+    grouped: async (path, cursor, archived = false) => {
       const query = new URLSearchParams()
       if (cursor !== undefined) query.set("cursor", cursor)
       if (archived) query.set("archived", "true")
-      return get(`${path}${query.size ? `?${query}` : ""}`)
+      const page = await get<SessionPage>(`${path}${query.size ? `?${query}` : ""}`)
+      return { ...page, sessions: placed(page.sessions) }
     },
-    search: (words, project, archived = false) => {
+    search: async (words, project, archived = false) => {
       const query = new URLSearchParams({ q: words })
       if (project !== null) {
         query.set("project", project)
       }
       if (archived) query.set("archived", "true")
-      return get(`${searchPath(node)}?${query}`)
+      return placed(await get<SessionMatch[]>(`${searchPath(node)}?${query}`))
     },
     patch: async (id, patch) => {
       return sessionPlacementSchema.parse(

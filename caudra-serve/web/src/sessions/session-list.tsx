@@ -103,7 +103,7 @@ function MatchRow({ match }: { match: SessionMatch }) {
     <SidebarMenuItem>
       <SidebarMenuButton
         isActive={active}
-        onClick={() => open({ id: match.id, cwd: match.cwd, title: match.title })}
+        onClick={() => open({ id: match.id, cwd: match.cwd, title: match.title, node: match.node })}
         className="h-auto flex-col items-start gap-0.5 py-1.5"
         data-testid="match"
         data-session-id={match.id}

@@ -154,7 +154,9 @@ export interface ChatState {
    * session takes no prompt yet, so the text is not sent. */
   send: (text: string) => boolean
   sendContent: (sessionId: string, text: string, content: ContentBlock[]) => boolean
-  refreshModels: () => Promise<void>
+  /** Lists the models of `node`, the server's own unless given, which a
+   * linked node's channel opens to list. */
+  refreshModels: (node?: NodeId) => Promise<void>
   stop: () => void
   setOption: (configId: string, value: string) => Promise<void>
   answer: (requestId: RequestId, answer: AskAnswer) => void
@@ -1201,12 +1203,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         void prompt(through, session, text, content)
         return true
       },
-      refreshModels: async () => {
-        const through = link(SELF_NODE).channel
+      refreshModels: async (node = SELF_NODE) => {
+        const through = node === SELF_NODE ? link(node).channel : await connect(node).catch(() => null)
         if (!through) return
         try {
-          const modelCatalog = await through.listModels()
-          if (modelCatalog && live(through)) set({ modelCatalog })
+          const models = await through.listModels()
+          if (models && live(through)) setModels(node, models)
         } catch (error) {
           if (live(through)) set({ chatError: shown(error) })
         }

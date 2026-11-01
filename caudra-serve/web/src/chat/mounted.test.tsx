@@ -12,6 +12,7 @@ import {
   CLOSED_PLACEHOLDER,
   closedNotice,
   HELD_PLACEHOLDER,
+  MACHINE_NOTICES,
   omittedNote,
   omittedSettingsNote,
   REOPEN,
@@ -23,6 +24,8 @@ import { DeferredBody } from "@/chat/deferred-output"
 import { emptySession } from "@/chat/reducer"
 import type { ChatItem, ChatSession, Holder, Readiness } from "@/chat/types"
 import { Refused } from "@/lib/api"
+import { nodeIdSchema } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
 import {
   HELD_DETAIL,
   HELD_UNNAMED_DETAIL,
@@ -348,6 +351,46 @@ describe("a session's composer", () => {
 
     expect(send.mock.calls).toEqual([[DRAFT]])
     expect(prompt(container)).toBe("")
+  })
+
+  test("a session on a machine that went offline says so, sends nothing, and keeps the draft until it links again", () => {
+    const node = nodeIdSchema.parse("r".repeat(43))
+    const linked: LinkedNode = {
+      id: node,
+      label: "build box",
+      kind: "remote",
+      online: false,
+      instances: [],
+      sessions: { total: 1, offline: 1 },
+      scopes: [],
+      policy: null,
+      created_at: null,
+      last_seen: null,
+      revoked_at: null,
+    }
+    const send = mock((_: string) => true)
+    const store = sessionStore("ready", send)
+    store.setState({
+      sessions: { [SESSION]: { ...emptySession(SESSION, DIR, node), readiness: "ready" } },
+      nodeChats: { [node]: { connection: "open", ended: null, features: [], models: null } },
+      nodeListing: { kind: "listed", nodes: [linked] },
+    })
+    const { container } = mount(
+      <StoreContext.Provider value={store}>
+        <ChatPane intro={null} />
+      </StoreContext.Provider>
+    )
+
+    type(container, DRAFT)
+    enter(container)
+    expect(container.querySelector('[data-testid="machine-notice"]')?.textContent).toBe(MACHINE_NOTICES.offline)
+    expect(sendDisabled(container)).toBe(true)
+    expect(send).not.toHaveBeenCalled()
+    act(() => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...linked, online: true }] } }))
+    enter(container)
+
+    expect(container.querySelector('[data-testid="machine-notice"]')).toBeNull()
+    expect(send.mock.calls).toEqual([[DRAFT]])
   })
 
   test("keeps the draft when the store refuses the send", () => {

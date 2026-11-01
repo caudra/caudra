@@ -2,7 +2,7 @@ import type { StateCreator } from "zustand/vanilla"
 
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { covers, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
-import type { AppState } from "@/store"
+import { linkedMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 /** Where a refusal to add a project shows, beside the rows it would add. */
@@ -13,28 +13,34 @@ export function projectsOf(state: Pick<ProjectsState, "projectTree" | "nodeProje
   return node === SELF_NODE ? state.projectTree : (state.nodeProjects[node] ?? null)
 }
 
+/** Where `refusals` keeps what `node` refused for `row`: under the row
+ * itself on the server's own node, so rows of two nodes never share one. */
+export function refusalRow(row: string, node: NodeId = SELF_NODE): string {
+  return node === SELF_NODE ? row : `${node}/${row}`
+}
+
 export interface ProjectsState {
-  /** The projects of the server's own node, which the sidebar lists,
-   * ordered by root, once listed. */
+  /** The projects of the server's own node, ordered by root, once listed. */
   projectTree: Project[] | null
-  /** The projects of each linked node a shown session is on, once listed. */
+  /** The projects of each linked node the page listed. */
   nodeProjects: Record<NodeId, Project[]>
   projectsError: string | null
-  /** What the server last refused, by the project or worktree ID it
-   * answers, or {@link ADDING}. */
+  /** What a node last refused, by {@link refusalRow} of the project or
+   * worktree ID it answers, or of {@link ADDING}. */
   refusals: Record<string, string>
+  /** Lists the projects of the server's own node and of every linked machine. */
   refreshProjects: () => Promise<void>
   /** Lists the projects of `node`, the server's own unless given, again
    * when they are listed and none holds `cwd`, so a session opened in a
    * repository the list has not seen gets its files. A linked node's are
    * listed the first time too. */
   refreshProjectsFor: (cwd: string, node?: NodeId) => Promise<void>
-  /** Lists the project `path` is in from now on and picks it. False when
-   * the server refused, which `refusals` then names. */
-  addProject: (path: string) => Promise<boolean>
+  /** Lists the project `path` is in on `node` from now on and picks it.
+   * False when the node refused, which `refusals` then names. */
+  addProject: (path: string, node?: NodeId) => Promise<boolean>
   /** Creates a worktree of the project on `branch`, named for it when
    * empty, picks it, and opens a chat there. */
-  createWorktree: (projectId: string, branch: string) => Promise<boolean>
+  createWorktree: (projectId: string, branch: string, node?: NodeId) => Promise<boolean>
   /** Removes a worktree, keeping its branch; its sessions move to the main
    * checkout. */
   removeWorktree: (worktree: Worktree) => Promise<boolean>
@@ -56,8 +62,8 @@ export function createProjectsSlice(
     /** Counts the lists asked for, so only the latest one shows. */
     let listing = 0
 
-    /** A linked node's projects, which panels of its sessions read. A
-     * failure leaves what was listed, as the node may be offline. */
+    /** A linked node's projects. A failure leaves what was listed, as the
+     * node may be offline. */
     async function refreshNodeProjects(node: NodeId) {
       try {
         const listed = await projectsApi(fetch, storage, node).list()
@@ -67,7 +73,7 @@ export function createProjectsSlice(
       }
     }
 
-    async function refreshProjects() {
+    async function refreshOwnProjects() {
       const attempt = ++listing
       try {
         const projectTree = await api.list()
@@ -79,6 +85,14 @@ export function createProjectsSlice(
           set({ projectsError: message(error) })
         }
       }
+    }
+
+    async function refreshProjects() {
+      await Promise.all([refreshOwnProjects(), ...linkedMachines(get()).map((node) => refreshNodeProjects(node.id))])
+    }
+
+    function refreshProjectsOf(node: NodeId) {
+      return node === SELF_NODE ? refreshOwnProjects() : refreshNodeProjects(node)
     }
 
     function refuse(row: string, error: unknown): false {
@@ -107,47 +121,51 @@ export function createProjectsSlice(
         if (node !== SELF_NODE && listed === null) {
           await refreshNodeProjects(node)
         } else if (listed !== null && !covers(listed, cwd)) {
-          await (node === SELF_NODE ? refreshProjects() : refreshNodeProjects(node))
+          await refreshProjectsOf(node)
         }
       },
       dismissRefusal,
       chatIn,
-      addProject: async (path) => {
-        dismissRefusal(ADDING)
+      addProject: async (path, node = SELF_NODE) => {
+        const row = refusalRow(ADDING, node)
+        dismissRefusal(row)
         try {
-          const added = await api.add(path)
+          const added = await projectsApi(fetch, storage, node).add(path)
           get().pickProject(projectGroup(added))
         } catch (error) {
-          return refuse(ADDING, error)
+          return refuse(row, error)
         }
-        await refreshProjects()
+        await refreshProjectsOf(node)
         return true
       },
-      createWorktree: async (projectId, branch) => {
-        dismissRefusal(projectId)
+      createWorktree: async (projectId, branch, node = SELF_NODE) => {
+        const row = refusalRow(projectId, node)
+        dismissRefusal(row)
         let created: Worktree
         try {
-          created = await api.createWorktree(projectId, branch.trim())
+          created = await projectsApi(fetch, storage, node).createWorktree(projectId, branch.trim())
         } catch (error) {
-          return refuse(projectId, error)
+          return refuse(row, error)
         }
-        await refreshProjects()
+        await refreshProjectsOf(node)
         await chatIn(worktreeGroup(created))
         return true
       },
       removeWorktree: async (worktree) => {
-        dismissRefusal(worktree.id)
+        const node = nodeOf(worktree)
+        const row = refusalRow(worktree.id, node)
+        dismissRefusal(row)
         try {
-          await api.removeWorktree(worktree.id)
+          await projectsApi(fetch, storage, node).removeWorktree(worktree.id)
         } catch (error) {
-          return refuse(worktree.id, error)
+          return refuse(row, error)
         }
         if (get().group?.root === worktree.root) {
           get().pickProject(null)
         } else {
           void get().refreshSessions()
         }
-        await refreshProjects()
+        await refreshProjectsOf(node)
         return true
       },
     }

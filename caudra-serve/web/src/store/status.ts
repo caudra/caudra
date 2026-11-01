@@ -1,6 +1,7 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import {
+  NODE_EVENT,
   readStatus,
   RENEW_EVENT,
   SNAPSHOT_EVENT,
@@ -91,6 +92,8 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
             ? { unseenSessions: { ...state.unseenSessions, [event.status.session]: true } }
             : {}),
         })
+      } else if (event.kind === NODE_EVENT) {
+        get().hearNode(event.presence)
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }

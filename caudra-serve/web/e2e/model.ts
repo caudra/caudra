@@ -104,6 +104,10 @@ export const BTW_FOLLOWUP = "And which one is TypeScript?"
 export const BTW_FOLLOWUP_ANSWER = "The second module is the TypeScript one."
 export const BTW_HOLD = "Hold this side answer until it is stopped."
 export const BTW_HOLD_TEXT = "The side answer is waiting."
+export const NODE_PROMPT = "Write the note on the linked node."
+export const NODE_NOTE = "node-note.md"
+export const NODE_NOTE_TEXT = "# Written on the linked node\n"
+export const NODE_REPLY = "The note is written on the linked node."
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -174,6 +178,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
   { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
+  { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

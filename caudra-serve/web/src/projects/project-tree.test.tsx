@@ -3,7 +3,8 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { SidebarProvider } from "@/components/ui/sidebar"
-import { SELF_NODE, type NodeId } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
 import {
   projectsPath,
   projectGroup,
@@ -14,7 +15,7 @@ import {
   type Worktree,
 } from "@/projects/api"
 import { NO_PROJECTS, ProjectTree, removalQuestion } from "@/projects/project-tree"
-import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { createAppStore, OFFLINE, StoreContext, type AppStore } from "@/store"
 
 const PROJECTS_PATH = projectsPath()
 
@@ -34,6 +35,30 @@ const BAD_REQUEST = 400
 const PROJECT_ROW = '[data-testid="project"]'
 const WORKTREE_ROW = '[data-testid="worktree"]'
 const REFUSAL = '[data-testid="refusal"]'
+const MACHINE_GROUP = '[data-testid="machine-projects"]'
+const MACHINE_LABEL = "build box"
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const REMOTE_ROOT = "/srv/build"
+const SEEN = Date.UTC(2026, 9, 30, 12)
+const REMOTE_NODE: LinkedNode = {
+  id: NODE,
+  label: MACHINE_LABEL,
+  kind: "remote",
+  online: true,
+  instances: [],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
+  policy: {
+    revision: 1,
+    paused: false,
+    allow_new_sessions: true,
+    max_permission_mode: "auto",
+    services: ["terminal", "workbench"],
+  },
+  created_at: SEEN,
+  last_seen: SEEN,
+  revoked_at: null,
+}
 
 const worktree = (id: string, root: string, branch: string | null, main: boolean): Worktree => ({
   id,
@@ -343,4 +368,66 @@ test("a session opened before the first list asks for none of its own", async ()
   await store.getState().refreshProjectsFor(UNSEEN)
 
   expect(asked).toEqual([])
+})
+
+/** The server's own projects and a linked machine's, which holds one at
+ * `REMOTE_ROOT` under the same project ID as the server's own. */
+async function twoMachines(node: LinkedNode, change: Answer = () => new Response(null, { status: 204 })) {
+  const remote: Project = { ...APP, root: REMOTE_ROOT, worktrees: null }
+  const own = listing([APP], change)
+  const store = projectsStore((asked) =>
+    asked.method === "GET" && asked.path === projectsPath(NODE) ? Response.json([remote]) : own(asked)
+  )
+  store.store.setState({ nodeListing: { kind: "listed", nodes: [node] } })
+  await store.store.getState().refreshProjects()
+  const container = mount(store.store)
+  const groups = () => [...container.querySelectorAll(MACHINE_GROUP)].map((group) => group.getAttribute("data-node"))
+  const machine = () => container.querySelector(`${MACHINE_GROUP}[data-node="${NODE}"]`)
+  return { ...store, container, groups, machine }
+}
+
+test("a linked machine's projects list under its name, after the server's own", async () => {
+  const { container, groups, machine, newSession } = await twoMachines(REMOTE_NODE)
+
+  expect(groups()).toEqual([SELF_NODE, NODE])
+  expect(machine()?.textContent).toContain(MACHINE_LABEL)
+  expect(machine()?.querySelector(PROJECT_ROW)?.getAttribute("title")).toBe(REMOTE_ROOT)
+  click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="project-new-chat"]`)
+  await settle()
+
+  expect(newSession.mock.calls).toEqual([[REMOTE_ROOT, undefined, NODE]])
+})
+
+test("a machine that goes offline keeps what it listed, and changes none of it", async () => {
+  const { store, machine } = await twoMachines(REMOTE_NODE)
+
+  act(() => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...REMOTE_NODE, online: false }] } }))
+
+  expect(machine()?.textContent).toContain(`${MACHINE_LABEL} · ${OFFLINE}`)
+  expect(machine()?.querySelector(PROJECT_ROW)?.getAttribute("title")).toBe(REMOTE_ROOT)
+  expect((machine()?.querySelector('[data-testid="project-new-chat"]') as HTMLButtonElement).disabled).toBe(true)
+  expect(machine()?.querySelector('[data-testid="add-project"]')).toBeNull()
+})
+
+test("a revoked machine leaves the sidebar", async () => {
+  const { store, groups } = await twoMachines(REMOTE_NODE)
+
+  act(() => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...REMOTE_NODE, revoked_at: SEEN }] } }))
+
+  expect(groups()).toEqual([SELF_NODE])
+})
+
+test("a machine's refusal shows on its own row, never on the server's row of the same ID", async () => {
+  const { container, machine, changes } = await twoMachines(
+    REMOTE_NODE,
+    () => new Response(`${STOPPING}\n`, { status: UNAVAILABLE })
+  )
+
+  click(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project"]`)
+  type(container, `${MACHINE_GROUP}[data-node="${NODE}"] [data-testid="add-project-form"]`, REMOTE_ROOT)
+  await settle()
+
+  expect(changes()).toEqual([{ path: projectsPath(NODE), method: "POST", body: { path: REMOTE_ROOT } }])
+  expect(machine()?.querySelector(REFUSAL)?.textContent).toBe(STOPPING)
+  expect(container.querySelector(`${MACHINE_GROUP}[data-node="${SELF_NODE}"] ${REFUSAL}`)).toBeNull()
 })

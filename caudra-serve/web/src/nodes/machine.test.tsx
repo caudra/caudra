@@ -58,6 +58,7 @@ function reach(app: AppStore): Reach | undefined {
 }
 
 test.each([
+  ["a node the hub revoked", { ended: "refused", listed: { revoked_at: 1 } }, "revoked"],
   ["a link the hub refused", { ended: "refused", offline: true }, "refused"],
   ["a version the hub does not speak", { ended: "version" }, "version"],
   ["a holder that went offline", { offline: true, connection: "reconnecting" }, "offline"],

@@ -1,6 +1,6 @@
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
-import { nodePrefix, type NodeId } from "@/lib/node"
+import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 
 const NOT_FOUND = 404
 
@@ -10,6 +10,8 @@ export interface TerminalInfo {
   cwd: string
   command: string | null
   exited: boolean
+  /** The node that runs it, the server's own when absent. */
+  node?: NodeId
 }
 
 export interface TerminalsApi {
@@ -52,10 +54,11 @@ export function terminalsApi(fetch: Fetch, storage: TokenStorage, node: NodeId):
     }
     return response
   }
+  /** What `node` runs, naming the node when it is not the server's own. */
+  const placed = (terminal: TerminalInfo): TerminalInfo => (node === SELF_NODE ? terminal : { ...terminal, node })
   return {
-    list: async () => (await (await call(terminals, "GET")).json()) as TerminalInfo[],
-    open: async (cwd, resume) =>
-      (await (await call(terminals, "POST", { cwd, resume })).json()) as TerminalInfo,
+    list: async () => ((await (await call(terminals, "GET")).json()) as TerminalInfo[]).map(placed),
+    open: async (cwd, resume) => placed((await (await call(terminals, "POST", { cwd, resume })).json()) as TerminalInfo),
     resize: async (id, cols, rows) => {
       await call(terminalPath(id, node), "PUT", { cols, rows })
     },

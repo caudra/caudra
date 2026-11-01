@@ -491,7 +491,17 @@ caudra link remove <hub>
 
 `caudra link` and `caudra node` open this machine's key and `link/hubs.json` before they do anything else. When the state directory or one of its parents is writable by your group or by others, as Ubuntu's default umask of `002` leaves `~/.local/state`, they exit with code 1 before anything dials and print which directory to `chmod 700`.
 
-In the web UI, a session of a linked node shows the node's label in its sidebar row and beside its directory in the chat header. The Files, Changes, and Browser panels name the node too. After a `4001` close, the page connects again on its own, waiting longer each time. After a `4003` or `4006` close it stops and says why, and **Connect again**, or opening one of the node's sessions, tries once more. A session whose process went offline reads **Offline** in the sidebar.
+### Nodes in the web UI
+
+A session of a linked node shows the node's label in its sidebar row and beside its directory in the chat header. The Files, Changes, and Browser panels name the node too. After a `4001` close, the page connects again on its own, waiting longer each time. After a `4003` or `4006` close it stops and says why, and **Connect again**, or opening one of the node's sessions, tries once more. A session whose process went offline reads **Offline** in the sidebar.
+
+Once a node is paired, the sidebar groups projects by machine: **This machine** first, then each node under its label, with each repository's worktrees under its project. The page lists a node's projects while the node is linked, and lists them again when it links. The button beside a node's label adds a project on that node by its absolute path, which must lie inside one of the node's roots. The node refuses any other path, and the sidebar says why. While a node is offline or has paused control, its label says so, and its projects stay listed with their buttons greyed out. A revoked node leaves the sidebar.
+
+**New session** then asks for the machine first. A node that is offline, has not sent its policy yet, has paused control, or allows no new sessions is greyed out with the reason. The **Project** list then holds that machine's projects and the roots it shares, and the **Model** list holds the models that machine offers. **Advanced directory** takes any absolute directory inside one of its roots.
+
+A session on a node that is offline, has paused control, or that the server revoked says so above its chat, and its chip in the header shows the same state. Sending, approvals, forking, and the session's menu actions stay greyed out until the node can take them again, and the prompt box keeps your draft. The server never links a revoked node again, so its sessions stay read-only in the page.
+
+The **Terminal** panel also holds the terminals of every linked node that serves `terminal`, each tab marked with the node's label. **New terminal** opens one on the machine of the picked project, or of the open session when no project is picked. When that node is not linked, or leaves `terminal` out of `[link] services`, the button is greyed out and says why. Revoking a node removes its terminal tabs.
 
 ## API
 

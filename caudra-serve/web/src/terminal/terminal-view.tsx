@@ -7,6 +7,7 @@ import { Terminal as XTerm } from "@xterm/xterm"
 import { getNonce } from "get-nonce"
 import { useEffect, useRef, useState } from "react"
 
+import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { KEY_ROW, extraKeyBytes, withControl, type ExtraKey } from "@/terminal/extra-keys"
 import { webLinkHandler } from "@/terminal/links"
@@ -83,7 +84,7 @@ function drawWithWebgl(xterm: XTerm) {
 /** One terminal's screen, streamed from the server while it is mounted.
  * It fits its pane while `shown`, and tells the server each new size. Shown,
  * it takes the keyboard, and takes it back as the page regains focus. */
-export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
+export function TerminalView({ id, node, shown }: { id: number; node: NodeId; shown: boolean }) {
   const host = useRef<HTMLDivElement>(null)
   const focus = useRef<() => void>(() => undefined)
   const press = useRef<(key: ExtraKey) => void>(() => undefined)
@@ -111,9 +112,7 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
     xterm.loadAddon(fit)
     openWithNonce(xterm, element)
     drawWithWebgl(xterm)
-    const link = linkTerminal(id, {
-      write: (output, drawn) => xterm.write(output, drawn),
-    })
+    const link = linkTerminal(id, { write: (output, drawn) => xterm.write(output, drawn) }, node)
     const typed = xterm.onData((data) => {
       link.input(control.current ? withControl(data) : data)
       control.current = false
@@ -129,7 +128,7 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
       const next = `${xterm.cols}x${xterm.rows}`
       if (next !== size) {
         size = next
-        resizeTerminal(id, xterm.cols, xterm.rows)
+        resizeTerminal(id, xterm.cols, xterm.rows, node)
       }
     }
     const observer = new ResizeObserver(refit)
@@ -153,7 +152,7 @@ export function TerminalView({ id, shown }: { id: number; shown: boolean }) {
       link.dispose()
       xterm.dispose()
     }
-  }, [id, linkTerminal, resizeTerminal])
+  }, [id, node, linkTerminal, resizeTerminal])
   useEffect(() => {
     const element = host.current
     if (!shown || element === null) {

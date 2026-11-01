@@ -1,13 +1,31 @@
 import { expect, test } from "bun:test"
 
-import { RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, STATUS_PATH, type SessionStatus } from "@/status/stream"
-import { createAppStore, STATUS_RETRY_FIRST_MS, STATUS_RETRY_MAX_MS, UNAUTHORIZED } from "@/store"
+import { nodeIdSchema } from "@/lib/node"
+import { NODES_PATH, type LinkedNode } from "@/nodes/api"
+import { NODE_EVENT, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, STATUS_PATH, type SessionStatus } from "@/status/stream"
+import { createAppStore, machineOf, STATUS_RETRY_FIRST_MS, STATUS_RETRY_MAX_MS, UNAUTHORIZED } from "@/store"
 
 const SERVER_BUSY = 503
 const BUSY_REASON = "too many session status streams are open"
 /** Enough turns of the event loop for a read to reach the store. */
 const TURNS = 50
 const NOT_REACHED = "the store never got there"
+const NODE = nodeIdSchema.parse("r".repeat(43))
+const UNLISTED = nodeIdSchema.parse("u".repeat(43))
+const SEEN = Date.UTC(2026, 9, 30, 12)
+const LINKED: LinkedNode = {
+  id: NODE,
+  label: "build box",
+  kind: "remote",
+  online: true,
+  instances: [],
+  sessions: { total: 0, offline: 0 },
+  scopes: [],
+  policy: null,
+  created_at: SEEN,
+  last_seen: SEEN,
+  revoked_at: null,
+}
 
 const status = (session: string, state: SessionStatus["state"], holder: SessionStatus["holder"] = "server") => ({
   session,
@@ -172,4 +190,69 @@ test("a signed-out browser stops asking", async () => {
   await settled()
 
   expect(timers).toEqual([])
+})
+
+/** A store following an open status stream, whose hub lists `nodes` and
+ * counts how often it was asked to. */
+async function presenceStore(nodes: LinkedNode[]) {
+  const opened = stream()
+  let listings = 0
+  const store = createAppStore({
+    fetch: (async (path: string) => {
+      if (path === NODES_PATH) {
+        listings++
+        return Response.json(nodes)
+      }
+      expect(path).toBe(STATUS_PATH)
+      return opened.response
+    }) as typeof globalThis.fetch,
+    storage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    openSocket: () => new Promise(() => undefined),
+    route: { read: () => null, write: () => undefined },
+    schedule: (flush) => queueMicrotask(flush),
+    newPromptId: () => crypto.randomUUID(),
+    setTimeout: () => () => undefined,
+  })
+  store.setState({ nodeListing: { kind: "listed", nodes } })
+  store.getState().followStatus()
+  opened.send(frame(SNAPSHOT_EVENT, []))
+  await until(() => store.getState().statusLive)
+  return {
+    reach: () => machineOf(store.getState(), NODE)?.reach,
+    send: (node: string, online: boolean, revoked: boolean) => opened.send(frame(NODE_EVENT, { node, online, revoked })),
+    listings: () => listings,
+  }
+}
+
+test("a node that drops its link shows offline at once, without listing again", async () => {
+  const { reach, send, listings } = await presenceStore([LINKED])
+
+  send(NODE, false, false)
+  await until(() => reach() === "offline")
+  await settled()
+
+  expect(listings()).toBe(0)
+})
+
+test("a node revoked while offline shows revoked", async () => {
+  const { reach, send, listings } = await presenceStore([{ ...LINKED, online: false }])
+
+  send(NODE, false, true)
+  await until(() => reach() === "revoked")
+  await settled()
+
+  expect(listings()).toBe(0)
+})
+
+test.each([
+  ["a node the list does not hold yet", UNLISTED, true, true],
+  ["a node that links again", NODE, false, true],
+  ["a node that stays linked", NODE, true, false],
+])("%s is listed again only when its row may have changed", async (_, node, listedOnline, again) => {
+  const { send, listings } = await presenceStore([{ ...LINKED, online: listedOnline }])
+
+  send(node, true, false)
+  await settled()
+
+  expect(listings()).toBe(again ? 1 : 0)
 })

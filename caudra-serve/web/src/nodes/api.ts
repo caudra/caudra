@@ -24,6 +24,8 @@ const policySchema = z.object({
   allow_new_sessions: z.boolean(),
   max_permission_mode: z.string(),
   services: z.array(z.string()),
+  /** The directories a hub may start sessions in, once the hub passes them on. */
+  roots: z.array(z.string()).optional(),
 })
 
 export const nodeSchema = z.object({
