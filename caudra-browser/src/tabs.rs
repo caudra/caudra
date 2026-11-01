@@ -134,6 +134,8 @@ struct Registry {
     active: Option<String>,
     /// Targets that are no tab of the user's, such as the page DevTools assets are read through.
     hidden: HashSet<String>,
+    /// Browser contexts whose pages are no tab either, such as a render's throwaway one.
+    hidden_contexts: HashSet<String>,
     /// Viewers of every kind per tab: a window renders while any of its tabs has one.
     watchers: HashMap<String, usize>,
     downloads: HashMap<String, Download>,
@@ -146,6 +148,13 @@ impl Registry {
 
     fn tab_mut(&mut self, id: &str) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn hides(&self, info: &Value) -> bool {
+        self.hidden.contains(target_id(info))
+            || info["browserContextId"]
+                .as_str()
+                .is_some_and(|context| self.hidden_contexts.contains(context))
     }
 
     fn remove(&mut self, id: &str) -> bool {
@@ -359,8 +368,7 @@ impl Browser {
             "Target.targetCreated" => {
                 let info = &params["targetInfo"];
                 let id = target_id(info);
-                if !is_page(info) || self.has_tab(id) || locked(&self.registry).hidden.contains(id)
-                {
+                if !is_page(info) || self.has_tab(id) || locked(&self.registry).hides(info) {
                     return;
                 }
                 let owner = info["openerId"]
@@ -460,6 +468,15 @@ impl Browser {
         }
     }
 
+    /// Keeps the pages of browser context `id` out of the tab list, from before the first opens.
+    pub(crate) fn hide_context(&self, id: &str) {
+        locked(&self.registry).hidden_contexts.insert(id.to_owned());
+    }
+
+    pub(crate) fn show_context(&self, id: &str) {
+        locked(&self.registry).hidden_contexts.remove(id);
+    }
+
     async fn adopt(self: &Arc<Self>, info: &Value, owner: Owner) -> Result<(), BrowserError> {
         let id = target_id(info).to_owned();
         let attached = self
@@ -477,7 +494,7 @@ impl Browser {
         let mut events = self.cdp.subscribe(&session);
         {
             let mut registry = locked(&self.registry);
-            if registry.hidden.contains(&id) || registry.tab(&id).is_some() {
+            if registry.hides(info) || registry.tab(&id).is_some() {
                 drop(registry);
                 self.cdp.unsubscribe(&session);
                 self.cdp.notify(

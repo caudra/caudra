@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::time;
 use url::Url;
 
+use crate::render::{self, Frame};
 use crate::snapshot;
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Settled, normalize_url};
@@ -25,7 +26,7 @@ pub const SCHEME_REFUSED: &str = "the agent may open http, https, data: and abou
 pub const SCREENSHOT_FAILED: &str = "no screenshot: the page kept navigating or did not answer; wait for it with browser.wait_for() and try again";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 1;
+pub const AGENT_PROTOCOL_VERSION: u32 = 2;
 /// Where a terminal posts an [`AgentCall`], with the server's secret.
 pub const AGENT_PATH: &str = "/api/browser/agent";
 const AGENT_SCHEMES: &[&str] = &["http", "https", "data"];
@@ -133,6 +134,12 @@ pub enum AgentRequest {
         #[serde(default)]
         text: Option<String>,
     },
+    /// Draws `page` in a throwaway tab, as the web UI frames a `render.html` page, and answers
+    /// with the PNG; the caller writes the file.
+    Render {
+        page: String,
+        frame: Frame,
+    },
 }
 
 /// One agent call a terminal sends the running server: `request` on the browser of the project
@@ -181,6 +188,7 @@ impl AgentRequest {
                 | Self::Console { .. }
                 | Self::Network { .. }
                 | Self::WaitFor { .. }
+                | Self::Render { .. }
         )
     }
 }
@@ -275,6 +283,7 @@ pub async fn run(
                 .await?;
             Ok(json!({ "tab": tab, "ok": true }))
         }
+        AgentRequest::Render { page, frame } => render::screenshot(&browser, &page, frame).await,
     }
 }
 

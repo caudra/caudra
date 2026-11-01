@@ -377,6 +377,7 @@ mod tests {
         "decisions.rerank",
         "image.generate",
         "render.html",
+        "render.screenshot",
         "workflow.start",
         "workflow.pause",
         "workflow.resume",

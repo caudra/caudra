@@ -981,6 +981,7 @@ dependencies = [
  "caudra-config",
  "futures-util",
  "getrandom 0.4.3",
+ "image",
  "isahc",
  "libc",
  "serde",

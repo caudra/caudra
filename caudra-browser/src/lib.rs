@@ -10,6 +10,7 @@ pub mod dom;
 pub mod download;
 mod launch;
 pub mod ports;
+pub mod render;
 mod snapshot;
 pub mod supervisor;
 pub mod tabs;

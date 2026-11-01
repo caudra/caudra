@@ -31,6 +31,7 @@ libc = { workspace = true }
 tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
