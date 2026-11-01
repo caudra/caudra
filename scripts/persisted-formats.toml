@@ -310,6 +310,11 @@ const = "PROTOCOL_VERSION"
 reason = "Test harness, compiled only under cfg(test)"
 
 [[exempt]]
+path = "src/cmd/node/e2e.rs"
+const = "PROTOCOL_VERSION"
+reason = "Test harness, compiled only under cfg(test)"
+
+[[exempt]]
 path = "caudra-otel/src/encode/otlp.rs"
 const = "SCOPE_FIELD_VERSION"
 reason = "OTLP protobuf field number"
