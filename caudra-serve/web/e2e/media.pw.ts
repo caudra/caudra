@@ -72,7 +72,7 @@ async function openSession(page: Page, runtime: { binary: string; env: NodeJS.Pr
     window.WebSocket = class extends NativeSocket {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols)
-        if (String(url).endsWith("/api/acp")) (window as unknown as MediaWindow).mediaSocket = this
+        if (String(url).endsWith("/api/acp?node=self")) (window as unknown as MediaWindow).mediaSocket = this
       }
     }
   })
@@ -272,7 +272,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     const hash = createHash("sha256").update(bytes).digest("hex")
     if (kind === "audio") {
       let first = true
-      await page.route(`**/api/media/${hash}/play-ticket`, async (route) => {
+      await page.route(`**/api/n/self/media/${hash}/play-ticket`, async (route) => {
         const response = await route.fetch()
         const ticket = await response.json()
         if (first) ticket.expiresAt = new Date(Date.now() + 3_000).toISOString()
@@ -301,7 +301,7 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
     const stored = page.getByRole("dialog", { name: `Attached ${kind}`, exact: true })
     if (kind === "audio") {
       const audio = stored.locator("audio")
-      await expect(audio).toHaveAttribute("src", new RegExp(`/api/media/${hash}/play\\?ticket=`))
+      await expect(audio).toHaveAttribute("src", new RegExp(`/api/n/self/media/${hash}/play\\?ticket=`))
       await expect(audio).toHaveAttribute("preload", "none")
       expect(playbackRanges).toHaveLength(0)
       const original = await audio.getAttribute("src")

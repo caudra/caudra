@@ -27,7 +27,7 @@ use super::{ApiError, NOT_RUNNING, devtools_scope, viewer_scope};
 use crate::acp_socket::{
     CONNECTION_UPGRADE, Handshake, TOO_MANY_SOCKETS, WEBSOCKET, accept, handshake_key, send,
 };
-use crate::routes::AppState;
+use crate::node::NodeState;
 
 pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
 const HANDSHAKE: Handshake = Handshake {
@@ -54,7 +54,7 @@ fn config(max_message: usize) -> WebSocketConfig {
 }
 
 pub(super) async fn viewer(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((project, kind)): Path<(String, ViewerKind)>,
     mut request: Request,
 ) -> Response {
@@ -85,7 +85,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind, resources(&project)) => (),
+                _ = watch(socket, supervisor, kind, resources(&state.prefix, &project)) => (),
             }
         }
         drop(slot);
@@ -136,7 +136,7 @@ async fn watch(socket: Socket, supervisor: Arc<Supervisor>, kind: ViewerKind, re
 /// ticket in the path, minted with a device token for this tab, is the credential, and works
 /// once.
 pub(super) async fn devtools(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((project, tab, ticket)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {

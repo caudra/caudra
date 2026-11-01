@@ -162,7 +162,7 @@ test("file suggestions use the authenticated quick-open interface and preserve r
     "src/lib.ts",
     "src/main.ts"
   ])
-  expect(requests).toEqual(["/api/worktrees/tree%20id/quick-open?q=src%2F"])
+  expect(requests).toEqual(["/api/n/self/worktrees/tree%20id/quick-open?q=src%2F"])
 })
 
 test("only a missing file endpoint falls back to no results", async () => {

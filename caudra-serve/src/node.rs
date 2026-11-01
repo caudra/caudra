@@ -1,0 +1,163 @@
+//! The services a node holds behind the hub: sessions, projects, files, git,
+//! terminals, media and the browser. The hub authenticates each request, then
+//! hands it to the node its path names under `/api/n/<node>/`, with the path
+//! made relative to that prefix and what it learned of the caller attached.
+//! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::middleware;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use caudra_storage::StateDir;
+use futures_util::FutureExt;
+use futures_util::future::BoxFuture;
+use hyper::service::Service;
+use hyper_util::service::TowerToHyperService;
+use tokio_util::sync::CancellationToken;
+
+use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
+use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
+use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
+use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
+use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
+use crate::terminal::{
+    self, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
+};
+use crate::{browser, media, workbench};
+
+/// The node `caudra serve` holds in its own process.
+pub(crate) const SELF_NODE: &str = "self";
+/// What every node's paths sit under, followed by the node's id.
+pub(crate) const NODES_PREFIX: &str = "/api/n/";
+/// Where the hub serves the node services of [`SELF_NODE`].
+pub(crate) const SELF_PREFIX: &str = "/api/n/self";
+
+/// Something that holds sessions and serves them to the hub: ACP for each
+/// browser socket, and its HTTP services for every path under its prefix.
+pub(crate) trait Node: Send + Sync {
+    /// Serves one more ACP client, as [`AcpConnector::connect`] does.
+    fn connect_acp(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64>;
+
+    /// Answers one request the hub admitted, its path relative to the node's
+    /// prefix and its [`Caller`] attached. A request that upgrades to a
+    /// socket carries its upgrade along.
+    fn http(&self, request: Request) -> BoxFuture<'static, Response>;
+}
+
+/// What the hub learned of a request before handing it to a node: who sent
+/// it, and whether it came from a page the hub served, or from the command
+/// line with the secret. Each node route decides which of these it needs.
+#[derive(Clone)]
+pub(crate) struct Caller {
+    pub principal: Option<Principal>,
+    pub same_origin: bool,
+}
+
+/// The nodes the hub routes to, by id.
+pub(crate) struct Nodes(HashMap<String, Arc<dyn Node>>);
+
+impl Nodes {
+    /// The hub with only its own node.
+    pub(crate) fn of_self(node: Arc<dyn Node>) -> Self {
+        Self(HashMap::from([(SELF_NODE.to_owned(), node)]))
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<Arc<dyn Node>> {
+        self.0.get(id).cloned()
+    }
+}
+
+/// What the node services of an in-process node share. `prefix` is where
+/// the hub serves them, which the URLs they hand out start with.
+pub(crate) struct NodeState {
+    pub auth: Arc<Auth>,
+    pub stop: CancellationToken,
+    pub sockets: Arc<Sockets>,
+    pub host: Arc<dyn AcpConnector>,
+    pub terminals: Arc<Terminals>,
+    pub state_dir: StateDir,
+    pub projects: Projects,
+    pub take_overs: TakeOvers,
+    pub prefix: String,
+}
+
+/// A node in the hub's process: its ACP host and the services over it.
+pub(crate) struct LocalNode {
+    host: Arc<dyn AcpConnector>,
+    services: Router,
+}
+
+impl LocalNode {
+    pub(crate) fn new(state: NodeState) -> Self {
+        Self {
+            host: Arc::clone(&state.host),
+            services: services(Arc::new(state)),
+        }
+    }
+}
+
+impl Node for LocalNode {
+    fn connect_acp(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
+        self.host.connect(input, output, max_line)
+    }
+
+    fn http(&self, request: Request) -> BoxFuture<'static, Response> {
+        TowerToHyperService::new(self.services.clone())
+            .call(request)
+            .map(|answered| match answered {
+                Ok(response) => response,
+                Err(infallible) => match infallible {},
+            })
+            .boxed()
+    }
+}
+
+/// Every node route. Most need a [`Principal`] and a request from a page the
+/// hub served; the ticketed ones need only the latter, and the ones that
+/// sandboxed frames reach need neither.
+fn services(state: Arc<NodeState>) -> Router {
+    let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
+    let credentialed = Router::new()
+        .merge(workbench::routes())
+        .merge(browser::routes())
+        .route(SEARCH_PATH, get(sessions::search))
+        .route(HELD_PATH, get(sessions::held))
+        .route(PROJECTS_PATH, get(sessions::projects))
+        .route(
+            projects::PROJECTS_PATH,
+            get(projects::list).post(projects::add),
+        )
+        .route(
+            PROJECT_WORKTREES_PATH,
+            get(projects::worktrees).post(projects::create),
+        )
+        .route(WORKTREE_PATH, delete(projects::remove))
+        .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
+        .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
+        .route(
+            SESSION_PATH,
+            get(projects::session_directory).patch(sessions::arrange),
+        )
+        .route(TAKE_OVER_PATH, post(take_over::take_over))
+        .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
+        .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
+        .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
+        .merge(command_line)
+        .route_layer(middleware::from_fn(require_principal));
+    let same_origin = Router::new()
+        .merge(workbench::ticketed_routes())
+        .merge(browser::socket_routes())
+        .route(TERMINAL_CONNECT_PATH, get(terminal::connect))
+        .merge(credentialed)
+        .route_layer(middleware::from_fn(require_admitted_origin));
+    Router::new()
+        .merge(browser::frame_routes())
+        .merge(media::routes())
+        .merge(same_origin)
+        .with_state(state)
+}

@@ -112,7 +112,7 @@ async function canvasClick(page: Page, x: number, y: number, phone: boolean) {
 async function agent(runtime: Runtime, request: object) {
   const path = join(runtime.env.XDG_STATE_HOME, runtime.env.CAUDRA_NAMESPACE, "serve.json")
   const record = JSON.parse(await readFile(path, "utf8"))
-  const response = await fetch(`${record.url}/api/browser/agent`, {
+  const response = await fetch(`${record.url}/api/n/self/browser/agent`, {
     method: "POST",
     headers: { Authorization: `Bearer ${record.secret}`, "Content-Type": "application/json" },
     body: JSON.stringify({ version: AGENT_PROTOCOL_VERSION, directory: runtime.project, request })
@@ -287,7 +287,7 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
       path: join(process.env.E2E_ARTIFACTS!, `browser-${info.project.name}.png`),
       animations: "disabled"
     })
-    await page.route("**/api/browser/*/status", async (route) => {
+    await page.route("**/api/n/self/browser/*/status", async (route) => {
       const response = await route.fetch()
       const status = await response.json()
       await route.fulfill({
@@ -358,7 +358,7 @@ test("a browser running without Chromium's sandbox keeps a warning in the panel"
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   await signIn(page, runtime)
   const status = page.waitForResponse((response) =>
-    /^\/api\/browser\/[^/]+\/status$/.test(new URL(response.url()).pathname)
+    /^\/api\/n\/self\/browser\/[^/]+\/status$/.test(new URL(response.url()).pathname)
   )
   await browserPanel(page, info.project.name === "phone")
   const { unsandboxed } = await (await status).json()
@@ -462,7 +462,7 @@ test("browser download asks for consent and shows progress without downloading",
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   let consent: unknown = null
   let installed = false
-  await page.route("**/api/browser/*/status", (route) =>
+  await page.route("**/api/n/self/browser/*/status", (route) =>
     route.fulfill({
       json: {
         executable: null,
@@ -478,7 +478,7 @@ test("browser download asks for consent and shows progress without downloading",
       }
     })
   )
-  await page.route("**/api/browser/install", (route) => {
+  await page.route("**/api/n/self/browser/install", (route) => {
     consent = route.request().postDataJSON()
     installed = true
     return route.fulfill({ status: 202, json: { state: "resolving" } })

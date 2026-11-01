@@ -20,14 +20,14 @@ use serde::Serialize;
 use tokio::task;
 use url::form_urlencoded;
 
+use crate::node::NodeState;
 use crate::projects::{Change, ProjectError, Projects};
 use crate::removals::{Access, Using};
-use crate::routes::AppState;
 
-pub(crate) const PLAY_PATH: &str = "/api/worktrees/{id}/play";
-pub(crate) const SVG_FRAME_PATH: &str = "/api/worktrees/{id}/svg-frame";
-const PLAY_TICKET_PATH: &str = "/api/worktrees/{id}/play-ticket";
-const SVG_FRAME_TICKET_PATH: &str = "/api/worktrees/{id}/svg-frame-ticket";
+pub(crate) const PLAY_PATH: &str = "/worktrees/{id}/play";
+pub(crate) const SVG_FRAME_PATH: &str = "/worktrees/{id}/svg-frame";
+const PLAY_TICKET_PATH: &str = "/worktrees/{id}/play-ticket";
+const SVG_FRAME_TICKET_PATH: &str = "/worktrees/{id}/svg-frame-ticket";
 const ID_SEGMENT: &str = "{id}";
 const PATH_FIELD: &str = "path";
 const INCLUDE_IGNORED_FIELD: &str = "include_ignored";
@@ -123,7 +123,7 @@ struct Admission {
     _change: Change,
 }
 
-async fn admit(state: Arc<AppState>, id: String, access: Access) -> Result<Admission, ApiError> {
+async fn admit(state: Arc<NodeState>, id: String, access: Access) -> Result<Admission, ApiError> {
     let change = state
         .projects
         .changing()
@@ -149,7 +149,7 @@ async fn admit(state: Arc<AppState>, id: String, access: Access) -> Result<Admis
 }
 
 async fn run<T: Send + 'static>(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     id: String,
     access: Access,
     work: impl FnOnce(&Root, &Projects) -> Result<T, ApiError> + Send + 'static,
@@ -164,54 +164,58 @@ async fn run<T: Send + 'static>(
     .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
 }
 
-pub(crate) fn routes() -> Router<Arc<AppState>> {
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route("/api/worktrees/{id}/tree", get(files::tree))
-        .route("/api/worktrees/{id}/read", get(files::read))
-        .route("/api/worktrees/{id}/write", post(files::write))
-        .route("/api/worktrees/{id}/create", post(files::create))
-        .route("/api/worktrees/{id}/rename", post(files::rename))
-        .route("/api/worktrees/{id}/delete", post(files::delete))
-        .route("/api/worktrees/{id}/quick-open", get(files::quick_open))
-        .route(
-            "/api/worktrees/{id}/replace/preview",
-            post(replace::preview),
-        )
-        .route("/api/worktrees/{id}/replace/apply", post(replace::apply))
-        .route("/api/worktrees/{id}/git/status", get(git::status))
-        .route("/api/worktrees/{id}/git/log", get(git::log))
-        .route("/api/worktrees/{id}/git/diff", get(git::diff))
-        .route("/api/worktrees/{id}/git/stage", post(git::stage))
-        .route("/api/worktrees/{id}/git/unstage", post(git::unstage))
-        .route("/api/worktrees/{id}/git/discard", post(git::discard))
-        .route("/api/worktrees/{id}/git/commit", post(git::commit))
-        .route("/api/worktrees/{id}/git/push", post(git::push))
-        .route("/api/worktrees/{id}/git/pull", post(git::pull))
-        .route("/api/worktrees/{id}/git/branches", get(git::branches))
-        .route("/api/worktrees/{id}/{stream}/ticket", post(streams::ticket))
+        .route("/worktrees/{id}/tree", get(files::tree))
+        .route("/worktrees/{id}/read", get(files::read))
+        .route("/worktrees/{id}/write", post(files::write))
+        .route("/worktrees/{id}/create", post(files::create))
+        .route("/worktrees/{id}/rename", post(files::rename))
+        .route("/worktrees/{id}/delete", post(files::delete))
+        .route("/worktrees/{id}/quick-open", get(files::quick_open))
+        .route("/worktrees/{id}/replace/preview", post(replace::preview))
+        .route("/worktrees/{id}/replace/apply", post(replace::apply))
+        .route("/worktrees/{id}/git/status", get(git::status))
+        .route("/worktrees/{id}/git/log", get(git::log))
+        .route("/worktrees/{id}/git/diff", get(git::diff))
+        .route("/worktrees/{id}/git/stage", post(git::stage))
+        .route("/worktrees/{id}/git/unstage", post(git::unstage))
+        .route("/worktrees/{id}/git/discard", post(git::discard))
+        .route("/worktrees/{id}/git/commit", post(git::commit))
+        .route("/worktrees/{id}/git/push", post(git::push))
+        .route("/worktrees/{id}/git/pull", post(git::pull))
+        .route("/worktrees/{id}/git/branches", get(git::branches))
+        .route("/worktrees/{id}/{stream}/ticket", post(streams::ticket))
         .route(PLAY_TICKET_PATH, post(files::play_ticket))
         .route(SVG_FRAME_TICKET_PATH, post(files::svg_frame_ticket))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
 }
 
 /// The routes a ticket opens instead of a bearer token.
-pub(crate) fn ticketed_routes() -> Router<Arc<AppState>> {
+pub(crate) fn ticketed_routes() -> Router<Arc<NodeState>> {
     Router::new()
-        .route(
-            "/api/worktrees/{id}/{stream}/connect",
-            get(streams::connect),
-        )
+        .route("/worktrees/{id}/{stream}/connect", get(streams::connect))
         .route(PLAY_PATH, get(files::play))
         .route(SVG_FRAME_PATH, get(files::svg_frame))
 }
 
-/// Where `route` serves the file at `path`, which a ticket for that file is
-/// minted for.
-pub(crate) fn file_scope(route: &str, id: &str, path: &str, include_ignored: bool) -> String {
+/// Where `route` of the node under `prefix` serves the file at `path`, which
+/// a ticket for that file is minted for.
+pub(crate) fn file_scope(
+    prefix: &str,
+    route: &str,
+    id: &str,
+    path: &str,
+    include_ignored: bool,
+) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair(PATH_FIELD, path);
     if include_ignored {
         query.append_pair(INCLUDE_IGNORED_FIELD, INCLUDED);
     }
-    format!("{}?{}", route.replace(ID_SEGMENT, id), query.finish())
+    format!(
+        "{prefix}{}?{}",
+        route.replace(ID_SEGMENT, id),
+        query.finish()
+    )
 }

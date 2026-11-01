@@ -18,11 +18,11 @@ use serde::Deserialize;
 
 use super::{ANY_ORIGIN, ApiError, known};
 use crate::auth::{Principal, random_token};
-use crate::routes::AppState;
+use crate::node::NodeState;
 
-pub(super) const FRAME_TICKET_PATH: &str = "/api/browser/{project}/dom/frame-ticket";
-pub(super) const FRAME_PATH: &str = "/api/browser/{project}/dom/frame/{capability}";
-pub(super) const RESOURCE_PATH: &str = "/api/browser/{project}/dom/res/{capability}/{id}";
+pub(super) const FRAME_TICKET_PATH: &str = "/browser/{project}/dom/frame-ticket";
+pub(super) const FRAME_PATH: &str = "/browser/{project}/dom/frame/{capability}";
+pub(super) const RESOURCE_PATH: &str = "/browser/{project}/dom/res/{capability}/{id}";
 const TEMPLATE: &str = include_str!("../../web/src/browser/dom-frame/frame.html");
 const NONCE_PLACEHOLDER: &str = "__CAUDRA_DOM_NONCE__";
 const REPLAYER_PLACEHOLDER: &str = "__CAUDRA_DOM_REPLAYER__";
@@ -42,15 +42,16 @@ pub(super) struct FrameQuery {
     ticket: Option<String>,
 }
 
-pub(super) fn resources(project: &str) -> String {
-    format!("/api/browser/{project}/dom/res")
+/// Where the node under `prefix` serves the resources of `project`'s DOM views.
+pub(super) fn resources(prefix: &str, project: &str) -> String {
+    format!("{prefix}/browser/{project}/dom/res")
 }
 
 fn frame_scope(project: &str, capability: &str) -> String {
     format!("browser/{project}/dom-frame/{capability}")
 }
 
-fn capability(state: &AppState, project: &str, id: &str) -> Option<Arc<Capability>> {
+fn capability(state: &NodeState, project: &str, id: &str) -> Option<Arc<Capability>> {
     state
         .projects
         .browsers()
@@ -61,8 +62,8 @@ fn capability(state: &AppState, project: &str, id: &str) -> Option<Arc<Capabilit
 
 /// The frame may run only the script that carries this response's nonce, and load only what
 /// the capability serves.
-pub(super) fn frame_policy(host: &str, project: &str, capability: &str, nonce: &str) -> String {
-    let served = format!("{host}{}/{capability}/", resources(project));
+pub(super) fn frame_policy(host: &str, resources: &str, capability: &str, nonce: &str) -> String {
+    let served = format!("{host}{resources}/{capability}/");
     [
         "sandbox allow-scripts".to_owned(),
         "default-src 'none'".to_owned(),
@@ -84,7 +85,7 @@ pub(super) fn frame_policy(host: &str, project: &str, capability: &str, nonce: &
 }
 
 pub(super) async fn frame_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
     Extension(holder): Extension<Principal>,
     Json(request): Json<DomFrameTicketRequest>,
@@ -102,7 +103,8 @@ pub(super) async fn frame_ticket(
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     Ok(Json(DomFrameTicketReply {
         url: format!(
-            "/api/browser/{project}/dom/frame/{}?ticket={}",
+            "{}/browser/{project}/dom/frame/{}?ticket={}",
+            state.prefix,
             request.capability,
             ticket.expose()
         ),
@@ -111,7 +113,7 @@ pub(super) async fn frame_ticket(
 
 /// The frame document, once per ticket, with a fresh nonce.
 pub(super) async fn frame(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((project, id)): Path<(String, String)>,
     Query(query): Query<FrameQuery>,
     headers: HeaderMap,
@@ -130,8 +132,13 @@ pub(super) async fn frame(
         .and_then(|host| host.to_str().ok())
         .ok_or(StatusCode::BAD_REQUEST)?;
     let nonce = random_token().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let policy = HeaderValue::from_str(&frame_policy(host, &project, &id, &nonce))
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let policy = HeaderValue::from_str(&frame_policy(
+        host,
+        &resources(&state.prefix, &project),
+        &id,
+        &nonce,
+    ))
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
     let page = TEMPLATE
         .replace(NONCE_PLACEHOLDER, &nonce)
         .replace(REPLAYER_PLACEHOLDER, REPLAYER_SCRIPT);
@@ -149,7 +156,7 @@ pub(super) async fn frame(
 /// loads fonts in CORS mode, and the capability in the path is the credential, so any origin may
 /// read it.
 pub(super) async fn resource(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((project, id, number)): Path<(String, String, String)>,
 ) -> Result<Response, StatusCode> {
     let number: u32 = number.parse().map_err(|_| StatusCode::NOT_FOUND)?;

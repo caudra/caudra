@@ -4,6 +4,7 @@ import { z } from "zod"
 import { toolOutputSchema, type ToolOutput } from "@/acp/structured"
 import type { ChatItem } from "@/chat/types"
 import { documentSchema, mediaHashSchema, storedMediaSchema, type StoredMedia } from "./schema"
+import { SELF_PREFIX } from "@/lib/node"
 
 export type StoredSource = StoredMedia & { type: "media" }
 export type FileSource = {
@@ -256,5 +257,5 @@ export function worktreeImageUrl(
     relative.split("/").some((part) => part === "..")
   )
     return null
-  return `/api/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
+  return `${SELF_PREFIX}/worktrees/${encodeURIComponent(tree.id)}/read?${new URLSearchParams({ path: relative })}`
 }

@@ -25,6 +25,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
 use crate::auth::LOCALHOST;
+use crate::node::SELF_PREFIX;
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::{ServeError, ServeRecord};
 
@@ -86,7 +87,7 @@ impl Client {
         let body = serde_json::to_vec(call).map_err(failed(record))?;
         let reply = self.post(
             record,
-            AGENT_PATH,
+            &format!("{SELF_PREFIX}{AGENT_PATH}"),
             Body::from(body),
             MAX_AGENT_REPLY_BYTES,
             timeout,
@@ -97,7 +98,7 @@ impl Client {
     fn post(
         &self,
         record: &ServeRecord,
-        path: &'static str,
+        path: &str,
         body: Body,
         max_reply: usize,
         timeout: Duration,
@@ -119,7 +120,7 @@ fn parse<T: DeserializeOwned>(record: &ServeRecord, reply: &[u8]) -> Result<T, S
 
 async fn exchange(
     record: &ServeRecord,
-    path: &'static str,
+    path: &str,
     body: Body,
     max_reply: usize,
 ) -> Result<Bytes, ServeError> {

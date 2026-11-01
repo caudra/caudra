@@ -84,12 +84,12 @@ describe("opaque DOM frame messages", () => {
       "p",
       async (path, init) => {
         sent.push([path, JSON.parse(String(init?.body))])
-        return Response.json({ url: "/api/browser/p/dom/frame/cap?ticket=single-use" })
+        return Response.json({ url: "/api/n/self/browser/p/dom/frame/cap?ticket=single-use" })
       },
       { protocol: "https:", host: "caudra.test" }
     )
-    expect(await client.domFrame("cap")).toBe("/api/browser/p/dom/frame/cap?ticket=single-use")
-    expect(sent).toEqual([["/api/browser/p/dom/frame-ticket", { capability: "cap" }]])
+    expect(await client.domFrame("cap")).toBe("/api/n/self/browser/p/dom/frame/cap?ticket=single-use")
+    expect(sent).toEqual([["/api/n/self/browser/p/dom/frame-ticket", { capability: "cap" }]])
   })
 })
 

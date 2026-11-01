@@ -203,7 +203,7 @@ impl RegionJob {
 struct DomViewer {
     supervisor: Arc<Supervisor>,
     browser: Arc<Browser>,
-    /// `/api/browser/{project}/dom/res/`, under which the copy's resources are.
+    /// `/api/n/<node>/browser/{project}/dom/res/`, under which the copy's resources are.
     resources: String,
     viewport: Viewport,
     attached: Option<Attached>,

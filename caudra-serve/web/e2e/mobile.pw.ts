@@ -162,7 +162,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
 
   const sent: Buffer[] = []
   page.on("websocket", (socket) => {
-    if (socket.url().includes("/api/terminals/")) socket.on("framesent", ({ payload }) => { if (typeof payload !== "string") sent.push(payload) })
+    if (socket.url().includes("/api/n/self/terminals/")) socket.on("framesent", ({ payload }) => { if (typeof payload !== "string") sent.push(payload) })
   })
   await tabs.getByRole("button", { name: "Terminal", exact: true }).click()
   await page.getByTestId("new-terminal").click()

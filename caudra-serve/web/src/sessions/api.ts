@@ -10,6 +10,7 @@ import {
   type SessionChange,
 } from "@/sessions/meta"
 import type { Fetch, TokenStorage } from "@/store/shell"
+import { SELF_PREFIX } from "@/lib/node"
 
 /** A session as the sidebar lists it, named by its first prompt. */
 export interface ListedSession extends Partial<SessionArrangement> {
@@ -52,11 +53,11 @@ export interface SessionPage {
   nextCursor: string | null
 }
 
-export const SEARCH_PATH = "/api/sessions/search"
-export const HELD_PATH = "/api/sessions/held"
+export const SEARCH_PATH = `${SELF_PREFIX}/sessions/search`
+export const HELD_PATH = `${SELF_PREFIX}/sessions/held`
 
 export function sessionPath(sessionId: string): string {
-  return `/api/sessions/${encodeURIComponent(sessionId)}`
+  return `${SELF_PREFIX}/sessions/${encodeURIComponent(sessionId)}`
 }
 
 export function takeOverPath(sessionId: string): string {

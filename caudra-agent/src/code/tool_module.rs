@@ -156,7 +156,7 @@ Before you reply with a chart or mockup, check it with `render.screenshot`, whic
             returns: Type::Dict,
             replay_safe: false,
             read_first: true,
-            page: "Publishes up to 2 MiB of HTML. Returns `{ media, url, title }`, where `media` holds `sha256` and `bytes`, `url` is the relative authenticated `/api/media/<sha256>` address, and `title` is optional. The TUI shows a link to a sandboxed local preview. Example: `const page = await render.html(\"<h1>Results</h1><p>All checks passed.</p>\", { title: \"Results\" })`.",
+            page: "Publishes up to 2 MiB of HTML. Returns `{ media, url, title }`, where `media` holds `sha256` and `bytes`, `url` is the relative authenticated `/api/n/self/media/<sha256>` address, and `title` is optional. The TUI shows a link to a sandboxed local preview. Example: `const page = await render.html(\"<h1>Results</h1><p>All checks passed.</p>\", { title: \"Results\" })`.",
         },
         MemberDoc {
             name: "screenshot",

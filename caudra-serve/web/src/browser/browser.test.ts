@@ -85,8 +85,8 @@ describe("browser client", () => {
     const frontend = await client.devtools(TAB)
 
     expect(sent).toEqual([
-      { path: "/api/browser/p%201/status", body: null },
-      { path: "/api/browser/p%201/devtools-ticket", body: { tab: TAB } },
+      { path: "/api/n/self/browser/p%201/status", body: null },
+      { path: "/api/n/self/browser/p%201/devtools-ticket", body: { tab: TAB } },
     ])
     expect(frontend).toBe(`${golden.devtoolsTicketReply.frontend}?wss=${HOST}${golden.devtoolsTicketReply.socket}`)
   })

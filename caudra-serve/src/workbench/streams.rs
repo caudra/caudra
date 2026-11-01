@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::{
 use super::{Access, ApiError, run};
 use crate::acp_socket::{Handshake, TOO_MANY_SOCKETS, TicketReply, accept, send};
 use crate::auth::Principal;
-use crate::routes::AppState;
+use crate::node::NodeState;
 
 pub(super) const PROTOCOL: &str = "caudra.workbench";
 const HANDSHAKE: Handshake = Handshake {
@@ -128,7 +128,7 @@ struct Search {
 }
 
 pub(super) async fn ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((id, kind)): Path<(String, StreamKind)>,
     Extension(holder): Extension<Principal>,
 ) -> Result<Json<TicketReply>, ApiError> {
@@ -141,7 +141,7 @@ pub(super) async fn ticket(
 }
 
 pub(super) async fn connect(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((id, kind)): Path<(String, StreamKind)>,
     Query(query): Query<WatchQuery>,
     mut request: Request,
@@ -198,7 +198,7 @@ async fn emit(socket: &mut Socket, output: &Output) -> bool {
 
 async fn serve(
     socket: &mut Socket,
-    state: &Arc<AppState>,
+    state: &Arc<NodeState>,
     id: &str,
     kind: StreamKind,
     root: PathBuf,
@@ -210,7 +210,7 @@ async fn serve(
     }
 }
 
-async fn search(socket: &mut Socket, state: &Arc<AppState>, id: &str) {
+async fn search(socket: &mut Socket, state: &Arc<NodeState>, id: &str) {
     if !emit(socket, &Output::Ready).await {
         return;
     }
@@ -282,7 +282,7 @@ async fn search(socket: &mut Socket, state: &Arc<AppState>, id: &str) {
     }
 }
 
-async fn start(state: Arc<AppState>, id: String, input: Input) -> Result<Search, ApiError> {
+async fn start(state: Arc<NodeState>, id: String, input: Input) -> Result<Search, ApiError> {
     run(state, id, Access::Read, move |root, _| {
         let Input::Search {
             id: request,
@@ -328,7 +328,7 @@ async fn start(state: Arc<AppState>, id: String, input: Input) -> Result<Search,
     .await
 }
 
-async fn watch(socket: &mut Socket, state: &Arc<AppState>, root: PathBuf, include_ignored: bool) {
+async fn watch(socket: &mut Socket, state: &Arc<NodeState>, root: PathBuf, include_ignored: bool) {
     let Some(mut watcher) = Watch::start_with_ignored(&root, include_ignored) else {
         emit(
             socket,

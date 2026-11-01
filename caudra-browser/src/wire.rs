@@ -275,7 +275,7 @@ pub struct RegionHeader {
     pub part: [f64; 4],
 }
 
-/// The body of `POST /api/browser/{project}/dom/frame-ticket`.
+/// The body of `POST /api/n/<node>/browser/{project}/dom/frame-ticket`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DomFrameTicketRequest {
@@ -599,7 +599,7 @@ pub struct FrameHeader {
     pub still: bool,
 }
 
-/// The body of `POST /api/browser/{project}/ticket`, which mints the ticket a viewer socket offers.
+/// The body of `POST /api/n/<node>/browser/{project}/ticket`, which mints the ticket a viewer socket offers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TicketRequest {
@@ -607,7 +607,7 @@ pub struct TicketRequest {
     pub kind: ViewerKind,
 }
 
-/// The body of `POST /api/browser/{project}/devtools-ticket`.
+/// The body of `POST /api/n/<node>/browser/{project}/devtools-ticket`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevtoolsTicketRequest {
@@ -624,7 +624,7 @@ pub struct DevtoolsTicketReply {
     pub socket: String,
 }
 
-/// `GET /api/browser/{project}/status`.
+/// `GET /api/n/<node>/browser/{project}/status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrowserStatus {
@@ -642,7 +642,7 @@ pub struct BrowserStatus {
     pub install: InstallProgress,
 }
 
-/// The body of `POST /api/browser/install`: the user's own go-ahead to download Chrome for Testing.
+/// The body of `POST /api/n/<node>/browser/install`: the user's own go-ahead to download Chrome for Testing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstallRequest {

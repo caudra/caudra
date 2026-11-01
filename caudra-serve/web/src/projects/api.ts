@@ -1,14 +1,15 @@
 import { signedIn } from "@/lib/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
+import { SELF_PREFIX } from "@/lib/node"
 
-export const PROJECTS_PATH = "/api/projects"
+export const PROJECTS_PATH = `${SELF_PREFIX}/projects`
 
 export function projectWorktreesPath(projectId: string): string {
   return `${PROJECTS_PATH}/${encodeURIComponent(projectId)}/worktrees`
 }
 
 export function worktreePath(worktreeId: string): string {
-  return `/api/worktrees/${encodeURIComponent(worktreeId)}`
+  return `${SELF_PREFIX}/worktrees/${encodeURIComponent(worktreeId)}`
 }
 
 /** A project's or a worktree's row: its root, and where the server lists

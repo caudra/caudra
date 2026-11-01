@@ -57,7 +57,7 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   context.on("request", (request) => {
     const url = new URL(request.url())
     if (url.origin !== runtime.origin) external.push(request.url())
-    else if (/\/api\/worktrees\/[^/]+\/read$/.test(url.pathname)) reads.push(url.searchParams.get("path")!)
+    else if (/\/api\/n\/self\/worktrees\/[^/]+\/read$/.test(url.pathname)) reads.push(url.searchParams.get("path")!)
   })
   const screenshot = (name: string) => page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-w8b-${name}.png`), animations: "disabled" })
 

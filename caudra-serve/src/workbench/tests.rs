@@ -29,9 +29,11 @@ use super::replace::{MAX_PREVIEW_BYTES, MAX_PREVIEW_MATCHES};
 use super::streams::{Output, PROTOCOL};
 use crate::SERVE_LIMITS;
 use crate::media::{self, PLAYBACK_CACHE};
+use crate::node::SELF_PREFIX;
+use crate::projects::PROJECTS_PATH;
 use crate::removals::{Access, Removals};
 use crate::routes::NO_REFERRER;
-use crate::test_server::{Reply, TestServer, projects_of};
+use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
 const FILE: &str = "hello.txt";
 const ORIGINAL: &str = "hello workbench\n";
@@ -104,7 +106,7 @@ impl Fixture {
         });
         let removals = receiver.recv().unwrap();
         let token = server.device_token();
-        let reply = server.send(Method::POST, "/api/projects", |request| {
+        let reply = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
             request
                 .bearer_auth(&token)
                 .json(&json!({"path": root.path()}))
@@ -122,7 +124,7 @@ impl Fixture {
     }
 
     fn url(&self, suffix: &str) -> String {
-        format!("/api/worktrees/{}/{suffix}", self.id)
+        format!("{SELF_PREFIX}/worktrees/{}/{suffix}", self.id)
     }
 
     fn get(&self, suffix: &str) -> Reply {

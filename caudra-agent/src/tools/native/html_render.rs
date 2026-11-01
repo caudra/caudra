@@ -28,6 +28,7 @@ pub const DESCRIPTION: &str = "Publish an HTML page in the session through `awai
 pub const UNAVAILABLE: &str = "render is unavailable. Enable experimental.serve and use the TUI or an ACP client with caudra/structuredOutput enabled.";
 pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_TITLE: &str = "HTML preview";
+pub const SELF_MEDIA_PREFIX: &str = "/api/n/self/media/";
 const MAX_TITLE_BYTES: usize = 256;
 const PREVIEW_FILE_MODE: u32 = 0o600;
 const PREVIEW_DIRECTORY: &str = "renders";
@@ -314,7 +315,7 @@ fn save_png(shot: &Value, path: &Path) -> Result<Value, String> {
 }
 
 pub fn url(media: &StoredMedia) -> String {
-    format!("/api/media/{}", media.sha256)
+    format!("{SELF_MEDIA_PREFIX}{}", media.sha256)
 }
 
 /// A local wrapper preserves the iframe sandbox even when opened as a file.

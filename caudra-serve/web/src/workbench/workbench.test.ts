@@ -51,7 +51,7 @@ describe("workbench client", () => {
     await client.tree("src/a & b", true)
     token = "replacement"
     await client.tree()
-    expect(requests[0]?.path).toBe("/api/worktrees/worktree%20id/tree?path=src%2Fa+%26+b&include_ignored=true")
+    expect(requests[0]?.path).toBe("/api/n/self/worktrees/worktree%20id/tree?path=src%2Fa+%26+b&include_ignored=true")
     expect(requests[0]?.headers.get("authorization")).toBe(`Bearer ${TOKEN}`)
     expect(requests[1]?.headers.get("authorization")).toBe("Bearer replacement")
   })
@@ -158,8 +158,8 @@ describe("workbench client", () => {
     const files = preview.files.map(file => ({ path: file.path, expected_hash: file.hash }))
     const applied = await client.replaceApply({ ...request, files })
     expect(requests).toEqual([
-      { path: "/api/worktrees/id/replace/preview", body: request },
-      { path: "/api/worktrees/id/replace/apply", body: { ...request, files } },
+      { path: "/api/n/self/worktrees/id/replace/preview", body: request },
+      { path: "/api/n/self/worktrees/id/replace/apply", body: { ...request, files } },
     ])
     expect(applied.files.map(file => file.status)).toEqual(["replaced", "stale", "skipped", "skipped", "skipped"])
   })

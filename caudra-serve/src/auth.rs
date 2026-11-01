@@ -23,6 +23,7 @@ use crate::ServeError;
 use crate::acp_socket::single;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
+use crate::node::Caller;
 use crate::routes::AppState;
 use crate::terminal::TerminalId;
 
@@ -636,22 +637,50 @@ pub(crate) async fn require_same_origin(
     request: Request,
     next: Next,
 ) -> Response {
-    let headers = request.headers();
-    let reads =
-        matches!(*request.method(), Method::GET | Method::HEAD) && !headers.contains_key(UPGRADE);
-    if reads
-        || same_origin(headers, &state.allowed_origins)
-        || (!headers.contains_key(ORIGIN) && state.auth.holds_secret(headers))
+    if admits_origin(&state, &request) {
+        return next.run(request).await;
+    }
+    foreign_origin(&request)
+}
+
+/// The node route's half of [`require_same_origin`]: the hub judged the
+/// origin, and the node refuses what it did not admit.
+pub(crate) async fn require_admitted_origin(request: Request, next: Next) -> Response {
+    if request
+        .extensions()
+        .get::<Caller>()
+        .is_some_and(|caller| caller.same_origin)
     {
         return next.run(request).await;
     }
+    foreign_origin(&request)
+}
+
+fn admits_origin(state: &AppState, request: &Request) -> bool {
+    let headers = request.headers();
+    let reads =
+        matches!(*request.method(), Method::GET | Method::HEAD) && !headers.contains_key(UPGRADE);
+    reads
+        || same_origin(headers, &state.allowed_origins)
+        || (!headers.contains_key(ORIGIN) && state.auth.holds_secret(headers))
+}
+
+fn foreign_origin(request: &Request) -> Response {
     tracing::debug!(
-        origin = ?headers.get(ORIGIN),
+        origin = ?request.headers().get(ORIGIN),
         method = %request.method(),
-        route = route(&request),
+        route = route(request),
         "{FOREIGN_ORIGIN_REFUSED}"
     );
     (StatusCode::FORBIDDEN, FOREIGN_ORIGIN).into_response()
+}
+
+/// What the hub tells a node of the caller of `request`.
+pub(crate) fn caller(state: &AppState, request: &Request) -> Caller {
+    Caller {
+        principal: state.auth.principal(request.headers()),
+        same_origin: admits_origin(state, request),
+    }
 }
 
 /// The template of the route a request matched, never its path, which may carry a ticket or a
@@ -686,6 +715,21 @@ pub(crate) async fn require_credential(
     next.run(request).await
 }
 
+/// The node route's half of [`require_credential`]: the hub named the
+/// principal, if the request carried a credential that is still good.
+pub(crate) async fn require_principal(mut request: Request, next: Next) -> Response {
+    let principal = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(|caller| caller.principal.clone());
+    let Some(principal) = principal else {
+        tracing::debug!(route = route(&request), "{NO_CREDENTIAL_REFUSED}");
+        return unauthorized();
+    };
+    request.extensions_mut().insert(principal);
+    next.run(request).await
+}
+
 pub(crate) async fn require_cli(request: Request, next: Next) -> Response {
     if request.extensions().get::<Principal>() == Some(&Principal::Cli) {
         return next.run(request).await;
@@ -705,7 +749,7 @@ mod tests {
 
     use super::*;
     use crate::Access;
-    use crate::acp_socket::{ACP_PATH, TICKET_PATH};
+    use crate::acp_socket::TICKET_PATH;
     use crate::devices::{DEVICE_PATH, DEVICES_PATH, SIGN_OUT_NOT_SAVED, SIGN_OUT_UNTIL_RESTART};
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::instance::SERVE_DIRECTORY;
@@ -717,7 +761,7 @@ mod tests {
     use crate::terminal::{
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
     };
-    use crate::test_server::{PAGE_PATH, TestServer};
+    use crate::test_server::{PAGE_PATH, TestServer, own_acp_path, self_path};
 
     const WRONG_TOKEN: &str = "not-a-credential";
     const SEARCHED_WORD: &str = "deploy";
@@ -730,8 +774,8 @@ mod tests {
     const WRONG_CODE_FLOOD: usize = 1000;
     const TERMINAL: TerminalId = TerminalId::new(1);
     const OTHER_TERMINAL: TerminalId = TerminalId::new(2);
-    const SCOPE: &str = "/api/media/one/play";
-    const OTHER_SCOPE: &str = "/api/media/other/play";
+    const SCOPE: &str = "/api/n/self/media/one/play";
+    const OTHER_SCOPE: &str = "/api/n/self/media/other/play";
     const PLAYBACK_REQUESTS: usize = 3;
     const FOREIGN_PAGE: &str = "http://evil.example";
     const FOREIGN_NAME: &str = "evil.example";
@@ -745,12 +789,22 @@ mod tests {
     const SOCKETS_LEFT_OPEN: &str = "a signed-out device's sockets stayed open";
     const WEBSOCKET: &str = "websocket";
     const UPGRADE_TOKEN: &str = "Upgrade";
-    /// Every route under `/api` that a credential guards, each method it takes.
-    /// Kept by hand, as axum lists no router's routes: every `/api` route the
-    /// router gains must be listed here, or these tests never check it.
-    const API_ROUTES: [(Method, &str); 26] = [
+    /// Every hub route under `/api` that a credential guards, each method it
+    /// takes. Kept by hand, as axum lists no router's routes: every `/api`
+    /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
+    /// or these tests never check it.
+    const HUB_ROUTES: [(Method, &str); 8] = [
         (Method::GET, INFO_PATH),
         (Method::POST, TICKET_PATH),
+        (Method::GET, STATUS_PATH),
+        (Method::GET, DEVICES_PATH),
+        (Method::DELETE, DEVICES_PATH),
+        (Method::DELETE, DEVICE_PATH),
+        (Method::POST, LOGIN_CODE_PATH),
+        (Method::POST, SHUTDOWN_PATH),
+    ];
+    /// Every node route that a credential guards, relative to its node.
+    const NODE_ROUTES: [(Method, &str); 18] = [
         (Method::GET, SEARCH_PATH),
         (Method::GET, HELD_PATH),
         (Method::GET, PROJECTS_PATH),
@@ -764,27 +818,32 @@ mod tests {
         (Method::GET, SESSION_PATH),
         (Method::PATCH, SESSION_PATH),
         (Method::POST, TAKE_OVER_PATH),
-        (Method::GET, STATUS_PATH),
         (Method::GET, TERMINALS_PATH),
         (Method::POST, TERMINALS_PATH),
         (Method::PUT, TERMINAL_PATH),
         (Method::DELETE, TERMINAL_PATH),
         (Method::POST, TERMINAL_TICKET_PATH),
-        (Method::GET, DEVICES_PATH),
-        (Method::DELETE, DEVICES_PATH),
-        (Method::DELETE, DEVICE_PATH),
-        (Method::POST, LOGIN_CODE_PATH),
-        (Method::POST, SHUTDOWN_PATH),
     ];
+
+    fn api_routes() -> impl Iterator<Item = (Method, String)> {
+        let hub = HUB_ROUTES.map(|(method, path)| (method, path.to_owned()));
+        let node = NODE_ROUTES.map(|(method, path)| (method, self_path(path)));
+        hub.into_iter().chain(node)
+    }
+
+    /// The two sockets, which take a ticket rather than `/api`'s credential.
+    fn socket_paths() -> [String; 2] {
+        [own_acp_path(), self_path(TERMINAL_CONNECT_PATH)]
+    }
+
     /// The routes outside `/api`'s credential: the page, the login, and the
-    /// two sockets, which take a ticket.
-    const OPEN_ROUTES: [(Method, &str); 4] = [
-        (Method::GET, PAGE_PATH),
-        (Method::POST, LOGIN_PATH),
-        (Method::GET, ACP_PATH),
-        (Method::GET, TERMINAL_CONNECT_PATH),
-    ];
-    const SOCKET_PATHS: [&str; 2] = [ACP_PATH, TERMINAL_CONNECT_PATH];
+    /// sockets.
+    fn open_routes() -> impl Iterator<Item = (Method, String)> {
+        [(Method::GET, PAGE_PATH), (Method::POST, LOGIN_PATH)]
+            .map(|(method, path)| (method, path.to_owned()))
+            .into_iter()
+            .chain(socket_paths().map(|path| (Method::GET, path)))
+    }
 
     enum Credential {
         Missing,
@@ -860,13 +919,15 @@ mod tests {
     fn api_answers_by_who_asks(credential: Credential, asker: Asker) {
         let server = TestServer::start();
         let header = header(&credential, &server);
-        let search = search_path(SEARCHED_WORD, None);
+        let search = self_path(&search_path(SEARCHED_WORD, None));
+        let held = self_path(HELD_PATH);
+        let projects = self_path(PROJECTS_PATH);
 
         for (method, path, browsers_may) in [
             (Method::GET, INFO_PATH, true),
             (Method::GET, &search, true),
-            (Method::GET, HELD_PATH, true),
-            (Method::GET, PROJECTS_PATH, true),
+            (Method::GET, &held, true),
+            (Method::GET, &projects, true),
             (Method::GET, DEVICES_PATH, true),
             (Method::POST, LOGIN_CODE_PATH, false),
             (Method::POST, SHUTDOWN_PATH, false),
@@ -899,7 +960,7 @@ mod tests {
         let server = TestServer::start();
         let header = header(&credential, &server);
 
-        for (method, path) in API_ROUTES {
+        for (method, path) in api_routes() {
             let path = path.replace(ID_SEGMENT, ANY_ID);
             let reply = server.send(method.clone(), &path, |request| match &header {
                 Some((name, value)) => request.header(name, value),
@@ -1306,12 +1367,11 @@ mod tests {
     fn every_change_and_socket_from_another_origin_is_refused() {
         let server = TestServer::start();
         let token = server.device_token();
-        let changes = API_ROUTES
-            .into_iter()
-            .chain(OPEN_ROUTES)
+        let changes = api_routes()
+            .chain(open_routes())
             .filter(|(method, _)| *method != Method::GET)
             .map(|(method, path)| (method, path, false));
-        let sockets = SOCKET_PATHS.map(|path| (Method::GET, path, true));
+        let sockets = socket_paths().map(|path| (Method::GET, path, true));
 
         for (method, path, upgrades) in changes.chain(sockets) {
             let path = path.replace(ID_SEGMENT, ANY_ID);
@@ -1337,7 +1397,7 @@ mod tests {
         let server = TestServer::start();
         let token = server.device_token();
 
-        for (method, path) in API_ROUTES.into_iter().chain(OPEN_ROUTES) {
+        for (method, path) in api_routes().chain(open_routes()) {
             let path = path.replace(ID_SEGMENT, ANY_ID);
             let reply = server.send(method.clone(), &path, |request| {
                 request.bearer_auth(&token).header(HOST, FOREIGN_NAME)

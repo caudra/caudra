@@ -39,20 +39,20 @@ use tokio::task::{self, JoinError};
 
 use crate::browser::Browsers;
 use crate::lifetime::Lifetime;
+use crate::node::NodeState;
 use crate::plain_text::plain;
 #[cfg(all(test, unix))]
 use crate::removals::Wait;
 use crate::removals::{
     Holders, HostClaim, IdleClose, Removals, Unsettled, Working, inside, judged,
 };
-use crate::routes::AppState;
 use crate::sessions::HostSessions;
 use crate::terminal::{Terminals, Unclaimed};
 
-pub(crate) const PROJECTS_PATH: &str = "/api/projects";
-pub(crate) const PROJECT_WORKTREES_PATH: &str = "/api/projects/{id}/worktrees";
-pub(crate) const WORKTREE_PATH: &str = "/api/worktrees/{id}";
-pub(crate) const SESSION_PATH: &str = "/api/sessions/{id}";
+pub(crate) const PROJECTS_PATH: &str = "/projects";
+pub(crate) const PROJECT_WORKTREES_PATH: &str = "/projects/{id}/worktrees";
+pub(crate) const WORKTREE_PATH: &str = "/worktrees/{id}";
+pub(crate) const SESSION_PATH: &str = "/sessions/{id}";
 /// The roots a user added, kept beside the other small values of the state
 /// directory, so they outlive the server.
 const ADDED_PROJECTS: StateKey = StateKey {
@@ -338,13 +338,13 @@ pub(crate) struct CreateWorktree {
 }
 
 pub(crate) async fn list(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<Project>>, ProjectError> {
     run(state, Projects::listing).await.map(Json)
 }
 
 pub(crate) async fn add(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Json(request): Json<AddProject>,
 ) -> Result<(StatusCode, Json<Project>), ProjectError> {
     let project = run(state, move |projects| projects.add(&request.path)).await?;
@@ -352,7 +352,7 @@ pub(crate) async fn add(
 }
 
 pub(crate) async fn worktrees(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     extract::Path(id): extract::Path<String>,
 ) -> Result<Json<Vec<Worktree>>, ProjectError> {
     run(state, move |projects| projects.worktrees(&id))
@@ -361,7 +361,7 @@ pub(crate) async fn worktrees(
 }
 
 pub(crate) async fn create(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     extract::Path(id): extract::Path<String>,
     Json(request): Json<CreateWorktree>,
@@ -375,7 +375,7 @@ pub(crate) async fn create(
 }
 
 pub(crate) async fn remove(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     extract::Path(id): extract::Path<String>,
 ) -> Result<StatusCode, ProjectError> {
@@ -384,11 +384,11 @@ pub(crate) async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/sessions/{id}`: where a saved session works, which a page asks
+/// `GET /api/n/<node>/sessions/{id}`: where a saved session works, which a page asks
 /// before it reopens a chat a removal closed. It answers once the removal
 /// has moved the session, so up to as long as one takes.
 pub(crate) async fn session_directory(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     extract::Path(id): extract::Path<String>,
 ) -> Result<Json<SessionDirectory>, ProjectError> {
@@ -399,7 +399,7 @@ pub(crate) async fn session_directory(
 /// Git and the session database block, so they run off the runtime's
 /// workers.
 pub(crate) async fn run<T: Send + 'static>(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     work: impl FnOnce(&Projects) -> Result<T, ProjectError> + Send + 'static,
 ) -> Result<T, ProjectError> {
     task::spawn_blocking(move || work(&state.projects)).await?
@@ -409,7 +409,7 @@ pub(crate) async fn run<T: Send + 'static>(
 /// queued until it ends, so a stop waits for it even once its request is
 /// gone. Refused once a stop began waiting.
 async fn change<T: Send + 'static>(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     work: impl FnOnce(&Projects) -> Result<T, ProjectError> + Send + 'static,
 ) -> Result<T, ProjectError> {
     #[cfg(test)]
@@ -1393,6 +1393,7 @@ mod tests {
     use crate::terminal::{OpenRequest, TerminalId, TerminalRefusal, Terminals};
     use crate::test_server::{
         FakeHost, Hosted, Stops, TestServer, UNFINISHED_BODY, projects_hosted_by, projects_of,
+        self_path,
     };
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError, Server};
 
@@ -3051,6 +3052,7 @@ mod tests {
         let mut stream = TcpStream::connect(server.server.url().addr()).unwrap();
         stream.set_read_timeout(Some(HEARD_WITHIN)).unwrap();
         let body = json!({ BRANCH_FIELD: OTHER_BRANCH }).to_string();
+        let target = self_path(target);
         let request = format!(
             "{method} {target} HTTP/1.1\r\nhost: {LOCALHOST}\r\nauthorization: {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             server.server.secret().bearer(),
@@ -3131,7 +3133,7 @@ mod tests {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, String) {
-        let reply = server.send(method, path, |request| {
+        let reply = server.send(method, &self_path(path), |request| {
             let request = request.bearer_auth(server.server.secret().expose());
             match body {
                 Some(body) => request.json(&body),
@@ -3495,7 +3497,8 @@ mod tests {
                     let _ = waits.send(wait);
                 })
         });
-        let session = SESSION_PATH.replace("{id}", &SessionRef::from(saved.unwrap()).to_string());
+        let session =
+            self_path(&SESSION_PATH.replace("{id}", &SessionRef::from(saved.unwrap()).to_string()));
         let worktree = &WORKTREE_PATH.replace("{id}", &path_id(&linked));
         let address = server.server.url().addr();
 
@@ -3526,6 +3529,7 @@ mod tests {
         let address = server.server.url().addr();
         let body = body.map(|body| body.to_string()).unwrap_or_default();
         let mut stream = TcpStream::connect(address).unwrap();
+        let path = self_path(path);
         write!(
             stream,
             "{method} {path} HTTP/1.1\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

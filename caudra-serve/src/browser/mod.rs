@@ -38,23 +38,23 @@ use tokio::task;
 
 use crate::acp_socket::TicketReply;
 use crate::auth::Principal;
+use crate::node::NodeState;
 use crate::projects::project_id;
-use crate::routes::AppState;
 
 pub use reach::over_socket_reach;
 pub(crate) use service::Browsers;
 
 use reach::InProcess;
 
-const INSTALL_PATH: &str = "/api/browser/install";
-const PORTS_PATH: &str = "/api/browser/ports";
-const STATUS_PATH: &str = "/api/browser/{project}/status";
-const TICKET_PATH: &str = "/api/browser/{project}/ticket";
-const VIEWER_PATH: &str = "/api/browser/{project}/viewer/{kind}";
-const DEVTOOLS_TICKET_PATH: &str = "/api/browser/{project}/devtools-ticket";
-const DEVTOOLS_PATH: &str = "/api/browser/{project}/devtools/{tab}/{ticket}";
-const DEVTOOLS_UI_PATH: &str = "/api/browser/{project}/devtools-ui/{*path}";
-const DOWNLOAD_PATH: &str = "/api/browser/{project}/downloads/{guid}";
+const INSTALL_PATH: &str = "/browser/install";
+const PORTS_PATH: &str = "/browser/ports";
+const STATUS_PATH: &str = "/browser/{project}/status";
+const TICKET_PATH: &str = "/browser/{project}/ticket";
+const VIEWER_PATH: &str = "/browser/{project}/viewer/{kind}";
+const DEVTOOLS_TICKET_PATH: &str = "/browser/{project}/devtools-ticket";
+const DEVTOOLS_PATH: &str = "/browser/{project}/devtools/{tab}/{ticket}";
+const DEVTOOLS_UI_PATH: &str = "/browser/{project}/devtools-ui/{*path}";
+const DOWNLOAD_PATH: &str = "/browser/{project}/downloads/{guid}";
 /// DevTools runs with an opaque origin wherever it is framed, so it never reaches the device
 /// token or `/api`: its own socket's ticket is all it holds.
 pub(crate) const DEVTOOLS_CSP: &str =
@@ -111,7 +111,7 @@ impl IntoResponse for ApiError {
 }
 
 /// The routes a device token or the secret opens.
-pub(crate) fn routes() -> Router<Arc<AppState>> {
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(INSTALL_PATH, post(install))
         .route(PORTS_PATH, get(listening))
@@ -123,7 +123,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 }
 
 /// The routes only the command line's secret opens.
-pub(crate) fn command_line_routes() -> Router<Arc<AppState>> {
+pub(crate) fn command_line_routes() -> Router<Arc<NodeState>> {
     Router::new().route(
         AGENT_PATH,
         post(agent).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)),
@@ -131,14 +131,14 @@ pub(crate) fn command_line_routes() -> Router<Arc<AppState>> {
 }
 
 /// The viewer socket: a page this server served offers a ticket for it.
-pub(crate) fn socket_routes() -> Router<Arc<AppState>> {
+pub(crate) fn socket_routes() -> Router<Arc<NodeState>> {
     Router::new().route(VIEWER_PATH, get(sockets::viewer))
 }
 
 /// What sandboxed frames reach from an origin no Origin check admits: DevTools' files and its
 /// socket, whose single-use ticket is the credential, and the DOM view's frame, through its
 /// single-use ticket, and resources, through the capability in their path.
-pub(crate) fn frame_routes() -> Router<Arc<AppState>> {
+pub(crate) fn frame_routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(DEVTOOLS_PATH, get(sockets::devtools))
         .route(DEVTOOLS_UI_PATH, get(devtools_asset))
@@ -155,7 +155,7 @@ fn devtools_scope(project: &str, tab: &str) -> String {
 }
 
 /// Refuses an id no listed project has, so a profile is made only for a project.
-async fn known(state: &Arc<AppState>, project: &str) -> Result<(), ApiError> {
+async fn known(state: &Arc<NodeState>, project: &str) -> Result<(), ApiError> {
     let listing = Arc::clone(state);
     let id = project.to_owned();
     task::spawn_blocking(move || listing.projects.project(&id))
@@ -166,7 +166,7 @@ async fn known(state: &Arc<AppState>, project: &str) -> Result<(), ApiError> {
 }
 
 async fn status(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
 ) -> Result<Json<BrowserStatus>, ApiError> {
     known(&state, &project).await?;
@@ -176,7 +176,7 @@ async fn status(
 /// Starts the download the user agreed to in the web UI. The secret is refused: the agent holds
 /// it whenever it runs in a terminal, and it never downloads a browser.
 async fn install(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(holder): Extension<Principal>,
     Json(request): Json<InstallRequest>,
 ) -> Result<(StatusCode, Json<InstallProgress>), ApiError> {
@@ -195,7 +195,7 @@ async fn install(
 
 /// Mints the ticket one viewer socket of `kind` offers.
 async fn ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
     Extension(holder): Extension<Principal>,
     Json(request): Json<TicketRequest>,
@@ -214,7 +214,7 @@ async fn ticket(
 }
 
 async fn devtools_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(project): Path<String>,
     Extension(holder): Extension<Principal>,
     Json(request): Json<DevtoolsTicketRequest>,
@@ -241,9 +241,13 @@ async fn devtools_ticket(
         )
         .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     Ok(Json(DevtoolsTicketReply {
-        frontend: format!("/api/browser/{project}/devtools-ui/{FRONTEND_PAGE}"),
+        frontend: format!(
+            "{}/browser/{project}/devtools-ui/{FRONTEND_PAGE}",
+            state.prefix
+        ),
         socket: format!(
-            "/api/browser/{project}/devtools/{}/{}",
+            "{}/browser/{project}/devtools/{}/{}",
+            state.prefix,
             request.tab,
             ticket.expose()
         ),
@@ -252,7 +256,7 @@ async fn devtools_ticket(
 
 /// Chrome's own DevTools files, from the project's running browser.
 async fn devtools_asset(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((project, path)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let browsers = state.projects.browsers();
@@ -286,7 +290,7 @@ async fn devtools_asset(
 }
 
 async fn download(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path((project, guid)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let (download, path) = state
@@ -333,7 +337,7 @@ async fn listening(headers: HeaderMap) -> Json<Vec<ListeningPort>> {
 
 /// One agent call from a terminal's session.
 async fn agent(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Json(call): Json<AgentCall>,
 ) -> Json<AgentReply> {
     Json(answer(state.projects.browsers(), call).await)

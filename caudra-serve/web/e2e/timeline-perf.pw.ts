@@ -28,7 +28,7 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
     window.WebSocket = class extends NativeSocket {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols)
-        if (String(url).endsWith("/api/acp")) state.fixtureSocket = this
+        if (String(url).endsWith("/api/acp?node=self")) state.fixtureSocket = this
         this.addEventListener("message", (event) => {
           const frame = JSON.parse(event.data)
           if (frame.result && loads.delete(frame.id)) state.fixtureLoaded = true

@@ -91,7 +91,7 @@ paint.fillRect(0, 0, 200, 100);
 </script>"#;
 const DOM_STYLES: &str = "#go { width: 200px; height: 60px } #pad { width: 200px; height: 100px; background: url(dot.svg) } canvas { display: block }";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8" fill="teal"/></svg>"#;
-const RESOURCES: &str = "/api/browser/p1/dom/res";
+const RESOURCES: &str = "/api/n/self/browser/p1/dom/res";
 const FULL_SNAPSHOT: u64 = 2;
 const PAGE_ONLY: [&str; 4] = ["onclick", "oninput", "addEventListener", "fillRect"];
 const DONE: &str = "done";

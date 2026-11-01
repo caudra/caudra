@@ -14,6 +14,7 @@ mod holder;
 mod instance;
 mod lifetime;
 mod media;
+mod node;
 #[cfg(not(feature = "web-ui"))]
 mod placeholder;
 mod plain_text;
@@ -80,6 +81,7 @@ use devices::Devices;
 use holder::{PortHolder, by_holder, port_holder};
 use instance::{SERVE_DIRECTORY, ServerUrl};
 use lifetime::Lifetime;
+use node::{LocalNode, NodeState, Nodes, SELF_PREFIX};
 use projects::{Changing, WORKTREE_LIFETIME};
 use routes::{AppState, ServerInfo};
 use status::StatusHub;
@@ -426,7 +428,7 @@ impl Server {
             .map(|ip| SocketAddr::new(*ip, bound.port()))
             .collect();
         let stop_deadline = socket_limits.stop_deadline;
-        let sockets = Arc::new(Sockets::new(Arc::clone(&acp), socket_limits));
+        let sockets = Arc::new(Sockets::new(socket_limits));
         let terminals = projects.terminals();
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
@@ -441,7 +443,7 @@ impl Server {
             let expiring = Arc::clone(&auth);
             tokio::spawn(async move { expiring.devices().expire_when_due(Timestamp::now).await });
             #[cfg(windows)]
-            let follow_pipe = match (sockets.host().follow_hub(), claim.as_mut()) {
+            let follow_pipe = match (acp.follow_hub(), claim.as_mut()) {
                 (Some(hub), Some(claim)) => Some(claim.listen_follow(hub)?),
                 _ => None,
             };
@@ -471,6 +473,17 @@ impl Server {
             stop.clone(),
             Arc::clone(&changing),
         ));
+        let own_node = LocalNode::new(NodeState {
+            auth: Arc::clone(&auth),
+            stop: stop.clone(),
+            sockets: Arc::clone(&sockets),
+            host: Arc::clone(&acp),
+            terminals: Arc::clone(&terminals),
+            state_dir: state_dir.clone(),
+            projects,
+            take_overs,
+            prefix: SELF_PREFIX.to_owned(),
+        });
         let router = routes::router(AppState {
             auth: Arc::clone(&auth),
             info: ServerInfo {
@@ -481,11 +494,10 @@ impl Server {
             },
             stop: stop.clone(),
             sockets,
-            terminals: Arc::clone(&terminals),
+            nodes: Nodes::of_self(Arc::new(own_node)),
+            follow: acp.follow_hub(),
             state_dir,
-            projects,
             status,
-            take_overs,
             hosts: Hosts::new(reachable, &access.allowed_hosts),
             allowed_origins: access.allowed_origins,
             pair_addresses: pair_addresses.clone(),

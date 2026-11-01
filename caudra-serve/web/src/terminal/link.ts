@@ -1,5 +1,6 @@
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import { type Closed, type FlowEffect, type FlowEvent, startFlow, step } from "@/terminal/flow"
+import { SELF_PREFIX } from "@/lib/node"
 
 export const TERMINAL_PROTOCOL = "caudra.terminal"
 /** The first byte of each frame the server sends says what the rest is. */
@@ -60,7 +61,7 @@ const decoder = new TextDecoder()
 
 export function terminalSocketUrl(location: Pick<Location, "protocol" | "host">, id: number, cursor: number): string {
   const scheme = location.protocol === "https:" ? "wss:" : "ws:"
-  return `${scheme}//${location.host}/api/terminals/${id}/connect?cursor=${cursor}`
+  return `${scheme}//${location.host}${SELF_PREFIX}/terminals/${id}/connect?cursor=${cursor}`
 }
 
 /** Opens a terminal's WebSocket; output and the control frame arrive as binary frames. */

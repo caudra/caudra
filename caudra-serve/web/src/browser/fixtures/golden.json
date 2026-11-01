@@ -788,7 +788,7 @@
     "capability": "c00112233445566778899aabbccddeeff"
   },
   "domFrameTicketReply": {
-    "url": "/api/browser/p1/dom/frame/c00112233445566778899aabbccddeeff?ticket=t1"
+    "url": "/api/n/self/browser/p1/dom/frame/c00112233445566778899aabbccddeeff?ticket=t1"
   },
   "ticketRequest": {
     "kind": "screencast"
@@ -797,8 +797,8 @@
     "tab": "8A1F"
   },
   "devtoolsTicketReply": {
-    "frontend": "/api/browser/p1/devtools-ui/devtools_app.html",
-    "socket": "/api/browser/p1/devtools/8A1F/t1"
+    "frontend": "/api/n/self/browser/p1/devtools-ui/devtools_app.html",
+    "socket": "/api/n/self/browser/p1/devtools/8A1F/t1"
   },
   "status": {
     "executable": {

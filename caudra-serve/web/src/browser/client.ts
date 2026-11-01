@@ -6,6 +6,7 @@ import {
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "./schema"
+import { SELF_PREFIX } from "@/lib/node"
 
 export const VIEWER_PROTOCOL = "caudra.browser"
 const HEADER_LENGTH_BYTES = 4
@@ -65,17 +66,17 @@ function socketScheme(location: Pick<Location, "protocol">) {
 
 /** The built-in browser of one project, as the signed-in browser sees it. */
 export function browserClient(project: string, send: Send, location: Pick<Location, "protocol" | "host"> = globalThis.location) {
-  const prefix = `/api/browser/${encodeURIComponent(project)}/`
+  const prefix = `${SELF_PREFIX}/browser/${encodeURIComponent(project)}/`
   const post = (path: string, body: unknown) => send(path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   })
 
   return {
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
-    ports: async () => portSchema.array().parse(await (await send("/api/browser/ports")).json()),
+    ports: async () => portSchema.array().parse(await (await send(`${SELF_PREFIX}/browser/ports`)).json()),
     /** Downloads Chrome for Testing. Call it only from the user's own go-ahead. */
     install: async (flavor: Flavor) =>
-      installProgressSchema.parse(await (await post("/api/browser/install", { flavor, consent: true })).json()),
+      installProgressSchema.parse(await (await post(`${SELF_PREFIX}/browser/install`, { flavor, consent: true })).json()),
     /** The DevTools frontend for `tab`, to load in an iframe sandboxed without `allow-same-origin`. */
     async devtools(tab: string) {
       const reply = devtoolsTicketReplySchema.parse(await (await post(`${prefix}devtools-ticket`, { tab })).json())

@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use super::{Access, ApiError, PLAY_PATH, SVG_FRAME_PATH, file_scope, run};
 use crate::auth::Principal;
 use crate::media::{self, FrameTicketReply, Kind, PlayTicketReply, TicketQuery};
-use crate::routes::AppState;
+use crate::node::NodeState;
 
 const STALE: &str = "The file changed since it was read; reload it before saving";
 const BINARY: &str = "Binary files cannot be edited as text";
@@ -96,7 +96,7 @@ fn quick_limit() -> usize {
 }
 
 pub(super) async fn tree(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
 ) -> Result<Json<TreeReply>, ApiError> {
@@ -142,7 +142,7 @@ fn content_type(bytes: &[u8]) -> &'static str {
 }
 
 pub(super) async fn read(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
     headers: HeaderMap,
@@ -245,12 +245,18 @@ fn require_file(root: &Root, path: &str, include_ignored: bool) -> Result<(), Ap
 }
 
 pub(super) async fn play_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Extension(holder): Extension<Principal>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<PlayTicketReply>, ApiError> {
-    let scope = file_scope(PLAY_PATH, &id, &request.path, request.include_ignored);
+    let scope = file_scope(
+        &state.prefix,
+        PLAY_PATH,
+        &id,
+        &request.path,
+        request.include_ignored,
+    );
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
         playable(root, &request).map(drop)
     })
@@ -263,13 +269,19 @@ pub(super) async fn play_ticket(
 /// The file is open before the reply streams, so the reply holds no claim on
 /// the worktree.
 pub(super) async fn play(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
     Query(ticket): Query<TicketQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(PLAY_PATH, &id, &query.path, query.include_ignored);
+    let scope = file_scope(
+        &state.prefix,
+        PLAY_PATH,
+        &id,
+        &query.path,
+        query.include_ignored,
+    );
     let closed = state
         .auth
         .admit_playback_ticket(ticket.ticket(), &scope, Instant::now())
@@ -297,12 +309,18 @@ fn playable(root: &Root, query: &FileQuery) -> Result<(File, u64, Kind), ApiErro
 }
 
 pub(super) async fn svg_frame_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Extension(holder): Extension<Principal>,
     Json(request): Json<FileQuery>,
 ) -> Result<Json<FrameTicketReply>, ApiError> {
-    let scope = file_scope(SVG_FRAME_PATH, &id, &request.path, request.include_ignored);
+    let scope = file_scope(
+        &state.prefix,
+        SVG_FRAME_PATH,
+        &id,
+        &request.path,
+        request.include_ignored,
+    );
     run(Arc::clone(&state), id, Access::Read, move |root, _| {
         svg(root, &request).map(drop)
     })
@@ -311,12 +329,18 @@ pub(super) async fn svg_frame_ticket(
 }
 
 pub(super) async fn svg_frame(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<FileQuery>,
     Query(ticket): Query<TicketQuery>,
 ) -> Result<Response, ApiError> {
-    let scope = file_scope(SVG_FRAME_PATH, &id, &query.path, query.include_ignored);
+    let scope = file_scope(
+        &state.prefix,
+        SVG_FRAME_PATH,
+        &id,
+        &query.path,
+        query.include_ignored,
+    );
     state
         .auth
         .redeem_workbench_ticket(ticket.ticket(), &scope, Instant::now())
@@ -339,7 +363,7 @@ fn svg(root: &Root, query: &FileQuery) -> Result<Vec<u8>, ApiError> {
 }
 
 pub(super) async fn write(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<WriteRequest>,
 ) -> Result<Json<HashReply>, ApiError> {
@@ -368,7 +392,7 @@ pub(super) async fn write(
 }
 
 pub(super) async fn create(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<CreateRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -380,7 +404,7 @@ pub(super) async fn create(
 }
 
 pub(super) async fn rename(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<RenameRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -392,7 +416,7 @@ pub(super) async fn rename(
 }
 
 pub(super) async fn delete(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<FileQuery>,
 ) -> Result<StatusCode, ApiError> {
@@ -408,7 +432,7 @@ pub(super) async fn delete(
 }
 
 pub(super) async fn quick_open(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<QuickQuery>,
 ) -> Result<Json<Vec<String>>, ApiError> {

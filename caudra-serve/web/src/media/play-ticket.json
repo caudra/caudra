@@ -1,10 +1,10 @@
 [
   {
-    "url": "/api/media/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824/play?ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "url": "/api/n/self/media/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824/play?ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "expiresAt": "2027-01-15T08:00:00Z"
   },
   {
-    "url": "/api/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play?path=recordings%2Frun+1.mp4&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "url": "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play?path=recordings%2Frun+1.mp4&include_ignored=true&ticket=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     "expiresAt": "2027-01-15T08:00:00Z"
   }
 ]

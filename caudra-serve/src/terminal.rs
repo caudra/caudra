@@ -60,16 +60,16 @@ use crate::acp_socket::{
     unless_stopped,
 };
 use crate::auth::Principal;
+use crate::node::NodeState;
 use crate::removals::{Working, judged};
-use crate::routes::AppState;
 
-pub(crate) const TERMINALS_PATH: &str = "/api/terminals";
-pub(crate) const TERMINAL_PATH: &str = "/api/terminals/{id}";
-pub(crate) const TERMINAL_TICKET_PATH: &str = "/api/terminals/{id}/ticket";
-pub(crate) const TERMINAL_CONNECT_PATH: &str = "/api/terminals/{id}/connect";
+pub(crate) const TERMINALS_PATH: &str = "/terminals";
+pub(crate) const TERMINAL_PATH: &str = "/terminals/{id}";
+pub(crate) const TERMINAL_TICKET_PATH: &str = "/terminals/{id}/ticket";
+pub(crate) const TERMINAL_CONNECT_PATH: &str = "/terminals/{id}/connect";
 pub(crate) const TERMINAL_PROTOCOL: &str = "caudra.terminal";
 const NO_TERMINAL_PROTOCOL: &str = "Ask for the caudra.terminal subprotocol\n";
-const TERMINAL_TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/terminals/<id>/ticket for this terminal, offered as a caudra.ticket.<ticket> subprotocol\n";
+const TERMINAL_TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/n/<node>/terminals/<id>/ticket for this terminal, offered as a caudra.ticket.<ticket> subprotocol\n";
 const NO_TICKET: &str = "No secure random source\n";
 const CURSOR_FIELD: &str = "cursor";
 /// The cursor a page sends for output from now on.
@@ -2045,7 +2045,7 @@ impl Drop for TerminalClaim<'_> {
 }
 
 pub(crate) async fn open(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Json(request): Json<OpenRequest>,
 ) -> Result<(StatusCode, Json<TerminalInfo>), TerminalRefusal> {
     let terminals = Arc::clone(&state.terminals);
@@ -2053,12 +2053,12 @@ pub(crate) async fn open(
     Ok((StatusCode::CREATED, Json(info)))
 }
 
-pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<Vec<TerminalInfo>> {
+pub(crate) async fn list(State(state): State<Arc<NodeState>>) -> Json<Vec<TerminalInfo>> {
     Json(state.terminals.list())
 }
 
 pub(crate) async fn resize(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
     Json(size): Json<TerminalSize>,
 ) -> Result<StatusCode, TerminalRefusal> {
@@ -2067,7 +2067,7 @@ pub(crate) async fn resize(
 }
 
 pub(crate) async fn close(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
 ) -> Result<StatusCode, TerminalRefusal> {
     let terminals = Arc::clone(&state.terminals);
@@ -2076,7 +2076,7 @@ pub(crate) async fn close(
 }
 
 pub(crate) async fn ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
     Extension(holder): Extension<Principal>,
 ) -> Response {
@@ -2109,7 +2109,7 @@ fn parse_cursor(query: Option<&str>) -> Result<Option<u64>, TerminalRefusal> {
 /// Upgrades a request with a fresh ticket for terminal `id`, then streams
 /// its output from the cursor and takes the page's input.
 pub(crate) async fn connect(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
     RawQuery(query): RawQuery,
     mut request: Request,
@@ -2709,12 +2709,11 @@ mod tests {
 
     use super::*;
     use crate::SERVE_LIMITS;
-    use crate::acp_socket::{
-        ACP_PATH, ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
-    };
+    use crate::acp_socket::{ACP_PROTOCOL, SOCKET_LIMITS, TICKET_PATH, TICKET_PROTOCOL_PREFIX};
     use crate::status::STATUS_PATH;
     use crate::test_server::{
-        Reply, TestServer, echo, pongs_buffered_for_a_ping_flood, reads_watched,
+        Reply, TestServer, echo, own_acp_path, pongs_buffered_for_a_ping_flood, reads_watched,
+        self_path,
     };
 
     const PAGE_SCHEME: &str = "http://";
@@ -2989,7 +2988,7 @@ mod tests {
         fn open_in(&self, cwd: &std::path::Path, command: Option<&str>) -> Reply {
             self.api(
                 Method::POST,
-                TERMINALS_PATH,
+                &self_path(TERMINALS_PATH),
                 Some(json!({ "cwd": cwd, "command": command })),
             )
         }
@@ -3026,7 +3025,7 @@ mod tests {
         /// served.
         fn open_chat(&self, ticket: &str) -> Client {
             let addr = self.server.server.url().addr();
-            let mut request = format!("ws://{addr}{ACP_PATH}")
+            let mut request = format!("ws://{addr}{}", own_acp_path())
                 .into_client_request()
                 .unwrap();
             let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{ticket}");
@@ -3149,14 +3148,14 @@ mod tests {
         }
 
         fn listed(&self) -> Vec<TerminalInfo> {
-            let reply = self.api(Method::GET, TERMINALS_PATH, None);
+            let reply = self.api(Method::GET, &self_path(TERMINALS_PATH), None);
             assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
             serde_json::from_str(&reply.body).unwrap()
         }
     }
 
     fn at(template: &str, id: TerminalId) -> String {
-        template.replace(ID_PLACEHOLDER, &id.0.to_string())
+        self_path(&template.replace(ID_PLACEHOLDER, &id.0.to_string()))
     }
 
     fn contains(output: &[u8], text: &str) -> bool {
@@ -4292,7 +4291,7 @@ mod tests {
 
         let reply = rig.api(
             Method::POST,
-            TERMINALS_PATH,
+            &self_path(TERMINALS_PATH),
             Some(json!({ "cwd": rig.dir.path(), RESUME_FIELD: resume })),
         );
 

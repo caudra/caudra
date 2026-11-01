@@ -30,10 +30,11 @@ use tokio::time;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 
-use crate::acp_socket::{SOCKET_LIMITS, SocketLimits};
+use crate::acp_socket::{ACP_PATH, NODE_FIELD, SOCKET_LIMITS, SocketLimits};
 use crate::auth::{LOGIN_FRAGMENT, Secret};
 use crate::devices::DEVICES_PATH;
 use crate::instance::ServerUrl;
+use crate::node::{SELF_NODE, SELF_PREFIX};
 use crate::routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
 use crate::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Holders, HostClaim, HostSessions,
@@ -66,6 +67,16 @@ const SHORT_FRAME_HEAD_BYTES: usize = 2;
 const MASK_BYTES: usize = 4;
 const PINGS_NEVER_READ: &str = "the server never read the last of the pings";
 const PING_PAYLOAD: [u8; MAX_CONTROL_PAYLOAD] = [0; MAX_CONTROL_PAYLOAD];
+
+/// Where a page opens the ACP socket of the server's own node.
+pub(crate) fn own_acp_path() -> String {
+    format!("{ACP_PATH}?{NODE_FIELD}={SELF_NODE}")
+}
+
+/// `path` among the services of the server's own node.
+pub(crate) fn self_path(path: &str) -> String {
+    format!("{SELF_PREFIX}{path}")
+}
 
 pub(crate) struct Reply {
     pub status: StatusCode,

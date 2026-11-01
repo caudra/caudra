@@ -7,8 +7,10 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::{Extension, Json};
+use axum::routing::{self, post};
+use axum::{Extension, Json, Router};
 use caudra_browser::render::FRAME_CSP;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::SessionDatabase;
@@ -23,17 +25,20 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 
-use crate::auth::{Auth, PLAYBACK_TICKET_LIFETIME, Principal};
-use crate::routes::AppState;
+use crate::auth::{
+    Auth, PLAYBACK_TICKET_LIFETIME, Principal, require_admitted_origin, require_principal,
+};
+use crate::node::NodeState;
 
-pub(crate) const PREFIX: &str = "/api/media/";
-pub(crate) const PATH: &str = "/api/media/{sha256}";
-pub(crate) const FRAME_PATH: &str = "/api/media/{sha256}/frame";
-pub(crate) const FRAME_TICKET_PATH: &str = "/api/media/{sha256}/frame-ticket";
-pub(crate) const SVG_FRAME_PATH: &str = "/api/media/{sha256}/svg-frame";
-pub(crate) const SVG_FRAME_TICKET_PATH: &str = "/api/media/{sha256}/svg-frame-ticket";
-pub(crate) const PLAY_PATH: &str = "/api/media/{sha256}/play";
-pub(crate) const PLAY_TICKET_PATH: &str = "/api/media/{sha256}/play-ticket";
+#[cfg(test)]
+pub(crate) const PREFIX: &str = "/media/";
+pub(crate) const PATH: &str = "/media/{sha256}";
+pub(crate) const FRAME_PATH: &str = "/media/{sha256}/frame";
+pub(crate) const FRAME_TICKET_PATH: &str = "/media/{sha256}/frame-ticket";
+pub(crate) const SVG_FRAME_PATH: &str = "/media/{sha256}/svg-frame";
+pub(crate) const SVG_FRAME_TICKET_PATH: &str = "/media/{sha256}/svg-frame-ticket";
+pub(crate) const PLAY_PATH: &str = "/media/{sha256}/play";
+pub(crate) const PLAY_TICKET_PATH: &str = "/media/{sha256}/play-ticket";
 const HASH_SEGMENT: &str = "{sha256}";
 pub(crate) const CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
 pub(crate) const SVG_FRAME_CSP: &str =
@@ -49,6 +54,33 @@ const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
 pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
 pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
 
+/// The media routes, for a page this server served: the ones that mint
+/// tickets with a credential, and the ones a ticket opens. Every reply runs
+/// sandboxed, refusals included, unless it set a policy of its own.
+pub(crate) fn routes() -> Router<Arc<NodeState>> {
+    let credentialed = Router::new()
+        .route(PATH, routing::get(get))
+        .route(FRAME_TICKET_PATH, post(frame_ticket))
+        .route(SVG_FRAME_TICKET_PATH, post(svg_frame_ticket))
+        .route(PLAY_TICKET_PATH, post(play_ticket))
+        .route_layer(middleware::from_fn(require_principal));
+    Router::new()
+        .route(FRAME_PATH, routing::get(frame))
+        .route(SVG_FRAME_PATH, routing::get(svg_frame))
+        .route(PLAY_PATH, routing::get(play))
+        .merge(credentialed)
+        .route_layer(middleware::from_fn(require_admitted_origin))
+        .layer(middleware::map_response(sandboxed))
+}
+
+async fn sandboxed(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .entry(CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static(CSP));
+    response
+}
+
 /// A sniffed content type and the file extension that goes with it.
 pub(crate) type Kind = (&'static str, &'static str);
 
@@ -63,14 +95,15 @@ enum Delivery {
 }
 
 impl Delivery {
-    fn path(self, hash: &MediaHash) -> String {
+    /// Where the node under `prefix` serves `hash` this way.
+    fn path(self, prefix: &str, hash: &MediaHash) -> String {
         let route = match self {
             Self::Download => PATH,
             Self::Play => PLAY_PATH,
             Self::Html => FRAME_PATH,
             Self::Svg => SVG_FRAME_PATH,
         };
-        route.replace(HASH_SEGMENT, &hash.to_string())
+        format!("{prefix}{}", route.replace(HASH_SEGMENT, &hash.to_string()))
     }
 
     fn admit(self, kind: Kind) -> Result<(), Refusal> {
@@ -140,7 +173,7 @@ impl TicketQuery {
 }
 
 pub(crate) async fn frame_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
@@ -149,7 +182,7 @@ pub(crate) async fn frame_ticket(
 }
 
 pub(crate) async fn svg_frame_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
 ) -> Result<Json<FrameTicketReply>, Refusal> {
@@ -160,12 +193,12 @@ pub(crate) async fn svg_frame_ticket(
 /// Where `delivery` serves `hash`, once a session refers to it in a form
 /// that route serves.
 async fn published(
-    state: &Arc<AppState>,
+    state: &Arc<NodeState>,
     hash: &str,
     delivery: Delivery,
 ) -> Result<String, Refusal> {
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
-    let scope = delivery.path(&hash);
+    let scope = delivery.path(&state.prefix, &hash);
     open(Arc::clone(state), hash, delivery).await?;
     Ok(scope)
 }
@@ -185,7 +218,7 @@ pub(crate) fn frame_ticket_reply(
 }
 
 pub(crate) async fn frame(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
 ) -> Result<Response, Refusal> {
@@ -194,7 +227,7 @@ pub(crate) async fn frame(
 }
 
 pub(crate) async fn svg_frame(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
 ) -> Result<Response, Refusal> {
@@ -204,7 +237,7 @@ pub(crate) async fn svg_frame(
 
 /// The bytes a fresh single-use ticket opens as a frame document.
 async fn framed(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     hash: &str,
     query: &TicketQuery,
     delivery: Delivery,
@@ -212,7 +245,11 @@ async fn framed(
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     state
         .auth
-        .redeem_workbench_ticket(query.ticket(), &delivery.path(&hash), Instant::now())
+        .redeem_workbench_ticket(
+            query.ticket(),
+            &delivery.path(&state.prefix, &hash),
+            Instant::now(),
+        )
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let MediaFile { file, size, .. } = open(state, hash, delivery).await?;
     let body = Body::from_stream(ReaderStream::new(
@@ -235,7 +272,7 @@ fn document(body: Body, size: u64, kind: Kind, csp: &'static str) -> Result<Resp
 }
 
 pub(crate) async fn play_ticket(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Extension(holder): Extension<Principal>,
 ) -> Result<Json<PlayTicketReply>, Refusal> {
@@ -265,7 +302,7 @@ pub(crate) fn play_ticket_reply(
 /// Audio or video for a media element that sends a playback ticket, in the
 /// range it asks for. The reply ends when the ticket's device signs out.
 pub(crate) async fn play(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     Query(query): Query<TicketQuery>,
     headers: HeaderMap,
@@ -273,7 +310,11 @@ pub(crate) async fn play(
     let hash: MediaHash = hash.parse().map_err(|_| StatusCode::NOT_FOUND)?;
     let closed = state
         .auth
-        .admit_playback_ticket(query.ticket(), &Delivery::Play.path(&hash), Instant::now())
+        .admit_playback_ticket(
+            query.ticket(),
+            &Delivery::Play.path(&state.prefix, &hash),
+            Instant::now(),
+        )
         .ok_or(StatusCode::UNAUTHORIZED)?;
     let MediaFile { file, size, kind } = open(state, hash, Delivery::Play).await?;
     let response = ranged(file, size, None, &headers, closed.cancelled_owned()).await?;
@@ -307,7 +348,7 @@ fn ticketed(scope: &str, ticket: &str) -> String {
 }
 
 pub(crate) async fn get(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(hash): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
@@ -390,7 +431,7 @@ pub(crate) async fn ranged(
 }
 
 async fn open(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     hash: MediaHash,
     delivery: Delivery,
 ) -> Result<MediaFile, Refusal> {
@@ -524,6 +565,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use caudra_agent::code::output::{CodeCall, CodeOutput, HostedResult};
+    use caudra_agent::tools::native::html_render;
     use caudra_agent::{StoredSession, ToolOutput};
     use caudra_storage::media::{MediaHash, MediaStore};
     use caudra_storage::sessions::SessionDatabase;
@@ -543,6 +585,7 @@ mod tests {
     };
     use crate::auth::{PLAYBACK_TICKET_LIFETIME, Principal, TICKET_LIFETIME};
     use crate::devices::DEVICES_PATH;
+    use crate::node::SELF_PREFIX;
     use crate::routes::{NO_REFERRER, NO_SNIFF};
     use crate::test_server::TestServer;
     use crate::workbench::{self, file_scope};
@@ -588,7 +631,7 @@ mod tests {
         wrap: impl FnOnce(ToolOutput) -> ToolOutput,
     ) -> String {
         let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
-        let path = format!("{PREFIX}{}", media.sha256);
+        let path = html_render::url(&media);
         save(
             server,
             wrap(ToolOutput::HtmlRender {
@@ -604,7 +647,7 @@ mod tests {
     /// HTML frame runs.
     fn saved(server: &TestServer, bytes: &[u8]) -> String {
         let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
-        let path = format!("{PREFIX}{}", media.sha256);
+        let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
         save(
             server,
             ToolOutput::SavedImage {
@@ -674,9 +717,11 @@ mod tests {
                 .to_string(),
             _ => MediaHash::of(SVG.as_bytes()).to_string(),
         };
-        let reply = server.send(Method::GET, &format!("{PREFIX}{hash}"), |request| {
-            request.bearer_auth(server.device_token())
-        });
+        let reply = server.send(
+            Method::GET,
+            &format!("{SELF_PREFIX}{PREFIX}{hash}"),
+            |request| request.bearer_auth(server.device_token()),
+        );
         assert_eq!(reply.status, StatusCode::NOT_FOUND);
         assert_eq!(reply.headers[CONTENT_SECURITY_POLICY], CSP);
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
@@ -809,7 +854,7 @@ mod tests {
             server.sign_out(&server.device_id(&token));
         } else {
             let other = MediaHash::of(SVG.as_bytes());
-            url = url.replacen(&path, &format!("{PREFIX}{other}"), 1);
+            url = url.replacen(&path, &format!("{SELF_PREFIX}{PREFIX}{other}"), 1);
         }
         assert_eq!(
             server.send(Method::GET, &url, |request| request).status,
@@ -827,7 +872,7 @@ mod tests {
             let media = MediaStore::new(&server.state_dir)
                 .put(HTML.as_bytes())
                 .unwrap();
-            format!("{PREFIX}{}", media.sha256)
+            format!("{SELF_PREFIX}{PREFIX}{}", media.sha256)
         };
         let reply = server.send(Method::POST, &format!("{path}/{FRAME_TICKET}"), |request| {
             request.bearer_auth(server.device_token())
@@ -1052,10 +1097,11 @@ mod tests {
             url: ticketed(&scope, FIXTURE_TICKET),
         };
         match fixture {
-            FRAME_FIXTURE => json!(frame(Delivery::Html.path(&hash))),
+            FRAME_FIXTURE => json!(frame(Delivery::Html.path(SELF_PREFIX, &hash))),
             PLAY_FIXTURE => json!([
-                play(Delivery::Play.path(&hash)),
+                play(Delivery::Play.path(SELF_PREFIX, &hash)),
                 play(file_scope(
+                    SELF_PREFIX,
                     workbench::PLAY_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_VIDEO,
@@ -1063,8 +1109,9 @@ mod tests {
                 )),
             ]),
             _ => json!([
-                frame(Delivery::Svg.path(&hash)),
+                frame(Delivery::Svg.path(SELF_PREFIX, &hash)),
                 frame(file_scope(
+                    SELF_PREFIX,
                     workbench::SVG_FRAME_PATH,
                     FIXTURE_WORKTREE,
                     FIXTURE_SVG,

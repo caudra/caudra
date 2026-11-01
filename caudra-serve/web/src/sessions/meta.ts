@@ -62,7 +62,7 @@ export const sessionArrangementSchema = z.strictObject({
 const arrangement = sessionArrangementSchema.shape
 export type SessionArrangement = z.infer<typeof sessionArrangementSchema>
 
-/** The body of `PATCH /api/sessions/{id}`; a field left out stays. */
+/** The body of `PATCH /api/n/<node>/sessions/{id}`; a field left out stays. */
 export const sessionChangeSchema = z.strictObject({
   pinned: z.boolean().optional(),
   pinOrder: z.number().int().optional(),

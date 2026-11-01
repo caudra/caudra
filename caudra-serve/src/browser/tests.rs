@@ -39,6 +39,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use super::dom::{
     CROSS_ORIGIN, CROSS_ORIGIN_RESOURCE_POLICY, REPLAYER_SCRIPT, RESOURCE_CSP, frame_policy,
+    resources,
 };
 use super::reach::{NOT_SERVING, OverSocket};
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
@@ -48,8 +49,9 @@ use super::{
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
+use crate::node::SELF_PREFIX;
 use crate::projects::PROJECTS_PATH;
-use crate::test_server::{Reply, TestServer, projects_of};
+use crate::test_server::{Reply, TestServer, projects_of, self_path};
 
 const NO_BROWSER: &str = "no-chrome";
 const FOREIGN_ORIGIN: &str = "http://evil.example";
@@ -106,7 +108,7 @@ impl Fixture {
             projects_of(state).with_browsers(browsers(state, &cache_path))
         });
         let token = server.device_token();
-        let reply = server.send(Method::POST, PROJECTS_PATH, |request| {
+        let reply = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
             request
                 .bearer_auth(&token)
                 .json(&json!({"path": project.path()}))
@@ -159,7 +161,7 @@ impl Fixture {
     }
 
     fn path(&self, suffix: &str) -> String {
-        format!("/api/browser/{}/{suffix}", self.id)
+        format!("{SELF_PREFIX}/browser/{}/{suffix}", self.id)
     }
 
     fn device(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
@@ -173,7 +175,7 @@ impl Fixture {
     }
 
     fn agent(&self, call: &AgentCall) -> AgentReply {
-        let reply = self.cli(AGENT_PATH, call);
+        let reply = self.cli(&self_path(AGENT_PATH), call);
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
         serde_json::from_str(&reply.body).unwrap()
     }
@@ -283,8 +285,12 @@ fn a_download_needs_a_signed_in_browser_and_consent(
         consent,
     };
     let reply = match secret {
-        true => fixture.cli(super::INSTALL_PATH, &request),
-        false => fixture.device(Method::POST, super::INSTALL_PATH, Some(json!(request))),
+        true => fixture.cli(&self_path(super::INSTALL_PATH), &request),
+        false => fixture.device(
+            Method::POST,
+            &self_path(super::INSTALL_PATH),
+            Some(json!(request)),
+        ),
     };
     assert_eq!((reply.status, error_of(&reply)), (status, error.to_owned()));
 }
@@ -307,8 +313,16 @@ fn one_download_runs_at_a_time() {
         consent: true,
     });
 
-    let first = fixture.device(Method::POST, super::INSTALL_PATH, Some(consented.clone()));
-    let second = fixture.device(Method::POST, super::INSTALL_PATH, Some(consented));
+    let first = fixture.device(
+        Method::POST,
+        &self_path(super::INSTALL_PATH),
+        Some(consented.clone()),
+    );
+    let second = fixture.device(
+        Method::POST,
+        &self_path(super::INSTALL_PATH),
+        Some(consented),
+    );
     let status = fixture.device(Method::GET, &fixture.path("status"), None);
 
     assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.body);
@@ -326,7 +340,7 @@ fn an_unknown_project_has_no_browser(method: Method, suffix: &str) {
 
     let reply = fixture.device(
         method,
-        &format!("/api/browser/unknown/{suffix}"),
+        &format!("{SELF_PREFIX}/browser/unknown/{suffix}"),
         Some(json!({})),
     );
 
@@ -361,7 +375,7 @@ fn only_the_command_line_reaches_the_agent_route() {
     let fixture = Fixture::without_browser();
     let call = fixture.call(AgentRequest::Status);
 
-    let device = fixture.device(Method::POST, AGENT_PATH, Some(json!(call)));
+    let device = fixture.device(Method::POST, &self_path(AGENT_PATH), Some(json!(call)));
     let AgentReply::Error(why) = fixture.agent(&call) else {
         panic!("a status with no browser answered");
     };
@@ -467,7 +481,7 @@ fn an_agent_call_carries_a_render_page_up_to_the_body_limit(
         frame: Frame::new(None, None, false, Theme::Light).unwrap(),
     });
 
-    let reply = fixture.cli(AGENT_PATH, &call);
+    let reply = fixture.cli(&self_path(AGENT_PATH), &call);
 
     assert_eq!(reply.status, status, "{}", reply.body);
 }
@@ -507,8 +521,10 @@ fn listening_ports_need_a_credential_and_leave_out_the_server() {
 
     let anonymous = fixture
         .server
-        .send(Method::GET, super::PORTS_PATH, |request| request);
-    let listed = fixture.device(Method::GET, super::PORTS_PATH, None);
+        .send(Method::GET, &self_path(super::PORTS_PATH), |request| {
+            request
+        });
+    let listed = fixture.device(Method::GET, &self_path(super::PORTS_PATH), None);
     let ports: Vec<ListeningPort> = serde_json::from_str(&listed.body).unwrap();
 
     assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
@@ -720,7 +736,13 @@ fn the_dom_frame_and_resources_open_only_for_a_live_viewer() {
     assert_eq!(frame.status, StatusCode::OK, "{}", frame.body);
     assert_eq!(
         frame.headers[CONTENT_SECURITY_POLICY],
-        frame_policy(host, &fixture.id, &capability, nonce).as_str()
+        frame_policy(
+            host,
+            &resources(SELF_PREFIX, &fixture.id),
+            &capability,
+            nonce
+        )
+        .as_str()
     );
     assert!(frame.body.contains(REPLAYER_SCRIPT), "{}", frame.body);
     assert_eq!(reused.status, StatusCode::UNAUTHORIZED);
@@ -1122,13 +1144,13 @@ fn golden_wire_fixtures_match() {
         ],
         "domFrameTicketRequest": DomFrameTicketRequest { capability: CAPABILITY.to_owned() },
         "domFrameTicketReply": DomFrameTicketReply {
-            url: format!("/api/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
+            url: format!("{SELF_PREFIX}/browser/p1/dom/frame/{CAPABILITY}?ticket=t1"),
         },
         "ticketRequest": TicketRequest { kind: ViewerKind::Screencast },
         "devtoolsTicketRequest": DevtoolsTicketRequest { tab: "8A1F".to_owned() },
         "devtoolsTicketReply": DevtoolsTicketReply {
-            frontend: "/api/browser/p1/devtools-ui/devtools_app.html".to_owned(),
-            socket: "/api/browser/p1/devtools/8A1F/t1".to_owned(),
+            frontend: format!("{SELF_PREFIX}/browser/p1/devtools-ui/devtools_app.html"),
+            socket: format!("{SELF_PREFIX}/browser/p1/devtools/8A1F/t1"),
         },
         "status": BrowserStatus {
             executable: Some(found),

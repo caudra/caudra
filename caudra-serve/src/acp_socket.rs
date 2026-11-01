@@ -1,13 +1,13 @@
-//! `GET /api/acp`: the Agent Client Protocol over a WebSocket, one text
-//! message per newline-delimited JSON frame, served by the server's one ACP
-//! host on the smol side.
+//! `GET /api/acp?node=<id>`: the Agent Client Protocol over a WebSocket, one
+//! text message per newline-delimited JSON frame, served by that node's ACP
+//! host, for the server's own node on the smol side.
 
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use base64::Engine;
@@ -24,7 +24,7 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::{self, MissedTickBehavior};
@@ -36,11 +36,15 @@ use tokio_tungstenite::tungstenite::{Bytes, Error as SocketError, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::auth::{Principal, Ticket};
-use crate::routes::AppState;
+use crate::node::Node;
+use crate::routes::{AppState, UNKNOWN_NODE};
 use crate::sessions::HostSessions;
 
 pub(crate) const ACP_PATH: &str = "/api/acp";
 pub(crate) const TICKET_PATH: &str = "/api/acp/ticket";
+/// The query field that names the node a socket serves.
+#[cfg(test)]
+pub(crate) const NODE_FIELD: &str = "node";
 /// The subprotocol a page asks for and the server answers with.
 pub(crate) const ACP_PROTOCOL: &str = "caudra.acp";
 /// The page offers its ticket as a second subprotocol, so the ticket rides in
@@ -59,6 +63,7 @@ const NO_ACP_PROTOCOL: &str = "Ask for the caudra.acp subprotocol\n";
 const TICKET_REFUSED: &str = "Open the socket with a fresh ticket from POST /api/acp/ticket, offered as a caudra.ticket.<ticket> subprotocol\n";
 pub(crate) const TOO_MANY_SOCKETS: &str = "Too many sockets are open; close a tab and try again\n";
 const NO_TICKET: &str = "No secure random source\n";
+const NO_NODE: &str = "Name the node to connect to, such as /api/acp?node=self\n";
 pub(crate) const BEARER_SCHEME: &str = "Bearer";
 /// What one socket may hold, in pipe buffer each way and in frames queued for
 /// the page, counted both one by one and in bytes. Beyond it, the host's own
@@ -159,20 +164,13 @@ pub(crate) struct SocketLimits {
 /// The open sockets, which the server's stop waits for. Each closes once the
 /// server stops or its device is signed out.
 pub(crate) struct Sockets {
-    connector: Arc<dyn AcpConnector>,
     limits: Arc<SocketLimits>,
     slots: Arc<Semaphore>,
 }
 
 impl Sockets {
-    /// The host the sockets connect to.
-    pub(crate) fn host(&self) -> Arc<dyn AcpConnector> {
-        Arc::clone(&self.connector)
-    }
-
-    pub(crate) fn new(connector: Arc<dyn AcpConnector>, limits: SocketLimits) -> Self {
+    pub(crate) fn new(limits: SocketLimits) -> Self {
         Self {
-            connector,
             slots: Arc::new(Semaphore::new(limits.max_sockets as usize)),
             limits: Arc::new(limits),
         }
@@ -264,8 +262,25 @@ pub(crate) struct Accepted {
     pub closed: CancellationToken,
 }
 
-/// Upgrades a request that carries a fresh ticket, then serves ACP on it.
-pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, mut request: Request) -> Response {
+/// Which node a socket serves, as `?node=<id>` names it.
+#[derive(Deserialize)]
+pub(crate) struct Target {
+    node: Option<String>,
+}
+
+/// Upgrades a request for a known node that carries a fresh ticket, then
+/// serves that node's ACP on it.
+pub(crate) async fn upgrade(
+    State(state): State<Arc<AppState>>,
+    Query(target): Query<Target>,
+    mut request: Request,
+) -> Response {
+    let Some(node) = target.node else {
+        return (StatusCode::BAD_REQUEST, NO_NODE).into_response();
+    };
+    let Some(node) = state.nodes.get(&node) else {
+        return (StatusCode::NOT_FOUND, UNKNOWN_NODE).into_response();
+    };
     let accepted = match accept(&mut request, &ACP_HANDSHAKE, |ticket| {
         state.auth.redeem_ticket(ticket, Instant::now())
     }) {
@@ -276,12 +291,11 @@ pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, mut request: Req
     let Some(slot) = sockets.slot() else {
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
-    let connector = Arc::clone(&sockets.connector);
     let limits = sockets.limits();
     let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.await {
-            Ok(upgraded) => serve(upgraded, connector.as_ref(), &limits, closed).await,
+            Ok(upgraded) => serve(upgraded, node.as_ref(), &limits, closed).await,
             Err(error) => tracing::debug!(%error, "a socket upgrade did not finish"),
         }
         drop(slot);
@@ -382,7 +396,7 @@ fn offered_protocols(headers: &HeaderMap) -> impl Iterator<Item = &str> {
 
 async fn serve(
     upgraded: Upgraded,
-    connector: &dyn AcpConnector,
+    node: &dyn Node,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
@@ -392,7 +406,7 @@ async fn serve(
         Some(config(limits)),
     )
     .await;
-    bridge(socket, connector, limits, stop).await;
+    bridge(socket, node, limits, stop).await;
 }
 
 /// The write buffer holds one frame past what the socket writes out at once,
@@ -413,13 +427,13 @@ fn config(limits: &SocketLimits) -> WebSocketConfig {
 /// take input, and either side ending ends both.
 async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     socket: WebSocketStream<S>,
-    connector: &dyn AcpConnector,
+    node: &dyn Node,
     limits: &SocketLimits,
     stop: CancellationToken,
 ) {
     let (input_reader, mut input) = piper::pipe(PIPE_BYTES);
     let (output, output_writer) = piper::pipe(PIPE_BYTES);
-    connector.connect(
+    node.connect_acp(
         Box::new(BufReader::new(input_reader)),
         Box::new(output_writer),
         limits.max_frame_bytes,
@@ -677,6 +691,8 @@ mod tests {
 
     use caudra_storage::sessions::OpenSession;
     use futures_lite::future;
+    use futures_util::FutureExt;
+    use futures_util::future::BoxFuture;
     use http::Method;
     use http::header::ORIGIN;
     use serde_json::Value;
@@ -694,11 +710,12 @@ mod tests {
     use crate::instance::HTTP_SCHEME;
     use crate::routes::INFO_PATH;
     use crate::test_server::{
-        Echo, TestServer, echo, pongs_buffered_for_a_ping_flood, reads_watched,
+        Echo, TestServer, echo, own_acp_path, pongs_buffered_for_a_ping_flood, reads_watched,
     };
     use crate::{HostClaim, IdleClose, Limits, SERVE_LIMITS};
 
     const FRAME: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
+    const UNLINKED_NODE: &str = "elsewhere";
     const TICKET_FIELD: &str = "ticket";
     const WRONG_TICKET: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const DETACH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -798,18 +815,17 @@ mod tests {
 
         fn open(&self, protocols: &str) -> Result<(Client, Response<()>), Box<SocketError>> {
             let origin = format!("{HTTP_SCHEME}{}", self.server.server.url().addr());
-            self.open_from(Some(&origin), protocols)
+            self.open_from(&own_acp_path(), Some(&origin), protocols)
         }
 
         fn open_from(
             &self,
+            path: &str,
             origin: Option<&str>,
             protocols: &str,
         ) -> Result<(Client, Response<()>), Box<SocketError>> {
             let addr = self.server.server.url().addr();
-            let mut request = format!("ws://{addr}{ACP_PATH}")
-                .into_client_request()
-                .unwrap();
+            let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
             let headers = request.headers_mut();
             headers.insert(SEC_WEBSOCKET_PROTOCOL, protocols.parse().unwrap());
             if let Some(origin) = origin {
@@ -918,7 +934,7 @@ mod tests {
                 let socket =
                     WebSocketStream::from_raw_socket(server, Role::Server, Some(config(&limits)))
                         .await;
-                bridge(socket, host.as_ref(), &limits, stopped).await;
+                bridge(socket, &AcpOnly(host), &limits, stopped).await;
             });
             (page, served)
         });
@@ -928,6 +944,19 @@ mod tests {
             stop,
             served,
             server_waits,
+        }
+    }
+
+    /// A node that serves `0`'s ACP and no HTTP.
+    struct AcpOnly(Arc<dyn AcpConnector>);
+
+    impl Node for AcpOnly {
+        fn connect_acp(&self, input: AcpInput, output: AcpOutput, max_line: usize) -> Option<u64> {
+            self.0.connect(input, output, max_line)
+        }
+
+        fn http(&self, _: Request) -> BoxFuture<'static, Response> {
+            future::ready(StatusCode::NOT_FOUND.into_response()).boxed()
         }
     }
 
@@ -988,7 +1017,8 @@ mod tests {
         let mut stream = net::TcpStream::connect(addr).unwrap();
         stream.set_read_timeout(Some(DETACH_TIMEOUT)).unwrap();
         let request = format!(
-            "GET {ACP_PATH} HTTP/1.1\r\nhost: {addr}\r\norigin: {HTTP_SCHEME}{addr}\r\nconnection: Upgrade, close\r\nupgrade: websocket\r\nsec-websocket-protocol: {protocols}\r\n{fields}\r\n"
+            "GET {} HTTP/1.1\r\nhost: {addr}\r\norigin: {HTTP_SCHEME}{addr}\r\nconnection: Upgrade, close\r\nupgrade: websocket\r\nsec-websocket-protocol: {protocols}\r\n{fields}\r\n",
+            own_acp_path()
         );
         stream.write_all(request.as_bytes()).unwrap();
         let mut answer = String::new();
@@ -1053,6 +1083,35 @@ mod tests {
         assert_eq!(response.body().as_deref(), Some(TICKET_REFUSED.as_bytes()));
     }
 
+    #[test_case(ACP_PATH.to_owned(), StatusCode::BAD_REQUEST, NO_NODE ; "no_node")]
+    #[test_case(
+        format!("{ACP_PATH}?{NODE_FIELD}={UNLINKED_NODE}"),
+        StatusCode::NOT_FOUND,
+        UNKNOWN_NODE ;
+        "unknown_node"
+    )]
+    fn upgrade_for_a_node_this_server_lacks_is_refused_and_keeps_its_ticket(
+        path: String,
+        status: StatusCode,
+        said: &str,
+    ) {
+        let (rig, _) = echo_rig(SERVE_LIMITS);
+        let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}", rig.ticket());
+        let origin = format!("{HTTP_SCHEME}{}", rig.server.server.url().addr());
+
+        let Err(error) = rig.open_from(&path, Some(&origin), &protocols) else {
+            panic!("upgraded for a node this server lacks");
+        };
+        let SocketError::Http(response) = *error else {
+            panic!("refused without an answer: {error}");
+        };
+
+        assert_eq!(response.status(), status);
+        assert_eq!(response.body().as_deref(), Some(said.as_bytes()));
+        let (mut client, _) = rig.open(&protocols).unwrap();
+        rig.round_trip(&mut client);
+    }
+
     #[test_case(None ; "no_origin")]
     #[test_case(Some("null") ; "opaque_origin")]
     #[test_case(Some("http://evil.example") ; "another_site")]
@@ -1065,7 +1124,7 @@ mod tests {
         let origin = origin.map(|origin| origin.replace(ADDR_PLACEHOLDER, &addr));
         let protocols = format!("{ACP_PROTOCOL}, {TICKET_PROTOCOL_PREFIX}{}", rig.ticket());
 
-        let Err(error) = rig.open_from(origin.as_deref(), &protocols) else {
+        let Err(error) = rig.open_from(&own_acp_path(), origin.as_deref(), &protocols) else {
             panic!("upgraded a socket from another origin");
         };
         let SocketError::Http(response) = *error else {

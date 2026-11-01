@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::files::hash;
 use super::{Access, ApiError, run};
-use crate::routes::AppState;
+use crate::node::NodeState;
 
 pub(super) const MAX_PREVIEW_MATCHES: usize = 1_000;
 pub(super) const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
@@ -158,7 +158,7 @@ fn skip(error: confined::Error) -> SkipReason {
 }
 
 pub(super) async fn preview(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<ReplaceRequest>,
 ) -> Result<Json<PreviewReply>, ApiError> {
@@ -207,7 +207,7 @@ pub(super) async fn preview(
 }
 
 pub(super) async fn apply(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<ApplyRequest>,
 ) -> Result<Json<ApplyReply>, ApiError> {

@@ -50,8 +50,8 @@ test("inline images remain available and unknown document bytes are explicit", (
 })
 
 test("media links are validated and contain no token", () => {
-  expect(mediaUrl(HASH)).toBe(`/api/media/${HASH}`)
-  expect(frameTicketUrl(HASH)).toBe(`/api/media/${HASH}/frame-ticket`)
+  expect(mediaUrl(HASH)).toBe(`/api/n/self/media/${HASH}`)
+  expect(frameTicketUrl(HASH)).toBe(`/api/n/self/media/${HASH}/frame-ticket`)
   expect(previewLink("/sessions/session", HASH)).toBe(
     `/sessions/session?panel=preview&media=${HASH}`
   )
@@ -79,7 +79,7 @@ test.each([
 
 test("legacy image paths use the scoped authenticated file endpoint", () => {
   expect(worktreeImageUrl("/project/images/my image.png", TREE)).toBe(
-    "/api/worktrees/tree%201/read?path=images%2Fmy+image.png"
+    "/api/n/self/worktrees/tree%201/read?path=images%2Fmy+image.png"
   )
   expect(worktreeImageUrl("image.png", null)).toBeNull()
 })
@@ -128,7 +128,7 @@ test("every frame mount and reload obtains a new ticket", async () => {
 
 test.each([
   "https://outside.test/frame",
-  `/api/media/${"b".repeat(64)}/frame?ticket=${"x".repeat(43)}`
+  `/api/n/self/media/${"b".repeat(64)}/frame?ticket=${"x".repeat(43)}`
 ])("ticket response %s cannot navigate to another resource", async (url) => {
   await expect(
     frameTicket(HASH, new AbortController().signal, async () => Response.json({ url }))

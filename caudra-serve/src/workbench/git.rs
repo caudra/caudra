@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{Access, ApiError, run};
 use crate::lifetime::Lifetime;
+use crate::node::NodeState;
 use crate::projects::Projects;
-use crate::routes::AppState;
 
 const MAX_STATUS: usize = 10_000;
 const MAX_PATHS: usize = 1000;
@@ -127,7 +127,7 @@ fn repository(root: &Root) -> Result<Repo, ApiError> {
 }
 
 pub(super) async fn status(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<StatusReply>, ApiError> {
     run(state, id, Access::Read, |root, _| {
@@ -162,7 +162,7 @@ pub(super) async fn status(
 }
 
 pub(super) async fn log(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<LogReply>, ApiError> {
@@ -184,7 +184,7 @@ pub(super) async fn log(
 }
 
 pub(super) async fn diff(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Query(query): Query<DiffQuery>,
 ) -> Result<Json<DiffReply>, ApiError> {
@@ -291,7 +291,7 @@ fn working_file(root: &Root, path: &str) -> Result<Option<IndexedFile>, ApiError
 }
 
 async fn mutate(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     id: String,
     request: PathsRequest,
     mutation: Mutation,
@@ -336,21 +336,21 @@ async fn mutate(
 }
 
 pub(super) async fn stage(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<PathsRequest>,
 ) -> Result<StatusCode, ApiError> {
     mutate(state, id, request, Mutation::Stage).await
 }
 pub(super) async fn unstage(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<PathsRequest>,
 ) -> Result<StatusCode, ApiError> {
     mutate(state, id, request, Mutation::Unstage).await
 }
 pub(super) async fn discard(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
     Json(request): Json<PathsRequest>,
 ) -> Result<StatusCode, ApiError> {
@@ -398,7 +398,7 @@ fn command(
 }
 
 pub(super) async fn commit(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     Path(id): Path<String>,
     Json(request): Json<CommitRequest>,
@@ -413,7 +413,7 @@ pub(super) async fn commit(
     .await
 }
 pub(super) async fn push(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     Path(id): Path<String>,
 ) -> Result<Json<CommandReply>, ApiError> {
@@ -424,7 +424,7 @@ pub(super) async fn push(
     .await
 }
 pub(super) async fn pull(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     Path(id): Path<String>,
 ) -> Result<Json<CommandReply>, ApiError> {
@@ -435,7 +435,7 @@ pub(super) async fn pull(
     .await
 }
 pub(super) async fn branches(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Path(id): Path<String>,
 ) -> Result<Json<BranchesReply>, ApiError> {
     run(state, id, Access::Read, |root, _| {

@@ -83,7 +83,7 @@ pub(crate) async fn upgrade(
     if !on_the_control_channel(&peer) {
         return (StatusCode::FORBIDDEN, CONTROL_ONLY).into_response();
     }
-    let Some(hub) = state.sockets.host().follow_hub() else {
+    let Some(hub) = state.follow.clone() else {
         return (StatusCode::NOT_FOUND, NOT_FOLLOWING).into_response();
     };
     let upgrading = hyper::upgrade::on(&mut request);

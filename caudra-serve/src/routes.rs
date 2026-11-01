@@ -5,14 +5,16 @@ use std::time::Instant;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::middleware::{self, Next};
-use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, delete, get, post};
 use axum::{Extension, Json, Router};
+use caudra_agent::follow::FollowHub;
 use caudra_storage::StateDir;
 use http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::{Extensions, HeaderMap, HeaderValue, StatusCode, Uri};
+use hyper::upgrade::OnUpgrade;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -21,21 +23,16 @@ use crate::acp_socket::{self, ACP_PATH, Sockets, TICKET_PATH};
 #[cfg(feature = "web-ui")]
 use crate::assets::pages;
 use crate::auth::{
-    Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, require_cli, require_credential,
+    self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, require_cli, require_credential,
     require_known_host, require_same_origin,
 };
 use crate::devices::{self, DEVICE_PATH, DEVICES_PATH, device_label};
 use crate::follow::{self, FOLLOW_PATH};
-use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
+use crate::lifetime::Lifetime;
+use crate::node::{Caller, NODES_PREFIX, Node, Nodes};
 #[cfg(not(feature = "web-ui"))]
 use crate::placeholder::pages;
-use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
-use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::status::{self, STATUS_PATH, StatusHub};
-use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
-use crate::terminal::{
-    self, TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
-};
 use crate::{Peer, SIGNED_IN_LINE, print_line};
 
 pub(crate) const INFO_PATH: &str = "/api/info";
@@ -50,6 +47,12 @@ pub(crate) const ONLY_OWN_RESOURCES: &str =
 pub(crate) const NO_SNIFF: &str = "nosniff";
 pub(crate) const NO_REFERRER: &str = "no-referrer";
 const LOGIN_BODY_LIMIT: usize = 1024;
+const NODE_ROUTE: &str = "/api/n/{node}/{*path}";
+pub(crate) const UNKNOWN_NODE: &str = "No node by this id is linked to this server\n";
+const INVALID_NODE_PATH: &str = "The path within the node is not a valid URI\n";
+
+/// Why the hub hands a request to no node.
+type Refusal = (StatusCode, &'static str);
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ServerInfo {
@@ -91,11 +94,10 @@ pub(crate) struct AppState {
     pub info: ServerInfo,
     pub stop: CancellationToken,
     pub sockets: Arc<Sockets>,
-    pub terminals: Arc<Terminals>,
+    pub nodes: Nodes,
+    pub follow: Option<Arc<FollowHub>>,
     pub state_dir: StateDir,
-    pub projects: Projects,
     pub status: StatusHub,
-    pub take_overs: TakeOvers,
     pub hosts: Hosts,
     pub allowed_origins: Vec<String>,
     /// Where other devices reach the server: none for one on loopback.
@@ -108,7 +110,6 @@ pub(crate) fn router(state: AppState) -> Router {
     let command_line = Router::new()
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
-        .merge(crate::browser::command_line_routes())
         .route_layer(middleware::from_fn(require_cli));
     let following = Router::new()
         .route(FOLLOW_PATH, post(follow::upgrade))
@@ -118,46 +119,9 @@ pub(crate) fn router(state: AppState) -> Router {
             require_credential,
         ));
     let api = Router::new()
-        .route(crate::media::PATH, get(crate::media::get))
-        .route(
-            crate::media::FRAME_TICKET_PATH,
-            post(crate::media::frame_ticket),
-        )
-        .route(
-            crate::media::SVG_FRAME_TICKET_PATH,
-            post(crate::media::svg_frame_ticket),
-        )
-        .route(
-            crate::media::PLAY_TICKET_PATH,
-            post(crate::media::play_ticket),
-        )
-        .merge(crate::workbench::routes())
-        .merge(crate::browser::routes())
         .route(INFO_PATH, get(info))
         .route(TICKET_PATH, post(acp_socket::ticket))
-        .route(SEARCH_PATH, get(sessions::search))
-        .route(HELD_PATH, get(sessions::held))
-        .route(PROJECTS_PATH, get(sessions::projects))
-        .route(
-            projects::PROJECTS_PATH,
-            get(projects::list).post(projects::add),
-        )
-        .route(
-            PROJECT_WORKTREES_PATH,
-            get(projects::worktrees).post(projects::create),
-        )
-        .route(WORKTREE_PATH, delete(projects::remove))
-        .route(PROJECT_SESSIONS_PATH, get(grouped::of_project))
-        .route(WORKTREE_SESSIONS_PATH, get(grouped::of_worktree))
-        .route(
-            SESSION_PATH,
-            get(projects::session_directory).patch(sessions::arrange),
-        )
-        .route(TAKE_OVER_PATH, post(take_over::take_over))
         .route(STATUS_PATH, get(status::stream))
-        .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
-        .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
-        .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
         .route(
             DEVICES_PATH,
             get(devices::list).delete(devices::sign_out_all),
@@ -169,17 +133,11 @@ pub(crate) fn router(state: AppState) -> Router {
             require_credential,
         ));
     let same_origin = pages(Router::new())
-        .route(crate::media::FRAME_PATH, get(crate::media::frame))
-        .route(crate::media::SVG_FRAME_PATH, get(crate::media::svg_frame))
-        .route(crate::media::PLAY_PATH, get(crate::media::play))
-        .merge(crate::workbench::ticketed_routes())
-        .merge(crate::browser::socket_routes())
         .route(
             LOGIN_PATH,
             post(login).layer(DefaultBodyLimit::max(LOGIN_BODY_LIMIT)),
         )
         .route(ACP_PATH, get(acp_socket::upgrade))
-        .route(TERMINAL_CONNECT_PATH, get(terminal::connect))
         .merge(following)
         .merge(api)
         .with_state(Arc::clone(&state))
@@ -188,28 +146,67 @@ pub(crate) fn router(state: AppState) -> Router {
             require_same_origin,
         ));
     Router::new()
-        .merge(crate::browser::frame_routes().with_state(Arc::clone(&state)))
+        .route(NODE_ROUTE, any(forward))
+        .with_state(Arc::clone(&state))
         .merge(same_origin)
         .layer(middleware::from_fn_with_state(state, require_known_host))
         .layer(middleware::from_fn(harden_responses))
 }
 
+/// Hands a request under `/api/n/<node>/` to that node.
+async fn forward(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let caller = auth::caller(&state, &request);
+    match addressed(&state.nodes, caller, request) {
+        Ok((node, request)) => node.http(request).await,
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// The node `request`'s path names, and the request as that node takes it:
+/// its path made relative to the node's prefix, and `caller` attached in
+/// place of everything else the hub's stack put on it but the connection's
+/// lifetime and the upgrade.
+fn addressed(
+    nodes: &Nodes,
+    caller: Caller,
+    request: Request,
+) -> Result<(Arc<dyn Node>, Request), Refusal> {
+    let (node, path) = request
+        .uri()
+        .path()
+        .strip_prefix(NODES_PREFIX)
+        .and_then(|within| within.split_once('/'))
+        .and_then(|(node, path)| Some((nodes.get(node)?, path)))
+        .ok_or((StatusCode::NOT_FOUND, UNKNOWN_NODE))?;
+    let relative = match request.uri().query() {
+        Some(query) => format!("/{path}?{query}"),
+        None => format!("/{path}"),
+    };
+    let uri = relative
+        .parse::<Uri>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, INVALID_NODE_PATH))?;
+    let (mut parts, body) = request.into_parts();
+    let mut extensions = Extensions::new();
+    extensions.insert(caller);
+    if let Some(lifetime) = parts.extensions.remove::<Lifetime>() {
+        extensions.insert(lifetime);
+    }
+    if let Some(upgrade) = parts.extensions.remove::<OnUpgrade>() {
+        extensions.insert(upgrade);
+    }
+    parts.uri = uri;
+    parts.extensions = extensions;
+    Ok((node, Request::from_parts(parts, body)))
+}
+
 /// Caching and the CSP default to the strictest values; only the web UI's
 /// own files set theirs.
 async fn harden_responses(request: Request, next: Next) -> Response {
-    let media = request.uri().path().starts_with(crate::media::PREFIX);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     for (name, value) in [
         (CACHE_CONTROL, NO_STORE),
-        (
-            CONTENT_SECURITY_POLICY,
-            if media {
-                crate::media::CSP
-            } else {
-                ONLY_OWN_RESOURCES
-            },
-        ),
+        (CONTENT_SECURITY_POLICY, ONLY_OWN_RESOURCES),
     ] {
         headers
             .entry(name)
@@ -270,9 +267,13 @@ async fn shutdown(State(state): State<Arc<AppState>>) -> StatusCode {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Mutex;
 
+    use axum::body::Body;
+    use futures_util::FutureExt;
+    use futures_util::future::BoxFuture;
     use http::Method;
     use http::header::{AUTHORIZATION, ORIGIN, UPGRADE};
     use test_case::test_case;
@@ -280,9 +281,10 @@ mod tests {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-    use crate::acp_socket::{BEARER_SCHEME, WEBSOCKET};
+    use crate::acp_socket::{AcpInput, AcpOutput, BEARER_SCHEME, WEBSOCKET};
     use crate::auth::{CLI_ONLY_REFUSED, FOREIGN_ORIGIN_REFUSED, NO_CREDENTIAL_REFUSED, Principal};
     use crate::media::PREFIX;
+    use crate::node::SELF_PREFIX;
     #[cfg(not(feature = "web-ui"))]
     use crate::placeholder::SCRIPT_PATH;
     #[cfg(not(feature = "web-ui"))]
@@ -294,12 +296,15 @@ mod tests {
     const TICKET_FIELD: &str = "ticket";
     const LEAKED_TICKET: &str = "nEvErLoGgEdTiCkEtnEvErLoGgEdTiCkEtnEvErLoG";
     const MEDIA_HASH: &str = "4d1e5c0f9b2a7d3e8c6f0a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556";
-    const WORKTREE_PLAY: &str = "/api/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
-    const DOM_FRAME: &str = "/api/browser/project/dom/frame/capability";
-    const DEVTOOLS: &str = "/api/browser/project/devtools/tab";
+    const WORKTREE_PLAY: &str = "/api/n/self/worktrees/AAAAAAAAAAAAAAAAAAAAAA/play";
+    const DOM_FRAME: &str = "/api/n/self/browser/project/dom/frame/capability";
+    const DEVTOOLS: &str = "/api/n/self/browser/project/devtools/tab";
     const UNROUTED: &str = "unrouted";
     const ANOTHER_ORIGIN: &str = "http://elsewhere.example";
     const OPAQUE_ORIGIN: &str = "null";
+    const UNLINKED_NODE_PROJECTS: &str = "/api/n/elsewhere/projects";
+    const UNPREFIXED_PROJECTS: &str = "/api/projects";
+    const NODE_TARGET: &str = "/terminals/1/ticket?cursor=3";
 
     /// The command line's answer when a server has no link to print: a
     /// server on a wildcard may yet have no address another device reaches,
@@ -366,7 +371,7 @@ mod tests {
         let server = TestServer::start();
         let device = format!("{BEARER_SCHEME} {}", server.device_token());
         let origin = server.origin();
-        let frame = format!("{PREFIX}{MEDIA_HASH}/frame");
+        let frame = format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/frame");
         let minted = server
             .server
             .auth
@@ -386,7 +391,7 @@ mod tests {
                 ),
                 (
                     Method::GET,
-                    format!("{PREFIX}{MEDIA_HASH}/play{query}"),
+                    format!("{SELF_PREFIX}{PREFIX}{MEDIA_HASH}/play{query}"),
                     vec![],
                 ),
                 (Method::GET, format!("{WORKTREE_PLAY}{query}"), vec![]),
@@ -430,6 +435,64 @@ mod tests {
         }
         for ticket in tickets {
             assert!(!logs.contains(ticket), "{ticket} logged in {logs}");
+        }
+    }
+
+    #[test_case(UNLINKED_NODE_PROJECTS, StatusCode::NOT_FOUND, UNKNOWN_NODE ; "unknown_node")]
+    #[test_case(UNPREFIXED_PROJECTS, StatusCode::NOT_FOUND, "" ; "path_outside_every_node")]
+    fn node_service_outside_a_known_node_is_not_found(path: &str, status: StatusCode, said: &str) {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, path, |request| {
+            request.bearer_auth(server.server.secret().expose())
+        });
+
+        assert_eq!((reply.status, reply.body.as_str()), (status, said));
+    }
+
+    #[test]
+    fn node_request_reaches_its_node_relative_to_its_prefix_with_only_the_caller() {
+        let probe = Arc::new(Probe::default());
+        let nodes = Nodes::of_self(Arc::clone(&probe) as Arc<dyn Node>);
+        let request = Request::builder()
+            .uri(format!("{SELF_PREFIX}{NODE_TARGET}"))
+            .extension(HubOnly)
+            .body(Body::empty())
+            .unwrap();
+        let caller = Caller {
+            principal: Some(Principal::Cli),
+            same_origin: true,
+        };
+
+        let (node, request) = addressed(&nodes, caller, request).unwrap();
+        drop(node.http(request));
+
+        let handed = probe.0.lock().unwrap().take().unwrap();
+        assert_eq!(handed.uri(), NODE_TARGET);
+        let caller = handed.extensions().get::<Caller>().unwrap();
+        assert_eq!(
+            (caller.principal.as_ref(), caller.same_origin),
+            (Some(&Principal::Cli), true)
+        );
+        assert!(handed.extensions().get::<HubOnly>().is_none());
+    }
+
+    /// What the hub's stack puts on a request and no node may see.
+    #[derive(Clone)]
+    struct HubOnly;
+
+    /// A node that keeps the last request it was handed.
+    #[derive(Default)]
+    struct Probe(Mutex<Option<Request>>);
+
+    impl Node for Probe {
+        fn connect_acp(&self, _: AcpInput, _: AcpOutput, _: usize) -> Option<u64> {
+            None
+        }
+
+        fn http(&self, request: Request) -> BoxFuture<'static, Response> {
+            *self.0.lock().unwrap() = Some(request);
+            ready(StatusCode::OK.into_response()).boxed()
         }
     }
 

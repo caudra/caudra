@@ -7,7 +7,7 @@ import { newTerminalDirectory } from "@/lib/session-directory"
 
 const DIR = "/work/app"
 const PICKED = "/work/picked"
-const PICKED_SESSIONS = "/api/projects/picked/sessions"
+const PICKED_SESSIONS = "/api/n/self/projects/picked/sessions"
 const SHOWN = 2
 const GONE = 9
 const SESSION = "s1"

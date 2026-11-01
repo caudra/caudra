@@ -1,7 +1,8 @@
 import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 import { TerminalGone } from "@/terminal/link"
+import { SELF_PREFIX } from "@/lib/node"
 
-export const TERMINALS_PATH = "/api/terminals"
+export const TERMINALS_PATH = `${SELF_PREFIX}/terminals`
 const NOT_FOUND = 404
 
 /** A terminal the server runs, as it lists them. */

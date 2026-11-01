@@ -4,6 +4,7 @@ import {
   logSchema, quickOpenSchema, replaceApplySchema, replacePreviewSchema, statusSchema, ticketSchema, treeSchema,
   type DiffQuery, type ReplaceApplyRequest, type ReplaceRequest, type SearchInput, type WorkbenchEvent,
 } from "./schema"
+import { SELF_PREFIX } from "@/lib/node"
 
 const PROTOCOL = "caudra.workbench"
 const BAD_FRAME = "The server sent an invalid workbench event"
@@ -31,7 +32,7 @@ type Options = {
 type ReadOptions = { include_ignored?: boolean; etag?: string; range?: string; signal?: AbortSignal }
 
 export function workbenchClient(id: string, options: Options) {
-  const prefix = `/api/worktrees/${encodeURIComponent(id)}/`
+  const prefix = `${SELF_PREFIX}/worktrees/${encodeURIComponent(id)}/`
   const fetch = options.fetch ?? globalThis.fetch.bind(globalThis)
   const path = (suffix: string, query: Record<string, string | number | boolean | undefined> = {}) => {
     const parameters = new URLSearchParams()

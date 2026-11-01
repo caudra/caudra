@@ -27,7 +27,7 @@ const APP = "/work/app"
 const DOCS = "/work/docs"
 /** Saved through a link to `APP`, which the server groups under it. */
 const LINKED_APP = "/links/app"
-const APP_GROUP: SessionGroup = { root: APP, sessions: "/api/worktrees/app/sessions" }
+const APP_GROUP: SessionGroup = { root: APP, sessions: "/api/n/self/worktrees/app/sessions" }
 const ORIGIN = "http://serve.test"
 /** One session in each of the three directories the group holds. */
 const SHOWN_GROUPED = 3

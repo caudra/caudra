@@ -3,6 +3,7 @@ import { z } from "zod"
 
 import { Refused, type Send } from "@/lib/api"
 import type { ListedSession } from "@/sessions/api"
+import { SELF_PREFIX } from "@/lib/node"
 
 export const MAX_SUGGESTIONS = 30
 const COMMAND_TOKEN = /^\/(\S+)/
@@ -122,7 +123,7 @@ export function fileProvider(send: Send): FileProvider {
   return async (worktreeId, query, signal) => {
     try {
       const response = await send(
-        `/api/worktrees/${encodeURIComponent(worktreeId)}/quick-open?q=${encodeURIComponent(query)}`,
+        `${SELF_PREFIX}/worktrees/${encodeURIComponent(worktreeId)}/quick-open?q=${encodeURIComponent(query)}`,
         { signal }
       )
       return pathsSchema

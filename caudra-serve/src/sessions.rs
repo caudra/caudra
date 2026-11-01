@@ -29,12 +29,12 @@ use serde::{Deserialize, Serialize};
 use tokio::task::{self, JoinError};
 use url::form_urlencoded;
 
+use crate::node::NodeState;
 use crate::removals::HostClaim;
-use crate::routes::AppState;
 
-pub(crate) const SEARCH_PATH: &str = "/api/sessions/search";
-pub(crate) const HELD_PATH: &str = "/api/sessions/held";
-pub(crate) const PROJECTS_PATH: &str = "/api/sessions/projects";
+pub(crate) const SEARCH_PATH: &str = "/sessions/search";
+pub(crate) const HELD_PATH: &str = "/sessions/held";
+pub(crate) const PROJECTS_PATH: &str = "/sessions/projects";
 const QUERY_FIELD: &str = "q";
 const PROJECT_FIELD: &str = "project";
 pub(crate) const ARCHIVED_FIELD: &str = "archived";
@@ -48,7 +48,8 @@ const MATCHES_PER_SESSION: usize = 1;
 /// as the TUI's search waits, before it searches what is indexed.
 const CATCH_UP_BUDGET: Duration = Duration::from_millis(1_500);
 const MILLIS_PER_SECOND: u64 = 1_000;
-const NO_QUERY: &str = "pass the words to search for as q, such as /api/sessions/search?q=deploy";
+const NO_QUERY: &str =
+    "pass the words to search for as q, such as /api/n/self/sessions/search?q=deploy";
 const RELATIVE_PROJECT: &str = "project must be the absolute path of a directory";
 const STORE_UNREADABLE: &str = "the session store could not be read";
 const BAD_ARCHIVED: &str = "archived must be true or false";
@@ -165,7 +166,7 @@ impl From<SessionArrangement> for Arrangement {
     }
 }
 
-/// What `PATCH /api/sessions/{id}` asks to change. Any field left out stays.
+/// What `PATCH /api/n/<node>/sessions/{id}` asks to change. Any field left out stays.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SessionChange {
@@ -416,11 +417,11 @@ fn listed_projects(state_dir: &StateDir) -> Result<Vec<String>, SessionError> {
         .collect())
 }
 
-/// `GET /api/sessions/search?q=&project=`: the listed sessions whose
+/// `GET /api/n/<node>/sessions/search?q=&project=`: the listed sessions whose
 /// history matches `q`, best first, one row each, in the local project
 /// `project` is in, or in every project without it.
 pub(crate) async fn search(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<Vec<SessionMatch>>, SessionsRefusal> {
     let request = SearchRequest::parse(query.as_deref().unwrap_or_default())?;
@@ -429,11 +430,11 @@ pub(crate) async fn search(
     Ok(Json(matches))
 }
 
-/// `PATCH /api/sessions/{id}`: pins, unpins or moves a saved session among
+/// `PATCH /api/n/<node>/sessions/{id}`: pins, unpins or moves a saved session among
 /// the pinned ones, archives or unarchives it, or renames it, as the body
 /// asks, and answers where it now stands.
 pub(crate) async fn arrange(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     extract::Path(id): extract::Path<String>,
     Json(change): Json<SessionChange>,
 ) -> Result<Json<SessionPlacement>, SessionsRefusal> {
@@ -443,24 +444,24 @@ pub(crate) async fn arrange(
     Ok(Json(placement))
 }
 
-/// `GET /api/sessions/projects`: every directory a session `session/list`
+/// `GET /api/n/<node>/sessions/projects`: every directory a session `session/list`
 /// lists runs in, newest activity first, so a page offers each project
 /// whatever page of sessions it shows.
 pub(crate) async fn projects(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<String>>, SessionsRefusal> {
     let state_dir = state.state_dir.clone();
     let projects = task::spawn_blocking(move || listed_projects(&state_dir)).await??;
     Ok(Json(projects))
 }
 
-/// `GET /api/sessions/held`: the sessions another live process holds open,
+/// `GET /api/n/<node>/sessions/held`: the sessions another live process holds open,
 /// such as a TUI, so every row is one this server cannot open.
 pub(crate) async fn held(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
 ) -> Result<Json<Vec<HeldSession>>, SessionsRefusal> {
     let state_dir = state.state_dir.clone();
-    let host = state.sockets.host();
+    let host = Arc::clone(&state.host);
     let held =
         task::spawn_blocking(move || held_elsewhere(|| session_holders(&state_dir), host.as_ref()))
             .await?;
@@ -583,7 +584,7 @@ pub(crate) mod tests {
     use crate::grouped::{GroupedSession, SessionPage};
     use crate::projects::SESSION_PATH;
     use crate::removals::IdleClose;
-    use crate::test_server::{Echo, Reply, TestServer};
+    use crate::test_server::{Echo, Reply, TestServer, self_path};
 
     const MODEL: &str = "test/model";
     const BEST: &str = "rotate the deploy keys before the deploy";
@@ -665,7 +666,9 @@ pub(crate) mod tests {
 
     fn get(server: &TestServer, path: &str) -> Reply {
         let token = server.device_token();
-        server.send(Method::GET, path, |request| request.bearer_auth(token))
+        server.send(Method::GET, &self_path(path), |request| {
+            request.bearer_auth(token)
+        })
     }
 
     fn get_ok<T: for<'de> Deserialize<'de>>(server: &TestServer, path: &str) -> T {
@@ -690,7 +693,7 @@ pub(crate) mod tests {
 
     fn patch(server: &TestServer, id: CaudraId, change: Value) -> Reply {
         let token = server.device_token();
-        let path = SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string());
+        let path = self_path(&SESSION_PATH.replace("{id}", &SessionRef::from(id).to_string()));
         server.send(Method::PATCH, &path, |request| {
             request.bearer_auth(token).json(&change)
         })

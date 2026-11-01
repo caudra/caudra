@@ -114,7 +114,7 @@ impl Entries {
 
 /// The URLs one capability lets the copy load, numbered, and the rule that admits them.
 pub(crate) struct ResourceTable {
-    /// `/api/browser/{project}/dom/res/{capability}/`.
+    /// `/api/n/<node>/browser/{project}/dom/res/{capability}/`.
     prefix: String,
     entries: Mutex<Entries>,
 }

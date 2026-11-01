@@ -28,12 +28,12 @@ use tokio::time::{self, Instant};
 
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
 use crate::lifetime::Lifetime;
+use crate::node::NodeState;
 use crate::projects::{ProjectError, SessionDirectories};
 use crate::removals::Unsettled;
-use crate::routes::AppState;
 use crate::status::TerminalSessions;
 
-pub(crate) const TAKE_OVER_PATH: &str = "/api/sessions/{id}/take-over";
+pub(crate) const TAKE_OVER_PATH: &str = "/sessions/{id}/take-over";
 /// How long the terminal holding a session gets to let go of it; shorter
 /// in tests, so one that waits it out stays quick.
 const TERMINAL_WITHIN: Duration = if cfg!(test) {
@@ -570,10 +570,10 @@ async fn answered(output: &mut BufReader<piper::Reader>, id: u64) -> Result<(), 
     }
 }
 
-/// `POST /api/sessions/{id}/take-over`: opens here a session a terminal
+/// `POST /api/n/<node>/sessions/{id}/take-over`: opens here a session a terminal
 /// holds, as [`TakeOvers::take_over`] says, for the page to attach to.
 pub(crate) async fn take_over(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     Extension(lifetime): Extension<Lifetime>,
     Path(id): Path<String>,
     Json(request): Json<TakeOverRequest>,
@@ -590,7 +590,7 @@ pub(crate) async fn take_over(
             request.when,
             state.state_dir.clone(),
             state.projects.directories(),
-            state.sockets.host(),
+            Arc::clone(&state.host),
         )
         .await
         .map(Json)
@@ -603,14 +603,15 @@ mod windows_tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_server::TestServer;
+    use crate::test_server::{TestServer, self_path};
 
     #[test]
     fn take_over_is_not_supported_on_windows() {
         let server = TestServer::start();
         let token = server.device_token();
-        let path =
-            TAKE_OVER_PATH.replace("{id}", &SessionRef::from(CaudraId::generate()).to_string());
+        let path = self_path(
+            &TAKE_OVER_PATH.replace("{id}", &SessionRef::from(CaudraId::generate()).to_string()),
+        );
 
         let reply = server.send(Method::POST, &path, |request| {
             request
@@ -645,7 +646,7 @@ mod tests {
     use crate::sessions::HostSessions;
     use crate::sessions::tests::{LeaseHolder, seed};
     use crate::status::{ListedSession, StatusFeed};
-    use crate::test_server::{Reply, TestServer, projects_of};
+    use crate::test_server::{Reply, TestServer, projects_of, self_path};
     use crate::{AcpConnector, AcpInput, AcpOutput, AcpStopError, HostClaim, IdleClose, Projects};
 
     const PROMPT: &str = "rotate the deploy keys";
@@ -951,7 +952,8 @@ mod tests {
     }
 
     fn take_over(server: &TestServer, token: &str, session: CaudraId, when: &str) -> Reply {
-        let path = TAKE_OVER_PATH.replace("{id}", &SessionRef::from(session).to_string());
+        let path =
+            self_path(&TAKE_OVER_PATH.replace("{id}", &SessionRef::from(session).to_string()));
         server.send(Method::POST, &path, |request| {
             request
                 .bearer_auth(token)
@@ -1275,7 +1277,7 @@ mod tests {
         let terminal = Arc::new(Terminal::new(Lets::Fails(ReleaseFailure::NotListed)));
         let (server, _) = serve(&terminal);
         let token = server.device_token();
-        let path = TAKE_OVER_PATH.replace("{id}", UNPARSABLE_ID);
+        let path = self_path(&TAKE_OVER_PATH.replace("{id}", UNPARSABLE_ID));
 
         let reply = server.send(Method::POST, &path, |request| {
             request

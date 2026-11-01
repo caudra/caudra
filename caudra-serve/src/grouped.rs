@@ -13,12 +13,12 @@ use caudra_storage::sessions::{ListingKey, SessionArrangement, SessionDatabase, 
 use serde::Serialize;
 use url::form_urlencoded;
 
+use crate::node::NodeState;
 use crate::projects::{ProjectError, ProjectSession, Projects, run};
-use crate::routes::AppState;
 use crate::sessions::{ARCHIVED_FIELD, Arrangement, archived_only};
 
-pub(crate) const PROJECT_SESSIONS_PATH: &str = "/api/projects/{id}/sessions";
-pub(crate) const WORKTREE_SESSIONS_PATH: &str = "/api/worktrees/{id}/sessions";
+pub(crate) const PROJECT_SESSIONS_PATH: &str = "/projects/{id}/sessions";
+pub(crate) const WORKTREE_SESSIONS_PATH: &str = "/worktrees/{id}/sessions";
 /// As many as a `session/list` page holds.
 const PAGE_SIZE: usize = 100;
 const UNTITLED: &str = "Untitled session";
@@ -51,20 +51,20 @@ struct Arranged {
     arrangement: SessionArrangement,
 }
 
-/// `GET /api/projects/{id}/sessions?cursor=`: the sessions of a project's
+/// `GET /api/n/<node>/projects/{id}/sessions?cursor=`: the sessions of a project's
 /// own row.
 pub(crate) async fn of_project(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     extract::Path(id): extract::Path<String>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<SessionPage>, ProjectError> {
     paged(state, query, move |projects| projects.project_sessions(&id)).await
 }
 
-/// `GET /api/worktrees/{id}/sessions?cursor=`: the sessions of a linked
+/// `GET /api/n/<node>/worktrees/{id}/sessions?cursor=`: the sessions of a linked
 /// worktree's row.
 pub(crate) async fn of_worktree(
-    State(state): State<Arc<AppState>>,
+    State(state): State<Arc<NodeState>>,
     extract::Path(id): extract::Path<String>,
     RawQuery(query): RawQuery,
 ) -> Result<Json<SessionPage>, ProjectError> {
@@ -75,7 +75,7 @@ pub(crate) async fn of_worktree(
 }
 
 async fn paged(
-    state: Arc<AppState>,
+    state: Arc<NodeState>,
     query: Option<String>,
     grouped: impl FnOnce(&Projects) -> Result<Vec<ProjectSession>, ProjectError> + Send + 'static,
 ) -> Result<Json<SessionPage>, ProjectError> {

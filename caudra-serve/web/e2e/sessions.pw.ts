@@ -77,7 +77,7 @@ test("manage conversations, search messages, fork and finish a background turn",
     window.WebSocket = class extends Native {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols)
-        if (String(url).endsWith("/api/acp")) (window as TestWindow).sessionSocket = this
+        if (String(url).endsWith("/api/acp?node=self")) (window as TestWindow).sessionSocket = this
       }
     }
   })
