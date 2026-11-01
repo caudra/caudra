@@ -34,7 +34,7 @@ const contextSchema = z.object({
   text: z.string(),
   source: z
     .object({
-      kind: z.enum(["selection", "file", "browser"]),
+      kind: z.enum(["selection", "file", "browser", "resource"]),
       uri: z.string().optional(),
       line: z.number().int().positive().optional()
     })

@@ -92,6 +92,18 @@ export const W8B_PROMPT = "Show the chart images and the fullscreen report."
 export const W8B_REPLY = "The chart images and the report are ready."
 export const W8B_HTML = `<!doctype html><html><body style="margin:0;font:16px system-ui"><h1 id="report">Fullscreen report</h1></body></html>`
 const W8B_MARKDOWN = `${W8B_REPLY}\n\nHere is ![Session chart](assets/session%20chart.png) from this directory, ![Parent chart](../parent.png) from the repository root, and ![Remote chart](https://external.invalid/chart.png) from the web.`
+export const W8D_PROMPT = "Write the two files for the changed files check."
+export const W8D_REPLY = "Both changed files are written."
+export const W8D_FILES = { "w8d/notes/first.md": "# First\n\nWritten by the scripted turn.\n", "w8d/second.ts": "export const second = 2\n" }
+export const W8D_SHELL_PROMPT = "Run the shell command for the may-miss check."
+export const W8D_SHELL_REPLY = "The shell command ran."
+export const BTW_QUESTION = "Which files did the scripted turn write?"
+export const BTW_THINKING = "The conversation names the two files."
+export const BTW_ANSWER = "It wrote the notes file and the second module."
+export const BTW_FOLLOWUP = "And which one is TypeScript?"
+export const BTW_FOLLOWUP_ANSWER = "The second module is the TypeScript one."
+export const BTW_HOLD = "Hold this side answer until it is stopped."
+export const BTW_HOLD_TEXT = "The side answer is waiting."
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -154,6 +166,14 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "task", arguments: { description: "Check timeline child", prompt: CHILD_PROMPT, background: false, model: "scripted/scripted" } } },
     { text: TIMELINE_REPLY },
   ] },
+  { prompt: W8D_PROMPT, turns: [
+    ...Object.entries(W8D_FILES).map(([filePath, content]) => ({ tool: { name: "file_write", arguments: { filePath, content } } })),
+    { text: W8D_REPLY },
+  ] },
+  { prompt: W8D_SHELL_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "printf 'w8d shell\\n'" } } }, { text: W8D_SHELL_REPLY }] },
+  { prompt: BTW_QUESTION, turns: [{ thinking: BTW_THINKING, text: BTW_ANSWER }] },
+  { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
+  { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [
@@ -213,7 +233,7 @@ export function scriptedModel(record: (entry: unknown) => void) {
             request.signal.addEventListener("abort", release, { once: true })
           })
           if (turn.tool) {
-            send({ tool_calls: [{ index: 0, id: `fixture-${completedTools}`, type: "function", function: { name: turn.tool.name, arguments: "" } }] })
+            send({ tool_calls: [{ index: 0, id: `fixture-${promptIndex}-${completedTools}`, type: "function", function: { name: turn.tool.name, arguments: "" } }] })
             const args = JSON.stringify(turn.tool.arguments)
             const middle = Math.floor(args.length / 2)
             for (const part of [args.slice(0, middle), args.slice(middle)]) send({ tool_calls: [{ index: 0, function: { arguments: part } }] })
