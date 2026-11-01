@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, LABEL_FIELD,
     NEVER_ECHOED, NEW_SESSION, NODES_PATH, ORIGINAL, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION,
-    REPLY, Rig, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, git,
+    REPLY, Rig, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::link::dial::LinkStore;
@@ -59,6 +59,9 @@ const TRAVERSAL: &str = "root/project/../../elsewhere";
 const ESCAPE: &str = "root/escape";
 const REVOKED_STATUS: &str = "revoked";
 const ERROR_FIELD: &str = "error";
+const POLICY_FIELD: &str = "policy";
+const ROOTS_FIELD: &str = "roots";
+const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
 
@@ -418,6 +421,20 @@ fn a_node_names_itself_on_its_first_link_and_a_rename_on_the_hub_wins() {
     assert_eq!(named, SELF_NAMED);
     assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
     assert_eq!(node.rig.node(&node.id).unwrap()[LABEL_FIELD], RENAMED);
+}
+
+#[test]
+fn a_hub_lists_the_roots_its_node_serves_under() {
+    let node = RunningNode::start(LinkService::ALL.into());
+    let root = node.at(ROOT_DIRECTORY).canonicalize().unwrap();
+    let mut policy = Value::Null;
+
+    eventually(NO_POLICY, || {
+        policy = node.rig.node(&node.id).unwrap()[POLICY_FIELD].clone();
+        !policy.is_null()
+    });
+
+    assert_eq!(policy[ROOTS_FIELD], json!([root]));
 }
 
 #[test]

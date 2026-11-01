@@ -93,6 +93,8 @@ pub(crate) struct PolicyView {
     pub revision: u64,
     pub paused: bool,
     pub allow_new_sessions: bool,
+    /// The folders the node opens projects under.
+    pub roots: Vec<String>,
     pub max_permission_mode: String,
     pub services: BTreeSet<String>,
 }

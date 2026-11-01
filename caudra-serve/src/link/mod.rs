@@ -492,6 +492,7 @@ impl LinkHub {
                 Ok(Message::Policy {
                     revision,
                     allow_new_sessions,
+                    roots,
                     max_permission_mode,
                     services,
                     paused,
@@ -503,6 +504,7 @@ impl LinkHub {
                             revision: revision.0,
                             paused,
                             allow_new_sessions,
+                            roots,
                             max_permission_mode,
                             services,
                         },
