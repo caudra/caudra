@@ -63,7 +63,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     context.fillText("Phone fixture", 40, 65)
     return canvas.toDataURL("image/png").split(",")[1]
   })
-  await writeFile(join(runtime.project, "mobile-fixture.png"), Buffer.from(image, "base64"))
+  await writeFile(join(root, "mobile-fixture.png"), Buffer.from(image, "base64"))
   await page.getByTestId("prompt").fill(MOBILE_PROMPT)
   await page.getByTestId("send").click()
   await expect(page.getByTestId("message-list").getByText(MOBILE_REPLY_START)).toBeVisible({ timeout: 45_000 })
