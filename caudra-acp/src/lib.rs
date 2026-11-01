@@ -23,6 +23,7 @@ pub mod methods;
 mod outbound;
 pub mod permissions;
 mod plan_drafts;
+mod policy;
 mod prompt_queue;
 mod rename;
 mod restore;
@@ -68,6 +69,7 @@ pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;
+pub use policy::ConnectionPolicy;
 pub use server::{AcpHost, host};
 
 pub struct AcpParams {

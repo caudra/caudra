@@ -268,12 +268,21 @@ pub fn permissions_config_option(current: &PermissionMode) -> SessionConfigOptio
             SessionConfigSelectOption::new(choice.id, choice.name).description(choice.description)
         })
         .collect();
-    let current = PERMISSION_MODES
+    SessionConfigOption::select(
+        PERMISSIONS_CONFIG_ID,
+        PERMISSIONS_NAME,
+        permission_mode_id(current),
+        options,
+    )
+    .description(PERMISSIONS_DESCRIPTION)
+}
+
+/// The value id the `permissions` option names `mode` by.
+pub fn permission_mode_id(mode: &PermissionMode) -> &'static str {
+    PERMISSION_MODES
         .iter()
-        .find(|choice| choice.mode == *current)
-        .map_or(PERMISSION_MODES[0].id, |choice| choice.id);
-    SessionConfigOption::select(PERMISSIONS_CONFIG_ID, PERMISSIONS_NAME, current, options)
-        .description(PERMISSIONS_DESCRIPTION)
+        .find(|choice| choice.mode == *mode)
+        .map_or(PERMISSION_MODES[0].id, |choice| choice.id)
 }
 
 pub fn permission_mode(value: &str) -> Option<PermissionMode> {

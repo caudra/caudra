@@ -44,6 +44,7 @@ use crate::methods;
 use crate::outbound::{
     Answer, CANCEL_REQUEST_METHOD, Caller, ConnectionId, Outbound, ReplayRead, ReservedReplay,
 };
+use crate::policy::ConnectionPolicy;
 use crate::prompt_queue::{QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE};
 use crate::restore::{read_stored, replay_stored, size_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
@@ -842,6 +843,7 @@ impl Server {
             default_model: self.default_model.clone(),
             events: self.events.upgrade()?,
             claimed: self.claims.roots(),
+            policy: connection.policy.clone(),
         })
     }
 
@@ -880,6 +882,10 @@ impl Server {
                 let settings = ConfigContext {
                     policy: &self.params.model_policy,
                     model_specs: &self.model_specs,
+                    connection: self
+                        .connections
+                        .get(&caller.connection)
+                        .and_then(|connection| connection.policy.as_deref()),
                 };
                 set_config(state, &settings, &raw)
             }
@@ -1176,6 +1182,8 @@ fn set_mode(
 struct ConfigContext<'a> {
     policy: &'a ModelPolicy,
     model_specs: &'a [String],
+    /// What the asking connection may do, when it is a hub's.
+    connection: Option<&'a ConnectionPolicy>,
 }
 
 /// Applies one option, announces what changed, and answers with every option,
@@ -1206,6 +1214,9 @@ fn set_config(
             let id = value_id(value)?;
             let mode = methods::permission_mode(id)
                 .ok_or_else(|| invalid_params(&format!("{UNKNOWN_PERMISSION_MODE}: {id}")))?;
+            if let Some(policy) = settings.connection {
+                policy.admit_mode(&mode)?;
+            }
             state.handle.permissions.set_session_mode(Some(mode));
         }
         methods::FAST_CONFIG_ID if state.offers_fast() => {
@@ -1263,8 +1274,8 @@ mod tests {
     use caudra_providers::{HistoryItem, ThinkingConfig, ThinkingSupport};
     use caudra_storage::id::CaudraId;
     use caudra_storage::sessions::{
-        OpenSession, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session, SessionDatabase,
-        SessionLease,
+        OpenSession, PermissionMode, SESSIONS_DB_FILE, SESSIONS_DB_LOCK_FILE, Session,
+        SessionDatabase, SessionLease,
     };
     use flume::Receiver;
     use rusqlite::{Connection, TransactionBehavior};
@@ -1288,6 +1299,7 @@ mod tests {
     };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
+    use crate::policy::ABOVE_CAP;
     use crate::server::Hosting;
     use crate::session::LINK_OUTSIDE_TREE;
     use crate::test_support::{
@@ -4028,6 +4040,37 @@ mod tests {
                 .starts_with(reason),
             "{refused}"
         );
+        assert!(test.frames.is_empty(), "a refusal changes nothing");
+    }
+
+    #[test]
+    fn a_hub_is_refused_a_permission_mode_above_its_cap_with_the_reason() {
+        let (mut test, _models) = reasoning_session();
+        let sid = test.sid.clone();
+        let hub = test
+            .server
+            .server
+            .connections
+            .get_mut(&ConnectionId::TEST)
+            .unwrap();
+        hub.policy = Some(Arc::new(ConnectionPolicy {
+            allow_new_sessions: true,
+            roots: Vec::new(),
+            max_permission_mode: PermissionMode::Auto,
+        }));
+        let before = test.session().handle.permissions.mode();
+
+        test.server.handle_message(set_option(
+            &sid,
+            methods::PERMISSIONS_CONFIG_ID,
+            json!({"value": YOLO}),
+        ));
+
+        let refused = test.next_message();
+        let (code, message) = error_of(&refused);
+        assert_eq!(code, i32::from(ErrorCode::InvalidParams));
+        assert!(message.contains(ABOVE_CAP), "{refused}");
+        assert_eq!(test.session().handle.permissions.mode(), before);
         assert!(test.frames.is_empty(), "a refusal changes nothing");
     }
 

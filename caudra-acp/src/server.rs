@@ -36,6 +36,7 @@ use crate::lifecycle::{
     close_session, close_unrun, spawn_quiet_close, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
+use crate::policy::ConnectionPolicy;
 use crate::session::SessionState;
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
@@ -56,8 +57,13 @@ type Output = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) enum Incoming {
     /// A client the host serves from now on, which takes lines of at most
-    /// the bytes it names.
-    Connected(ConnectionId, Box<(Input, Output)>, usize),
+    /// the bytes it names, held to the policy of the hub it is when it is one.
+    Connected(
+        ConnectionId,
+        Box<(Input, Output)>,
+        usize,
+        Option<Arc<ConnectionPolicy>>,
+    ),
     Inbound(ConnectionId, Inbound),
     /// The connection's input ended.
     Disconnected(ConnectionId),
@@ -207,6 +213,8 @@ pub(crate) struct Connection {
     /// connection's belong to its loop.
     pub(crate) io: Option<Io>,
     pub(crate) replaying: Option<Replaying>,
+    /// What a hub's connection may do; `None` holds it to nothing more.
+    pub(crate) policy: Option<Arc<ConnectionPolicy>>,
 }
 
 pub(crate) struct Io {
@@ -316,6 +324,7 @@ pub(crate) async fn serve_on(
             client: None,
             io: None,
             replaying: None,
+            policy: None,
         },
     );
     drop(events);
@@ -422,11 +431,41 @@ impl AcpHost {
         output: impl AsyncWrite + Unpin + Send + 'static,
         max_line: usize,
     ) -> ConnectionId {
+        self.attach(Box::new(input), Box::new(output), max_line, None)
+    }
+
+    /// Serves a hub's client across a link as [`AcpHost::connect`] does,
+    /// held to `policy`: the sessions it may start and the permission mode
+    /// they may run in.
+    pub fn connect_under(
+        &self,
+        input: impl AsyncBufRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+        max_line: usize,
+        policy: ConnectionPolicy,
+    ) -> ConnectionId {
+        self.attach(
+            Box::new(input),
+            Box::new(output),
+            max_line,
+            Some(Arc::new(policy)),
+        )
+    }
+
+    fn attach(
+        &self,
+        input: Input,
+        output: Output,
+        max_line: usize,
+        policy: Option<Arc<ConnectionPolicy>>,
+    ) -> ConnectionId {
         let connection = ConnectionId::next();
-        let streams: (Input, Output) = (Box::new(input), Box::new(output));
-        let _ = self
-            .events
-            .send(Incoming::Connected(connection, Box::new(streams), max_line));
+        let _ = self.events.send(Incoming::Connected(
+            connection,
+            Box::new((input, output)),
+            max_line,
+            policy,
+        ));
         connection
     }
 
@@ -717,8 +756,8 @@ impl Server {
 
     pub(crate) fn handle_incoming(&mut self, incoming: Incoming) -> ControlFlow<Stop> {
         match incoming {
-            Incoming::Connected(connection, streams, max_line) => {
-                self.connect(connection, *streams, max_line);
+            Incoming::Connected(connection, streams, max_line, policy) => {
+                self.connect(connection, *streams, max_line, policy);
             }
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
             Incoming::Inbound(from, Inbound::Oversized(request)) => self.respond(
@@ -791,6 +830,7 @@ impl Server {
         connection: ConnectionId,
         (input, output): (Input, Output),
         max_line: usize,
+        policy: Option<Arc<ConnectionPolicy>>,
     ) {
         let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
         else {
@@ -810,6 +850,7 @@ impl Server {
                 client: None,
                 io: Some(Io { reader, writer }),
                 replaying: None,
+                policy,
             },
         );
     }

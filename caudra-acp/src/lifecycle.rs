@@ -43,6 +43,7 @@ use crate::errors::{
 };
 use crate::mcp_servers::{preflight_mcp, start_mcp};
 use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
+use crate::policy::ConnectionPolicy;
 use crate::restore::{
     Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
     restored_usage, stored_bytes, stored_model,
@@ -263,6 +264,8 @@ pub(crate) struct StartContext {
     /// The worktrees claimed as the start registered, which its directory
     /// is judged against once its symlinks are resolved.
     pub(crate) claimed: Vec<ClaimedRoot>,
+    /// What the connection may start, when it is a hub's.
+    pub(crate) policy: Option<Arc<ConnectionPolicy>>,
 }
 
 /// How a stored session comes back. Only a load shows the client what it
@@ -438,6 +441,9 @@ async fn start(
     request: StartRequest,
     resolved: &mut Resolved,
 ) -> Result<Started, AcpError> {
+    if let Some(policy) = &ctx.policy {
+        policy.admit(&request)?;
+    }
     if let Some(claimed) = resolved_holder(&ctx.claimed, request.cwd()) {
         return Err(being_removed(claimed.root()));
     }
@@ -1018,6 +1024,9 @@ impl Starter<'_> {
             btw: Btw::default(),
         };
         state.fit_reasoning();
+        if let Some(policy) = &self.ctx.policy {
+            policy.cap(&state.handle.permissions);
+        }
         Ok(state)
     }
 }
@@ -1287,6 +1296,7 @@ mod tests {
     use super::*;
     use crate::errors::TRY_AGAIN_ERROR_CODE;
     use crate::outbound::{ConnectionId, LOAD_ADMITTED_BYTES};
+    use crate::policy::NEW_SESSIONS_OFF;
     use crate::server::SessionSlot;
     use crate::test_support::{
         CountingGuard, FRAME_TIMEOUT, GUARD_REFUSED, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
@@ -1671,6 +1681,7 @@ mod tests {
             default_model: test.server.default_model.clone(),
             events: flume::unbounded().0,
             claimed: Vec::new(),
+            policy: None,
         };
         let mut starter = Starter {
             ctx: &ctx,
@@ -1689,5 +1700,45 @@ mod tests {
         assert_eq!(refused, Some(ErrorCode::Other(TRY_AGAIN_ERROR_CODE)));
         assert_eq!(resolved.load(Ordering::SeqCst), 0);
         assert_eq!(frames.queued(), PAST_THE_LOAD_BUDGET);
+    }
+
+    #[test]
+    fn a_hub_held_from_new_sessions_is_refused_before_a_runtime_resolves() {
+        let mut test = TestServer::initialized();
+        let resolved = Arc::new(AtomicUsize::new(0));
+        let resolving = Arc::clone(&resolved);
+        let params = Arc::get_mut(&mut test.server.params).expect("the server's own params");
+        params.runtime_resolver = Arc::new(move |_, _| {
+            resolving.fetch_add(1, Ordering::SeqCst);
+            Err(NO_RUNTIME.into())
+        });
+        let root = TempDir::new().unwrap();
+        let ctx = StartContext {
+            params: Arc::clone(&test.server.params),
+            client: ClientProfile::default(),
+            connection: Outbound::connection(ConnectionId::next(), LOAD_BUDGET, usize::MAX).0,
+            storage: test.server.storage.clone(),
+            model_specs: Vec::new(),
+            default_model: test.server.default_model.clone(),
+            events: flume::unbounded().0,
+            claimed: Vec::new(),
+            policy: Some(Arc::new(ConnectionPolicy {
+                allow_new_sessions: false,
+                roots: vec![root.path().canonicalize().unwrap()],
+                max_permission_mode: PermissionMode::Auto,
+            })),
+        };
+
+        let refused = smol::block_on(start(
+            ctx,
+            SessionRef::generate(),
+            StartRequest::New(NewSessionRequest::new(root.path())),
+            &mut None,
+        ))
+        .err()
+        .map(|error| error.message);
+
+        assert_eq!(refused.as_deref(), Some(NEW_SESSIONS_OFF));
+        assert_eq!(resolved.load(Ordering::SeqCst), 0);
     }
 }

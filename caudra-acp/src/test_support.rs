@@ -562,6 +562,7 @@ impl TestServer {
             client: Some(ClientProfile::default()),
             io: None,
             replaying: None,
+            policy: None,
         };
         let server = Server {
             connections: HashMap::from([(ConnectionId::TEST, connection)]),
@@ -715,6 +716,7 @@ impl TestServer {
             client: Some(ClientProfile::default()),
             io: None,
             replaying: None,
+            policy: None,
         };
         self.server.connections.insert(id, connection);
         (id, frames.queue)

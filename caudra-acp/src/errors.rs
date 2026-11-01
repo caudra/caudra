@@ -75,7 +75,7 @@ pub(crate) fn invalid_params(e: &(impl Display + ?Sized)) -> AcpError {
 }
 
 /// Invalid params whose `message` says what was wrong, for a target the
-/// client named that the session does not have.
+/// client named that the session does not have, or a value it may not set.
 pub(crate) fn invalid_target(text: &str) -> AcpError {
     described(
         ErrorCode::InvalidParams,
