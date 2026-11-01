@@ -18,6 +18,7 @@ use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{self, ActKind, AgentRequest, SCHEME_REFUSED, STALE_REF};
 use caudra_browser::discover::{Places, discover};
 use caudra_browser::dom::{self, ResourceError};
+use caudra_browser::render::{Frame, MAX_FULL_PAGE_HEIGHT, MIN_SIDE, Theme};
 use caudra_browser::tabs::{CAPTURE_DEADLINE, Files};
 use caudra_browser::viewer::{self, Outgoing};
 use caudra_browser::wire::{
@@ -26,6 +27,7 @@ use caudra_browser::wire::{
     decode_frame,
 };
 use caudra_browser::{Browser, BrowserError, CdpError, Launch, Supervisor};
+use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
@@ -108,6 +110,21 @@ const VIEWER_ENDED: &str = "the DOM viewer ended";
 const NO_MESSAGE: &str = "the DOM viewer sent no such message in time";
 const DOM_VIEWER_STUCK: &str = "the DOM viewer stopped answering";
 const INPUT_QUEUE: usize = 16;
+const RENDER_SIDES: (u32, u32) = (300, 200);
+const TALL_PAGE: u32 = 1500;
+/// Red unless a request the page makes fails while it runs in an opaque origin, and red again
+/// should a fetch get through.
+const CONNECTING_PAGE: &str = r#"<!doctype html><style>body { margin: 0; background: #f00 }</style><body><script>
+let blocked = false;
+try { const request = new XMLHttpRequest(); request.open('GET', 'data:text/plain,x', false); request.send(); } catch { blocked = true; }
+if (blocked && origin === 'null') document.body.style.background = '#0f0';
+fetch('data:text/plain,x').then(() => { document.body.style.background = '#f00'; });
+</script>"#;
+const BLOCKED: &str = "blocked";
+const BLOCKED_COLOUR: [u8; 3] = [0, 255, 0];
+const LIGHT_COLOUR: [u8; 3] = [0, 0, 255];
+const DARK_COLOUR: [u8; 3] = [255, 255, 0];
+const RENDER_ESCAPED: &str = "the render reached the network or ran outside an opaque origin";
 
 struct Lab {
     supervisor: Arc<Supervisor>,
@@ -1144,4 +1161,98 @@ async fn dom_regions_outlast_a_capture_a_navigation_overtakes() {
     let (header, _) = viewer.region(&reloaded.doc).await;
     assert_eq!(header.node, canvas);
     let _ = capture.await;
+}
+
+async fn render(lab: &Lab, page: &str, frame: Frame) -> RgbaImage {
+    let shot = run(
+        lab,
+        AgentRequest::Render {
+            page: page.to_owned(),
+            frame,
+        },
+    )
+    .await
+    .unwrap();
+    let png = STANDARD.decode(shot["png"].as_str().unwrap()).unwrap();
+    let image = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(
+        (shot["width"].as_u64(), shot["height"].as_u64()),
+        (Some(image.width().into()), Some(image.height().into()))
+    );
+    image
+}
+
+fn centre(image: &RgbaImage) -> [u8; 3] {
+    let Rgba([red, green, blue, _]) = *image.get_pixel(image.width() / 2, image.height() / 2);
+    [red, green, blue]
+}
+
+/// The page carries no policy of its own, so only the frame's response policy can block it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_render_runs_sandboxed_and_cannot_connect_in_a_tab_nobody_sees() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, SECOND).await;
+    let browser = lab.supervisor.current().unwrap();
+    let tab_ids = || -> Vec<String> { browser.summaries().into_iter().map(|tab| tab.id).collect() };
+    let tabs = tab_ids();
+    let frame = Frame::new(
+        Some(RENDER_SIDES.0),
+        Some(RENDER_SIDES.1),
+        false,
+        Theme::Light,
+    )
+    .unwrap();
+
+    let image = render(&lab, CONNECTING_PAGE, frame).await;
+
+    assert_eq!(centre(&image), BLOCKED_COLOUR, "{RENDER_ESCAPED}");
+    assert_eq!((image.width(), image.height()), RENDER_SIDES);
+    assert_eq!(tab_ids(), tabs);
+    assert_eq!(browser.active(), Some(tab));
+
+    let unframed = run(
+        &lab,
+        AgentRequest::Open {
+            url: format!("data:text/html;base64,{}", STANDARD.encode(CONNECTING_PAGE)),
+        },
+    )
+    .await
+    .unwrap();
+    let unframed = unframed["tab"].as_str().unwrap();
+    assert_eq!(evaluate(&lab, unframed, BLOCKED).await, false);
+}
+
+fn themed_page(height: u32) -> String {
+    format!(
+        r#"<!doctype html><body style="margin:0"><div style="height:{height}px"></div><script>addEventListener('message', event => {{ if (event.source === parent && event.data.type === 'caudra:theme') document.body.style.background = event.data.theme === 'dark' ? '#ff0' : '#00f' }})</script>"#
+    )
+}
+
+#[test_case(Theme::Light, false, (RENDER_SIDES.0, RENDER_SIDES.1), LIGHT_COLOUR ; "light_viewport")]
+#[test_case(Theme::Dark, false, (RENDER_SIDES.0, RENDER_SIDES.1), DARK_COLOUR ; "dark_viewport")]
+#[test_case(Theme::Dark, true, (RENDER_SIDES.0, TALL_PAGE), DARK_COLOUR ; "dark_full_page")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_render_gets_the_theme_and_the_size_it_asked_for(
+    theme: Theme,
+    full_page: bool,
+    sides: (u32, u32),
+    colour: [u8; 3],
+) {
+    let Some(lab) = lab() else { return };
+    let frame = Frame::new(Some(RENDER_SIDES.0), Some(RENDER_SIDES.1), full_page, theme).unwrap();
+
+    let image = render(&lab, &themed_page(TALL_PAGE), frame).await;
+
+    assert_eq!((image.width(), image.height()), sides);
+    assert_eq!(centre(&image), colour);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_page_render_stops_at_its_height_limit() {
+    let Some(lab) = lab() else { return };
+    let frame = Frame::new(Some(MIN_SIDE), Some(MIN_SIDE), true, Theme::Light).unwrap();
+
+    let image = render(&lab, &themed_page(MAX_FULL_PAGE_HEIGHT + 1), frame).await;
+
+    assert_eq!(image.height(), MAX_FULL_PAGE_HEIGHT);
 }

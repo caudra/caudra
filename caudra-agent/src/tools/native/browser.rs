@@ -216,19 +216,10 @@ impl ToolInvocation for BrowserCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let Some(reach) = reach() else {
-                return ToolExecResult::failed(ToolFailure::Other, UNAVAILABLE);
-            };
-            let project = ctx.permissions.project_cwd();
-            let call = AgentCall {
-                version: AGENT_PROTOCOL_VERSION,
-                directory: project.clone(),
-                request: self.request,
-            };
-            let answer: Result<Value, String> = reach.call(call).await.into();
+            let answer = ask(ctx, self.request).await;
             let (answer, written) = match (answer, self.save_to) {
                 (Ok(shot), Some(path)) => {
-                    let saving = project.join(path);
+                    let saving = ctx.permissions.project_cwd().join(path);
                     let written = saving.to_string_lossy().into_owned();
                     (
                         smol::unblock(move || save(shot, &saving)).await,
@@ -250,6 +241,17 @@ impl ToolInvocation for BrowserCall {
             }
         })
     }
+}
+
+/// Sends `request` to the browser of the session's project and returns the server's answer.
+pub(crate) async fn ask(ctx: &ToolContext, request: AgentRequest) -> Result<Value, String> {
+    let reach = reach().ok_or(UNAVAILABLE)?;
+    let call = AgentCall {
+        version: AGENT_PROTOCOL_VERSION,
+        directory: ctx.permissions.project_cwd(),
+        request,
+    };
+    reach.call(call).await.into()
 }
 
 /// Writes a screenshot's PNG to `path` and answers with where, in place of the image.

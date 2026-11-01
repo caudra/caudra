@@ -47,6 +47,12 @@ const SELECTOR_PARAM: &str = "selector";
 const TIMEOUT_MS_PARAM: &str = "timeout_ms";
 const ACCEPT_PARAM: &str = "accept";
 const ACT_KINDS: &[&str] = &["click", "hover", "fill", "type", "select", "press"];
+const MEDIA_PARAM: &str = "media";
+const WIDTH_PARAM: &str = "width";
+const HEIGHT_PARAM: &str = "height";
+const FULL_PAGE_PARAM: &str = "full_page";
+const THEME_PARAM: &str = "theme";
+const THEMES: &[&str] = &["light", "dark"];
 const NAME: Param = Param::required(
     NAME_PARAM,
     Type::Str,
@@ -121,32 +127,83 @@ static IMAGE: ToolBacking = ToolBacking {
 static RENDER: ToolBacking = ToolBacking {
     doc: &RENDER_DOC,
     tool: html_render::NAME,
-    methods: &[ToolMethod {
-        member: "html",
-        action: None,
-    }],
+    methods: &[
+        ToolMethod {
+            member: "html",
+            action: None,
+        },
+        action("screenshot"),
+    ],
 };
 
 pub static RENDER_DOC: ModuleDoc = ModuleDoc {
     namespace: RENDER_MODULE,
-    summary: "`render`: publish an HTML page in the chat with `render.html`. Read `help(\"render\")` first.",
-    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires experimental.serve and the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.",
-    members: &[MemberDoc {
-        name: "html",
-        params: &[
-            Param::required(HTML_PARAM, Type::Str, "The page, up to 2 MiB."),
-            Param::optional(
-                TITLE_PARAM,
-                Type::Str,
-                Fallback::Null,
-                "What the card calls the page.",
-            ),
-        ],
-        returns: Type::Dict,
-        replay_safe: false,
-        read_first: true,
-        page: "Publishes up to 2 MiB of HTML. Returns `{ media, url, title }`, where `media` holds `sha256` and `bytes`, `url` is the relative authenticated `/api/media/<sha256>` address, and `title` is optional. The TUI shows a link to a sandboxed local preview. Example: `const page = await render.html(\"<h1>Results</h1><p>All checks passed.</p>\", { title: \"Results\" })`.",
-    }],
+    summary: "`render`: publish an HTML page in the chat with `render.html`, and see how it looks with `render.screenshot`. Read `help(\"render\")` first.",
+    page: "Use render for charts, diagrams, UI mockups, and tables too wide for Markdown. Prefer text for replies that do not need a visual. Requires experimental.serve and the TUI or an ACP client with caudra/structuredOutput enabled. Pages run in an iframe with scripts allowed but no same-origin access. HTTPS scripts, styles and images can load from CDNs. Fetch, WebSocket, forms and other resource types are blocked. Do not put secrets in a page. The media endpoint requires the user's device token; never put that token in the page or its URL.\n\
+Before you reply with a chart or mockup, check it with `render.screenshot`, which saves a PNG of the page for `view_image` to show you.",
+    members: &[
+        MemberDoc {
+            name: "html",
+            params: &[
+                Param::required(HTML_PARAM, Type::Str, "The page, up to 2 MiB."),
+                Param::optional(
+                    TITLE_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "What the card calls the page.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: true,
+            page: "Publishes up to 2 MiB of HTML. Returns `{ media, url, title }`, where `media` holds `sha256` and `bytes`, `url` is the relative authenticated `/api/media/<sha256>` address, and `title` is optional. The TUI shows a link to a sandboxed local preview. Example: `const page = await render.html(\"<h1>Results</h1><p>All checks passed.</p>\", { title: \"Results\" })`.",
+        },
+        MemberDoc {
+            name: "screenshot",
+            params: &[
+                Param::optional(
+                    MEDIA_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "The `media.sha256` that `render.html` returned.",
+                ),
+                Param::optional(
+                    HTML_PARAM,
+                    Type::Str,
+                    Fallback::Null,
+                    "A page to check before publishing it, in place of `media`.",
+                ),
+                Param::optional(
+                    WIDTH_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Viewport width in pixels: 800 when left out, from 100 to 2048.",
+                ),
+                Param::optional(
+                    HEIGHT_PARAM,
+                    Type::Int,
+                    Fallback::Null,
+                    "Viewport height in pixels: 600 when left out, from 100 to 2048.",
+                ),
+                Param::optional(
+                    FULL_PAGE_PARAM,
+                    Type::Bool,
+                    Fallback::Null,
+                    "Capture the whole page, up to 4096 pixels tall, not only the viewport.",
+                ),
+                Param::optional(
+                    THEME_PARAM,
+                    Type::OneOf(THEMES),
+                    Fallback::Null,
+                    "The theme the page is sent in its `caudra:theme` message: `light` when left out.",
+                ),
+            ],
+            returns: Type::Dict,
+            replay_safe: false,
+            read_first: false,
+            page: "Draws the page in a throwaway tab of the project's browser in `caudra serve`, with the sandbox and content policy of the web UI's frame, and saves a PNG in the scratch directory. Pass `media` or `html`, not both. The page gets the theme message the web UI sends. The capture waits up to 10 s for the load event, then half a second more, so turn off chart animations. Returns `{ path, width, height }`. The tab never shows in the Browser panel. Needs a running `caudra serve`. Example: `const shot = await render.screenshot({ media: page.media.sha256 })`, then `view_image` on `shot.path`.",
+        },
+    ],
 };
 
 static HOST: ToolBacking = ToolBacking {
