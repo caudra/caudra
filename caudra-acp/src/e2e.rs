@@ -3,6 +3,7 @@
 //! data, config, and cache directories are fresh, because a session's store
 //! resolves from the process's own directories.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, DirBuilder, Permissions};
@@ -15,15 +16,17 @@ use std::thread;
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::SessionId;
-use caudra_agent::AgentConfig;
 use caudra_agent::agent::mention_preamble::test_support::register_text_read;
 use caudra_agent::prompt::TITLE_SYSTEM;
 use caudra_agent::tools::native::task::TaskTool;
 use caudra_agent::tools::native::view_image::ViewImage;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
 use caudra_agent::tools::{
-    TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
+    DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError, TASK_TOOL_NAME,
+    TODOWRITE_TOOL_NAME, Tool, ToolContext, ToolEffect, ToolExecResult, ToolInvocation,
+    ToolRegistry, VIEW_IMAGE_TOOL_NAME,
 };
+use caudra_agent::{AgentConfig, ToolOutput};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -67,6 +70,7 @@ const SUBAGENT_PROMPT: &str = "List every caller of foo.";
 const SESSION_TITLE: &str = "Renaming foo";
 /// Arguments cut off mid-value, which still name the call's title.
 const PARTIAL_INPUT: &str = r#"{"path": "READ"#;
+const WRITING_TOOL_NAME: &str = "writing_mock";
 
 const SESSION_ID_FIELD: &[u8] = br#""sessionId""#;
 const SESSION_UPDATE: &str = "session/update";
@@ -145,6 +149,11 @@ enum Reply {
         id: &'static str,
         path: &'static str,
     },
+    /// Writes the file at `path`, as [`WritingMock`] reports it.
+    Write {
+        id: &'static str,
+        path: &'static str,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
@@ -186,6 +195,9 @@ impl Provider for ScriptedModel {
                 Reply::Tool { id } => call(event_tx, id, GUARDED_TOOL_NAME, json!({})),
                 Reply::ViewImage { id, path } => {
                     call(event_tx, id, VIEW_IMAGE_TOOL_NAME, json!({ "path": path }))
+                }
+                Reply::Write { id, path } => {
+                    call(event_tx, id, WRITING_TOOL_NAME, json!({ "path": path }))
                 }
                 Reply::Task { id } => call(
                     event_tx,
@@ -400,6 +412,65 @@ fn viewing_images(mut params: AcpParams) -> AcpParams {
                 Arc::new(ViewImage),
                 NamedMock::source(),
                 ToolEffect::ReadOnly,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(runtime)
+    });
+    params
+}
+
+/// Reports a one-line write of the `path` it is called with, without touching
+/// the disk, so a session's changes list it.
+struct WritingMock;
+
+struct WritingInvocation(String);
+
+impl ToolInvocation for WritingInvocation {
+    fn start_header(&self) -> HeaderFuture {
+        HeaderFuture::Ready(HeaderResult::plain(self.0.clone()))
+    }
+
+    fn execute<'a>(self: Box<Self>, _: &'a ToolContext) -> ExecFuture<'a> {
+        Box::pin(async move {
+            ToolExecResult::from(Ok::<_, String>(ToolOutput::WriteCode {
+                byte_count: self.0.len(),
+                lines: vec![self.0.clone()],
+                path: self.0,
+            }))
+        })
+    }
+}
+
+impl Tool for WritingMock {
+    fn name(&self) -> &str {
+        WRITING_TOOL_NAME
+    }
+
+    fn description(&self, _: &DescriptionContext) -> Cow<'_, str> {
+        WRITING_TOOL_NAME.into()
+    }
+
+    fn schema(&self) -> Value {
+        json!({"type": "object", "properties": {"path": {"type": "string"}}})
+    }
+
+    fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
+        let path = input["path"].as_str().unwrap_or_default();
+        Ok(Box::new(WritingInvocation(path.to_owned())))
+    }
+}
+
+/// `params` whose sessions can write files through [`WritingMock`].
+fn writing_files(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let runtime = resolve(cwd, stored)?;
+        runtime
+            .registry
+            .register_audited(
+                Arc::new(WritingMock),
+                NamedMock::source(),
+                ToolEffect::Mutating,
             )
             .map_err(|error| error.to_string())?;
         Ok(runtime)
@@ -991,7 +1062,7 @@ mod tests {
         SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response,
         isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
         parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
-        updates, viewing_images,
+        updates, viewing_images, writing_files,
     };
     use crate::btw::{
         BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, SEND_A_PROMPT_FIRST, STILL_ANSWERING,
@@ -2374,6 +2445,46 @@ mod tests {
             assert_eq!(one["result"]["turns"][0]["messageId"], json!(message));
             assert_eq!(one["result"]["turns"][0]["files"], json!([]));
             assert_eq!(refused["error"]["message"], json!(UNKNOWN_TURN));
+        });
+    }
+
+    const REUSED_CALL_ID: &str = "fixture-0";
+    const FIRST_WRITE: &str = "first.rs";
+    const SECOND_WRITE: &str = "second.rs";
+
+    /// A model that names a call in a later prompt with an id it already
+    /// used still gets both writes listed, each under its own turn.
+    #[test]
+    fn a_call_id_reused_in_a_later_turn_keeps_both_turns_changes() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                writing_files(params(SELECTED_SPEC, models))
+            });
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            for (path, prompt, reply) in [
+                (FIRST_WRITE, PROMPT, REPLY),
+                (SECOND_WRITE, STEER, OTHER_REPLY),
+            ] {
+                script.reply(Reply::Write {
+                    id: REUSED_CALL_ID,
+                    path,
+                });
+                script.reply(Reply::Text(reply));
+                let id = client.prompt(&sid, prompt);
+                client.turn(id, ALLOW_ONCE);
+            }
+            let (listed, _) = answered(&mut client, SESSION_CHANGES, json!({"sessionId": sid}));
+            host.shutdown();
+
+            let written: Vec<&Value> = listed["result"]["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|turn| &turn["files"][0]["path"])
+                .collect();
+            assert_eq!(written, [FIRST_WRITE, SECOND_WRITE], "{listed}");
         });
     }
 
