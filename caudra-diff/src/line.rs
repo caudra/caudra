@@ -6,7 +6,7 @@ use similar::{
     capture_diff_slices, group_diff_ops,
 };
 
-use crate::{DiffHunk, DiffLine, DiffSpan};
+use crate::{ChangeKind, DiffHunk, DiffLine, DiffSpan, SpanKind};
 
 const CONTEXT_LINES: usize = 3;
 const ALGORITHM: Algorithm = Algorithm::Patience;
@@ -52,6 +52,7 @@ pub fn compute_hunks(before: &str, after: &str) -> Vec<DiffHunk> {
             Some(DiffHunk {
                 before_start: first.old_range().start + 1,
                 after_start: first.new_range().start + 1,
+                kind: ChangeKind::of(&lines),
                 lines,
             })
         })
@@ -170,7 +171,10 @@ fn push_replace(out: &mut Vec<DiffLine>, before: &[&str], after: &[&str]) {
             .iter_strings_lossy()
             .map(|(emphasized, text)| DiffSpan {
                 text: text.trim_end_matches('\n').to_owned(),
-                emphasized,
+                kind: match emphasized {
+                    true => SpanKind::Changed,
+                    false => SpanKind::Plain,
+                },
             })
             .collect();
         merge_short_equal_runs(&mut spans);
@@ -212,12 +216,12 @@ fn reindented(before: &str, after: &str) -> DiffLine {
         [
             DiffSpan {
                 text: lead.to_owned(),
-                emphasized: lead != other_lead,
+                kind: margin_kind(lead != other_lead),
             },
             DiffSpan::plain(core),
             DiffSpan {
                 text: trail.to_owned(),
-                emphasized: trail != other_trail,
+                kind: margin_kind(trail != other_trail),
             },
         ]
         .into_iter()
@@ -230,7 +234,14 @@ fn reindented(before: &str, after: &str) -> DiffLine {
     }
 }
 
-fn split_margins(line: &str) -> (&str, &str, &str) {
+fn margin_kind(differs: bool) -> SpanKind {
+    match differs {
+        true => SpanKind::Whitespace,
+        false => SpanKind::Plain,
+    }
+}
+
+pub(crate) fn split_margins(line: &str) -> (&str, &str, &str) {
     let core = line.trim();
     let Some(start) = line.find(core).filter(|_| !core.is_empty()) else {
         return (line, "", "");
@@ -243,12 +254,12 @@ fn split_margins(line: &str) -> (&str, &str, &str) {
 /// scattering highlights across the characters two versions happen to share.
 fn merge_short_equal_runs(spans: &mut Vec<DiffSpan>) {
     for index in 1..spans.len().saturating_sub(1) {
-        let bridged = spans[index - 1].emphasized
-            && spans[index + 1].emphasized
-            && !spans[index].emphasized
+        let bridged = spans[index - 1].kind == SpanKind::Changed
+            && spans[index + 1].kind == SpanKind::Changed
+            && spans[index].kind == SpanKind::Plain
             && spans[index].text.chars().count() < MIN_EQUAL_RUN;
         if bridged {
-            spans[index].emphasized = true;
+            spans[index].kind = SpanKind::Changed;
         }
     }
     coalesce(spans);
@@ -258,7 +269,7 @@ fn coalesce(spans: &mut Vec<DiffSpan>) {
     let mut merged: Vec<DiffSpan> = Vec::with_capacity(spans.len());
     for span in spans.drain(..) {
         match merged.last_mut() {
-            Some(last) if last.emphasized == span.emphasized => last.text.push_str(&span.text),
+            Some(last) if last.kind == span.kind => last.text.push_str(&span.text),
             _ => merged.push(span),
         }
     }
@@ -286,12 +297,12 @@ mod tests {
         let mut spans = vec![
             DiffSpan {
                 text: "old".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
             DiffSpan::plain("_"),
             DiffSpan {
                 text: "new".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
         ];
         merge_short_equal_runs(&mut spans);
@@ -300,7 +311,7 @@ mod tests {
             spans,
             vec![DiffSpan {
                 text: "old_new".into(),
-                emphasized: true
+                kind: SpanKind::Changed
             }]
         );
     }
@@ -310,12 +321,12 @@ mod tests {
         let mut spans = vec![
             DiffSpan {
                 text: "old".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
             DiffSpan::plain(" kept "),
             DiffSpan {
                 text: "new".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
         ];
         let original = spans.clone();
@@ -330,7 +341,7 @@ mod tests {
             DiffSpan::plain("  "),
             DiffSpan {
                 text: "x".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
         ];
         let original = spans.clone();

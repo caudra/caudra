@@ -41,7 +41,7 @@ use caudra_agent::{
     pretty_json,
 };
 use caudra_config::ToolOutputLines;
-use caudra_diff::{DiffHunk, DiffLine, DiffSpan, compute_hunks};
+use caudra_diff::{ChangeKind, DiffHunk, DiffLine, DiffSpan, SpanKind, diff};
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
 use caudra_providers::TokenScale;
@@ -618,11 +618,12 @@ fn hunk_extents(hunks: &[DiffHunk]) -> (usize, usize) {
 
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
+    path: &Path,
     before: &str,
     after: &str,
     width: u16,
 ) -> Vec<Line<'static>> {
-    let hunks = compute_hunks(before, after);
+    let hunks = diff(Some(path), before, after).hunks;
     if hunks.is_empty() {
         return Vec::new();
     }
@@ -848,7 +849,7 @@ impl PatchHunk<'_> {
         let change = |text: &str| {
             vec![DiffSpan {
                 text: text.to_owned(),
-                emphasized: false,
+                kind: SpanKind::Plain,
             }]
         };
         self.body
@@ -922,9 +923,10 @@ fn render_unified_patch(
                 before_start: 1,
                 after_start: 1,
                 lines: hunk.wire_lines(),
+                kind: ChangeKind::Edited,
             }]
         } else {
-            compute_hunks(&before, &after)
+            diff(None, &before, &after).hunks
         };
         for group in groups {
             if !lines.is_empty() {
@@ -4269,6 +4271,7 @@ pub fn render_tool_content(
         }) => capped(
             render_diff(
                 highlight.then(|| caudra_highlight::syntax_for_path(path)),
+                Path::new(path),
                 before,
                 after,
                 limits.width,
@@ -4683,13 +4686,18 @@ fn merge_syntax_with_diff(
     emphasis: Style,
 ) -> Vec<Span<'static>> {
     let mut result = Vec::new();
+    let moved = theme::current().diff_moved;
 
     let syn_iter = syntax_spans
         .iter()
         .flat_map(|span| span.content.chars().map(move |c| (c, span.style)));
 
     let mut diff_iter = diff_spans.iter().flat_map(|ds| {
-        let bg = if ds.emphasized { emphasis } else { base };
+        let bg = match ds.kind {
+            SpanKind::Plain => base,
+            SpanKind::Changed | SpanKind::Whitespace => emphasis,
+            SpanKind::Moved(_) => moved,
+        };
         ds.text.chars().map(move |_| bg)
     });
 
@@ -4758,13 +4766,14 @@ mod tests {
     fn plain(text: &str) -> DiffSpan {
         DiffSpan {
             text: text.into(),
-            emphasized: false,
+            kind: SpanKind::Plain,
         }
     }
 
     use ratatui::style::{Color, Modifier};
 
     const READ_MAX_LINES: usize = 5;
+    const TEST_RS: &str = "test.rs";
     const HTML_PREVIEW_TITLE: &str = "Preview title";
     const HTML_PREVIEW_BYTES: u64 = 27;
     const TASK_CONTROL_TOOL: &str = "task_control";
@@ -5504,7 +5513,7 @@ mod tests {
     #[test_case(76 ; "wide")]
     #[test_case(44 ; "narrow")]
     fn a_changed_row_fills_the_body_without_overflowing_it(body: u16) {
-        let lines = render_diff(None, "keep\nold\n", "keep\nnew\n", body);
+        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", body);
         let widths: Vec<usize> = lines.iter().map(line_width).collect();
 
         assert_eq!(
@@ -5520,7 +5529,7 @@ mod tests {
 
     #[test]
     fn an_unchanged_row_is_not_filled() {
-        let lines = render_diff(None, "keep\nold\n", "keep\nnew\n", 80);
+        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", 80);
         let context = &lines[0];
 
         assert!(line_width(context) < 80, "{NO_TINT}");
@@ -5535,6 +5544,7 @@ mod tests {
     fn the_gutter_answers_to_the_room_it_has(width: u16, gutter: &str) {
         let lines = render_diff(
             None,
+            Path::new(TEST_RS),
             "fn f() {\nbody\n}\n",
             "fn f() {\n    body\n}\n",
             width,
@@ -5558,10 +5568,11 @@ mod tests {
     fn a_wrapped_block_draws_one_row_per_line() {
         let before = "fn f() {\n    work();\n}\n";
         let after = "fn f() {\n    if c {\n        work();\n    }\n}\n";
-        let rows: Vec<String> = render_diff(None, before, after, UNCONSTRAINED_WIDTH)
-            .iter()
-            .map(line_text)
-            .collect();
+        let rows: Vec<String> =
+            render_diff(None, Path::new(TEST_RS), before, after, UNCONSTRAINED_WIDTH)
+                .iter()
+                .map(line_text)
+                .collect();
 
         assert!(
             !rows.iter().any(|row| row.contains(MARK_REMOVED)),
@@ -5675,7 +5686,8 @@ mod tests {
         let after = "/*\nalpha\nbravo\ncharlie\ndelta\necho\nfoxtrot\nNEW\ngolf\n*/\n";
 
         let lines = render_diff(
-            Some(caudra_highlight::syntax_for_path("test.rs")),
+            Some(caudra_highlight::syntax_for_path(TEST_RS)),
+            Path::new(TEST_RS),
             before,
             after,
             UNCONSTRAINED_WIDTH,
@@ -5693,7 +5705,8 @@ mod tests {
         let after = "/*\ndoc\nfn x() {}\n";
 
         let lines = render_diff(
-            Some(caudra_highlight::syntax_for_path("test.rs")),
+            Some(caudra_highlight::syntax_for_path(TEST_RS)),
+            Path::new(TEST_RS),
             before,
             after,
             UNCONSTRAINED_WIDTH,
@@ -5851,7 +5864,7 @@ mod tests {
             plain("abc"),
             DiffSpan {
                 text: "de".into(),
-                emphasized: true,
+                kind: SpanKind::Changed,
             },
         ];
         let result = merge_syntax_with_diff(&syn, &diff, base, emph);
@@ -6394,7 +6407,10 @@ mod tests {
             .enumerate()
             .map(|(i, &t)| DiffSpan {
                 text: t.into(),
-                emphasized: i == 0,
+                kind: match i == 0 {
+                    true => SpanKind::Changed,
+                    false => SpanKind::Plain,
+                },
             })
             .collect();
         let result = merge_syntax_with_diff(&syn, &diff, base, emph);

@@ -9,27 +9,48 @@
 //! an insertion, which is the difference between a five-line insertion and a
 //! thirty-line wall for the commonest edit a coding agent makes.
 
-use std::fmt::Write;
+use std::fmt::{self, Display, Formatter, Write};
 use std::ops::Range;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
 mod line;
+mod line_moves;
 
 pub use line::compute_hunks;
+
+const MOVED_FROM: &str = "moved from L";
+const MOVED_TO: &str = "moved to L";
+
+/// Links the two ends of one moved block: every span of it carries the same id
+/// on both sides, and its [`MovePair`] says where each end sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MoveId(u32);
+
+/// What a renderer paints a span as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpanKind {
+    Plain,
+    /// Text that differs from the counterpart line.
+    Changed,
+    /// A margin that differs from the counterpart line's.
+    Whitespace,
+    Moved(MoveId),
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiffSpan {
     pub text: String,
-    pub emphasized: bool,
+    pub kind: SpanKind,
 }
 
 impl DiffSpan {
     pub(crate) fn plain(text: &str) -> Self {
         Self {
             text: text.to_owned(),
-            emphasized: false,
+            kind: SpanKind::Plain,
         }
     }
 
@@ -63,6 +84,42 @@ impl DiffLine {
             Self::Removed(_) => (true, false),
         }
     }
+
+    fn is_moved(&self) -> bool {
+        match self {
+            Self::Added(spans) | Self::Removed(spans) => spans
+                .iter()
+                .any(|span| matches!(span.kind, SpanKind::Moved(_))),
+            Self::Unchanged(_) | Self::Reindented { .. } => false,
+        }
+    }
+}
+
+/// What a hunk's changed lines amount to, for a reader deciding how closely to
+/// look at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    Whitespace,
+    Moved,
+    Edited,
+}
+
+impl ChangeKind {
+    pub(crate) fn of(lines: &[DiffLine]) -> Self {
+        let mut changed = lines
+            .iter()
+            .filter(|line| !matches!(line, DiffLine::Unchanged(_)));
+        if changed
+            .clone()
+            .all(|line| matches!(line, DiffLine::Reindented { .. }))
+        {
+            Self::Whitespace
+        } else if changed.all(DiffLine::is_moved) {
+            Self::Moved
+        } else {
+            Self::Edited
+        }
+    }
 }
 
 /// A contiguous group of changes plus surrounding context. `before_start` and
@@ -74,8 +131,86 @@ pub struct DiffHunk {
     pub before_start: usize,
     pub after_start: usize,
     pub lines: Vec<DiffLine>,
+    pub kind: ChangeKind,
 }
 
+/// The two ends of one moved block, as 1-indexed line ranges of each file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovePair {
+    pub id: MoveId,
+    pub before_lines: Range<usize>,
+    pub after_lines: Range<usize>,
+}
+
+/// Why the line engine drew a diff rather than a syntax-aware one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FallbackReason {
+    NoGrammar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Line(FallbackReason),
+}
+
+/// What a reader is shown: the hunks, and the blocks that moved between them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Diff {
+    pub hunks: Vec<DiffHunk>,
+    pub moves: Vec<MovePair>,
+    pub engine: Engine,
+}
+
+/// The diff a renderer draws. `path` picks the engine once there is more than
+/// one; today every file takes the line engine.
+pub fn diff(_path: Option<&Path>, before: &str, after: &str) -> Diff {
+    let mut hunks = compute_hunks(before, after);
+    let moves = line_moves::line_moves(&mut hunks);
+    Diff {
+        hunks,
+        moves,
+        engine: Engine::Line(FallbackReason::NoGrammar),
+    }
+}
+
+/// Where the other end of a moved block sits, which the first line of each end
+/// names so the move reads without its colour.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Counterpart {
+    /// Drawn on the after side: the line the block started on before.
+    From(usize),
+    /// Drawn on the before side: the line the block starts on now.
+    To(usize),
+}
+
+impl Display for Counterpart {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::From(line) => write!(f, "{MOVED_FROM}{line}"),
+            Self::To(line) => write!(f, "{MOVED_TO}{line}"),
+        }
+    }
+}
+
+/// The counterpart a removed line (`before` only) or an added line (`after`
+/// only) names when it opens one end of a move. Numbers are 1-indexed.
+pub fn counterpart(
+    moves: &[MovePair],
+    before: Option<usize>,
+    after: Option<usize>,
+) -> Option<Counterpart> {
+    match (before, after) {
+        (Some(line), None) => moves
+            .iter()
+            .find(|pair| pair.before_lines.start == line)
+            .map(|pair| Counterpart::To(pair.after_lines.start)),
+        (None, Some(line)) => moves
+            .iter()
+            .find(|pair| pair.after_lines.start == line)
+            .map(|pair| Counterpart::From(pair.before_lines.start)),
+        _ => None,
+    }
+}
 
 /// Added and removed line counts, in the units git reports. Walks the raw
 /// changes rather than `compute_hunks`, whose trimmed alignment deliberately
@@ -146,11 +281,22 @@ pub fn unified_text(before: &str, after: &str, summary: &str, display_path: &str
 /// The character ranges a renderer paints in the emphasis colour, for the side
 /// of the line it is drawing.
 pub fn emphasis_ranges(spans: &[DiffSpan]) -> Vec<Range<usize>> {
+    char_ranges(spans, |kind| {
+        matches!(kind, SpanKind::Changed | SpanKind::Whitespace)
+    })
+}
+
+/// The character ranges a renderer paints as moved code.
+pub fn moved_ranges(spans: &[DiffSpan]) -> Vec<Range<usize>> {
+    char_ranges(spans, |kind| matches!(kind, SpanKind::Moved(_)))
+}
+
+fn char_ranges(spans: &[DiffSpan], wanted: impl Fn(SpanKind) -> bool) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
     for span in spans {
         let end = start + span.text.chars().count();
-        if span.emphasized && end > start {
+        if wanted(span.kind) && end > start {
             ranges.push(start..end);
         }
         start = end;
@@ -278,7 +424,6 @@ mod tests {
         );
     }
 
-
     /// Every hunk must rebuild both snapshots over the range it covers, or the
     /// patch a model reads would not describe the bytes on disk.
     #[test_case("fn f() {\n    let a = 1;\n}\n", "fn f() {\n    if c {\n        let a = 1;\n    }\n}\n" ; "wrapped block")]
@@ -306,7 +451,6 @@ mod tests {
         assert_eq!(side(["+ ", "  "]), after, "{PATCH_ROUND_TRIPS}");
     }
 
-
     /// A rewritten line keeps the words it shares, which is what tells a reader
     /// the line was edited rather than replaced.
     #[test]
@@ -317,7 +461,9 @@ mod tests {
         };
 
         assert!(
-            spans.iter().any(|span| span.emphasized && span.text == "c"),
+            spans
+                .iter()
+                .any(|span| span.kind == SpanKind::Changed && span.text == "c"),
             "only the word that changed carries emphasis: {spans:?}"
         );
         assert_eq!(span_text(spans), "let total = a + c;");

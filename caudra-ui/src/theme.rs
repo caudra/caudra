@@ -16,6 +16,9 @@ pub const DEFAULT_THEME: &str = "caudra-dark";
 const MESSAGE_BACKGROUND_TINT: f32 = 0.08;
 const ELEMENT_BACKGROUND_TINT: f32 = 0.1;
 const PANEL_BACKGROUND_TINT: f32 = 0.04;
+/// How far a theme that names no `diff_moved` tints moved code toward its
+/// accent: as strong as the diff bands it sits among.
+const MOVED_BACKGROUND_TINT: f32 = 0.2;
 const RESERVED_KEYS: &[&str] = &["palette", "ui", "inherits"];
 const CURSOR_KEY: &str = "cursor";
 /// The caret of a theme that names no `cursor`: the cell under it reversed,
@@ -532,6 +535,7 @@ pub struct Theme {
     pub diff_new: Style,
     pub diff_old_emphasis: Style,
     pub diff_new_emphasis: Style,
+    pub diff_moved: Style,
     pub diff_line_nr: Style,
     pub todo_completed: Style,
     pub todo_in_progress: Style,
@@ -1076,6 +1080,14 @@ impl Theme {
             diff_new: style("diff_new"),
             diff_old_emphasis: style("diff_old_emphasis"),
             diff_new_emphasis: style("diff_new_emphasis"),
+            diff_moved: match ui.contains_key("diff_moved") {
+                true => style("diff_moved"),
+                false => tinted_background(
+                    background,
+                    style("accent").fg.unwrap_or(background),
+                    MOVED_BACKGROUND_TINT,
+                ),
+            },
             diff_line_nr: style("diff_line_nr"),
             todo_completed: style("todo_completed"),
             todo_in_progress: style("todo_in_progress"),

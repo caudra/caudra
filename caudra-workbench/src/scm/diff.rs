@@ -10,8 +10,9 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::Path;
 
-use caudra_diff::{DiffHunk, DiffLine, compute_hunks, emphasis_ranges, span_text};
+use caudra_diff::{DiffHunk, DiffLine, diff, emphasis_ranges, span_text};
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
 
@@ -132,7 +133,7 @@ type SideColours = HashMap<usize, Vec<StyledSegment>>;
 type Sides = (SideColours, SideColours);
 
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
-    let hunks = compute_hunks(old, new);
+    let hunks = diff(Some(Path::new(path)), old, new).hunks;
     let mut diff = Diff::default();
     if hunks.is_empty() {
         diff.push(IDENTICAL.to_owned(), DiffKind::Header);
