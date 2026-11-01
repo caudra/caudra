@@ -18,7 +18,7 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeS
 use tokio_tungstenite::{
     WebSocketStream, connect_async_with_config,
     tungstenite::{
-        Message,
+        Error as WebSocketError, Message,
         protocol::{Role, WebSocketConfig},
     },
 };
@@ -214,7 +214,17 @@ impl WebSocketTransport {
         let (socket, _) =
             connect_async_with_config(address.as_str(), Some(websocket_config()), false)
                 .await
-                .map_err(|_| LinkError::Closed(CloseCode::LinkLost))?;
+                .map_err(|error| match error {
+                    WebSocketError::Http(response) => LinkError::Refused {
+                        status: response.status().as_u16(),
+                        said: String::from_utf8_lossy(
+                            response.body().as_deref().unwrap_or_default(),
+                        )
+                        .trim()
+                        .to_owned(),
+                    },
+                    _ => LinkError::Closed(CloseCode::LinkLost),
+                })?;
         Ok(records(WebSocketIo {
             socket,
             read: Bytes::new(),

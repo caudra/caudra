@@ -62,6 +62,9 @@ const DIRECTORY_MODE: u32 = 0o700;
 const KEPT_HUB: &str = "kept-hub";
 const REMOVED_HUB: &str = "removed-hub";
 const CONCURRENT_WRITES: usize = 32;
+const UNAVAILABLE: &str = "Caudra processes cannot link to this server.";
+const GROUP_WRITABLE_MODE: u32 = 0o775;
+const STATE_PARENT: &str = "/home/user/.local/state";
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -436,6 +439,48 @@ async fn concurrent_redemption_has_one_winner(transport: TransportCase) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_hub_answering_http_instead_of_linking_is_refused_with_what_it_said() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address =
+            Url::parse(&format!("ws://{}/api/link", listener.local_addr().unwrap())).unwrap();
+        let answering = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            let answer = format!(
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-length: {}\r\n\r\n{UNAVAILABLE}\n",
+                UNAVAILABLE.len() + 1
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        });
+
+        let refused = WebSocketTransport.dial(&address).await.err();
+
+        answering.await.unwrap();
+        assert!(
+            matches!(&refused, Some(LinkError::Refused { status: 503, said }) if said == UNAVAILABLE),
+            "{refused:?}"
+        );
+        assert!(!refused.unwrap().is_storage_refusal());
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case(LinkError::Storage(PrivateFileError::DirectoryPermissions { path: STATE_PARENT.into(), mode: GROUP_WRITABLE_MODE }), true; "a_group_writable_directory")]
+#[test_case(LinkError::CorruptStore("link/hubs.json"), true; "a_corrupt_store")]
+#[test_case(LinkError::Storage(PrivateFileError::Busy), false; "another_writer_holding_the_lock")]
+#[test_case(LinkError::Closed(CloseCode::LinkLost), false; "a_lost_link")]
+#[test_case(LinkError::Authentication, false; "a_hub_that_refused_the_keys")]
+fn only_storage_that_waiting_does_not_clear_is_a_storage_refusal(error: LinkError, refusal: bool) {
+    assert_eq!(error.is_storage_refusal(), refusal);
 }
 
 #[test_case(TransportCase::Memory; "memory")]

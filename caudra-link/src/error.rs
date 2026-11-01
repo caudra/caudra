@@ -58,19 +58,37 @@ pub enum LinkError {
     CorruptStore(&'static str),
     #[error("invalid pairing invitation")]
     Invitation,
+    /// The hub answered the dial over HTTP instead of switching to a link.
+    #[error("the hub answered HTTP {status} instead of linking: {said}")]
+    Refused { status: u16, said: String },
 }
 
 impl LinkError {
     pub fn close_code(&self) -> CloseCode {
         match self {
             Self::Closed(code) => code.clone(),
-            Self::Io(_) | Self::Timeout => CloseCode::LinkLost,
+            Self::Io(_) | Self::Timeout | Self::Refused { .. } => CloseCode::LinkLost,
             Self::Oversized => CloseCode::Oversized,
             Self::Authentication
             | Self::Invitation
             | Self::Storage(_)
             | Self::UnsupportedStoragePlatform(_) => CloseCode::PolicyDenied,
             _ => CloseCode::ProtocolError,
+        }
+    }
+
+    /// Whether this machine's own link storage refused the key or the
+    /// trusted hubs, for a reason that waiting does not clear, such as a
+    /// directory other users may write. Another writer holding the file's
+    /// lock is not one, and neither is anything the network or a hub did.
+    pub fn is_storage_refusal(&self) -> bool {
+        match self {
+            Self::Storage(PrivateFileError::Busy | PrivateFileError::Conflict) => false,
+            Self::Storage(_)
+            | Self::UnsupportedStoragePlatform(_)
+            | Self::StoreVersion { .. }
+            | Self::CorruptStore(_) => true,
+            _ => false,
         }
     }
 }
