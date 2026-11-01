@@ -335,6 +335,17 @@ Handles identify one snapshot. Live snapshots share a bounded cache of 64 entrie
 | Task transcript saved | `{type: "task_transcript_saved", taskId, invocationId, messages}` after a running task saves its transcript, at most once a second for each run of the task. The last save of a run is always sent when the run ends, before its `_caudra/subagent/finished`. `messages` counts the saved messages, and `runId` is `null`. |
 | Batch progress | `{type: "batch_progress", id, index, entry}`. The entry replaces one child. |
 | Code progress | `{type: "code_progress", id, index, call}`. The call replaces one child. |
+| Pending tool call | `{type: "tool_pending", id, name}` before its arguments or result are available. |
+| Workflow | `{type: "workflow", kind: "snapshot", ...run}` replaces the run card with the complete workflow snapshot. `{type: "workflow", kind: "log", run_id, revision, at, message}` adds a log entry. |
+| Goal | `type` is `goal_evaluating`, `goal_evaluation`, `goal_finished`, `goal_deferred`, `goal_loop_cap`, `goal_stalled`, `goal_waiting`, `goal_turn_limit`, `goal_skipped`, `goal_evaluation_failed`, or `goal_cleared_after_error`. Fields carry the evaluation, verdict, reason, usage, retry delay, or limit that changed. |
+| Autopilot | `{type: "autopilot", event, ...details}`. `event` is `engaged`, `deciding`, `decided`, `stood_down`, `settled`, `retrying`, `implement_plan`, `caveat`, or `ended`. |
+| Live settings | `{type: "settings_changed", model, thinking?}` or `{type: "model_rerouted", ...reroute}`. |
+| Retry and nudge | `{type: "retry", attempt, message, delay_ms}` or `{type: "nudge", attempt, limit}`. |
+| Automatic input | `{type: "injected", text, task_event?, peer_event?, automation_event?, autopilot_event?}`. |
+| Missing change record | `{type: "unrecorded", gap, notice}`. File revert cannot undo the call named by `gap`. |
+| Learning and memory | `{type: "learned", ...notice}`, `{type: "learner_activity", ...activity}`, or `{type: "memory_changed"}`. |
+| Prompt progress | `{type: "prompt_progress", processed, total, cache}`. |
+| Credentials restored | `{type: "auth_restored"}`. |
 
 An event above 256 KiB uses the same deferred shape. Its `eventId` is the `toolCallId` for paging. Subagent status and background task notifications keep the existing [child-work capability](#subagents-and-background-tasks).
 

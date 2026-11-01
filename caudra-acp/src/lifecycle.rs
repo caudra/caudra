@@ -1155,9 +1155,6 @@ fn interactive_params(
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,
         mcp_elicitors: ctx.client.mcp_elicitors(outbound, pending),
-        // ACP has no wire shape for workflow runs, so a session under it
-        // gets no runtime and the `workflow` tool reports unavailable.
-        // Background tasks still run: the pump reports them.
         workflow_mode: None,
         workspace_binding: runtime.workspace_binding.clone(),
         remote_environment: runtime.remote_environment.clone(),

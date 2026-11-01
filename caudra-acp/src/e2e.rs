@@ -93,14 +93,21 @@ fn isolated_with(vars: &[(&str, &str)], scenario: impl FnOnce()) {
         .name()
         .expect("libtest names each test's thread")
         .to_owned();
+    for transport in crate::test_link::TRANSPORTS {
+        run_isolated(&name, vars, transport);
+    }
+}
+
+fn run_isolated(name: &str, vars: &[(&str, &str)], transport: &str) {
     let home = tempfile::Builder::new()
         .permissions(Permissions::from_mode(PRIVATE_DIR_MODE))
         .tempdir()
         .unwrap();
     let mut command = Command::new(env::current_exe().unwrap());
     command
-        .args(["--exact", &name, "--nocapture"])
+        .args(["--exact", name, "--nocapture"])
         .env(CHILD_ENV, "1")
+        .env(crate::test_link::TRANSPORT_ENV, transport)
         .env(API_KEY_ENV, FAKE_API_KEY)
         .envs(vars.iter().copied())
         .env_remove(NAMESPACE_ENV);
@@ -116,7 +123,7 @@ fn isolated_with(vars: &[(&str, &str)], scenario: impl FnOnce()) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains(ONE_PASSED),
-        "{stdout}\n{}",
+        "{transport}: {stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
@@ -502,6 +509,15 @@ impl Pipes {
     fn new() -> Self {
         let (server_in, input) = io::pipe().unwrap();
         let (output, server_out) = io::pipe().unwrap();
+        let (server_in, server_out) = if crate::test_link::enabled() {
+            let (linked_in, link_to_server) = io::pipe().unwrap();
+            let (server_to_link, linked_out) = io::pipe().unwrap();
+            crate::test_link::bridge(server_in, server_out, server_to_link, link_to_server)
+                .detach();
+            (linked_in, linked_out)
+        } else {
+            (server_in, server_out)
+        };
         let (frame_tx, frames) = flume::unbounded();
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {

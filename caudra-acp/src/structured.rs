@@ -332,7 +332,8 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         AgentEvent::TurnComplete(turn) => Some(
             json!({ "type": "turnUsage", "usage": turn.usage, "costUsd": turn.cost, "model": turn.model, "provider": turn.provider }),
         ),
-        AgentEvent::ToolAnnotation { .. }
+        AgentEvent::ToolPending { .. }
+        | AgentEvent::ToolAnnotation { .. }
         | AgentEvent::Decision(_)
         | AgentEvent::DecisionPending(_)
         | AgentEvent::DecisionSettled(_)
@@ -344,8 +345,64 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::QueueDrained
         | AgentEvent::TaskGuidanceQueued { .. }
         | AgentEvent::BatchProgress(_)
-        | AgentEvent::CodeProgress(_) => serde_json::to_value(event).ok(),
-        _ => None,
+        | AgentEvent::CodeProgress(_)
+        | AgentEvent::Workflow(_)
+        | AgentEvent::Autopilot(_)
+        | AgentEvent::GoalEvaluating { .. }
+        | AgentEvent::GoalEvaluation { .. }
+        | AgentEvent::GoalFinished { .. }
+        | AgentEvent::GoalDeferred { .. }
+        | AgentEvent::GoalLoopCap { .. }
+        | AgentEvent::GoalStalled { .. }
+        | AgentEvent::GoalWaiting { .. }
+        | AgentEvent::GoalTurnLimit { .. }
+        | AgentEvent::GoalSkipped { .. }
+        | AgentEvent::GoalEvaluationFailed { .. }
+        | AgentEvent::GoalClearedAfterError { .. }
+        | AgentEvent::SettingsChanged { .. }
+        | AgentEvent::ModelRerouted(_)
+        | AgentEvent::Retry { .. }
+        | AgentEvent::Nudge { .. }
+        | AgentEvent::Injected { .. }
+        | AgentEvent::Unrecorded { .. }
+        | AgentEvent::Learned(_)
+        | AgentEvent::LearnerActivity(_)
+        | AgentEvent::MemoryChanged
+        | AgentEvent::PromptProgress { .. }
+        | AgentEvent::AuthRestored => serde_json::to_value(event).ok(),
+        AgentEvent::UserExchangeAdmitted { .. }
+        | AgentEvent::UserDocumentsStored { .. }
+        | AgentEvent::TaskAdmitted(_)
+        | AgentEvent::MessageStarted { .. }
+        | AgentEvent::TextDelta { .. }
+        | AgentEvent::ThinkingDelta { .. }
+        | AgentEvent::ThinkingBoundary
+        | AgentEvent::ToolInputDelta { .. }
+        | AgentEvent::ToolStart(_)
+        | AgentEvent::ToolDone(_)
+        | AgentEvent::Question(_)
+        | AgentEvent::QuestionClosed { .. }
+        | AgentEvent::QuestionResolved { .. }
+        | AgentEvent::CacheWarmEpisode(_)
+        | AgentEvent::CacheHitSamples(_)
+        | AgentEvent::TokenCalibration(_)
+        | AgentEvent::ToolResultsSubmitted { .. }
+        | AgentEvent::Done { .. }
+        | AgentEvent::SessionTitle { .. }
+        | AgentEvent::AccountRouted { .. }
+        | AgentEvent::AccountExhausted(_)
+        | AgentEvent::Error { .. }
+        | AgentEvent::PermissionRequest(_)
+        | AgentEvent::PermissionRequestUpdated(_)
+        | AgentEvent::PermissionRequestResolved { .. }
+        | AgentEvent::StreamReset
+        | AgentEvent::AuthRequired { .. }
+        | AgentEvent::SubagentProgress { .. }
+        | AgentEvent::SubagentFinished { .. }
+        | AgentEvent::SubagentHistory { .. }
+        | AgentEvent::ToolSnapshot { .. }
+        | AgentEvent::ToolHeaderSnapshot { .. }
+        | AgentEvent::LiveToolBuf { .. } => None,
     }
 }
 

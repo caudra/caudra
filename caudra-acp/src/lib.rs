@@ -32,6 +32,8 @@ mod server;
 mod session;
 mod structured;
 mod tasks;
+#[cfg(all(test, unix))]
+mod test_link;
 #[cfg(test)]
 mod test_support;
 pub mod translate;

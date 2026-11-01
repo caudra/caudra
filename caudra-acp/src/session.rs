@@ -41,7 +41,7 @@ use caudra_storage::sessions::SessionLease;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::json;
 use smol::{Timer, future};
-use tracing::{debug, warn};
+use tracing::warn;
 use url::Url;
 
 use crate::asks::{
@@ -824,8 +824,6 @@ impl EventPump {
                 },
                 AgentEvent::TextDelta { text } => streamed(&mut reply).text(&text),
                 AgentEvent::ThinkingDelta { text } => streamed(&mut reply).thought(&text),
-                // The call is announced once its arguments name it, so a bare
-                // `ToolPending` has nothing to say yet.
                 AgentEvent::ToolPending { .. } => continue,
                 AgentEvent::ToolInputDelta {
                     id,
@@ -1003,13 +1001,6 @@ impl EventPump {
                             spec: reroute.to,
                         });
                     }
-                    continue;
-                }
-                AgentEvent::Workflow(event) => {
-                    debug!(
-                        ?event,
-                        "workflow event dropped: ACP sessions run no workflows"
-                    );
                     continue;
                 }
                 _ => continue,
@@ -1429,6 +1420,7 @@ mod tests {
     const END_TURN: &str = "end_turn";
     const STALE_END_ANSWERS_NOTHING: &str =
         "the cancelled run's late end must not answer the prompt that followed it";
+    const PUMP_DID_NOT_CLOSE: &str = "event pump did not close after its publisher closed";
 
     fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
@@ -1500,6 +1492,36 @@ mod tests {
             background: None,
             session_id,
         }
+    }
+
+    #[test_case((); "session_runtime_events_are_forwarded_in_order")]
+    fn runtime_events_reach_the_pump(_: ()) {
+        smol::block_on(async {
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let (outbound, frames) = Outbound::channel();
+            outbound.structured(true);
+            let pump = test_pump(events, outbound);
+            let mut expected = Vec::new();
+            for (event, value) in structured::tests::runtime_events() {
+                publisher.send(envelope(event)).unwrap();
+                expected.push(value);
+            }
+            drop(publisher);
+            future::race(pump.run(), async {
+                Timer::after(ANNOUNCED_WITHIN).await;
+                panic!("{PUMP_DID_NOT_CLOSE}");
+            })
+            .await;
+            let actual: Vec<_> = frames
+                .try_iter()
+                .map(|frame| frame.message())
+                .map(|message| {
+                    assert_eq!(message["method"], structured::EVENT_METHOD);
+                    message["params"]["event"].clone()
+                })
+                .collect();
+            assert_eq!(actual, expected);
+        });
     }
 
     /// Every frame `events` send through the pump `configure` sets up.

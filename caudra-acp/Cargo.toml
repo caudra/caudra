@@ -31,6 +31,8 @@ workspace-hack.workspace = true
 
 [dev-dependencies]
 caudra-agent = { workspace = true, features = ["test-support"] }
+caudra-link = { workspace = true }
+futures = { workspace = true }
 rusqlite = { workspace = true }
 test-case = { workspace = true }
 tempfile = { workspace = true }

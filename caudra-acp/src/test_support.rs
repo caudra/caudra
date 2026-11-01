@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::{Deref, DerefMut};
@@ -91,6 +92,30 @@ pub(crate) const PDF_NAME: &str = "Q3 report.pdf";
 pub(crate) const PDF_URI: &str = "attachment:0c1d/Q3%20report.pdf";
 pub(crate) const PDF_QUESTION: &str = "What does the report conclude?";
 pub(crate) const ZIP_MIME: &str = "application/zip";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Wire {
+    Direct,
+    #[cfg(unix)]
+    Link,
+}
+
+impl Wire {
+    pub(crate) fn value(self, value: Value) -> Value {
+        match self {
+            Self::Direct => value,
+            #[cfg(unix)]
+            Self::Link => crate::test_link::roundtrip(&value),
+        }
+    }
+}
+
+pub(crate) fn transports<T: Debug + PartialEq>(scenario: impl Fn(Wire) -> T) -> T {
+    let direct = scenario(Wire::Direct);
+    #[cfg(unix)]
+    assert_eq!(scenario(Wire::Link), direct);
+    direct
+}
 
 /// A prompt block carrying `data` as `mime`, as the web composer sends a PDF.
 pub(crate) fn blob_block(data: &str, mime: Option<&str>) -> Value {
