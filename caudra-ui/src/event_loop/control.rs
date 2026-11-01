@@ -4,7 +4,8 @@ use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
     QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl, SessionCommand,
-    SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkflowControl,
+    SessionControl, SessionRequest, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_providers::HistoryItem;
@@ -17,12 +18,38 @@ use crate::app::queue::{
 };
 use crate::components::Action;
 
-use super::{SessionRuntime, SpawnCtx, prepend_preamble};
+use super::{SessionRuntime, SessionTransition, SpawnCtx, cwd_change_blocker, prepend_preamble};
 
 const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile for this invocation";
 const PROFILE_BUSY: &str =
     "Cannot switch system prompt while the session has active or queued work";
 const GOAL_QUEUE_OUTCOME: &str = "A prompt returned a deferred goal outcome";
+const WORKSPACE_HOST_REQUIRED: &str =
+    "cd: the host must change the process directory before rebinding sessions";
+const WORKSPACE_CURSOR_CHANGED: &str = "cd: workspace cursor changed while resolving the directory";
+const WORKSPACE_ACQUIRED_WORK: &str =
+    "cd: session acquired active or queued work while resolving the directory";
+
+pub(super) fn prepare_workspace_rebind(
+    sessions: &mut [SessionRuntime],
+    ctx: &SpawnCtx,
+) -> Result<Vec<SessionTransition>, ControlError> {
+    for runtime in sessions.iter_mut() {
+        runtime.drain_pending_control(ctx)?;
+    }
+    if let Some(error) = cwd_change_blocker(sessions.iter().map(|runtime| {
+        (
+            runtime.quiescent(),
+            runtime.app.state.session.meta.pending_revert.is_some(),
+        )
+    })) {
+        return Err(ControlError::Failed(error.into()));
+    }
+    sessions
+        .iter()
+        .map(|runtime| SessionTransition::reserve(&runtime.handles).map_err(ControlError::Failed))
+        .collect()
+}
 
 impl SessionRuntime {
     pub(super) fn start_aside(&mut self, prompt: AsidePrompt, ctx: &SpawnCtx) {
@@ -142,6 +169,9 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::RebindWorkspace { target, reply } => {
+                reply.send(self.rebind_workspace(*target, ctx));
+            }
             SessionCommand::Aside(request) => self.app.control_aside(request),
             SessionCommand::Goal(request) => self.apply_goal_request(request),
             SessionCommand::Autopilot { request, reply } => {
@@ -440,6 +470,81 @@ impl SessionRuntime {
         });
     }
 
+    pub(super) fn apply_prepared_workspace_rebind(
+        &mut self,
+        target: WorkspaceRebindTarget,
+        ctx: &SpawnCtx,
+    ) -> Result<(), ControlError> {
+        let (reply, response) = ControlReply::channel();
+        self.apply_control(
+            SessionCommand::RebindWorkspace {
+                target: Box::new(target),
+                reply,
+            }
+            .into(),
+            ctx,
+        );
+        response.try_recv().map_err(|_| ControlError::Closed)?
+    }
+
+    fn rebind_workspace(
+        &mut self,
+        target: WorkspaceRebindTarget,
+        ctx: &SpawnCtx,
+    ) -> Result<(), ControlError> {
+        let _transition = match target {
+            WorkspaceRebindTarget::Local { cwd, permissions } => {
+                if let Some(error) = cwd_change_blocker([(
+                    self.quiescent(),
+                    self.app.state.session.meta.pending_revert.is_some(),
+                )]) {
+                    return Err(ControlError::Failed(error.into()));
+                }
+                let current = std::env::current_dir()
+                    .map_err(|error| ControlError::Failed(error.to_string()))?;
+                if cwd.canonicalize().ok().as_ref() != Some(&current) {
+                    return Err(ControlError::Failed(WORKSPACE_HOST_REQUIRED.into()));
+                }
+                self.handles.shutdown_workflow();
+                self.app.install_working_directory(&cwd, permissions);
+                self.app.checkpoint_now();
+                None
+            }
+            WorkspaceRebindTarget::Remote { previous, change } => {
+                let current =
+                    self.app
+                        .workspace_session
+                        .as_ref()
+                        .ok_or(ControlError::Unsupported(
+                            UnsupportedControl::RemoteWorkspace,
+                        ))?;
+                if current.cursor() != &previous {
+                    return Err(ControlError::Failed(WORKSPACE_CURSOR_CHANGED.into()));
+                }
+                if !self.quiescent() {
+                    return Err(ControlError::Failed(WORKSPACE_ACQUIRED_WORK.into()));
+                }
+                let transition =
+                    SessionTransition::reserve(&self.handles).map_err(ControlError::Failed)?;
+                let workspace = change.workspace.clone();
+                let context = Arc::clone(&change.context);
+                self.app
+                    .install_remote_working_directory(*change)
+                    .map_err(ControlError::Failed)?;
+                self.handles.rebind_workspace(workspace, context);
+                Some(transition)
+            }
+        };
+        let history = self
+            .app
+            .shared_history
+            .as_ref()
+            .map(|history| history.load().messages.as_ref().clone())
+            .unwrap_or_default();
+        self.reset_history(history, ctx);
+        Ok(())
+    }
+
     fn reset_history(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
         self.close_peer();
         self.reset_run_notifications();
@@ -503,25 +608,36 @@ mod tests {
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
         ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
         QueueControl, QueueItem, QueueOutcome, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
+        QueuedMessage, RemoteDirectoryChange, SessionCommand, SessionControl, SessionRequest,
+        TaskOperation, TaskTarget, WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
         PromptAdmission, QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
+    use caudra_config::{FeatureFlags, PermissionsConfig};
     use caudra_providers::{Message, ThinkingConfig};
+    use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
+    use caudra_workspace::{
+        CwdHandle, WorkspaceCapabilities, WorkspaceCursor, WorkspaceHandle, WorkspaceServices,
+        WorkspaceSession,
+    };
     use crossterm::event::KeyCode;
     use flume::TryRecvError;
     use futures_lite::future;
     use smol::Timer;
     use test_case::test_case;
 
-    use super::{PROFILE_BUSY, PROFILE_FIXED};
+    use super::{
+        PROFILE_BUSY, PROFILE_FIXED, WORKSPACE_ACQUIRED_WORK, WORKSPACE_CURSOR_CHANGED,
+        WORKSPACE_HOST_REQUIRED, prepare_workspace_rebind,
+    };
+    use crate::AppSession;
     use crate::agent::shared_queue;
     use crate::app::Msg;
-    use crate::app::tests::btw_ready_app;
+    use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
     use crate::components::{Action, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
@@ -548,6 +664,241 @@ mod tests {
     const GOAL_CONDITION: &str = "verify the migration";
     const PREVIOUS_GOAL: &str = "finish the current work";
     const EXPECTED_GOAL_KICKOFF: &str = "the admitted goal did not enqueue its kickoff";
+    const NEXT_DIRECTORY: &str = "nested";
+
+    fn remote_rebind_target(runtime: &mut SessionRuntime) -> WorkspaceRebindTarget {
+        let original = remote_workspace_session();
+        let workspace = WorkspaceSession::new(
+            WorkspaceHandle::new(
+                original.binding().authority().clone(),
+                WorkspaceCapabilities::default(),
+                WorkspaceServices {
+                    assets: Some(Arc::new(EmptyRemoteAssets)),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            original.binding().clone(),
+            original.cursor().clone(),
+        )
+        .unwrap();
+        let binding = StoredWorkspaceBinding::new_with_cursor(
+            workspace.binding().clone(),
+            workspace.cursor().clone(),
+            None,
+        )
+        .unwrap();
+        let mut session = AppSession::new_with_workspace(INPUT_TEXT, ".", binding.clone());
+        session.id = runtime.app.state.session.id;
+        runtime.app.state.session = Arc::new(session);
+        runtime.app.workspace_session = Some(workspace.clone());
+        let context = smol::block_on(
+            caudra_agent::remote_project_context::load_remote_project_context(
+                &workspace,
+                FeatureFlags::all(),
+            ),
+        )
+        .unwrap();
+        let next = WorkspaceCursor::new(
+            workspace.binding(),
+            workspace.cursor().scope().clone(),
+            workspace.cursor().generation(),
+            CwdHandle::new(NEXT_DIRECTORY).unwrap(),
+        );
+        let change = RemoteDirectoryChange {
+            workspace: WorkspaceSession::new(
+                workspace.workspace().clone(),
+                workspace.binding().clone(),
+                next.clone(),
+            )
+            .unwrap(),
+            binding: binding.with_cursor(next).unwrap(),
+            context,
+            display_path: NEXT_DIRECTORY.into(),
+        };
+        WorkspaceRebindTarget::Remote {
+            previous: workspace.cursor().clone(),
+            change: Box::new(change),
+        }
+    }
+
+    #[test_case(false, false; "rebind")]
+    #[test_case(true, false; "stale_cursor")]
+    #[test_case(false, true; "work_arrived")]
+    fn workspace_rebind_remote_preserves_cursor_and_quiescence_fences(stale: bool, busy: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let mut target = remote_rebind_target(&mut runtime);
+        if stale && let WorkspaceRebindTarget::Remote { previous, change } = &mut target {
+            *previous = change.workspace.cursor().clone();
+        }
+        if busy {
+            runtime.app.status = Status::Streaming;
+        }
+        let before = runtime.app.run_id;
+        let result = runtime.control(
+            |reply| SessionCommand::RebindWorkspace {
+                target: Box::new(target),
+                reply,
+            },
+            &ctx,
+        );
+        if stale || busy {
+            assert_eq!(
+                result,
+                Err(ControlError::Failed(
+                    if stale {
+                        WORKSPACE_CURSOR_CHANGED
+                    } else {
+                        WORKSPACE_ACQUIRED_WORK
+                    }
+                    .into()
+                ))
+            );
+            assert_eq!(runtime.app.state.session.cwd, ".");
+            assert_eq!(runtime.app.run_id, before);
+        } else {
+            result.unwrap();
+            assert_eq!(runtime.app.state.session.cwd, NEXT_DIRECTORY);
+            assert_eq!(runtime.app.run_id, before + 1);
+            let persisted =
+                crate::load_app_session(runtime.app.state.session.id, &runtime.app.storage)
+                    .unwrap();
+            assert_eq!(
+                Some(runtime.app.workspace_session.as_ref().unwrap().cursor()),
+                persisted.workspace_binding().unwrap().cursor()
+            );
+        }
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn workspace_rebind_barrier_admits_earlier_remote_push_before_preflight() {
+        let (runtime, ctx, receiver) = queue_runtime();
+        let mut sessions = vec![runtime];
+        sessions.push(idle_runtime_with_context().0);
+        let epoch = sessions[0].handles.events.snapshot().epoch;
+        let (reply, pushed) = ControlReply::channel();
+        sessions[0]
+            .handles
+            .request(queue_submit(REMOTE_PROMPT, reply).into())
+            .unwrap();
+        let (reply, titled) = ControlReply::channel();
+        sessions[1]
+            .handles
+            .request(
+                SessionCommand::SetTitle {
+                    title: EARLIER_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        assert!(prepare_workspace_rebind(&mut sessions, &ctx).is_err());
+
+        assert!(matches!(
+            pushed.try_recv().unwrap().unwrap(),
+            QueueOutcome::Queued(_)
+        ));
+        assert_eq!(titled.try_recv(), Ok(Ok(())));
+        assert_eq!(sessions[1].app.state.session.title, EARLIER_TITLE);
+        assert_eq!(sessions[0].handles.events.snapshot().epoch, epoch);
+        assert_eq!(receiver.claim_idle(sessions[0].app.run_id).len(), 1);
+        for session in sessions {
+            session.handles.cancel();
+        }
+    }
+
+    #[test]
+    fn workspace_rebind_preserves_push_received_during_transition_for_new_runtime() {
+        let (runtime, ctx) = idle_runtime_with_context();
+        let mut sessions = vec![runtime];
+        let transitions = prepare_workspace_rebind(&mut sessions, &ctx).unwrap();
+        let runtime = &mut sessions[0];
+        let run_id = runtime.app.run_id;
+        let controller = runtime.handles.session_control.clone();
+        let (reply, pushed) = ControlReply::channel();
+        controller
+            .request(queue_submit(REMOTE_PROMPT, reply).into())
+            .unwrap();
+        let cwd = std::env::current_dir().unwrap();
+
+        runtime
+            .apply_prepared_workspace_rebind(
+                WorkspaceRebindTarget::Local {
+                    cwd: cwd.clone(),
+                    permissions: PermissionsConfig::default(),
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(pushed.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(runtime.app.run_id, run_id + 1);
+        assert_eq!(runtime.app.state.session.cwd, cwd.to_string_lossy());
+        drop(transitions);
+        runtime.drain_pending_control(&ctx).unwrap();
+        assert!(matches!(
+            pushed.try_recv().unwrap().unwrap(),
+            QueueOutcome::Started { .. }
+        ));
+        for session in sessions {
+            session.handles.cancel();
+        }
+    }
+
+    #[test]
+    fn workspace_rebind_barrier_refuses_reentrancy_without_draining_requests() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (reply, response) = ControlReply::channel();
+        runtime
+            .handles
+            .request(
+                SessionCommand::SetTitle {
+                    title: EARLIER_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        runtime.handling_control = true;
+        let mut sessions = vec![runtime];
+        assert!(matches!(
+            prepare_workspace_rebind(&mut sessions, &ctx),
+            Err(ControlError::Reentrant)
+        ));
+        assert_eq!(response.try_recv(), Err(TryRecvError::Empty));
+        sessions[0].handling_control = false;
+        sessions[0].drain_pending_control(&ctx).unwrap();
+        assert_eq!(response.try_recv(), Ok(Ok(())));
+        for session in sessions {
+            session.handles.cancel();
+        }
+    }
+
+    #[test]
+    fn workspace_rebind_does_not_change_process_cwd_on_its_own() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let destination = tempfile::tempdir().unwrap();
+        let before = runtime.app.state.session.cwd.clone();
+        let epoch = runtime.handles.events.snapshot().epoch;
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::RebindWorkspace {
+                    target: Box::new(WorkspaceRebindTarget::Local {
+                        cwd: destination.path().to_path_buf(),
+                        permissions: PermissionsConfig::default()
+                    }),
+                    reply
+                },
+                &ctx
+            ),
+            Err(ControlError::Failed(WORKSPACE_HOST_REQUIRED.into()))
+        );
+        assert_eq!(runtime.app.state.session.cwd, before);
+        assert_eq!(runtime.handles.events.snapshot().epoch, epoch);
+        runtime.handles.cancel();
+    }
 
     #[test_case(false; "question")]
     #[test_case(true; "catch_up")]

@@ -117,9 +117,9 @@ use crate::restart::{
 };
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    ControlError, GoalRequest, LiveCommand, RunControl, SessionCommand, SessionControl,
-    SessionRequest, TaskControl, TaskFuture, TaskOperation, TaskTarget, UnsupportedControl,
-    WorkflowControl, WorkflowFuture,
+    ControlError, ControlReply, GoalRequest, LiveCommand, RemoteDirectoryChange, RunControl,
+    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskOperation,
+    TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -3592,6 +3592,24 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            SessionCommand::RebindWorkspace { target, reply } => match *target {
+                WorkspaceRebindTarget::Local { .. } => reply.send(Err(ControlError::Unsupported(
+                    UnsupportedControl::LocalWorkspace,
+                ))),
+                WorkspaceRebindTarget::Remote { previous, change } => {
+                    if self.remote_workspace.is_none() {
+                        reply.send(Err(ControlError::Unsupported(
+                            UnsupportedControl::RemoteWorkspace,
+                        )));
+                        return;
+                    }
+                    let future = self.rebind_remote_directory(previous, *change);
+                    smol::spawn(async move {
+                        reply.send(future.await.map_err(ControlError::Failed));
+                    })
+                    .detach();
+                }
+            },
             SessionCommand::Aside(request) => {
                 request.reject(ControlError::Unsupported(UnsupportedControl::AsideThreads));
             }
@@ -3977,26 +3995,58 @@ impl InteractiveHandle {
                     return Err("cd: remote project context could not be refreshed".to_owned());
                 }
             };
-        let (response, received) = flume::bounded(1);
-        self.workspace_change_tx
-            .send_async(WorkspaceChangeRequest {
-                previous: stored_binding
-                    .cursor()
-                    .ok_or("cd: remote cursor is unavailable")?
-                    .clone(),
-                session: workspace.clone(),
-                binding: binding.clone(),
-                context,
-                cwd: cwd.clone(),
-                response,
-            })
-            .await
-            .map_err(|_| "cd: session is no longer running".to_owned())?;
-        received
+        let (reply, response) = ControlReply::channel();
+        self.request(
+            SessionCommand::RebindWorkspace {
+                target: Box::new(WorkspaceRebindTarget::Remote {
+                    previous: stored_binding
+                        .cursor()
+                        .ok_or("cd: remote cursor is unavailable")?
+                        .clone(),
+                    change: Box::new(RemoteDirectoryChange {
+                        workspace,
+                        binding,
+                        context,
+                        display_path: cwd.clone(),
+                    }),
+                }),
+                reply,
+            }
+            .into(),
+        )
+        .map_err(|error| error.to_string())?;
+        response
             .recv_async()
             .await
-            .map_err(|_| "cd: session is no longer running".to_owned())??;
+            .map_err(|_| "cd: session is no longer running".to_owned())?
+            .map_err(|error| error.to_string())?;
         Ok(cwd)
+    }
+
+    fn rebind_remote_directory(
+        &self,
+        previous: WorkspaceCursor,
+        change: RemoteDirectoryChange,
+    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        let requests = self.workspace_change_tx.clone();
+        async move {
+            let (response, received) = flume::bounded(1);
+            requests
+                .send_async(WorkspaceChangeRequest {
+                    previous,
+                    session: change.workspace,
+                    binding: change.binding,
+                    context: change.context,
+                    cwd: change.display_path,
+                    response,
+                })
+                .await
+                .map_err(|_| "cd: session is no longer running".to_owned())?;
+            received
+                .recv_async()
+                .await
+                .map_err(|_| "cd: session is no longer running".to_owned())?
+        }
     }
 
     /// Takes the conversation back to before the prompt committed as
@@ -6681,6 +6731,7 @@ mod tests {
     #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, UnsupportedControl::LiveSwitch; "live_switch")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: Some(CONTROL_TASK_ID.into()), command: LiveCommand::RetryNow, reply }, UnsupportedControl::RetryNow; "retry_task")]
     #[test_case(|reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply }), UnsupportedControl::Queue; "queue_pause")]
+    #[test_case(|reply| SessionCommand::RebindWorkspace { target: Box::new(WorkspaceRebindTarget::Local { cwd: PathBuf::from(CONTROL_LABEL), permissions: PermissionsConfig::default() }), reply }, UnsupportedControl::LocalWorkspace; "local_workspace")]
     fn session_control_reports_unsupported_in_its_reply(
         request: fn(ControlReply<()>) -> SessionCommand,
         unsupported: UnsupportedControl,

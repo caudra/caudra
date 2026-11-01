@@ -54,7 +54,7 @@ use caudra_agent::prompt::profile::{
 };
 use caudra_agent::session::control::{
     AsidePrompt, QueueControl, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
-    SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
+    SessionCommand as ControlRequest, SessionRequest as RuntimeRequest, WorkspaceRebindTarget,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
@@ -2628,13 +2628,7 @@ impl<'t> EventLoop<'t> {
             self.sessions[index].app.handle_shell_event(event);
             return;
         };
-        let Some(current) = self.sessions[index].app.workspace_session.as_ref() else {
-            return;
-        };
-        if current.cursor() != &previous {
-            self.sessions[index]
-                .app
-                .flash("cd: workspace cursor changed while resolving the directory".into());
+        if self.sessions[index].app.workspace_session.is_none() {
             return;
         }
         let change = match *result {
@@ -2644,39 +2638,20 @@ impl<'t> EventLoop<'t> {
                 return;
             }
         };
-        if !self.sessions[index].quiescent() {
-            self.sessions[index].app.flash(
-                "cd: session acquired active or queued work while resolving the directory".into(),
-            );
-            return;
-        }
-        let workspace = change.workspace.clone();
-        let _transition = match SessionTransition::reserve(&self.sessions[index].handles) {
-            Ok(transition) => transition,
-            Err(error) => {
-                self.sessions[index].app.flash(error);
-                return;
-            }
-        };
-        let context = Arc::clone(&change.context);
         let display_path = change.display_path.clone();
-        if let Err(error) = self.sessions[index]
-            .app
-            .install_remote_working_directory(change)
-        {
-            self.sessions[index].app.flash(error);
+        if let Err(error) = self.sessions[index].control(
+            |reply| ControlRequest::RebindWorkspace {
+                target: Box::new(WorkspaceRebindTarget::Remote {
+                    previous,
+                    change: Box::new(change),
+                }),
+                reply,
+            },
+            &self.ctx,
+        ) {
+            self.sessions[index].app.flash(error.to_string());
             return;
         }
-        let history = self.sessions[index]
-            .app
-            .shared_history
-            .as_ref()
-            .map(|history| history.load().messages.as_ref().clone())
-            .unwrap_or_default();
-        self.sessions[index]
-            .handles
-            .rebind_workspace(workspace, context);
-        self.respawn_agent(index, history);
         self.sessions[index].app.flash(format!("cd {display_path}"));
     }
 
@@ -4587,26 +4562,13 @@ impl<'t> EventLoop<'t> {
 
     /// Whether the process moved to `cwd`; a refusal is flashed.
     fn change_working_directory(&mut self, idx: usize, cwd: PathBuf) -> bool {
-        if let Some(error) = cwd_change_blocker(self.sessions.iter().map(|runtime| {
-            (
-                runtime.quiescent(),
-                runtime.app.state.session.meta.pending_revert.is_some(),
-            )
-        })) {
-            self.sessions[idx].app.flash(error.into());
-            return false;
-        }
-
-        let mut transitions = Vec::new();
-        for runtime in &self.sessions {
-            match SessionTransition::reserve(&runtime.handles) {
-                Ok(transition) => transitions.push(transition),
-                Err(error) => {
-                    self.sessions[idx].app.flash(error);
-                    return false;
-                }
+        let _transitions = match control::prepare_workspace_rebind(&mut self.sessions, &self.ctx) {
+            Ok(transitions) => transitions,
+            Err(error) => {
+                self.sessions[idx].app.flash(error.to_string());
+                return false;
             }
-        }
+        };
         for runtime in &mut self.sessions {
             runtime.close_peer();
         }
@@ -4624,21 +4586,17 @@ impl<'t> EventLoop<'t> {
             .permissions
             .set_project_with_config(&cwd, permissions.clone());
         self.config_reload.rewatch(&cwd);
+        let mut rebind_error = None;
         for runtime in &mut self.sessions {
-            runtime.handles.shutdown_workflow();
-            runtime
-                .app
-                .install_working_directory(&cwd, permissions.clone());
-            runtime.app.checkpoint_now();
-        }
-        for index in 0..self.sessions.len() {
-            let history = self.sessions[index]
-                .app
-                .shared_history
-                .as_ref()
-                .map(|history| history.load().messages.as_ref().clone())
-                .unwrap_or_default();
-            self.respawn_agent(index, history);
+            if let Err(error) = runtime.apply_prepared_workspace_rebind(
+                WorkspaceRebindTarget::Local {
+                    cwd: cwd.clone(),
+                    permissions: permissions.clone(),
+                },
+                &self.ctx,
+            ) {
+                rebind_error.get_or_insert(error);
+            }
         }
         self.sessions[idx]
             .app
@@ -4655,7 +4613,11 @@ impl<'t> EventLoop<'t> {
                 save_error = Some(error);
             }
         }
-        if let Some(error) = save_error {
+        if let Some(error) = rebind_error {
+            self.sessions[idx].app.flash(format!(
+                "cd: changed working directory but failed to rebind every session: {error}"
+            ));
+        } else if let Some(error) = save_error {
             self.sessions[idx].app.flash(format!(
                 "cd: changed working directory but failed to persist every session: {error}"
             ));

@@ -16280,7 +16280,7 @@ fn cd_command_behavior() {
     assert!(flash.starts_with("cd: "), "error flash={flash:?}");
 }
 
-pub(super) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
+pub(crate) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
     let authority = caudra_workspace::AuthorityIdentity::new(
         caudra_workspace::SourceTrustAnchor::new("test-source").unwrap(),
         "authority",
@@ -16314,7 +16314,7 @@ pub(super) fn remote_workspace_session() -> caudra_workspace::WorkspaceSession {
     caudra_workspace::WorkspaceSession::new(handle, binding, cursor).unwrap()
 }
 
-struct EmptyRemoteAssets;
+pub(crate) struct EmptyRemoteAssets;
 
 #[derive(Default)]
 struct TestRemoteControl(std::sync::Mutex<Vec<caudra_workspace::WorkspaceControlCommand>>);

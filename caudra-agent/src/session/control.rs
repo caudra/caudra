@@ -1,20 +1,24 @@
 use std::future::Future;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
-use caudra_config::CacheWarmingMode;
+use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::HistoryItem;
 use caudra_storage::sessions::StoredMode;
+use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
+use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
 
 use crate::agent::aside::AsideReply;
 use crate::automation::handle::AutomationHandle;
 use crate::background::BackgroundTasks;
 use crate::prompt::profile::PromptProfileCatalog;
+use crate::remote_project_context::RemoteProjectContext;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
@@ -53,6 +57,10 @@ pub enum UnsupportedControl {
     Autopilot,
     #[error("control retained aside threads")]
     AsideThreads,
+    #[error("rebind a local workspace")]
+    LocalWorkspace,
+    #[error("rebind a remote workspace")]
+    RemoteWorkspace,
     #[error("replace the session history")]
     ResetHistory,
     #[error("switch the system prompt profile")]
@@ -330,7 +338,29 @@ impl AsideRequest {
     }
 }
 
+pub struct RemoteDirectoryChange {
+    pub workspace: WorkspaceSession,
+    pub binding: StoredWorkspaceBinding,
+    pub context: Arc<RemoteProjectContext>,
+    pub display_path: String,
+}
+
+pub enum WorkspaceRebindTarget {
+    Local {
+        cwd: PathBuf,
+        permissions: PermissionsConfig,
+    },
+    Remote {
+        previous: WorkspaceCursor,
+        change: Box<RemoteDirectoryChange>,
+    },
+}
+
 pub enum SessionCommand {
+    RebindWorkspace {
+        target: Box<WorkspaceRebindTarget>,
+        reply: ControlReply<()>,
+    },
     Aside(AsideRequest),
     Goal(GoalRequest),
     Autopilot {
@@ -428,6 +458,7 @@ pub struct SessionSettings {
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::RebindWorkspace { reply, .. } => reply.send(Err(error)),
             Self::Aside(request) => request.reject(error),
             Self::Goal(request) => request.reject(error),
             Self::Autopilot { reply, .. } => reply.send(Err(error)),
