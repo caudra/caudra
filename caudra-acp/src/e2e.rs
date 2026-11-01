@@ -19,8 +19,11 @@ use caudra_agent::AgentConfig;
 use caudra_agent::agent::mention_preamble::test_support::register_text_read;
 use caudra_agent::prompt::TITLE_SYSTEM;
 use caudra_agent::tools::native::task::TaskTool;
+use caudra_agent::tools::native::view_image::ViewImage;
 use caudra_agent::tools::test_support::{GUARDED_TOOL_NAME, GuardedMock, NamedMock};
-use caudra_agent::tools::{TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect, ToolRegistry};
+use caudra_agent::tools::{
+    TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect, ToolRegistry, VIEW_IMAGE_TOOL_NAME,
+};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -137,6 +140,11 @@ enum Reply {
     Task {
         id: &'static str,
     },
+    /// Views the image at `path`, as the model wrote it.
+    ViewImage {
+        id: &'static str,
+        path: &'static str,
+    },
 }
 
 /// Plays the replies a test queued, one per request, waiting for the next
@@ -176,6 +184,9 @@ impl Provider for ScriptedModel {
                     )
                 }
                 Reply::Tool { id } => call(event_tx, id, GUARDED_TOOL_NAME, json!({})),
+                Reply::ViewImage { id, path } => {
+                    call(event_tx, id, VIEW_IMAGE_TOOL_NAME, json!({ "path": path }))
+                }
                 Reply::Task { id } => call(
                     event_tx,
                     id,
@@ -373,6 +384,24 @@ fn reading_files(mut params: AcpParams) -> AcpParams {
     params.runtime_resolver = Arc::new(move |cwd, stored| {
         let runtime = resolve(cwd.clone(), stored)?;
         register_text_read(&runtime.registry, &cwd);
+        Ok(runtime)
+    });
+    params
+}
+
+/// `params` whose sessions can view images.
+fn viewing_images(mut params: AcpParams) -> AcpParams {
+    let resolve = Arc::clone(&params.runtime_resolver);
+    params.runtime_resolver = Arc::new(move |cwd, stored| {
+        let runtime = resolve(cwd, stored)?;
+        runtime
+            .registry
+            .register_audited(
+                Arc::new(ViewImage),
+                NamedMock::source(),
+                ToolEffect::ReadOnly,
+            )
+            .map_err(|error| error.to_string())?;
         Ok(runtime)
     });
     params
@@ -962,7 +991,7 @@ mod tests {
         SESSION_TITLE, SESSION_UPDATE, Script, SlowStops, StopsReadingAt, delegating, is_response,
         isolated, isolated_with, lease_is_free, methods, option_of_kind, orca_initialize, params,
         parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
-        updates,
+        updates, viewing_images,
     };
     use crate::child_work::{
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
@@ -1062,6 +1091,15 @@ mod tests {
     const CLIENT_PROMPT_ID: &str = "client-prompt-1";
     const STEER_PROMPT_ID: &str = "client-prompt-2";
     const TOOL_ID: &str = "toolu_guarded";
+    const VIEW_IMAGE_ID: &str = "toolu_view_image";
+    const SESSION_IMAGE: &str = "session-image.png";
+    const ONE_PIXEL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x64,
+        0x60, 0xf8, 0x5f, 0x0f, 0x00, 0x02, 0x87, 0x01, 0x80, 0xeb, 0x47, 0xba, 0x92, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
     const TASK_CALL_ID: &str = "toolu_task";
     const RUNNING: &str = "running";
     const IDLE: &str = "idle";
@@ -1221,6 +1259,52 @@ mod tests {
                 "{frames:#?}"
             );
             assert_eq!(frames.last().unwrap()["result"]["stopReason"], END_TURN);
+        });
+    }
+
+    /// One server runs sessions in many directories, so a relative path names
+    /// a file in the session's, never in the directory the server runs in.
+    #[test]
+    fn a_relative_tool_path_resolves_in_the_session_directory() {
+        isolated(|| {
+            let host = Host::start_with(CONNECTION_BUDGET_BYTES, |models| {
+                viewing_images(params(SELECTED_SPEC, models))
+            });
+            let mut client = host.connect();
+            let (cwd, script) = client.project(PROJECT);
+            assert_ne!(env::current_dir().unwrap(), cwd);
+            fs::write(cwd.join(SESSION_IMAGE), ONE_PIXEL_PNG).unwrap();
+            let (sid, _) = client.open(&cwd);
+            script.reply(Reply::ViewImage {
+                id: VIEW_IMAGE_ID,
+                path: SESSION_IMAGE,
+            });
+            script.reply(Reply::Text(REPLY));
+            let id = client.prompt(&sid, PROMPT);
+
+            client.turn(id, ALLOW_ONCE);
+            let result = script
+                .last_sent()
+                .iter()
+                .flat_map(|message| &message.content)
+                .find_map(|block| match block {
+                    ContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        ..
+                    } if tool_use_id == VIEW_IMAGE_ID => Some((content.clone(), *is_error)),
+                    _ => None,
+                })
+                .expect("the model got the image's result");
+            host.shutdown();
+
+            assert!(!result.1, "{}", result.0);
+            assert!(
+                result.0.starts_with(&format!("[image: {SESSION_IMAGE} ")),
+                "{}",
+                result.0
+            );
         });
     }
 

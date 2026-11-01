@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use async_lock::Mutex;
 use caudra_workspace::{WorkspacePath, WorkspaceSession};
@@ -21,7 +22,9 @@ use crate::tools::registry::{
     ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{BoxFuture, DescriptionContext, ToolContext, relative_path, resolve_path};
+use crate::tools::{
+    BoxFuture, DescriptionContext, ToolContext, relative_path, relative_path_in, resolve_path_in,
+};
 use crate::types::ToolOutput;
 
 pub const DESCRIPTION: &str = "View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `file_read` for images.
@@ -65,10 +68,9 @@ impl Tool for ViewImage {
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| ParseError::custom("path is required"))?;
-        let local_path = resolve_path(raw).map_err(ParseError::custom)?;
         Ok(Box::new(ViewImageCall {
             raw_path: raw.to_owned(),
-            local_path,
+            local_path: OnceLock::new(),
             remote: Mutex::new(None),
         }))
     }
@@ -76,19 +78,21 @@ impl Tool for ViewImage {
 
 struct ViewImageCall {
     raw_path: String,
-    local_path: String,
+    /// Resolved against the session's directory once a context names it, so
+    /// the permission scope and the read agree on one file.
+    local_path: OnceLock<String>,
     remote: Mutex<Option<RemoteImageResource>>,
 }
 
 impl ToolInvocation for ViewImageCall {
     fn start_header(&self) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.local_path)))
+        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_path)))
     }
 
     fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
-        Box::pin(std::future::ready(Some(PermissionScopes::single(
-            self.local_path.clone(),
-        ))))
+        Box::pin(std::future::ready(
+            self.local_path.get().cloned().map(PermissionScopes::single),
+        ))
     }
 
     fn preflight<'a>(
@@ -97,6 +101,7 @@ impl ToolInvocation for ViewImageCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             let Some(session) = ctx.workspace_session.as_ref() else {
+                self.local_path(ctx)?;
                 return Ok(None);
             };
             let resource = resolve_remote(session, &remote_path(&self.raw_path)?).await?;
@@ -110,10 +115,14 @@ impl ToolInvocation for ViewImageCall {
         Box::pin(async move {
             let result = match ctx.workspace_session.as_ref() {
                 Some(session) => self.load_remote(session).await,
-                None => {
-                    let path = self.local_path;
-                    smol::unblock(move || load(&path)).await
-                }
+                None => match self.local_path(ctx) {
+                    Ok(path) => {
+                        let path = path.to_owned();
+                        let cwd = ctx.permissions.project_cwd();
+                        smol::unblock(move || load(&path, &cwd)).await
+                    }
+                    Err(error) => Err(error),
+                },
             };
             match result {
                 Ok(output) => ToolExecResult::from(Ok(output)),
@@ -124,6 +133,15 @@ impl ToolInvocation for ViewImageCall {
 }
 
 impl ViewImageCall {
+    fn local_path(&self, ctx: &ToolContext) -> Result<&str, ToolError> {
+        if let Some(path) = self.local_path.get() {
+            return Ok(path);
+        }
+        let path = resolve_path_in(&self.raw_path, &ctx.permissions.project_cwd())
+            .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))?;
+        Ok(self.local_path.get_or_init(|| path))
+    }
+
     async fn load_remote(&self, session: &WorkspaceSession) -> Result<ToolOutput, ToolError> {
         let resource = match self.remote.lock().await.clone() {
             Some(resource) => resource,
@@ -170,10 +188,18 @@ fn remote_path(raw: &str) -> Result<WorkspacePath, ToolError> {
     })
 }
 
-fn load(path: &str) -> Result<ToolOutput, ToolError> {
+/// The caption names the file relative to `cwd`, the session's directory, so
+/// the model can hand it back to a tool that resolves against the same one.
+fn load(path: &str, cwd: &Path) -> Result<ToolOutput, ToolError> {
     let image = prepare(path)?;
     Ok(ToolOutput::Image {
-        text: caption(path, image.bytes, image.width, image.height, &image.note),
+        text: caption(
+            &relative_path_in(path, cwd),
+            image.bytes,
+            image.width,
+            image.height,
+            &image.note,
+        ),
         source: image.source,
     })
 }
@@ -182,18 +208,9 @@ fn load(path: &str) -> Result<ToolOutput, ToolError> {
 /// must stay distinguishable when several images land in one turn.
 fn caption(path: &str, bytes: u64, width: u32, height: u32, note: &str) -> String {
     format!(
-        "[image: {} {} {width}x{height}{note}]",
-        shorten(path),
+        "[image: {path} {} {width}x{height}{note}]",
         format_size(bytes)
     )
-}
-
-fn shorten(path: &str) -> String {
-    if Path::new(path).is_absolute() {
-        relative_path(path)
-    } else {
-        path.to_owned()
-    }
 }
 
 #[cfg(test)]
@@ -211,11 +228,20 @@ mod tests {
         WorkspaceReadService, WorkspaceResource, WorkspaceServices,
     };
 
+    use caudra_config::{Effect, PermissionRule, ToolKey};
+    use serde_json::json;
+    use test_case::test_case;
+
     use super::*;
     use crate::tools::image_bytes::test_support::{png, write};
     use crate::tools::image_bytes::{MAX_EDGE, MAX_INPUT_BYTES};
+    use crate::tools::test_support::stub_ctx_in;
     use caudra_providers::ImageMediaType;
 
+    const SESSION_IMAGE: &str = "session-image.png";
+    const SECRET_IMAGE: &str = "secret/session-image.png";
+    const SECRET_SUBTREE: &str = "secret/**";
+    const PERMISSION_REQUEST: &str = "view-image-request";
     const REMOTE_PATH: &str = "remote-image-local-canary-test.png";
     const RESOURCE_ID: &str = "remote-image-resource";
     const REVISION: &str = "remote-image-revision";
@@ -420,7 +446,7 @@ mod tests {
     fn caption_reports_dimensions_and_media_type_for_a_passthrough_image() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(&dir, "small.png", &png(4, 3));
-        let output = load(&path).unwrap();
+        let output = load(&path, dir.path()).unwrap();
 
         assert!(image_text(&output).contains("4x3"), "{output:?}");
         assert!(!image_text(&output).contains("downscaled"), "{output:?}");
@@ -436,7 +462,7 @@ mod tests {
     fn caption_records_that_an_oversized_image_was_downscaled() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(&dir, "big.png", &png(MAX_EDGE + 400, 10));
-        let text = image_text(&load(&path).unwrap()).to_owned();
+        let text = image_text(&load(&path, dir.path()).unwrap()).to_owned();
 
         assert!(text.contains(&format!("{MAX_EDGE}x")), "{text}");
         assert!(text.contains("downscaled from"), "{text}");
@@ -446,7 +472,80 @@ mod tests {
     fn failures_from_the_shared_pipeline_reach_the_caller() {
         let dir = tempfile::tempdir().unwrap();
         let path = write(&dir, "notes.txt", b"just text");
-        assert!(load(&path).unwrap_err().message.contains("is not an image"));
+        assert!(
+            load(&path, dir.path())
+                .unwrap_err()
+                .message
+                .contains("is not an image")
+        );
+    }
+
+    fn session_call(ctx: &ToolContext, input: &Value) -> Box<dyn ToolInvocation> {
+        let call = ViewImage.parse(input).unwrap();
+        assert!(smol::block_on(call.preflight(ctx)).unwrap().is_none());
+        call
+    }
+
+    #[test]
+    fn a_relative_path_reads_from_the_session_directory() {
+        let session = tempfile::tempdir().unwrap();
+        let ctx = stub_ctx_in(session.path(), Vec::new());
+        let project = ctx.permissions.project_cwd();
+        assert_ne!(Some(&project), std::env::current_dir().ok().as_ref());
+        write(&session, SESSION_IMAGE, &png(4, 3));
+        let call = session_call(&ctx, &json!({ "path": SESSION_IMAGE }));
+
+        let scopes = smol::block_on(call.permission_scopes()).unwrap().scopes;
+        let output = smol::block_on(call.execute(&ctx)).output.unwrap();
+
+        assert_eq!(scopes, [project.join(SESSION_IMAGE).display().to_string()]);
+        assert!(
+            image_text(&output).starts_with(&format!("[image: {SESSION_IMAGE} ")),
+            "{output:?}"
+        );
+    }
+
+    #[test_case(SESSION_IMAGE, false; "outside_the_denied_subtree")]
+    #[test_case(SECRET_IMAGE, true; "inside_the_denied_subtree")]
+    fn a_relative_rule_judges_a_relative_path_under_the_session_directory(
+        path: &str,
+        denied: bool,
+    ) {
+        let session = tempfile::tempdir().unwrap();
+        let ctx = stub_ctx_in(
+            session.path(),
+            vec![PermissionRule {
+                tool: ToolKey::native(crate::tools::VIEW_IMAGE_TOOL_NAME),
+                scope: Some(SECRET_SUBTREE.into()),
+                effect: Effect::Deny,
+            }],
+        );
+        let input = json!({ "path": path });
+        let call = session_call(&ctx, &input);
+        let scopes = smol::block_on(call.permission_scopes()).unwrap();
+
+        let verdict = smol::block_on(ctx.permissions.enforce(
+            &ToolKey::native(crate::tools::VIEW_IMAGE_TOOL_NAME),
+            &scopes,
+            &input,
+            &ctx.event_tx,
+            None,
+            PERMISSION_REQUEST,
+            &ctx.cancel,
+            None,
+        ));
+
+        match verdict {
+            Ok(()) => assert!(!denied),
+            Err(error) => {
+                assert!(denied, "{error}");
+                let judged = ctx.permissions.project_cwd().join(path);
+                assert!(
+                    error.to_string().contains(&judged.display().to_string()),
+                    "{error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -465,7 +564,7 @@ mod tests {
         let (session, service) = remote_session(remote, ReadFault::None);
         let call = ViewImageCall {
             raw_path: REMOTE_PATH.to_owned(),
-            local_path: REMOTE_PATH.to_owned(),
+            local_path: OnceLock::new(),
             remote: Mutex::new(None),
         };
 

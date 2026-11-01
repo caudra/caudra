@@ -718,6 +718,12 @@ pub fn resolve_path(path: &str) -> Result<String, String> {
     }
 }
 
+/// [`resolve_path`] against `cwd`, the session's directory, which one process
+/// serving sessions in many directories cannot take from its own.
+pub fn resolve_path_in(path: &str, cwd: &Path) -> Result<String, String> {
+    Ok(cwd.join(expand_tilde(path)?).to_string_lossy().into_owned())
+}
+
 pub fn resolve_search_path(path: Option<&str>) -> Result<String, String> {
     match path {
         Some(p) => resolve_path(p),
@@ -731,8 +737,18 @@ static CWD: LazyLock<Option<PathBuf>> = LazyLock::new(|| env::current_dir().ok()
 static HOME: LazyLock<Option<PathBuf>> = LazyLock::new(caudra_storage::paths::home);
 
 pub(crate) fn relative_path(path: &str) -> String {
+    relative_to(path, CWD.as_deref())
+}
+
+/// [`relative_path`] against `cwd`, the session's directory, for a path the
+/// model reads and may hand back to a tool.
+pub(crate) fn relative_path_in(path: &str, cwd: &Path) -> String {
+    relative_to(path, Some(cwd))
+}
+
+fn relative_to(path: &str, cwd: Option<&Path>) -> String {
     let p = Path::new(path);
-    if let Some(cwd) = CWD.as_deref()
+    if let Some(cwd) = cwd
         && let Ok(rel) = p.strip_prefix(cwd)
     {
         return format_rel("", ".", rel);
@@ -1151,6 +1167,26 @@ pub mod test_support {
         );
         ctx.tool_use_id = None;
         ctx
+    }
+
+    /// A context whose session runs in `cwd` under the configured `rules`,
+    /// wherever the test process runs.
+    #[cfg(test)]
+    pub(crate) fn stub_ctx_in(
+        cwd: &Path,
+        rules: Vec<caudra_config::PermissionRule>,
+    ) -> ToolContext {
+        stub_ctx_with_permissions(
+            &AgentMode::Build,
+            Arc::new(PermissionManager::new_nonpersistent(
+                caudra_config::PermissionsConfig {
+                    rules,
+                    ..Default::default()
+                },
+                cwd.to_path_buf(),
+                Arc::default(),
+            )),
+        )
     }
 
     /// A context with a user to ask: its permission prompts go out on `event_tx`, for a test to
