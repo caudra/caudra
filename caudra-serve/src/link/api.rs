@@ -21,7 +21,7 @@ use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-use url::Url;
+use url::{Url, form_urlencoded};
 
 use super::{LinkHub, NodeKind};
 use crate::Peer;
@@ -55,7 +55,7 @@ pub(crate) struct NodeInvitation {
 }
 
 /// A node, as `GET /api/nodes` lists it.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct NodeView {
     pub id: String,
     pub label: String,
@@ -73,7 +73,7 @@ pub(crate) struct NodeView {
 }
 
 /// One process of a node with a link open.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct InstanceView {
     pub instance: String,
     pub process_kind: ProcessKind,
@@ -81,7 +81,7 @@ pub(crate) struct InstanceView {
     pub linked_at: u64,
 }
 
-#[derive(Default, Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct SessionCounts {
     pub total: usize,
     /// Held by a process whose link ended.
@@ -89,7 +89,7 @@ pub(crate) struct SessionCounts {
 }
 
 /// The node's own policy, as it last told the hub.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PolicyView {
     pub revision: u64,
     pub paused: bool,
@@ -155,6 +155,12 @@ async fn invite(State(state): State<Arc<AppState>>) -> Response {
             (StatusCode::INTERNAL_SERVER_ERROR, NO_INVITATION).into_response()
         }
     }
+}
+
+/// The route of node `id`, which no character of `id` can leave.
+pub(crate) fn node_path(id: &str) -> String {
+    let encoded: String = form_urlencoded::byte_serialize(id.as_bytes()).collect();
+    format!("{NODES_PATH}/{encoded}")
 }
 
 fn dial_url(address: SocketAddr) -> Option<Url> {

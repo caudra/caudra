@@ -13,6 +13,7 @@ mod api;
     )
 )]
 mod channels;
+mod command;
 mod linked;
 mod registry;
 #[cfg(test)]
@@ -39,7 +40,7 @@ use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use jiff::Timestamp;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -49,8 +50,14 @@ use crate::auth::Auth;
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::{Node, NodeLookup};
 use crate::status::{HeldBy, SessionStatus};
+pub(crate) use api::{
+    INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
+};
 use api::{InstanceView, PolicyView, SessionCounts};
-pub(crate) use api::{LINK_PATH, NodeInvitation, NodeView, routes, upgrade};
+pub use command::{
+    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
+    revoke_node,
+};
 pub(crate) use linked::HUB_HEADER_PREFIX;
 use linked::{HubLink, LinkedNode};
 use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
@@ -69,7 +76,7 @@ const LOCAL_LABEL: &str = "This machine";
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum NodeKind {
     Remote,

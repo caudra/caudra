@@ -994,10 +994,22 @@ mod over_the_socket {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
-    use super::{HEAD_END, KIND_FIELD, LINK_PATH, LOCAL_KIND, Rig, SWITCHED, TestNode, now_ms};
-    use crate::ServeRecord;
+    use super::{
+        HEAD_END, KIND_FIELD, LINK_PATH, LOCAL_KIND, Rig, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
+        now_ms,
+    };
     use crate::link::api::LINK_PROTOCOL;
+    use crate::link::{NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE};
     use crate::test_server::TestServer;
+    use crate::{
+        Claim, Instance, Running, ServeError, ServeRecord, invite_node, node_lines, revoke_node,
+    };
+
+    const LINK_COMMAND_PREFIX: &str = "caudra link '";
+    const QUOTE: char = '\'';
+    const LISTED_LINKED: &str = "linked, 0 sessions";
+    const LISTED_REVOKED: &str = "  revoked ";
+    const NOT_RUNNING: &str = "the hub did not answer as running";
 
     /// The server's socket, switched to link records as a process of this
     /// machine asks.
@@ -1024,6 +1036,13 @@ mod over_the_socket {
             Ok(())
         } else {
             Err(LinkError::Authentication)
+        }
+    }
+
+    fn running(hub: &TestServer) -> Running {
+        match Instance::claim(&hub.state_dir, WAIT).unwrap() {
+            Claim::Running(running) => running,
+            Claim::Won(_) => panic!("{NOT_RUNNING}"),
         }
     }
 
@@ -1093,5 +1112,37 @@ mod over_the_socket {
         rig.until_online(&process.id(), true);
         let listed = rig.node(&process.id()).unwrap();
         assert_eq!(listed[KIND_FIELD], Value::from(LOCAL_KIND));
+    }
+
+    #[test]
+    fn command_line_pairs_lists_and_revokes_a_node() {
+        let rig = Rig::around(TestServer::start_claimed());
+        let running = running(&rig.hub);
+        let node = TestNode::local(Arc::default());
+        let unpaired = node_lines(&running).unwrap();
+
+        let printed = invite_node(&running).unwrap();
+        let lines: Vec<&str> = printed.lines().collect();
+        let url = lines[1]
+            .strip_prefix(LINK_COMMAND_PREFIX)
+            .and_then(|quoted| quoted.strip_suffix(QUOTE))
+            .unwrap();
+        let _open = node.pair(url).unwrap();
+        rig.until_online(&node.id(), true);
+        let linked = node_lines(&running).unwrap();
+        revoke_node(&running, &node.id()).unwrap();
+        let unknown = revoke_node(&running, UNPAIRED_NODE);
+
+        assert_eq!(unpaired, NO_NODES_LINE);
+        assert_eq!(lines.first(), Some(&NODE_PAIR_LINE));
+        assert_eq!(lines.last(), Some(&SHELL_HISTORY_LINE));
+        assert!(linked.starts_with(&node.id()), "{linked}");
+        assert!(linked.ends_with(LISTED_LINKED), "{linked}");
+        let revoked = node_lines(&running).unwrap();
+        assert!(revoked.contains(LISTED_REVOKED), "{revoked}");
+        assert!(
+            matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
+            "{unknown:?}"
+        );
     }
 }

@@ -25,11 +25,15 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::time;
 
 use crate::auth::LOCALHOST;
+use crate::link::{INVITATIONS_PATH, NODES_PATH, NodeInvitation, NodeView, node_path};
 use crate::node::SELF_PREFIX;
 use crate::routes::{LOGIN_CODE_PATH, LoginCodeReply, SHUTDOWN_PATH};
 use crate::{ServeError, ServeRecord};
 
 const MAX_REPLY_BYTES: usize = 4096;
+/// A list of nodes, within the registry's own limit and what each node's
+/// processes add to it.
+const MAX_NODES_REPLY_BYTES: usize = 4 * 1024 * 1024;
 /// A screenshot comes back whole, in base64.
 const MAX_AGENT_REPLY_BYTES: usize = 64 * 1024 * 1024;
 const APPLICATION_JSON: &str = "application/json";
@@ -58,6 +62,55 @@ impl Client {
             timeout,
         )?;
         parse(record, &reply)
+    }
+
+    /// A fresh invitation that pairs one node with the server.
+    pub(crate) fn invite_node(
+        &self,
+        record: &ServeRecord,
+        timeout: Duration,
+    ) -> Result<NodeInvitation, ServeError> {
+        let reply = self.post(
+            record,
+            INVITATIONS_PATH,
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub(crate) fn nodes(
+        &self,
+        record: &ServeRecord,
+        timeout: Duration,
+    ) -> Result<Vec<NodeView>, ServeError> {
+        let reply = self.send(
+            record,
+            Method::GET,
+            NODES_PATH,
+            Body::empty(),
+            MAX_NODES_REPLY_BYTES,
+            timeout,
+        )?;
+        parse(record, &reply)
+    }
+
+    pub(crate) fn revoke_node(
+        &self,
+        record: &ServeRecord,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<(), ServeError> {
+        self.send(
+            record,
+            Method::DELETE,
+            &node_path(id),
+            Body::empty(),
+            MAX_REPLY_BYTES,
+            timeout,
+        )
+        .map(drop)
     }
 
     /// Asks the server to stop. It answers before it winds down, so wait for
@@ -103,8 +156,20 @@ impl Client {
         max_reply: usize,
         timeout: Duration,
     ) -> Result<Bytes, ServeError> {
+        self.send(record, Method::POST, path, body, max_reply, timeout)
+    }
+
+    fn send(
+        &self,
+        record: &ServeRecord,
+        method: Method,
+        path: &str,
+        body: Body,
+        max_reply: usize,
+        timeout: Duration,
+    ) -> Result<Bytes, ServeError> {
         self.runtime.block_on(async {
-            time::timeout(timeout, exchange(record, path, body, max_reply))
+            time::timeout(timeout, exchange(record, method, path, body, max_reply))
                 .await
                 .unwrap_or_else(|elapsed| Err(unreachable(record, elapsed.into())))
         })
@@ -120,12 +185,13 @@ fn parse<T: DeserializeOwned>(record: &ServeRecord, reply: &[u8]) -> Result<T, S
 
 async fn exchange(
     record: &ServeRecord,
+    method: Method,
     path: &str,
     body: Body,
     max_reply: usize,
 ) -> Result<Bytes, ServeError> {
     let request = Request::builder()
-        .method(Method::POST)
+        .method(method)
         .uri(path)
         .header(HOST, LOCALHOST)
         .header(AUTHORIZATION, record.secret.bearer())

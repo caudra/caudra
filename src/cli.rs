@@ -1020,7 +1020,28 @@ pub struct MessageArgs {
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum ServeAction {
     /// Print a one-time link that signs another device in to the running server
-    Pair,
+    Pair {
+        /// Print a one-time `caudra link` command that pairs another Caudra
+        /// process with the running server instead
+        #[arg(long)]
+        node: bool,
+    },
+    /// List or revoke the Caudra processes paired with the running server
+    Nodes {
+        #[command(subcommand)]
+        action: NodesAction,
+    },
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub enum NodesAction {
+    /// List every paired node and each process of this machine linked now
+    List,
+    /// Close every link of a node and refuse it from then on
+    Revoke {
+        /// The node's id, as caudra serve nodes list prints it
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1730,6 +1751,7 @@ mod tests {
     const TRIM_NOT_PARSED: &str = "expected the storage trim subcommand";
     const SNAPSHOTS_NOT_PARSED: &str = "expected the storage snapshots subcommand";
     const MODEL_SPEC: &str = "openai/gpt-5";
+    const NODE_ID: &str = "2jmj7l5rSw0yVb_vlWAYkK_YBwk";
     const PERMISSIONS_NOT_PARSED: &str = "expected permission rebind subcommand";
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
     const MESSAGE_NOT_PARSED: &str = "expected a message subcommand";
@@ -1793,15 +1815,22 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn serve_pair_asks_the_running_server() {
-        let cli = Cli::try_parse_from(["caudra", "serve", "pair"]).unwrap();
+    #[test_case(&["caudra", "serve", "pair"], ServeAction::Pair { node: false } ; "pair_device")]
+    #[test_case(&["caudra", "serve", "pair", "--node"], ServeAction::Pair { node: true } ; "pair_node")]
+    #[test_case(&["caudra", "serve", "nodes", "list"], ServeAction::Nodes { action: NodesAction::List } ; "list_nodes")]
+    #[test_case(
+        &["caudra", "serve", "nodes", "revoke", NODE_ID],
+        ServeAction::Nodes { action: NodesAction::Revoke { id: NODE_ID.to_owned() } } ;
+        "revoke_node"
+    )]
+    fn serve_actions_ask_the_running_server(args: &[&str], expected: ServeAction) {
+        let cli = Cli::try_parse_from(args).unwrap();
         assert!(matches!(
             cli.command,
             Some(Command::Serve {
-                action: Some(ServeAction::Pair),
+                action: Some(action),
                 ..
-            })
+            }) if action == expected
         ));
     }
 

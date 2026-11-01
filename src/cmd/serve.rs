@@ -13,8 +13,9 @@ use caudra_agent::worktree::Backend;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
     CLOSING_WITHIN, Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession,
-    NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server, StatusFeed,
-    TerminalSessions, VERSION, no_pair_line, pair_lines, pid_line, print_line, sessions_may_run,
+    NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server,
+    StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line, node_lines, pair_lines,
+    pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -25,7 +26,7 @@ use smol::{Timer, future};
 
 use super::HeldToExit;
 use super::acp::{self, Served, ServedGuards};
-use crate::cli::Cli;
+use crate::cli::{Cli, NodesAction};
 use crate::setup;
 
 /// Long enough for a server that is still starting to publish its address,
@@ -381,6 +382,40 @@ pub fn pair() -> Result<ExitCode> {
     }
     println!("{}", pair_lines(&running.pair_urls));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prints a `caudra link` command for each address the running server is
+/// reachable at, all for one fresh invitation that pairs one node.
+pub fn pair_node() -> Result<ExitCode> {
+    let Some(running) = running_hub()? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    println!("{}", invite_node(&running)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn nodes(action: NodesAction) -> Result<ExitCode> {
+    let Some(running) = running_hub()? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let printed = match action {
+        NodesAction::List => node_lines(&running)?,
+        NodesAction::Revoke { id } => revoke_node(&running, &id)?,
+    };
+    println!("{printed}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The server running for this state, or `None` once it said none runs.
+fn running_hub() -> Result<Option<Running>> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    match Instance::claim(&storage, CLAIM_BUDGET)? {
+        Claim::Won(_) => {
+            eprintln!("{NO_HUB_LINE}");
+            Ok(None)
+        }
+        Claim::Running(running) => Ok(Some(running)),
+    }
 }
 
 fn report_running(running: &Running) -> ExitCode {

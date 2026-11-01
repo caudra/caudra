@@ -694,9 +694,17 @@ pub fn dispatch(
             acp::run(model.as_deref(), &cli)?;
         }
         Some(Command::Serve {
-            action: Some(ServeAction::Pair),
+            action: Some(ServeAction::Pair { node: false }),
             ..
         }) => return serve::pair().map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Pair { node: true }),
+            ..
+        }) => return serve::pair_node().map(Finish::Exit),
+        Some(Command::Serve {
+            action: Some(ServeAction::Nodes { action }),
+            ..
+        }) => return serve::nodes(action).map(Finish::Exit),
         Some(Command::Serve {
             action: None,
             port,

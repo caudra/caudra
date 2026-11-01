@@ -96,6 +96,10 @@ pub use browser::over_socket_reach;
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
+pub use link::{
+    NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
+    revoke_node,
+};
 pub use projects::{CLOSING_WITHIN, Projects};
 pub use removals::{Holders, HostClaim, IdleClose};
 pub use routes::{LOGIN_CODE_FIELD, LOGIN_PATH};
@@ -295,6 +299,10 @@ pub enum ServeError {
     WorkStillRunning { budget: Duration },
     #[error("a worktree change, or the git it ran, was still running when the server stopped")]
     ChangesUnfinished,
+    #[error(
+        "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
+    )]
+    NoSuchNode { id: String },
     #[error("could not open the server's link key or its list of paired nodes: {0}")]
     Links(#[from] LinkError),
     #[error(transparent)]

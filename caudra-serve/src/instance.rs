@@ -66,7 +66,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// deadline never cuts short a request that a live server would answer and
 /// turns its answer into a timeout.
 const LEAST_ATTEMPT: Duration = Duration::from_millis(50);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const HTTP_SCHEME: &str = "http://";
 const NOT_SERVER_URL: &str = "is not an http:// URL of an IP address and port";
 
