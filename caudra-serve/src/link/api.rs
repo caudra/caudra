@@ -269,7 +269,7 @@ fn switching(protocol: &'static str, accept: Option<HeaderValue>) -> Response {
 /// either the state's own key, for a process sharing the server's state, or
 /// a paired node's.
 #[cfg(unix)]
-mod local {
+pub(crate) mod local {
     use std::io;
     use std::os::unix::net::UnixStream as StdUnixStream;
     use std::sync::Arc;
@@ -322,18 +322,21 @@ mod local {
         }
         let (stream, local) = peek_mode(parts.io.into_inner()).await?;
         let transport = UnixTransport {
-            verify_uid: |uid| {
-                if uid == getuid().as_raw() {
-                    Ok(())
-                } else {
-                    Err(LinkError::Authentication)
-                }
-            },
+            verify_uid: own_uid,
         };
         if local {
             links.accept_local(transport.local(stream).await?).await
         } else {
             links.accept(transport.accept(stream).await?).await
+        }
+    }
+
+    /// Admits only a peer that runs as this user.
+    pub(crate) fn own_uid(uid: u32) -> Result<(), LinkError> {
+        if uid == getuid().as_raw() {
+            Ok(())
+        } else {
+            Err(LinkError::Authentication)
         }
     }
 

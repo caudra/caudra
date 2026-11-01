@@ -1465,6 +1465,7 @@ dependencies = [
  "base64 0.23.1",
  "caudra-agent",
  "caudra-browser",
+ "caudra-config",
  "caudra-diff",
  "caudra-files",
  "caudra-link",

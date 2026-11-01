@@ -106,7 +106,7 @@ fn sessions(counts: &SessionCounts) -> String {
 }
 
 /// `milliseconds` since the epoch, to the second.
-fn timestamp(milliseconds: u64) -> String {
+pub(super) fn timestamp(milliseconds: u64) -> String {
     i64::try_from(milliseconds / MILLISECONDS_PER_SECOND)
         .ok()
         .and_then(|seconds| Timestamp::from_second(seconds).ok())

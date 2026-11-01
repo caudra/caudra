@@ -28,6 +28,7 @@ use crate::acp_socket::{
     CONNECTION_UPGRADE, Handshake, TOO_MANY_SOCKETS, WEBSOCKET, accept, handshake_key, send,
 };
 use crate::node::NodeState;
+use crate::roots::Roots;
 
 pub(crate) const VIEWER_PROTOCOL: &str = "caudra.browser";
 const HANDSHAKE: Handshake = Handshake {
@@ -43,6 +44,8 @@ const MAX_INPUT_BYTES: usize = 48 * 1024 * 1024;
 const MAX_DEVTOOLS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const INPUT_QUEUE: usize = 64;
+pub(crate) const OUTSIDE_ROOTS: &str =
+    "is outside the directories this machine lets a hub reach, so the browser does not open it";
 
 type Socket = WebSocketStream<TokioIo<Upgraded>>;
 
@@ -85,7 +88,7 @@ pub(super) async fn viewer(
             tokio::select! {
                 _ = closed.cancelled() => (),
                 _ = state.stop.cancelled() => (),
-                _ = watch(socket, supervisor, kind, resources(&state.prefix, &project)) => (),
+                _ = watch(socket, supervisor, kind, resources(&state.prefix, &project), state.projects.roots().cloned()) => (),
             }
         }
         drop(slot);
@@ -95,8 +98,15 @@ pub(super) async fn viewer(
 
 /// Serves one viewer of `kind` until either side ends. A new kind is one more arm here and a
 /// module beside `caudra_browser::viewer` that takes the same channels. A DOM viewer's copy loads
-/// its resources under `resources`.
-async fn watch(socket: Socket, supervisor: Arc<Supervisor>, kind: ViewerKind, resources: String) {
+/// its resources under `resources`. Under `roots`, a page the viewer asks for that they do not
+/// hold is refused.
+async fn watch(
+    socket: Socket,
+    supervisor: Arc<Supervisor>,
+    kind: ViewerKind,
+    resources: String,
+    roots: Option<Arc<Roots>>,
+) {
     let (input, incoming) = mpsc::channel(INPUT_QUEUE);
     let (output, mut outgoing) = mpsc::unbounded_channel();
     let viewing = match kind {
@@ -107,10 +117,10 @@ async fn watch(socket: Socket, supervisor: Arc<Supervisor>, kind: ViewerKind, re
     loop {
         tokio::select! {
             message = stream.next() => match message {
-                Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMessage>(&text) {
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<ClientMessage>(&text).map_err(|error| error.to_string()).and_then(|message| admitted(roots.as_deref(), message)) {
                     Ok(message) => if input.send(message).await.is_err() { break },
-                    Err(error) => {
-                        let refusal = ServerMessage::Error { message: error.to_string() };
+                    Err(message) => {
+                        let refusal = ServerMessage::Error { message };
                         let Ok(text) = serde_json::to_string(&refusal) else { break };
                         if !send(&mut sink, Message::Text(text.into()), SEND_TIMEOUT).await { break }
                     }
@@ -130,6 +140,18 @@ async fn watch(socket: Socket, supervisor: Arc<Supervisor>, kind: ViewerKind, re
     }
     drop(input);
     let _ = viewing.await;
+}
+
+/// `message`, unless it opens a page `roots` do not hold.
+fn admitted(roots: Option<&Roots>, message: ClientMessage) -> Result<ClientMessage, String> {
+    let url = match &message {
+        ClientMessage::Navigate { url } | ClientMessage::NewTab { url: Some(url) } => url,
+        _ => return Ok(message),
+    };
+    match roots {
+        Some(roots) if !roots.opens(url) => Err(format!("{url} {OUTSIDE_ROOTS}")),
+        _ => Ok(message),
+    }
 }
 
 /// The frontend's socket. Its frame has an opaque origin, so no Origin check applies: the

@@ -62,6 +62,7 @@ use crate::acp_socket::{
 use crate::auth::Principal;
 use crate::node::NodeState;
 use crate::removals::{Working, judged};
+use crate::roots::Roots;
 
 pub(crate) const TERMINALS_PATH: &str = "/terminals";
 pub(crate) const TERMINAL_PATH: &str = "/terminals/{id}";
@@ -193,6 +194,8 @@ pub(crate) enum TerminalRefusal {
     RelativeCwd(PathBuf),
     #[error("cwd {} is not a directory on this machine", .0.display())]
     NoDirectory(PathBuf),
+    #[error("cwd {} is outside the directories this machine lets a hub reach", .0.display())]
+    OutsideRoots(PathBuf),
     #[error(
         "{MAX_TERMINALS} terminals are open, the most one server runs; close one and try again"
     )]
@@ -253,6 +256,7 @@ impl IntoResponse for TerminalRefusal {
             | Self::BadCursor
             | Self::BadSession(_)
             | Self::CommandAndResume => StatusCode::BAD_REQUEST,
+            Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
             Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
             Self::Unknown(_) => StatusCode::NOT_FOUND,
             Self::Starting(_) | Self::BeingRemoved(_) => StatusCode::CONFLICT,
@@ -1717,6 +1721,8 @@ pub(crate) struct Terminals {
     /// The executable that runs this server, as it started, which a
     /// terminal that resumes a session runs.
     caudra: Option<PathBuf>,
+    /// Where a terminal may start, when a hub's are all it serves.
+    roots: Option<Arc<Roots>>,
     #[cfg(unix)]
     reaper: Reaper,
     #[cfg(unix)]
@@ -1735,6 +1741,7 @@ impl Default for Terminals {
             open: Mutex::default(),
             last_id: AtomicU64::default(),
             caudra: own_executable(),
+            roots: None,
             #[cfg(unix)]
             reaper: Reaper::default(),
             #[cfg(unix)]
@@ -1796,6 +1803,15 @@ pub(crate) enum Unclaimed {
 }
 
 impl Terminals {
+    /// Terminals that start only under `roots`, each in its directory as
+    /// that resolved.
+    pub(crate) fn within(roots: Arc<Roots>) -> Self {
+        Self {
+            roots: Some(roots),
+            ..Self::default()
+        }
+    }
+
     fn open(&self) -> MutexGuard<'_, Open> {
         lock(&self.open)
     }
@@ -1843,6 +1859,12 @@ impl Terminals {
         if !cwd.is_absolute() {
             return Err(TerminalRefusal::RelativeCwd(cwd));
         }
+        let cwd = match &self.roots {
+            Some(roots) => roots
+                .resolve(&cwd)
+                .ok_or(TerminalRefusal::OutsideRoots(cwd))?,
+            None => cwd,
+        };
         let (program, command) = self.launch(command, resume)?;
         let working = Working::new(&cwd);
         #[cfg(unix)]

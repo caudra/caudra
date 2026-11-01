@@ -293,6 +293,7 @@ impl TestNode {
                 projects,
                 take_overs: TakeOvers::new(feed.terminals()),
                 prefix,
+                services: None,
             });
             let sessions = HostedSessions { host: agent, feed };
             (Arc::new(node) as Arc<dyn Node>, Arc::new(sessions) as _)
@@ -980,6 +981,8 @@ fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
     assert_eq!(told["held_by"][KIND_FIELD], HEADLESS_KIND);
     assert_eq!(offline["node"], Value::from(linked.id.as_str()));
 }
+
+mod headless;
 
 #[cfg(unix)]
 mod over_the_socket {

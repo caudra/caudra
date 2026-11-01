@@ -46,6 +46,7 @@ use crate::removals::Wait;
 use crate::removals::{
     Holders, HostClaim, IdleClose, Removals, Unsettled, Working, inside, judged,
 };
+use crate::roots::Roots;
 use crate::sessions::HostSessions;
 use crate::terminal::{Terminals, Unclaimed};
 
@@ -108,6 +109,8 @@ pub(crate) enum ProjectError {
         #[source]
         source: io::Error,
     },
+    #[error("{} is outside the directories this machine lets a hub reach", .0.display())]
+    OutsideRoots(PathBuf),
     #[error("there is no project {0}")]
     UnknownProject(String),
     #[error("there is no worktree {0}")]
@@ -179,6 +182,7 @@ impl ProjectError {
             | Self::NotADirectory { .. }
             | Self::BadCursor(_)
             | Self::BadArchived(_) => StatusCode::BAD_REQUEST,
+            Self::OutsideRoots(_) => StatusCode::FORBIDDEN,
             Self::UnknownProject(_) | Self::UnknownWorktree(_) | Self::UnknownSession(_) => {
                 StatusCode::NOT_FOUND
             }
@@ -558,6 +562,8 @@ pub struct Projects {
     /// The server's terminals, each holding the worktree it started in.
     terminals: Arc<Terminals>,
     browsers: Arc<Browsers>,
+    /// What a hub across a link may reach, when a hub's are all it serves.
+    roots: Option<Arc<Roots>>,
     /// Runs while a worktree changes, at its step.
     #[cfg(test)]
     pause: Option<(Step, Pause)>,
@@ -642,6 +648,7 @@ impl Projects {
             host,
             changing,
             terminals: Arc::default(),
+            roots: None,
             #[cfg(test)]
             pause: None,
             #[cfg(test)]
@@ -682,6 +689,18 @@ impl Projects {
 
     pub(crate) fn browsers(&self) -> Arc<Browsers> {
         Arc::clone(&self.browsers)
+    }
+
+    /// Lists, adds and opens terminals in only what lies under `roots`, as
+    /// a node that serves its hubs does.
+    pub(crate) fn within(mut self, roots: Arc<Roots>) -> Self {
+        self.terminals = Arc::new(Terminals::within(Arc::clone(&roots)));
+        self.roots = Some(roots);
+        self
+    }
+
+    pub(crate) fn roots(&self) -> Option<&Arc<Roots>> {
+        self.roots.as_ref()
     }
 
     #[cfg(test)]
@@ -800,10 +819,13 @@ impl Projects {
                 project.sessions.push((session, working));
             }
         }
-        Ok(found
-            .into_iter()
-            .map(|(root, found)| project(root, found))
-            .collect())
+        let listed = found.into_iter().map(|(root, found)| project(root, found));
+        Ok(match &self.roots {
+            Some(roots) => listed
+                .filter_map(|listed| reachable(roots, listed))
+                .collect(),
+            None => listed.collect(),
+        })
     }
 
     /// Adds the project `path` is in, its main checkout when it is a
@@ -826,6 +848,9 @@ impl Projects {
                 source,
             })?;
         let root = locate(&directory).map_or(directory, |(root, _)| root);
+        if self.roots.as_ref().is_some_and(|roots| !roots.holds(&root)) {
+            return Err(ProjectError::OutsideRoots(root));
+        }
         state::update(
             &self.storage,
             SCOPE_GLOBAL,
@@ -1189,6 +1214,18 @@ impl Projects {
             })
         }
     }
+}
+
+/// `project` with only its worktrees under `roots`, or `None` when its own
+/// root is not.
+fn reachable(roots: &Roots, mut project: Project) -> Option<Project> {
+    if !roots.holds(&project.root) {
+        return None;
+    }
+    if let Some(worktrees) = &mut project.worktrees {
+        worktrees.retain(|worktree| roots.holds(&worktree.root));
+    }
+    Some(project)
 }
 
 /// The id of the project `path` belongs to, `None` when it is gone.

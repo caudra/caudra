@@ -177,10 +177,6 @@ impl StatusFeed {
     }
 
     /// What `session`, which the server hosts, last told it does.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "a node tells its hub what each session does")
-    )]
     pub(crate) fn activity(&self, session: CaudraId) -> Option<Activity> {
         self.hosted_sessions()
             .get(&session)

@@ -4,21 +4,25 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::Request;
-use axum::middleware;
-use axum::response::Response;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
+use axum::{Json, Router};
+use caudra_config::LinkService;
 use caudra_link::CloseCode;
 #[cfg(test)]
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
+use http::StatusCode;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
+use serde_json::json;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +44,9 @@ pub(crate) const SELF_NODE: &str = "self";
 pub(crate) const NODES_PREFIX: &str = "/api/n/";
 /// Where the hub serves the node services of [`SELF_NODE`].
 pub(crate) const SELF_PREFIX: &str = "/api/n/self";
+pub(crate) const NOT_SERVED: &str =
+    "This machine does not serve it to hubs: [link] services leaves out";
+const ERROR_FIELD: &str = "error";
 
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
@@ -128,6 +135,8 @@ pub(crate) struct NodeState {
     pub projects: Projects,
     pub take_overs: TakeOvers,
     pub prefix: String,
+    /// What a hub across a link may use besides sessions, `None` for all.
+    pub services: Option<BTreeSet<LinkService>>,
 }
 
 /// A node in the hub's process: its ACP host and the services over it.
@@ -165,12 +174,26 @@ impl Node for LocalNode {
 
 /// Every node route. Most need a [`Principal`] and a request from a page the
 /// hub served; the ticketed ones need only the latter, and the ones that
-/// sandboxed frames reach need neither.
+/// sandboxed frames reach need neither. A service the node does not serve
+/// refuses each of its routes.
 fn services(state: Arc<NodeState>) -> Router {
+    let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
+        let served = state
+            .services
+            .as_ref()
+            .is_none_or(|services| services.contains(&service));
+        routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
+            served_only(served, service, request, next)
+        }))
+    };
     let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
+    let terminals = Router::new()
+        .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
+        .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
+        .route(TERMINAL_TICKET_PATH, post(terminal::ticket));
     let credentialed = Router::new()
-        .merge(workbench::routes())
-        .merge(browser::routes())
+        .merge(serving(LinkService::Workbench, workbench::routes()))
+        .merge(serving(LinkService::Browser, browser::routes()))
         .route(SEARCH_PATH, get(sessions::search))
         .route(HELD_PATH, get(sessions::held))
         .route(PROJECTS_PATH, get(sessions::projects))
@@ -190,20 +213,37 @@ fn services(state: Arc<NodeState>) -> Router {
             get(projects::session_directory).patch(sessions::arrange),
         )
         .route(TAKE_OVER_PATH, post(take_over::take_over))
-        .route(TERMINALS_PATH, get(terminal::list).post(terminal::open))
-        .route(TERMINAL_PATH, put(terminal::resize).delete(terminal::close))
-        .route(TERMINAL_TICKET_PATH, post(terminal::ticket))
+        .merge(serving(LinkService::Terminal, terminals))
         .merge(command_line)
         .route_layer(middleware::from_fn(require_principal));
     let same_origin = Router::new()
-        .merge(workbench::ticketed_routes())
-        .merge(browser::socket_routes())
-        .route(TERMINAL_CONNECT_PATH, get(terminal::connect))
+        .merge(serving(
+            LinkService::Workbench,
+            workbench::ticketed_routes(),
+        ))
+        .merge(serving(LinkService::Browser, browser::socket_routes()))
+        .merge(serving(
+            LinkService::Terminal,
+            Router::new().route(TERMINAL_CONNECT_PATH, get(terminal::connect)),
+        ))
         .merge(credentialed)
         .route_layer(middleware::from_fn(require_admitted_origin));
     Router::new()
-        .merge(browser::frame_routes())
+        .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(media::routes())
         .merge(same_origin)
         .with_state(state)
+}
+
+/// Runs `request` when the node serves `service`, else refuses it, naming
+/// the service and the setting that leaves it out.
+async fn served_only(served: bool, service: LinkService, request: Request, next: Next) -> Response {
+    if served {
+        return next.run(request).await;
+    }
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ ERROR_FIELD: format!("{NOT_SERVED} {}", service.name()) })),
+    )
+        .into_response()
 }

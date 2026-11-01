@@ -5,15 +5,10 @@
 //! server's own node. `channels::serve_link` is the node's side of a link.
 
 mod api;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the headless node and the TUI serve their hub with it"
-    )
-)]
 mod channels;
 mod command;
+mod dial;
+mod headless;
 mod linked;
 mod registry;
 #[cfg(test)]
@@ -57,6 +52,11 @@ use api::{InstanceView, PolicyView, SessionCounts};
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
     revoke_node,
+};
+pub use dial::LinkStore;
+pub use headless::{
+    HeadlessNode, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts, NodePolicy, hub_lines,
+    hub_status, pair_hub, remove_hub,
 };
 pub(crate) use linked::HUB_HEADER_PREFIX;
 use linked::{HubLink, LinkedNode};

@@ -246,10 +246,6 @@ pub(crate) enum Principal {
     /// The process at the other end of an authenticated link, by its key's
     /// fingerprint. No bearer token names one, so it reaches only what
     /// comes over its link, never `/api`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only a node's side of a link names one")
-    )]
     Node(String),
 }
 
