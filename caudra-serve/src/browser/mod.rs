@@ -14,11 +14,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::tools::native::browser;
+use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
 use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
 use caudra_browser::ports::{self, ListeningPort};
@@ -72,6 +73,10 @@ const NOT_RUNNING: &str = "This project's browser is not running";
 const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
 const NOT_A_PROJECT: &str = "the session's directory is in no project";
+/// The largest agent call is `render.screenshot` of a page at the `render.html` limit. JSON
+/// escapes a control character to six bytes; the rest of the call fits in the headroom.
+const AGENT_BODY_LIMIT: usize = 6 * MAX_HTML_BYTES + AGENT_CALL_HEADROOM;
+const AGENT_CALL_HEADROOM: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct ApiError {
@@ -119,7 +124,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 
 /// The routes only the command line's secret opens.
 pub(crate) fn command_line_routes() -> Router<Arc<AppState>> {
-    Router::new().route(AGENT_PATH, post(agent))
+    Router::new().route(
+        AGENT_PATH,
+        post(agent).layer(DefaultBodyLimit::max(AGENT_BODY_LIMIT)),
+    )
 }
 
 /// The viewer socket: a page this server served offers a ticket for it.

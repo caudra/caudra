@@ -9,6 +9,7 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_browser::render::FRAME_CSP;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::SessionDatabase;
 use futures_util::StreamExt;
@@ -35,7 +36,6 @@ pub(crate) const PLAY_PATH: &str = "/api/media/{sha256}/play";
 pub(crate) const PLAY_TICKET_PATH: &str = "/api/media/{sha256}/play-ticket";
 const HASH_SEGMENT: &str = "{sha256}";
 pub(crate) const CSP: &str = "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'";
-const FRAME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src https: 'unsafe-inline'; style-src https: 'unsafe-inline'; img-src https: data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 pub(crate) const SVG_FRAME_CSP: &str =
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 pub(crate) const PLAYBACK_CACHE: &str = "private, no-store";
@@ -47,6 +47,7 @@ pub(crate) const NOT_SVG: &str = "Only an SVG image opens in an SVG frame.";
 const SNIFF_BYTES: usize = 4096;
 const HTML_KIND: Kind = ("text/html; charset=utf-8", "html");
 pub(crate) const SVG_KIND: Kind = ("image/svg+xml", "svg");
+pub(crate) const PDF_KIND: Kind = ("application/pdf", "pdf");
 
 /// A sniffed content type and the file extension that goes with it.
 pub(crate) type Kind = (&'static str, &'static str);
@@ -472,8 +473,14 @@ pub(crate) fn content_type(bytes: &[u8]) -> Kind {
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
         return ("image/webp", "webp");
     }
+    if bytes.get(4..8) == Some(b"ftyp") && matches!(bytes.get(8..12), Some(b"avif" | b"avis")) {
+        return ("image/avif", "avif");
+    }
+    if bytes.starts_with(b"BM") && bytes.get(6..10) == Some(&[0; 4]) {
+        return ("image/bmp", "bmp");
+    }
     if bytes.starts_with(b"%PDF-") {
-        return ("application/pdf", "pdf");
+        return PDF_KIND;
     }
     if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WAVE") {
         return ("audio/wav", "wav");

@@ -741,6 +741,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
         }
         const placed = cwd
         patch(sessionId, { cwd: placed, missing: false, title: listed?.title ?? session.title })
+        void get().refreshProjectsFor(placed)
         await inTurn(() => replayed(through, sessionId, placed, current, latest))
       } catch (error) {
         if (!latest()) {
@@ -976,6 +977,7 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
             chatError: null,
           })
           deps.route.write(session.id)
+          void get().refreshProjectsFor(cwd)
         } catch (error) {
           set({ chatError: shown(error) })
         }

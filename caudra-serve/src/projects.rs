@@ -1,5 +1,6 @@
-//! The projects the web UI lists: the directories saved sessions work in and
-//! the ones a user added, each git repository once, under its main checkout,
+//! The projects the web UI lists: the directories saved sessions work in, the
+//! ones the server's open sessions work in before their first save, and the
+//! ones a user added, each git repository once, under its main checkout,
 //! or its own directory when it is bare, with every checkout git records for
 //! it. Worktrees are created and removed through the same code as
 //! `/worktree`, and a removal is refused while the worktree has uncommitted
@@ -770,9 +771,14 @@ impl Projects {
     pub(crate) fn list(&self) -> Result<Vec<Project>, ProjectError> {
         let added: Vec<PathBuf> =
             state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
+        let open = self.host.open_sessions().unwrap_or_default();
         let sessions = SessionDatabase::open_state(&self.storage)?.local_session_locations()?;
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
-        for (root, repository) in added.iter().filter_map(|root| locate(root)) {
+        let directories = added
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(open.iter().filter_map(|session| session.cwd.as_deref()));
+        for (root, repository) in directories.filter_map(locate) {
             found.entry(root).or_default().repository = repository;
         }
         let mut located: HashMap<String, Option<(PathBuf, Option<RepositoryKey>)>> = HashMap::new();
@@ -1788,6 +1794,27 @@ mod tests {
             .map(|worktree| worktree.sessions.iter().map(|session| session.id).collect())
             .collect();
         assert_eq!(sessions, [vec![], vec![in_linked]]);
+    }
+
+    #[test]
+    fn a_session_open_before_its_first_save_lists_its_repository() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let linked = fixture.path(LINKED);
+        add_worktree(&main, &linked);
+        assert!(fixture.projects.list().unwrap().is_empty());
+        fixture.hosting(CaudraId::generate(), &linked, false, false);
+
+        let project = fixture.only_project();
+
+        assert_eq!(project.root, main);
+        assert_eq!(
+            roots_and_main(project.worktrees.unwrap()),
+            [(main, true), (linked, false)]
+        );
+        assert!(project.sessions.is_empty());
+        fixture.host.hosts_none();
+        assert!(fixture.projects.list().unwrap().is_empty());
     }
 
     #[test]
