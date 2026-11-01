@@ -71,6 +71,7 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
+use caudra_agent::session::control::RunController;
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
 use caudra_agent::tools::profile_policy::PLAN_REQUIRED;
@@ -1320,6 +1321,7 @@ mod background_runtime {
     use arc_swap::ArcSwap;
     use caudra_agent::background::ShellJobMetadata;
     use caudra_agent::prompt::profile::PromptProfileCatalog;
+    use caudra_agent::session::control::QueueControl;
     use caudra_agent::tools::native::task::configure_background;
     use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
     use caudra_agent::{
@@ -19251,8 +19253,8 @@ fn retry_preserves_partial_output_only_after_injected_settlement(
 #[test]
 fn clicking_the_retry_countdown_nudges_the_chat_on_screen() {
     let mut app = app_with_retrying_subagent();
-    let (cmd_tx, cmd_rx) = flume::unbounded();
-    app.cmd_tx = Some(cmd_tx);
+    let (control, cmd_rx) = RunController::channel();
+    app.run_control = Some(control);
     let control = caudra_agent::ConversationControl::default();
     app.subagent_controls
         .insert(TASK_ID.into(), control.clone());
@@ -31170,6 +31172,7 @@ mod autopilot {
         EngagementSpend, StoodDown,
     };
     use caudra_agent::permissions::{AutopilotNote, PermissionRequest};
+    use caudra_agent::session::control::RunController;
     use caudra_agent::types::{Answerer, AutopilotEvent};
     use caudra_agent::{AgentEvent, AgentMode, DoneReason, GoalVerdict};
     use caudra_automation::event::{AutopilotView, InputKind, SessionStatus};
@@ -31814,8 +31817,8 @@ mod autopilot {
     #[test]
     fn a_retry_drops_the_streamed_text_and_waits_in_the_retry_chip() {
         let mut app = running_app();
-        let (cmd_tx, cmd_rx) = flume::unbounded();
-        app.cmd_tx = Some(cmd_tx);
+        let (control, cmd_rx) = RunController::channel();
+        app.run_control = Some(control);
         app.update(agent_msg(AgentEvent::TextDelta {
             text: PARTIAL_TEXT.into(),
         }));

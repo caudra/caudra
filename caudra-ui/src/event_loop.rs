@@ -21,6 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub(crate) mod config_reload;
+mod control;
 mod fork_tab;
 mod peers;
 
@@ -50,6 +51,9 @@ use caudra_agent::follow;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
+};
+use caudra_agent::session::control::{
+    QueueControl, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
@@ -113,7 +117,7 @@ use ratatui::CompletedFrame;
 use serde_json::json;
 use tracing::{info, warn};
 
-use crate::agent::{AgentCommand, AgentHandles, ModelSlot, shared_queue::QueueItem};
+use crate::agent::{AgentCommand, AgentHandles, ModelSlot};
 use crate::app::background_delivery::{DeliveryFailure, DeliveryReply};
 use crate::app::decisions::feature_saved;
 use crate::app::file_revert::{self, RecorderSlot};
@@ -668,6 +672,7 @@ struct SessionRuntime {
     app: App,
     lease: Arc<SessionLease>,
     handles: AgentHandles,
+    handling_control: bool,
     shell_tx: flume::Sender<ShellEvent>,
     shell_rx: flume::Receiver<ShellEvent>,
     last_status: SessionStatus,
@@ -749,23 +754,11 @@ impl SessionRuntime {
 
     /// Restarts the agent on `history` under the session's lease.
     fn respawn_agent(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
-        self.close_peer();
-        self.reset_run_notifications();
-        let lua_handle = self.app.lua_event_handle.clone();
-        let permissions = Arc::clone(&self.app.permissions);
-        self.handles.respawn(
-            history,
-            &ctx.model_slot,
-            ctx.config.clone(),
-            ctx.ui_config.tool_output_lines,
-            &permissions,
-            &mut self.app,
-            lua_handle,
-            Some(Arc::clone(&self.lease)),
-        );
-        self.handles
-            .start_automations(&mut self.app, &ctx.automations, Vec::new());
-        self.install_peer(ctx);
+        if let Err(error) =
+            self.control(|reply| ControlRequest::ResetHistory { history, reply }, ctx)
+        {
+            self.app.flash(error.to_string());
+        }
     }
 
     /// Runs the agent of the fresh session the app reset to, under `lease`,
@@ -1704,6 +1697,7 @@ impl SpawnCtx {
             app,
             lease,
             handles,
+            handling_control: false,
             shell_tx,
             shell_rx,
             last_status: SessionStatus::Idle,
@@ -1906,6 +1900,7 @@ enum Wake {
     InputGone,
     Ui(UiAction),
     Agent(usize, Box<caudra_agent::Envelope>),
+    Control(usize, Box<RuntimeRequest>),
     Automation(usize, Box<AutomationEvent>),
     Background,
     Delivery(usize, Box<DeliveryReply>),
@@ -2557,6 +2552,9 @@ impl<'t> EventLoop<'t> {
             res.ok().map(Wake::Config)
         });
         for (i, rt) in self.sessions.iter().enumerate() {
+            sel = sel.recv(&rt.handles.control_rx, move |res| {
+                res.ok().map(|request| Wake::Control(i, Box::new(request)))
+            });
             sel = sel.recv(&rt.app.background_delivery.replies, move |res| {
                 res.ok().map(|reply| Wake::Delivery(i, Box::new(reply)))
             });
@@ -2588,6 +2586,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
+            Wake::Control(i, request) => self.sessions[i].apply_control(*request, &self.ctx),
             Wake::Automation(i, event) => {
                 let session = &mut self.sessions[i];
                 session.notifications.on_automation_event(&event);
@@ -2781,10 +2780,7 @@ impl<'t> EventLoop<'t> {
                 runtime.app.flash(NETWORK_RECOVERY.into());
                 if runtime.app.status == Status::Streaming {
                     let run_id = runtime.app.begin_main_cancel(true, true);
-                    let _ = runtime
-                        .handles
-                        .cmd_tx
-                        .try_send(AgentCommand::Cancel { run_id });
+                    let _ = runtime.handles.run_command(AgentCommand::Cancel { run_id });
                 }
             }
         }
@@ -3840,11 +3836,18 @@ impl<'t> EventLoop<'t> {
     /// A live session is retitled in memory and saved on its own schedule; a
     /// stored one is loaded, retitled, and written back under a lease.
     fn set_session_title(&mut self, id: CaudraId, title: &str) -> Result<(), String> {
-        let title = normalize_title(title);
         if let Some(i) = self.position(id) {
-            self.sessions[i].app.state.session_mut().set_title(title);
-            return Ok(());
+            return self.sessions[i]
+                .control(
+                    |reply| ControlRequest::SetTitle {
+                        title: title.to_owned(),
+                        reply,
+                    },
+                    &self.ctx,
+                )
+                .map_err(|error| error.to_string());
         }
+        let title = normalize_title(title);
         let _lease =
             SessionLease::acquire(&self.ctx.storage, id).map_err(|error| error.to_string())?;
         let mut session = load_app_session(id, &self.ctx.storage).map_err(|e| e.to_string())?;
@@ -4882,26 +4885,18 @@ impl<'t> EventLoop<'t> {
             }
             Action::SetPeerInbound(policy) => self.set_peer_inbound(idx, policy),
             Action::SendMessage(input) => {
-                let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
-                let mut input = *input;
-                prepend_preamble(&mut input.preamble, rt.app.shell.drain_results());
-                let run_id = rt.app.run_id;
-                rt.handles.queue.push(QueueItem::Message {
-                    text: input.message.clone(),
-                    image_count: input.images.len(),
-                    paste_ranges: Vec::new(),
-                    input: Box::new(input),
-                    run_id,
-                    admission: caudra_agent::PromptAdmission::Queue,
-                    displayed: true,
-                });
+                if let Err(error) = self.sessions[idx].control(
+                    |reply| ControlRequest::SendInput { input, reply },
+                    &self.ctx,
+                ) {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::CancelAgent { run_id } => {
                 let rt = &mut self.sessions[idx];
                 rt.notifications.reset();
                 rt.pause_peer_work();
-                let _ = rt.handles.cmd_tx.try_send(AgentCommand::Cancel { run_id });
+                let _ = rt.handles.run_command(AgentCommand::Cancel { run_id });
                 rt.app.stop_background_work();
             }
             Action::CancelSubagent { tool_use_id } => {
@@ -4915,8 +4910,7 @@ impl<'t> EventLoop<'t> {
                 }
                 let _ = self.sessions[idx]
                     .handles
-                    .cmd_tx
-                    .try_send(AgentCommand::CancelSubagent { tool_use_id });
+                    .run_command(AgentCommand::CancelSubagent { tool_use_id });
             }
             Action::RequestNewSession | Action::ClearAndImplement(_) => {
                 unreachable!("handled by dispatch")
@@ -5155,7 +5149,12 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
-                self.change_system_prompt_profile(idx, &name);
+                if let Err(error) = self.sessions[idx].control(
+                    |reply| ControlRequest::SwitchProfile { name, reply },
+                    &self.ctx,
+                ) {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::RefreshProvider { slug } => self.refresh_provider(slug),
             Action::FollowReroute(reroute) => self.follow_reroute(idx, &reroute),
@@ -5237,33 +5236,44 @@ impl<'t> EventLoop<'t> {
                 self.set_decision_feature(idx, &feature, &mode);
             }
             Action::Compact => {
-                let rt = &mut self.sessions[idx];
-                rt.reset_run_notifications();
-                let run_id = rt.app.run_id;
-                rt.handles.queue.push(QueueItem::Compact { run_id });
+                if let Err(error) =
+                    self.sessions[idx].control(|reply| ControlRequest::Compact { reply }, &self.ctx)
+                {
+                    self.sessions[idx].app.flash(error.to_string());
+                }
             }
             Action::ToggleMcp(server_name, enabled) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::Toggle {
-                    server: server_name,
-                    enabled,
-                });
+                self.control_mcp(
+                    idx,
+                    McpCommand::Toggle {
+                        server: server_name,
+                        enabled,
+                    },
+                );
             }
             Action::TrustMcpOnce(server_name) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::TrustOnce {
-                    server: server_name,
-                });
+                self.control_mcp(
+                    idx,
+                    McpCommand::TrustOnce {
+                        server: server_name,
+                    },
+                );
             }
             Action::TrustMcpProject(server_name) => {
-                self.sessions[idx]
-                    .handles
-                    .send_mcp(McpCommand::TrustProject {
+                self.control_mcp(
+                    idx,
+                    McpCommand::TrustProject {
                         server: server_name,
-                    });
+                    },
+                );
             }
             Action::RejectMcp(server_name) => {
-                self.sessions[idx].handles.send_mcp(McpCommand::Reject {
-                    server: server_name,
-                });
+                self.control_mcp(
+                    idx,
+                    McpCommand::Reject {
+                        server: server_name,
+                    },
+                );
             }
             Action::ShellCommand {
                 id,
@@ -5478,44 +5488,12 @@ impl<'t> EventLoop<'t> {
         runtime.app.sync_execution_mode();
     }
 
-    fn change_system_prompt_profile(&mut self, idx: usize, name: &str) {
-        if self.sessions[idx].app.state.system_prompt_profile_name == name {
-            return;
+    fn control_mcp(&mut self, idx: usize, command: McpCommand) {
+        if let Err(error) =
+            self.sessions[idx].control(|reply| ControlRequest::Mcp { command, reply }, &self.ctx)
+        {
+            self.sessions[idx].app.flash(error.to_string());
         }
-        if self.ctx.prompt_profile_override.is_some() {
-            self.sessions[idx].app.flash(
-                "System prompt is fixed by --system-prompt-profile for this invocation".into(),
-            );
-            return;
-        }
-        if !self.sessions[idx].quiescent() {
-            self.sessions[idx].app.flash(
-                "Cannot switch system prompt while the session has active or queued work".into(),
-            );
-            return;
-        }
-        let profile = match self.ctx.resolve_bound_profile(Some(name)) {
-            Ok(profile) => profile,
-            Err(error) => {
-                self.sessions[idx].app.flash(error.to_string());
-                return;
-            }
-        };
-        let history = self.sessions[idx]
-            .app
-            .shared_history
-            .as_ref()
-            .map(|history| history.load().messages.as_ref().clone())
-            .unwrap_or_default();
-        self.sessions[idx].app.state.system_prompt_profile_name = name.to_owned();
-        self.sessions[idx].app.state.system_prompt_profile = profile;
-        self.sessions[idx].app.invalidate_permission_authority();
-        self.sessions[idx].app.checkpoint_now();
-        self.sessions[idx]
-            .app
-            .flash(format!("System prompt: {name}"));
-        self.respawn_agent(idx, history);
-        self.sessions[idx].app.sync_automation_profile();
     }
 
     fn refresh_models(&self) {
@@ -5683,7 +5661,7 @@ impl<'t> EventLoop<'t> {
             rt.close_peer();
             rt.app.prepare_shutdown();
             rt.handles.shutdown_workflow();
-            let _ = rt.handles.cmd_tx.try_send(AgentCommand::CancelAll);
+            let _ = rt.handles.run_command(AgentCommand::CancelAll);
         }
         let kill_mcp_ms = lap();
         let deadline = Instant::now() + AGENT_SHUTDOWN_TIMEOUT;

@@ -29,6 +29,7 @@ use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::task_runner::WorkflowHostContext;
 use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::store::{MemoryStore, now_ms};
+use crate::session::control::LearnerControl;
 use crate::tools::LockKey;
 use crate::types::AgentEvent;
 
@@ -171,13 +172,13 @@ pub struct LearnerHandle {
     project: String,
 }
 
-impl LearnerHandle {
-    /// Learn now, whatever the spacing between runs. False once the learner
-    /// is gone.
-    pub fn run_now(&self) -> bool {
+impl LearnerControl for LearnerHandle {
+    fn run_now(&self) -> bool {
         self.wake.try_send(Wake::Now).is_ok()
     }
+}
 
+impl LearnerHandle {
     /// The project key the learner's runs are stored under.
     pub fn project(&self) -> &str {
         &self.project

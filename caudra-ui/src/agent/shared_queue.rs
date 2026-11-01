@@ -7,14 +7,14 @@
 //! set it.
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+pub(crate) use caudra_agent::session::control::{PendingPrompt, QueueItem, QueuedMessage};
+use caudra_agent::session::control::{QueueControl, QueueDraft};
 use caudra_agent::{
-    AgentInput, AgentMode, CommitRef, EditableQueue, EditableQueueReceiver, ExtractedCommand,
-    ImageSource, InterruptSource, Mention, PromptAdmission, QueueDelivery, QueueItemId,
-    QueuedInterrupt, editable_queue,
+    AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, InterruptSource,
+    PromptAdmission, QueueDelivery, QueueItemId, QueuedInterrupt, editable_queue,
 };
 use caudra_storage::sessions::StoredMode;
 
@@ -25,21 +25,16 @@ use crate::theme;
 
 const COMPACT_LABEL: &str = "/compact";
 
-pub(crate) struct QueuedMessage {
-    pub(crate) text: String,
-    pub(crate) images: Vec<ImageSource>,
-    pub(crate) mentions: Vec<Mention>,
-    pub(crate) commits: Vec<CommitRef>,
-    pub(crate) paste_ranges: Vec<Range<usize>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingPrompt {
-    pub(crate) text: String,
-    pub(crate) images: Vec<ImageSource>,
-    pub(crate) paste_ranges: Vec<Range<usize>>,
-    pub(crate) admission: PromptAdmission,
-    pub(crate) mode: Option<StoredMode>,
+impl From<QueueDraft> for InputState {
+    fn from(draft: QueueDraft) -> Self {
+        Self::new(
+            InputDraft {
+                text: draft.text,
+                paste_ranges: draft.paste_ranges,
+            },
+            draft.images,
+        )
+    }
 }
 
 impl From<Submission> for QueuedMessage {
@@ -66,40 +61,24 @@ impl From<Submission> for QueuedMessage {
     }
 }
 
-pub(crate) enum QueueItem {
-    Message {
-        text: String,
-        image_count: usize,
-        paste_ranges: Vec<Range<usize>>,
-        /// Boxed to keep the queue's cheap `Compact` variant from carrying a
-        /// whole agent request's worth of padding.
-        input: Box<AgentInput>,
-        run_id: u64,
-        admission: PromptAdmission,
-        /// `true` when the UI already drew the bubble (immediate dispatch).
-        /// The agent then skips `QueueItemConsumed` so we don't draw it twice.
-        /// `false` when the user typed while the agent was busy: the UI waits
-        /// for `QueueItemConsumed` before drawing.
-        displayed: bool,
-    },
-    Compact {
-        run_id: u64,
-    },
-}
-
 #[derive(PartialEq, Eq)]
 enum MovementLane {
     Visible(PromptAdmission),
     Hidden,
 }
 
-impl QueueItem {
-    pub(crate) fn run_id(&self) -> u64 {
-        match self {
-            Self::Message { run_id, .. } | Self::Compact { run_id } => *run_id,
-        }
-    }
+trait QueueItemExt {
+    fn set_run_id(&mut self, next: u64);
+    fn admission(&self) -> PromptAdmission;
+    fn movement_lane(&self) -> Option<MovementLane>;
+    fn mode(&self) -> Option<&AgentMode>;
+    fn guide_ready(&self, next_ready: bool, execution_mode: &AgentMode) -> bool;
+    fn as_queue_entry(&self, id: QueueItemId) -> QueueEntry<'static>;
+    fn into_extracted_command(self, id: QueueItemId) -> ExtractedCommand;
+    fn visible_in_panel(&self) -> bool;
+}
 
+impl QueueItemExt for QueueItem {
     fn set_run_id(&mut self, next: u64) {
         match self {
             Self::Message { run_id, .. } | Self::Compact { run_id } => *run_id = next,
@@ -273,17 +252,12 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl QueueSender {
-    pub(crate) fn lock_dispatch(&self) -> MutexGuard<'_, ()> {
-        self.claim_gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-    pub(crate) fn wake_dispatch(&self) {
+impl QueueControl for QueueSender {
+    fn wake_dispatch(&self) {
         self.queue.wake();
     }
 
-    pub(crate) fn allow_next_turn(&self, ready: bool) {
+    fn allow_next_turn(&self, ready: bool) {
         let _claim = self.lock_dispatch();
         let ready = ready && !self.is_processing();
         if self.next_ready.swap(ready, Ordering::AcqRel) != ready && ready {
@@ -291,25 +265,7 @@ impl QueueSender {
         }
     }
 
-    pub(crate) fn has_priority_input(&self) -> bool {
-        let execution_mode = self
-            .execution_mode
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_ready = self.next_ready.load(Ordering::Acquire);
-        self.queue.has_matching(|item| {
-            matches!(
-                item,
-                QueueItem::Message {
-                    displayed: true,
-                    ..
-                }
-            ) || item.admission() == PromptAdmission::Interrupt
-                || item.guide_ready(next_ready, &execution_mode)
-        })
-    }
-
-    pub(crate) fn set_execution_mode(&self, mode: AgentMode) {
+    fn set_execution_mode(&self, mode: AgentMode) {
         let _claim = self.lock_dispatch();
         *self
             .execution_mode
@@ -320,25 +276,12 @@ impl QueueSender {
 
     /// Hands a settled session's selection to the agent loop. A later request
     /// replaces one not yet applied: only the newest selection matters.
-    pub(crate) fn request_adoption(&self, input: AgentInput) {
+    fn request_adoption(&self, input: AgentInput) {
         lock(&self.adoption).next = Some(input);
         self.queue.wake();
     }
 
-    /// Held until the agent loop has finished applying, so the session never
-    /// reads as settled while the selection is half in force.
-    pub(crate) fn adoption_pending(&self) -> bool {
-        let adoption = lock(&self.adoption);
-        adoption.applying || adoption.next.is_some()
-    }
-
-    pub(crate) fn set_dispatch_guard(&self, guard: Arc<dyn Fn() -> bool + Send + Sync>) {
-        if let Ok(mut slot) = self.dispatch_guard.lock() {
-            *slot = Some(guard);
-        }
-    }
-
-    pub(crate) fn push(&self, entry: QueueItem) -> QueueItemId {
+    fn push(&self, entry: QueueItem) -> QueueItemId {
         if matches!(
             entry,
             QueueItem::Message {
@@ -358,9 +301,9 @@ impl QueueSender {
         }
     }
 
-    pub(crate) fn restore_pending(
+    fn restore_pending(
         &self,
-        entries: impl IntoIterator<Item = QueueItem>,
+        entries: &mut dyn Iterator<Item = QueueItem>,
         delivery: QueueDelivery,
         ready: bool,
     ) {
@@ -374,7 +317,7 @@ impl QueueSender {
         self.queue.wake();
     }
 
-    pub(crate) fn remove_id(&self, id: QueueItemId) -> Option<QueueItem> {
+    fn remove_id(&self, id: QueueItemId) -> Option<QueueItem> {
         self.queue.remove_with_delivery_guard(id, |item| {
             matches!(
                 item,
@@ -387,41 +330,23 @@ impl QueueSender {
         })
     }
 
-    pub(crate) fn input_mode(&self, id: QueueItemId) -> Option<AgentMode> {
-        self.queue
-            .entries(|candidate, item, _| {
-                if candidate != id {
-                    return None;
-                }
-                match item {
-                    QueueItem::Message { input, .. } => Some(input.mode.clone()),
-                    QueueItem::Compact { .. } => None,
-                }
-            })
-            .into_iter()
-            .flatten()
-            .next()
-    }
-
-    pub(crate) fn begin_edit(&self, id: QueueItemId) -> Option<InputState> {
+    fn begin_edit(&self, id: QueueItemId) -> Option<QueueDraft> {
         self.queue.begin_edit(id, |item| match item {
             QueueItem::Message {
                 text,
                 paste_ranges,
                 input,
                 ..
-            } => Some(InputState::new(
-                InputDraft {
-                    text: text.clone(),
-                    paste_ranges: paste_ranges.clone(),
-                },
-                input.images.clone(),
-            )),
+            } => Some(QueueDraft {
+                text: text.clone(),
+                paste_ranges: paste_ranges.clone(),
+                images: input.images.clone(),
+            }),
             QueueItem::Compact { .. } => None,
         })
     }
 
-    pub(crate) fn finish_edit(&self, id: QueueItemId, message: QueuedMessage) -> bool {
+    fn finish_edit(&self, id: QueueItemId, message: QueuedMessage) -> bool {
         self.queue.finish_edit(id, move |item| {
             if let QueueItem::Message {
                 text: display,
@@ -440,11 +365,11 @@ impl QueueSender {
         })
     }
 
-    pub(crate) fn cancel_edit(&self, id: QueueItemId) -> bool {
+    fn cancel_edit(&self, id: QueueItemId) -> bool {
         self.queue.cancel_edit(id)
     }
 
-    pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
+    fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
         self.queue.update_with_delivery_guard(
             id,
             |item| {
@@ -468,32 +393,20 @@ impl QueueSender {
         )
     }
 
-    pub(crate) fn move_up(&self, id: QueueItemId) -> bool {
+    fn move_up(&self, id: QueueItemId) -> bool {
         self.queue.move_up_by(id, QueueItem::movement_lane)
     }
 
-    pub(crate) fn move_down(&self, id: QueueItemId) -> bool {
+    fn move_down(&self, id: QueueItemId) -> bool {
         self.queue.move_down_by(id, QueueItem::movement_lane)
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.queue.len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    pub(crate) fn is_processing(&self) -> bool {
-        self.processing.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn clear(&self) {
+    fn clear(&self) {
         self.queue.clear();
         self.paused.store(false, Ordering::Release);
     }
 
-    pub(crate) fn replace(
+    fn replace(
         &self,
         cancelled_run_id: u64,
         run_id: u64,
@@ -526,7 +439,7 @@ impl QueueSender {
         (id, active)
     }
 
-    pub(crate) fn update_pending_replacement(
+    fn update_pending_replacement(
         &self,
         run_id: u64,
         replacement: QueueItem,
@@ -550,22 +463,87 @@ impl QueueSender {
         }))
     }
 
-    pub(crate) fn resume(&self) {
+    fn resume(&self) {
         self.paused.store(false, Ordering::Release);
         self.queue.wake();
     }
 
-    pub(crate) fn delivery(&self) -> QueueDelivery {
-        self.queue.delivery()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_delivery(&self, delivery: QueueDelivery) {
+    fn set_delivery(&self, delivery: QueueDelivery) {
         self.queue.set_delivery(delivery);
     }
 
-    pub(crate) fn toggle_delivery(&self) -> QueueDelivery {
+    fn toggle_delivery(&self) -> QueueDelivery {
         self.queue.toggle_delivery()
+    }
+}
+
+impl QueueSender {
+    pub(crate) fn lock_dispatch(&self) -> MutexGuard<'_, ()> {
+        self.claim_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(crate) fn has_priority_input(&self) -> bool {
+        let execution_mode = self
+            .execution_mode
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_ready = self.next_ready.load(Ordering::Acquire);
+        self.queue.has_matching(|item| {
+            matches!(
+                item,
+                QueueItem::Message {
+                    displayed: true,
+                    ..
+                }
+            ) || item.admission() == PromptAdmission::Interrupt
+                || item.guide_ready(next_ready, &execution_mode)
+        })
+    }
+
+    /// Held until the agent loop has finished applying, so the session never
+    /// reads as settled while the selection is half in force.
+    pub(crate) fn adoption_pending(&self) -> bool {
+        let adoption = lock(&self.adoption);
+        adoption.applying || adoption.next.is_some()
+    }
+
+    pub(crate) fn set_dispatch_guard(&self, guard: Arc<dyn Fn() -> bool + Send + Sync>) {
+        if let Ok(mut slot) = self.dispatch_guard.lock() {
+            *slot = Some(guard);
+        }
+    }
+
+    pub(crate) fn input_mode(&self, id: QueueItemId) -> Option<AgentMode> {
+        self.queue
+            .entries(|candidate, item, _| {
+                if candidate != id {
+                    return None;
+                }
+                match item {
+                    QueueItem::Message { input, .. } => Some(input.mode.clone()),
+                    QueueItem::Compact { .. } => None,
+                }
+            })
+            .into_iter()
+            .flatten()
+            .next()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(crate) fn is_processing(&self) -> bool {
+        self.processing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn delivery(&self) -> QueueDelivery {
+        self.queue.delivery()
     }
 
     #[cfg(test)]
@@ -864,6 +842,7 @@ impl InterruptSource for QueueReceiver {
 mod tests {
     use std::cell::Cell;
     use std::iter::once;
+    use std::ops::Range;
     use std::path::PathBuf;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
@@ -911,7 +890,7 @@ mod tests {
                 let claimed = receiver.claim_idle(0);
                 (receiver, claimed)
             });
-            let entries = [
+            let mut entries = [
                 AgentMode::Build,
                 AgentMode::Build,
                 AgentMode::Plan(PLAN_PATH.into()),
@@ -935,7 +914,7 @@ mod tests {
                 }
                 item
             });
-            sender.restore_pending(entries, delivery, ready);
+            sender.restore_pending(&mut entries, delivery, ready);
             worker.join().unwrap()
         });
 
@@ -970,7 +949,7 @@ mod tests {
             assert_eq!(receiver.claim_idle(0).len(), 1);
         }
 
-        sender.restore_pending([msg(false)], QueueDelivery::Separate, true);
+        sender.restore_pending(&mut once(msg(false)), QueueDelivery::Separate, true);
         assert_eq!(sender.next_ready.load(Ordering::Acquire), !processing);
         receiver.clear_active_run();
         assert_eq!(receiver.claim_idle(0).is_empty(), processing);

@@ -4,6 +4,7 @@
 //! once. A stopped task keeps the change for its next continuation.
 
 use caudra_agent::SettingsChange;
+use caudra_agent::session::control::{LiveCommand, LiveControl, RunControl};
 use caudra_providers::{Model, ThinkingConfig};
 use caudra_storage::thinking::StoredThinking;
 
@@ -94,7 +95,7 @@ impl App {
         let summary = self.describe(&self.chats[idx], &change);
         let running = !self.chats[idx].is_finished();
         if running && let Some(control) = self.subagent_controls.get(task_id) {
-            control.live.request(change);
+            control.live_command(LiveCommand::Switch(Box::new(change)));
             self.flash(format!("{summary} {NEXT_REQUEST}"));
             return;
         }
@@ -153,11 +154,11 @@ impl App {
         }
     }
 
-    pub(super) fn forward_main(&self, change: SettingsChange) {
+    pub(crate) fn forward_main(&self, change: SettingsChange) {
         if self.status == Status::Streaming
             && let Some(control) = &self.main_control
         {
-            control.live.request(change);
+            control.live_command(LiveCommand::Switch(Box::new(change)));
         }
     }
 
@@ -192,16 +193,16 @@ impl App {
         self.retry_chat(self.active_subagent_id().map(str::to_owned));
     }
 
-    pub(super) fn retry_chat(&self, task_id: Option<String>) {
+    pub(crate) fn retry_chat(&self, task_id: Option<String>) {
         match task_id {
             Some(task_id) => {
                 if let Some(control) = self.subagent_controls.get(&task_id) {
-                    control.retry_now.notify();
+                    control.live_command(LiveCommand::RetryNow);
                 }
             }
             None => {
-                if let Some(cmd_tx) = &self.cmd_tx {
-                    let _ = cmd_tx.try_send(AgentCommand::RetryNow);
+                if let Some(control) = &self.run_control {
+                    let _ = control.run_command(AgentCommand::RetryNow);
                 }
             }
         }

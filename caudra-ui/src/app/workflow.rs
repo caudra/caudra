@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use caudra_agent::Tracked;
+use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_config::Feature;
 use caudra_providers::{Message, WorkflowEventOrigin};
@@ -268,7 +269,7 @@ impl WorkflowUi {
         };
         let reply_tx = self.reply_tx.clone();
         smol::spawn(async move {
-            let result = handle.request(request).await;
+            let result = handle.workflow_control(request).await;
             let _ = reply_tx.send(Reply { intent, result });
         })
         .detach();
@@ -479,7 +480,7 @@ impl WorkflowDelivery {
         }
         let handle = self.handle.as_ref().ok_or(UNAVAILABLE_MSG)?;
         match handle
-            .request(WorkflowRequest::AckCompletion {
+            .workflow_control(WorkflowRequest::AckCompletion {
                 run_id: origin.run_id.clone(),
                 revision: origin.revision,
             })

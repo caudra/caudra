@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use async_lock::{Mutex, MutexGuard};
 use caudra_agent::Nudge;
 use caudra_agent::background::BackgroundTasks;
+use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_providers::{Message, WorkflowEventOrigin};
 use caudra_storage::id::CaudraId;
@@ -343,7 +344,7 @@ impl BackgroundDelivery {
                         run.status,
                         RunStatus::Active | RunStatus::Paused | RunStatus::BudgetLimited
                     ) && let Err(error) = workflow
-                        .request(WorkflowRequest::Stop {
+                        .workflow_control(WorkflowRequest::Stop {
                             run_id: run.run_id.clone(),
                         })
                         .await
@@ -640,6 +641,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use caudra_agent::session::control::QueueControl;
     use caudra_agent::{AgentEvent, AgentMode, DoneReason, EventSender, PromptAdmission};
     use futures_lite::future::poll_once;
     use test_case::test_case;

@@ -22,6 +22,7 @@ use caudra_agent::automation::handle::AutomationHandle;
 use caudra_agent::automation::outbox::claim_message;
 use caudra_agent::peers::{AssignedWork, WorkPause, WorkReported, WorkState};
 use caudra_agent::permissions::AutopilotNote;
+use caudra_agent::session::control::AutomationControl;
 use caudra_automation::event::{
     GoalView, HeldWork, InputKind, PausedWork, SessionStatus, SessionView, StartedBy, TurnOutcome,
     WorkView,
@@ -156,7 +157,7 @@ impl App {
 
     fn signal_automations(&self, signal: SessionSignal) {
         if let Some(handle) = self.automation_handle() {
-            handle.signal(signal);
+            handle.automation_signal(signal);
         }
     }
 
@@ -376,7 +377,7 @@ impl App {
         };
         let replies = self.automation.replies.tx.clone();
         smol::spawn(async move {
-            let result = handle.request(request.clone()).await;
+            let result = handle.automation_control(request.clone()).await;
             let _ = replies.send(AutomationReply {
                 session_id: handle.session_id(),
                 to,

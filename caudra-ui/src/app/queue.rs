@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use caudra_agent::autopilot::ActionName;
+use caudra_agent::session::control::QueueControl;
 use caudra_agent::{AgentInput, AgentMode};
 use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
 use caudra_automation::event::StartedBy;
@@ -272,7 +273,7 @@ impl MessageQueue {
                 held.prompt.images.clone(),
             ));
         }
-        self.shared.as_ref()?.begin_edit(id)
+        self.shared.as_ref()?.begin_edit(id).map(Into::into)
     }
 
     pub(crate) fn finish_edit(&mut self, id: QueueItemId, message: QueuedMessage) -> bool {
@@ -1546,7 +1547,7 @@ impl App {
         if ready && !entries.is_empty() {
             self.status = Status::Streaming;
         }
-        shared.restore_pending(entries, delivery, ready);
+        shared.restore_pending(&mut entries.into_iter(), delivery, ready);
     }
 
     /// A saved prompt as a submission against the session as it is now, in

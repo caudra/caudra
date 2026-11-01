@@ -872,6 +872,7 @@ mod tests {
         },
         components::{Overlay, keybindings::key},
     };
+    use caudra_agent::session::control::QueueControl;
     use caudra_agent::workspace_transfer::{InventoryNode, OrchestrationLimits};
     use caudra_config::sandbox::{Revision, SandboxName};
     use caudra_storage::{id::CaudraId, workspace_binding::StoredWorkspaceBinding};

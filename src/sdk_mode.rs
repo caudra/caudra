@@ -32,6 +32,7 @@ use caudra_agent::permissions::{
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use caudra_agent::session::NativeSubscription;
+use caudra_agent::session::control::WorkflowControl;
 use caudra_agent::session_fork::{ForkTarget, fork_stored_session};
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{

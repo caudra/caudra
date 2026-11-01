@@ -183,6 +183,7 @@ use caudra_agent::mcp::McpSnapshot;
 use caudra_agent::mentions;
 use caudra_agent::permissions::{AutopilotNote, PermissionManager, PermissionPolicyError};
 use caudra_agent::prompt::profile::PromptProfileCatalog;
+use caudra_agent::session::control::{RunControl, RunController};
 use caudra_agent::tools::ToolAudience;
 use caudra_agent::tools::native::plan::{self, PlanTarget};
 use caudra_agent::types::{
@@ -741,7 +742,7 @@ pub struct App {
     recoverable_queue: Vec<crate::agent::shared_queue::PendingPrompt>,
     recoverable_queue_together: bool,
     pub answers: Option<Arc<AnswerBroker>>,
-    pub(crate) cmd_tx: Option<flume::Sender<super::AgentCommand>>,
+    pub(crate) run_control: Option<RunController>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
     pub(crate) cancelling_run: Option<u64>,
@@ -1113,7 +1114,7 @@ impl App {
             recoverable_queue: Vec::new(),
             recoverable_queue_together: false,
             answers: None,
-            cmd_tx: None,
+            run_control: None,
             pending_input: PendingInput::None,
             run_id: 0,
             cancelling_run: None,
@@ -1842,8 +1843,8 @@ impl App {
     /// Tells the agent its last request's cache will not be read again, so
     /// warming it would be spent for nothing.
     fn prefix_changed(&self) {
-        if let Some(cmd_tx) = &self.cmd_tx {
-            let _ = cmd_tx.try_send(super::AgentCommand::PrefixChanged);
+        if let Some(control) = &self.run_control {
+            let _ = control.run_command(super::AgentCommand::PrefixChanged);
         }
     }
 

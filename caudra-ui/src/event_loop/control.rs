@@ -1,0 +1,719 @@
+use std::sync::Arc;
+
+use caudra_agent::PromptAdmission;
+use caudra_agent::session::control::{
+    AutomationControl, ControlError, ControlReply, LiveCommand, QueueControl, QueueItem,
+    RunControl, SessionCommand, SessionControl, SessionRequest, WorkflowControl,
+};
+use caudra_providers::HistoryItem;
+use caudra_storage::sessions::normalize_title;
+use flume::{Receiver, TryRecvError};
+
+use super::{SessionRuntime, SpawnCtx, prepend_preamble};
+
+const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile for this invocation";
+const PROFILE_BUSY: &str =
+    "Cannot switch system prompt while the session has active or queued work";
+
+impl SessionRuntime {
+    pub(super) fn control<T>(
+        &mut self,
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        ctx: &SpawnCtx,
+    ) -> Result<T, ControlError> {
+        if self.handling_control {
+            return Err(ControlError::Reentrant);
+        }
+        let (reply, response) = ControlReply::channel();
+        self.handles.request(request(reply).into())?;
+        self.drain_control_until(&response, ctx)
+    }
+
+    fn drain_control_until<T>(
+        &mut self,
+        response: &Receiver<Result<T, ControlError>>,
+        ctx: &SpawnCtx,
+    ) -> Result<T, ControlError> {
+        if self.handling_control {
+            return Err(ControlError::Reentrant);
+        }
+        loop {
+            match response.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
+                Err(TryRecvError::Empty) => {}
+            }
+            let request = self
+                .handles
+                .control_rx
+                .try_recv()
+                .map_err(|_| ControlError::Closed)?;
+            self.apply_control(request, ctx);
+        }
+    }
+
+    pub(super) fn apply_control(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
+        if self.handling_control {
+            request.reject(ControlError::Reentrant);
+            return;
+        }
+        self.handling_control = true;
+        self.apply_control_inner(request, ctx);
+        self.handling_control = false;
+    }
+
+    fn apply_control_inner(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
+        match request {
+            SessionRequest::Command(command) => self.apply_command(command, ctx),
+            SessionRequest::Workflow { request, reply } => {
+                let future = self.handles.workflow_control(request);
+                smol::spawn(async move {
+                    reply.send(future.await.map_err(Into::into));
+                })
+                .detach();
+            }
+            SessionRequest::Automation { request, reply } => {
+                let future = self.handles.automation_control(request);
+                smol::spawn(async move {
+                    reply.send(future.await.map_err(Into::into));
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
+        match command {
+            SessionCommand::RunLearner { reply } => {
+                reply.send(self.app.run_learner().map_err(ControlError::Failed));
+            }
+            SessionCommand::Conversation {
+                task_id,
+                command,
+                reply,
+            } => {
+                match command {
+                    LiveCommand::Switch(change) => match task_id {
+                        Some(task_id) => self.app.switch_task(&task_id, *change),
+                        None => self.app.forward_main(*change),
+                    },
+                    LiveCommand::RetryNow => self.app.retry_chat(task_id),
+                }
+                reply.send(Ok(()));
+            }
+            SessionCommand::AutomationSignal { signal, reply } => {
+                self.handles.automation_signal(signal);
+                reply.send(Ok(()));
+            }
+            SessionCommand::SendInput { mut input, reply } => {
+                self.reset_run_notifications();
+                prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
+                self.handles.queue.push(QueueItem::Message {
+                    text: input.message.clone(),
+                    image_count: input.images.len(),
+                    paste_ranges: Vec::new(),
+                    input,
+                    run_id: self.app.run_id,
+                    admission: PromptAdmission::Queue,
+                    displayed: true,
+                });
+                reply.send(Ok(()));
+            }
+            SessionCommand::Compact { reply } => {
+                self.reset_run_notifications();
+                self.handles.queue.push(QueueItem::Compact {
+                    run_id: self.app.run_id,
+                });
+                reply.send(Ok(()));
+            }
+            SessionCommand::Run { command, reply } => {
+                reply.send(self.handles.run_command(command));
+            }
+            SessionCommand::SetTitle { title, reply } => {
+                self.app
+                    .state
+                    .session_mut()
+                    .set_title(normalize_title(&title));
+                reply.send(Ok(()));
+            }
+            SessionCommand::Answer {
+                request_id,
+                payload,
+                by,
+                reply,
+            } => {
+                reply.send(Ok(self.handles.answers.answer_as(&request_id, payload, by)));
+            }
+            SessionCommand::ResetHistory { history, reply } => {
+                self.reset_history(history, ctx);
+                reply.send(Ok(()));
+            }
+            SessionCommand::SwitchProfile { name, reply } => {
+                reply.send(self.switch_profile(&name, ctx));
+            }
+            SessionCommand::ReloadSettings { settings, reply } => {
+                self.handles.publish_settings(*settings);
+                reply.send(Ok(()));
+            }
+            SessionCommand::Mcp { command, reply } => {
+                self.handles.send_mcp(command);
+                reply.send(Ok(()));
+            }
+        }
+    }
+
+    fn reset_history(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
+        self.close_peer();
+        self.reset_run_notifications();
+        let lua_handle = self.app.lua_event_handle.clone();
+        let permissions = Arc::clone(&self.app.permissions);
+        self.handles.respawn(
+            history,
+            &ctx.model_slot,
+            ctx.config.clone(),
+            ctx.ui_config.tool_output_lines,
+            &permissions,
+            &mut self.app,
+            lua_handle,
+            Some(Arc::clone(&self.lease)),
+        );
+        self.handles
+            .start_automations(&mut self.app, &ctx.automations, Vec::new());
+        self.install_peer(ctx);
+    }
+
+    fn switch_profile(&mut self, name: &str, ctx: &SpawnCtx) -> Result<(), ControlError> {
+        if self.app.state.system_prompt_profile_name == name {
+            return Ok(());
+        }
+        if ctx.prompt_profile_override.is_some() {
+            return Err(ControlError::Failed(PROFILE_FIXED.into()));
+        }
+        if !self.quiescent() {
+            return Err(ControlError::Failed(PROFILE_BUSY.into()));
+        }
+        let profile = ctx
+            .resolve_bound_profile(Some(name))
+            .map_err(ControlError::Failed)?;
+        let history = self
+            .app
+            .shared_history
+            .as_ref()
+            .map(|history| history.load().messages.as_ref().clone())
+            .unwrap_or_default();
+        self.app.state.system_prompt_profile_name = name.to_owned();
+        self.app.state.system_prompt_profile = profile;
+        self.app.invalidate_permission_authority();
+        self.app.checkpoint_now();
+        self.app.flash(format!("System prompt: {name}"));
+        self.reset_history(history, ctx);
+        self.app.sync_automation_profile();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use arc_swap::ArcSwapOption;
+    use caudra_agent::learning::LearnerHandle;
+    use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
+    use caudra_agent::session::control::{
+        ControlError, ControlReply, LiveCommand, QueueItem, QueuedMessage, SessionCommand,
+        SessionControl, SessionRequest,
+    };
+    use caudra_agent::{ConversationControl, PromptAdmission, SettingsChange};
+    use caudra_automation::request::{AutomationError, AutomationRequest};
+    use caudra_providers::{Message, ThinkingConfig};
+    use caudra_workflow::{WorkflowError, WorkflowRequest};
+    use flume::TryRecvError;
+    use futures_lite::future;
+    use smol::Timer;
+    use test_case::test_case;
+
+    use super::{PROFILE_BUSY, PROFILE_FIXED};
+    use crate::agent::shared_queue;
+    use crate::components::Status;
+    use crate::event_loop::tests::idle_runtime_with_context;
+
+    const EARLIER_TITLE: &str = "earlier controller";
+    const LOCAL_TITLE: &str = "local controller";
+    const LATER_TITLE: &str = "later controller";
+    const PREVIOUS_PROFILE: &str = "previous";
+    const INPUT_TEXT: &str = "prepared input";
+    const INPUT_PREAMBLE: &str = "existing preamble";
+    const SHELL_RESULT: &str = "shell result";
+    const REPLY_DEADLINE: Duration = Duration::from_secs(5);
+    const NO_WORKFLOW_REPLY: &str = "workflow control did not reply";
+    const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
+    const LIVE_TASK: &str = "live-task";
+    const OTHER_TASK: &str = "other-task";
+    const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
+    const LEARNER_PROJECT: &str = "controlled-project";
+
+    #[test_case(false; "unavailable")]
+    #[test_case(true; "running")]
+    fn learner_command_reports_whether_the_runtime_took_the_request(running: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (handle, probe) = LearnerHandle::detached(LEARNER_PROJECT);
+        runtime.app.learner = running.then(|| Arc::new(ArcSwapOption::from_pointee(handle)));
+
+        assert_eq!(
+            runtime.control(|reply| SessionCommand::RunLearner { reply }, &ctx),
+            Ok(running)
+        );
+        assert_eq!(probe.asked_to_run_now(), running);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "idle")]
+    #[test_case(true; "streaming")]
+    fn conversation_switch_preserves_the_main_streaming_gate(streaming: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let control = ConversationControl::default();
+        runtime.app.main_control = Some(control.clone());
+        if streaming {
+            runtime.app.status = Status::Streaming;
+        }
+
+        runtime
+            .control(
+                |reply| SessionCommand::Conversation {
+                    task_id: None,
+                    command: LiveCommand::Switch(Box::new(SettingsChange::thinking(
+                        ThinkingConfig::Off,
+                    ))),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(
+            control
+                .live
+                .take_pending()
+                .and_then(|change| change.thinking),
+            streaming.then_some(ThinkingConfig::Off)
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn conversation_retry_wakes_only_the_selected_task() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let selected = ConversationControl::default();
+        let other = ConversationControl::default();
+        let selected_wait = selected.retry_now.listen();
+        let other_wait = other.retry_now.listen();
+        runtime
+            .app
+            .subagent_controls
+            .insert(LIVE_TASK.into(), selected);
+        runtime
+            .app
+            .subagent_controls
+            .insert(OTHER_TASK.into(), other);
+
+        runtime
+            .control(
+                |reply| SessionCommand::Conversation {
+                    task_id: Some(LIVE_TASK.into()),
+                    command: LiveCommand::RetryNow,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        smol::block_on(future::race(selected_wait, async {
+            Timer::after(REPLY_DEADLINE).await;
+            panic!("{NO_RETRY_WAKE}");
+        }));
+        assert_eq!(smol::block_on(future::poll_once(other_wait)), None);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn local_control_finishes_earlier_requests_before_returning() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (reply, earlier) = ControlReply::channel();
+        runtime
+            .handles
+            .request(
+                SessionCommand::SetTitle {
+                    title: EARLIER_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        runtime
+            .control(
+                |reply| SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(earlier.try_recv(), Ok(Ok(())));
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        assert!(runtime.handles.control_rx.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn local_control_starts_earlier_async_requests_without_waiting_for_their_reply() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        assert!(runtime.handles.workflow_handle().is_none());
+        let (reply, response) = ControlReply::channel();
+        runtime
+            .handles
+            .request(SessionRequest::Workflow {
+                request: WorkflowRequest::List,
+                reply,
+            })
+            .unwrap();
+
+        runtime
+            .control(
+                |reply| SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        let result = smol::block_on(future::race(
+            async { response.recv_async().await.unwrap() },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_WORKFLOW_REPLY}");
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(ControlError::Workflow(WorkflowError::Unavailable))
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn local_control_starts_earlier_automation_requests_without_waiting_for_their_reply() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (reply, response) = ControlReply::channel();
+        runtime
+            .handles
+            .request(SessionRequest::Automation {
+                request: AutomationRequest::List,
+                reply,
+            })
+            .unwrap();
+
+        runtime
+            .control(
+                |reply| SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        let result = smol::block_on(future::race(
+            async { response.recv_async().await.unwrap() },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_AUTOMATION_REPLY}");
+            },
+        ));
+        assert_eq!(
+            result,
+            Err(ControlError::Automation(AutomationError::Unavailable))
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn local_control_stops_before_requests_queued_after_its_reply() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (reply, local) = ControlReply::channel();
+        runtime
+            .handles
+            .request(
+                SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let (reply, later) = ControlReply::channel();
+        runtime
+            .handles
+            .request(
+                SessionCommand::SetTitle {
+                    title: LATER_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        assert_eq!(runtime.drain_control_until(&local, &ctx), Ok(()));
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        assert_eq!(later.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(runtime.handles.control_rx.len(), 1);
+
+        let request = runtime.handles.control_rx.try_recv().unwrap();
+        runtime.apply_control(request, &ctx);
+        assert_eq!(later.try_recv(), Ok(Ok(())));
+        assert_eq!(runtime.app.state.session.title, LATER_TITLE);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "local_request")]
+    #[test_case(true; "external_request")]
+    fn reentrant_control_is_rejected_without_draining_or_mutation(external: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (reply, earlier) = ControlReply::channel();
+        runtime
+            .handles
+            .request(
+                SessionCommand::SetTitle {
+                    title: EARLIER_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let initial_title = runtime.app.state.session.title.clone();
+        runtime.handling_control = true;
+
+        let result = if external {
+            let (reply, response) = ControlReply::channel();
+            runtime.apply_control(
+                SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                }
+                .into(),
+                &ctx,
+            );
+            response.try_recv().unwrap()
+        } else {
+            runtime.control(
+                |reply| SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                },
+                &ctx,
+            )
+        };
+
+        assert_eq!(result, Err(ControlError::Reentrant));
+        assert!(runtime.handling_control);
+        assert_eq!(runtime.app.state.session.title, initial_title);
+        assert_eq!(runtime.handles.control_rx.len(), 1);
+        assert_eq!(earlier.try_recv(), Err(TryRecvError::Empty));
+        runtime.handling_control = false;
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn local_control_survives_an_earlier_same_session_respawn() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let controller = runtime.handles.session_control.clone();
+        let run_id = runtime.app.run_id;
+        let (reply, reset) = ControlReply::channel();
+        controller
+            .request(
+                SessionCommand::ResetHistory {
+                    history: Vec::new(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        runtime
+            .control(
+                |reply| SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(reset.try_recv(), Ok(Ok(())));
+        assert_eq!(runtime.app.run_id, run_id + 1);
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        assert!(!runtime.handling_control);
+        let (reply, later) = ControlReply::channel();
+        controller
+            .request(
+                SessionCommand::SetTitle {
+                    title: LATER_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let request = runtime.handles.control_rx.try_recv().unwrap();
+        runtime.apply_control(request, &ctx);
+        assert_eq!(later.try_recv(), Ok(Ok(())));
+        assert_eq!(runtime.app.state.session.title, LATER_TITLE);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn input_and_compact_controls_keep_the_native_queue_and_shell_preamble() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (queue, receiver) = shared_queue::queue();
+        runtime.handles.queue = queue;
+        let run_id = runtime.app.run_id;
+        let mut input = runtime.app.build_agent_input(&QueuedMessage {
+            text: INPUT_TEXT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        });
+        input.preamble.push(Message::user(INPUT_PREAMBLE.into()));
+        runtime
+            .app
+            .shell
+            .push_result(Message::user(SHELL_RESULT.into()));
+
+        runtime
+            .control(
+                |reply| SessionCommand::SendInput {
+                    input: Box::new(input),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        runtime
+            .control(|reply| SessionCommand::Compact { reply }, &ctx)
+            .unwrap();
+
+        let first = receiver.claim_idle(run_id);
+        let [
+            (
+                _,
+                QueueItem::Message {
+                    input,
+                    run_id: queued_run,
+                    admission,
+                    displayed,
+                    ..
+                },
+            ),
+        ] = first.as_slice()
+        else {
+            panic!("prepared input did not enter the queue");
+        };
+        assert_eq!(input.message, INPUT_TEXT);
+        assert_eq!(*queued_run, run_id);
+        assert_eq!(*admission, PromptAdmission::Queue);
+        assert!(*displayed);
+        assert_eq!(
+            input
+                .preamble
+                .iter()
+                .map(Message::user_text)
+                .collect::<Vec<_>>(),
+            [Some(SHELL_RESULT), Some(INPUT_PREAMBLE)]
+        );
+        assert!(runtime.app.shell.drain_results().is_empty());
+        let second = receiver.claim_idle(run_id);
+        assert!(
+            matches!(second.as_slice(), [(_, QueueItem::Compact { run_id: queued })] if *queued == run_id)
+        );
+        assert!(runtime.handles.queue.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "command_line_override")]
+    #[test_case(true; "active_run")]
+    fn profile_control_preserves_state_when_switch_is_blocked(busy: bool) {
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        let profile = runtime.app.state.system_prompt_profile_name.clone();
+        let run_id = runtime.app.run_id;
+        let expected = if busy {
+            runtime.app.status = Status::Streaming;
+            PROFILE_BUSY
+        } else {
+            ctx.prompt_profile_override = Some(profile.clone());
+            PROFILE_FIXED
+        };
+
+        let result = runtime.control(
+            |reply| SessionCommand::SwitchProfile {
+                name: PREVIOUS_PROFILE.into(),
+                reply,
+            },
+            &ctx,
+        );
+
+        assert_eq!(result, Err(ControlError::Failed(expected.into())));
+        assert_eq!(runtime.app.state.system_prompt_profile_name, profile);
+        assert_eq!(runtime.app.run_id, run_id);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn profile_control_respawns_once_without_reentrant_drain() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.system_prompt_profile_name = PREVIOUS_PROFILE.into();
+        runtime.app.state.system_prompt_profile = Some(Arc::new(SystemPromptProfile::builtin(
+            PREVIOUS_PROFILE,
+            PREVIOUS_PROFILE,
+            String::new(),
+            PREVIOUS_PROFILE,
+        )));
+        let run_id = runtime.app.run_id;
+        let controller = runtime.handles.session_control.clone();
+
+        runtime
+            .control(
+                |reply| SessionCommand::SwitchProfile {
+                    name: BUILTIN_PROFILE_NAME.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(
+            runtime.app.state.system_prompt_profile_name,
+            BUILTIN_PROFILE_NAME
+        );
+        assert!(runtime.app.state.system_prompt_profile.is_none());
+        assert_eq!(runtime.app.run_id, run_id + 1);
+        assert!(!runtime.handling_control);
+        let (reply, response) = ControlReply::channel();
+        controller
+            .request(
+                SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(runtime.drain_control_until(&response, &ctx), Ok(()));
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        runtime.handles.cancel();
+    }
+}

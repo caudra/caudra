@@ -15,7 +15,7 @@ use crate::session::{EnvelopeSender, NativeSubscription, SessionEvents, SessionS
 use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
 use caudra_automation::event::{GoalView, SessionStatus, SessionView, StartedBy, WorkView};
-use caudra_automation::request::{AutomationError, OutboxClaim, SessionSignal};
+use caudra_automation::request::{AutomationError, AutomationRequest, OutboxClaim, SessionSignal};
 use caudra_automation::snapshot::{AutomationEvent, PauseSource, SettleBlocker};
 use caudra_automation::untrusted::Untrusted;
 #[cfg(test)]
@@ -114,6 +114,11 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemP
 use crate::remote_project_context::RemoteProjectContext;
 use crate::restart::{
     self, HeldNotice, InterruptedJob, InterruptedNotice, Interruption, MainState,
+};
+use crate::session::control::{
+    AgentCommand, AutomationControl, AutomationFuture, ControlError, LiveCommand, RunControl,
+    SessionCommand, SessionControl, SessionRequest, UnsupportedControl, WorkflowControl,
+    WorkflowFuture,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -3468,7 +3473,171 @@ impl InteractiveModelRoute {
     }
 }
 
+impl RunControl for InteractiveHandle {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        match command {
+            AgentCommand::Cancel { .. } => {
+                return Err(ControlError::Unsupported(UnsupportedControl::CancelRun));
+            }
+            AgentCommand::CancelAll => {
+                self.cancel_tx
+                    .try_send(())
+                    .map_err(|_| ControlError::Closed)?;
+                self.subagent_cancels.cancel_all();
+            }
+            AgentCommand::CancelSubagent { tool_use_id } => {
+                self.subagent_cancels.cancel_or_precancel(tool_use_id);
+            }
+            AgentCommand::RetryNow => {
+                return Err(ControlError::Unsupported(UnsupportedControl::RetryNow));
+            }
+            AgentCommand::PrefixChanged => self.cache_warmer.stop(WarmStop::PrefixChanged),
+            AgentCommand::CacheWarming(mode) => self.cache_warmer.set_mode(mode),
+        }
+        Ok(())
+    }
+}
+
+impl WorkflowControl for InteractiveHandle {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        let route = Arc::clone(&self.mode_route);
+        let epoch = route.control_epoch.load(Ordering::Acquire);
+        let background = self.background.clone();
+        let workflow = self.workflow.clone();
+        Box::pin(async move {
+            let workflow = workflow.ok_or(WorkflowError::Unavailable)?;
+            if !matches!(
+                &request,
+                WorkflowRequest::Start(_) | WorkflowRequest::Resume { .. }
+            ) {
+                return workflow.request(request).await;
+            }
+            loop {
+                let admission = route.admission.lock().await;
+                if route.control_epoch.load(Ordering::Acquire) != epoch {
+                    return Err(WorkflowError::Internal(STALE_WORKFLOW_CONTROL.into()));
+                }
+                if let Some(_turn) = route.turn.try_lock() {
+                    if let Some(background) = &background {
+                        background.rearm();
+                    }
+                    return workflow.request(request).await;
+                }
+                drop(admission);
+                drop(route.turn.lock().await);
+            }
+        })
+    }
+}
+
+impl AutomationControl for InteractiveHandle {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        let Some(handle) = &self.automations else {
+            return Box::pin(async { Err(AutomationError::Unavailable) });
+        };
+        handle.automation_control(request)
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        if let Some(handle) = &self.automations {
+            handle.automation_signal(signal);
+        }
+    }
+}
+
+impl SessionControl for InteractiveHandle {
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        match request {
+            SessionRequest::Command(command) => self.apply_session_command(command),
+            SessionRequest::Workflow { request, reply } => {
+                let future = self.workflow_control(request);
+                smol::spawn(async move {
+                    reply.send(future.await.map_err(Into::into));
+                })
+                .detach();
+            }
+            SessionRequest::Automation { request, reply } => {
+                let future = self.automation_control(request);
+                smol::spawn(async move {
+                    reply.send(future.await.map_err(Into::into));
+                })
+                .detach();
+            }
+        }
+        Ok(())
+    }
+}
+
 impl InteractiveHandle {
+    fn apply_session_command(&self, command: SessionCommand) {
+        match command {
+            SessionCommand::RunLearner { reply } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Learner)));
+            }
+            SessionCommand::Conversation { command, reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(match command {
+                    LiveCommand::Switch(_) => UnsupportedControl::LiveSwitch,
+                    LiveCommand::RetryNow => UnsupportedControl::RetryNow,
+                })));
+            }
+            SessionCommand::AutomationSignal { signal, reply } => {
+                self.automation_signal(signal);
+                reply.send(Ok(()));
+            }
+            SessionCommand::SendInput { input, reply } => {
+                reply.send(
+                    self.input_tx
+                        .try_send(*input)
+                        .map_err(|_| ControlError::Closed),
+                );
+            }
+            SessionCommand::Compact { reply } => {
+                reply.send(
+                    self.compact_tx
+                        .try_send(())
+                        .map_err(|_| ControlError::Closed),
+                );
+            }
+            SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
+            SessionCommand::SetTitle { title, reply } => {
+                let future = self.set_title(title);
+                smol::spawn(async move {
+                    reply.send(
+                        future
+                            .await
+                            .map_err(|error| ControlError::Failed(error.to_string())),
+                    );
+                })
+                .detach();
+            }
+            SessionCommand::Answer {
+                request_id,
+                payload,
+                by,
+                reply,
+            } => {
+                reply.send(Ok(self.answers.answer_as(&request_id, payload, by)));
+            }
+            SessionCommand::ResetHistory { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(
+                    UnsupportedControl::ResetHistory,
+                )));
+            }
+            SessionCommand::SwitchProfile { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(
+                    UnsupportedControl::SwitchProfile,
+                )));
+            }
+            SessionCommand::ReloadSettings { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(
+                    UnsupportedControl::ReloadSettings,
+                )));
+            }
+            SessionCommand::Mcp { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Mcp)));
+            }
+        }
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
         state_dir: StateDir,
@@ -3668,40 +3837,6 @@ impl InteractiveHandle {
             announce_host(&self.host_events, ended);
         }
         was_engaged
-    }
-
-    pub fn workflow_control(
-        &self,
-        request: WorkflowRequest,
-    ) -> impl Future<Output = Result<WorkflowResponse, WorkflowError>> + Send + 'static + use<>
-    {
-        let route = Arc::clone(&self.mode_route);
-        let epoch = route.control_epoch.load(Ordering::Acquire);
-        let background = self.background.clone();
-        let workflow = self.workflow.clone();
-        async move {
-            let workflow = workflow.ok_or(WorkflowError::Unavailable)?;
-            if !matches!(
-                &request,
-                WorkflowRequest::Start(_) | WorkflowRequest::Resume { .. }
-            ) {
-                return workflow.request(request).await;
-            }
-            loop {
-                let admission = route.admission.lock().await;
-                if route.control_epoch.load(Ordering::Acquire) != epoch {
-                    return Err(WorkflowError::Internal(STALE_WORKFLOW_CONTROL.into()));
-                }
-                if let Some(_turn) = route.turn.try_lock() {
-                    if let Some(background) = &background {
-                        background.rearm();
-                    }
-                    return workflow.request(request).await;
-                }
-                drop(admission);
-                drop(route.turn.lock().await);
-            }
-        }
     }
 
     pub async fn change_remote_directory(&self, path: &str) -> Result<String, String> {
@@ -6179,6 +6314,7 @@ mod tests {
     use caudra_storage::workflow::WorkflowRunStatus;
     use caudra_workflow::{RunStatus, WorkflowError, WorkflowEvent};
     use caudra_workspace::PlanRef;
+    use futures_lite::future;
     use smol::Timer;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -6196,6 +6332,7 @@ mod tests {
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
     use crate::remote_project_context::tests::AssetService;
+    use crate::session::control::{ControlReply, SessionSettings};
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
@@ -6204,10 +6341,10 @@ mod tests {
     use crate::tools::{PermissionScopes, TODOWRITE_TOOL_NAME};
     #[cfg(unix)]
     use crate::types::ToolDoneEvent;
-    use crate::types::{SubagentInfo, TodoPriority, TodoStatus};
+    use crate::types::{Answerer, QuestionEvent, SubagentInfo, TodoPriority, TodoStatus};
     use crate::workflow::store::WorkflowStore;
     use crate::worktree::git::fixture::{Repository, git};
-    use crate::{GoalResult, GoalVerdict, TurnCompleteEvent};
+    use crate::{GoalResult, GoalVerdict, McpCommand, SettingsChange, TurnCompleteEvent};
 
     const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
     const CWD: &str = "/project";
@@ -6224,6 +6361,222 @@ mod tests {
     const FIRST_TODO: &str = "draft the schema";
     const REVISED_TODO: &str = "backfill the rows";
     const CHANGE_PROMPT: &str = "change the files";
+    const CONTROL_RUN_ID: u64 = 42;
+    const CONTROL_TASK_ID: &str = "control-task";
+    const OTHER_CONTROL_TASK_ID: &str = "other-control-task";
+    const CONTROL_ANSWER: &str = "controller answer";
+    const CONTROL_LABEL: &str = "test controller";
+    const CONTROL_DEADLINE: Duration = Duration::from_secs(5);
+    const NO_CONTROL_REPLY: &str = "session control did not reply";
+
+    fn control_handle() -> (TempDir, InteractiveHandle, Receiver<()>) {
+        let temp = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let lease = Arc::new(SessionLease::acquire(&state_dir, session_id()).unwrap());
+        let mut handle = InteractiveHandle::for_test(
+            state_dir,
+            lease,
+            Arc::new(permission_manager()),
+            Arc::default(),
+        );
+        let (sender, receiver) = flume::unbounded();
+        handle.cancel_tx = sender;
+        (temp, handle, receiver)
+    }
+
+    #[test_case(AgentCommand::Cancel { run_id: CONTROL_RUN_ID }, UnsupportedControl::CancelRun; "cancel_specific_run")]
+    #[test_case(AgentCommand::RetryNow, UnsupportedControl::RetryNow; "retry_now")]
+    fn unsupported_run_control_has_no_side_effects(
+        command: AgentCommand,
+        unsupported: UnsupportedControl,
+    ) {
+        let (_temp, handle, cancel) = control_handle();
+        let (trigger, token) = CancelToken::new();
+        handle
+            .subagent_cancels
+            .insert(CONTROL_TASK_ID.into(), trigger);
+        let control: &dyn RunControl = &handle;
+
+        assert_eq!(
+            control.run_command(command),
+            Err(ControlError::Unsupported(unsupported))
+        );
+        assert!(!token.is_cancelled());
+        assert!(cancel.is_empty());
+    }
+
+    #[test]
+    fn run_control_cancels_main_and_subagents() {
+        let (_temp, handle, cancel) = control_handle();
+        let (trigger, token) = CancelToken::new();
+        handle
+            .subagent_cancels
+            .insert(CONTROL_TASK_ID.into(), trigger);
+        let control: &dyn RunControl = &handle;
+
+        control.run_command(AgentCommand::CancelAll).unwrap();
+
+        assert_eq!(cancel.try_recv(), Ok(()));
+        assert!(token.is_cancelled());
+    }
+
+    #[test_case(|reply| SessionCommand::ResetHistory { history: Vec::new(), reply }, UnsupportedControl::ResetHistory; "reset_history")]
+    #[test_case(|reply| SessionCommand::SwitchProfile { name: CONTROL_LABEL.into(), reply }, UnsupportedControl::SwitchProfile; "switch_profile")]
+    #[test_case(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }, UnsupportedControl::Mcp; "mcp")]
+    #[test_case(|reply| SessionCommand::ReloadSettings { settings: Box::new(SessionSettings { config: AgentConfig::default(), prompt_profiles: Arc::default(), mcp: None }), reply }, UnsupportedControl::ReloadSettings; "reload_settings")]
+    #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, UnsupportedControl::LiveSwitch; "live_switch")]
+    #[test_case(|reply| SessionCommand::Conversation { task_id: Some(CONTROL_TASK_ID.into()), command: LiveCommand::RetryNow, reply }, UnsupportedControl::RetryNow; "retry_task")]
+    fn session_control_reports_unsupported_in_its_reply(
+        request: fn(ControlReply<()>) -> SessionCommand,
+        unsupported: UnsupportedControl,
+    ) {
+        let (_temp, handle, cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        let control: &dyn SessionControl = &handle;
+
+        control.request(request(reply).into()).unwrap();
+
+        assert_eq!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(unsupported)))
+        );
+        assert!(cancel.is_empty());
+    }
+
+    #[test]
+    fn session_control_reports_the_unexposed_learner_handle() {
+        let (_temp, handle, _cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        let control: &dyn SessionControl = &handle;
+        control
+            .request(SessionCommand::RunLearner { reply }.into())
+            .unwrap();
+        assert_eq!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(UnsupportedControl::Learner)))
+        );
+    }
+
+    #[test]
+    fn session_control_answers_through_the_broker_once_with_attribution() {
+        let (_temp, handle, _cancel) = control_handle();
+        let (sender, events) = flume::unbounded();
+        let request = smol::block_on(handle.answers.ask(
+            &EventSender::new(sender, CONTROL_RUN_ID),
+            QuestionEvent::default(),
+        ));
+        events.try_recv().unwrap();
+        let by = Answerer::Controller {
+            label: CONTROL_LABEL.into(),
+        };
+        let control: &dyn SessionControl = &handle;
+
+        for accepted in [true, false] {
+            let (reply, response) = ControlReply::channel();
+            control
+                .request(
+                    SessionCommand::Answer {
+                        request_id: request.request_id().into(),
+                        payload: CONTROL_ANSWER.into(),
+                        by: by.clone(),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            assert_eq!(response.try_recv(), Ok(Ok(accepted)));
+        }
+
+        assert_eq!(request.try_recv().unwrap(), CONTROL_ANSWER);
+        let AgentEvent::QuestionResolved {
+            request_id,
+            by: resolved_by,
+        } = events.try_recv().unwrap().event
+        else {
+            panic!("answer did not publish its resolution");
+        };
+        assert_eq!(request_id, request.request_id());
+        assert_eq!(resolved_by, by);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn session_control_delivers_input_and_compaction_to_the_existing_channels() {
+        let (_temp, mut handle, _cancel) = control_handle();
+        let (input, inputs) = flume::unbounded();
+        let (compact, compactions) = flume::unbounded();
+        handle.input_tx = input;
+        handle.compact_tx = compact;
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::SendInput {
+                    input: Box::new(prompt(CHANGE_PROMPT)),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert_eq!(inputs.try_recv().unwrap().message, CHANGE_PROMPT);
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(SessionCommand::Compact { reply }.into())
+            .unwrap();
+        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert_eq!(compactions.try_recv(), Ok(()));
+    }
+
+    #[test_case(false; "input")]
+    #[test_case(true; "compact")]
+    fn session_control_reports_closed_input_channels(compact: bool) {
+        let (_temp, handle, _cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        let request = if compact {
+            SessionCommand::Compact { reply }
+        } else {
+            SessionCommand::SendInput {
+                input: Box::new(prompt(CHANGE_PROMPT)),
+                reply,
+            }
+        };
+
+        handle.request(request.into()).unwrap();
+
+        assert_eq!(response.try_recv(), Ok(Err(ControlError::Closed)));
+    }
+
+    #[test_case(false; "registered")]
+    #[test_case(true; "precancelled")]
+    fn run_control_cancels_only_the_target_subagent(precancel: bool) {
+        let (_temp, handle, cancel) = control_handle();
+        let (other_trigger, other_token) = CancelToken::new();
+        handle
+            .subagent_cancels
+            .insert(OTHER_CONTROL_TASK_ID.into(), other_trigger);
+        let (trigger, token) = CancelToken::new();
+        if precancel {
+            handle
+                .run_command(AgentCommand::CancelSubagent {
+                    tool_use_id: CONTROL_TASK_ID.into(),
+                })
+                .unwrap();
+        }
+        handle
+            .subagent_cancels
+            .insert(CONTROL_TASK_ID.into(), trigger);
+        if !precancel {
+            handle
+                .run_command(AgentCommand::CancelSubagent {
+                    tool_use_id: CONTROL_TASK_ID.into(),
+                })
+                .unwrap();
+        }
+
+        assert!(token.is_cancelled());
+        assert!(!other_token.is_cancelled());
+        assert!(cancel.is_empty());
+    }
 
     #[test_case(None, None, "built"; "built_prompt")]
     #[test_case(Some("override"), None, "override"; "override_is_exact")]
@@ -10313,6 +10666,54 @@ return { report: first.output };
             args: None,
             origin: ArmOrigin::Manual,
         }
+    }
+
+    #[test]
+    fn session_control_automation_signals_and_requests_reach_the_live_runtime() {
+        smol::block_on(future::race(
+            async {
+                let session = AutomatedSession::new();
+                let handle = session.spawn(AutomationsConfig::default()).await;
+                let control: &dyn SessionControl = &handle;
+                let runtime = handle.automations.as_ref().expect(NO_AUTOMATIONS);
+
+                control.automation_signal(SessionSignal::Pause {
+                    by: PauseSource::User,
+                });
+                control
+                    .automation_control(AutomationRequest::List)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    runtime
+                        .state()
+                        .session
+                        .controls
+                        .pause
+                        .as_ref()
+                        .map(|pause| &pause.source),
+                    Some(&PauseSource::User)
+                );
+
+                let (reply, response) = ControlReply::channel();
+                control
+                    .request(SessionRequest::Automation {
+                        request: AutomationRequest::Resume,
+                        reply,
+                    })
+                    .unwrap();
+                assert!(matches!(
+                    response.recv_async().await.unwrap(),
+                    Ok(AutomationResponse::Controls(_))
+                ));
+                assert!(runtime.state().session.controls.pause.is_none());
+                eof(handle).await;
+            },
+            async {
+                Timer::after(CONTROL_DEADLINE).await;
+                panic!("{NO_CONTROL_REPLY}");
+            },
+        ));
     }
 
     #[test]

@@ -24,6 +24,11 @@ use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
 use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_project_context};
 use caudra_agent::restart::{self, DanglingCall, RestoredWork};
+pub(crate) use caudra_agent::session::control::AgentCommand;
+use caudra_agent::session::control::{
+    AutomationControl, AutomationFuture, ControlError, QueueControl, RunControl, RunController,
+    SessionControl, SessionController, SessionRequest, WorkflowControl, WorkflowFuture,
+};
 use caudra_agent::tools::{PathLocks, ToolContext};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::{WorkflowHandle, WorkspaceRebind, prepare_workspace_transition};
@@ -33,9 +38,11 @@ use caudra_agent::{
     SharedHistory, SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_automation::event::SessionView;
-use caudra_automation::request::ProfileArming;
+use caudra_automation::request::{
+    AutomationError, AutomationRequest, ProfileArming, SessionSignal,
+};
 use caudra_automation::snapshot::AutomationEvent;
-use caudra_config::{AutomationsConfig, CacheWarmingMode, FeatureFlags, ModelPolicy};
+use caudra_config::{AutomationsConfig, FeatureFlags, ModelPolicy};
 use caudra_lua::EventHandle;
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -43,6 +50,7 @@ use caudra_storage::id::SessionRef;
 use caudra_storage::local_documents::LocalDocumentStore;
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::tool_outputs::ToolOutputStore;
+use caudra_workflow::{WorkflowError, WorkflowRequest};
 use caudra_workspace::WorkspaceSession;
 use futures_lite::future;
 use jiff::Timestamp;
@@ -244,31 +252,15 @@ impl From<&RequestPrefix> for BtwPrompt {
 
 pub(crate) type SharedBtwPrompt = Arc<ArcSwap<BtwPrompt>>;
 
-pub(crate) enum AgentCommand {
-    Cancel {
-        run_id: u64,
-    },
-    CancelAll,
-    CancelSubagent {
-        tool_use_id: String,
-    },
-    /// Stop waiting out a retry backoff and try again now.
-    RetryNow,
-    /// The next request sends different thinking or speed settings, so the
-    /// cache the last one wrote will not be read again.
-    PrefixChanged,
-    /// The config's `cache_warming` as it now reads, applied at once so
-    /// turning it off also ends warming between runs.
-    CacheWarming(CacheWarmingMode),
-}
-
-/// Input channels (`cmd_tx`, `queue`) are per-agent, so an old
+/// Input channels (`run_control`, `queue`) are per-agent, so an old
 /// loop can never steal new input. The output channel (`agent_tx`/`agent_rx`)
 /// is per-tab: `respawn` reuses it, so anyone still holding a sender (a Lua
 /// restore reply, a click, an old agent winding down) can always deliver.
 /// Stale events are filtered by `run_id`, not by killing the channel.
 pub(crate) struct AgentHandles {
-    pub(crate) cmd_tx: flume::Sender<AgentCommand>,
+    run_control: RunController,
+    pub(crate) session_control: SessionController,
+    pub(crate) control_rx: flume::Receiver<SessionRequest>,
     pub(crate) agent_rx: NativeSubscription,
     pub(crate) agent_tx: EnvelopeSender,
     pub(crate) events: SessionEvents,
@@ -324,6 +316,42 @@ pub(crate) struct AgentHandles {
     local_documents: Option<Arc<LocalDocumentStore>>,
     settings: LiveSettings,
     task: smol::Task<()>,
+}
+
+impl RunControl for AgentHandles {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        self.run_control.run_command(command)
+    }
+}
+
+impl SessionControl for AgentHandles {
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        self.session_control.request(request)
+    }
+}
+
+impl WorkflowControl for AgentHandles {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        let Some(workflow) = self.workflow_handle() else {
+            return Box::pin(async { Err(WorkflowError::Unavailable) });
+        };
+        workflow.workflow_control(request)
+    }
+}
+
+impl AutomationControl for AgentHandles {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        let Some(automation) = &self.automation else {
+            return Box::pin(async { Err(AutomationError::Unavailable) });
+        };
+        automation.handle().automation_control(request)
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        if let Some(automation) = &self.automation {
+            automation.handle().automation_signal(signal);
+        }
+    }
 }
 
 impl AgentHandles {
@@ -429,9 +457,7 @@ impl AgentHandles {
         if self.mcp_handle.is_none() {
             self.mcp_handle.clone_from(&settings.mcp);
         }
-        let _ = self
-            .cmd_tx
-            .try_send(AgentCommand::CacheWarming(settings.config.cache_warming));
+        let _ = self.run_command(AgentCommand::CacheWarming(settings.config.cache_warming));
         self.settings.publish(settings);
     }
 
@@ -545,7 +571,7 @@ impl AgentHandles {
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
         app.answers = Some(Arc::clone(&self.answers));
-        app.cmd_tx = Some(self.cmd_tx.clone());
+        app.run_control = Some(self.run_control.clone());
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.rewrite_generation;
         app.agent_first_run_id = app.run_id;
@@ -591,7 +617,7 @@ impl AgentHandles {
 
     pub(crate) fn cancel(mut self) {
         self.shutdown_automations();
-        let _ = self.cmd_tx.try_send(AgentCommand::CancelAll);
+        let _ = self.run_command(AgentCommand::CancelAll);
     }
 
     pub(crate) fn rebind_workspace(
@@ -787,6 +813,10 @@ impl AgentHandles {
         );
         new.interrupted = interrupted;
         mem::swap(&mut new.agent_rx, &mut self.agent_rx);
+        if same_session {
+            mem::swap(&mut new.session_control, &mut self.session_control);
+            mem::swap(&mut new.control_rx, &mut self.control_rx);
+        }
         let old = mem::replace(self, new);
         self.automation = match automation {
             Some(started_without) if !workflow_kept && self.workflow.is_some() => {
@@ -804,7 +834,7 @@ impl AgentHandles {
         app.refresh_workflow_cards();
         app.flush_restored_queue();
         if same_session {
-            let _ = old.cmd_tx.try_send(AgentCommand::Cancel {
+            let _ = old.run_command(AgentCommand::Cancel {
                 run_id: app.run_id - 1,
             });
         } else {
@@ -916,7 +946,8 @@ fn spawn_agent_internal(
             }
         })
     });
-    let (cmd_tx, cmd_rx) = flume::unbounded::<AgentCommand>();
+    let (run_control, cmd_rx) = RunController::channel();
+    let (session_control, control_rx) = SessionController::channel();
     let answers = match &workflow {
         WorkflowSlot::Reuse(current) => current.answer_channel(),
         WorkflowSlot::Fresh(_) => answer_channel(),
@@ -1055,7 +1086,9 @@ fn spawn_agent_internal(
     });
 
     AgentHandles {
-        cmd_tx,
+        run_control,
+        session_control,
+        control_rx,
         agent_rx,
         agent_tx,
         events,

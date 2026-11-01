@@ -1,17 +1,7 @@
 use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::{AgentConfig, McpHandle};
-
-/// Settings read from files that changed while a session runs.
-#[derive(Clone)]
-pub(crate) struct Settings {
-    pub(crate) config: AgentConfig,
-    pub(crate) prompt_profiles: Arc<PromptProfileCatalog>,
-    /// The MCP manager, which a session that started without one adopts.
-    pub(crate) mcp: Option<McpHandle>,
-}
+pub(crate) use caudra_agent::session::control::SessionSettings as Settings;
 
 /// Where the event loop leaves [`Settings`] for one session's loop, which
 /// adopts the latest when its next turn starts.

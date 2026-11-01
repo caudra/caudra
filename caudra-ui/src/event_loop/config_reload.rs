@@ -15,6 +15,7 @@ use caudra_agent::decisions::{Decisions, PERMISSION_QUESTION_FILE, resolve_activ
 use caudra_agent::mcp::config::try_load_config;
 use caudra_agent::mcp::start_with_config;
 use caudra_agent::prompt::profile::{PROFILE_EXTENSION, PromptProfileCatalog};
+use caudra_agent::session::control::SessionCommand;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill;
 use caudra_config::config_file::{global_config_path, project_config_path};
@@ -825,11 +826,17 @@ impl EventLoop<'_> {
 
     fn publish_settings(&mut self) {
         for runtime in &mut self.sessions {
-            runtime.handles.publish_settings(Settings {
+            let settings = Box::new(Settings {
                 config: self.ctx.config.clone(),
                 prompt_profiles: Arc::clone(&self.ctx.prompt_profiles),
                 mcp: self.ctx.mcp_handle.clone(),
             });
+            if let Err(error) = runtime.control(
+                |reply| SessionCommand::ReloadSettings { settings, reply },
+                &self.ctx,
+            ) {
+                runtime.app.flash(error.to_string());
+            }
         }
     }
 

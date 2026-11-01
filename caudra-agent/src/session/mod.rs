@@ -1,3 +1,4 @@
+pub mod control;
 pub mod events;
 mod sender;
 pub mod snapshot;

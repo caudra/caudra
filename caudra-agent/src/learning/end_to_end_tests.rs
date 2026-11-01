@@ -46,6 +46,7 @@ use crate::history::tests::{seed, seeded_text, stamped};
 use crate::memory::compactor::Ledger;
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::permissions::{PermissionManager, PermissionMode};
+use crate::session::control::LearnerControl;
 use crate::tools::native;
 use crate::tools::test_support::stub_ctx_with_permissions;
 use crate::types::{AgentEvent, EventSender};

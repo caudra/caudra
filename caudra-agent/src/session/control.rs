@@ -1,0 +1,599 @@
+use std::future::Future;
+use std::ops::Range;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use caudra_automation::request::{
+    AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
+};
+use caudra_config::CacheWarmingMode;
+use caudra_providers::HistoryItem;
+use caudra_storage::sessions::StoredMode;
+use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
+
+use crate::automation::handle::AutomationHandle;
+use crate::prompt::profile::PromptProfileCatalog;
+use crate::types::Answerer;
+use crate::workflow::WorkflowHandle;
+use crate::{
+    AgentConfig, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource, McpCommand,
+    McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange,
+};
+
+pub enum AgentCommand {
+    Cancel { run_id: u64 },
+    CancelAll,
+    CancelSubagent { tool_use_id: String },
+    RetryNow,
+    PrefixChanged,
+    CacheWarming(CacheWarmingMode),
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum UnsupportedControl {
+    #[error("cancel a specific run")]
+    CancelRun,
+    #[error("retry immediately")]
+    RetryNow,
+    #[error("change a running conversation's settings")]
+    LiveSwitch,
+    #[error("run the learner on demand")]
+    Learner,
+    #[error("replace the session history")]
+    ResetHistory,
+    #[error("switch the system prompt profile")]
+    SwitchProfile,
+    #[error("reload live settings")]
+    ReloadSettings,
+    #[error("change MCP servers")]
+    Mcp,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ControlError {
+    #[error("The session has ended")]
+    Closed,
+    #[error("This session runtime cannot {0}")]
+    Unsupported(UnsupportedControl),
+    #[error("A session request is already being handled")]
+    Reentrant,
+    #[error("{0}")]
+    Failed(String),
+    #[error(transparent)]
+    Workflow(#[from] WorkflowError),
+    #[error(transparent)]
+    Automation(#[from] AutomationError),
+}
+
+impl From<ControlError> for WorkflowError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Closed => Self::Unavailable,
+            ControlError::Workflow(error) => error,
+            error => Self::Internal(error.to_string()),
+        }
+    }
+}
+
+impl From<ControlError> for AutomationError {
+    fn from(error: ControlError) -> Self {
+        match error {
+            ControlError::Closed => Self::Unavailable,
+            ControlError::Automation(error) => error,
+            error => Self::Internal(error.to_string()),
+        }
+    }
+}
+
+pub trait RunControl: Send + Sync {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError>;
+}
+
+pub enum LiveCommand {
+    Switch(Box<SettingsChange>),
+    RetryNow,
+}
+
+pub trait LiveControl: Send + Sync {
+    fn live_command(&self, command: LiveCommand);
+}
+
+pub trait LearnerControl: Send + Sync {
+    /// Bypasses the spacing between runs. False once the learner is gone.
+    fn run_now(&self) -> bool;
+}
+
+impl LiveControl for ConversationControl {
+    fn live_command(&self, command: LiveCommand) {
+        match command {
+            LiveCommand::Switch(change) => self.live.request(*change),
+            LiveCommand::RetryNow => self.retry_now.notify(),
+        }
+    }
+}
+
+pub type WorkflowFuture =
+    Pin<Box<dyn Future<Output = Result<WorkflowResponse, WorkflowError>> + Send>>;
+
+pub trait WorkflowControl: Send + Sync {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture;
+}
+
+impl WorkflowControl for WorkflowHandle {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        let handle = self.clone();
+        Box::pin(async move { handle.request(request).await })
+    }
+}
+
+pub type AutomationFuture =
+    Pin<Box<dyn Future<Output = Result<AutomationResponse, AutomationError>> + Send>>;
+
+pub trait AutomationControl: Send + Sync {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture;
+    fn automation_signal(&self, signal: SessionSignal);
+}
+
+impl AutomationControl for AutomationHandle {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        let handle = self.clone();
+        Box::pin(async move { handle.request(request).await })
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        self.signal(signal);
+    }
+}
+
+#[derive(Clone)]
+pub struct RunController(flume::Sender<AgentCommand>);
+
+impl RunController {
+    pub fn channel() -> (Self, flume::Receiver<AgentCommand>) {
+        let (sender, receiver) = flume::unbounded();
+        (Self(sender), receiver)
+    }
+}
+
+impl RunControl for RunController {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        self.0.try_send(command).map_err(|_| ControlError::Closed)
+    }
+}
+
+pub struct ControlReply<T>(Option<flume::Sender<Result<T, ControlError>>>);
+
+impl<T> ControlReply<T> {
+    pub fn channel() -> (Self, flume::Receiver<Result<T, ControlError>>) {
+        let (sender, receiver) = flume::bounded(1);
+        (Self(Some(sender)), receiver)
+    }
+
+    pub fn ignored() -> Self {
+        Self(None)
+    }
+
+    pub fn send(self, result: Result<T, ControlError>) {
+        if let Some(sender) = self.0 {
+            let _ = sender.try_send(result);
+        }
+    }
+}
+
+pub enum SessionCommand {
+    RunLearner {
+        reply: ControlReply<bool>,
+    },
+    Conversation {
+        task_id: Option<String>,
+        command: LiveCommand,
+        reply: ControlReply<()>,
+    },
+    SendInput {
+        input: Box<AgentInput>,
+        reply: ControlReply<()>,
+    },
+    Compact {
+        reply: ControlReply<()>,
+    },
+    Run {
+        command: AgentCommand,
+        reply: ControlReply<()>,
+    },
+    SetTitle {
+        title: String,
+        reply: ControlReply<()>,
+    },
+    Answer {
+        request_id: String,
+        payload: String,
+        by: Answerer,
+        reply: ControlReply<bool>,
+    },
+    ResetHistory {
+        history: Vec<HistoryItem>,
+        reply: ControlReply<()>,
+    },
+    SwitchProfile {
+        name: String,
+        reply: ControlReply<()>,
+    },
+    ReloadSettings {
+        settings: Box<SessionSettings>,
+        reply: ControlReply<()>,
+    },
+    Mcp {
+        command: McpCommand,
+        reply: ControlReply<()>,
+    },
+    AutomationSignal {
+        signal: SessionSignal,
+        reply: ControlReply<()>,
+    },
+}
+
+pub enum SessionRequest {
+    Command(SessionCommand),
+    Workflow {
+        request: WorkflowRequest,
+        reply: ControlReply<WorkflowResponse>,
+    },
+    Automation {
+        request: AutomationRequest,
+        reply: ControlReply<AutomationResponse>,
+    },
+}
+
+impl From<SessionCommand> for SessionRequest {
+    fn from(command: SessionCommand) -> Self {
+        Self::Command(command)
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionSettings {
+    pub config: AgentConfig,
+    pub prompt_profiles: Arc<PromptProfileCatalog>,
+    pub mcp: Option<McpHandle>,
+}
+
+impl SessionCommand {
+    pub fn reject(self, error: ControlError) {
+        match self {
+            Self::Conversation { reply, .. }
+            | Self::SendInput { reply, .. }
+            | Self::Compact { reply }
+            | Self::Run { reply, .. }
+            | Self::SetTitle { reply, .. }
+            | Self::ResetHistory { reply, .. }
+            | Self::SwitchProfile { reply, .. }
+            | Self::ReloadSettings { reply, .. }
+            | Self::Mcp { reply, .. }
+            | Self::AutomationSignal { reply, .. } => reply.send(Err(error)),
+            Self::Answer { reply, .. } | Self::RunLearner { reply } => reply.send(Err(error)),
+        }
+    }
+}
+
+impl SessionRequest {
+    pub fn reject(self, error: ControlError) {
+        match self {
+            Self::Command(command) => command.reject(error),
+            Self::Workflow { reply, .. } => reply.send(Err(error)),
+            Self::Automation { reply, .. } => reply.send(Err(error)),
+        }
+    }
+}
+
+pub trait SessionControl: RunControl + WorkflowControl + AutomationControl {
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
+}
+
+#[derive(Clone)]
+pub struct SessionController(flume::Sender<SessionRequest>);
+
+impl SessionController {
+    pub fn channel() -> (Self, flume::Receiver<SessionRequest>) {
+        let (sender, receiver) = flume::unbounded();
+        (Self(sender), receiver)
+    }
+}
+
+impl RunControl for SessionController {
+    fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        self.request(
+            SessionCommand::Run {
+                command,
+                reply: ControlReply::ignored(),
+            }
+            .into(),
+        )
+    }
+}
+
+impl WorkflowControl for SessionController {
+    fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
+        let controller = self.clone();
+        Box::pin(async move {
+            let (reply, response) = ControlReply::channel();
+            controller.request(SessionRequest::Workflow { request, reply })?;
+            response
+                .recv_async()
+                .await
+                .map_err(|_| WorkflowError::Unavailable)?
+                .map_err(Into::into)
+        })
+    }
+}
+
+impl AutomationControl for SessionController {
+    fn automation_control(&self, request: AutomationRequest) -> AutomationFuture {
+        let controller = self.clone();
+        Box::pin(async move {
+            let (reply, response) = ControlReply::channel();
+            controller.request(SessionRequest::Automation { request, reply })?;
+            response
+                .recv_async()
+                .await
+                .map_err(|_| AutomationError::Unavailable)?
+                .map_err(Into::into)
+        })
+    }
+
+    fn automation_signal(&self, signal: SessionSignal) {
+        let _ = self.request(
+            SessionCommand::AutomationSignal {
+                signal,
+                reply: ControlReply::ignored(),
+            }
+            .into(),
+        );
+    }
+}
+
+impl SessionControl for SessionController {
+    fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        self.0.try_send(request).map_err(|_| ControlError::Closed)
+    }
+}
+
+pub struct QueuedMessage {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub mentions: Vec<Mention>,
+    pub commits: Vec<CommitRef>,
+    pub paste_ranges: Vec<Range<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPrompt {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub paste_ranges: Vec<Range<usize>>,
+    pub admission: PromptAdmission,
+    pub mode: Option<StoredMode>,
+}
+
+pub struct QueueDraft {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+    pub paste_ranges: Vec<Range<usize>>,
+}
+
+pub enum QueueItem {
+    Message {
+        text: String,
+        image_count: usize,
+        paste_ranges: Vec<Range<usize>>,
+        input: Box<AgentInput>,
+        run_id: u64,
+        admission: PromptAdmission,
+        /// An immediate submission is already visible; a deferred one is drawn when consumed.
+        displayed: bool,
+    },
+    Compact {
+        run_id: u64,
+    },
+}
+
+impl QueueItem {
+    pub fn run_id(&self) -> u64 {
+        match self {
+            Self::Message { run_id, .. } | Self::Compact { run_id } => *run_id,
+        }
+    }
+}
+
+pub trait QueueControl: Send + Sync {
+    fn wake_dispatch(&self);
+    fn allow_next_turn(&self, ready: bool);
+    fn set_execution_mode(&self, mode: AgentMode);
+    fn request_adoption(&self, input: AgentInput);
+    fn push(&self, entry: QueueItem) -> QueueItemId;
+    fn restore_pending(
+        &self,
+        entries: &mut dyn Iterator<Item = QueueItem>,
+        delivery: QueueDelivery,
+        ready: bool,
+    );
+    fn remove_id(&self, id: QueueItemId) -> Option<QueueItem>;
+    fn begin_edit(&self, id: QueueItemId) -> Option<QueueDraft>;
+    fn finish_edit(&self, id: QueueItemId, message: QueuedMessage) -> bool;
+    fn cancel_edit(&self, id: QueueItemId) -> bool;
+    fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool;
+    fn move_up(&self, id: QueueItemId) -> bool;
+    fn move_down(&self, id: QueueItemId) -> bool;
+    fn clear(&self);
+    fn replace(
+        &self,
+        cancelled_run_id: u64,
+        run_id: u64,
+        replacement: QueueItem,
+    ) -> (QueueItemId, bool);
+    fn update_pending_replacement(
+        &self,
+        run_id: u64,
+        replacement: QueueItem,
+    ) -> Result<QueueItemId, Box<QueueItem>>;
+    fn resume(&self);
+    fn set_delivery(&self, delivery: QueueDelivery);
+    fn toggle_delivery(&self) -> QueueDelivery;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use caudra_automation::request::{
+        AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
+    };
+    use caudra_automation::snapshot::PauseSource;
+    use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
+    use futures_lite::future;
+    use smol::Timer;
+    use test_case::test_case;
+
+    use super::{
+        AgentCommand, ControlError, RunControl, RunController, SessionCommand, SessionControl,
+        SessionController, SessionRequest,
+    };
+
+    const WORKFLOW_RUN: &str = "controlled-workflow";
+    const WORKFLOW_STORAGE_ERROR: &str = "workflow storage unavailable";
+    const REPLY_DEADLINE: Duration = Duration::from_secs(5);
+    const NO_WORKFLOW_REPLY: &str = "workflow control did not reply";
+    const AUTOMATION_NAME: &str = "controlled-automation";
+    const AUTOMATION_STORAGE_ERROR: &str = "automation storage unavailable";
+    const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
+
+    #[test]
+    fn run_controller_reports_closed_receiver() {
+        let (controller, receiver) = RunController::channel();
+        drop(receiver);
+        let control: &dyn RunControl = &controller;
+
+        assert_eq!(
+            control.run_command(AgentCommand::CancelAll),
+            Err(ControlError::Closed)
+        );
+    }
+
+    #[test_case(Ok(WorkflowResponse::Ack); "success")]
+    #[test_case(Err(WorkflowError::Storage(WORKFLOW_STORAGE_ERROR.into())); "typed_failure")]
+    fn workflow_control_keeps_the_request_and_typed_result(
+        expected: Result<WorkflowResponse, WorkflowError>,
+    ) {
+        let (controller, requests) = SessionController::channel();
+        let control: &dyn SessionControl = &controller;
+        let result = smol::block_on(future::race(
+            async {
+                let (result, ()) = future::zip(
+                    control.workflow_control(WorkflowRequest::Stop {
+                        run_id: WORKFLOW_RUN.into(),
+                    }),
+                    async {
+                        let SessionRequest::Workflow { request, reply } =
+                            requests.recv_async().await.unwrap()
+                        else {
+                            panic!("workflow request changed its kind");
+                        };
+                        assert_eq!(
+                            request,
+                            WorkflowRequest::Stop {
+                                run_id: WORKFLOW_RUN.into()
+                            }
+                        );
+                        reply.send(expected.clone().map_err(Into::into));
+                    },
+                )
+                .await;
+                result
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_WORKFLOW_REPLY}");
+            },
+        ));
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn workflow_controller_reports_closed_receiver() {
+        let (controller, receiver) = SessionController::channel();
+        drop(receiver);
+        let control: &dyn SessionControl = &controller;
+
+        assert_eq!(
+            smol::block_on(control.workflow_control(WorkflowRequest::List)),
+            Err(WorkflowError::Unavailable),
+        );
+    }
+
+    #[test_case(Ok(AutomationResponse::Ack); "success")]
+    #[test_case(Err(AutomationError::Storage(AUTOMATION_STORAGE_ERROR.into())); "typed_failure")]
+    fn automation_control_keeps_signal_order_and_typed_result(
+        expected: Result<AutomationResponse, AutomationError>,
+    ) {
+        let (controller, requests) = SessionController::channel();
+        let control: &dyn SessionControl = &controller;
+        control.automation_signal(SessionSignal::Pause {
+            by: PauseSource::User,
+        });
+        let result = smol::block_on(future::race(
+            async {
+                let (result, ()) = future::zip(
+                    control.automation_control(AutomationRequest::Disarm {
+                        name: AUTOMATION_NAME.into(),
+                    }),
+                    async {
+                        let SessionRequest::Command(SessionCommand::AutomationSignal {
+                            signal,
+                            reply,
+                        }) = requests.recv_async().await.unwrap()
+                        else {
+                            panic!("automation signal changed its kind");
+                        };
+                        assert_eq!(
+                            signal,
+                            SessionSignal::Pause {
+                                by: PauseSource::User
+                            }
+                        );
+                        reply.send(Ok(()));
+                        let SessionRequest::Automation { request, reply } =
+                            requests.recv_async().await.unwrap()
+                        else {
+                            panic!("automation request changed its kind");
+                        };
+                        assert_eq!(
+                            request,
+                            AutomationRequest::Disarm {
+                                name: AUTOMATION_NAME.into()
+                            }
+                        );
+                        reply.send(expected.clone().map_err(Into::into));
+                    },
+                )
+                .await;
+                result
+            },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_AUTOMATION_REPLY}");
+            },
+        ));
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn automation_controller_reports_closed_receiver() {
+        let (controller, receiver) = SessionController::channel();
+        drop(receiver);
+        let control: &dyn SessionControl = &controller;
+
+        assert_eq!(
+            smol::block_on(control.automation_control(AutomationRequest::List)),
+            Err(AutomationError::Unavailable),
+        );
+    }
+}
