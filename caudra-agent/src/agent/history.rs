@@ -184,6 +184,14 @@ impl History {
         self.archived.iter().chain(self.active_items())
     }
 
+    /// Every call id the session used, across compaction seams.
+    pub(super) fn call_ids(&self) -> impl Iterator<Item = &str> {
+        self.transcript().filter_map(|item| match &item.kind {
+            HistoryItemKind::ToolCall { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+    }
+
     pub fn latest_user_request(&self) -> Option<&str> {
         self.user_requests().next()
     }

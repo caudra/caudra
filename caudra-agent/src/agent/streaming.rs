@@ -13,6 +13,7 @@ use caudra_storage::log::target;
 use serde_json::Value;
 use tracing::{info, warn};
 
+use super::call_ids::CallIds;
 use super::live_switch::LiveSwitch;
 use super::speculative::SpeculativeRuns;
 use super::tool_body::BodyStream;
@@ -54,11 +55,12 @@ fn canonicalize_tool_names(message: &mut Message) {
 }
 
 /// Streamed assistant text plus one duration per contiguous run of thinking
-/// deltas, in emission order.
+/// deltas, in emission order, and the ids the stream's calls went by.
 struct ForwardedStream {
     streamed: String,
     reasoning: Vec<ForwardedReasoning>,
     forwarded: bool,
+    call_ids: CallIds,
 }
 
 /// What one fragment changed on screen, if anything.
@@ -313,6 +315,7 @@ async fn forward_provider_events(
     event_tx: Option<&EventSender>,
     progress_only: bool,
     speculative: Option<Arc<SpeculativeRuns>>,
+    mut call_ids: CallIds,
 ) -> ForwardedStream {
     let mut streamed = String::new();
     let mut reasoning = Vec::new();
@@ -321,7 +324,8 @@ async fn forward_provider_events(
     let mut run_started: Option<Instant> = None;
     let mut pending_inputs: HashMap<String, PendingInput> = HashMap::new();
     let mut aliases = None;
-    while let Ok(pe) = prx.recv_async().await {
+    while let Ok(mut pe) = prx.recv_async().await {
+        call_ids.translate(&mut pe);
         if let ProviderEvent::ToolAliases { aliases: current } = pe {
             if let Some(runs) = &speculative {
                 runs.set_aliases(current.clone());
@@ -516,6 +520,7 @@ async fn forward_provider_events(
         streamed,
         reasoning,
         forwarded,
+        call_ids,
     }
 }
 
@@ -770,6 +775,7 @@ pub(crate) async fn stream_with_retry(
     opts: RequestOptions,
     cache_key: Option<&CacheKey>,
     speculative: Option<&Arc<SpeculativeRuns>>,
+    call_ids: CallIds,
     retry: &mut StreamRetry,
     live: Option<&LiveSwitch>,
 ) -> Result<StreamResponse, StreamError> {
@@ -786,6 +792,7 @@ pub(crate) async fn stream_with_retry(
         opts,
         cache_key,
         speculative,
+        call_ids,
         retry,
         live,
     )
@@ -817,6 +824,7 @@ pub(crate) async fn stream_silent_with_retry(
         opts,
         cache_key,
         None,
+        CallIds::default(),
         &mut StreamRetry::default(),
         None,
     )
@@ -837,6 +845,7 @@ async fn stream_with_retry_inner(
     opts: RequestOptions,
     cache_key: Option<&CacheKey>,
     speculative: Option<&Arc<SpeculativeRuns>>,
+    mut call_ids: CallIds,
     retry: &mut StreamRetry,
     live: Option<&LiveSwitch>,
 ) -> Result<StreamResponse, StreamError> {
@@ -848,13 +857,21 @@ async fn stream_with_retry_inner(
         if let Some(runs) = speculative {
             runs.begin_attempt();
         }
+        call_ids.begin_attempt();
         let started = Instant::now();
         let (ptx, prx) = flume::unbounded();
         let forwarder = smol::spawn({
             let event_tx = event_tx.cloned();
             let speculative = speculative.cloned();
             async move {
-                forward_provider_events(prx, event_tx.as_ref(), progress_only, speculative).await
+                forward_provider_events(
+                    prx,
+                    event_tx.as_ref(),
+                    progress_only,
+                    speculative,
+                    call_ids,
+                )
+                .await
             }
         });
         let result = futures_lite::future::race(
@@ -878,9 +895,12 @@ async fn stream_with_retry_inner(
             streamed,
             reasoning,
             forwarded,
+            call_ids: streamed_ids,
         } = forwarder.await;
+        call_ids = streamed_ids;
         match result {
             Ok(mut r) => {
+                call_ids.rename(&mut r);
                 canonicalize_tool_names(&mut r.message);
                 if let Some(runs) = speculative {
                     runs.reconcile(&mut r.message);
@@ -1193,6 +1213,7 @@ mod tests {
                 RequestOptions::default(),
                 None,
                 None,
+                CallIds::default(),
                 &mut retry,
                 None,
             )
@@ -1318,6 +1339,7 @@ mod tests {
                 RequestOptions::default(),
                 None,
                 None,
+                CallIds::default(),
                 &mut retry,
                 None,
             );
@@ -1385,7 +1407,9 @@ mod tests {
             let (tx, rx) = flume::unbounded();
             let forwarding = smol::spawn({
                 let runs = Arc::clone(&runs);
-                async move { forward_provider_events(rx, None, false, Some(runs)).await }
+                async move {
+                    forward_provider_events(rx, None, false, Some(runs), CallIds::default()).await
+                }
             });
             tx.send(ProviderEvent::ToolUseStart {
                 id: TOOL_ID.into(),
@@ -1526,7 +1550,8 @@ mod tests {
                 tx.send(event).unwrap();
             }
             drop(tx);
-            forward_provider_events(rx, None, false, Some(Arc::clone(&runs))).await;
+            forward_provider_events(rx, None, false, Some(Arc::clone(&runs)), CallIds::default())
+                .await;
             assert!(!runs.has_admitted());
             assert!(effects.is_empty());
             assert!(ctx.json_repair.invalid_input(TOOL_ID).is_none());
@@ -1702,6 +1727,7 @@ mod tests {
                 RequestOptions::default(),
                 None,
                 Some(&runs),
+                CallIds::default(),
                 &mut retry,
                 None,
             );
@@ -1778,7 +1804,16 @@ mod tests {
             let forwarding = smol::spawn({
                 let runs = Arc::clone(&runs);
                 let sender = sender.clone();
-                async move { forward_provider_events(prx, Some(&sender), false, Some(runs)).await }
+                async move {
+                    forward_provider_events(
+                        prx,
+                        Some(&sender),
+                        false,
+                        Some(runs),
+                        CallIds::default(),
+                    )
+                    .await
+                }
             });
             ptx.send(ProviderEvent::ToolAliases {
                 aliases: Some(Arc::new(HashMap::from([(WIRE_READ.into(), READ.into())]))),
@@ -1924,7 +1959,13 @@ mod tests {
 
         let (etx, erx) = flume::unbounded();
         let sender = crate::EventSender::new(etx, 0);
-        smol::block_on(forward_provider_events(prx, Some(&sender), false, None));
+        smol::block_on(forward_provider_events(
+            prx,
+            Some(&sender),
+            false,
+            None,
+            CallIds::default(),
+        ));
         drop(sender);
         erx.drain()
             .map(|envelope| envelope.event)
@@ -1984,7 +2025,14 @@ mod tests {
         .unwrap();
         drop(ptx);
         smol::block_on(async {
-            forward_provider_events(prx, Some(&sender), false, Some(Arc::clone(&runs))).await;
+            forward_provider_events(
+                prx,
+                Some(&sender),
+                false,
+                Some(Arc::clone(&runs)),
+                CallIds::default(),
+            )
+            .await;
             runs.settled().await;
         });
         drop(sender);
@@ -2030,7 +2078,13 @@ mod tests {
 
         let (etx, erx) = flume::unbounded();
         let sender = crate::EventSender::new(etx, 0);
-        let forwarded = smol::block_on(forward_provider_events(prx, Some(&sender), true, None));
+        let forwarded = smol::block_on(forward_provider_events(
+            prx,
+            Some(&sender),
+            true,
+            None,
+            CallIds::default(),
+        ));
         drop(sender);
         let events: Vec<_> = erx.drain().map(|envelope| envelope.event).collect();
 
@@ -2228,7 +2282,13 @@ mod tests {
 
         let (etx, erx) = flume::unbounded();
         let sender = crate::EventSender::new(etx, 0);
-        smol::block_on(forward_provider_events(prx, Some(&sender), false, None));
+        smol::block_on(forward_provider_events(
+            prx,
+            Some(&sender),
+            false,
+            None,
+            CallIds::default(),
+        ));
         drop(sender);
         assert_eq!(erx.drain().count(), 0);
     }
@@ -2280,7 +2340,13 @@ mod tests {
 
         let (etx, erx) = flume::unbounded();
         let sender = crate::EventSender::new(etx, 0);
-        smol::block_on(forward_provider_events(prx, Some(&sender), false, None));
+        smol::block_on(forward_provider_events(
+            prx,
+            Some(&sender),
+            false,
+            None,
+            CallIds::default(),
+        ));
         drop(sender);
         let events = erx.drain().map(|envelope| envelope.event).collect();
         assert_eq!(completions(events), [true]);
@@ -2562,7 +2628,13 @@ mod tests {
         }
         drop(tx);
 
-        let forwarded = smol::block_on(forward_provider_events(rx, None, false, None));
+        let forwarded = smol::block_on(forward_provider_events(
+            rx,
+            None,
+            false,
+            None,
+            CallIds::default(),
+        ));
         assert_eq!(forwarded.streamed, "x");
         assert_eq!(forwarded.reasoning.len(), 2);
         assert_eq!(forwarded.reasoning[0].text, "ab");
@@ -2585,7 +2657,13 @@ mod tests {
         }
         drop(tx);
 
-        let forwarded = smol::block_on(forward_provider_events(rx, None, false, None));
+        let forwarded = smol::block_on(forward_provider_events(
+            rx,
+            None,
+            false,
+            None,
+            CallIds::default(),
+        ));
         assert_eq!(forwarded.reasoning.len(), 2);
         assert_eq!(forwarded.reasoning[0].text, "first");
         assert_eq!(forwarded.reasoning[1].text, "second");
@@ -2614,7 +2692,13 @@ mod tests {
         }
         drop(tx);
 
-        let forwarded = smol::block_on(forward_provider_events(rx, None, false, None));
+        let forwarded = smol::block_on(forward_provider_events(
+            rx,
+            None,
+            false,
+            None,
+            CallIds::default(),
+        ));
 
         assert_eq!(forwarded.reasoning.len(), 1);
         assert_eq!(forwarded.reasoning[0].text, "first second");
@@ -2627,7 +2711,13 @@ mod tests {
             .unwrap();
         drop(tx);
 
-        let forwarded = smol::block_on(forward_provider_events(rx, None, false, None));
+        let forwarded = smol::block_on(forward_provider_events(
+            rx,
+            None,
+            false,
+            None,
+            CallIds::default(),
+        ));
         assert!(forwarded.reasoning.is_empty());
     }
 

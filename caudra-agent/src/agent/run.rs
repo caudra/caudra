@@ -26,6 +26,7 @@ use caudra_providers::{
 };
 
 use super::cache_warming::{CacheWarmer, FinishedRequest, WarmStop, Warmable, prefix_fingerprint};
+use super::call_ids::CallIds;
 use super::commit_preamble;
 use super::compaction;
 use super::goal::{
@@ -2692,6 +2693,7 @@ impl<'h> Agent<'h> {
                 self.opts.clone(),
                 self.cache_key.as_ref(),
                 self.speculative.as_ref(),
+                CallIds::new(self.history.call_ids()),
                 &mut stream_retry,
                 self.live.as_ref(),
             )
@@ -14059,6 +14061,85 @@ mod tests {
                 *seen.lock().unwrap(),
                 Some(PlanTarget::Local(expected.into()))
             );
+        });
+    }
+
+    const REUSED_CALL_ID: &str = "call_0";
+    const OTHER_CALL_ID: &str = "call_1";
+
+    fn call_with_id(id: &str, attempt: usize) -> StreamResponse {
+        StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(
+                    id,
+                    TEST_TOOL,
+                    json!({"attempt": attempt}),
+                )],
+                ..Default::default()
+            },
+            stop_reason: Some(StopReason::ToolUse),
+            ..Default::default()
+        }
+    }
+
+    /// Outputs are stored and listed by call id across the session, so two
+    /// calls never share one, whatever ids the model sent. The provider reads
+    /// back the ids the session stored, each paired with its own result.
+    #[test_case(REUSED_CALL_ID, REUSED_CALL_ID ; "an_id_reused_on_the_next_turn")]
+    #[test_case("", "" ; "empty_ids")]
+    #[test_case(REUSED_CALL_ID, OTHER_CALL_ID ; "unique_ids_are_kept")]
+    fn every_call_stores_its_output_under_its_own_id(first: &str, second: &str) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![
+                call_with_id(first, 1),
+                call_with_id(second, 2),
+                text_response(StopReason::EndTurn),
+            ]);
+            let sent = Arc::clone(&provider.captured_messages);
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(provider, &mut history);
+            agent.tools = json!([{"name": TEST_TOOL, "input_schema": {"type": "object"}}]);
+            agent.local_tools = Arc::new(HashMap::from([(
+                TEST_TOOL.into(),
+                audited_local_tool(ToolEffect::Isolated, |input, _| {
+                    let output = input["attempt"].to_string();
+                    Box::pin(async move { Ok(output) })
+                }),
+            )]));
+
+            assert_eq!(
+                agent.run(default_input()).await.unwrap(),
+                DoneReason::EndTurn
+            );
+            drop(agent);
+            let stored: HashMap<String, String> = events
+                .drain()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::ToolDone(done) => Some((done.id, done.output.as_text())),
+                    _ => None,
+                })
+                .collect();
+            let calls: Vec<String> = history.call_ids().map(str::to_owned).collect();
+
+            assert_eq!(calls.len(), 2);
+            assert_eq!(stored.len(), 2, "{stored:?}");
+            assert_eq!(stored[&calls[0]], "1");
+            assert_eq!(stored[&calls[1]], "2");
+            if !first.is_empty() {
+                assert_eq!(calls[0], first);
+            }
+            assert_eq!(calls[1] == second, first != second);
+            let last_request = sent.lock().unwrap().last().unwrap().clone();
+            let paired: Vec<String> = last_request
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(paired, calls);
         });
     }
 

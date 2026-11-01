@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 pub use self::retention::Retention;
 use self::retention::{RetentionPlan, rank_tool_results};
+use super::call_ids::CallIds;
 use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair_tool_pairs};
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
@@ -330,6 +331,7 @@ pub async fn prepare_compaction(
                 RequestOptions::default(),
                 None,
                 None,
+                CallIds::default(),
                 &mut StreamRetry::default(),
                 None,
             )
