@@ -342,28 +342,49 @@ impl App {
     }
 
     pub(crate) fn enter_plan(&mut self) {
+        if let Err(error) = self.try_enter_plan() {
+            self.flash(error);
+        }
+    }
+
+    fn try_enter_plan(&mut self) -> Result<(), String> {
         if let (Some(store), Some(workspace)) = (&self.local_documents, &self.workspace_session) {
-            if let Err(error) = self.state.plan.allocate_remote(
+            self.state.plan.allocate_remote(
                 store,
                 workspace,
                 &self.state.session.id.to_string(),
-            ) {
-                self.flash(error);
-                return;
-            }
+            )?;
         } else {
             let cwd = PathBuf::from(&self.state.session.cwd);
             self.state.plan.allocate_path(&self.storage, &cwd);
         }
         self.state.mode = Mode::Plan;
+        Ok(())
     }
 
     pub(super) fn toggle_mode(&mut self) -> Vec<super::Action> {
-        match self.state.mode {
-            Mode::Build => self.enter_plan(),
-            Mode::Plan => self.state.mode = Mode::Build,
+        let mode = match self.state.mode {
+            Mode::Build => Mode::Plan,
+            Mode::Plan => Mode::Build,
         };
-        self.remembered_model()
+        match self.select_mode(mode) {
+            Ok(model) => model.map(super::Action::ChangeModel).into_iter().collect(),
+            Err(error) => {
+                self.flash(error);
+                Vec::new()
+            }
+        }
+    }
+
+    pub(crate) fn select_mode(&mut self, mode: Mode) -> Result<Option<String>, String> {
+        if self.state.mode == mode {
+            return Ok(None);
+        }
+        match mode {
+            Mode::Build => self.state.mode = Mode::Build,
+            Mode::Plan => self.try_enter_plan()?,
+        }
+        Ok(self.remembered_model())
     }
 
     /// Asks for the model the new mode was last used with, so plan and build
@@ -373,18 +394,15 @@ impl App {
     /// what a plan run uses, whatever the selection says, so moving the
     /// selection here would only make the status bar name a model the run
     /// ignores.
-    fn remembered_model(&self) -> Vec<super::Action> {
+    fn remembered_model(&self) -> Option<String> {
         if model_registry::binding(ModelPurpose::Plan).is_some() {
-            return vec![];
+            return None;
         }
         caudra_storage::model::read_model(&self.storage, self.state.mode.into())
             .filter(|spec| *spec != self.state.model.spec() && self.model_policy.allows(spec))
-            .map(super::Action::ChangeModel)
-            .into_iter()
-            .collect()
     }
 
-    pub(super) fn agent_mode(&self) -> AgentMode {
+    pub(crate) fn agent_mode(&self) -> AgentMode {
         self.agent_mode_for(self.state.mode)
     }
 

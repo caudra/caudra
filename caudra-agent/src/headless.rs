@@ -3593,6 +3593,14 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            command @ (SessionCommand::SetModel { .. }
+            | SessionCommand::SetMode { .. }
+            | SessionCommand::SetThinking { .. }
+            | SessionCommand::SetFast { .. }) => {
+                command.reject(ControlError::Unsupported(
+                    UnsupportedControl::SelectSettings,
+                ));
+            }
             SessionCommand::Rewind { message, reply } => {
                 let future = self.rewind(message);
                 smol::spawn(async move {
@@ -6750,6 +6758,7 @@ mod tests {
     #[test_case(|reply| SessionCommand::SwitchProfile { name: CONTROL_LABEL.into(), reply }, UnsupportedControl::SwitchProfile; "switch_profile")]
     #[test_case(|reply| SessionCommand::Mcp { command: McpCommand::TrustOnce { server: CONTROL_LABEL.into() }, reply }, UnsupportedControl::Mcp; "mcp")]
     #[test_case(|reply| SessionCommand::ReloadSettings { settings: Box::new(SessionSettings { config: AgentConfig::default(), prompt_profiles: Arc::default(), mcp: None }), reply }, UnsupportedControl::ReloadSettings; "reload_settings")]
+    #[test_case(|reply| SessionCommand::SetFast { fast: true, reply }, UnsupportedControl::SelectSettings; "host_managed_settings")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, UnsupportedControl::LiveSwitch; "live_switch")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: Some(CONTROL_TASK_ID.into()), command: LiveCommand::RetryNow, reply }, UnsupportedControl::RetryNow; "retry_task")]
     #[test_case(|reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply }), UnsupportedControl::Queue; "queue_pause")]

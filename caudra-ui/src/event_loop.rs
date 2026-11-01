@@ -1370,6 +1370,16 @@ struct SpawnCtx {
 }
 
 impl SpawnCtx {
+    fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
+        if !self.model_policy.allows(spec) {
+            return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
+        }
+        let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
+        let provider = from_model(&mut model, self.timeouts)
+            .map_err(|e| format!("{PROVIDER_INIT_ERR}: {e}"))?;
+        Ok((model, Arc::from(provider)))
+    }
+
     fn spawn_fresh_runtime(
         &self,
         current: &AppSession,
@@ -5015,8 +5025,10 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::ChangeModel(spec) => {
-                if let Err(e) = self.change_model(&spec) {
-                    self.focused_app().flash(e);
+                if let Err(error) =
+                    self.session_control(idx, |reply| ControlRequest::SetModel { spec, reply })
+                {
+                    self.sessions[idx].app.flash(error.to_string());
                 }
             }
             Action::SwitchTaskModel { task_id, spec } => match self.resolve_model(&spec) {
@@ -5027,8 +5039,10 @@ impl<'t> EventLoop<'t> {
             },
             Action::AdoptLiveSwitch(spec) => self.adopt_live_switch(idx, &spec),
             Action::CompleteProviderSetup(spec) => {
-                if let Err(error) = self.change_model_with(&spec, App::select_setup_model) {
-                    self.focused_app().flash(error);
+                if let Err(error) =
+                    self.sessions[idx].change_model_with(&spec, App::select_setup_model, &self.ctx)
+                {
+                    self.sessions[idx].app.flash(error);
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
@@ -5073,8 +5087,11 @@ impl<'t> EventLoop<'t> {
 
                 match result {
                     Ok(()) => {
-                        let activated =
-                            self.change_model_with(&model_spec, App::select_setup_model);
+                        let activated = self.sessions[idx].change_model_with(
+                            &model_spec,
+                            App::select_setup_model,
+                            &self.ctx,
+                        );
                         self.refresh_models();
                         self.sessions[idx].app.flash(match activated {
                             Ok(()) => format!(
@@ -5314,48 +5331,18 @@ impl<'t> EventLoop<'t> {
     }
 
     fn change_model(&mut self, spec: &str) -> Result<(), String> {
-        self.change_model_with(spec, App::select_model)
-    }
-
-    /// A pick made while the main run works also reaches it, at its next
-    /// request, when the run is on the slot the pick replaces.
-    fn change_model_with(
-        &mut self,
-        spec: &str,
-        select: fn(&mut App, &Model),
-    ) -> Result<(), String> {
-        let (new_model, provider) = self.resolve_model(spec)?;
-        let replaced = self.ctx.model_slot.load().model.spec();
-        let app = self.focused_app();
-        let thinking = app.state.thinking.clone();
-        select(app, &new_model);
-        app.record_recent_model(spec);
-        app.usage_slot.store(None);
-        app.forward_main_model(
-            &replaced,
-            SettingsChange {
-                route: Some((Arc::clone(&provider), new_model.clone())),
-                thinking: (app.state.thinking != thinking).then(|| app.state.thinking.clone()),
-            },
-        );
-        self.ctx.model_slot.store(Arc::new(ModelSlot {
-            model: new_model,
-            provider,
-            home: None,
-        }));
-        Ok(())
+        self.session_control(self.focused, |reply| ControlRequest::SetModel {
+            spec: spec.to_owned(),
+            reply,
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
     }
 
     /// Checked as a pick is made, so a model that cannot run is refused here
     /// rather than once a conversation is already moving to it.
     fn resolve_model(&self, spec: &str) -> Result<(Model, Arc<dyn Provider>), String> {
-        if !self.ctx.model_policy.allows(spec) {
-            return Err(format!("{MODEL_POLICY_ERR}: {spec}"));
-        }
-        let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
-        let provider = from_model(&mut model, self.ctx.timeouts)
-            .map_err(|e| format!("{PROVIDER_INIT_ERR}: {e}"))?;
-        Ok((model, Arc::from(provider)))
+        self.ctx.resolve_model(spec)
     }
 
     /// The main run took a pick mid-run, so automatic continuations start

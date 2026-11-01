@@ -8,7 +8,7 @@ use caudra_automation::request::{
     AutomationError, AutomationRequest, AutomationResponse, SessionSignal,
 };
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
-use caudra_providers::HistoryItem;
+use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::{SessionLease, StoredMode};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
@@ -76,6 +76,8 @@ pub enum UnsupportedControl {
     SwitchProfile,
     #[error("reload live settings")]
     ReloadSettings,
+    #[error("select settings managed by the session's host")]
+    SelectSettings,
     #[error("change MCP servers")]
     Mcp,
 }
@@ -408,6 +410,22 @@ pub struct ForkDraft {
 }
 
 pub enum SessionCommand {
+    SetModel {
+        spec: String,
+        reply: ControlReply<SessionModel>,
+    },
+    SetMode {
+        mode: StoredMode,
+        reply: ControlReply<AgentMode>,
+    },
+    SetThinking {
+        thinking: String,
+        reply: ControlReply<ThinkingConfig>,
+    },
+    SetFast {
+        fast: bool,
+        reply: ControlReply<()>,
+    },
     Rewind {
         message: Option<CaudraId>,
         reply: ControlReply<RestoreOutcome>,
@@ -522,9 +540,18 @@ pub struct SessionSettings {
     pub mcp: Option<McpHandle>,
 }
 
+pub struct SessionModel {
+    pub model: Model,
+    pub thinking: ThinkingConfig,
+    pub fast: bool,
+}
+
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::SetModel { reply, .. } => reply.send(Err(error)),
+            Self::SetMode { reply, .. } => reply.send(Err(error)),
+            Self::SetThinking { reply, .. } => reply.send(Err(error)),
             Self::Rewind { reply, .. } | Self::Revert { reply, .. } | Self::Unrevert { reply } => {
                 reply.send(Err(error))
             }
@@ -540,6 +567,7 @@ impl SessionCommand {
             | Self::Compact { reply }
             | Self::Run { reply, .. }
             | Self::SetTitle { reply, .. }
+            | Self::SetFast { reply, .. }
             | Self::ResetHistory { reply, .. }
             | Self::SwitchProfile { reply, .. }
             | Self::ReloadSettings { reply, .. }

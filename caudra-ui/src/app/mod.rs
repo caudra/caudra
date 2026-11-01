@@ -285,8 +285,9 @@ const WORKFLOW_REQUESTER_PREFIX: &str = "workflow";
 const COPY_FAILED: &str = "Copy failed: ";
 const HISTORY_UNREADABLE: &str = "Failed to read session history: ";
 const UNRECORDED_MSG: &str = "A call ran without file revert";
-const FAST_UNSUPPORTED_MSG: &str = "Fast mode needs a model that sells a fast tier (API only)";
-const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
+pub(crate) const FAST_UNSUPPORTED_MSG: &str =
+    "Fast mode needs a model that sells a fast tier (API only)";
+pub(crate) const THINKING_UNSUPPORTED_MSG: &str = "Thinking requires a model that supports it";
 const FAVORITE_SAVE_ERR: &str = "Could not save favorite models";
 const MODEL_SWITCH_PREFIX: &str = "Model: ";
 const FAST_ON_MSG: &str = "Fast mode: on";

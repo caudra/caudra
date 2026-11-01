@@ -7,20 +7,20 @@ use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
     QueueDraft, QueueItem, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RestoreOutcome,
-    RunControl, SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
-    UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
+    RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest, TaskOperation,
+    TaskTarget, UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
 };
-use caudra_agent::{AgentInput, PromptAdmission};
+use caudra_agent::{AgentInput, PromptAdmission, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model};
 use caudra_storage::sessions::normalize_title;
 use flume::{Receiver, TryRecvError};
 
 use crate::agent::ModelSlot;
-use crate::app::Msg;
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
+use crate::app::{App, Msg};
 use crate::components::{Action, LoadedSession};
 
 use super::{
@@ -349,6 +349,38 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::SetModel { spec, reply } => {
+                reply.send(
+                    self.change_model_with(&spec, App::select_model, ctx)
+                        .map(|()| SessionModel {
+                            model: self.app.state.model.clone(),
+                            thinking: self.app.state.thinking.clone(),
+                            fast: self.app.state.fast,
+                        })
+                        .map_err(ControlError::Failed),
+                );
+            }
+            SessionCommand::SetMode { mode, reply } => {
+                let result = self.app.select_mode(mode.into()).map(|model| {
+                    if let Some(spec) = model
+                        && let Err(error) = self.change_model_with(&spec, App::select_model, ctx)
+                    {
+                        self.app.flash(error);
+                    }
+                    self.app.agent_mode()
+                });
+                reply.send(result.map_err(ControlError::Failed));
+            }
+            SessionCommand::SetThinking { thinking, reply } => {
+                reply.send(
+                    self.app
+                        .set_thinking(&thinking)
+                        .map_err(ControlError::Failed),
+                );
+            }
+            SessionCommand::SetFast { fast, reply } => {
+                reply.send(self.app.set_fast(fast).map_err(ControlError::Failed));
+            }
             SessionCommand::Rewind { message, reply } => {
                 let result = self.app.control_rewind(message);
                 reply.send(self.finish_history_control(result, ctx));
@@ -494,6 +526,34 @@ impl SessionRuntime {
             prepared: false,
             controller,
         });
+    }
+
+    pub(super) fn change_model_with(
+        &mut self,
+        spec: &str,
+        select: fn(&mut App, &Model),
+        ctx: &SpawnCtx,
+    ) -> Result<(), String> {
+        let (new_model, provider) = ctx.resolve_model(spec)?;
+        let replaced = ctx.model_slot.load().model.spec();
+        let app = &mut self.app;
+        let thinking = app.state.thinking.clone();
+        select(app, &new_model);
+        app.record_recent_model(spec);
+        app.usage_slot.store(None);
+        app.forward_main_model(
+            &replaced,
+            SettingsChange {
+                route: Some((Arc::clone(&provider), new_model.clone())),
+                thinking: (app.state.thinking != thinking).then(|| app.state.thinking.clone()),
+            },
+        );
+        ctx.model_slot.store(Arc::new(ModelSlot {
+            model: new_model,
+            provider,
+            home: None,
+        }));
+        Ok(())
     }
 
     fn apply_queue_request(&mut self, request: QueueRequest) {
@@ -850,6 +910,8 @@ impl SessionRuntime {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+    use std::process::Command;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -870,10 +932,12 @@ mod tests {
         McpPromptRef, PromptAdmission, QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
-    use caudra_config::{FeatureFlags, PermissionsConfig};
+    use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
     use caudra_providers::{
-        ContentBlock, DocumentSource, HistoryItem, Message, Role, ThinkingConfig,
+        ContentBlock, DocumentSource, HistoryItem, Message, Model, Role, ThinkingConfig,
     };
+    use caudra_storage::local_documents::LocalDocumentStore;
+    use caudra_storage::sessions::StoredMode;
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
@@ -884,6 +948,7 @@ mod tests {
     use flume::TryRecvError;
     use futures_lite::future;
     use smol::Timer;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::{
@@ -891,9 +956,10 @@ mod tests {
         WORKSPACE_CURSOR_CHANGED, WORKSPACE_HOST_REQUIRED, prepare_workspace_rebind,
     };
     use crate::agent::shared_queue;
-    use crate::app::Msg;
+    use crate::app::mode::{Mode, PlanState};
     use crate::app::queue::PREPARED_QUEUE_LOSS;
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
+    use crate::app::{FAST_UNSUPPORTED_MSG, Msg, THINKING_UNSUPPORTED_MSG};
     use crate::components::{Action, DisplayRole, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
@@ -929,6 +995,206 @@ mod tests {
     const DOCUMENT_DATA: &str = "JVBERi0=";
     const MCP_PROMPT: &str = "test:queued";
     const EXPECTED_MESSAGE: &str = "queued input was not delivered";
+    const CONTROLLED_MODEL: &str = "ollama/controlled-model";
+    const REASONING_MODEL: &str = "anthropic/claude-opus-5";
+    const SELECTED_THINKING: &str = "high";
+    const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
+    const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
+    const LOCAL_MODEL_HOST: &str = "http://127.0.0.1:1";
+
+    #[test]
+    fn a_controller_changes_the_unfocused_session_not_the_native_composer() {
+        if env::var_os(MODEL_CONTROL_CHILD).is_none() {
+            let config = TempDir::new().unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", MODEL_CONTROL_TEST, "--nocapture"])
+                .env(MODEL_CONTROL_CHILD, "1")
+                .env("OLLAMA_HOST", LOCAL_MODEL_HOST)
+                .env("XDG_CONFIG_HOME", config.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let (focused, ctx) = idle_runtime_with_context();
+        let other = ctx
+            .spawn_fresh_runtime(&focused.app.state.session, None)
+            .unwrap();
+        let mut sessions = vec![focused, other];
+        let focused_control = ConversationControl::default();
+        let other_control = ConversationControl::default();
+        sessions[0].app.main_control = Some(focused_control.clone());
+        sessions[1].app.main_control = Some(other_control.clone());
+        for runtime in &mut sessions {
+            runtime.app.status = Status::Streaming;
+        }
+        sessions[1].app.state.mode = Mode::Plan;
+        sessions[0].handle_native_input(Msg::Paste(LOCAL_PROMPT.into()), &ctx);
+        let focused_model = sessions[0].app.model_state();
+        let (reply, response) = ControlReply::channel();
+        sessions[1]
+            .handles
+            .request(
+                SessionCommand::SetModel {
+                    spec: CONTROLLED_MODEL.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+
+        SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .drain_pending(1)
+        .unwrap();
+
+        let selected = response.try_recv().unwrap().unwrap();
+        assert_eq!(selected.model.spec(), CONTROLLED_MODEL);
+        assert_eq!(selected.thinking, sessions[1].app.state.thinking);
+        assert_eq!(selected.fast, sessions[1].app.state.fast);
+        assert_eq!(sessions[0].app.model_state(), focused_model);
+        assert_eq!(sessions[0].app.input_box.buffer.value(), LOCAL_PROMPT);
+        assert_eq!(ctx.model_slot.load().model.spec(), CONTROLLED_MODEL);
+        assert_eq!(
+            caudra_storage::model::read_model(&ctx.storage, StoredMode::Plan).as_deref(),
+            Some(CONTROLLED_MODEL)
+        );
+        assert!(!focused_control.live.is_pending());
+        assert!(other_control.live.is_pending());
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test]
+    fn model_control_refusal_leaves_selection_and_shared_slot_unchanged() {
+        let (mut runtime, mut ctx) = idle_runtime_with_context();
+        ctx.model_policy = Arc::new(ModelPolicy::new(&[], &[CONTROLLED_MODEL.into()]).unwrap());
+        let before = runtime.app.model_state();
+        let slot = ctx.model_slot.load_full();
+        let error = runtime
+            .control(
+                |reply| SessionCommand::SetModel {
+                    spec: CONTROLLED_MODEL.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            error,
+            ControlError::Failed(format!(
+                "{}: {CONTROLLED_MODEL}",
+                crate::event_loop::MODEL_POLICY_ERR
+            ))
+        );
+        assert_eq!(runtime.app.model_state(), before);
+        assert!(Arc::ptr_eq(&ctx.model_slot.load_full(), &slot));
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "local_plan")]
+    #[test_case(true; "remote_document")]
+    fn mode_control_resolves_and_reuses_the_owners_plan_without_cancelling(remote: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.state.mode = Mode::Build;
+        runtime.app.state.plan = PlanState::None;
+        if remote {
+            let workspace = remote_workspace_session();
+            runtime.app.local_documents = Some(Arc::new(LocalDocumentStore::remote(
+                runtime.app.storage.clone(),
+                workspace.binding(),
+            )));
+            runtime.app.workspace_session = Some(workspace);
+        }
+        runtime.app.status = Status::Streaming;
+        let run = runtime.app.run_id;
+        let execution = runtime.app.execution_agent_mode();
+        let mode = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(mode, runtime.app.agent_mode());
+        assert_eq!(matches!(mode, AgentMode::RemotePlan(_)), remote);
+        assert_eq!(matches!(mode, AgentMode::Plan(_)), !remote);
+        assert_eq!(runtime.app.execution_agent_mode(), execution);
+        assert_eq!(runtime.app.run_id, run);
+        assert!(runtime.app.cancelling_run.is_none());
+        assert_eq!(runtime.app.status, Status::Streaming);
+        let plan = runtime.app.state.plan.target();
+        let build = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Build,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(build, AgentMode::Build);
+        assert_eq!(runtime.app.state.plan.target(), plan);
+        let again = runtime
+            .control(
+                |reply| SessionCommand::SetMode {
+                    mode: StoredMode::Plan,
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(again, mode);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "supported_model")]
+    #[test_case(true; "unsupported_model")]
+    fn reasoning_controls_use_native_validation_and_persistence(unsupported: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let model = Model::from_spec(if unsupported {
+            CONTROLLED_MODEL
+        } else {
+            REASONING_MODEL
+        })
+        .unwrap();
+        runtime.app.update_model(&model);
+        runtime.app.state.thinking = ThinkingConfig::Off;
+        let thinking = runtime.control(
+            |reply| SessionCommand::SetThinking {
+                thinking: SELECTED_THINKING.into(),
+                reply,
+            },
+            &ctx,
+        );
+        let fast = runtime.control(|reply| SessionCommand::SetFast { fast: true, reply }, &ctx);
+        if unsupported {
+            assert_eq!(
+                thinking,
+                Err(ControlError::Failed(THINKING_UNSUPPORTED_MSG.into()))
+            );
+            assert_eq!(fast, Err(ControlError::Failed(FAST_UNSUPPORTED_MSG.into())));
+            assert_eq!(runtime.app.state.thinking, ThinkingConfig::Off);
+            assert!(!runtime.app.state.fast);
+        } else {
+            let expected = ThinkingConfig::Effort(SELECTED_THINKING.into());
+            assert_eq!(thinking, Ok(expected.clone()));
+            assert_eq!(runtime.app.state.thinking, expected);
+            assert_eq!(
+                caudra_storage::thinking::read(&runtime.app.storage, REASONING_MODEL),
+                Some(expected.into())
+            );
+            assert_eq!(fast, Ok(()));
+            assert!(runtime.app.state.fast);
+        }
+        runtime.handles.cancel();
+    }
 
     fn history_runtime() -> (SessionRuntime, SpawnCtx, Vec<HistoryItem>) {
         let (mut runtime, ctx) = idle_runtime_with_context();
