@@ -22,6 +22,12 @@ const = "HUBS_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "serve-nodes"
+path = "caudra-serve/src/link/registry.rs"
+const = "NODES_VERSION"
+kind = "record"
+
+[[tracked]]
 name = "link-wire"
 path = "caudra-link/src/lib.rs"
 const = "WIRE_VERSION"
