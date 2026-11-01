@@ -1,0 +1,19 @@
+[
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "outcome": "answered",
+    "answer": "Thirty seconds, doubling from one."
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "outcome": "cancelled"
+  },
+  {
+    "sessionId": "4Qm8Mfo2VLLqDxkCzGtGv3",
+    "asideId": "CUhBfhm2csHNXtpwnyEjF",
+    "outcome": "failed",
+    "error": "the provider is unavailable"
+  }
+]

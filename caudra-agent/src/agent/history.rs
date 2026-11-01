@@ -62,7 +62,7 @@ impl History {
         }
     }
 
-    pub(super) fn install(&mut self, mut staged: Self) {
+    pub(crate) fn install(&mut self, mut staged: Self) {
         staged.mirror = self.mirror.take();
         *self = staged;
         self.publish();

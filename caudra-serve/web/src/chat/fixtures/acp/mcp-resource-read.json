@@ -1,0 +1,17 @@
+{
+  "contents": [
+    {
+      "type": "text",
+      "uri": "docs://guide/intro",
+      "mimeType": "text/markdown",
+      "text": "# Intro\n"
+    },
+    {
+      "type": "blob",
+      "uri": "docs://logo.png",
+      "mimeType": "image/png",
+      "data": "AAAA"
+    }
+  ],
+  "truncated": false
+}

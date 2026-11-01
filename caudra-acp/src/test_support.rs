@@ -30,6 +30,7 @@ use tempfile::TempDir;
 use tracing::subscriber;
 
 use crate::asks::{ClientProfile, ClientUpdates};
+use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::Claims;
 use crate::follow::Following;
@@ -75,6 +76,7 @@ pub(crate) const GUARD_REFUSED: &str = "plugin host would not stop";
 pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
 /// Where the web client's tests read the session payloads the server sends.
 const SESSION_FIXTURES: &str = "../caudra-serve/web/src/sessions/fixtures/acp";
+const CHAT_FIXTURES: &str = "../caudra-serve/web/src/chat/fixtures/acp";
 /// Set to `1`, rewrites the web client's fixtures instead of checking them.
 const BLESS: &str = "CAUDRA_ACP_BLESS";
 /// Stand for the ids every test makes up anew, in a fixture.
@@ -265,8 +267,17 @@ pub(crate) fn effort_model(levels: &[&str], toggle: bool) -> Model {
 /// Checks `value` against the web client's fixture `name`, so its parsers
 /// read what the server sends.
 pub(crate) fn web_fixture(name: &str, value: &Value) {
+    fixture(SESSION_FIXTURES, name, value);
+}
+
+/// [`web_fixture`] for the payloads the chat panes read.
+pub(crate) fn chat_fixture(name: &str, value: &Value) {
+    fixture(CHAT_FIXTURES, name, value);
+}
+
+fn fixture(dir: &str, name: &str, value: &Value) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(SESSION_FIXTURES)
+        .join(dir)
         .join(format!("{name}.json"));
     let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
     if std::env::var(BLESS).as_deref() == Ok("1") {
@@ -619,6 +630,7 @@ impl TestServer {
             remote: false,
             runtime: AcpRuntime::default(),
             model_policy: Arc::new(ModelPolicy::default()),
+            btw: Btw::default(),
         };
         let sid = state.id();
         self.server

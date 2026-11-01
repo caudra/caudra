@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use arc_swap::ArcSwapOption;
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::calibration;
 use caudra_providers::provider::Provider;
@@ -54,6 +55,10 @@ pub struct RequestPrefix {
     pub opts: RequestOptions,
     pub cache_key: Option<CacheKey>,
 }
+
+/// Where a headless host keeps the main conversation's [`RequestPrefix`],
+/// empty until the session's first request in this process.
+pub type MainPrefix = Arc<ArcSwapOption<RequestPrefix>>;
 
 type Keyed<T> = Arc<RwLock<HashMap<ContextKey, T>>>;
 

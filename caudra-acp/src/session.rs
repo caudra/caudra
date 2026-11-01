@@ -47,6 +47,7 @@ use crate::asks::{
     ClientUpdates, PermissionAsker, present_permission_update, request_permission,
     resolve_presented_permission, withdraw_asks,
 };
+use crate::btw::Btw;
 use crate::child_work::{
     ChildContext, ChildTier, ChildWork, Children, StopOutcome, TaskEnds, UNKNOWN_SUBAGENT,
     watch_tasks,
@@ -122,6 +123,7 @@ pub(crate) struct SessionState {
     pub(crate) runtime: AcpRuntime,
     /// What the builtin skills this session loads tailor their text to.
     pub(crate) model_policy: Arc<ModelPolicy>,
+    pub(crate) btw: Btw,
 }
 
 impl SessionState {

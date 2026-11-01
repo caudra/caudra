@@ -1,20 +1,22 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use caudra_agent::agent::aside::{AsideQuestion, run_aside};
+#[cfg(test)]
+use caudra_agent::agent::aside::message_text;
+use caudra_agent::agent::aside::{
+    AsideQuestion, AsideReply, AsideThread, ConversationMark, answer_aside,
+};
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
 use caudra_agent::{
-    AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, History,
-    HistorySnapshot,
+    AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, HistorySnapshot,
 };
-use caudra_providers::{
-    CacheKey, ContentBlock, ImageSource, Message, Role, format_tokens, project_messages,
-};
-use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_providers::{CacheKey, ImageSource, Message, Role, format_tokens, project_messages};
+use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use flume::{Receiver, Sender, TryRecvError};
@@ -54,9 +56,6 @@ pub(super) const RUN_LOST: &str = "The side question stopped without an answer";
 pub(super) const PROMPT_INITIALIZING: &str = "System prompt is still initializing";
 pub(super) const TASK_HISTORY_UNAVAILABLE: &str =
     "This task's conversation is not loaded, so /btw cannot read it";
-const CLARIFICATION_REMINDER: &str = "The user is clarifying a pending question form, not answering it. \
-The asking agent is still waiting. Explain the question or choices; do not select, submit, or change \
-answers. The following is the question currently being viewed, not a user decision:";
 /// Drawn where the thread's snapshot of the conversation ends, so the reader
 /// can tell what the side question could and could not see.
 pub(crate) const BTW_CUTOFF_MARKER: &str = "/btw reads the conversation up to here";
@@ -99,53 +98,6 @@ guessing.";
 
 /// How often a run nobody is watching is drained.
 pub(super) const BACKGROUND_POLL: Duration = Duration::from_millis(250);
-const ROUND_SEPARATOR: &str = "\n\n";
-
-/// Leads the first question after the thread caught up with a conversation
-/// that moved on, over the exchanges it had before. Quoting them in one
-/// message keeps the conversation's cached prefix reachable, and saying they
-/// are older keeps the model from defending an answer the conversation has
-/// since overtaken.
-const REBASE_REMINDER: &str = "<system-reminder>\n# Earlier side questions\n\nThe side \
-questions quoted below were answered from an earlier point in the conversation, which has moved \
-on since. They are quoted for continuity only. Where they disagree with the conversation as it \
-now stands, the conversation is right; say so when a new answer corrects an old one.\n\
-</system-reminder>";
-/// How many earlier exchanges a caught-up thread quotes. Older ones are only
-/// counted, so a long thread cannot grow its request without bound.
-const MAX_REPLAYED_EXCHANGES: usize = 10;
-const OMITTED_PREFIX: &str = "(";
-const OMITTED_SUFFIX: &str = " earlier exchanges left out)";
-const QUESTION_OPEN: &str = "<question>\n";
-const QUESTION_CLOSE: &str = "\n</question>\n";
-const ANSWER_OPEN: &str = "<answer>\n";
-const ANSWER_CLOSE: &str = "\n</answer>";
-
-/// The text of a message, without its reasoning or tool calls.
-fn message_text(message: &Message) -> Option<String> {
-    let text: Vec<&str> = message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let text = text.join("\n");
-    (!text.trim().is_empty()).then_some(text)
-}
-
-/// What the model said last, which is what a later quote of the exchange
-/// keeps once its tool turns are dropped.
-fn final_answer(messages: &[Message]) -> String {
-    messages
-        .iter()
-        .rev()
-        .filter(|message| matches!(message.role, Role::Assistant))
-        .find_map(message_text)
-        .unwrap_or_default()
-}
-
 /// Where a side thread forks: the conversation it reads, how full that
 /// conversation's window is, and the model the thread asks.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,15 +137,6 @@ pub(super) fn fork_header(fork: &ForkPoint, state: ForkState) -> Vec<String> {
     vec![HEADER_INTRO.to_owned(), where_from]
 }
 
-/// How far a conversation had got when a thread read it. Equal marks mean the
-/// thread's base is still the whole conversation; a conversation only grows
-/// or starts a new epoch, and a finished task's never changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct HistoryMark {
-    epoch: Option<u64>,
-    len: usize,
-}
-
 /// Where a side question reads a conversation from, held as one load so the
 /// messages and the mark that describes them cannot disagree.
 enum BtwSource {
@@ -202,16 +145,10 @@ enum BtwSource {
 }
 
 impl BtwSource {
-    fn mark(&self) -> HistoryMark {
+    fn mark(&self) -> ConversationMark {
         match self {
-            Self::Live(snapshot) => HistoryMark {
-                epoch: Some(snapshot.epoch),
-                len: snapshot.messages.len(),
-            },
-            Self::Kept(messages) => HistoryMark {
-                epoch: None,
-                len: messages.len(),
-            },
+            Self::Live(snapshot) => ConversationMark::live(snapshot),
+            Self::Kept(messages) => ConversationMark::kept(messages.len()),
         }
     }
 
@@ -224,27 +161,12 @@ impl BtwSource {
     }
 }
 
-/// A side conversation forked from the main one: the prefix it continues,
-/// pinned, and a history that starts as the conversation it forked and grows
-/// with every exchange, tool turns included. The agent projects it exactly as
-/// the live request does, so the provider reads the cached prefix. Nothing
-/// here is persisted. Closing the window keeps it until it is cleared or the
-/// session changes.
+/// The side conversation the window shows, and where it forked as its base
+/// was read. Closing the window keeps it until it is cleared or the session
+/// changes.
 pub(crate) struct BtwThread {
-    prefix: Arc<RequestPrefix>,
-    messages: Vec<Message>,
-    mark: HistoryMark,
-    /// Where it forked, as its base was read.
+    aside: AsideThread,
     fork: ForkPoint,
-    /// Exchanges asked over an earlier base, quoted rather than replayed.
-    earlier: Vec<(String, String)>,
-    /// Earlier exchanges too old to quote.
-    omitted: usize,
-    /// The questions answered over the current base, with the answer each
-    /// ended on: what a rebase quotes once their tool turns are dropped.
-    answered: Vec<(String, String)>,
-    pending: Option<AsideQuestion>,
-    clarification_context: Option<String>,
     /// The transcript already says the conversation moved on past it.
     moved_on: bool,
 }
@@ -253,150 +175,53 @@ impl BtwThread {
     fn new(
         prefix: Arc<RequestPrefix>,
         messages: Vec<Message>,
-        mark: HistoryMark,
+        mark: ConversationMark,
         fork: ForkPoint,
     ) -> Self {
         Self {
-            prefix,
-            messages,
-            mark,
+            aside: AsideThread::new(prefix, messages, mark),
             fork,
-            earlier: Vec::new(),
-            omitted: 0,
-            answered: Vec::new(),
-            pending: None,
-            clarification_context: None,
             moved_on: false,
         }
     }
 
-    /// Moves the thread onto the conversation as it stands now. The answers
-    /// so far were given over the old base, so they become quoted context
-    /// for the next question, and their tool turns are left behind.
     fn rebase(
         &mut self,
         prefix: Arc<RequestPrefix>,
         base: Vec<Message>,
-        mark: HistoryMark,
+        mark: ConversationMark,
         fork: ForkPoint,
     ) {
-        self.earlier.append(&mut self.answered);
-        let excess = self.earlier.len().saturating_sub(MAX_REPLAYED_EXCHANGES);
-        self.earlier.drain(..excess);
-        self.omitted += excess;
-        self.prefix = prefix;
-        self.messages = base;
-        self.mark = mark;
+        self.aside.rebase(prefix, base, mark);
         self.fork = fork;
         self.moved_on = false;
-    }
-
-    /// The earlier exchanges as the quote that leads the first question.
-    fn digest(&self) -> Option<String> {
-        if self.earlier.is_empty() {
-            return None;
-        }
-        let mut digest = REBASE_REMINDER.to_owned();
-        if self.omitted > 0 {
-            digest.push_str(&format!(
-                "{ROUND_SEPARATOR}{OMITTED_PREFIX}{}{OMITTED_SUFFIX}",
-                self.omitted
-            ));
-        }
-        for (question, answer) in &self.earlier {
-            digest.push_str(&format!(
-                "{ROUND_SEPARATOR}{QUESTION_OPEN}{question}{QUESTION_CLOSE}{ANSWER_OPEN}{answer}{ANSWER_CLOSE}"
-            ));
-        }
-        Some(digest)
-    }
-
-    /// A question that never settled is replaced rather than kept: the run
-    /// that carried it failed, so the model never answered it.
-    fn ask(&mut self, question: AsideQuestion) {
-        self.pending = Some(question);
-    }
-
-    fn ask_clarification(&mut self, mut question: AsideQuestion, context: String) {
-        let changed = self.clarification_context.as_ref() != Some(&context)
-            || self.pending.is_some()
-            || self.answered.is_empty();
-        if changed {
-            question.text = format!("{CLARIFICATION_REMINDER}\n\n{context}\n\n{}", question.text);
-        }
-        self.clarification_context = Some(context);
-        self.ask(question);
-    }
-
-    /// The pending question as the model reads it. After a rebase the quoted
-    /// earlier exchanges ride the first question only: a later copy would
-    /// say nothing new and move the cache boundary for every follow-up.
-    fn question(&self) -> String {
-        let question = self
-            .pending
-            .as_ref()
-            .map_or_else(String::new, |pending| pending.text.clone());
-        match self.digest().filter(|_| self.answered.is_empty()) {
-            Some(digest) => format!("{digest}{ROUND_SEPARATOR}{question}"),
-            None => question,
-        }
-    }
-
-    /// The pending question as it goes out: [`Self::question`]'s text with
-    /// what the composer attached to it.
-    fn asked(&self) -> AsideQuestion {
-        AsideQuestion {
-            text: self.question(),
-            ..self.pending.clone().unwrap_or_default()
-        }
-    }
-
-    /// Files the pending question with the history its run left, which ends
-    /// on the answer. No answer, which is what a failed or stopped run
-    /// leaves, drops the question instead, along with whatever the run did.
-    fn settle(&mut self, answered: Option<Vec<Message>>) {
-        let Some(question) = self.pending.take() else {
-            return;
-        };
-        match answered {
-            Some(messages) => {
-                self.answered.push((question.text, final_answer(&messages)));
-                self.messages = messages;
-            }
-            None => self.clarification_context = None,
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn exchange_count(&self) -> usize {
-        self.answered.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn quoted_count(&self) -> usize {
-        self.earlier.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn pending(&self) -> Option<&str> {
-        self.pending.as_ref().map(|pending| pending.text.as_str())
-    }
-
-    #[cfg(test)]
-    pub(super) fn messages(&self) -> &[Message] {
-        &self.messages
     }
 
     /// The text of every message the next question extends.
     #[cfg(test)]
     pub(super) fn base_texts(&self) -> Vec<String> {
-        self.messages.iter().filter_map(message_text).collect()
+        self.messages().iter().filter_map(message_text).collect()
     }
 
     /// The model the thread asks and the cache it reads.
     #[cfg(test)]
     pub(super) fn route(&self) -> (String, Option<&CacheKey>) {
-        (self.prefix.model.spec(), self.prefix.cache_key.as_ref())
+        let prefix = self.prefix();
+        (prefix.model.spec(), prefix.cache_key.as_ref())
+    }
+}
+
+impl Deref for BtwThread {
+    type Target = AsideThread;
+
+    fn deref(&self) -> &AsideThread {
+        &self.aside
+    }
+}
+
+impl DerefMut for BtwThread {
+    fn deref_mut(&mut self) -> &mut AsideThread {
+        &mut self.aside
     }
 }
 
@@ -433,9 +258,6 @@ impl SideQuestion {
         }
     }
 }
-
-/// What a run hands back: the history it left and how it ended.
-type AsideReply = (Vec<Message>, Result<DoneReason, String>);
 
 /// The side question a run answers: a clarification, which is only ever
 /// shown, or the thread a conversation keeps, shown or closed.
@@ -707,7 +529,7 @@ fn catchup_question(focus: &str) -> (String, String) {
 /// Whether the thread reads a conversation with a prompt in it to catch up on.
 fn reads_a_prompt(thread: &BtwThread) -> bool {
     thread
-        .messages
+        .messages()
         .iter()
         .any(|message| matches!(message.role, Role::User))
 }
@@ -720,29 +542,17 @@ pub(super) fn background_flash(outcome: &str) -> String {
     )
 }
 
-/// Answers `question` over `messages` on the agent loop, in a context built
-/// for this run alone. Building it changes nothing in the session: it
-/// refreshes no remote workspace and resolves no model for the mode, since
-/// the prefix names the provider and model. What the stored media of a
-/// restored session only references is loaded first, off the UI thread, so
-/// it goes out attached.
+/// [`answer_aside`] off the UI thread, owning what it reads.
 async fn ask_aside(
     host: Arc<WorkflowHostContext>,
     prefix: Arc<RequestPrefix>,
-    mut messages: Vec<Message>,
+    messages: Vec<Message>,
     store: MediaStore,
     events: EventSender,
     cancel: CancelToken,
     question: AsideQuestion,
 ) -> AsideReply {
-    caudra_agent::load_stored_media(&mut messages, &store).await;
-    let mut history = History::new(messages);
-    let call_id = CaudraId::generate().to_string();
-    let ctx = host.chat_context(cancel, events, &call_id);
-    let done = run_aside(&ctx, call_id, &prefix, &mut history, question)
-        .await
-        .map_err(|error| error.to_string());
-    (history.as_slice().to_vec(), done)
+    answer_aside(&host, &prefix, messages, &store, events, cancel, question).await
 }
 
 impl App {
@@ -1155,7 +965,7 @@ impl App {
         let current = match &side.thread {
             None => true,
             Some(thread) => match self.btw_source(task.as_deref()) {
-                Ok(source) => source.mark() == thread.mark,
+                Ok(source) => source.mark() == thread.mark(),
                 Err(error) => {
                     self.btw.parked.insert(task, side);
                     return Err(error);
@@ -1187,7 +997,7 @@ impl App {
         let task = side.task.clone();
         let caught_up = self.btw_source(task.as_deref()).and_then(|source| {
             let mark = source.mark();
-            if thread.mark == mark {
+            if thread.mark() == mark {
                 return Ok(None);
             }
             let prefix = self
@@ -1333,7 +1143,7 @@ impl App {
                 let moved_on = thread.moved_on
                     || self
                         .btw_source(task)
-                        .is_ok_and(|source| source.mark() != thread.mark);
+                        .is_ok_and(|source| source.mark() != thread.mark());
                 let state = match moved_on {
                     true => ForkState::MovedOn,
                     false => ForkState::Forked,
@@ -1530,8 +1340,8 @@ impl App {
         let (reply_tx, reply) = flume::bounded(1);
         let asked = ask_aside(
             host,
-            Arc::clone(&thread.prefix),
-            thread.messages.clone(),
+            Arc::clone(thread.prefix()),
+            thread.messages().to_vec(),
             store,
             EventSender::new(btw.sender.clone(), btw.runs),
             cancel,
@@ -1552,8 +1362,7 @@ impl App {
             side.window.set_footer(SideFooter::FollowUp);
         }
         let images: Arc<[ImageSource]> = thread
-            .pending
-            .as_ref()
+            .pending_question()
             .map_or_else(Arc::default, |pending| pending.images.clone().into());
         side.window.chat_mut().show_user_prompt(header, images);
         side.window.begin_run();
@@ -1830,49 +1639,26 @@ impl App {
 mod tests {
     use std::fs;
 
-    use caudra_providers::{DOCUMENT_OMITTED_PREFIX, DocumentSource, RequestOptions};
+    use caudra_providers::{ContentBlock, DOCUMENT_OMITTED_PREFIX, DocumentSource, RequestOptions};
     use caudra_storage::StateDir;
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
-    use crate::app::tests::{BtwScript, PendingProvider, btw_host, btw_reply, gated_provider};
+    use crate::app::tests::{BtwScript, btw_host, btw_reply, gated_provider};
     use crate::components::test_model;
 
     const Q: &str = "why sqlite?";
-    const FOLLOW_UP: &str = "and why not postgres?";
     const ANSWER: &str = "it ships in the binary";
-    const LOOKING: &str = "the config decides";
     const BASE: &str = "let's pick a database";
-    const NEWER: &str = "we switched to postgres";
     const SYSTEM: &str = "system";
     const TOOL: &str = "file_read";
-    const CALL: &str = "call-1";
-    const CLARIFY_STORAGE: &str = "About: Q1/2 · Storage\nWhich database?\nSQLite\nPostgreSQL";
-    const CLARIFY_DEPLOYMENT: &str = "About: Q2/2 · Deployment\nWhere should it run?\nLocal\nCloud";
     const PDF_CALL: &str = "fetch-pdf";
     const PDF_URL: &str = "https://example.com/paper.pdf";
     const PDF_DATA: &str = "JVBERi0xLjc=";
     const CONTEXT_USED: u32 = 143_500;
     const CONTEXT_WINDOW: u32 = 372_000;
-    const REBASE_MSG: &str =
-        "a caught-up thread quotes its earlier exchanges in its first question";
-
-    fn prefix() -> Arc<RequestPrefix> {
-        Arc::new(RequestPrefix {
-            provider: Arc::new(PendingProvider),
-            model: test_model(),
-            system: SYSTEM.into(),
-            tools: json!([]),
-            opts: RequestOptions::default(),
-            cache_key: None,
-        })
-    }
-
-    fn base() -> Vec<Message> {
-        vec![Message::user(BASE.into())]
-    }
 
     fn fork(context: Option<(u32, u32)>) -> ForkPoint {
         ForkPoint {
@@ -1880,10 +1666,6 @@ mod tests {
             context,
             model: test_model().id,
         }
-    }
-
-    fn thread() -> BtwThread {
-        BtwThread::new(prefix(), base(), HistoryMark::default(), fork(None))
     }
 
     #[test_case(ForkState::Pending, PENDING_PREFIX, false ; "pending")]
@@ -1926,192 +1708,6 @@ mod tests {
             content,
             ..Default::default()
         }
-    }
-
-    fn text(text: &str) -> ContentBlock {
-        ContentBlock::Text { text: text.into() }
-    }
-
-    /// The history a run leaves when it reads a file before it answers.
-    fn answered(thread: &BtwThread, question: &str) -> Vec<Message> {
-        let mut messages = thread.messages.clone();
-        messages.extend([
-            Message::user(question.into()),
-            assistant(vec![
-                text(LOOKING),
-                ContentBlock::tool_use(CALL, TOOL, json!({})),
-            ]),
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: CALL.into(),
-                    content: LOOKING.into(),
-                    is_error: false,
-                    output_ref: None,
-                }],
-                ..Default::default()
-            },
-            assistant(vec![text(ANSWER)]),
-        ]);
-        messages
-    }
-
-    fn settle_answered(thread: &mut BtwThread) {
-        let question = thread.question();
-        let messages = answered(thread, &question);
-        thread.settle(Some(messages));
-    }
-
-    #[test_case(false ; "same_question")]
-    #[test_case(true ; "different_question")]
-    fn clarification_context_follows_focus_without_repeating_unchanged_questions(changed: bool) {
-        let mut thread = thread();
-        thread.ask_clarification(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
-        let initial = thread.question();
-        assert!(initial.contains(CLARIFICATION_REMINDER));
-        assert!(initial.contains(CLARIFY_STORAGE));
-        assert!(initial.ends_with(Q));
-        settle_answered(&mut thread);
-
-        let context = if changed {
-            CLARIFY_DEPLOYMENT
-        } else {
-            CLARIFY_STORAGE
-        };
-        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), context.into());
-        let follow_up = thread.question();
-        if changed {
-            assert!(follow_up.contains(CLARIFY_DEPLOYMENT));
-        } else {
-            assert_eq!(follow_up, FOLLOW_UP);
-        }
-    }
-
-    #[test_case(false ; "interrupted")]
-    #[test_case(true ; "failed")]
-    fn clarification_retry_keeps_context_that_never_settled(failed: bool) {
-        let mut thread = thread();
-        thread.ask_clarification(AsideQuestion::text(Q), CLARIFY_STORAGE.into());
-        settle_answered(&mut thread);
-        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_DEPLOYMENT.into());
-        if failed {
-            thread.settle(None);
-        }
-        thread.ask_clarification(AsideQuestion::text(FOLLOW_UP), CLARIFY_DEPLOYMENT.into());
-        assert!(thread.question().contains(CLARIFY_DEPLOYMENT));
-        assert_eq!(thread.exchange_count(), 1);
-    }
-
-    /// The thread keeps what the run did, tool turns included, so the next
-    /// question extends the same lineage and the provider reads it cached.
-    #[test]
-    fn an_answer_files_the_whole_run_and_the_follow_up_extends_it() {
-        let mut thread = thread();
-        thread.ask(AsideQuestion::text(Q));
-        let run = answered(&thread, Q);
-        thread.settle(Some(run.clone()));
-        thread.ask(AsideQuestion::text(FOLLOW_UP));
-
-        assert_eq!(
-            serde_json::to_value(thread.messages()).unwrap(),
-            serde_json::to_value(&run).unwrap()
-        );
-        assert_eq!(thread.exchange_count(), 1);
-        assert_eq!(thread.question(), FOLLOW_UP, "a follow-up is sent as typed");
-    }
-
-    #[test]
-    fn an_unanswered_question_leaves_the_thread() {
-        let mut thread = thread();
-        thread.ask(AsideQuestion::text(Q));
-        thread.settle(None);
-        assert_eq!(thread.exchange_count(), 0);
-        assert!(thread.pending().is_none());
-        assert_eq!(thread.base_texts(), [BASE], "only the base remains");
-    }
-
-    #[test]
-    fn a_question_asked_over_a_failed_one_replaces_it() {
-        let mut thread = thread();
-        thread.ask(AsideQuestion::text(Q));
-        thread.ask(AsideQuestion::text(FOLLOW_UP));
-        assert_eq!(thread.pending(), Some(FOLLOW_UP));
-        assert_eq!(thread.question(), FOLLOW_UP);
-    }
-
-    fn rebased(exchanges: usize) -> BtwThread {
-        let mut thread = thread();
-        for _ in 0..exchanges {
-            thread.ask(AsideQuestion::text(Q));
-            settle_answered(&mut thread);
-        }
-        thread.rebase(
-            prefix(),
-            vec![Message::user(BASE.into()), Message::user(NEWER.into())],
-            HistoryMark {
-                epoch: None,
-                len: 2,
-            },
-            fork(None),
-        );
-        thread.ask(AsideQuestion::text(FOLLOW_UP));
-        thread
-    }
-
-    #[test]
-    fn a_rebased_thread_quotes_its_earlier_exchanges_over_the_new_base() {
-        let thread = rebased(1);
-        assert_eq!(thread.base_texts(), [BASE, NEWER], "{REBASE_MSG}");
-        let question = thread.question();
-        assert!(question.starts_with(REBASE_REMINDER), "{REBASE_MSG}");
-        assert!(question.contains(&format!("{QUESTION_OPEN}{Q}{QUESTION_CLOSE}")));
-        assert!(question.contains(&format!("{ANSWER_OPEN}{ANSWER}{ANSWER_CLOSE}")));
-        assert!(
-            !question.contains(LOOKING),
-            "a quote keeps the final answer alone"
-        );
-        assert!(question.ends_with(FOLLOW_UP));
-        assert!(!question.contains(OMITTED_SUFFIX));
-    }
-
-    #[test]
-    fn the_quote_rides_only_the_first_question_after_a_rebase() {
-        let mut thread = rebased(1);
-        settle_answered(&mut thread);
-        thread.ask(AsideQuestion::text(Q));
-        assert_eq!(thread.question(), Q);
-        assert_eq!(thread.quoted_count(), 1);
-    }
-
-    #[test]
-    fn a_long_thread_quotes_only_its_latest_exchanges() {
-        let extra = 2;
-        let thread = rebased(MAX_REPLAYED_EXCHANGES + extra);
-        let question = thread.question();
-        assert_eq!(thread.quoted_count(), MAX_REPLAYED_EXCHANGES);
-        assert!(question.contains(&format!("{OMITTED_PREFIX}{extra}{OMITTED_SUFFIX}")));
-        assert_eq!(
-            question.matches(QUESTION_OPEN).count(),
-            MAX_REPLAYED_EXCHANGES
-        );
-    }
-
-    #[test]
-    fn the_final_answer_is_the_last_assistant_text() {
-        let thread = thread();
-        let mut messages = answered(&thread, Q);
-        assert_eq!(final_answer(&messages), ANSWER);
-        messages.push(assistant(vec![ContentBlock::tool_use(
-            CALL,
-            TOOL,
-            json!({}),
-        )]));
-        assert_eq!(
-            final_answer(&messages),
-            ANSWER,
-            "a turn without text says nothing"
-        );
-        assert_eq!(final_answer(&[]), "");
     }
 
     /// A resumed session holds only a reference to a PDF. The run loads it

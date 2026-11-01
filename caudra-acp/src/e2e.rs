@@ -993,6 +993,10 @@ mod tests {
         parse, prompt_params, reading_files, script_for, stopping_slowly, titling, update_kind,
         updates, viewing_images,
     };
+    use crate::btw::{
+        BTW_ASK, BTW_CANCEL, BTW_ENDED, BTW_UPDATE, SEND_A_PROMPT_FIRST, STILL_ANSWERING,
+    };
+    use crate::changes::{SESSION_CHANGES, SESSION_CHANGES_DIFF, UNKNOWN_TURN};
     use crate::child_work::{
         CLIENT_CHILD_WORK, SUBAGENT_CANCEL, SUBAGENT_FINISHED, SUBAGENT_SPAWNED,
     };
@@ -1061,6 +1065,9 @@ mod tests {
     /// The block types a rewound prompt that linked a PDF comes back as.
     const REWOUND_LINKED_PDF: [&str; 3] = ["text", "resource_link", "resource"];
     const USER_TITLE: &str = "Renaming foo across the tree";
+    const BTW_QUESTION: &str = "why bar and not baz?";
+    const BTW_FOLLOW_UP: &str = "and qux?";
+    const BTW_ANSWER: &str = "Bar was the name the issue asked for.";
     const GUIDANCE: &str = "Skip the generated files.";
     const GUIDANCE_QUEUED: &str = "queued";
     const GUIDANCE_QUEUED_EVENT: &str = "task_guidance_queued";
@@ -2210,6 +2217,145 @@ mod tests {
                 USER_TITLE
             );
             assert_eq!(listed["result"]["sessions"][0]["title"], USER_TITLE);
+        });
+    }
+
+    /// The response to `request` and the frames that came before it, which
+    /// may already carry what a side question streamed.
+    fn answered(client: &mut Client, method: &str, params: Value) -> (Value, Vec<Value>) {
+        let id = client.request(method, params);
+        let mut frames = client.until_response(id);
+        let response = frames.pop().unwrap();
+        (response, frames)
+    }
+
+    fn ask_btw(client: &mut Client, sid: &Value, question: &str) -> (Value, Vec<Value>) {
+        answered(
+            client,
+            BTW_ASK,
+            json!({"sessionId": sid, "question": question}),
+        )
+    }
+
+    /// `frames`, followed by every frame up to the side question's end.
+    fn btw_ended(client: &Client, mut frames: Vec<Value>) -> Vec<Value> {
+        let ended = |frame: &Value| frame["method"] == BTW_ENDED;
+        if !frames.iter().any(ended) {
+            frames.extend(client.until(ended));
+        }
+        frames
+    }
+
+    /// A side question waits for the session's first request here, since
+    /// it reuses the prefix that request bound.
+    #[test]
+    fn a_side_question_before_any_prompt_asks_for_one_first() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (cwd, _script) = client.project(PROJECT);
+            let (sid, _) = client.open(&cwd);
+            let (refused, _) = ask_btw(&mut client, &sid, BTW_QUESTION);
+            host.shutdown();
+
+            assert_eq!(refused["error"]["message"], json!(SEND_A_PROMPT_FIRST));
+        });
+    }
+
+    /// A side question streams its answer beside the session and never
+    /// enters it, and a follow-up carries the earlier exchange.
+    #[test]
+    fn a_side_question_answers_beside_the_conversation_and_keeps_its_thread() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (sid, cwd, _, script) = two_turns(&mut client);
+
+            script.reply(Reply::Text(BTW_ANSWER));
+            let (asked, early) = ask_btw(&mut client, &sid, BTW_QUESTION);
+            let streamed = btw_ended(&client, early);
+            let first = script.last_sent();
+            script.reply(Reply::Text(OTHER_REPLY));
+            let (_, early) = ask_btw(&mut client, &sid, BTW_FOLLOW_UP);
+            btw_ended(&client, early);
+            let follow_up = script.last_sent();
+            let loaded = host.connect().load(&sid, &cwd);
+            host.shutdown();
+
+            let aside_id = &asked["result"]["asideId"];
+            assert!(aside_id.is_string(), "{asked}");
+            let texts: Vec<&Value> = streamed
+                .iter()
+                .filter(|frame| frame["method"] == BTW_UPDATE)
+                .map(|frame| &frame["params"]["text"])
+                .collect();
+            assert_eq!(texts, [BTW_ANSWER]);
+            let ended = &streamed.last().unwrap()["params"];
+            assert_eq!(
+                *ended,
+                json!({"sessionId": sid, "asideId": aside_id, "outcome": "answered", "answer": BTW_ANSWER})
+            );
+            let sent = |messages: &[Message]| format!("{messages:?}");
+            assert!(sent(&first).contains(REPLY), "the conversation goes out");
+            assert!(sent(&follow_up).contains(BTW_ANSWER), "the thread goes out");
+            assert!(
+                !format!("{loaded:?}").contains(BTW_ANSWER),
+                "the transcript stays clean"
+            );
+        });
+    }
+
+    /// A second question waits for the first, and a cancel ends the first
+    /// with nothing kept.
+    #[test]
+    fn a_side_question_runs_one_at_a_time_and_cancels() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (sid, _, _, script) = two_turns(&mut client);
+
+            script.reply(Reply::Hang);
+            ask_btw(&mut client, &sid, BTW_QUESTION);
+            script.requested();
+            let (busy, _) = ask_btw(&mut client, &sid, BTW_FOLLOW_UP);
+            let (cancelled, early) = answered(&mut client, BTW_CANCEL, json!({"sessionId": sid}));
+            let ended = btw_ended(&client, early);
+            host.shutdown();
+
+            assert_eq!(busy["error"]["message"], json!(STILL_ANSWERING));
+            assert_eq!(cancelled["result"], json!({"cancelled": true}));
+            assert_eq!(ended.last().unwrap()["params"]["outcome"], "cancelled");
+        });
+    }
+
+    /// A session whose turns only talked lists no changes, and a diff of a
+    /// turn it never had is refused.
+    #[test]
+    fn turns_that_changed_nothing_list_no_changes() {
+        isolated(|| {
+            let host = Host::start();
+            let mut client = host.connect();
+            let (sid, _, message, _) = two_turns(&mut client);
+            let (listed, _) = answered(&mut client, SESSION_CHANGES, json!({"sessionId": sid}));
+            let (one, _) = answered(
+                &mut client,
+                SESSION_CHANGES,
+                json!({"sessionId": sid, "messageId": message}),
+            );
+            let (refused, _) = answered(
+                &mut client,
+                SESSION_CHANGES_DIFF,
+                json!({"sessionId": sid, "messageId": CaudraId::generate(), "path": "a.rs"}),
+            );
+            host.shutdown();
+
+            assert_eq!(
+                listed["result"],
+                json!({"source": "toolOutputs", "turns": []})
+            );
+            assert_eq!(one["result"]["turns"][0]["messageId"], json!(message));
+            assert_eq!(one["result"]["turns"][0]["files"], json!([]));
+            assert_eq!(refused["error"]["message"], json!(UNKNOWN_TURN));
         });
     }
 

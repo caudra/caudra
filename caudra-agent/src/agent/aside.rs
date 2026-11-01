@@ -28,6 +28,12 @@ use crate::tools::{
 use crate::types::{AgentEvent, Envelope};
 use crate::{AgentError, AgentInput, AgentMode, DoneReason};
 
+mod source;
+mod thread;
+
+pub use source::{AsideReply, AsideSource, answer_aside};
+pub use thread::{AsideThread, ConversationMark, final_answer, message_text};
+
 /// What a side question may call. Each call is also held to read-only
 /// effects when it runs, so `shell` and `code` reach only their reads. The
 /// last is never declared: `code`'s `automation` module calls it. The `host`

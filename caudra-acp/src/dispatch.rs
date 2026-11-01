@@ -48,7 +48,7 @@ use crate::prompt_queue::{QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE};
 use crate::restore::{read_stored, replay_stored, size_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
-use crate::{rename, rewind, tasks};
+use crate::{btw, changes, mcp_resources, rename, rewind, tasks};
 
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -255,6 +255,12 @@ impl Server {
             tasks::TASK_GUIDE => self.guide_task(caller, &raw),
             tasks::TASK_LIST => self.list_tasks(caller, &raw),
             tasks::TASK_TRANSCRIPT => self.task_transcript(caller, &raw),
+            btw::BTW_ASK => self.ask_btw(caller, &raw),
+            btw::BTW_CANCEL => self.cancel_btw(caller, &raw),
+            changes::SESSION_CHANGES => self.session_changes(caller, &raw),
+            changes::SESSION_CHANGES_DIFF => self.session_changes_diff(caller, &raw),
+            mcp_resources::MCP_RESOURCES => self.list_mcp_resources(caller, &raw),
+            mcp_resources::MCP_RESOURCE_READ => self.read_mcp_resource(caller, &raw),
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),

@@ -69,6 +69,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, error, info, warn};
 
+use crate::agent::aside::AsideSource;
 use crate::agent::change_recording::{ChangeRecorder, ChangeSource, cover_records};
 use crate::agent::task_runner::{
     HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
@@ -94,6 +95,7 @@ use crate::cancel::{CancelMap, CancelToken, CancelTrigger};
 use crate::code::CodeSession;
 use crate::code::resume::{self as interrupted_code, CodeResume};
 use crate::commits;
+use crate::context::MainPrefix;
 use crate::learning::runner::Spend as LearnerSpend;
 use crate::learning::{Learner, LearnerDeps};
 use crate::mcp::elicitor::ElicitorFactory;
@@ -126,10 +128,10 @@ use crate::workflow::{RuntimeDeps, WorkflowHandle, WorkflowRuntime, WorkspaceReb
 use crate::{
     Agent, AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
     BackgroundReminderContext, DoneReason, Envelope, EventSender, ExtractedCommand, GoalHandle,
-    ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig, SessionMailbox,
-    SteeringQueue, SteeringQueueReceiver, StoredSession, SubagentHistorySnapshot,
-    SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput, ToolOutputLines,
-    open_stored_session, steering_queue,
+    HistorySnapshot, ImageSource, InterruptSource, McpHandle, McpSession, PermissionsConfig,
+    SessionMailbox, SharedHistory, SteeringQueue, SteeringQueueReceiver, StoredSession,
+    SubagentHistorySnapshot, SubagentHistoryStore, TaskCard, ThinkingConfig, ToolOutput,
+    ToolOutputLines, open_stored_session, steering_queue,
 };
 
 /// Bytes of a run's report or result carried into the next prompt.
@@ -807,9 +809,11 @@ impl SessionStore {
             self.session.set_conversation_state(kept_head, kept_revert);
             return Err(error.into());
         }
-        *history = rewound
-            .with_todos(self.todos())
-            .with_rewrite_generation(self.session.meta.rewrite_generation);
+        history.install(
+            rewound
+                .with_todos(self.todos())
+                .with_rewrite_generation(self.session.meta.rewrite_generation),
+        );
         Ok(before)
     }
 
@@ -2358,6 +2362,8 @@ pub struct InteractiveHandle {
     pub automation_events: Receiver<AutomationEvent>,
     /// The session's autopilot, when `autopilot` asked for one.
     pub autopilot: Option<AutopilotHandle>,
+    /// What a side question over the main conversation reads.
+    pub aside: Option<AsideSource>,
     /// Where what the host does itself is announced, such as an engagement
     /// change or guidance it sent a task; see [`announce_host`].
     host_events: flume::WeakSender<Envelope>,
@@ -3489,6 +3495,7 @@ impl InteractiveHandle {
             automations: None,
             automation_events: flume::unbounded().1,
             autopilot: None,
+            aside: None,
             host_events: flume::unbounded().0.downgrade(),
             autopilot_check: None,
             store: Weak::new(),
@@ -4057,10 +4064,13 @@ async fn spawn_prepared_session(
         .unwrap_or_default();
     let code_reports = std::mem::take(&mut restored.code_reports);
     let dangling = restart::close_interrupted_items(&mut items, &restored);
+    let conversation: SharedHistory =
+        Arc::new(ArcSwap::from_pointee(HistorySnapshot::new(Vec::new())));
     let mut history = History::restored(items)
         .map_err(|error| InteractiveStartError(format!("Failed to restore history: {error}")))?
         .with_todos(store.todos())
-        .with_rewrite_generation(store.session.meta.rewrite_generation);
+        .with_rewrite_generation(store.session.meta.rewrite_generation)
+        .with_mirror(Arc::clone(&conversation));
     let interruption = Interruption::new(
         restored,
         dangling,
@@ -4457,6 +4467,27 @@ async fn spawn_prepared_session(
         }
         None => (None, HeldNotice::default()),
     };
+    let main_prefix = MainPrefix::default();
+    let aside = AsideSource::new(
+        Arc::new(WorkflowHostContext::from_agent_params(
+            &base,
+            HostExtras {
+                mcp: mcp.clone(),
+                loaded_instructions: baseline.loaded().clone(),
+                user_response_rx: None,
+            },
+            live_resolver(),
+            routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
+            Arc::new(CancelMap::new()),
+        )),
+        conversation,
+        Arc::clone(&main_prefix),
+        host_events.clone(),
+        Ledger {
+            state: state_dir.clone(),
+            cwd: store_cwd.clone(),
+        },
+    );
     let subagent_cancels = Arc::clone(&base.subagent_cancels);
     let learner = (params.config.continual_learning
         && params.workspace_session.is_none()
@@ -5731,7 +5762,8 @@ async fn spawn_prepared_session(
                 .with_mcp(turn_mcp)
                 .with_code(code.clone())
                 .with_home_model(home_model.clone())
-                .with_cache_warmer(cache_warmer.clone());
+                .with_cache_warmer(cache_warmer.clone())
+                .with_main_prefix(Arc::clone(&main_prefix));
                 if let Some(autopilot) = &autopilot {
                     agent = agent.with_autopilot(autopilot.clone());
                 }
@@ -5897,6 +5929,7 @@ async fn spawn_prepared_session(
         automations: automations.map(|automations| automations.handle.clone()),
         automation_events,
         autopilot,
+        aside: Some(aside),
         host_events,
         autopilot_check,
         store: host_store,

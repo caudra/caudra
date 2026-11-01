@@ -121,7 +121,10 @@ pub(crate) fn load_history_from(
 /// a read never writes to a session another process holds. Only a session
 /// or store that is not there is not found; a store that cannot be read is
 /// an internal error.
-fn read_history_from(storage: &StateDir, session_id: CaudraId) -> Result<Restored, AcpError> {
+pub(crate) fn read_history_from(
+    storage: &StateDir,
+    session_id: CaudraId,
+) -> Result<Restored, AcpError> {
     let session: StoredSession = SessionDatabase::open_read_only(storage)
         .and_then(|database| database.load(session_id))
         .map_err(|error| match error {
