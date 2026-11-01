@@ -6,6 +6,27 @@ import { join } from "node:path"
 
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 
+const AA_TEXT = 4.5
+const AA_NON_TEXT = 3
+const TEXT_PAIRS = [
+  ["--foreground", "--background"],
+  ["--muted-foreground", "--background"],
+  ["--muted-foreground", "--muted"],
+  ["--muted-foreground", "--accent"],
+  ["--muted-foreground", "--card"],
+  ["--muted-foreground", "--popover"],
+  ["--destructive", "--background"],
+  ["--destructive", "--muted"],
+  ["--primary-foreground", "--primary"],
+  ["--secondary-foreground", "--secondary"],
+  ["--accent-foreground", "--accent"],
+  ["--card-foreground", "--card"],
+  ["--popover-foreground", "--popover"],
+  ["--sidebar-foreground", "--sidebar"],
+  ["--sidebar-accent-foreground", "--sidebar-accent"],
+]
+const FOCUS_PAIRS = [["--ring", "--background"], ["--ring", "--muted"], ["--sidebar-ring", "--sidebar"]]
+
 test("sign in, chat, navigate panels, and restore a deep link", async ({ page }, info) => {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const network: string[] = []
@@ -55,7 +76,7 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   } else {
     await page.getByRole("button", { name: "Open right panel" }).click()
   }
-  const tabs = page.getByRole("navigation", { name: "Right panel", exact: true })
+  const tabs = page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
   for (const label of ["Files", "Changes"]) {
     await tabs.getByRole("button", { name: label, exact: true }).click()
     await expect(page.getByTestId("workbench-unavailable")).toContainText("Choose a session in a Git worktree")
@@ -65,7 +86,10 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
     await expect(page.getByRole("region", { name: "Built-in browser" })).toBeVisible()
     await expect(page.getByRole("button", { name: "New browser tab" })).toBeEnabled()
   }
-  await tabs.getByRole("button", { name: "Preview", exact: true }).click()
+  if (phone) {
+    await expect(page.getByRole("heading", { name: "Browser", exact: true })).toBeVisible()
+    await page.goto(`${new URL(page.url()).pathname}?panel=preview`)
+  } else await tabs.getByRole("button", { name: "Preview", exact: true }).click()
   await expect(page.getByText("Open media from the conversation to preview it here.")).toBeVisible()
   await page.getByRole("button", { name: "Close panel", exact: true }).click()
   await page.getByRole("button", { name: "Undo", exact: true }).click()
@@ -111,9 +135,12 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   await page.keyboard.press("Control+n")
   await expect(page.getByTestId("prompt")).toHaveValue("?")
   await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).not.toBeVisible()
-  await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click()
-  await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
-  await page.keyboard.press("Escape")
+  if (phone) await expect(page.getByRole("button", { name: "Keyboard shortcuts", exact: true })).toBeHidden()
+  else {
+    await page.getByRole("button", { name: "Keyboard shortcuts", exact: true }).click()
+    await expect(page.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeVisible()
+    await page.keyboard.press("Escape")
+  }
   await page.getByTestId("prompt").fill("")
   await page.getByRole("heading", { name: "Caudra", exact: true }).click()
   await page.keyboard.press("?")
@@ -151,13 +178,13 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
 
 test("theme applies before the app loads and text colors meet AA contrast", async ({ page }) => {
   await page.goto("/")
-  const colors: { theme: string; contrast: number }[] = []
+  const colors: { theme: string; contrast: number; focus: number }[] = []
   for (const theme of ["light", "dark"]) {
     await page.evaluate((theme) => localStorage.setItem("caudra-theme", theme), theme)
     await page.route(/\/assets\/.*\.js$/, (route) => route.abort())
     await page.reload()
     await expect(page.locator("html")).toHaveClass(theme === "dark" ? "dark" : "")
-    const contrast = await page.evaluate(() => {
+    const contrast = await page.evaluate(({ TEXT_PAIRS, FOCUS_PAIRS }) => {
       const canvas = document.createElement("canvas")
       const context = canvas.getContext("2d")!
       const styles = getComputedStyle(document.documentElement)
@@ -170,14 +197,19 @@ test("theme applies before the app loads and text colors meet AA contrast", asyn
         })
         return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
       }
-      return Math.min(...[["--foreground", "--background"], ["--muted-foreground", "--background"], ["--sidebar-foreground", "--sidebar"]].map(([fg, bg]) => {
+      const ratio = ([fg, bg]: string[]) => {
         const a = luminance(fg)
         const b = luminance(bg)
         return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
-      }))
-    })
-    colors.push({ theme, contrast })
-    expect(contrast).toBeGreaterThanOrEqual(4.5)
+      }
+      return {
+        text: Math.min(...TEXT_PAIRS.map(ratio)),
+        focus: Math.min(...FOCUS_PAIRS.map(ratio)),
+      }
+    }, { TEXT_PAIRS, FOCUS_PAIRS })
+    colors.push({ theme, contrast: contrast.text, focus: contrast.focus })
+    expect(contrast.text).toBeGreaterThanOrEqual(AA_TEXT)
+    expect(contrast.focus).toBeGreaterThanOrEqual(AA_NON_TEXT)
     await page.unroute(/\/assets\/.*\.js$/)
   }
   await writeFile(join(process.env.E2E_ARTIFACTS!, "contrast.json"), JSON.stringify(colors, null, 2))

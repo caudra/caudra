@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img" aria-labelledby="title desc">
+  <title id="title">Caudra</title>
+  <desc id="desc">A C lit on a five by five grid of cells, with a cobalt cursor cell in its opening</desc>
+  <rect width="16" height="16" fill="#14151a"/>
+  <path fill="#212329" d="M1 1h2v2h-2zM13 1h2v2h-2zM7 4h2v2h-2zM10 4h2v2h-2zM13 4h2v2h-2zM7 7h2v2h-2zM13 7h2v2h-2zM7 10h2v2h-2zM10 10h2v2h-2zM13 10h2v2h-2zM1 13h2v2h-2zM13 13h2v2h-2z"/>
+  <path fill="#f5f5f2" d="M4 1h2v2h-2zM7 1h2v2h-2zM10 1h2v2h-2zM1 4h2v2h-2zM4 4h2v2h-2zM1 7h2v2h-2zM4 7h2v2h-2zM1 10h2v2h-2zM4 10h2v2h-2zM4 13h2v2h-2zM7 13h2v2h-2zM10 13h2v2h-2z"/>
+  <path fill="#315bff" d="M10 7h2v2h-2z"/>
+</svg>

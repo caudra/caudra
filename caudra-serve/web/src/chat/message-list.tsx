@@ -18,6 +18,8 @@ const MAX_SCROLL_POSITIONS = 50
 const scrollPositions = new Map<string, { offset: number; following: boolean }>()
 type FollowState = "following" | "reading" | "anchored"
 const rowKey = (row: TimelineRow) => row.key
+/** `TurnAnnouncer` announces turns, so the streamed text stays silent. */
+const TIMELINE_ROLE = { role: "log", "aria-label": "Conversation", "aria-live": "off" } as const
 
 export function MessageList({
   items,
@@ -275,6 +277,8 @@ export function MessageList({
             initialScrollOffset={saved.current?.offset}
             className="min-h-0 flex-1 overflow-y-auto pt-4"
             data-testid="message-list"
+            {...TIMELINE_ROLE}
+            aria-busy={running}
             onScroll={({ nativeEvent }) =>
               recordScroll(
                 nativeEvent.contentOffset.y,
@@ -288,6 +292,8 @@ export function MessageList({
             ref={scroller}
             className="min-h-0 flex-1 overflow-y-auto pt-4"
             data-testid="message-list"
+            {...TIMELINE_ROLE}
+            aria-busy={running}
             onScroll={(event) =>
               recordScroll(
                 event.currentTarget.scrollTop,

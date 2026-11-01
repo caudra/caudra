@@ -26,11 +26,13 @@ const READS: &str = "GET, HEAD";
 const HTML: &str = "text/html; charset=utf-8";
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 const OCTET_STREAM: &str = "application/octet-stream";
-const CONTENT_TYPES: [(&str, &str); 8] = [
+const WEB_MANIFEST: &str = "application/manifest+json";
+const CONTENT_TYPES: [(&str, &str); 9] = [
     ("html", HTML),
     ("js", JAVASCRIPT),
     ("css", "text/css; charset=utf-8"),
     ("json", "application/json"),
+    ("webmanifest", WEB_MANIFEST),
     ("svg", "image/svg+xml"),
     ("png", "image/png"),
     ("ico", "image/x-icon"),
@@ -139,6 +141,7 @@ mod tests {
     const TEST_HOST: &str = "127.0.0.1:22838";
     const MISSING_ASSET: &str = "/assets/missing.js";
     const DEEP_LINK: &str = "/sessions/anything";
+    const MANIFEST_PATH: &str = "/manifest.webmanifest";
     const NONCE_ATTRIBUTE: &str = "nonce=\"";
     const NONCE_SOURCE: &str = "'nonce-";
 
@@ -168,6 +171,17 @@ mod tests {
         assert_eq!(reply.headers[CONTENT_TYPE], JAVASCRIPT);
         assert!(reply.headers.contains_key(X_CONTENT_TYPE_OPTIONS));
         assert!(reply.headers.contains_key(REFERRER_POLICY));
+    }
+
+    #[test]
+    fn the_manifest_is_served_as_a_web_manifest() {
+        let server = TestServer::start();
+
+        let reply = server.send(Method::GET, MANIFEST_PATH, |request| request);
+
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers[CONTENT_TYPE], WEB_MANIFEST);
+        assert_eq!(reply.headers[CACHE_CONTROL], REVALIDATE);
     }
 
     #[test_case(PAGE_PATH ; "root")]

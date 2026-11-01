@@ -7,6 +7,7 @@ import { MainPane } from "@/components/main-pane"
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { useSidebar } from "@/components/ui/sidebar"
+import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
 import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
 import { usePanel } from "@/router"
@@ -27,10 +28,11 @@ export const PANELS = {
   tasks: { label: "Tasks", icon: ListTreeIcon },
 } as const
 const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "browser", "terminal", "tasks"]
+const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
 
 export function PanelToggle() {
   const { panel, setPanel } = usePanel()
-  return <Button variant="ghost" size="icon-sm" aria-label={panel === "chat" ? "Open right panel" : "Close right panel"}
+  return <Button variant="ghost" size="icon-sm" className="max-md:hidden" aria-label={panel === "chat" ? "Open right panel" : "Close right panel"}
     onClick={() => setPanel(panel === "chat" ? "files" : "chat")}><PanelRightIcon /></Button>
 }
 
@@ -48,7 +50,7 @@ function PanelNavigation({ phone = false }: { phone?: boolean }) {
   </nav>
 }
 
-function RightPanel() {
+function RightPanel({ phone = false }: { phone?: boolean }) {
   const { panel, setPanel } = usePanel()
   const online = useApp((state) => state.connection === "online")
   const [terminalLoaded, setTerminalLoaded] = useState(panel === "terminal")
@@ -61,7 +63,7 @@ function RightPanel() {
   }
   return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
     <div className="flex shrink-0 border-b">
-      <PanelNavigation />
+      {phone ? <h2 className="flex min-w-0 flex-1 items-center px-3 text-sm font-medium">{PANELS[panel].label}</h2> : <PanelNavigation />}
       <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
     </div>
     {workbenchLoaded && <div className={panel === "files" || panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
@@ -99,14 +101,38 @@ function DesktopWorkspace() {
     if (layout.sidebar === 0 && open) setOpen(false)
     if (layout.right === 0 && rightOpen) setPanel("chat")
   }}>
-    <ResizablePanel id="sidebar" defaultSize="20%" minSize="180px" maxSize="35%" collapsible>
+    <ResizablePanel id="sidebar" defaultSize="20%" minSize="180px" maxSize="35%" collapsible inert={!open}>
       <AppSidebar collapsible="none" className="w-full" />
     </ResizablePanel>
     <ResizableHandle aria-label="Resize sidebar" disabled={!open} />
     <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><MainPane /></ResizablePanel>
     <ResizableHandle aria-label="Resize right panel" disabled={!rightOpen} />
-    <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible><RightPanel /></ResizablePanel>
+    <ResizablePanel id="right" defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel /></ResizablePanel>
   </ResizablePanelGroup>
+}
+
+function useSwipeBack(enabled: boolean, back: () => void) {
+  const latest = useRef(back)
+  latest.current = back
+  useEffect(() => {
+    if (!enabled) return
+    let start: Point | null = null
+    const down = (event: TouchEvent) => {
+      const touch = event.touches.length === 1 ? event.touches[0] : null
+      start = touch && !document.querySelector(OPEN_DIALOG) ? { x: touch.clientX, y: touch.clientY } : null
+    }
+    const up = (event: TouchEvent) => {
+      const touch = event.changedTouches[0]
+      if (start && isEdgeSwipe(start, { x: touch.clientX, y: touch.clientY })) latest.current()
+      start = null
+    }
+    document.addEventListener("touchstart", down, { passive: true })
+    document.addEventListener("touchend", up, { passive: true })
+    return () => {
+      document.removeEventListener("touchstart", down)
+      document.removeEventListener("touchend", up)
+    }
+  }, [enabled])
 }
 
 export function Workspace() {
@@ -120,11 +146,12 @@ export function Workspace() {
     previousView.current = view
   }, [view, setPanel])
   useEffect(() => { setOpenMobile(false) }, [sessionId, setOpenMobile])
+  useSwipeBack(isMobile, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
   if (!isMobile) return <div className="min-h-0 flex-1"><DesktopWorkspace /></div>
   return <>
     <AppSidebar />
     <div className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><MainPane /></div>
-    <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel /></div>
+    <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone /></div>
     <PanelNavigation phone />
   </>
 }

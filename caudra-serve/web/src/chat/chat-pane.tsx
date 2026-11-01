@@ -1,8 +1,9 @@
 import type { PlanEntryStatus } from "@agentclientprotocol/sdk"
 import { SquareTerminalIcon } from "lucide-react"
-import { useMemo, useState, type FormEvent, type ReactNode } from "react"
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 
 import { Composer } from "@/composer/composer"
+import { turnAnnouncement } from "@/chat/announce"
 import { AskCard } from "@/chat/ask-card"
 import { brief } from "@/chat/budget"
 import { InterruptedBanner } from "@/chat/interrupted-banner"
@@ -157,7 +158,7 @@ function OpenInTerminal({ session }: { session: ChatSession }) {
       data-testid="open-in-terminal"
     >
       <SquareTerminalIcon />
-      {OPEN_IN_TERMINAL}
+      <span className="max-md:sr-only">{OPEN_IN_TERMINAL}</span>
     </Button>
   )
 }
@@ -166,6 +167,21 @@ function OpenInTerminal({ session }: { session: ChatSession }) {
  * it has no title or an empty one. */
 export function sessionTitle({ title }: Pick<ChatSession, "title">): string {
   return brief(title || UNTITLED_SESSION)
+}
+
+function TurnAnnouncer({ session }: { session: ChatSession }) {
+  const [said, setSaid] = useState("")
+  const previous = useRef({ running: session.turn !== null, asks: session.asks.length })
+  useEffect(() => {
+    const next = turnAnnouncement(session, previous.current.running, previous.current.asks)
+    if (next !== null) setSaid(next)
+    previous.current = { running: session.turn !== null, asks: session.asks.length }
+  }, [session])
+  return (
+    <p role="status" className="sr-only" data-testid="turn-announcement">
+      {said}
+    </p>
+  )
 }
 
 function Session({ session }: { session: ChatSession }) {
@@ -186,7 +202,7 @@ function Session({ session }: { session: ChatSession }) {
   const totals = useMemo(() => session.items.reduce((sum, item) => item.type === "usage" ? { tokens: sum.tokens + item.event.usage.input_tokens + item.event.usage.output_tokens, cost: sum.cost + (item.event.costUsd ?? 0), priced: sum.priced + (item.event.costUsd === null ? 0 : 1), turns: sum.turns + 1 } : sum, { tokens: 0, cost: 0, priced: 0, turns: 0 }), [session.items])
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="chat" data-busy={running}>
-      <header className="flex flex-wrap items-center gap-3 border-b px-4 py-2">
+      <header className="chat-header flex flex-wrap items-center gap-3 border-b px-4 py-2">
         <div className="min-w-0 flex-1">
           <SessionTitle id={session.id} title={session.title} cwd={session.cwd} />
           <p className="truncate font-mono text-xs text-muted-foreground" data-testid="session-cwd">
@@ -220,6 +236,7 @@ function Session({ session }: { session: ChatSession }) {
           </p>
         )}
       </div>
+      <TurnAnnouncer key={session.id} session={session} />
       <Composer key={session.id} session={session} ready={ready} />
     </div>
   )

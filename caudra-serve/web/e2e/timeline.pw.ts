@@ -69,8 +69,12 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
     path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-timeline.png`),
     animations: "disabled"
   })
-  await page.getByRole("button", { name: "Split", exact: true }).first().click()
-  await expect(page.getByRole("button", { name: "Unified", exact: true }).first()).toBeVisible()
+  if (info.project.name === "desktop") {
+    await page.getByRole("button", { name: "Split", exact: true }).first().click()
+    await expect(page.getByRole("button", { name: "Unified", exact: true }).first()).toBeVisible()
+  } else {
+    await expect(page.getByRole("button", { name: "Split", exact: true })).toHaveCount(0)
+  }
   const groups = page.getByTestId("work-group")
   for (const group of await groups.all()) {
     const trigger = group.getByRole("button").first()

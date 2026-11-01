@@ -60,13 +60,13 @@
     --secondary: oklch(0.97 0 0);
     --secondary-foreground: oklch(0.205 0 0);
     --muted: oklch(0.97 0 0);
-    --muted-foreground: oklch(0.556 0 0);
+    --muted-foreground: oklch(0.52 0 0);
     --accent: oklch(0.97 0 0);
     --accent-foreground: oklch(0.205 0 0);
-    --destructive: oklch(0.577 0.245 27.325);
+    --destructive: oklch(0.53 0.245 27.325);
     --border: oklch(0.922 0 0);
     --input: oklch(0.922 0 0);
-    --ring: oklch(0.708 0 0);
+    --ring: oklch(0.556 0 0);
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
@@ -80,7 +80,7 @@
     --sidebar-accent: oklch(0.97 0 0);
     --sidebar-accent-foreground: oklch(0.205 0 0);
     --sidebar-border: oklch(0.922 0 0);
-    --sidebar-ring: oklch(0.708 0 0);
+    --sidebar-ring: oklch(0.556 0 0);
 }
 
 .dark {
@@ -101,7 +101,7 @@
     --destructive: oklch(0.704 0.191 22.216);
     --border: oklch(1 0 0 / 10%);
     --input: oklch(1 0 0 / 15%);
-    --ring: oklch(0.556 0 0);
+    --ring: oklch(0.65 0 0);
     --chart-1: oklch(0.87 0 0);
     --chart-2: oklch(0.556 0 0);
     --chart-3: oklch(0.439 0 0);
@@ -114,7 +114,7 @@
     --sidebar-accent: oklch(0.269 0 0);
     --sidebar-accent-foreground: oklch(0.985 0 0);
     --sidebar-border: oklch(1 0 0 / 10%);
-    --sidebar-ring: oklch(0.556 0 0);
+    --sidebar-ring: oklch(0.65 0 0);
 }
 
 @layer base {
@@ -135,6 +135,10 @@ body { overflow: hidden; }
 .app-header { padding-top: env(safe-area-inset-top); }
 .bottom-bar { padding-bottom: env(safe-area-inset-bottom); }
 button, [role="button"] { touch-action: manipulation; }
+:where(a, button, summary, [role="button"], [role="tab"], [role="treeitem"], [role="option"], [role="combobox"], [role="separator"], [tabindex]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
 
 @media (max-width: 767px) {
   .app-shell {
@@ -144,20 +148,24 @@ button, [role="button"] { touch-action: manipulation; }
     padding-left: env(safe-area-inset-left);
     padding-right: env(safe-area-inset-right);
   }
-  button, [role="button"], [role="combobox"], input { min-height: 44px; }
-  button, [role="button"] { min-width: 44px; }
-  input, textarea, select { font-size: 16px; }
+  [data-short-viewport] .app-shell:has(.composer textarea:focus) .chat-header { display: none; }
   [data-slot="sidebar"] { padding-bottom: env(safe-area-inset-bottom); }
-  [data-slot="sidebar-group-label"] { height: 44px; }
   [data-slot="sidebar-group-action"] { top: 8px; right: 8px; }
   [data-slot="sidebar-menu-action"] { top: 0; right: 0; }
   [data-slot="sidebar-group-action"]::after,
   [data-slot="sidebar-menu-action"]::after { display: none; }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  button, [role="button"], [role="combobox"], input { min-height: 44px; }
+  button, [role="button"] { min-width: 44px; }
+  input, textarea, select { font-size: 16px; }
+  [data-slot="sidebar-group-label"] { height: 44px; }
   [data-slot="select-item"], [data-slot="dropdown-menu-item"],
   [data-slot="sidebar-menu-sub-button"] { min-height: 44px; }
   summary { min-height: 44px; padding-block: 10px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
 }

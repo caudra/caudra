@@ -45,6 +45,7 @@ export default function Palette({
   const [errors, setErrors] = useState<string[]>([])
   const [searching, setSearching] = useState(false)
   const results = useRef<HTMLDivElement>(null)
+  const trigger = useRef(document.activeElement)
   const visits = useMemo(() => readVisits(localStorage), [])
   const api = useMemo(() => sessionsApi(fetch, localStorage), [])
   const actionQuery = query.trimStart().startsWith(">")
@@ -141,6 +142,7 @@ export default function Palette({
   const selected = flat[Math.min(selection, Math.max(0, flat.length - 1))]
   const choose = (result?: Result) => {
     if (result) {
+      trigger.current = null
       close()
       result.run()
     }
@@ -156,7 +158,13 @@ export default function Palette({
         if (!value) close()
       }}
     >
-      <DialogContent className="flex max-h-[85dvh] flex-col sm:max-w-2xl max-sm:inset-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none max-sm:pb-[max(1rem,env(safe-area-inset-bottom))]">
+      <DialogContent
+        onCloseAutoFocus={(event) => {
+          if (!(trigger.current instanceof HTMLElement)) return
+          event.preventDefault()
+          trigger.current.focus()
+        }}
+        className="flex max-h-[85dvh] flex-col sm:max-w-2xl max-sm:inset-0 max-sm:h-dvh max-sm:max-h-dvh max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-none max-sm:pb-[max(1rem,env(safe-area-inset-bottom))]">
         <DialogHeader>
           <DialogTitle>Go to anything</DialogTitle>
           <DialogDescription>
