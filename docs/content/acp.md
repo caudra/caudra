@@ -56,7 +56,7 @@ A session needs credentials for the provider of its model. `session/new`, `sessi
 
 `authenticate` with `methodId: "caudra-login"` reads your accounts again after you signed in. It also resolves the default model again, the way `caudra acp` did at startup, and adds the models of the providers you signed in to. It answers `{}` when the default model now has credentials, and `auth_required` with details when it still has none. Any other method id gets `invalid_params`. Caudra does not offer `logout`. Run `caudra auth logout` in a terminal instead.
 
-When no provider is signed in and neither `-m` nor `default_model` names a model, `caudra acp` still starts, so the editor can connect and offer the sign-in.
+When no provider is signed in and neither `-m` nor `default_model` names a model, `caudra acp` still starts, so the editor can connect and offer the sign-in. A custom provider with an account counts as signed in, and new sessions open on one of its models, as [Default model](/docs/quick-start/#default-model-optional) describes.
 
 ## What works
 
@@ -181,7 +181,7 @@ An editor can show models before it opens a session. The `initialize` response c
 | `fast` | Whether the model sells fast mode |
 | `favorite` | `true` for a model you marked as a favorite. Other models leave the field out. Experimental |
 
-The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models, or the favorites change. An editor that does not know these extension methods ignores them.
+The list holds the models known when the editor initializes. `_caudra/models/list` answers with the same `models` and `defaultModel` at any time after `initialize`, with no session. Caudra also sends the `_caudra/models/changed` notification with the same params whenever discovery or a sign-in adds models, or the favorites change. It also sends one when the default model had no account and discovery listed a model that has one, which becomes the new `defaultModel`. An editor that does not know these extension methods ignores them.
 
 Favorites are the [favorite models](/docs/providers/#model-jobs) you star with `Ctrl+F` in `/model`, saved globally, so the TUI and every editor share them. The experimental `_caudra/models/favorite` request takes `modelId`, a `provider/model-id` spec, and `favorite`, a boolean. It marks or unmarks the model, saves the favorites, and answers with the catalog as `_caudra/models/list` does. Marking a model that `_caudra/models/list` does not list fails with `invalid_params`. Unmarking works for any model, so a favorite whose provider is gone can still be removed. Each `_caudra/models/list` reads the saved favorites again, so a star set in the TUI shows up there, and every connected editor gets `_caudra/models/changed` when the favorites differ from what it last heard.
 

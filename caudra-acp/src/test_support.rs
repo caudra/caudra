@@ -412,23 +412,31 @@ pub(crate) fn project_dir() -> &'static str {
 /// Accounts that are signed in or out as the test says, never the machine's.
 pub(crate) struct TestAccounts {
     signed_in: AtomicBool,
+    /// A model with an account even while signed out, which resolution names
+    /// once set, as a keyless custom provider's listing does.
+    found: Mutex<Option<&'static str>>,
 }
 
 impl TestAccounts {
     pub(crate) fn new(signed_in: bool) -> Arc<Self> {
         Arc::new(Self {
             signed_in: AtomicBool::new(signed_in),
+            found: Mutex::new(None),
         })
     }
 
     pub(crate) fn sign_in(&self) {
         self.signed_in.store(true, Ordering::SeqCst);
     }
+
+    pub(crate) fn find(&self, spec: &'static str) {
+        *locked(&self.found) = Some(spec);
+    }
 }
 
 impl AcpAccounts for TestAccounts {
-    fn check(&self, _model: &Model) -> Result<(), String> {
-        if self.signed_in.load(Ordering::SeqCst) {
+    fn check(&self, model: &Model) -> Result<(), String> {
+        if self.signed_in.load(Ordering::SeqCst) || *locked(&self.found) == Some(&*model.spec()) {
             Ok(())
         } else {
             Err(LOGIN_MISSING.to_owned())
@@ -436,7 +444,8 @@ impl AcpAccounts for TestAccounts {
     }
 
     fn default_model(&self) -> Result<Model, String> {
-        Model::from_spec(OFFLINE_SPEC).map_err(|error| error.to_string())
+        let spec = locked(&self.found).unwrap_or(OFFLINE_SPEC);
+        Model::from_spec(spec).map_err(|error| error.to_string())
     }
 
     fn model_specs(&self) -> Vec<String> {

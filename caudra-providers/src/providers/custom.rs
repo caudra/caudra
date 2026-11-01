@@ -328,6 +328,49 @@ fn declared_specs_from(config: &ProvidersConfig) -> Vec<String> {
     specs
 }
 
+/// The first spec a run may open on when no built-in provider is signed in.
+/// Custom providers go by slug, and one `has_account` refuses is skipped. In
+/// each, its own `default_model` comes first, then its `[[models]]` in file
+/// order, then the ids `discovered` lists for it, with those its `best`
+/// purpose names moved ahead in that purpose's order. The first that `allows`
+/// accepts wins.
+pub(crate) fn fallback_spec(
+    config: &ProvidersConfig,
+    discovered: impl Fn(&str) -> Vec<String>,
+    has_account: impl Fn(&str) -> bool,
+    allows: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let mut providers: Vec<(&String, &ProviderDef)> = config
+        .providers
+        .iter()
+        .filter(|(slug, def)| !is_builtin_slug(slug) && resolve_protocol(slug, Some(def)).is_some())
+        .collect();
+    providers.sort_unstable_by_key(|(slug, _)| *slug);
+    providers
+        .into_iter()
+        .filter(|(slug, _)| has_account(slug))
+        .find_map(|(slug, def)| {
+            let mut ids: Vec<String> = def.models.iter().map(|model| model.id.clone()).collect();
+            for id in discovered(slug) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            if let Some(best) = def.purposes.get(&ModelPurpose::Best) {
+                ids.sort_by_key(|id| {
+                    best.iter()
+                        .position(|prefix| id.starts_with(prefix))
+                        .unwrap_or(usize::MAX)
+                });
+            }
+            def.default_model
+                .iter()
+                .cloned()
+                .chain(ids.into_iter().map(|id| format!("{slug}/{id}")))
+                .find(|spec| allows(spec))
+        })
+}
+
 /// Skip definitions handled by [`declared_model_specs`]; only HTTP `/models`
 /// goes through here, so an empty `discover_models = false` provider returns
 /// nothing and never hits the network.
@@ -527,6 +570,64 @@ mod tests {
             r#"{{"protocol":"openai","models":[{{"id":"{model_id}"}}]}}"#
         ))
         .unwrap()
+    }
+
+    const FIRST_SLUG: &str = "custom-a";
+    const SECOND_SLUG: &str = "custom-b";
+    const LAST_SLUG: &str = "custom-z";
+    const BUILTIN_SLUG: &str = "anthropic";
+    const BEST_ID: &str = "a-best";
+    const DECLARED_ID: &str = "a-declared";
+    const LISTED_ID: &str = "b-listed";
+    const LAST_DEFAULT: &str = "custom-z/z-default";
+
+    fn fallback_config() -> ProvidersConfig {
+        let mut config = ProvidersConfig::default();
+        config.upsert(BUILTIN_SLUG.into(), openai_def("builtin-model"));
+        config.upsert(
+            FIRST_SLUG.into(),
+            serde_json::from_str(&format!(
+                r#"{{"protocol":"openai","models":[{{"id":"{DECLARED_ID}"}}],"purposes":{{"best":["{BEST_ID}"]}}}}"#
+            ))
+            .unwrap(),
+        );
+        config.upsert(
+            SECOND_SLUG.into(),
+            serde_json::from_str(r#"{"protocol":"openai","discover_models":true}"#).unwrap(),
+        );
+        let mut last = openai_def("z-declared");
+        last.default_model = Some(LAST_DEFAULT.into());
+        config.upsert(LAST_SLUG.into(), last);
+        config
+    }
+
+    fn listed(slug: &str) -> Vec<String> {
+        match slug {
+            FIRST_SLUG => vec![DECLARED_ID.into(), BEST_ID.into()],
+            SECOND_SLUG => vec![LISTED_ID.into()],
+            _ => Vec::new(),
+        }
+    }
+
+    #[test_case::test_case(&[FIRST_SLUG, SECOND_SLUG, LAST_SLUG], None, Some("custom-a/a-best") ; "best_purpose_first")]
+    #[test_case::test_case(&[FIRST_SLUG, SECOND_SLUG, LAST_SLUG], Some("custom-a/a-best"), Some("custom-a/a-declared") ; "policy_skips_a_model")]
+    #[test_case::test_case(&[SECOND_SLUG, LAST_SLUG], None, Some("custom-b/b-listed") ; "provider_without_an_account_skipped")]
+    #[test_case::test_case(&[LAST_SLUG], None, Some(LAST_DEFAULT) ; "provider_default_model_first")]
+    #[test_case::test_case(&[LAST_SLUG], Some(LAST_DEFAULT), Some("custom-z/z-declared") ; "declared_after_the_provider_default")]
+    #[test_case::test_case(&[BUILTIN_SLUG], None, None ; "builtin_never_a_fallback")]
+    fn fallback_spec_takes_the_first_usable_custom_model(
+        with_account: &[&str],
+        refused: Option<&str>,
+        expected: Option<&str>,
+    ) {
+        let spec = fallback_spec(
+            &fallback_config(),
+            listed,
+            |slug| with_account.contains(&slug),
+            |spec| Some(spec) != refused,
+        );
+
+        assert_eq!(spec.as_deref(), expected);
     }
 
     fn purpose_def() -> ProviderDef {

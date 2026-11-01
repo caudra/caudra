@@ -16,7 +16,9 @@ use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_storage::StateDir;
 use caudra_storage::thinking::{self, StoredThinking};
 
-use crate::accounts::{AccountCredential, Failover, RoutedAccount, RoutedProvider};
+use crate::accounts::{
+    AccountCredential, Failover, RoutedAccount, RoutedProvider, require_account,
+};
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
 use crate::model_data::Current;
@@ -619,6 +621,20 @@ pub fn signed_in_defaults(
         .filter(|slug| provider_available(slug))
         .filter_map(move |slug| Model::curated_default(slug, purpose))
         .filter(|model| policy.allows(&model.spec()))
+}
+
+/// The model a run opens on when [`signed_in_defaults`] has none, taken from
+/// the `providers.toml` custom providers with an account in the order
+/// `custom::fallback_spec` gives. Models a server listed count only once this
+/// process ran discovery, since listings are not kept on disk.
+pub fn custom_default(policy: &ModelPolicy) -> Option<Model> {
+    let spec = custom::fallback_spec(
+        &ProvidersConfig::load(),
+        crate::model_registry::known_ids,
+        |slug| require_account(slug).is_ok(),
+        |spec| policy.allows(spec),
+    )?;
+    Model::from_spec(&spec).ok()
 }
 
 /// Non-blocking variant of [`provider_available`] for offline model discovery:
