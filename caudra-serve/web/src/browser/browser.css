@@ -52,8 +52,14 @@
   font-size: 0.75rem;
 }
 .browser-button:disabled,
-.browser-port:disabled {
+.browser-button[aria-disabled="true"],
+.browser-port:disabled,
+.browser-port[aria-disabled="true"] {
   opacity: 0.45;
+}
+.browser-button[aria-pressed="true"] {
+  background: var(--accent);
+  box-shadow: inset 0 -2px var(--primary);
 }
 .browser-button:focus-visible,
 .browser-tab button:focus-visible,
@@ -63,13 +69,13 @@
   outline-offset: -2px;
 }
 @media (hover: hover) {
-  .browser-button:not(:disabled):hover,
+  .browser-button:not(:disabled, [aria-disabled="true"]):hover,
   .browser-tab button:hover,
-  .browser-port:not(:disabled):hover {
+  .browser-port:not(:disabled, [aria-disabled="true"]):hover {
     background: var(--accent);
   }
 }
-.browser-button:not(:disabled):active {
+.browser-button:not(:disabled, [aria-disabled="true"]):active {
   background: var(--accent);
 }
 .browser-tabs {
@@ -228,6 +234,9 @@
 .browser-readonly {
   touch-action: auto;
 }
+.browser-grabbing {
+  cursor: crosshair;
+}
 .browser-agent-action {
   pointer-events: none;
   position: absolute;
@@ -336,4 +345,81 @@
 }
 .browser-install progress {
   width: 100%;
+}
+.browser-console {
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+}
+.browser-console-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  font-size: 0.75rem;
+}
+.browser-console-toggle > svg:last-child {
+  margin-left: auto;
+}
+.browser-console-body {
+  display: flex;
+  flex-direction: column;
+  max-height: 40dvh;
+}
+.browser-console-sheet {
+  max-height: 80dvh;
+  gap: 0.5rem;
+  font-size: 0.8125rem;
+}
+.browser-console-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.browser-console-note {
+  padding: 0.5rem 0.75rem;
+  color: var(--muted-foreground);
+  font-size: 0.75rem;
+}
+.browser-console-list {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.75rem;
+}
+.browser-console-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0 0 0 0.75rem;
+  border-bottom: 1px solid var(--border);
+}
+.browser-console-list li[data-level="error"] {
+  color: var(--destructive);
+  background: color-mix(in oklab, var(--destructive) 8%, transparent);
+}
+.browser-console-list li[data-level="warning"] {
+  background: color-mix(in oklab, #f59e0b 12%, transparent);
+}
+.browser-console-level {
+  flex-shrink: 0;
+  width: 4.5rem;
+  padding-top: 0.75rem;
+  font-weight: 600;
+}
+.browser-console-text {
+  flex: 1;
+  min-width: 0;
+  padding: 0.75rem 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.browser-console-url {
+  display: block;
+  color: var(--muted-foreground);
 }

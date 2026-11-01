@@ -299,11 +299,13 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
     })
     await page.getByRole("button", { name: "Close panel", exact: true }).click()
     await browserPanel(page, phone)
-    await expect(page.getByRole("button", { name: "DevTools", exact: true })).toBeEnabled()
-    await page.getByRole("button", { name: "DevTools", exact: true }).click()
-    await expect(page.getByRole("alert")).toContainText(
-      "DevTools is unavailable with headless shell"
-    )
+    const devtools = page.getByRole("button", { name: "DevTools", exact: true })
+    await expect(devtools).toBeDisabled()
+    await expect(devtools).toHaveAccessibleDescription(/DevTools is unavailable with headless shell/)
+    await devtools.click({ force: true })
+    await expect(
+      page.locator("[data-sonner-toast]").filter({ hasText: "DevTools is unavailable with headless shell" })
+    ).toBeVisible()
     await expect(page.getByTitle("Browser DevTools")).toHaveCount(0)
     await page.getByRole("button", { name: "Close Agent changed title", exact: true }).click()
     const closeFixture = page.getByRole("button", { name: "Close Browser fixture", exact: true })

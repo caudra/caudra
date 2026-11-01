@@ -1,9 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import {
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useReducer,
+  useRef,
+  useState
+} from "react"
 import { signedIn } from "@/lib/api"
 import { useApp, type BrowserFallback } from "@/store"
 import { errorMessage } from "@/workbench/model"
 import { browserClient, type Frame, type Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
+import { EMPTY_CONSOLE, consoleLog } from "./console"
 import type { DomMessage } from "./dom-messages"
 import { installing, ownership, selectTab } from "./model"
 import type { BrowserStatus, ClientMessage, ServerMessage, Tab, ViewerKind } from "./schema"
@@ -14,7 +23,11 @@ const MAX_DOWNLOADS = 30
 const OWNER_BLOCKED = "Agent is using this tab. Choose Take over to interact with it."
 const tabKeyOf = (project: string, tab: string) => `${project}:${tab}`
 
-export function useBrowser(project: string, requested: string | undefined) {
+export function useBrowser(
+  project: string,
+  requested: string | undefined,
+  onGrab: (payload: unknown, error: string | null) => void
+) {
   const client = useMemo(() => browserClient(project, signedIn(fetch, localStorage)), [project])
   const [visible, setVisible] = useState(!document.hidden)
   const [status, setStatus] = useState<BrowserStatus | null>(null)
@@ -32,6 +45,9 @@ export function useBrowser(project: string, requested: string | undefined) {
   const [picker, setPicker] = useState<Extract<ServerMessage, { type: "picker" }> | null>(null)
   const [selection, setSelection] = useState("")
   const [retry, setRetry] = useState(0)
+  const [grabbing, setGrabbing] = useState(false)
+  const [consoleState, dispatchConsole] = useReducer(consoleLog, EMPTY_CONSOLE)
+  const grabbed = useEffectEvent(onGrab)
   const viewer = useRef<Viewer | null>(null)
   const frameListener = useRef<((frame: Frame) => void) | null>(null)
   const domListener = useRef<((message: DomMessage) => void) | null>(null)
@@ -150,6 +166,7 @@ export function useBrowser(project: string, requested: string | undefined) {
                 (tab) => !waitingForNewTab.current!.has(tab.id) && tab.owner === "user"
               )
             setTabs(message.tabs)
+            dispatchConsole({ type: "keep", tabs: message.tabs.map((tab) => tab.id) })
             setSelected((previous) =>
               selectTab(message.tabs, created?.id ?? previous, message.active)
             )
@@ -165,6 +182,13 @@ export function useBrowser(project: string, requested: string | undefined) {
           case "picker":
             setPicker(message)
             break
+          case "console":
+            dispatchConsole({ type: "add", tab: message.tab, entry: message.entry })
+            break
+          case "grab":
+            setGrabbing(false)
+            grabbed(message.payload, message.error)
+            break
           case "selection":
             setSelection(message.text)
             break
@@ -177,13 +201,16 @@ export function useBrowser(project: string, requested: string | undefined) {
             )
             break
           case "ownerBlocked":
+            setGrabbing(false)
             setError(OWNER_BLOCKED)
             break
           case "error":
             waitingForNewTab.current = null
+            setGrabbing(false)
             setError(message.message)
             break
           case "restarted":
+            setGrabbing(false)
             setError(message.reason)
             break
         }
@@ -201,7 +228,14 @@ export function useBrowser(project: string, requested: string | undefined) {
     setPicker(null)
     setCursor(null)
     setSelection("")
+    setGrabbing(false)
   }, [selected, connection, rawSend, visible])
+  const agentOwned = current?.owner === "agent"
+  useEffect(() => {
+    if (!agentOwned || !grabbing) return
+    rawSend({ type: "grab", on: false })
+    setGrabbing(false)
+  }, [agentOwned, grabbing, rawSend])
 
   return {
     client,
@@ -218,6 +252,15 @@ export function useBrowser(project: string, requested: string | undefined) {
     cursor,
     picker,
     selection,
+    grabbing,
+    grab: (on: boolean) => {
+      setGrabbing(on)
+      send({ type: "grab", on })
+    },
+    consoleLines: current ? (consoleState.tabs[current.id] ?? []) : [],
+    clearConsole: () => {
+      if (current) dispatchConsole({ type: "clear", tab: current.id })
+    },
     send,
     rawSend,
     subscribe,

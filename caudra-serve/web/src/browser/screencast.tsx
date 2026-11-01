@@ -28,6 +28,7 @@ export type BrowserViewProps = {
   enabled: boolean
   cursor: Cursor | null
   selection: string
+  grabbing?: boolean
 }
 
 export default function Screencast({
@@ -36,7 +37,8 @@ export default function Screencast({
   ack,
   enabled,
   cursor,
-  selection
+  selection,
+  grabbing = false
 }: BrowserViewProps) {
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -125,9 +127,23 @@ export default function Screencast({
         modifiers: modifiers(event)
       })
     }
+    const pick = (event: TouchEvent) => {
+      const [at] = touchPoints(
+        Array.from(event.changedTouches),
+        element.getBoundingClientRect(),
+        viewport.current
+      )
+      if (!at) return
+      const mouse = { type: "mouse", x: at.x, y: at.y, clickCount: 1 } as const
+      send({ ...mouse, event: "mouseMoved", button: "none" })
+      if (event.type !== "touchend") return
+      send({ ...mouse, event: "mousePressed", button: "left", buttons: 1 })
+      send({ ...mouse, event: "mouseReleased", button: "left" })
+    }
     const touch = (event: TouchEvent) => {
       if (!enabled) return
       event.preventDefault()
+      if (grabbing) return pick(event)
       if (event.type === "touchstart") element.focus({ preventScroll: true })
       send({
         type: "touch",
@@ -149,7 +165,7 @@ export default function Screencast({
       for (const type of Object.keys(TOUCH_EVENTS))
         element.removeEventListener(type, touch as EventListener)
     }
-  }, [send, enabled])
+  }, [send, enabled, grabbing])
 
   const releaseKeys = () => {
     for (const key of heldKeys.current.values()) send(key)
@@ -271,7 +287,7 @@ export default function Screencast({
           tabIndex={enabled ? 0 : -1}
           aria-label="Browser page"
           data-testid="browser-canvas"
-          className={enabled ? "browser-canvas" : "browser-canvas browser-readonly"}
+          className={`browser-canvas${enabled ? "" : " browser-readonly"}${grabbing ? " browser-grabbing" : ""}`}
           onFocus={() => setFocused(true)}
           onBlur={() => {
             releaseKeys()
