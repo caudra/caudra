@@ -1,4 +1,4 @@
-import { Markdown } from "@/chat/markdown"
+import { LocalImages, Markdown } from "@/chat/markdown"
 import { Download } from "./download"
 import type { FileMedia } from "./model"
 import { usePreviewText } from "./resource"
@@ -24,7 +24,9 @@ export default function MarkdownPreview({
         {text === undefined ? (
           <p role="status">{error ?? "Loading Markdown…"}</p>
         ) : (
-          <Markdown text={text} />
+          <LocalImages value={false}>
+            <Markdown text={text} />
+          </LocalImages>
         )}
         {truncated && (
           <p role="status">Showing the first 2 MiB. Download to read the whole file.</p>

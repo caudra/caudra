@@ -83,6 +83,10 @@ export function previewWav() {
 }
 export const PREVIEW_HTML = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:24px;box-sizing:border-box;font:16px system-ui;background:var(--background,#fff);color:var(--foreground,#111)}h1{font-size:24px}button{padding:12px 18px;background:var(--primary,#333);color:var(--primary-foreground,#fff);border:0;border-radius:8px}.bar{height:48px;margin-top:16px;background:var(--accent,#eee);border:1px solid var(--border,#999)}#details{display:none;height:160px}#details.open{display:block}</style></head><body><main><h1>Themed build report</h1><p id="theme">Waiting for theme</p><button id="grow">Show details</button><div class="bar"></div><div id="details">More build details</div></main><script>const report=()=>parent.postMessage({type:'caudra:height',version:1,height:document.body.getBoundingClientRect().height},'*');addEventListener('message',event=>{const m=event.data;if(event.source!==parent||m?.type!=='caudra:theme'||m.version!==1)return;document.body.dataset.theme=m.theme;document.querySelector('#theme').textContent=m.theme+' theme';for(const [key,value] of Object.entries(m.colors))document.documentElement.style.setProperty('--'+key,value);report()});document.querySelector('#grow').onclick=()=>{document.querySelector('#details').classList.toggle('open');report()};new ResizeObserver(report).observe(document.body);</script></body></html>`
 export const MEDIA_HTML = `<!doctype html><html><head><meta name="viewport" content="width=device-width"><style>body{margin:0;padding:24px;font:16px system-ui;background:#f1f5f9;color:#172c3c}h1{font-size:24px}.bars{display:flex;align-items:end;gap:12px;height:120px;margin:24px 0}.bars div{flex:1;background:#277568;border-radius:8px 8px 0 0}button{padding:12px 18px;border:0;border-radius:8px;background:#173f39;color:white}body[data-theme=dark]{background:#152c28;color:#e6f3ed}</style></head><body><h1>Build activity</h1><p id="status">Loading</p><div class="bars"><div style="height:45%"></div><div style="height:80%"></div><div style="height:60%"></div><div style="height:100%"></div></div><button id="increment">Add build</button><span id="count">4 builds</span><script>document.getElementById('status').textContent='Script ran';try{parent.localStorage.getItem('caudra-device-token');document.body.dataset.storage='exposed'}catch{document.body.dataset.storage='blocked'}let count=4;document.getElementById('increment').onclick=()=>document.getElementById('count').textContent=(++count)+' builds';addEventListener('message',event=>{if(event.data.type==='caudra:theme')document.body.dataset.theme=event.data.theme})</script></body></html>`
+export const W8B_PROMPT = "Show the chart images and the fullscreen report."
+export const W8B_REPLY = "The chart images and the report are ready."
+export const W8B_HTML = `<!doctype html><html><body style="margin:0;font:16px system-ui"><h1 id="report">Fullscreen report</h1></body></html>`
+const W8B_MARKDOWN = `${W8B_REPLY}\n\nHere is ![Session chart](assets/session%20chart.png) from this directory, ![Parent chart](../parent.png) from the repository root, and ![Remote chart](https://external.invalid/chart.png) from the web.`
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -121,6 +125,11 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(MEDIA_HTML)}, { title: "Build activity" })` } } },
     { text: MEDIA_REPLY },
+  ] },
+  { prompt: W8B_PROMPT, turns: [
+    { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
+    { tool: { name: "code", arguments: { code: `return await render.html(${JSON.stringify(W8B_HTML)}, { title: "Fullscreen report" })` } } },
+    { text: W8B_MARKDOWN },
   ] },
   { prompt: HOLD_PROMPT, turns: [{ text: HOLD_STATUS, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: "The held turn has finished." }] },
   { prompt: STEER_PROMPT, turns: [{ text: STEER_REPLY }] },

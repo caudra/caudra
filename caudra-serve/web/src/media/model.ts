@@ -63,6 +63,7 @@ const CONTENT_TYPES: Record<string, PreviewKind> = {
   "application/pdf": "pdf",
   "text/html": "html"
 }
+const URL_SCHEME = /^[a-z][a-z\d+.-]*:/i
 const mediaMetaSchema = z.object({
   caudra: z.object({ media: z.unknown().optional(), documents: z.unknown().optional() })
 })
@@ -217,6 +218,29 @@ export function sessionMedia(items: ChatItem[]): MediaItem[] {
 
 export function previewLink(pathname: string, hash: string): string {
   return `${pathname}?${new URLSearchParams({ panel: "preview", media: mediaHashSchema.parse(hash) })}`
+}
+
+/** The absolute path a Markdown image `src` names, relative ones resolved
+ * against `cwd`. URLs, and paths that climb above the filesystem root, name none. */
+export function markdownImagePath(src: string, cwd: string | null): string | null {
+  if (!src || URL_SCHEME.test(src) || src.startsWith("//")) return null
+  let path: string
+  try {
+    path = decodeURIComponent(src.split(/[?#]/)[0])
+  } catch {
+    return null
+  }
+  if (!path.startsWith("/")) {
+    if (!cwd) return null
+    path = `${cwd}/${path}`
+  }
+  const parts: string[] = []
+  for (const part of path.split("/")) {
+    if (part === "..") {
+      if (parts.pop() === undefined) return null
+    } else if (part && part !== ".") parts.push(part)
+  }
+  return parts.length > 0 ? `/${parts.join("/")}` : null
 }
 
 export function worktreeImageUrl(

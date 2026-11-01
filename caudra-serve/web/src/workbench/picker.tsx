@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import type { SearchLink } from "@/lib/layout"
 import { usePanel } from "@/router"
 import { sendSearch } from "./client"
 import { errorMessage } from "./model"
@@ -15,26 +16,27 @@ const MAX_HITS = 5000
 type Hit = Extract<WorkbenchEvent, { type: "hit" }>
 export type PickerKind = "quick" | "search"
 
-export default function WorkbenchPicker({ kind, close }: { kind: PickerKind; close: () => void }) {
+export default function WorkbenchPicker({ kind, link, close }: { kind: PickerKind; link?: SearchLink; close: () => void }) {
   const worktree = useWorktree()
   const [busy, setBusy] = useState(false)
   const title = kind === "quick" ? "Quick open" : "Search project"
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="workbench wb-picker flex max-h-[85dvh] flex-col sm:max-w-xl" showCloseButton={!busy}>
       <DialogHeader className="shrink-0"><DialogTitle>{title}</DialogTitle><DialogDescription className="break-all">{worktree ? worktree.root : "Choose a session in a Git worktree to browse its files."}</DialogDescription></DialogHeader>
-      {worktree && <Picker key={worktree.id} id={worktree.id} kind={kind} close={close} busy={busy} setBusy={setBusy} />}
+      {worktree && <Picker key={worktree.id} id={worktree.id} kind={kind} link={link} close={close} busy={busy} setBusy={setBusy} />}
     </DialogContent>
   </Dialog>
 }
 
-function Picker({ id, kind, close, busy, setBusy }: { id: string; kind: PickerKind; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
+function Picker({ id, kind, link = {}, close, busy, setBusy }: { id: string; kind: PickerKind; link?: SearchLink; close: () => void; busy: boolean; setBusy: (busy: boolean) => void }) {
   const client = useWorkbenchClient(id)
   const { setPanel } = usePanel()
-  const [query, setQuery] = useState("")
+  const [query, setQuery] = useState(link.search ?? "")
   const [replacing, setReplacing] = useState(false)
   const [replacement, setReplacement] = useState("")
-  const [ignored, setIgnored] = useState(false)
-  const [options, setOptions] = useState<Pick<SearchRequest, "regex" | "case_sensitive" | "whole_word" | "include" | "exclude">>({})
+  const [ignored, setIgnored] = useState(link.ignored ?? false)
+  const [options, setOptions] = useState<Pick<SearchRequest, "regex" | "case_sensitive" | "whole_word" | "include" | "exclude">>(
+    { regex: link.regex, case_sensitive: link.case, whole_word: link.word, include: link.include, exclude: link.exclude })
   const [paths, setPaths] = useState<string[]>([])
   const [hits, setHits] = useState<Hit[]>([])
   const [phase, setPhase] = useState("Type to search")

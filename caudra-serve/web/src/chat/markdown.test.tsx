@@ -25,6 +25,7 @@ const REPLY = [
   "[click me](javascript:alert(1)) and [docs](https://caudra.ai/docs/)",
 ].join("\n")
 const RAW_IMAGE = "look <img src=x onerror=alert(1)> here"
+const REMOTE_IMAGE = "Remote image: "
 const FOOTNOTE = "The footnote itself."
 const REFERENCED = [
   "Read [the docs][docs] first.[^1]",
@@ -108,13 +109,21 @@ describe("Markdown from the agent", () => {
     expect(markup).toContain("&lt;img src=x onerror=alert(1)&gt;")
   })
 
-  test("an image renders as its alt text linking to it, never fetched", () => {
+  test("a remote image renders as a link to it, never fetched", () => {
     const markup = said("agent", "![the chart](https://example.com/chart.png) ![x](data:image/png;base64,AAAA)")
 
     expect(markup).not.toContain("<img")
     expect(markup).toContain('href="https://example.com/chart.png"')
-    expect(markup).toContain(">the chart</a>")
+    expect(markup).toContain(`${REMOTE_IMAGE}the chart</a>`)
     expect(markup).not.toContain("data:image")
+  })
+
+  test("a local image renders as a thumbnail that opens the viewer", () => {
+    const markup = said("agent", "See ![the chart](/project/chart.png) here.")
+
+    expect(markup).not.toContain("<img")
+    expect(markup).toContain('aria-label="Open image: the chart"')
+    expect(markup).toMatch(/<p[^>]*>See <span[^>]*><button/)
   })
 
   test("a prompt renders markdown with the same safety rules as a reply", () => {

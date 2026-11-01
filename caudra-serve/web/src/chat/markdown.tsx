@@ -3,6 +3,7 @@ import {
   lazy,
   Suspense,
   Children,
+  createContext,
   isValidElement,
   useContext,
   useEffect,
@@ -13,6 +14,7 @@ import {
   useState,
   type ReactNode,
 } from "react"
+import { ImageIcon } from "lucide-react"
 import ReactMarkdown, { type Components, type ExtraProps, type Options } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import remarkMath from "remark-math"
@@ -22,6 +24,9 @@ import { clipText } from "@/chat/budget"
 import { FollowOutput } from "@/chat/follow"
 import { More } from "@/chat/show-more"
 import { cn } from "@/lib/utils"
+import { useMediaCwd } from "@/media/context"
+import { markdownImagePath } from "@/media/model"
+import { ImageThumbnail } from "@/media/row"
 
 const LINKED_PROTOCOLS = new Set(["http:", "https:", "mailto:"])
 const FENCE = /^ {0,3}(`{3,}|~{3,})/
@@ -92,6 +97,29 @@ function Link({ href, children }: { href: string; children: ReactNode }) {
   )
 }
 
+/** Whether a local image shows. A Markdown file's preview turns it off,
+ * since its paths start from the file rather than the session. */
+export const LocalImages = createContext(true)
+
+/** A remote image as a link to it, never fetched. A local one as a
+ * thumbnail read through the session's worktree, opening in the viewer. */
+function MarkdownImage({ src, alt }: { src: unknown; alt: string | undefined }) {
+  const cwd = useMediaCwd()
+  const local = useContext(LocalImages)
+  const remote = linkable(src)
+  if (remote !== null) {
+    return (
+      <Link href={remote}>
+        <ImageIcon aria-hidden className="mr-1 inline size-4 align-text-bottom" />
+        Remote image: {alt || remote}
+      </Link>
+    )
+  }
+  const path = local && typeof src === "string" ? markdownImagePath(src, cwd) : null
+  if (path === null) return <span>{alt}</span>
+  return <ImageThumbnail item={{ kind: "image", title: alt || path.split("/").at(-1)!, source: { type: "file", path } }} />
+}
+
 const COMPONENTS: Components = {
   a: ({ href, id, node, children }) => {
     if (href !== undefined && isFootnoteLink(node)) {
@@ -104,10 +132,7 @@ const COMPONENTS: Components = {
     const target = linkable(href)
     return target === null ? <span>{children}</span> : <Link href={target}>{children}</Link>
   },
-  img: ({ src, alt }) => {
-    const target = linkable(src)
-    return target === null ? <span>{alt}</span> : <Link href={target}>{alt || target}</Link>
-  },
+  img: ({ src, alt }) => <MarkdownImage src={src} alt={alt} />,
   p: ({ children }) => <p className="my-2 first:mt-0 last:mb-0">{children}</p>,
   h1: ({ children }) => <h1 className="mt-4 mb-2 text-lg font-semibold first:mt-0">{children}</h1>,
   h2: ({ children, className }) => (
@@ -201,7 +226,7 @@ function useThrottled<T>(value: T, wait: number): T {
 
 /** Agent-written Markdown, a page at a time. Raw HTML in it shows as text,
  * only http(s) and mailto targets and its own footnotes become links, and
- * images are never fetched: each shows as its alt text linking to it. Text
+ * remote images are never fetched: each shows as a link to it. Text
  * that may define a link reference or footnote parses as one document, since
  * the definition may serve any block. That parse follows the stream every
  * `WHOLE_PARSE_MS` rather than every chunk, so a long reply keeps drawing,

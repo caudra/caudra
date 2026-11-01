@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { FileTextIcon, ImageIcon } from "lucide-react"
 
 import { imageBlob, mediaError } from "./client"
-import { useMedia, useMediaWorktree } from "./context"
+import { useMedia, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { mediaKey, type ImageMedia, type MediaItem } from "./model"
 import { useNearMedia } from "./visibility"
 
@@ -10,11 +10,13 @@ const HtmlPreview = lazy(() => import("./html-preview"))
 const THUMBNAIL_WIDTH = 640
 
 export function ImageThumbnail({ item }: { item: ImageMedia }) {
-  const { ref, near } = useNearMedia()
+  const { ref, near } = useNearMedia<HTMLSpanElement>()
   const canvas = useRef<HTMLCanvasElement>(null)
   const [status, setStatus] = useState("Loading image…")
   const media = useMedia()
   const worktree = useMediaWorktree()
+  const tree = useMediaWorktreeKey()
+  const treeKey = item.source.type === "file" ? tree : ""
   const key = mediaKey(item)
   const source = useRef(item.source)
   source.current = item.source
@@ -42,10 +44,10 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
       controller.abort()
       if (canvas.current) canvas.current.width = 0
     }
-  }, [key, near, worktree])
+  }, [key, near, worktree, treeKey])
   const dimensions = item.source.type === "media" ? item.source : null
   return (
-    <div ref={ref} className="my-2">
+    <span ref={ref} className="my-2 block">
       <button
         className="media-thumbnail focus-visible:outline-2 focus-visible:outline-ring"
         style={{
@@ -63,7 +65,7 @@ export function ImageThumbnail({ item }: { item: ImageMedia }) {
           </span>
         )}
       </button>
-    </div>
+    </span>
   )
 }
 

@@ -116,6 +116,16 @@
   border: 0;
   background: var(--background);
 }
+.media-frame-box:fullscreen {
+  resize: none;
+}
+.media-frame-exit {
+  position: absolute;
+  top: max(0.5rem, env(safe-area-inset-top));
+  right: max(0.5rem, env(safe-area-inset-right));
+  border: 1px solid var(--border);
+  background: var(--background);
+}
 .media-frame-box .media-placeholder {
   position: absolute;
   inset: 0;
