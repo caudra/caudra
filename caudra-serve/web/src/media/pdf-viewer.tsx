@@ -18,11 +18,11 @@ import {
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import "pdfjs-dist/web/pdf_viewer.css"
 
+import { useNear } from "@/chat/near"
 import { DEVICE_TOKEN } from "@/store/shell"
 import { downloadBlob, mediaError, mediaRequest, sourceUrl, UNAVAILABLE } from "./client"
 import { useMediaWorktree } from "./context"
 import type { PdfMedia } from "./model"
-import { useNearMedia } from "./visibility"
 import "./pdf.css"
 
 GlobalWorkerOptions.workerSrc = workerUrl
@@ -123,7 +123,7 @@ function PdfThumbnail({
   selected: boolean
   select: () => void
 }) {
-  const { ref, near } = useNearMedia()
+  const { ref, near } = useNear()
   return (
     <div ref={ref}>
       <button

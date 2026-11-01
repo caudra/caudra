@@ -3,6 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 
 import { CITE_CONVERSATION } from "@/chat/cite-source"
 import { FollowOutput } from "@/chat/follow"
+import { NearRoot } from "@/chat/near"
 import { promptMessageId, timelineProjection, rowText, type TimelineRow } from "@/chat/timeline"
 import { TimelineItem } from "@/chat/timeline-row"
 import type { ChatItem } from "@/chat/types"
@@ -42,6 +43,7 @@ export function MessageList({
   const list = useRef<LegendListRef>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const root = useRef<HTMLDivElement>(null)
+  const [scrollRoot, setScrollRoot] = useState<Element | null>(null)
   const findInput = useRef<HTMLInputElement>(null)
   const saved = useRef(scrollPositions.get(sessionId))
   const lastOffset = useRef(saved.current?.offset ?? 0)
@@ -148,6 +150,9 @@ export function MessageList({
       setFollow("following")
     }
   }, [running, setFollow])
+  useLayoutEffect(() => {
+    setScrollRoot(list.current?.getScrollableNode() ?? scroller.current)
+  }, [virtual])
   useEffect(() => {
     if (saved.current && scroller.current) scroller.current.scrollTop = saved.current.offset
     return () => {
@@ -214,7 +219,7 @@ export function MessageList({
     [turnEnds, turnFooter]
   )
   return (
-    <MediaProvider key={sessionId} items={items} sessionId={sessionId}><FollowOutput value={follow}>
+    <MediaProvider key={sessionId} items={items} sessionId={sessionId}><FollowOutput value={follow}><NearRoot value={scrollRoot}>
       <div
         ref={root}
         className="relative flex min-h-0 flex-1 flex-col"
@@ -365,6 +370,6 @@ export function MessageList({
           </Button>
         )}
       </div>
-    </FollowOutput></MediaProvider>
+    </NearRoot></FollowOutput></MediaProvider>
   )
 }
