@@ -687,6 +687,7 @@ mod tests {
             run_id: app.run_id,
             admission: PromptAdmission::Interrupt,
             displayed: false,
+            prepared: false,
             controller: None,
         }
     }

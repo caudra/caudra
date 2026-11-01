@@ -1760,6 +1760,7 @@ mod background_runtime {
                 run_id: app.run_id,
                 admission: caudra_agent::PromptAdmission::Queue,
                 displayed: true,
+                prepared: false,
                 controller: None,
             });
         }

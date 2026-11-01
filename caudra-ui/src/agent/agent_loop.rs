@@ -1085,21 +1085,22 @@ impl AgentLoop {
             .await;
         self.install(input, &effective_slot, &selected_slot);
 
-        if let Some(ref prompt_ref) = input.prompt {
-            let messages = prompt_preamble(
-                self.mcp.as_deref(),
-                prompt_ref,
-                effective_slot.model.supports_vision(),
-            )
-            .await?;
-            input.preamble.extend(messages);
-        }
-
         let opts = RequestOptions {
             thinking: input.thinking.clone(),
             fast: input.fast,
             ..RequestOptions::default()
         };
+        for input in &mut inputs {
+            if let Some(ref prompt_ref) = input.prompt {
+                let messages = prompt_preamble(
+                    self.mcp.as_deref(),
+                    prompt_ref,
+                    effective_slot.model.supports_vision(),
+                )
+                .await?;
+                input.preamble.extend(messages);
+            }
+        }
         let prompt_slots = self
             .lua_handle
             .collect_prompt_slots_async(&self.config)

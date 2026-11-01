@@ -689,6 +689,11 @@ impl AgentHandles {
             warn!(error = %e, "failed to reload auth, continuing with existing credentials");
         }
         let same_session = self.session_id == Some(app.state.session.id);
+        let queue_input_losses = if same_session {
+            self.queue.unrestorable_inputs()
+        } else {
+            Vec::new()
+        };
         let subagent_history = if same_session {
             self.subagent_history.clone()
         } else {
@@ -840,6 +845,9 @@ impl AgentHandles {
         self.apply_to_app(app);
         app.refresh_workflow_cards();
         app.flush_restored_queue();
+        for id in queue_input_losses {
+            app.warn_queue_input_loss(id);
+        }
         if same_session {
             let _ = old.run_command(AgentCommand::Cancel {
                 run_id: app.run_id - 1,
@@ -960,6 +968,7 @@ fn spawn_agent_internal(
         WorkflowSlot::Fresh(_) => answer_channel(),
     };
     let (queue_tx, queue_rx) = shared_queue::queue();
+    events.track_queue(queue_tx.revision());
     let queue_rx = Arc::new(queue_rx);
     // Keep the incoming items visible if restore validation fails. A valid
     // AgentLoop synchronously replaces this with its sanitized snapshot.
@@ -1305,7 +1314,7 @@ mod tests {
         INSTRUCTIONS_CHANGED_MARKER, INSTRUCTIONS_RESTORED_PROMPT, MEMORY_UPDATED_MARKER,
     };
     use caudra_agent::tools::TODOWRITE_TOOL_NAME;
-    use caudra_agent::{AgentEvent, AgentInput, PromptAdmission};
+    use caudra_agent::{AgentEvent, AgentInput, McpPromptRef, PromptAdmission, QueueDelivery};
     use caudra_automation::host::{Failure, FailureKind};
     use caudra_automation::request::{AutomationRequest, AutomationResponse};
     use caudra_automation::snapshot::{ActionRow, ActionStatus, AutomationState};
@@ -1323,9 +1332,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use crate::app::tests::test_app;
     use crate::app::{Mode, PlanState};
 
-    use super::shared_queue::QueueItem;
+    use super::shared_queue::{QueueItem, QueuedMessage};
 
     use super::*;
 
@@ -1376,6 +1386,8 @@ mod tests {
     const EDIT_UNNOTED: &str = "the bound prompt must say which profile built it";
     const STALE_COMPACTION_CONTEXT: &str = "stale-compaction-context";
     const COMPACTION_FINISHED: &str = "manual compaction must finish before the next turn";
+    const BATCH_PROMPT: &str = "test:batch";
+    const BATCH_PROMPT_MISSING: &str = "a batched MCP prompt was not expanded";
 
     struct StubProvider(Option<flume::Sender<String>>);
 
@@ -1564,6 +1576,7 @@ mod tests {
     fn ask(handles: &AgentHandles, received: &flume::Receiver<Request>, run_id: u64) -> Request {
         handles.queue.push(QueueItem::Message {
             text: PROBE_TEXT.into(),
+            prepared: false,
             image_count: 0,
             paste_ranges: Vec::new(),
             input: Box::new(AgentInput {
@@ -1595,6 +1608,70 @@ mod tests {
             .iter()
             .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
             .collect()
+    }
+
+    #[test_case(false; "first_prompt")]
+    #[test_case(true; "last_prompt")]
+    fn every_batched_input_expands_its_mcp_prompt(last: bool) {
+        let (requests, _received) = flume::unbounded();
+        let (handles, _, _) = spawn_with_provider(
+            Arc::new(PrefixRecorder(requests)),
+            Vec::new(),
+            None,
+            None,
+            None,
+        );
+        let prompt = McpPromptRef {
+            qualified_name: BATCH_PROMPT.into(),
+            arguments: Default::default(),
+        };
+        let expected = smol::block_on(caudra_agent::mcp::prompt_preamble(None, &prompt, false))
+            .unwrap_err()
+            .user_message();
+        let app = test_app();
+        handles.queue.set_paused(true);
+        handles.queue.set_delivery(QueueDelivery::TogetherNextTurn);
+        for is_last in [false, true] {
+            let message = QueuedMessage {
+                text: PROBE_TEXT.into(),
+                images: Vec::new(),
+                mentions: Vec::new(),
+                commits: Vec::new(),
+                paste_ranges: Vec::new(),
+            };
+            let mut input = app.build_agent_input(&message);
+            input.mode = AgentMode::Build;
+            input.prompt = (is_last == last).then(|| Box::new(prompt.clone()));
+            handles.queue.push(QueueItem::Message {
+                text: message.text,
+                input: Box::new(input),
+                image_count: 0,
+                paste_ranges: Vec::new(),
+                run_id: FIRST_RUN,
+                admission: PromptAdmission::Queue,
+                displayed: false,
+                prepared: true,
+                controller: None,
+            });
+        }
+        handles.queue.allow_next_turn(true);
+        handles.queue.set_paused(false);
+        loop {
+            match handles
+                .agent_rx
+                .recv_timeout(LONG_TIMEOUT)
+                .expect(BATCH_PROMPT_MISSING)
+                .event
+            {
+                AgentEvent::Error { message } => {
+                    assert_eq!(message, expected);
+                    break;
+                }
+                AgentEvent::Done { .. } => panic!("{BATCH_PROMPT_MISSING}"),
+                _ => {}
+            }
+        }
+        handles.cancel();
     }
 
     fn finished_events(handles: &AgentHandles) -> Vec<AgentEvent> {
@@ -2416,6 +2493,7 @@ mod tests {
             };
             handles.queue.push(QueueItem::Message {
                 text: text.clone(),
+                prepared: false,
                 image_count: 0,
                 paste_ranges: Vec::new(),
                 input: Box::new(AgentInput {

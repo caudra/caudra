@@ -113,8 +113,9 @@ pub use caudra_providers::{
 };
 pub use caudra_providers::{EMPTY_RESPONSE_MARKER, ImageMediaType, ImageSource, ThinkingConfig};
 pub use editable_queue::{
-    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId, Replacement,
-    SteeringQueue, SteeringQueueEntry, SteeringQueueReceiver, editable_queue, steering_queue,
+    EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId,
+    QueueRevision, Replacement, SteeringQueue, SteeringQueueEntry, SteeringQueueReceiver,
+    editable_queue, steering_queue,
 };
 pub use types::{
     ActivityChild, AgentEvent, BatchProgressEvent, BatchToolEntry, BatchToolStatus, BufferSnapshot,
@@ -218,6 +219,7 @@ pub struct McpPromptRef {
     pub arguments: HashMap<String, String>,
 }
 
+#[derive(Clone)]
 pub struct AgentInput {
     pub message: String,
     /// The id `message` is stored under, for a caller that shows it before

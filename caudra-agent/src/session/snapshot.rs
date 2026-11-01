@@ -9,4 +9,5 @@ pub struct SessionSnapshot {
     pub first_run_id: u64,
     pub epoch: u64,
     pub history_revision: u64,
+    pub queue_revision: Option<u64>,
 }

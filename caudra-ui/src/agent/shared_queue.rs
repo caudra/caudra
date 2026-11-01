@@ -14,7 +14,7 @@ pub(crate) use caudra_agent::session::control::{PendingPrompt, QueueItem, Queued
 use caudra_agent::session::control::{QueueControl, QueueDraft};
 use caudra_agent::{
     AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, InterruptSource,
-    PromptAdmission, QueueDelivery, QueueItemId, QueuedInterrupt, editable_queue,
+    PromptAdmission, QueueDelivery, QueueItemId, QueueRevision, QueuedInterrupt, editable_queue,
 };
 use caudra_storage::sessions::StoredMode;
 
@@ -363,6 +363,8 @@ impl QueueControl for QueueSender {
                 paste_ranges.clone_from(&message.paste_ranges);
                 input.message = message.text;
                 input.images = message.images;
+                input.mentions = message.mentions;
+                input.commits = message.commits;
             }
         })
     }
@@ -493,6 +495,32 @@ impl QueueControl for QueueSender {
 }
 
 impl QueueSender {
+    pub(crate) fn unrestorable_inputs(&self) -> Vec<QueueItemId> {
+        self.queue
+            .entries(|id, item, _| match item {
+                QueueItem::Message {
+                    input,
+                    prepared: true,
+                    ..
+                } if !input.documents.is_empty()
+                    || !input.preamble.is_empty()
+                    || input.prompt.is_some()
+                    || input.message_id.is_some()
+                    || input.resume =>
+                {
+                    Some(id)
+                }
+                _ => None,
+            })
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    pub(crate) fn revision(&self) -> QueueRevision {
+        self.queue.revision()
+    }
+
     pub(crate) fn controller_paused(&self) -> bool {
         self.paused.load(Ordering::Acquire) & PAUSED_BY_CONTROLLER != 0
     }
@@ -1286,6 +1314,7 @@ mod tests {
             run_id: 0,
             admission: PromptAdmission::Queue,
             displayed,
+            prepared: false,
             controller: None,
         }
     }

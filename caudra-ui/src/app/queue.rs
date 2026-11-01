@@ -46,6 +46,7 @@ pub(crate) const GOAL_SET: &str = "Goal set";
 pub(crate) const GOAL_KICKOFF_NOTICE: &str =
     "Goal set. Work on it starts once the current turn and queued messages settle.";
 const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
+pub(crate) const PREPARED_QUEUE_LOSS: &str = "lost prepared content during this session restart. Remove the queued copy and resubmit it with its attachments and command.";
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<SubmissionEffect>),
@@ -80,6 +81,7 @@ impl From<SubmissionEffect> for Action {
 
 pub(crate) struct PromptSubmission {
     input: Box<AgentInput>,
+    prepared: bool,
     text: String,
     paste_ranges: Vec<Range<usize>>,
     goal: Option<String>,
@@ -107,6 +109,7 @@ impl PromptSubmission {
             run_id,
             admission,
             displayed: false,
+            prepared: self.prepared,
             controller: self.controller,
         }
     }
@@ -128,6 +131,7 @@ enum QueueTarget {
 struct HeldPrompt {
     id: QueueItemId,
     prompt: PendingPrompt,
+    input: Option<Box<AgentInput>>,
 }
 
 #[derive(Default)]
@@ -144,22 +148,33 @@ pub(crate) struct MessageQueue {
 }
 
 impl MessageQueue {
+    fn held_changed(&self) {
+        if let Some(shared) = &self.shared {
+            shared.revision().advance();
+        }
+    }
+
     pub(super) fn hold_next_restore(&mut self) {
         self.hold_next_restore = true;
     }
 
     fn hold(&mut self, prompts: Vec<PendingPrompt>) {
+        self.held_changed();
         self.held = prompts
             .into_iter()
             .map(|prompt| HeldPrompt {
                 id: QueueItemId::new(),
                 prompt,
+                input: None,
             })
             .collect();
         self.clamp_focus();
     }
 
     pub(super) fn discard_held(&mut self) {
+        if !self.held.is_empty() {
+            self.held_changed();
+        }
         self.held.clear();
         self.hold_next_restore = false;
     }
@@ -178,6 +193,7 @@ impl MessageQueue {
     fn take_held(&mut self, id: QueueItemId) -> Option<PendingPrompt> {
         let index = self.held.iter().position(|held| held.id == id)?;
         let prompt = self.held.remove(index).prompt;
+        self.held_changed();
         self.clamp_focus();
         Some(prompt)
     }
@@ -245,6 +261,7 @@ impl MessageQueue {
             paste_ranges,
             input,
             admission,
+            prepared,
             controller,
             ..
         }) = self.take_id(id)
@@ -256,7 +273,7 @@ impl MessageQueue {
             prompt: PendingPrompt {
                 text,
                 paste_ranges,
-                images: input.images,
+                images: input.images.clone(),
                 admission,
                 mode: Some(if input.mode.is_planning() {
                     StoredMode::Plan
@@ -265,6 +282,7 @@ impl MessageQueue {
                 }),
                 controller,
             },
+            input: prepared.then_some(input),
         });
         self.select(id);
         true
@@ -343,9 +361,16 @@ impl MessageQueue {
             return false;
         }
         if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
+            if let Some(input) = &mut held.input {
+                input.message.clone_from(&message.text);
+                input.images.clone_from(&message.images);
+                input.mentions.clone_from(&message.mentions);
+                input.commits.clone_from(&message.commits);
+            }
             held.prompt.text = message.text;
             held.prompt.images = message.images;
             held.prompt.paste_ranges = message.paste_ranges;
+            self.held_changed();
             return true;
         }
         self.shared
@@ -459,6 +484,13 @@ impl MessageQueue {
 }
 
 impl App {
+    pub(crate) fn warn_queue_input_loss(&mut self, id: QueueItemId) {
+        self.main_chat().push(DisplayMessage::new(
+            DisplayRole::Notice,
+            format!("Queued prompt {id} {PREPARED_QUEUE_LOSS}"),
+        ));
+    }
+
     pub(crate) fn remove_main_queue_item(&mut self, id: QueueItemId) -> bool {
         let removed = self.queue.remove_id(id);
         if removed {
@@ -970,6 +1002,7 @@ impl App {
             paste_ranges,
             input,
             admission,
+            prepared,
             controller,
             ..
         }) = self.queue.take_id(id)
@@ -981,6 +1014,7 @@ impl App {
             text,
             paste_ranges,
             input,
+            prepared,
             goal: None,
             controller,
         };
@@ -1248,9 +1282,27 @@ impl App {
         self.admit_submission(submission, admission)
     }
 
+    pub(crate) fn submit_prepared_prompt(
+        &mut self,
+        input: Box<AgentInput>,
+        admission: PromptAdmission,
+        controller: Option<Controller>,
+    ) -> SubmitOutcome {
+        let submission = PromptSubmission {
+            text: input.message.clone(),
+            input,
+            prepared: true,
+            paste_ranges: Vec::new(),
+            goal: None,
+            controller,
+        };
+        self.admit_submission(submission, admission)
+    }
+
     fn prepare_submission(&self, msg: QueuedMessage) -> PromptSubmission {
         PromptSubmission {
             input: Box::new(self.build_agent_input(&msg)),
+            prepared: false,
             text: msg.text,
             paste_ranges: msg.paste_ranges,
             goal: None,
@@ -1290,6 +1342,8 @@ impl App {
         }
         if submission.input.message.trim().is_empty()
             && submission.input.images.is_empty()
+            && submission.input.documents.is_empty()
+            && submission.input.preamble.is_empty()
             && !submission.input.resume
             && submission.input.prompt.is_none()
         {
@@ -1476,6 +1530,7 @@ impl App {
         let outcome = self.admit_submission(
             PromptSubmission {
                 input: Box::new(input),
+                prepared: false,
                 text,
                 paste_ranges: Vec::new(),
                 goal: None,
@@ -1749,7 +1804,23 @@ impl App {
             self.flash(ALREADY_SENT_ERR.into());
             return Vec::new();
         };
-        let submission = self.restored_submission(prompt);
+        let submission = match self
+            .queue
+            .held
+            .iter()
+            .find(|held| held.id == id)
+            .and_then(|held| held.input.clone())
+        {
+            Some(input) => PromptSubmission {
+                input,
+                prepared: true,
+                text: prompt.text,
+                paste_ranges: prompt.paste_ranges,
+                goal: None,
+                controller: prompt.controller,
+            },
+            None => self.restored_submission(prompt),
+        };
         let outcome = self.admit_submission(submission, PromptAdmission::Queue);
         if !matches!(outcome, SubmitOutcome::Rejected(_)) {
             self.queue.take_held(id);
@@ -2115,4 +2186,100 @@ fn update_pending(
     item.text = text;
     item.draft = draft;
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_agent::session::control::Controller;
+    use caudra_agent::{McpPromptRef, PromptAdmission};
+    use caudra_providers::{DocumentSource, Message};
+    use test_case::test_case;
+
+    use super::{QueueItem, QueuedMessage, SubmitOutcome};
+    use crate::agent::shared_queue;
+    use crate::app::tests::test_app;
+    use crate::app::{Mode, Status};
+
+    const TEXT: &str = "prepared prompt";
+    const EDITED: &str = "edited prompt";
+    const CONTROLLER: &str = "remote editor";
+    const DOCUMENT: &str = "held.pdf";
+    const DOCUMENT_DATA: &str = "JVBERi0=";
+    const PROMPT: &str = "test:held";
+    const EXPECTED_QUEUED: &str = "prepared input was not queued";
+    const EXPECTED_MESSAGE: &str = "held input was not delivered";
+
+    #[test_case(false; "held")]
+    #[test_case(true; "edited_while_held")]
+    fn held_prepared_inputs_keep_documents_preamble_prompt_and_identity(edit: bool) {
+        let mut app = test_app();
+        app.state.mode = Mode::Build;
+        app.status = Status::Streaming;
+        let (queue, receiver) = shared_queue::queue();
+        app.queue.set_shared(queue);
+        let message = QueuedMessage {
+            text: TEXT.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        };
+        let mut input = app.build_agent_input(&message);
+        input.message_id = Some(app.state.session.id);
+        input.documents.push(DocumentSource {
+            url: DOCUMENT.into(),
+            filename: Some(DOCUMENT.into()),
+            page_count: 1,
+            stored: None,
+            data: Some(DOCUMENT_DATA.into()),
+        });
+        input.preamble.push(Message::user(TEXT.into()));
+        input.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: PROMPT.into(),
+            arguments: Default::default(),
+        }));
+        let expected = input.clone();
+        let SubmitOutcome::Queued(Some(receipt)) = app.submit_prepared_prompt(
+            Box::new(input),
+            PromptAdmission::Queue,
+            Some(Controller {
+                label: CONTROLLER.into(),
+            }),
+        ) else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        assert!(app.queue.hold_item(receipt.id));
+        if edit {
+            assert!(app.queue.finish_edit(
+                receipt.id,
+                QueuedMessage {
+                    text: EDITED.into(),
+                    ..message
+                }
+            ));
+        }
+        app.send_held_queue_item(receipt.id);
+        assert!(app.queue.held_prompts().next().is_none());
+        let claimed = receiver.claim_idle(app.run_id);
+        let [
+            (
+                _,
+                QueueItem::Message {
+                    input, controller, ..
+                },
+            ),
+        ] = claimed.as_slice()
+        else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(input.message, if edit { EDITED } else { TEXT });
+        assert_eq!(input.message_id, expected.message_id);
+        assert_eq!(input.documents, expected.documents);
+        assert_eq!(
+            serde_json::to_value(&input.preamble).unwrap(),
+            serde_json::to_value(&expected.preamble).unwrap()
+        );
+        assert_eq!(input.prompt.as_ref().unwrap().qualified_name, PROMPT);
+        assert_eq!(controller.as_ref().unwrap().label, CONTROLLER);
+    }
 }

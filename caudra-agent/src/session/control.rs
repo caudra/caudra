@@ -92,6 +92,8 @@ pub enum ControlError {
     Busy { session_id: CaudraId },
     #[error("The session changed before task control began")]
     StaleTask,
+    #[error("The queue changed from revision {expected} to {actual}")]
+    StaleQueue { expected: u64, actual: u64 },
     #[error("{0}")]
     Failed(String),
     #[error(transparent)]
@@ -686,37 +688,48 @@ pub enum QueueOutcome {
     Refused(QueueRefusal),
 }
 
+pub enum QueuePrompt {
+    Draft(QueuedMessage),
+    Prepared(Box<AgentInput>),
+}
+
 pub enum QueueRequest {
     Submit {
-        message: QueuedMessage,
+        prompt: QueuePrompt,
         admission: PromptAdmission,
         controller: Option<Controller>,
         reply: ControlReply<QueueOutcome>,
     },
     BeginEdit {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         reply: ControlReply<Option<QueueDraft>>,
     },
     FinishEdit {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         message: QueuedMessage,
         reply: ControlReply<bool>,
     },
     CancelEdit {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         reply: ControlReply<bool>,
     },
     Move {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         up: bool,
         reply: ControlReply<bool>,
     },
     Remove {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         reply: ControlReply<bool>,
     },
     SetAdmission {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         admission: PromptAdmission,
         reply: ControlReply<bool>,
     },
@@ -730,11 +743,39 @@ pub enum QueueRequest {
     },
     Hold {
         id: QueueItemId,
+        expected_revision: Option<u64>,
         reply: ControlReply<bool>,
     },
 }
 
 impl QueueRequest {
+    pub fn expected_revision(&self) -> Option<u64> {
+        match self {
+            Self::BeginEdit {
+                expected_revision, ..
+            }
+            | Self::FinishEdit {
+                expected_revision, ..
+            }
+            | Self::CancelEdit {
+                expected_revision, ..
+            }
+            | Self::Move {
+                expected_revision, ..
+            }
+            | Self::Remove {
+                expected_revision, ..
+            }
+            | Self::SetAdmission {
+                expected_revision, ..
+            }
+            | Self::Hold {
+                expected_revision, ..
+            } => *expected_revision,
+            Self::Submit { .. } | Self::Pause { .. } | Self::SetDelivery { .. } => None,
+        }
+    }
+
     pub fn reject(self, error: ControlError) {
         match self {
             Self::Submit { reply, .. } => reply.send(Err(error)),
@@ -776,6 +817,8 @@ pub enum QueueItem {
         admission: PromptAdmission,
         /// An immediate submission is already visible; a deferred one is drawn when consumed.
         displayed: bool,
+        /// Native drafts are rebuilt when sent from hold; prepared inputs keep every field.
+        prepared: bool,
         controller: Option<Controller>,
     },
     Compact {

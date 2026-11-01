@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{AgentInput, CancelTrigger, ExtractedCommand, InterruptSource};
 
 static NEXT_QUEUE_ITEM_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_QUEUE_REVISION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub struct QueueItemId(u64);
@@ -24,6 +25,12 @@ impl Default for QueueItemId {
     }
 }
 
+impl fmt::Display for QueueItemId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 struct Item<T> {
     id: QueueItemId,
     value: T,
@@ -33,6 +40,31 @@ struct Item<T> {
 struct State<T> {
     items: VecDeque<Item<T>>,
     delivery: QueueDelivery,
+    revision: QueueRevision,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueueRevision(Arc<AtomicU64>);
+
+impl Default for QueueRevision {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU64::new(
+            NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed),
+        )))
+    }
+}
+
+impl QueueRevision {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub fn advance(&self) {
+        self.0.fetch_max(
+            NEXT_QUEUE_REVISION.fetch_add(1, Ordering::Relaxed),
+            Ordering::AcqRel,
+        );
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +115,7 @@ pub fn editable_queue<T>() -> (EditableQueue<T>, EditableQueueReceiver<T>) {
     let state = Arc::new(Mutex::new(State {
         items: VecDeque::new(),
         delivery: QueueDelivery::Separate,
+        revision: QueueRevision::default(),
     }));
     (
         EditableQueue {
@@ -113,13 +146,20 @@ fn compatible_neighbor<T, K: Eq>(
 }
 
 impl<T> EditableQueue<T> {
+    pub fn revision(&self) -> QueueRevision {
+        lock(&self.state).revision.clone()
+    }
+
     pub fn push(&self, value: T) -> QueueItemId {
         let id = QueueItemId::new();
-        lock(&self.state).items.push_back(Item {
+        let mut state = lock(&self.state);
+        state.items.push_back(Item {
             id,
             value,
             editing: false,
         });
+        state.revision.advance();
+        drop(state);
         self.notify();
         id
     }
@@ -134,6 +174,9 @@ impl<T> EditableQueue<T> {
 
     pub fn clear(&self) {
         let mut state = lock(&self.state);
+        if !state.items.is_empty() || state.delivery != QueueDelivery::Separate {
+            state.revision.advance();
+        }
         state.items.clear();
         state.delivery = QueueDelivery::Separate;
         drop(state);
@@ -152,6 +195,7 @@ impl<T> EditableQueue<T> {
         let mut state = lock(&self.state);
         let index = state.items.iter().position(|item| item.id == id)?;
         let value = state.items.remove(index).map(|item| item.value);
+        state.revision.advance();
         if !state.items.iter().any(|item| keeps_delivery(&item.value)) {
             state.delivery = QueueDelivery::Separate;
         }
@@ -173,6 +217,7 @@ impl<T> EditableQueue<T> {
             return false;
         };
         update(&mut item.value);
+        state.revision.advance();
         if !state.items.iter().any(|item| keeps_delivery(&item.value)) {
             state.delivery = QueueDelivery::Separate;
         }
@@ -201,6 +246,7 @@ impl<T> EditableQueue<T> {
         };
         let to = index.min(state.items.len());
         state.items.insert(to, item);
+        state.revision.advance();
         drop(state);
         self.notify();
         true
@@ -218,6 +264,7 @@ impl<T> EditableQueue<T> {
         }
         let snapshot = snapshot(&item.value)?;
         item.editing = true;
+        state.revision.advance();
         Some(snapshot)
     }
 
@@ -232,6 +279,7 @@ impl<T> EditableQueue<T> {
         };
         update(&mut item.value);
         item.editing = false;
+        state.revision.advance();
         drop(state);
         self.notify();
         true
@@ -277,6 +325,7 @@ impl<T> EditableQueue<T> {
             value,
             editing: false,
         });
+        state.revision.advance();
         drop(state);
         self.notify();
         id
@@ -288,6 +337,9 @@ impl<T> EditableQueue<T> {
 
     pub fn drain(&self) -> Vec<(QueueItemId, T)> {
         let mut state = lock(&self.state);
+        if !state.items.is_empty() || state.delivery != QueueDelivery::Separate {
+            state.revision.advance();
+        }
         state.delivery = QueueDelivery::Separate;
         state
             .items
@@ -301,7 +353,11 @@ impl<T> EditableQueue<T> {
     }
 
     pub fn set_delivery(&self, delivery: QueueDelivery) {
-        lock(&self.state).delivery = delivery;
+        let mut state = lock(&self.state);
+        if state.delivery != delivery {
+            state.delivery = delivery;
+            state.revision.advance();
+        }
     }
 
     pub fn toggle_delivery(&self) -> QueueDelivery {
@@ -310,6 +366,7 @@ impl<T> EditableQueue<T> {
             QueueDelivery::Separate => QueueDelivery::TogetherNextTurn,
             QueueDelivery::TogetherNextTurn => QueueDelivery::Separate,
         };
+        state.revision.advance();
         state.delivery
     }
 
@@ -345,6 +402,7 @@ impl<T> EditableQueue<T> {
             return false;
         }
         state.items.swap(index, neighbor);
+        state.revision.advance();
         true
     }
 }
@@ -371,6 +429,7 @@ impl<T> EditableQueueReceiver<T> {
             return Vec::new();
         }
         if state.delivery == QueueDelivery::Separate || !eligible(&front.value) {
+            state.revision.advance();
             return state
                 .items
                 .pop_front()
@@ -394,6 +453,7 @@ impl<T> EditableQueueReceiver<T> {
         {
             state.delivery = QueueDelivery::Separate;
         }
+        state.revision.advance();
         state
             .items
             .drain(..count)
@@ -409,6 +469,7 @@ impl<T> EditableQueueReceiver<T> {
         if state.items[index].editing {
             return Vec::new();
         }
+        state.revision.advance();
         let claimed = state
             .items
             .remove(index)
@@ -429,6 +490,7 @@ impl<T> EditableQueueReceiver<T> {
         {
             return Vec::new();
         }
+        state.revision.advance();
         state
             .items
             .pop_front()
@@ -458,6 +520,7 @@ impl<T> EditableQueueReceiver<T> {
         if indices.is_empty() || indices.iter().any(|index| state.items[*index].editing) {
             return Vec::new();
         }
+        state.revision.advance();
         let mut claimed = indices
             .into_iter()
             .rev()
@@ -579,6 +642,7 @@ impl SteeringQueue {
             value: (PromptAdmission::Interrupt, input),
             editing: false,
         });
+        state.revision.advance();
         drop(state);
         self.queue.wake();
         self.stop_turn();
@@ -595,6 +659,7 @@ impl SteeringQueue {
             .position(|item| item.id == id && !item.editing && is_guidance(&item.value))?;
         state.items[index].value.0 = PromptAdmission::Interrupt;
         let superseded = drop_replacement(&mut state.items, id);
+        state.revision.advance();
         drop(state);
         self.queue.wake();
         self.stop_turn();

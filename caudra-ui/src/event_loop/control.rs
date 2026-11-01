@@ -6,9 +6,9 @@ use std::sync::Arc;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
-    QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RestoreOutcome, RunControl,
-    SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget, UnsupportedControl,
-    WorkflowControl, WorkspaceRebindTarget,
+    QueueDraft, QueueItem, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RestoreOutcome,
+    RunControl, SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
+    UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
 };
 use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_providers::provider::from_model;
@@ -491,14 +491,24 @@ impl SessionRuntime {
             run_id: self.app.run_id,
             admission: PromptAdmission::Queue,
             displayed: true,
+            prepared: false,
             controller,
         });
     }
 
     fn apply_queue_request(&mut self, request: QueueRequest) {
+        let queue = self.handles.queue.clone();
+        let _dispatch = request.expected_revision().map(|_| queue.lock_dispatch());
+        if let Some(expected) = request.expected_revision() {
+            let actual = queue.revision().get();
+            if expected != actual {
+                request.reject(ControlError::StaleQueue { expected, actual });
+                return;
+            }
+        }
         match request {
             QueueRequest::Submit {
-                message,
+                prompt,
                 admission,
                 controller,
                 reply,
@@ -507,9 +517,14 @@ impl SessionRuntime {
                     reply.send(Ok(QueueOutcome::Refused(QueueRefusal::Closed)));
                     return;
                 }
-                let outcome = self
-                    .app
-                    .submit_controller_prompt(message, admission, controller);
+                let outcome = match prompt {
+                    QueuePrompt::Draft(message) => self
+                        .app
+                        .submit_controller_prompt(message, admission, controller),
+                    QueuePrompt::Prepared(input) => self
+                        .app
+                        .submit_prepared_prompt(input, admission, controller),
+                };
                 let result = match outcome {
                     SubmitOutcome::Started(effects) => {
                         self.apply_submission_effects(effects);
@@ -552,7 +567,7 @@ impl SessionRuntime {
                 };
                 reply.send(Ok(result));
             }
-            QueueRequest::BeginEdit { id, reply } => {
+            QueueRequest::BeginEdit { id, reply, .. } => {
                 reply.send(Ok(self.app.queue.begin_edit(id).map(|input| {
                     let (draft, images) = input.into_parts();
                     QueueDraft {
@@ -562,22 +577,23 @@ impl SessionRuntime {
                     }
                 })))
             }
-            QueueRequest::FinishEdit { id, message, reply } => {
-                reply.send(Ok(self.app.queue.finish_edit(id, message)))
-            }
-            QueueRequest::CancelEdit { id, reply } => {
+            QueueRequest::FinishEdit {
+                id, message, reply, ..
+            } => reply.send(Ok(self.app.queue.finish_edit(id, message))),
+            QueueRequest::CancelEdit { id, reply, .. } => {
                 reply.send(Ok(self.app.queue.cancel_edit(id)))
             }
-            QueueRequest::Move { id, up, reply } => {
+            QueueRequest::Move { id, up, reply, .. } => {
                 reply.send(Ok(self.app.queue.move_item(id, up)))
             }
-            QueueRequest::Remove { id, reply } => {
+            QueueRequest::Remove { id, reply, .. } => {
                 reply.send(Ok(self.app.remove_main_queue_item(id)))
             }
             QueueRequest::SetAdmission {
                 id,
                 admission,
                 reply,
+                ..
             } => reply.send(Ok(self.app.set_main_queue_admission(id, admission))),
             QueueRequest::Pause { paused, reply } => {
                 self.handles.queue.set_paused(paused);
@@ -587,7 +603,7 @@ impl SessionRuntime {
                 self.app.set_main_queue_delivery(delivery);
                 reply.send(Ok(()));
             }
-            QueueRequest::Hold { id, reply } => reply.send(Ok(self.app.queue.hold_item(id))),
+            QueueRequest::Hold { id, reply, .. } => reply.send(Ok(self.app.queue.hold_item(id))),
         }
     }
 
@@ -844,17 +860,20 @@ mod tests {
     use caudra_agent::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
         ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-        QueueControl, QueueItem, QueueOutcome, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, SessionCommand,
-        SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkspaceRebindTarget,
+        QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
+        QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
+        SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
+        WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
-        PromptAdmission, QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
+        McpPromptRef, PromptAdmission, QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_config::{FeatureFlags, PermissionsConfig};
-    use caudra_providers::{ContentBlock, HistoryItem, Message, Role, ThinkingConfig};
+    use caudra_providers::{
+        ContentBlock, DocumentSource, HistoryItem, Message, Role, ThinkingConfig,
+    };
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
@@ -873,8 +892,9 @@ mod tests {
     };
     use crate::agent::shared_queue;
     use crate::app::Msg;
+    use crate::app::queue::PREPARED_QUEUE_LOSS;
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
-    use crate::components::{Action, Status, key};
+    use crate::components::{Action, DisplayRole, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
     use crate::loading_screen::LoadProgress;
@@ -905,6 +925,10 @@ mod tests {
     const NEXT_DIRECTORY: &str = "nested";
     const HISTORY_REPLY: &str = "previous reply";
     const FORK_COMMAND: &str = "/fork";
+    const DOCUMENT_NAME: &str = "queued.pdf";
+    const DOCUMENT_DATA: &str = "JVBERi0=";
+    const MCP_PROMPT: &str = "test:queued";
+    const EXPECTED_MESSAGE: &str = "queued input was not delivered";
 
     fn history_runtime() -> (SessionRuntime, SpawnCtx, Vec<HistoryItem>) {
         let (mut runtime, ctx) = idle_runtime_with_context();
@@ -1693,13 +1717,246 @@ mod tests {
 
     fn queue_submit(text: &str, reply: ControlReply<QueueOutcome>) -> SessionCommand {
         SessionCommand::Queue(QueueRequest::Submit {
-            message: queued_message(text),
+            prompt: QueuePrompt::Draft(queued_message(text)),
             admission: PromptAdmission::Queue,
             controller: (text == REMOTE_PROMPT).then(|| Controller {
                 label: EARLIER_TITLE.into(),
             }),
             reply,
         })
+    }
+
+    #[test_case(PromptAdmission::Queue, false; "immediate")]
+    #[test_case(PromptAdmission::Queue, true; "queued")]
+    #[test_case(PromptAdmission::Steer, true; "steered")]
+    #[test_case(PromptAdmission::Interrupt, true; "replacement")]
+    fn prepared_queue_submit_preserves_the_full_input(admission: PromptAdmission, streaming: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        if !streaming {
+            runtime.app.status = Status::Idle;
+        }
+        let mut input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        input.message_id = Some(runtime.id());
+        input.documents.push(DocumentSource {
+            url: DOCUMENT_NAME.into(),
+            filename: Some(DOCUMENT_NAME.into()),
+            page_count: 1,
+            stored: None,
+            data: Some(DOCUMENT_DATA.into()),
+        });
+        input.preamble.push(Message::user(INPUT_PREAMBLE.into()));
+        input.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: MCP_PROMPT.into(),
+            arguments: [(INPUT_TEXT.into(), REMOTE_PROMPT.into())].into(),
+        }));
+        input.thinking = ThinkingConfig::Adaptive;
+        input.fast = true;
+        let expected = input.clone();
+        runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Submit {
+                        prompt: QueuePrompt::Prepared(Box::new(input)),
+                        admission,
+                        controller: Some(Controller {
+                            label: EARLIER_TITLE.into(),
+                        }),
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+        let claimed = receiver.claim_idle(runtime.app.run_id);
+        let [
+            (
+                _,
+                QueueItem::Message {
+                    input, controller, ..
+                },
+            ),
+        ] = claimed.as_slice()
+        else {
+            panic!("{EXPECTED_MESSAGE}");
+        };
+        assert_eq!(input.message, expected.message);
+        assert_eq!(input.message_id, expected.message_id);
+        assert_eq!(input.documents, expected.documents);
+        assert_eq!(input.images, expected.images);
+        assert_eq!(input.mentions, expected.mentions);
+        assert_eq!(input.commits, expected.commits);
+        assert_eq!(
+            serde_json::to_value(&input.preamble).unwrap(),
+            serde_json::to_value(&expected.preamble).unwrap()
+        );
+        assert_eq!(input.mode, expected.mode);
+        assert_eq!(input.plan, expected.plan);
+        assert_eq!(input.thinking, expected.thinking);
+        assert_eq!(input.fast, expected.fast);
+        assert_eq!(input.resume, expected.resume);
+        let expected_prompt = expected.prompt.unwrap();
+        let prompt = input.prompt.as_ref().unwrap();
+        assert_eq!(prompt.qualified_name, expected_prompt.qualified_name);
+        assert_eq!(prompt.arguments, expected_prompt.arguments);
+        assert_eq!(controller.as_ref().unwrap().label, EARLIER_TITLE);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "edited_elsewhere")]
+    #[test_case(true; "already_claimed")]
+    fn queue_edits_refuse_a_stale_revision_without_mutating_the_queue(claimed: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        runtime
+            .handles
+            .events
+            .track_queue(runtime.handles.queue.revision());
+        let QueueOutcome::Queued(item) = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        let expected = runtime.handles.events.snapshot().queue_revision.unwrap();
+        if claimed {
+            assert_eq!(receiver.claim_idle(runtime.app.run_id).len(), 1);
+        } else {
+            assert!(runtime.app.queue.begin_edit(item.id).is_some());
+            assert!(
+                runtime
+                    .app
+                    .queue
+                    .finish_edit(item.id, queued_message(LOCAL_PROMPT))
+            );
+        }
+        let actual = runtime.handles.events.snapshot().queue_revision.unwrap();
+        let result = runtime.control(
+            |reply| {
+                SessionCommand::Queue(QueueRequest::FinishEdit {
+                    id: item.id,
+                    expected_revision: Some(expected),
+                    message: queued_message(EDITED_PROMPT),
+                    reply,
+                })
+            },
+            &ctx,
+        );
+        assert_eq!(result, Err(ControlError::StaleQueue { expected, actual }));
+        assert_eq!(
+            runtime.handles.events.snapshot().queue_revision,
+            Some(actual)
+        );
+        assert_eq!(
+            runtime
+                .app
+                .queue
+                .pending_prompts()
+                .iter()
+                .map(|prompt| prompt.text.as_str())
+                .collect::<Vec<_>>(),
+            if claimed {
+                Vec::new()
+            } else {
+                vec![LOCAL_PROMPT]
+            }
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn competing_queue_edits_are_first_wins_in_the_controller_fifo() {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        let QueueOutcome::Queued(item) = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        assert!(runtime.app.queue.begin_edit(item.id).is_some());
+        let expected = runtime.handles.queue.revision().get();
+        let (first, first_reply) = ControlReply::channel();
+        let (second, second_reply) = ControlReply::channel();
+        for (message, reply) in [(LOCAL_PROMPT, first), (EDITED_PROMPT, second)] {
+            runtime
+                .handles
+                .request(
+                    SessionCommand::Queue(QueueRequest::FinishEdit {
+                        id: item.id,
+                        expected_revision: Some(expected),
+                        message: queued_message(message),
+                        reply,
+                    })
+                    .into(),
+                )
+                .unwrap();
+        }
+        runtime.drain_pending_control(&ctx).unwrap();
+        assert_eq!(first_reply.try_recv().unwrap(), Ok(true));
+        assert_eq!(
+            second_reply.try_recv().unwrap(),
+            Err(ControlError::StaleQueue {
+                expected,
+                actual: runtime.handles.queue.revision().get()
+            })
+        );
+        assert_eq!(runtime.app.queue.pending_prompts()[0].text, LOCAL_PROMPT);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "kept_row_is_reported")]
+    #[test_case(true; "removed_row_is_not_resurrected")]
+    fn live_respawn_reports_prepared_input_loss_without_reintroducing_removed_rows(removed: bool) {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        let mut input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        input.documents.push(DocumentSource {
+            url: DOCUMENT_NAME.into(),
+            filename: Some(DOCUMENT_NAME.into()),
+            page_count: 1,
+            stored: None,
+            data: Some(DOCUMENT_DATA.into()),
+        });
+        let QueueOutcome::Queued(receipt) = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Submit {
+                        prompt: QueuePrompt::Prepared(Box::new(input)),
+                        admission: PromptAdmission::Queue,
+                        controller: Some(Controller {
+                            label: EARLIER_TITLE.into(),
+                        }),
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        runtime.app.checkpoint();
+        if removed {
+            let session = runtime.app.state.session_mut();
+            session.meta.queued_messages.clear();
+            session.meta.queued_message_admissions.clear();
+        }
+        runtime.reset_history(Vec::new(), &ctx);
+        assert_eq!(
+            runtime.app.queue.pending_prompts().len(),
+            usize::from(!removed)
+        );
+        assert!(runtime.handles.queue.unrestorable_inputs().is_empty());
+        let expected_notice = format!("Queued prompt {} {PREPARED_QUEUE_LOSS}", receipt.id);
+        let chat = runtime.app.main_chat();
+        assert!(
+            (0..chat.message_count())
+                .filter_map(|index| chat.message_at(index))
+                .any(|message| message.role == DisplayRole::Notice
+                    && message.text == expected_notice)
+        );
+        runtime.handles.cancel();
     }
 
     #[test_case(false; "native_bridge")]
@@ -1804,6 +2061,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::Move {
                         id: local.id,
+                        expected_revision: None,
                         up: true,
                         reply
                     }),
@@ -1818,6 +2076,7 @@ mod tests {
                 |reply| {
                     SessionCommand::Queue(QueueRequest::BeginEdit {
                         id: remote.id,
+                        expected_revision: None,
                         reply,
                     })
                 },
@@ -1831,6 +2090,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::FinishEdit {
                         id: remote.id,
+                        expected_revision: None,
                         message: queued_message(EDITED_PROMPT),
                         reply
                     }),
@@ -1843,6 +2103,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::Hold {
                         id: remote.id,
+                        expected_revision: None,
                         reply
                     }),
                     &ctx
@@ -1872,6 +2133,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::CancelEdit {
                         id: remote.id,
+                        expected_revision: None,
                         reply
                     }),
                     &ctx
@@ -1883,6 +2145,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::Remove {
                         id: remote.id,
+                        expected_revision: None,
                         reply
                     }),
                     &ctx
@@ -1894,6 +2157,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::Remove {
                         id: remote.id,
+                        expected_revision: None,
                         reply
                     }),
                     &ctx
@@ -2005,7 +2269,7 @@ mod tests {
             .control(
                 |reply| {
                     SessionCommand::Queue(QueueRequest::Submit {
-                        message: queued_message(REMOTE_PROMPT),
+                        prompt: QueuePrompt::Draft(queued_message(REMOTE_PROMPT)),
                         admission,
                         controller: Some(Controller {
                             label: EARLIER_TITLE.into(),
@@ -2069,6 +2333,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
                         id: first.id,
+                        expected_revision: None,
                         admission: PromptAdmission::Steer,
                         reply
                     }),
@@ -2085,6 +2350,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
                         id: first.id,
+                        expected_revision: None,
                         admission: PromptAdmission::Interrupt,
                         reply
                     }),
@@ -2097,6 +2363,7 @@ mod tests {
                 .control(
                     |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
                         id: first.id,
+                        expected_revision: None,
                         admission: PromptAdmission::Queue,
                         reply
                     }),

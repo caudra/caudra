@@ -53,7 +53,7 @@ use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::session::control::{
-    AsidePrompt, QueueControl, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
+    AsidePrompt, QueueControl, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RunControl,
     SessionCommand as ControlRequest, SessionRequest as RuntimeRequest, WorkspaceRebindTarget,
 };
 use caudra_agent::tools::ToolRegistry;
@@ -3952,7 +3952,7 @@ impl<'t> EventLoop<'t> {
         match self
             .session_control(idx, |reply| {
                 ControlRequest::Queue(QueueRequest::Submit {
-                    message: msg,
+                    prompt: QueuePrompt::Draft(msg),
                     admission,
                     controller: None,
                     reply,

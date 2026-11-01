@@ -8,7 +8,7 @@ use flume::{Receiver, RecvError, RecvTimeoutError, Selector, SendError, Sender, 
 use tracing::warn;
 
 use crate::types::LEARNING_EVENT_RUN_ID;
-use crate::{AgentEvent, Envelope};
+use crate::{AgentEvent, Envelope, QueueRevision};
 
 use super::{EnvelopeSender, SessionSnapshot};
 
@@ -195,11 +195,23 @@ enum Subscriber {
 
 struct State {
     snapshot: SessionSnapshot,
+    queue_revision: Option<QueueRevision>,
     subscribers: Vec<Subscriber>,
     closed: bool,
 }
 
 impl State {
+    fn snapshot(&self) -> SessionSnapshot {
+        SessionSnapshot {
+            queue_revision: self
+                .queue_revision
+                .as_ref()
+                .map(QueueRevision::get)
+                .or(self.snapshot.queue_revision),
+            ..self.snapshot.clone()
+        }
+    }
+
     fn prune(&mut self) {
         self.subscribers.retain(|subscriber| match subscriber {
             Subscriber::Native { sender, .. } => !sender.is_disconnected(),
@@ -224,6 +236,7 @@ impl SessionEvents {
     pub fn new(snapshot: SessionSnapshot) -> Self {
         Self(Arc::new(Mutex::new(State {
             snapshot,
+            queue_revision: None,
             subscribers: Vec::new(),
             closed: false,
         })))
@@ -256,7 +269,7 @@ impl SessionEvents {
             });
         }
         NativeSubscription {
-            snapshot: state.snapshot.clone(),
+            snapshot: state.snapshot(),
             receiver,
         }
     }
@@ -279,14 +292,18 @@ impl SessionEvents {
             });
         }
         RemoteSubscription {
-            snapshot: state.snapshot.clone(),
+            snapshot: state.snapshot(),
             receiver,
             pending_bytes,
         }
     }
 
     pub fn snapshot(&self) -> SessionSnapshot {
-        lock(&self.0).snapshot.clone()
+        lock(&self.0).snapshot()
+    }
+
+    pub fn track_queue(&self, revision: QueueRevision) {
+        lock(&self.0).queue_revision = Some(revision);
     }
 
     pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {
@@ -297,7 +314,7 @@ impl SessionEvents {
         state.snapshot.epoch = history_revision;
         state.snapshot.history_revision = history_revision;
         state.snapshot.sequence += 1;
-        let event = SessionEvent::Boundary(state.snapshot.clone());
+        let event = SessionEvent::Boundary(state.snapshot());
         state.broadcast(event);
     }
 
@@ -444,7 +461,7 @@ mod tests {
     };
     use crate::session::SessionSnapshot;
     use crate::types::HOST_EVENT_RUN_ID;
-    use crate::{AgentEvent, BufferSnapshot, Envelope, SharedBuf, SnapshotLine};
+    use crate::{AgentEvent, BufferSnapshot, Envelope, SharedBuf, SnapshotLine, editable_queue};
 
     const EVENT_COUNT: u64 = 256;
     const INITIAL_REVISION: u64 = 7;
@@ -453,6 +470,30 @@ mod tests {
     const NEXT_RUN: u64 = 11;
     const TEXT: &str = "native session event";
     const REMOTE_BUDGET: usize = 65_536;
+
+    #[test]
+    fn queue_revision_follows_mutations_claims_and_replacement() {
+        let (queue, receiver) = editable_queue();
+        let hub = SessionEvents::new(SessionSnapshot::default());
+        assert_eq!(hub.snapshot().queue_revision, None);
+        hub.track_queue(queue.revision());
+        let before = hub.snapshot().queue_revision.unwrap();
+        let id = queue.push(TEXT);
+        let queued = hub.subscribe().snapshot.queue_revision.unwrap();
+        assert!(queued > before);
+        assert_eq!(
+            hub.subscribe_remote(REMOTE_BUDGET, Arc::new(Json))
+                .snapshot
+                .queue_revision,
+            Some(queued)
+        );
+        assert_eq!(receiver.claim_front_matching(|_| true), vec![(id, TEXT)]);
+        let claimed = hub.snapshot().queue_revision.unwrap();
+        assert!(claimed > queued);
+        let (replacement, _) = editable_queue::<()>();
+        hub.track_queue(replacement.revision());
+        assert!(hub.snapshot().queue_revision.unwrap() > claimed);
+    }
 
     struct Json;
 
