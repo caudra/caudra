@@ -53,7 +53,7 @@ use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::session::control::{
-    QueueControl, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
+    AsidePrompt, QueueControl, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
     SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
 };
 use caudra_agent::tools::ToolRegistry;
@@ -5334,10 +5334,10 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.sessions[idx].app.start_btw(question);
+                self.sessions[idx].start_aside(AsidePrompt::Question(question), &self.ctx);
             }
             Action::Catchup(focus) => {
-                self.sessions[idx].app.start_catchup(&focus);
+                self.sessions[idx].start_aside(AsidePrompt::CatchUp(focus), &self.ctx);
             }
             Action::Extract => {
                 let chat = self.ctx.model_slot.load_full();

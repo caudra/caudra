@@ -1359,7 +1359,7 @@ impl App {
         self.active_chat == 0
     }
 
-    fn active_subagent_id(&self) -> Option<&str> {
+    pub(crate) fn active_subagent_id(&self) -> Option<&str> {
         self.chats
             .get(self.active_chat)?
             .task_id()

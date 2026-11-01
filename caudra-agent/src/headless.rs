@@ -3592,6 +3592,9 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            SessionCommand::Aside(request) => {
+                request.reject(ControlError::Unsupported(UnsupportedControl::AsideThreads));
+            }
             SessionCommand::Goal(request) => match request {
                 GoalRequest::Set { reply, .. } => reply.send(Err(ControlError::Unsupported(
                     UnsupportedControl::GoalAdmission,
@@ -6423,7 +6426,10 @@ mod tests {
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
     use crate::remote_project_context::tests::AssetService;
-    use crate::session::control::{ControlReply, QueueRequest, QueuedMessage, SessionSettings};
+    use crate::session::control::{
+        AsideAdmission, AsidePrompt, AsideRequest, ControlReply, QueueRequest, QueuedMessage,
+        SessionSettings,
+    };
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
@@ -6688,6 +6694,46 @@ mod tests {
         assert_eq!(
             response.try_recv(),
             Ok(Err(ControlError::Unsupported(unsupported)))
+        );
+        assert!(cancel.is_empty());
+    }
+
+    #[test_case(AsidePrompt::Question(CONTROL_LABEL.into()); "question")]
+    #[test_case(AsidePrompt::CatchUp(CONTROL_LABEL.into()); "catch_up")]
+    fn session_control_reports_missing_retained_aside_threads(prompt: AsidePrompt) {
+        let (_temp, handle, cancel) = control_handle();
+        let (reply, response) = ControlReply::<AsideAdmission>::channel();
+        handle
+            .request(
+                SessionCommand::Aside(AsideRequest::Start {
+                    task_id: None,
+                    prompt,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(
+                UnsupportedControl::AsideThreads
+            )))
+        ));
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Aside(AsideRequest::Stop {
+                    run_id: CONTROL_RUN_ID,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(
+                UnsupportedControl::AsideThreads
+            )))
         );
         assert!(cancel.is_empty());
     }

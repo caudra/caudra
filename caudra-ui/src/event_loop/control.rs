@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use caudra_agent::session::control::{
-    AgentCommand, AutomationControl, AutopilotReceipt, AutopilotRequest, ControlError,
-    ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl, QueueDraft,
-    QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl, SessionCommand,
+    AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
+    ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
+    QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl, SessionCommand,
     SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkflowControl,
 };
 use caudra_agent::{AgentInput, PromptAdmission};
@@ -25,6 +25,22 @@ const PROFILE_BUSY: &str =
 const GOAL_QUEUE_OUTCOME: &str = "A prompt returned a deferred goal outcome";
 
 impl SessionRuntime {
+    pub(super) fn start_aside(&mut self, prompt: AsidePrompt, ctx: &SpawnCtx) {
+        let task_id = self.app.active_subagent_id().map(str::to_owned);
+        if let Err(error) = self.control(
+            |reply| {
+                SessionCommand::Aside(AsideRequest::Start {
+                    task_id,
+                    prompt,
+                    reply,
+                })
+            },
+            ctx,
+        ) {
+            self.app.flash(error.to_string());
+        }
+    }
+
     pub(super) fn handle_native_input(&mut self, msg: Msg, ctx: &SpawnCtx) -> Vec<Action> {
         if let Err(error) = self.drain_pending_control(ctx) {
             self.app.flash(error.to_string());
@@ -126,6 +142,7 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::Aside(request) => self.app.control_aside(request),
             SessionCommand::Goal(request) => self.apply_goal_request(request),
             SessionCommand::Autopilot { request, reply } => {
                 let goal = match request {
@@ -483,14 +500,14 @@ mod tests {
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
-        AutopilotReceipt, AutopilotRequest, ControlError, ControlReply, Controller, GoalAdmission,
-        GoalRequest, LiveCommand, QueueControl, QueueItem, QueueOutcome, QueueReceipt,
-        QueueRefusal, QueueRequest, QueuedMessage, SessionCommand, SessionControl, SessionRequest,
-        TaskOperation, TaskTarget,
+        AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
+        ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
+        QueueControl, QueueItem, QueueOutcome, QueueReceipt, QueueRefusal, QueueRequest,
+        QueuedMessage, SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
     };
     use caudra_agent::{
-        AgentEvent, AgentMode, CancelToken, ConversationControl, Envelope, PromptAdmission,
-        QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
+        AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
+        PromptAdmission, QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_providers::{Message, ThinkingConfig};
@@ -504,6 +521,7 @@ mod tests {
     use super::{PROFILE_BUSY, PROFILE_FIXED};
     use crate::agent::shared_queue;
     use crate::app::Msg;
+    use crate::app::tests::btw_ready_app;
     use crate::components::{Action, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
@@ -530,6 +548,50 @@ mod tests {
     const GOAL_CONDITION: &str = "verify the migration";
     const PREVIOUS_GOAL: &str = "finish the current work";
     const EXPECTED_GOAL_KICKOFF: &str = "the admitted goal did not enqueue its kickoff";
+
+    #[test_case(false; "question")]
+    #[test_case(true; "catch_up")]
+    fn aside_control_precedes_native_start_and_keeps_its_completion(catch_up: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let source = btw_ready_app();
+        runtime.app.task_host = source.task_host;
+        runtime.app.btw_prompt = source.btw_prompt;
+        runtime.app.shared_history = source.shared_history;
+        let prompt = if catch_up {
+            AsidePrompt::CatchUp(INPUT_TEXT.into())
+        } else {
+            AsidePrompt::Question(INPUT_TEXT.into())
+        };
+        let (reply, response) = ControlReply::channel();
+        runtime
+            .handles
+            .request(
+                SessionCommand::Aside(AsideRequest::Start {
+                    task_id: None,
+                    prompt,
+                    reply,
+                })
+                .into(),
+            )
+            .unwrap();
+        runtime.start_aside(AsidePrompt::Question(LOCAL_PROMPT.into()), &ctx);
+        let AsideAdmission::Started { run_id, completion } = response.try_recv().unwrap().unwrap()
+        else {
+            panic!("{INPUT_TEXT}")
+        };
+        assert!(completion.is_empty());
+        assert!(runtime.app.btw.is_running());
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }),
+                &ctx
+            ),
+            Ok(true)
+        );
+        assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
+        assert!(!runtime.app.btw.is_running());
+        runtime.handles.cancel();
+    }
 
     #[test_case(false; "idle_kickoff")]
     #[test_case(true; "deferred_kickoff")]

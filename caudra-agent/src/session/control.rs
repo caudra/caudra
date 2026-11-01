@@ -11,6 +11,7 @@ use caudra_providers::HistoryItem;
 use caudra_storage::sessions::StoredMode;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 
+use crate::agent::aside::AsideReply;
 use crate::automation::handle::AutomationHandle;
 use crate::background::BackgroundTasks;
 use crate::prompt::profile::PromptProfileCatalog;
@@ -50,6 +51,8 @@ pub enum UnsupportedControl {
     GoalAdmission,
     #[error("control autopilot")]
     Autopilot,
+    #[error("control retained aside threads")]
+    AsideThreads,
     #[error("replace the session history")]
     ResetHistory,
     #[error("switch the system prompt profile")]
@@ -292,7 +295,43 @@ pub struct AutopilotReceipt {
     pub goal: Option<GoalAdmission>,
 }
 
+pub enum AsidePrompt {
+    Question(String),
+    CatchUp(String),
+}
+
+#[derive(Debug)]
+pub enum AsideAdmission {
+    Started {
+        run_id: u64,
+        completion: flume::Receiver<AsideReply>,
+    },
+    Refused,
+}
+
+pub enum AsideRequest {
+    Start {
+        task_id: Option<String>,
+        prompt: AsidePrompt,
+        reply: ControlReply<AsideAdmission>,
+    },
+    Stop {
+        run_id: u64,
+        reply: ControlReply<bool>,
+    },
+}
+
+impl AsideRequest {
+    pub fn reject(self, error: ControlError) {
+        match self {
+            Self::Start { reply, .. } => reply.send(Err(error)),
+            Self::Stop { reply, .. } => reply.send(Err(error)),
+        }
+    }
+}
+
 pub enum SessionCommand {
+    Aside(AsideRequest),
     Goal(GoalRequest),
     Autopilot {
         request: AutopilotRequest,
@@ -389,6 +428,7 @@ pub struct SessionSettings {
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::Aside(request) => request.reject(error),
             Self::Goal(request) => request.reject(error),
             Self::Autopilot { reply, .. } => reply.send(Err(error)),
             Self::Queue(request) => request.reject(error),

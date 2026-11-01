@@ -71,7 +71,9 @@ use caudra_agent::permissions::{
 };
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
-use caudra_agent::session::control::RunController;
+use caudra_agent::session::control::{
+    AsideAdmission, AsidePrompt, AsideRequest, ControlReply, RunController,
+};
 use caudra_agent::tools::native::plan::{self, PlanTarget, PlanWriteResult};
 use caudra_agent::tools::native::secret::SecretReply;
 use caudra_agent::tools::profile_policy::PLAN_REQUIRED;
@@ -21138,6 +21140,139 @@ pub(crate) fn btw_ready_app() -> App {
 fn btw_scripted_app() -> (App, BtwScript) {
     let (provider, script) = gated_provider();
     (btw_app_over(provider), script)
+}
+
+fn controlled_aside(app: &mut App, task_id: Option<String>, prompt: AsidePrompt) -> AsideAdmission {
+    let (reply, response) = ControlReply::channel();
+    app.control_aside(AsideRequest::Start {
+        task_id,
+        prompt,
+        reply,
+    });
+    response.try_recv().unwrap().unwrap()
+}
+
+fn stop_controlled_aside(app: &mut App, run_id: u64) -> bool {
+    let (reply, response) = ControlReply::channel();
+    app.control_aside(AsideRequest::Stop { run_id, reply });
+    response.try_recv().unwrap().unwrap()
+}
+
+#[test_case(true; "answered")]
+#[test_case(false; "failed")]
+fn aside_control_completion_keeps_the_closed_thread(answers: bool) {
+    let (mut app, script) = btw_scripted_app();
+    let AsideAdmission::Started { completion, .. } =
+        controlled_aside(&mut app, None, AsidePrompt::Question(BTW_QUESTION.into()))
+    else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    app.close_btw();
+    assert!(completion.is_empty());
+    if answers {
+        script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+    } else {
+        drop(script);
+    }
+    app.await_btw_run();
+    let (messages, done) = completion.try_recv().unwrap();
+    assert_eq!(done.is_ok(), answers);
+    if answers {
+        assert_eq!(done, Ok(DoneReason::EndTurn));
+        assert_eq!(
+            messages.last().and_then(Message::first_text_content),
+            Some(BTW_ANSWER)
+        );
+    }
+    assert!(!app.btw.is_open());
+    press_ask_btw(&mut app);
+    assert_eq!(
+        app.btw.thread().unwrap().exchange_count(),
+        usize::from(answers)
+    );
+}
+
+#[test_case(Some(PermissionAnswer::AllowOnce); "approve")]
+#[test_case(Some(PermissionAnswer::Deny); "deny")]
+#[test_case(None; "cancel")]
+fn aside_control_preserves_approval_and_cancellation(answer: Option<PermissionAnswer>) {
+    let (mut app, script) = btw_scripted_app();
+    app.task_host = Some(btw_asking_host(Arc::clone(&app.permissions)));
+    let AsideAdmission::Started { run_id, completion } =
+        controlled_aside(&mut app, None, AsidePrompt::Question(BTW_QUESTION.into()))
+    else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    script.responses.send(btw_file_read()).unwrap();
+    app.await_btw_approval();
+    let request_id = app.permission_prompt.request_id().unwrap().to_owned();
+    assert!(completion.is_empty());
+    assert!(!stop_controlled_aside(&mut app, run_id + 1));
+    assert!(app.btw.is_running());
+    let expected = match answer {
+        Some(answer) => {
+            app.apply_permission_decision(PermissionDecision {
+                request_id: request_id.clone(),
+                answer,
+            });
+            app.finish_permission_jobs();
+            script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+            app.await_btw_run();
+            DoneReason::EndTurn
+        }
+        None => {
+            assert!(stop_controlled_aside(&mut app, run_id));
+            app.await_btw_approval_gone(&request_id);
+            DoneReason::Cancelled
+        }
+    };
+    assert_eq!(completion.try_recv().unwrap().1, Ok(expected));
+    assert!(!app.permission_prompt.is_open());
+    assert!(app.permissions.pending_request(&request_id).is_none());
+    assert!(!stop_controlled_aside(&mut app, run_id));
+}
+
+#[test_case(false; "main_while_task_focused")]
+#[test_case(true; "task_while_main_focused")]
+fn aside_control_targets_the_conversation_without_changing_focus(task: bool) {
+    let mut app = focused_task_btw_app();
+    let _live = task_btw_source(&mut app, TaskSource::Live, true);
+    app.active_chat = usize::from(!task);
+    app.sync_subagent_input_target();
+    let AsideAdmission::Started { run_id, .. } = controlled_aside(
+        &mut app,
+        task.then(|| TASK_ID.into()),
+        AsidePrompt::Question(BTW_QUESTION.into()),
+    ) else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert_eq!(app.active_chat, usize::from(!task));
+    assert_eq!(
+        app.btw
+            .thread()
+            .unwrap()
+            .base_texts()
+            .contains(&TASK_BTW_REQUEST.to_owned()),
+        task
+    );
+    assert!(stop_controlled_aside(&mut app, run_id));
+}
+
+#[test]
+fn aside_control_refuses_busy_thread_without_replacing_its_completion() {
+    let mut app = btw_ready_app();
+    let AsideAdmission::Started { run_id, completion } =
+        controlled_aside(&mut app, None, AsidePrompt::Question(BTW_QUESTION.into()))
+    else {
+        panic!("{BTW_NOT_SENT}")
+    };
+    assert!(matches!(
+        controlled_aside(&mut app, None, AsidePrompt::Question(BTW_FOLLOW_UP.into())),
+        AsideAdmission::Refused
+    ));
+    assert_eq!(btw_input(&app), BTW_FOLLOW_UP);
+    assert!(stop_controlled_aside(&mut app, run_id));
+    assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
 }
 
 /// The questions the `/btw` window shows, oldest first.

@@ -12,6 +12,7 @@ use caudra_agent::agent::aside::{
 };
 use caudra_agent::agent::task_runner::WorkflowHostContext;
 use caudra_agent::context::{ContextKey, RequestPrefix};
+use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest};
 use caudra_agent::{
     AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender, HistorySnapshot,
 };
@@ -283,6 +284,7 @@ struct AsideRun {
     id: u64,
     owner: RunOwner,
     reply: Receiver<AsideReply>,
+    completion: Option<Sender<AsideReply>>,
     /// The approvals it waits on, which go with it.
     approvals: HashSet<String>,
     _stop: CancelTrigger,
@@ -826,7 +828,12 @@ impl App {
                 ASIDE_CATCHUP => {
                     let (header, text) = catchup_question(command.args.trim());
                     let question = aside_question(&submission, text);
-                    self.open_btw(header, question, reads_a_prompt)
+                    self.open_btw(
+                        self.active_subagent_id().map(str::to_owned),
+                        header,
+                        question,
+                        reads_a_prompt,
+                    )
                 }
                 name => {
                     if let Some(custom) = self.btw_palette.find_custom_command(name) {
@@ -1199,10 +1206,57 @@ impl App {
         }
     }
 
-    /// Asks `question`, which waits in an open window's composer when it
-    /// cannot be asked yet.
+    pub(crate) fn control_aside(&mut self, request: AsideRequest) {
+        match request {
+            AsideRequest::Start {
+                task_id,
+                prompt,
+                reply,
+            } => {
+                let started = match prompt {
+                    AsidePrompt::Question(question) => self.start_btw_for(task_id, question),
+                    AsidePrompt::CatchUp(focus) => {
+                        let (header, question) = catchup_question(&focus);
+                        self.open_btw(
+                            task_id,
+                            header,
+                            AsideQuestion::text(question),
+                            reads_a_prompt,
+                        )
+                    }
+                };
+                let admission = match self.btw.run.as_mut().filter(|_| started) {
+                    Some(run) => {
+                        let (sender, completion) = flume::bounded(1);
+                        run.completion = Some(sender);
+                        AsideAdmission::Started {
+                            run_id: run.id,
+                            completion,
+                        }
+                    }
+                    None => AsideAdmission::Refused,
+                };
+                reply.send(Ok(admission));
+            }
+            AsideRequest::Stop { run_id, reply } => {
+                let current = self.btw.run.as_ref().is_some_and(|run| run.id == run_id);
+                if current {
+                    self.stop_btw_run();
+                }
+                reply.send(Ok(current));
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn start_btw(&mut self, question: String) {
+        self.start_btw_for(self.active_subagent_id().map(str::to_owned), question);
+    }
+
+    /// Keeps an unasked question in the open window's composer.
+    fn start_btw_for(&mut self, task: Option<String>, question: String) -> bool {
         if !self.open_btw(
+            task,
             question.clone(),
             AsideQuestion::text(question.clone()),
             |_| true,
@@ -1212,27 +1266,35 @@ impl App {
                 ..InputDraft::default()
             };
             self.restore_btw_draft(InputState::new(draft, Vec::new()));
+            return false;
         }
+        true
     }
 
     /// A `/btw` with a canned question, headed by a short label rather than
     /// the prompt, so the transcript does not repeat the whole prompt.
+    #[cfg(test)]
     pub(crate) fn start_catchup(&mut self, focus: &str) {
         let (header, question) = catchup_question(focus);
-        self.open_btw(header, AsideQuestion::text(question), reads_a_prompt);
+        self.open_btw(
+            self.active_subagent_id().map(str::to_owned),
+            header,
+            AsideQuestion::text(question),
+            reads_a_prompt,
+        );
     }
 
-    /// Asks `question` in the thread the focused conversation kept, caught
+    /// Asks `question` in the thread the target conversation kept, caught
     /// up with it, or in a new one. `answerable` says whether the thread's
     /// view of the conversation gives the question anything to answer from.
     /// False, with the reason flashed, when it was not asked.
     fn open_btw(
         &mut self,
+        task: Option<String>,
         header: String,
         question: AsideQuestion,
         answerable: fn(&BtwThread) -> bool,
     ) -> bool {
-        let task = self.active_subagent_id().map(str::to_owned);
         self.close_extract();
         self.close_btw();
         let resumed = match self.resume_btw(task.clone()) {
@@ -1355,6 +1417,7 @@ impl App {
             id: btw.runs,
             owner: RunOwner::of(side),
             reply,
+            completion: None,
             approvals: HashSet::new(),
             _stop: stop,
         });
@@ -1489,6 +1552,13 @@ impl App {
         let Some(mut run) = self.btw.run.take() else {
             return;
         };
+        if let Some(completion) = run
+            .completion
+            .take()
+            .filter(|sender| !sender.is_disconnected())
+        {
+            let _ = completion.try_send((messages.clone(), done.clone()));
+        }
         self.withdraw_btw_approvals(&run.owner, mem::take(&mut run.approvals));
         if !shown && !run.owner.clarifying {
             let outcome = match done {
@@ -1530,6 +1600,9 @@ impl App {
         let Some(mut run) = self.btw.run.take() else {
             return;
         };
+        if let Some(completion) = run.completion.take() {
+            let _ = completion.try_send((Vec::new(), Ok(DoneReason::Cancelled)));
+        }
         self.withdraw_btw_approvals(&run.owner, mem::take(&mut run.approvals));
         let Some(side) = self.btw.owner_mut(&run.owner) else {
             return;
