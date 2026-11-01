@@ -3,7 +3,7 @@ import { ArrowDownIcon, ArrowUpIcon, ChevronLeftIcon, ChevronRightIcon, GitBranc
 
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
-import { useSidebar } from "@/components/ui/sidebar"
+import { useSmallScreen } from "@/hooks/use-mobile"
 import { usePanel } from "@/router"
 import type { workbenchClient } from "./client"
 import { WorkbenchDialog, type ActionDialog } from "./dialogs"
@@ -19,7 +19,7 @@ type DiffState = { kind: "loading" } | { kind: "error"; error: string } | { kind
 
 export function Changes({ workbench, client, shown }: { workbench: Workbench; client: ReturnType<typeof workbenchClient>; shown: boolean }) {
   const { search, setPanel } = usePanel()
-  const { isMobile } = useSidebar()
+  const smallScreen = useSmallScreen()
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
   const lock = useRef(false)
@@ -72,14 +72,14 @@ export function Changes({ workbench, client, shown }: { workbench: Workbench; cl
       <div className="flex shrink-0 flex-wrap items-center border-b">
         <button className="wb-action" onClick={() => setPanel("changes", { diff: undefined })}>All changes</button>
         <button className="wb-action" onClick={() => setPanel("files", { file: `${path}:1` })}>Open file</button>
-        {!isMobile && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
+        {!smallScreen && <button className="wb-action" aria-pressed={split} onClick={() => setSplit(!split)}>{split ? "Unified" : "Split"}</button>}
         <div className="ml-auto flex">
           <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Previous changed file" disabled={index <= 0} onClick={() => choose(files[index - 1].path, files[index - 1].target)}><ChevronLeftIcon /></Button>
           <Button variant="ghost" size="icon-sm" className="min-h-11 min-w-11" aria-label="Next changed file" disabled={index < 0 || index >= files.length - 1} onClick={() => choose(files[index + 1].path, files[index + 1].target)}><ChevronRightIcon /></Button>
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-2 border-b px-3 text-xs"><span className="min-w-0 flex-1 truncate" title={path}>{path} · {target === "staged" ? "Staged" : "Working tree"}</span><button className="wb-action" disabled={busy} onClick={() => { void run(() => mutate(target === "staged" ? "unstage" : "stage", [path])) }}>{target === "staged" ? "Unstage" : "Stage"}</button></div>
-      {diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p> : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p> : diff.value.binary ? <p className="wb-empty">Binary file changed. A text diff is not available.</p> : diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p> : <Suspense fallback={<p className="wb-empty">Loading diff…</p>}><DiffView path={path} old={diff.value.old} next={diff.value.new} split={!isMobile && split} /></Suspense>}
+      {diff.kind === "loading" ? <p className="wb-empty">Loading diff…</p> : diff.kind === "error" ? <p role="alert" className="wb-error">{diff.error}</p> : diff.value.binary ? <p className="wb-empty">Binary file changed. A text diff is not available.</p> : diff.value.old === diff.value.new ? <p className="wb-empty">No changes in this file.</p> : <Suspense fallback={<p className="wb-empty">Loading diff…</p>}><DiffView path={path} old={diff.value.old} next={diff.value.new} split={!smallScreen && split} /></Suspense>}
     </> : <div className="min-h-0 flex-1 overflow-auto overscroll-contain">
       <form className="space-y-2 border-b p-3" onSubmit={event => { event.preventDefault(); if (message.trim() && status?.staged.length) void command("commit") }}>
         <Textarea aria-label="Commit message" placeholder="Commit message" value={message} onChange={event => setMessage(event.target.value)} disabled={busy} className="min-h-20" onKeyDown={event => { if ((event.metaKey || event.ctrlKey) && event.key === "Enter") { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} />

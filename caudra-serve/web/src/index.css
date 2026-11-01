@@ -140,7 +140,7 @@ button, [role="button"] { touch-action: manipulation; }
   outline-offset: -2px;
 }
 
-@media (max-width: 767px) {
+@media (max-width: 1023px) {
   .app-shell {
     position: fixed;
     top: var(--viewport-top, 0px);
@@ -150,10 +150,6 @@ button, [role="button"] { touch-action: manipulation; }
   }
   [data-short-viewport] .app-shell:has(.composer textarea:focus) .chat-header { display: none; }
   [data-slot="sidebar"] { padding-bottom: env(safe-area-inset-bottom); }
-  [data-slot="sidebar-group-action"] { top: 8px; right: 8px; }
-  [data-slot="sidebar-menu-action"] { top: 0; right: 0; }
-  [data-slot="sidebar-group-action"]::after,
-  [data-slot="sidebar-menu-action"]::after { display: none; }
 }
 
 @media (max-width: 767px), (pointer: coarse) {
@@ -164,6 +160,10 @@ button, [role="button"] { touch-action: manipulation; }
   [data-slot="select-item"], [data-slot="dropdown-menu-item"],
   [data-slot="sidebar-menu-sub-button"] { min-height: 44px; }
   summary { min-height: 44px; padding-block: 10px; }
+  [data-slot="sidebar-group-action"] { top: 8px; right: 8px; }
+  [data-slot="sidebar-menu-action"] { top: 0; right: 0; }
+  [data-slot="sidebar-group-action"]::after,
+  [data-slot="sidebar-menu-action"]::after { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -32,7 +32,7 @@ const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
 
 export function PanelToggle() {
   const { panel, setPanel } = usePanel()
-  return <Button variant="ghost" size="icon-sm" className="max-md:hidden" aria-label={panel === "chat" ? "Open right panel" : "Close right panel"}
+  return <Button variant="ghost" size="icon-sm" className="max-lg:hidden" aria-label={panel === "chat" ? "Open right panel" : "Close right panel"}
     onClick={() => setPanel(panel === "chat" ? "files" : "chat")}><PanelRightIcon /></Button>
 }
 

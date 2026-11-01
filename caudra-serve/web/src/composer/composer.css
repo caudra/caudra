@@ -77,7 +77,7 @@
   }
 }
 
-@media (max-width: 767px) {
+@media (max-width: 1023px) {
   .composer-dialog {
     top: calc(var(--viewport-top, 0px) + var(--viewport-height, 100dvh) / 2);
     max-height: calc(var(--viewport-height, 100dvh) - 2rem);

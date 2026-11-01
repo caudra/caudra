@@ -4,12 +4,14 @@ import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { MOBILE_PROMPT, MOBILE_REPLY_START, MOBILE_WIDE_LINE } from "./model"
 
 const exec = promisify(execFile)
 const PHONES = ["phone", "phone-small"]
 const KEYBOARD_HEIGHT_RATIO = 0.55
 const MIN_TOUCH_TARGET = 44
+const LANDSCAPE_TABLET_HEIGHT = 768
 
 type CspWindow = Window & { violations: string[] }
 
@@ -30,6 +32,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   test.setTimeout(120_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const phone = PHONES.includes(info.project.name)
+  const phoneLayout = page.viewportSize()!.width < PHONE_LAYOUT_PX
   const touch = info.project.use.hasTouch === true
   const shot = (name: string) => page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-mobile-${name}.png`), animations: "disabled" })
   const root = join(runtime.project, `mobile-${info.project.name}`)
@@ -109,13 +112,13 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await page.getByTestId("prompt").fill("Typing with the keyboard open")
   const send = (await page.getByTestId("send").boundingBox())!
   expect.soft(send.y + send.height).toBeLessThanOrEqual(viewport.height * KEYBOARD_HEIGHT_RATIO)
-  if (phone) await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
+  if (phoneLayout) await expect.soft(page.getByRole("button", { name: "Rename session" })).toBeHidden()
   await shot("keyboard")
   await page.getByTestId("prompt").fill("")
   await page.setViewportSize(viewport)
 
   await page.goto(`${new URL(page.url()).pathname}?panel=files`)
-  const tabs = page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true })
+  const tabs = page.getByRole("navigation", { name: phoneLayout ? "Workspace" : "Right panel", exact: true })
   const tree = page.getByRole("tree", { name: "Worktree files" })
   await expect(tree).toBeVisible()
   await shot("files")
@@ -133,7 +136,7 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
     await expect(tree.locator('[tabindex="0"]')).toHaveCount(1)
     await expect(tree.getByRole("button", { name: /^Actions for / }).first()).toHaveAttribute("tabindex", "-1")
   }
-  if (phone) {
+  if (phoneLayout) {
     const swipe = async () => {
       const cdp = await context.newCDPSession(page)
       for (const [type, x] of [["touchStart", 4], ["touchMove", 120], ["touchEnd", 220]] as const)
@@ -186,4 +189,32 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   expect(await page.evaluate(() => (window as unknown as CspWindow).violations)).toEqual([])
   expect(errors).toEqual([])
+})
+
+test("the phone layout ends at 1024 px", async ({ page }, info) => {
+  test.skip(info.project.name !== "tablet", "one landscape tablet run covers the boundary")
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const shot = (name: string) => page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `breakpoint-${name}.png`), animations: "disabled" })
+  const bottomBar = page.getByRole("navigation", { name: "Workspace", exact: true })
+  const openPanel = page.getByRole("button", { name: "Open right panel", exact: true })
+  await page.setViewportSize({ width: PHONE_LAYOUT_PX - 1, height: LANDSCAPE_TABLET_HEIGHT })
+  await signIn(page, runtime.project)
+  await expect(bottomBar).toBeVisible()
+  await expect(openPanel).toBeHidden()
+  const panel = page.getByRole("region", { name: "Workspace panel" })
+  await bottomBar.getByRole("button", { name: "Files", exact: true }).click()
+  await expect(panel.getByRole("heading", { name: "Files", exact: true })).toBeVisible()
+  expect((await panel.boundingBox())!.width).toBe(PHONE_LAYOUT_PX - 1)
+  await expect(panel.getByText("Loading workbench…")).toHaveCount(0)
+  expect.soft(await noPageScroll(page)).toBe(true)
+  await shot(`${PHONE_LAYOUT_PX - 1}-files`)
+  await bottomBar.getByRole("button", { name: "Chat", exact: true }).click()
+
+  await page.setViewportSize({ width: PHONE_LAYOUT_PX, height: LANDSCAPE_TABLET_HEIGHT })
+  await expect(bottomBar).toHaveCount(0)
+  await openPanel.click()
+  await expect(page.getByRole("navigation", { name: "Right panel", exact: true })).toBeVisible()
+  await expect(page.getByTestId("chat-panel")).toBeVisible()
+  expect.soft(await noPageScroll(page)).toBe(true)
+  await shot(`${PHONE_LAYOUT_PX}-files`)
 })
