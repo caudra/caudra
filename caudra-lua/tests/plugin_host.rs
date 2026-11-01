@@ -726,7 +726,8 @@ caudra.api.register_tool({{
         .parse(&input)
         .unwrap();
 
-    let scopes = smol::block_on(invocation.permission_scopes()).unwrap();
+    let scopes =
+        smol::block_on(invocation.session_permission_scopes(&stub_ctx(&AgentMode::Build))).unwrap();
     assert!(scopes.force_prompt);
     assert_eq!(scopes.scopes, [input.to_string()]);
 }

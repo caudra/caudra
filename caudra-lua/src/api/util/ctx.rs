@@ -316,6 +316,8 @@ pub(crate) struct LuaCtx {
     pub(crate) cancel: CancelToken,
     tool_output_lines: ToolOutputLines,
     pub(crate) finish_tx: Option<flume::Sender<ToolCallReply>>,
+    /// The session's directory, `None` for a restore, which runs in no call.
+    pub(crate) session_dir: Option<PathBuf>,
 }
 
 enum Caps {
@@ -345,6 +347,7 @@ impl LuaCtx {
             cancel: ctx.cancel.clone(),
             tool_output_lines: ctx.tool_output_lines,
             finish_tx: None,
+            session_dir: Some(ctx.permissions.project_cwd()),
         }
     }
 
@@ -391,6 +394,7 @@ impl LuaCtx {
             cancel: CancelToken::none(),
             tool_output_lines,
             finish_tx: None,
+            session_dir: None,
         }
     }
 
@@ -399,6 +403,13 @@ impl LuaCtx {
         match &self.caps {
             Caps::Handler { agent, .. } => Some(agent),
             _ => None,
+        }
+    }
+
+    fn session_path(&self, path: String) -> PathBuf {
+        match &self.session_dir {
+            Some(dir) => resolve_abs_with_cwd(path, dir),
+            None => path.into(),
         }
     }
 
@@ -728,7 +739,7 @@ impl UserData for LuaCtx {
             let Some(tracker) = this.file_tracker() else {
                 return Ok(this.cap_err_pair("record_read"));
             };
-            tracker.record_read(Path::new(&path));
+            tracker.record_read(&this.session_path(path));
             Ok((Some(true), None))
         });
 
@@ -739,7 +750,10 @@ impl UserData for LuaCtx {
             if !agent.config.stale_read_check {
                 return Ok((Some(true), None));
             }
-            match agent.file_tracker.check_before_edit(Path::new(&path)) {
+            match agent
+                .file_tracker
+                .check_before_edit(&this.session_path(path))
+            {
                 Ok(()) => Ok((Some(true), None)),
                 Err(msg) => Ok((Some(false), Some(msg))),
             }
@@ -751,12 +765,14 @@ impl UserData for LuaCtx {
                 let Some(loaded) = this.loaded_instructions().cloned() else {
                     return Ok(this.cap_err_pair("find_instructions"));
                 };
+                let session_dir = this.session_dir.clone();
                 // Nothing may hold the ctx borrow across the wait: a cancel
                 // hook firing meanwhile needs `ctx:finish`, which takes it
                 // mutably.
                 drop(this);
                 let results = smol::unblock(move || {
-                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let cwd =
+                        session_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                     let abs = resolve_abs_with_cwd(dir_path, &cwd);
                     caudra_agent::find_subdirectory_instructions(&abs, &cwd, &loaded)
                 })

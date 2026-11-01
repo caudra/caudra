@@ -29,6 +29,7 @@ pub(crate) mod tool_output;
 pub mod view_image;
 pub mod workflow;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::{Feature, FeatureFlags};
@@ -66,9 +67,19 @@ pub fn review_contracts() -> Vec<(String, String)> {
 }
 
 /// A tool whose experiment is off is never registered, so no catalog, allowlist,
-/// or batch can reach it.
+/// or batch can reach it. Project skills are read from `project`, the
+/// session's directory.
+pub fn register_in(
+    registry: &ToolRegistry,
+    features: FeatureFlags,
+    project: &Path,
+) -> Result<(), RegistryError> {
+    registry.register_many_audited(entries(skill::SkillTool::in_project(project), features))
+}
+
+/// [`register_in`] with no project, for a registry that only names the tools.
 pub fn register(registry: &ToolRegistry, features: FeatureFlags) -> Result<(), RegistryError> {
-    registry.register_many_audited(entries(skill::SkillTool::default(), features))
+    register_remote(registry, &[], features)
 }
 
 pub fn register_remote(
@@ -395,7 +406,7 @@ pub(crate) mod tests {
     }
 
     fn every_entry() -> Vec<(Arc<dyn Tool>, ToolSource, ToolEffect)> {
-        entries(skill::SkillTool::default(), FeatureFlags::all())
+        entries(skill::SkillTool::remote(&[]), FeatureFlags::all())
     }
 
     #[test]
@@ -444,7 +455,7 @@ pub(crate) mod tests {
     #[test_case(Feature::Automations, crate::tools::AUTOMATION_TOOL_NAME; "automation")]
     fn experimental_tool_registers_only_when_its_experiment_is_on(feature: Feature, name: &str) {
         let registers = |features| {
-            entries(skill::SkillTool::default(), features)
+            entries(skill::SkillTool::remote(&[]), features)
                 .iter()
                 .any(|(tool, ..)| tool.name() == name)
         };
@@ -456,7 +467,7 @@ pub(crate) mod tests {
     #[test_case(FeatureFlags::NONE.with(Feature::Workflows), false; "independent_of_workflows")]
     #[test_case(FeatureFlags::NONE.with(Feature::CrossSessionMessaging), true; "enabled")]
     fn messaging_registers_only_when_its_experiment_is_on(features: FeatureFlags, enabled: bool) {
-        let entries = entries(skill::SkillTool::default(), features);
+        let entries = entries(skill::SkillTool::remote(&[]), features);
         for name in peers::TOOL_NAMES {
             assert_eq!(
                 entries.iter().any(|(tool, ..)| tool.name() == *name),

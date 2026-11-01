@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -372,7 +372,10 @@ impl ToolInvocation for LuaToolInvocation {
         })
     }
 
-    fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
+    fn session_permission_scopes<'a>(
+        &'a self,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Option<PermissionScopes>> {
         match &self.permission_state {
             PermissionState::Ready(v) => Box::pin(std::future::ready(v.clone())),
             PermissionState::NeedsCompute => {
@@ -390,6 +393,7 @@ impl ToolInvocation for LuaToolInvocation {
                             tool,
                             contract,
                             input,
+                            session_dir: ctx.permissions.project_cwd(),
                             reply: reply_tx,
                         })
                         .await
@@ -410,6 +414,13 @@ impl ToolInvocation for LuaToolInvocation {
         let field = self.mutable_path_field.as_deref()?;
         let val = self.input.get(field)?.as_str()?;
         Some(Path::new(val))
+    }
+
+    fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
+        self.mutable_path()
+            .map(|path| ctx.permissions.project_cwd().join(path))
+            .into_iter()
+            .collect()
     }
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -2149,7 +2160,7 @@ mod tests {
         let inv = tool
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        let scopes = smol::block_on(inv.permission_scopes());
+        let scopes = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)));
         assert_eq!(
             scopes.unwrap().scopes,
             vec!["https://example.com".to_string()]
@@ -2163,7 +2174,8 @@ mod tests {
         let inv = make_lua_tool(Some(PermissionScopeKind::Field(Arc::from(field))))
             .parse(&input)
             .unwrap();
-        let scopes = smol::block_on(inv.permission_scopes()).expect("should fail closed");
+        let scopes = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+            .expect("should fail closed");
         assert!(scopes.force_prompt);
         assert_eq!(scopes.scopes, vec![input.to_string()]);
     }
@@ -2173,7 +2185,10 @@ mod tests {
         let unconfigured = make_lua_tool(None)
             .parse(&serde_json::json!({"url": "https://example.com"}))
             .unwrap();
-        assert!(smol::block_on(unconfigured.permission_scopes()).is_none());
+        assert!(
+            smol::block_on(unconfigured.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+                .is_none()
+        );
     }
 
     #[test]
@@ -2245,7 +2260,8 @@ mod tests {
             start_annotation: None,
             has_start_fn: false,
         };
-        let scopes = smol::block_on(inv.permission_scopes()).expect("should fallback");
+        let scopes = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+            .expect("should fallback");
         assert!(scopes.force_prompt);
         assert!(!scopes.scopes.is_empty());
 
@@ -2270,7 +2286,8 @@ mod tests {
                 let _ = reply.send(None);
             }
         });
-        let scopes2 = smol::block_on(inv2.permission_scopes()).expect("should fallback");
+        let scopes2 = smol::block_on(inv2.session_permission_scopes(&stub_ctx(&AgentMode::Build)))
+            .expect("should fallback");
         assert!(scopes2.force_prompt);
     }
 
@@ -2300,7 +2317,7 @@ mod tests {
                 }));
             }
         });
-        let result = smol::block_on(inv.permission_scopes());
+        let result = smol::block_on(inv.session_permission_scopes(&stub_ctx(&AgentMode::Build)));
         let scopes = result.unwrap();
         assert_eq!(scopes.scopes, vec!["cargo", "test"]);
         assert!(!scopes.force_prompt);

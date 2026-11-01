@@ -1570,7 +1570,8 @@ Requires the `run` [plugin permission](#plugin-permissions).
 
 - `{cmd}` (`string`) Shell command to run.
 - `{opts?}` (`table?`) Optional settings:
-  - `cwd` (`string?`) working directory (tilde is expanded).
+  - `cwd` (`string?`) working directory (tilde is expanded). Inside a tool
+    call it defaults to the session's directory, and a relative `cwd` starts there.
   - `env` (`table?`) extra environment variables, `{ VAR = "value" }`.
   - `on_stdout` (`function?`) called with `(job_id, line)` for each stdout line.
   - `on_stderr` (`function?`) called with `(job_id, line)` for each stderr line.
@@ -1741,7 +1742,8 @@ caudra.fn.winrestview({ topline = 1 })
 File-system utilities, modelled after `vim.fs` and `vim.uv`.
 
 Fallible operations return `(value, err)` pairs and never throw.
-Paths support `~/` expansion. Relative paths resolve from the current working directory.
+Paths support `~/` expansion. Relative paths resolve from the session's directory
+inside a tool call, and from the process working directory elsewhere.
 
 ```lua
 local text, err = caudra.fs.read("init.lua")
@@ -1933,7 +1935,8 @@ caudra.fs.normalize("src/../src/api") -- "/home/user/project/src/api"
 caudra.fs.abspath({path})
 ```
 
-Make {path} absolute by prepending the current working directory when needed.
+Make {path} absolute by prepending the working directory when needed: the
+session's directory inside a tool call, the process's elsewhere.
 Unlike `normalize`, this does not resolve `.` or `..` segments.
 
 **Parameters:**
@@ -5155,11 +5158,12 @@ local home = caudra.uv.os_homedir()
 caudra.uv.cwd()
 ```
 
-Return the current working directory as an absolute path. Like `vim.uv.cwd`.
+Return the working directory as an absolute path. Like `vim.uv.cwd`.
+Inside a tool call this is the session's directory, elsewhere the process's.
 
 Requires the `env` [plugin permission](#plugin-permissions).
 
-**Returns:** (`string?`) Current working directory, or nil if it cannot be determined.
+**Returns:** (`string?`) Working directory, or nil if it cannot be determined.
 
 **Example:**
 

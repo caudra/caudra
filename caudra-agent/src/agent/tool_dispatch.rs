@@ -1965,7 +1965,7 @@ async fn enforce_permission(
             .await
             .map_err(|error| permission_refusal(ctx, &error))?;
     } else {
-        let scopes = inv.permission_scopes().await.unwrap_or_else(|| {
+        let scopes = inv.session_permission_scopes(ctx).await.unwrap_or_else(|| {
             crate::tools::PermissionScopes::single(crate::permissions::canonical_json(input))
         });
         ctx.permissions
