@@ -30,7 +30,7 @@ mod model_list;
 mod mouse;
 pub(crate) mod permission_editor;
 pub(crate) mod questions;
-mod queue;
+pub(crate) mod queue;
 pub(crate) mod restart;
 mod sandbox;
 mod search;
@@ -5097,8 +5097,10 @@ impl App {
         let outcome = self.submit_prompt_with_admission(sub.into(), admission);
         let preserve_draft = matches!(
             outcome,
-            SubmitOutcome::NeedsModeDecision(_) | SubmitOutcome::Rejected(_)
-        ) || matches!(&outcome, SubmitOutcome::Started(actions) if actions.is_empty());
+            SubmitOutcome::NeedsModeDecision(_)
+                | SubmitOutcome::Rejected(_)
+                | SubmitOutcome::RunRefused(_)
+        );
         let actions = self.handle_submit_outcome(outcome);
         if preserve_draft {
             self.input_box.set_state(InputState::new(draft, images));

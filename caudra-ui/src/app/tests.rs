@@ -1745,9 +1745,9 @@ mod background_runtime {
         }
     }
 
-    fn enqueue(app: &App, handles: &AgentHandles, actions: Vec<Action>) {
+    fn enqueue<T: Into<Action>>(app: &App, handles: &AgentHandles, actions: Vec<T>) {
         for action in actions {
-            let Action::SendMessage(input) = action else {
+            let Action::SendMessage(input) = action.into() else {
                 panic!("expected parent run");
             };
             handles.queue.push(QueueItem::Message {
@@ -1758,6 +1758,7 @@ mod background_runtime {
                 run_id: app.run_id,
                 admission: caudra_agent::PromptAdmission::Queue,
                 displayed: true,
+                controller: None,
             });
         }
     }
@@ -2614,7 +2615,7 @@ mod background_runtime {
             } else {
                 assert!(matches!(
                     fixture.app.submit_prompt(prompt(NEXT)),
-                    SubmitOutcome::Queued
+                    SubmitOutcome::Queued(_)
                 ));
             }
             assert_eq!(fixture.handles.queue.len(), 1);
@@ -2625,7 +2626,7 @@ mod background_runtime {
                         prompt(GUIDE),
                         caudra_agent::PromptAdmission::Steer
                     ),
-                    SubmitOutcome::Queued
+                    SubmitOutcome::Queued(_)
                 ));
                 let request = fixture.requests.recv_async().await.unwrap();
                 assert!(request.messages.iter().any(|message| {
@@ -4485,6 +4486,7 @@ fn the_steer_chord_steers_the_active_run() {
             images: Vec::new(),
             paste_ranges: Vec::new(),
             admission: caudra_agent::PromptAdmission::Steer,
+            controller: None,
         }]
     );
     assert!(rendered(&mut app).contains("Guide"));
@@ -4629,7 +4631,7 @@ fn newest_pending_replacement_wins() {
             queued_msg("first replacement"),
             caudra_agent::PromptAdmission::Interrupt,
         ),
-        SubmitOutcome::Replacing(_)
+        SubmitOutcome::Replacing { .. }
     ));
 
     let outcome = app.submit_prompt_with_admission(
@@ -4637,7 +4639,9 @@ fn newest_pending_replacement_wins() {
         caudra_agent::PromptAdmission::Interrupt,
     );
 
-    assert!(matches!(outcome, SubmitOutcome::Replacing(ref actions) if actions.is_empty()));
+    assert!(
+        matches!(outcome, SubmitOutcome::Replacing { effects: ref actions, .. } if actions.is_empty())
+    );
     let replacements = app
         .queue
         .pending_prompts()
@@ -4662,7 +4666,7 @@ fn replacement_claimed_before_ui_consumption_is_cancelled_by_newer_replacement()
             queued_msg("first replacement"),
             caudra_agent::PromptAdmission::Interrupt,
         ),
-        SubmitOutcome::Replacing(_)
+        SubmitOutcome::Replacing { .. }
     ));
     let claimed = receiver.claim_idle(0);
     assert_eq!(claimed.len(), 1);
@@ -4674,8 +4678,8 @@ fn replacement_claimed_before_ui_consumption_is_cancelled_by_newer_replacement()
 
     assert!(matches!(
         outcome,
-        SubmitOutcome::Replacing(ref actions)
-            if matches!(actions.as_slice(), [Action::CancelAgent { run_id: 2 }])
+        SubmitOutcome::Replacing { effects: ref actions, .. }
+            if matches!(actions.as_slice(), [queue::SubmissionEffect::CancelRun { run_id: 2 }])
     ));
     assert_eq!(app.run_id, 3);
     assert_eq!(app.cancelling_run, Some(2));
@@ -4705,16 +4709,19 @@ fn replacement_without_an_active_run_starts_without_waiting_for_a_terminal_event
     app.status = Status::Streaming;
     app.run_id = 1;
 
-    let SubmitOutcome::Replacing(actions) = app.submit_prompt_with_admission(
+    let SubmitOutcome::Replacing {
+        effects: actions, ..
+    } = app.submit_prompt_with_admission(
         queued_msg("replace queued startup work"),
         caudra_agent::PromptAdmission::Interrupt,
-    ) else {
+    )
+    else {
         panic!("expected replacement");
     };
 
     assert!(matches!(
         actions.as_slice(),
-        [Action::CancelAgent { run_id: 1 }]
+        [queue::SubmissionEffect::CancelRun { run_id: 1 }]
     ));
     assert_eq!(app.cancelling_run, None);
     assert_eq!(app.run_id, 2);
@@ -4786,7 +4793,7 @@ fn deleting_replacement_still_resumes_a_late_superseded_error() {
         queued_msg("replacement"),
         caudra_agent::PromptAdmission::Interrupt,
     );
-    assert!(matches!(outcome, SubmitOutcome::Replacing(_)));
+    assert!(matches!(outcome, SubmitOutcome::Replacing { .. }));
     let replacement = app
         .queue
         .panel_entries()
@@ -4850,7 +4857,10 @@ fn submit_prompt_never_interprets_text(text: &str) {
     let mut app = test_app();
     match app.submit_prompt(queued_msg(text)) {
         SubmitOutcome::Started(actions) => {
-            assert!(matches!(&actions[0], Action::SendMessage(_)))
+            assert!(matches!(
+                &actions[0],
+                queue::SubmissionEffect::SendInput { .. }
+            ))
         }
         _ => panic!("raw prompt must start the agent"),
     }
@@ -4862,7 +4872,7 @@ fn submit_prompt_queues_while_streaming() {
     app.status = Status::Streaming;
     assert!(matches!(
         app.submit_prompt(queued_msg("hi")),
-        SubmitOutcome::Queued
+        SubmitOutcome::Queued(_)
     ));
     assert_eq!(app.queue.len(), 1);
 }
@@ -14775,6 +14785,7 @@ fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
                 images: vec![ImageSource::new(ImageMediaType::Png, Arc::from("aW1hZ2U="))],
                 paste_ranges: std::iter::once(0..2).collect(),
                 admission: caudra_agent::PromptAdmission::Steer,
+                controller: None,
             },
             shared_queue::PendingPrompt {
                 mode: Some(StoredMode::Plan),
@@ -14782,6 +14793,7 @@ fn restore_resumed_session_holds_complete_queued_prompts_and_round_trips() {
                 images: Vec::new(),
                 paste_ranges: Vec::new(),
                 admission: caudra_agent::PromptAdmission::Queue,
+                controller: None,
             },
         ]
     );
@@ -15307,7 +15319,9 @@ fn a_failed_publication_rejects_the_run() {
 
     let actions = app.submit_prompt(queued_msg(FIRST_TURN_PROMPT));
 
-    assert!(matches!(actions, SubmitOutcome::Started(rejected) if rejected.is_empty()));
+    assert!(
+        matches!(actions, SubmitOutcome::RunRefused(error) if error.starts_with(queue::PERMISSION_PUBLISH_ERR))
+    );
     assert!(!app.conversation_permissions.is_published());
     assert!(
         app.status_bar

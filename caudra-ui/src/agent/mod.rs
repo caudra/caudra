@@ -1577,6 +1577,7 @@ mod tests {
             run_id,
             admission: PromptAdmission::Queue,
             displayed: true,
+            controller: None,
         });
         received.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST)
     }
@@ -2428,6 +2429,7 @@ mod tests {
                 run_id: app.run_id,
                 admission: PromptAdmission::Queue,
                 displayed: true,
+                controller: None,
             });
         }
 

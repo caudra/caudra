@@ -1,21 +1,51 @@
 use std::sync::Arc;
 
-use caudra_agent::PromptAdmission;
 use caudra_agent::session::control::{
-    AutomationControl, ControlError, ControlReply, LiveCommand, QueueControl, QueueItem,
-    RunControl, SessionCommand, SessionControl, SessionRequest, WorkflowControl,
+    AgentCommand, AutomationControl, ControlError, ControlReply, Controller, LiveCommand,
+    QueueControl, QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
+    SessionCommand, SessionControl, SessionRequest, WorkflowControl,
 };
+use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_providers::HistoryItem;
 use caudra_storage::sessions::normalize_title;
 use flume::{Receiver, TryRecvError};
+
+use crate::app::Msg;
+use crate::app::queue::{
+    HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
+};
+use crate::components::Action;
 
 use super::{SessionRuntime, SpawnCtx, prepend_preamble};
 
 const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile for this invocation";
 const PROFILE_BUSY: &str =
     "Cannot switch system prompt while the session has active or queued work";
+const GOAL_QUEUE_OUTCOME: &str = "A prompt returned a deferred goal outcome";
 
 impl SessionRuntime {
+    pub(super) fn handle_native_input(&mut self, msg: Msg, ctx: &SpawnCtx) -> Vec<Action> {
+        if let Err(error) = self.drain_pending_control(ctx) {
+            self.app.flash(error.to_string());
+            return Vec::new();
+        }
+        self.app.update(msg)
+    }
+
+    fn drain_pending_control(&mut self, ctx: &SpawnCtx) -> Result<(), ControlError> {
+        if self.handling_control {
+            return Err(ControlError::Reentrant);
+        }
+        let pending = self.handles.control_rx.len();
+        for _ in 0..pending {
+            let Ok(request) = self.handles.control_rx.try_recv() else {
+                break;
+            };
+            self.apply_control(request, ctx);
+        }
+        Ok(())
+    }
+
     pub(super) fn control<T>(
         &mut self,
         request: impl FnOnce(ControlReply<T>) -> SessionCommand,
@@ -84,6 +114,7 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::RunLearner { reply } => {
                 reply.send(self.app.run_learner().map_err(ControlError::Failed));
             }
@@ -105,18 +136,8 @@ impl SessionRuntime {
                 self.handles.automation_signal(signal);
                 reply.send(Ok(()));
             }
-            SessionCommand::SendInput { mut input, reply } => {
-                self.reset_run_notifications();
-                prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
-                self.handles.queue.push(QueueItem::Message {
-                    text: input.message.clone(),
-                    image_count: input.images.len(),
-                    paste_ranges: Vec::new(),
-                    input,
-                    run_id: self.app.run_id,
-                    admission: PromptAdmission::Queue,
-                    displayed: true,
-                });
+            SessionCommand::SendInput { input, reply } => {
+                self.send_prepared_input(input, None);
                 reply.send(Ok(()));
             }
             SessionCommand::Compact { reply } => {
@@ -160,6 +181,137 @@ impl SessionRuntime {
                 reply.send(Ok(()));
             }
         }
+    }
+
+    fn send_prepared_input(&mut self, mut input: Box<AgentInput>, controller: Option<Controller>) {
+        self.reset_run_notifications();
+        prepend_preamble(&mut input.preamble, self.app.shell.drain_results());
+        self.handles.queue.push(QueueItem::Message {
+            text: input.message.clone(),
+            image_count: input.images.len(),
+            paste_ranges: Vec::new(),
+            input,
+            run_id: self.app.run_id,
+            admission: PromptAdmission::Queue,
+            displayed: true,
+            controller,
+        });
+    }
+
+    fn apply_queue_request(&mut self, request: QueueRequest) {
+        match request {
+            QueueRequest::Submit {
+                message,
+                admission,
+                controller,
+                reply,
+            } => {
+                if !self.app.queue.is_connected() {
+                    reply.send(Ok(QueueOutcome::Refused(QueueRefusal::Closed)));
+                    return;
+                }
+                let outcome = self
+                    .app
+                    .submit_controller_prompt(message, admission, controller);
+                let result = match outcome {
+                    SubmitOutcome::Started(effects) => {
+                        self.apply_submission_effects(effects);
+                        QueueOutcome::Started {
+                            run_id: self.app.run_id,
+                        }
+                    }
+                    SubmitOutcome::Queued(Some(receipt)) => match admission {
+                        PromptAdmission::Steer => QueueOutcome::Steered(receipt),
+                        PromptAdmission::Queue | PromptAdmission::Interrupt => {
+                            QueueOutcome::Queued(receipt)
+                        }
+                    },
+                    SubmitOutcome::Replacing {
+                        effects,
+                        id: Some(id),
+                    } => {
+                        self.apply_submission_effects(effects);
+                        QueueOutcome::Replaced {
+                            id,
+                            run_id: self.app.run_id,
+                        }
+                    }
+                    SubmitOutcome::NeedsModeDecision(_) => {
+                        QueueOutcome::Refused(QueueRefusal::PlanChoice)
+                    }
+                    SubmitOutcome::RunRefused(error) => {
+                        QueueOutcome::Refused(QueueRefusal::AdmissionBlocked(error))
+                    }
+                    SubmitOutcome::Rejected(reason) => QueueOutcome::Refused(match reason {
+                        NO_QUEUE_ERR => QueueRefusal::Closed,
+                        HELD_QUEUE_ERR => QueueRefusal::Held,
+                        REPLACE_BUSY_ERR => QueueRefusal::Busy,
+                        reason => QueueRefusal::AdmissionBlocked(reason.into()),
+                    }),
+                    SubmitOutcome::Queued(None) | SubmitOutcome::Replacing { id: None, .. } => {
+                        reply.send(Err(ControlError::Failed(GOAL_QUEUE_OUTCOME.into())));
+                        return;
+                    }
+                };
+                reply.send(Ok(result));
+            }
+            QueueRequest::BeginEdit { id, reply } => {
+                reply.send(Ok(self.app.queue.begin_edit(id).map(|input| {
+                    let (draft, images) = input.into_parts();
+                    QueueDraft {
+                        text: draft.text,
+                        paste_ranges: draft.paste_ranges,
+                        images,
+                    }
+                })))
+            }
+            QueueRequest::FinishEdit { id, message, reply } => {
+                reply.send(Ok(self.app.queue.finish_edit(id, message)))
+            }
+            QueueRequest::CancelEdit { id, reply } => {
+                reply.send(Ok(self.app.queue.cancel_edit(id)))
+            }
+            QueueRequest::Move { id, up, reply } => {
+                reply.send(Ok(self.app.queue.move_item(id, up)))
+            }
+            QueueRequest::Remove { id, reply } => {
+                reply.send(Ok(self.app.remove_main_queue_item(id)))
+            }
+            QueueRequest::SetAdmission {
+                id,
+                admission,
+                reply,
+            } => reply.send(Ok(self.app.set_main_queue_admission(id, admission))),
+            QueueRequest::Pause { paused, reply } => {
+                self.handles.queue.set_paused(paused);
+                reply.send(Ok(()));
+            }
+            QueueRequest::SetDelivery { delivery, reply } => {
+                self.app.set_main_queue_delivery(delivery);
+                reply.send(Ok(()));
+            }
+            QueueRequest::Hold { id, reply } => reply.send(Ok(self.app.queue.hold_item(id))),
+        }
+    }
+
+    fn apply_submission_effects(&mut self, effects: Vec<SubmissionEffect>) {
+        for effect in effects {
+            match effect {
+                SubmissionEffect::SendInput { input, controller } => {
+                    self.send_prepared_input(input, controller)
+                }
+                SubmissionEffect::CancelRun { run_id } => {
+                    self.cancel_run(run_id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn cancel_run(&mut self, run_id: u64) {
+        self.notifications.reset();
+        self.pause_peer_work();
+        let _ = self.handles.run_command(AgentCommand::Cancel { run_id });
+        self.app.stop_background_work();
     }
 
     fn reset_history(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
@@ -221,13 +373,17 @@ mod tests {
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
-        ControlError, ControlReply, LiveCommand, QueueItem, QueuedMessage, SessionCommand,
-        SessionControl, SessionRequest,
+        ControlError, ControlReply, Controller, LiveCommand, QueueControl, QueueItem, QueueOutcome,
+        QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage, SessionCommand, SessionControl,
+        SessionRequest,
     };
-    use caudra_agent::{ConversationControl, PromptAdmission, SettingsChange};
+    use caudra_agent::{
+        AgentMode, ConversationControl, PromptAdmission, QueueDelivery, SettingsChange,
+    };
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_providers::{Message, ThinkingConfig};
     use caudra_workflow::{WorkflowError, WorkflowRequest};
+    use crossterm::event::KeyCode;
     use flume::TryRecvError;
     use futures_lite::future;
     use smol::Timer;
@@ -235,8 +391,10 @@ mod tests {
 
     use super::{PROFILE_BUSY, PROFILE_FIXED};
     use crate::agent::shared_queue;
-    use crate::components::Status;
+    use crate::app::Msg;
+    use crate::components::{Action, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
+    use crate::event_loop::{SessionRuntime, SpawnCtx};
 
     const EARLIER_TITLE: &str = "earlier controller";
     const LOCAL_TITLE: &str = "local controller";
@@ -252,6 +410,463 @@ mod tests {
     const OTHER_TASK: &str = "other-task";
     const NO_RETRY_WAKE: &str = "task retry did not wake the pending wait";
     const LEARNER_PROJECT: &str = "controlled-project";
+    const REMOTE_PROMPT: &str = "remote queue prompt";
+    const LOCAL_PROMPT: &str = "native queue prompt";
+    const EDITED_PROMPT: &str = "edited queue prompt";
+    const EXPECTED_QUEUED: &str = "prompt did not enter the visible queue";
+
+    fn queued_message(text: &str) -> QueuedMessage {
+        QueuedMessage {
+            text: text.into(),
+            images: Vec::new(),
+            mentions: Vec::new(),
+            commits: Vec::new(),
+            paste_ranges: Vec::new(),
+        }
+    }
+
+    fn queue_runtime() -> (SessionRuntime, SpawnCtx, shared_queue::QueueReceiver) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (queue, receiver) = shared_queue::queue();
+        runtime.app.queue.set_shared(queue.clone());
+        runtime.handles.queue = queue;
+        runtime.app.status = Status::Streaming;
+        (runtime, ctx, receiver)
+    }
+
+    fn queue_submit(text: &str, reply: ControlReply<QueueOutcome>) -> SessionCommand {
+        SessionCommand::Queue(QueueRequest::Submit {
+            message: queued_message(text),
+            admission: PromptAdmission::Queue,
+            controller: (text == REMOTE_PROMPT).then(|| Controller {
+                label: EARLIER_TITLE.into(),
+            }),
+            reply,
+        })
+    }
+
+    #[test_case(false; "native_bridge")]
+    #[test_case(true; "keyboard")]
+    fn pending_external_prompt_is_admitted_before_native_submission(keyboard: bool) {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        runtime.app.update(Msg::Paste(LOCAL_PROMPT.into()));
+        let (reply, remote) = ControlReply::channel();
+        runtime
+            .handles
+            .request(queue_submit(REMOTE_PROMPT, reply).into())
+            .unwrap();
+
+        let local = if keyboard {
+            assert!(
+                runtime
+                    .handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx)
+                    .is_empty()
+            );
+            None
+        } else {
+            Some(
+                runtime
+                    .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+                    .unwrap(),
+            )
+        };
+
+        let entries = runtime.app.queue.panel_entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.text.as_ref())
+                .collect::<Vec<_>>(),
+            [REMOTE_PROMPT, LOCAL_PROMPT]
+        );
+        assert_eq!(
+            remote.try_recv(),
+            Ok(Ok(QueueOutcome::Queued(QueueReceipt {
+                id: entries[0].id,
+                position: 1
+            })))
+        );
+        if let Some(local) = local {
+            assert_eq!(
+                local,
+                QueueOutcome::Queued(QueueReceipt {
+                    id: entries[1].id,
+                    position: 2
+                })
+            );
+        }
+        let prompts = runtime.app.queue.pending_prompts();
+        assert_eq!(
+            prompts[0]
+                .controller
+                .as_ref()
+                .map(|controller| controller.label.as_str()),
+            Some(EARLIER_TITLE)
+        );
+        assert_eq!(prompts[1].controller, None);
+        assert!(runtime.handles.control_rx.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn keyboard_without_external_requests_keeps_immediate_admission() {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        runtime.app.status = Status::Idle;
+        runtime.app.update(Msg::Paste(LOCAL_PROMPT.into()));
+        let run_id = runtime.app.run_id;
+
+        let actions = runtime.handle_native_input(Msg::Key(key(KeyCode::Enter)), &ctx);
+
+        assert!(
+            matches!(actions.as_slice(), [Action::SendMessage(input)] if input.message == LOCAL_PROMPT)
+        );
+        assert_eq!(runtime.app.run_id, run_id + 1);
+        assert_eq!(runtime.app.status, Status::Streaming);
+        assert!(runtime.app.queue.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn queue_controls_edit_move_hold_and_remove_with_attribution() {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        let QueueOutcome::Queued(remote) = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        let QueueOutcome::Queued(local) = runtime
+            .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::Move {
+                        id: local.id,
+                        up: true,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert_eq!(runtime.app.queue.focus(), Some(0));
+        assert_eq!(runtime.app.queue.panel_entries()[0].id, local.id);
+        let draft = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::BeginEdit {
+                        id: remote.id,
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(draft.text, REMOTE_PROMPT);
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::FinishEdit {
+                        id: remote.id,
+                        message: queued_message(EDITED_PROMPT),
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::Hold {
+                        id: remote.id,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        let held = runtime.app.queue.held_prompts().collect::<Vec<_>>();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].text, EDITED_PROMPT);
+        assert_eq!(
+            held[0]
+                .controller
+                .as_ref()
+                .map(|controller| controller.label.as_str()),
+            Some(EARLIER_TITLE)
+        );
+        assert!(
+            runtime
+                .app
+                .queue
+                .panel_entries()
+                .iter()
+                .any(|entry| entry.id == remote.id && entry.held)
+        );
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::CancelEdit {
+                        id: remote.id,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::Remove {
+                        id: remote.id,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert!(
+            !runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::Remove {
+                        id: remote.id,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert!(runtime.app.queue.held_prompts().next().is_none());
+        assert_eq!(runtime.app.queue.panel_entries()[0].id, local.id);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "controller_pause")]
+    #[test_case(true; "closed_queue")]
+    fn queue_refusal_does_not_admit_or_advance_the_run(closed: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let expected = if closed {
+            runtime.app.queue.disconnect();
+            QueueRefusal::Closed
+        } else {
+            runtime
+                .control(
+                    |reply| {
+                        SessionCommand::Queue(QueueRequest::Pause {
+                            paused: true,
+                            reply,
+                        })
+                    },
+                    &ctx,
+                )
+                .unwrap();
+            runtime.handles.queue.resume();
+            QueueRefusal::Held
+        };
+        let run_id = runtime.app.run_id;
+
+        assert_eq!(
+            runtime.control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx),
+            Ok(QueueOutcome::Refused(expected))
+        );
+        assert_eq!(runtime.app.run_id, run_id);
+        assert!(receiver.claim_idle(run_id).is_empty());
+        assert!(runtime.app.queue.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn pending_control_drain_rejects_reentrancy_without_mutation() {
+        let (mut runtime, ctx, _receiver) = queue_runtime();
+        let (reply, response) = ControlReply::channel();
+        runtime
+            .handles
+            .request(queue_submit(REMOTE_PROMPT, reply).into())
+            .unwrap();
+        runtime.handling_control = true;
+
+        assert_eq!(
+            runtime.drain_pending_control(&ctx),
+            Err(ControlError::Reentrant)
+        );
+        assert_eq!(response.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(runtime.handles.control_rx.len(), 1);
+        assert!(runtime.app.queue.is_empty());
+        runtime.handling_control = false;
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "plan_choice")]
+    #[test_case(true; "cancellation_pending")]
+    fn queue_admission_refuses_plan_conflicts_and_unsettled_cancellation(cancelling: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let expected = if cancelling {
+            runtime.app.status = Status::Idle;
+            runtime.app.cancelling_run = Some(runtime.app.run_id);
+            QueueRefusal::Busy
+        } else {
+            runtime
+                .app
+                .execution_mode
+                .as_ref()
+                .unwrap()
+                .store(Arc::new(AgentMode::Build));
+            runtime.app.enter_plan();
+            QueueRefusal::PlanChoice
+        };
+        let run_id = runtime.app.run_id;
+
+        assert_eq!(
+            runtime.control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx),
+            Ok(QueueOutcome::Refused(expected))
+        );
+        assert_eq!(runtime.app.run_id, run_id);
+        assert!(receiver.claim_idle(run_id).is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test_case(PromptAdmission::Queue, false; "started")]
+    #[test_case(PromptAdmission::Steer, true; "steered")]
+    #[test_case(PromptAdmission::Interrupt, true; "replaced")]
+    fn queue_submit_applies_the_native_effect_before_reply(
+        admission: PromptAdmission,
+        streaming: bool,
+    ) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        if !streaming {
+            runtime.app.status = Status::Idle;
+        }
+        let before = runtime.app.run_id;
+        let outcome = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Submit {
+                        message: queued_message(REMOTE_PROMPT),
+                        admission,
+                        controller: Some(Controller {
+                            label: EARLIER_TITLE.into(),
+                        }),
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        match admission {
+            PromptAdmission::Queue => {
+                assert_eq!(outcome, QueueOutcome::Started { run_id: before + 1 })
+            }
+            PromptAdmission::Steer => {
+                let entry = &runtime.app.queue.panel_entries()[0];
+                assert_eq!(
+                    outcome,
+                    QueueOutcome::Steered(QueueReceipt {
+                        id: entry.id,
+                        position: 1
+                    })
+                );
+                assert_eq!(runtime.app.run_id, before);
+            }
+            PromptAdmission::Interrupt => {
+                let entry = &runtime.app.queue.panel_entries()[0];
+                assert_eq!(
+                    outcome,
+                    QueueOutcome::Replaced {
+                        id: entry.id,
+                        run_id: before + 1
+                    }
+                );
+                assert_eq!(entry.admission, Some(PromptAdmission::Interrupt));
+            }
+        }
+        let claimed = receiver.claim_idle(runtime.app.run_id);
+        assert!(
+            matches!(claimed.as_slice(), [(_, QueueItem::Message { controller: Some(controller), .. })] if controller.label == EARLIER_TITLE)
+        );
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn queue_admission_and_batch_controls_keep_the_panel_and_dispatch_in_agreement() {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let QueueOutcome::Queued(first) = runtime
+            .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+            .unwrap()
+        else {
+            panic!("{EXPECTED_QUEUED}");
+        };
+        runtime
+            .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+            .unwrap();
+
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
+                        id: first.id,
+                        admission: PromptAdmission::Steer,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            runtime.app.queue.panel_entries()[0].admission,
+            Some(PromptAdmission::Steer)
+        );
+        assert!(
+            !runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
+                        id: first.id,
+                        admission: PromptAdmission::Interrupt,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        assert!(
+            runtime
+                .control(
+                    |reply| SessionCommand::Queue(QueueRequest::SetAdmission {
+                        id: first.id,
+                        admission: PromptAdmission::Queue,
+                        reply
+                    }),
+                    &ctx
+                )
+                .unwrap()
+        );
+        runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::SetDelivery {
+                        delivery: QueueDelivery::TogetherNextTurn,
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        assert_eq!(
+            runtime.app.queue.delivery(),
+            QueueDelivery::TogetherNextTurn
+        );
+        assert_eq!(receiver.claim_idle(runtime.app.run_id).len(), 2);
+        assert_eq!(runtime.app.queue.delivery(), QueueDelivery::Separate);
+        runtime.handles.cancel();
+    }
 
     #[test_case(false; "unavailable")]
     #[test_case(true; "running")]

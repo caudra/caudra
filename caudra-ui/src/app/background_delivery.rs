@@ -687,6 +687,7 @@ mod tests {
             run_id: app.run_id,
             admission: PromptAdmission::Interrupt,
             displayed: false,
+            controller: None,
         }
     }
 
@@ -777,7 +778,10 @@ mod tests {
             app.state.applied_mode = Mode::Plan;
             assert_eq!(app.cancelling_run, None);
             assert_eq!(app.replacement_item, None);
-            assert!(matches!(app.submit_prompt(prompt()), SubmitOutcome::Queued));
+            assert!(matches!(
+                app.submit_prompt(prompt()),
+                SubmitOutcome::Queued(_)
+            ));
         });
     }
 

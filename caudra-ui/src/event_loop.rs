@@ -53,7 +53,8 @@ use caudra_agent::prompt::profile::{
     BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile,
 };
 use caudra_agent::session::control::{
-    QueueControl, RunControl, SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
+    QueueControl, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
+    SessionCommand as ControlRequest, SessionRequest as RuntimeRequest,
 };
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::AutopilotEvent;
@@ -127,9 +128,7 @@ use crate::app::shell::{
     spawn_shell,
 };
 use crate::app::tasks::{TaskStatus, diff_task_states};
-use crate::app::{
-    App, Msg, Notification, QueuedMessage, SubmitOutcome, session_has_content, turn_response,
-};
+use crate::app::{App, Msg, Notification, QueuedMessage, session_has_content, turn_response};
 use crate::appearance::{self, AutoSwitch, Observation};
 use crate::color_compat;
 use crate::components::input::Submission;
@@ -3982,24 +3981,30 @@ impl<'t> EventLoop<'t> {
             paste_ranges: Vec::new(),
         };
         match self.sessions[idx]
-            .app
-            .submit_prompt_with_admission(msg, admission)
+            .control(
+                |reply| {
+                    ControlRequest::Queue(QueueRequest::Submit {
+                        message: msg,
+                        admission,
+                        controller: None,
+                        reply,
+                    })
+                },
+                &self.ctx,
+            )
+            .map_err(|error| error.to_string())?
         {
-            SubmitOutcome::Started(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("started"))
-            }
-            SubmitOutcome::Queued => Ok(json!(match admission {
-                caudra_agent::PromptAdmission::Queue => "queued",
-                caudra_agent::PromptAdmission::Steer => "steered",
-                caudra_agent::PromptAdmission::Interrupt => unreachable!(),
-            })),
-            SubmitOutcome::Replacing(actions) => {
-                self.dispatch(idx, actions);
-                Ok(json!("replacing"))
-            }
-            SubmitOutcome::Rejected(e) => Err(e.into()),
-            SubmitOutcome::NeedsModeDecision(_) => Err(crate::app::MODE_DECISION_ERR.into()),
+            QueueOutcome::Started { .. } => Ok(json!("started")),
+            QueueOutcome::Queued(_) => Ok(json!("queued")),
+            QueueOutcome::Steered(_) => Ok(json!("steered")),
+            QueueOutcome::Replaced { .. } => Ok(json!("replacing")),
+            QueueOutcome::Refused(reason) => Err(match reason {
+                QueueRefusal::PlanChoice => crate::app::MODE_DECISION_ERR.into(),
+                QueueRefusal::Closed => crate::app::queue::NO_QUEUE_ERR.into(),
+                QueueRefusal::Busy => crate::app::queue::REPLACE_BUSY_ERR.into(),
+                QueueRefusal::Held => crate::app::queue::HELD_QUEUE_ERR.into(),
+                QueueRefusal::AdmissionBlocked(message) => message,
+            }),
         }
     }
 
@@ -4140,7 +4145,7 @@ impl<'t> EventLoop<'t> {
             .then_some(runtime.id());
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
-                let actions = self.sessions[self.focused].app.update(msg);
+                let actions = self.sessions[self.focused].handle_native_input(msg, &self.ctx);
                 self.dispatch(self.focused, actions);
             }
             let runtime = &mut self.sessions[self.focused];
@@ -4893,11 +4898,7 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::CancelAgent { run_id } => {
-                let rt = &mut self.sessions[idx];
-                rt.notifications.reset();
-                rt.pause_peer_work();
-                let _ = rt.handles.run_command(AgentCommand::Cancel { run_id });
-                rt.app.stop_background_work();
+                self.sessions[idx].cancel_run(run_id);
             }
             Action::CancelSubagent { tool_use_id } => {
                 if let Some(background) = &self.sessions[idx].handles.background

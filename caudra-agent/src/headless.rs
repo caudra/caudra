@@ -3571,6 +3571,9 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            SessionCommand::Queue(request) => {
+                request.reject(ControlError::Unsupported(UnsupportedControl::Queue));
+            }
             SessionCommand::RunLearner { reply } => {
                 reply.send(Err(ControlError::Unsupported(UnsupportedControl::Learner)));
             }
@@ -6332,7 +6335,7 @@ mod tests {
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
     use crate::remote_project_context::tests::AssetService;
-    use crate::session::control::{ControlReply, SessionSettings};
+    use crate::session::control::{ControlReply, QueueRequest, SessionSettings};
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
@@ -6426,6 +6429,7 @@ mod tests {
     #[test_case(|reply| SessionCommand::ReloadSettings { settings: Box::new(SessionSettings { config: AgentConfig::default(), prompt_profiles: Arc::default(), mcp: None }), reply }, UnsupportedControl::ReloadSettings; "reload_settings")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: None, command: LiveCommand::Switch(Box::new(SettingsChange::thinking(ThinkingConfig::Off))), reply }, UnsupportedControl::LiveSwitch; "live_switch")]
     #[test_case(|reply| SessionCommand::Conversation { task_id: Some(CONTROL_TASK_ID.into()), command: LiveCommand::RetryNow, reply }, UnsupportedControl::RetryNow; "retry_task")]
+    #[test_case(|reply| SessionCommand::Queue(QueueRequest::Pause { paused: true, reply }), UnsupportedControl::Queue; "queue_pause")]
     fn session_control_reports_unsupported_in_its_reply(
         request: fn(ControlReply<()>) -> SessionCommand,
         unsupported: UnsupportedControl,

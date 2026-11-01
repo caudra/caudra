@@ -6,13 +6,13 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use caudra_agent::autopilot::ActionName;
-use caudra_agent::session::control::QueueControl;
+use caudra_agent::session::control::{Controller, QueueControl, QueueReceipt};
 use caudra_agent::{AgentInput, AgentMode};
 use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
 use caudra_automation::event::StartedBy;
 use caudra_providers::{HistoryItemKind, ImageSource};
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::{StoredPromptAdmission, StoredQueuedPrompt};
+use caudra_storage::sessions::{StoredMode, StoredPromptAdmission, StoredQueuedPrompt};
 
 use super::{Action, App, Status};
 
@@ -31,6 +31,7 @@ pub(crate) use crate::agent::shared_queue::QueuedMessage;
 pub(crate) const ALREADY_SENT_ERR: &str = "Queued message was already sent";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 pub(crate) const NO_QUEUE_ERR: &str = "session cannot queue messages";
+pub(crate) const HELD_QUEUE_ERR: &str = "The queue is held";
 pub(crate) const REPLACE_BUSY_ERR: &str = "session is already stopping a run";
 pub(crate) const CONTINUE_BUSY_ERR: &str = "session is already working";
 pub(crate) const CONTINUE_EMPTY_ERR: &str = "nothing to continue";
@@ -47,11 +48,34 @@ pub(crate) const GOAL_KICKOFF_NOTICE: &str =
 const MODE_DECISION_PENDING: &str = "Finish the pending Plan submission choice first";
 
 pub(crate) enum SubmitOutcome {
-    Started(Vec<Action>),
-    Queued,
-    Replacing(Vec<Action>),
+    Started(Vec<SubmissionEffect>),
+    Queued(Option<QueueReceipt>),
+    Replacing {
+        effects: Vec<SubmissionEffect>,
+        id: Option<QueueItemId>,
+    },
     NeedsModeDecision(Box<PromptSubmission>),
     Rejected(&'static str),
+    RunRefused(String),
+}
+
+pub(crate) enum SubmissionEffect {
+    SendInput {
+        input: Box<AgentInput>,
+        controller: Option<Controller>,
+    },
+    CancelRun {
+        run_id: u64,
+    },
+}
+
+impl From<SubmissionEffect> for Action {
+    fn from(effect: SubmissionEffect) -> Self {
+        match effect {
+            SubmissionEffect::SendInput { input, .. } => Self::SendMessage(input),
+            SubmissionEffect::CancelRun { run_id } => Self::CancelAgent { run_id },
+        }
+    }
 }
 
 pub(crate) struct PromptSubmission {
@@ -59,6 +83,7 @@ pub(crate) struct PromptSubmission {
     text: String,
     paste_ranges: Vec<Range<usize>>,
     goal: Option<String>,
+    controller: Option<Controller>,
 }
 
 pub(super) struct PendingPlanSubmission {
@@ -82,6 +107,7 @@ impl PromptSubmission {
             run_id,
             admission,
             displayed: false,
+            controller: self.controller,
         }
     }
 }
@@ -208,6 +234,42 @@ impl MessageQueue {
         self.take_id(id).is_some() || self.take_held(id).is_some()
     }
 
+    pub(crate) fn hold_item(&mut self, id: QueueItemId) -> bool {
+        if !self.live_entries().iter().any(|entry| {
+            entry.id == id && entry.editable && entry.admission != Some(PromptAdmission::Interrupt)
+        }) {
+            return false;
+        }
+        let Some(QueueItem::Message {
+            text,
+            paste_ranges,
+            input,
+            admission,
+            controller,
+            ..
+        }) = self.take_id(id)
+        else {
+            return false;
+        };
+        self.held.push(HeldPrompt {
+            id,
+            prompt: PendingPrompt {
+                text,
+                paste_ranges,
+                images: input.images,
+                admission,
+                mode: Some(if input.mode.is_planning() {
+                    StoredMode::Plan
+                } else {
+                    StoredMode::Build
+                }),
+                controller,
+            },
+        });
+        self.select(id);
+        true
+    }
+
     pub(crate) fn take_id(&mut self, id: QueueItemId) -> Option<QueueItem> {
         let removed = self.shared.as_ref().and_then(|shared| shared.remove_id(id));
         if removed.is_some() {
@@ -277,6 +339,9 @@ impl MessageQueue {
     }
 
     pub(crate) fn finish_edit(&mut self, id: QueueItemId, message: QueuedMessage) -> bool {
+        if message.text.trim().is_empty() {
+            return false;
+        }
         if let Some(held) = self.held.iter_mut().find(|held| held.id == id) {
             held.prompt.text = message.text;
             held.prompt.images = message.images;
@@ -289,9 +354,11 @@ impl MessageQueue {
     }
 
     pub(crate) fn cancel_edit(&self, id: QueueItemId) -> bool {
-        self.shared
-            .as_ref()
-            .is_some_and(|shared| shared.cancel_edit(id))
+        self.held_prompt(id).is_some()
+            || self
+                .shared
+                .as_ref()
+                .is_some_and(|shared| shared.cancel_edit(id))
     }
 
     pub(crate) fn set_admission(&self, id: QueueItemId, admission: PromptAdmission) -> bool {
@@ -320,7 +387,6 @@ impl MessageQueue {
             .map_or(QueueDelivery::Separate, QueueSender::delivery)
     }
 
-    #[cfg(test)]
     pub(crate) fn set_delivery(&self, delivery: QueueDelivery) {
         if let Some(shared) = &self.shared {
             shared.set_delivery(delivery);
@@ -393,6 +459,27 @@ impl MessageQueue {
 }
 
 impl App {
+    pub(crate) fn remove_main_queue_item(&mut self, id: QueueItemId) -> bool {
+        let removed = self.queue.remove_id(id);
+        if removed {
+            self.finish_queue_removal(id);
+        }
+        removed
+    }
+
+    fn finish_queue_removal(&mut self, id: QueueItemId) {
+        if self.replacement_item == Some(id) {
+            self.replacement_item = None;
+            self.status = if self.cancelling_run.is_some() || !self.queue.live_entries().is_empty()
+            {
+                Status::Streaming
+            } else {
+                Status::Idle
+            };
+        }
+        self.clamp_active_queue_focus();
+    }
+
     pub(super) fn cancel_main_run(&mut self) -> u64 {
         let shared = self.queue.shared.clone();
         let _dispatch = shared.as_ref().map(QueueSender::lock_dispatch);
@@ -513,6 +600,23 @@ impl App {
                     && (!self.is_main_chat() || entry.admission == Some(PromptAdmission::Queue))
             })
             .count();
+        self.flash_queue_delivery(delivery, count);
+    }
+
+    pub(crate) fn set_main_queue_delivery(&mut self, delivery: QueueDelivery) {
+        self.queue.set_delivery(delivery);
+        let count = self
+            .queue
+            .live_entries()
+            .iter()
+            .filter(|entry| {
+                entry.editable && !entry.movable && entry.admission == Some(PromptAdmission::Queue)
+            })
+            .count();
+        self.flash_queue_delivery(delivery, count);
+    }
+
+    fn flash_queue_delivery(&mut self, delivery: QueueDelivery, count: usize) {
         self.flash(match delivery {
             QueueDelivery::Separate => "Queued messages will be sent separately".into(),
             QueueDelivery::TogetherNextTurn => {
@@ -719,16 +823,7 @@ impl App {
             }
         };
         if removed {
-            if self.replacement_item == Some(id) {
-                self.replacement_item = None;
-                self.status =
-                    if self.cancelling_run.is_some() || !self.queue.live_entries().is_empty() {
-                        Status::Streaming
-                    } else {
-                        Status::Idle
-                    };
-            }
-            self.clamp_active_queue_focus();
+            self.finish_queue_removal(id);
         }
         removed
     }
@@ -757,14 +852,35 @@ impl App {
         if !self.is_main_chat() || !self.is_lane_changeable(id) {
             return;
         }
-        if self.queue.set_admission(id, admission) {
+        self.set_main_queue_admission(id, admission);
+    }
+
+    pub(crate) fn set_main_queue_admission(
+        &mut self,
+        id: QueueItemId,
+        admission: PromptAdmission,
+    ) -> bool {
+        if admission == PromptAdmission::Interrupt
+            || !self.queue.live_entries().iter().any(|entry| {
+                entry.id == id
+                    && matches!(
+                        entry.admission,
+                        Some(PromptAdmission::Queue | PromptAdmission::Steer)
+                    )
+            })
+        {
+            return false;
+        }
+        let changed = self.queue.set_admission(id, admission);
+        if changed {
             self.queue.select(id);
             self.flash(match admission {
                 PromptAdmission::Queue => "Prompt moved to Up next".into(),
                 PromptAdmission::Steer => "Prompt will guide the current run".into(),
-                PromptAdmission::Interrupt => return,
+                PromptAdmission::Interrupt => return false,
             });
         }
+        changed
     }
 
     fn is_lane_changeable(&self, id: QueueItemId) -> bool {
@@ -854,6 +970,7 @@ impl App {
             paste_ranges,
             input,
             admission,
+            controller,
             ..
         }) = self.queue.take_id(id)
         else {
@@ -865,6 +982,7 @@ impl App {
             paste_ranges,
             input,
             goal: None,
+            controller,
         };
         if let Some(error) = self.submission_error(&submission) {
             self.queue_submission(submission, admission);
@@ -1116,7 +1234,17 @@ impl App {
         msg: QueuedMessage,
         admission: PromptAdmission,
     ) -> SubmitOutcome {
-        let submission = self.prepare_submission(msg);
+        self.submit_controller_prompt(msg, admission, None)
+    }
+
+    pub(crate) fn submit_controller_prompt(
+        &mut self,
+        msg: QueuedMessage,
+        admission: PromptAdmission,
+        controller: Option<Controller>,
+    ) -> SubmitOutcome {
+        let mut submission = self.prepare_submission(msg);
+        submission.controller = controller;
         self.admit_submission(submission, admission)
     }
 
@@ -1126,6 +1254,7 @@ impl App {
             text: msg.text,
             paste_ranges: msg.paste_ranges,
             goal: None,
+            controller: None,
         }
     }
 
@@ -1142,6 +1271,14 @@ impl App {
     }
 
     fn submission_error(&self, submission: &PromptSubmission) -> Option<&'static str> {
+        if self
+            .queue
+            .shared
+            .as_ref()
+            .is_some_and(QueueSender::controller_paused)
+        {
+            return Some(HELD_QUEUE_ERR);
+        }
         if self.pending_plan_submission.is_some() {
             return Some(MODE_DECISION_PENDING);
         }
@@ -1240,16 +1377,19 @@ impl App {
                 GOAL_KICKOFF_NOTICE.into(),
             ));
             if admission == PromptAdmission::Interrupt {
-                return SubmitOutcome::Replacing(self.replace_run_with_goal_kickoff());
+                return SubmitOutcome::Replacing {
+                    effects: self.replace_run_with_goal_kickoff(),
+                    id: None,
+                };
             }
-            return SubmitOutcome::Queued;
+            return SubmitOutcome::Queued(None);
         }
         if deferred {
             if admission == PromptAdmission::Interrupt {
                 return self.replace_submission(submission);
             }
-            if self.queue_submission(submission, admission) {
-                SubmitOutcome::Queued
+            if let Some(receipt) = self.queue_submission(submission, admission) {
+                SubmitOutcome::Queued(Some(receipt))
             } else {
                 SubmitOutcome::Rejected(NO_QUEUE_ERR)
             }
@@ -1259,7 +1399,18 @@ impl App {
             } else {
                 format_with_images(&submission.text, submission.input.images.len())
             };
-            SubmitOutcome::Started(self.start_run(*submission.input, display, StartedBy::User))
+            match self.start_run_effects(
+                *submission.input,
+                display,
+                StartedBy::User,
+                submission.controller,
+            ) {
+                Ok(effects) => SubmitOutcome::Started(effects),
+                Err(error) => {
+                    self.flash(error.clone());
+                    SubmitOutcome::RunRefused(error)
+                }
+            }
         }
     }
 
@@ -1280,9 +1431,10 @@ impl App {
 
     pub(super) fn handle_submit_outcome(&mut self, outcome: SubmitOutcome) -> Vec<Action> {
         match outcome {
-            SubmitOutcome::Started(actions) => actions,
-            SubmitOutcome::Queued => vec![],
-            SubmitOutcome::Replacing(actions) => actions,
+            SubmitOutcome::Started(effects) | SubmitOutcome::Replacing { effects, .. } => {
+                effects.into_iter().map(Into::into).collect()
+            }
+            SubmitOutcome::Queued(_) => vec![],
             SubmitOutcome::NeedsModeDecision(submission) => {
                 let text = if let Some(goal) = &submission.goal {
                     format!("/goal {goal}")
@@ -1313,6 +1465,10 @@ impl App {
                 self.flash(e.into());
                 vec![]
             }
+            SubmitOutcome::RunRefused(error) => {
+                self.flash(error);
+                vec![]
+            }
         }
     }
 
@@ -1323,6 +1479,7 @@ impl App {
                 text,
                 paste_ranges: Vec::new(),
                 goal: None,
+                controller: None,
             },
             PromptAdmission::Queue,
         );
@@ -1412,23 +1569,27 @@ impl App {
         admission: PromptAdmission,
     ) -> bool {
         let submission = self.prepare_submission(msg);
-        self.queue_submission(submission, admission)
+        self.queue_submission(submission, admission).is_some()
     }
 
     fn queue_submission(
         &mut self,
         submission: PromptSubmission,
         admission: PromptAdmission,
-    ) -> bool {
-        let Some(shared) = self.queue.shared.clone() else {
-            return false;
-        };
+    ) -> Option<QueueReceipt> {
+        let shared = self.queue.shared.clone()?;
         if self.automatic_wakes_suppressed {
             self.rearm_background();
         }
         self.human_input();
-        shared.push(submission.into_queue_item(self.run_id, admission));
-        true
+        let _dispatch = shared.lock_dispatch();
+        let id = shared.push(submission.into_queue_item(self.run_id, admission));
+        let position = shared
+            .panel_entries()
+            .iter()
+            .position(|entry| entry.id == id)?
+            + 1;
+        Some(QueueReceipt { id, position })
     }
 
     fn replace_submission(&mut self, submission: PromptSubmission) -> SubmitOutcome {
@@ -1440,7 +1601,10 @@ impl App {
             match shared.update_pending_replacement(self.run_id, replacement) {
                 Ok(id) => {
                     self.replacement_item = Some(id);
-                    return SubmitOutcome::Replacing(Vec::new());
+                    return SubmitOutcome::Replacing {
+                        effects: Vec::new(),
+                        id: Some(id),
+                    };
                 }
                 Err(item) => {
                     replacement = *item;
@@ -1459,14 +1623,17 @@ impl App {
         let cancelled_run = self.begin_main_cancel(true, active);
         debug_assert_eq!(self.run_id, replacement_run);
         self.replacement_item = Some(id);
-        SubmitOutcome::Replacing(vec![Action::CancelAgent {
-            run_id: cancelled_run,
-        }])
+        SubmitOutcome::Replacing {
+            effects: vec![SubmissionEffect::CancelRun {
+                run_id: cancelled_run,
+            }],
+            id: Some(id),
+        }
     }
 
     /// Stops the current run for a goal that replaces it. The goal's first run
     /// is owed, not queued, so it starts once the stop has settled.
-    fn replace_run_with_goal_kickoff(&mut self) -> Vec<Action> {
+    fn replace_run_with_goal_kickoff(&mut self) -> Vec<SubmissionEffect> {
         let shared = self.queue.shared.clone();
         let _dispatch = shared.as_ref().map(QueueSender::lock_dispatch);
         self.stop_background_work();
@@ -1478,7 +1645,7 @@ impl App {
             self.status = Status::Idle;
             self.rearm_background();
         }
-        vec![Action::CancelAgent {
+        vec![SubmissionEffect::CancelRun {
             run_id: cancelled_run,
         }]
     }
@@ -1567,6 +1734,7 @@ impl App {
             paste_ranges: prompt.paste_ranges,
         });
         submission.input.mode = self.agent_mode_for(mode);
+        submission.controller = prompt.controller;
         submission
     }
 
@@ -1766,11 +1934,24 @@ impl App {
         display: String,
         started_by: StartedBy,
     ) -> Vec<Action> {
-        if let Err(error) = self.admit_run() {
-            self.flash(error);
-            return Vec::new();
+        match self.start_run_effects(input, display, started_by, None) {
+            Ok(effects) => effects.into_iter().map(Into::into).collect(),
+            Err(error) => {
+                self.flash(error);
+                Vec::new()
+            }
         }
-        self.start_admitted_run(input, display, started_by)
+    }
+
+    fn start_run_effects(
+        &mut self,
+        input: AgentInput,
+        display: String,
+        started_by: StartedBy,
+        controller: Option<Controller>,
+    ) -> Result<Vec<SubmissionEffect>, String> {
+        self.admit_run()?;
+        Ok(self.start_admitted_run_effects(input, display, started_by, controller))
     }
 
     pub(crate) fn check_run_admission(&self) -> Result<(), String> {
@@ -1793,10 +1974,23 @@ impl App {
 
     pub(super) fn start_admitted_run(
         &mut self,
-        mut input: AgentInput,
+        input: AgentInput,
         display: String,
         started_by: StartedBy,
     ) -> Vec<Action> {
+        self.start_admitted_run_effects(input, display, started_by, None)
+            .into_iter()
+            .map(Into::into)
+            .collect()
+    }
+
+    fn start_admitted_run_effects(
+        &mut self,
+        mut input: AgentInput,
+        display: String,
+        started_by: StartedBy,
+        controller: Option<Controller>,
+    ) -> Vec<SubmissionEffect> {
         self.run_id += 1;
         if let Some(nudge) = self.resume_preamble.take() {
             input.preamble.insert(0, nudge);
@@ -1826,7 +2020,10 @@ impl App {
             let images = Arc::from(input.images.as_slice());
             self.main_chat().show_user_prompt(display, images);
         }
-        vec![Action::SendMessage(Box::new(input))]
+        vec![SubmissionEffect::SendInput {
+            input: Box::new(input),
+            controller,
+        }]
     }
 }
 
@@ -1856,6 +2053,7 @@ fn stored_pending_prompt(
             StoredPromptAdmission::Interrupt => PromptAdmission::Interrupt,
         },
         mode: prompt.mode,
+        controller: None,
     }
 }
 

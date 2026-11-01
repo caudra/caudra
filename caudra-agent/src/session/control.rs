@@ -39,6 +39,8 @@ pub enum UnsupportedControl {
     LiveSwitch,
     #[error("run the learner on demand")]
     Learner,
+    #[error("control the prompt queue")]
+    Queue,
     #[error("replace the session history")]
     ResetHistory,
     #[error("switch the system prompt profile")]
@@ -181,6 +183,7 @@ impl<T> ControlReply<T> {
 }
 
 pub enum SessionCommand {
+    Queue(QueueRequest),
     RunLearner {
         reply: ControlReply<bool>,
     },
@@ -260,6 +263,7 @@ pub struct SessionSettings {
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::Queue(request) => request.reject(error),
             Self::Conversation { reply, .. }
             | Self::SendInput { reply, .. }
             | Self::Compact { reply }
@@ -366,12 +370,106 @@ pub struct QueuedMessage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Controller {
+    pub label: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueReceipt {
+    pub id: QueueItemId,
+    pub position: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueueRefusal {
+    PlanChoice,
+    Closed,
+    Held,
+    Busy,
+    AdmissionBlocked(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueueOutcome {
+    Started { run_id: u64 },
+    Queued(QueueReceipt),
+    Steered(QueueReceipt),
+    Replaced { id: QueueItemId, run_id: u64 },
+    Refused(QueueRefusal),
+}
+
+pub enum QueueRequest {
+    Submit {
+        message: QueuedMessage,
+        admission: PromptAdmission,
+        controller: Option<Controller>,
+        reply: ControlReply<QueueOutcome>,
+    },
+    BeginEdit {
+        id: QueueItemId,
+        reply: ControlReply<Option<QueueDraft>>,
+    },
+    FinishEdit {
+        id: QueueItemId,
+        message: QueuedMessage,
+        reply: ControlReply<bool>,
+    },
+    CancelEdit {
+        id: QueueItemId,
+        reply: ControlReply<bool>,
+    },
+    Move {
+        id: QueueItemId,
+        up: bool,
+        reply: ControlReply<bool>,
+    },
+    Remove {
+        id: QueueItemId,
+        reply: ControlReply<bool>,
+    },
+    SetAdmission {
+        id: QueueItemId,
+        admission: PromptAdmission,
+        reply: ControlReply<bool>,
+    },
+    Pause {
+        paused: bool,
+        reply: ControlReply<()>,
+    },
+    SetDelivery {
+        delivery: QueueDelivery,
+        reply: ControlReply<()>,
+    },
+    Hold {
+        id: QueueItemId,
+        reply: ControlReply<bool>,
+    },
+}
+
+impl QueueRequest {
+    pub fn reject(self, error: ControlError) {
+        match self {
+            Self::Submit { reply, .. } => reply.send(Err(error)),
+            Self::BeginEdit { reply, .. } => reply.send(Err(error)),
+            Self::FinishEdit { reply, .. }
+            | Self::CancelEdit { reply, .. }
+            | Self::Move { reply, .. }
+            | Self::Remove { reply, .. }
+            | Self::SetAdmission { reply, .. }
+            | Self::Hold { reply, .. } => reply.send(Err(error)),
+            Self::Pause { reply, .. } | Self::SetDelivery { reply, .. } => reply.send(Err(error)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPrompt {
     pub text: String,
     pub images: Vec<ImageSource>,
     pub paste_ranges: Vec<Range<usize>>,
     pub admission: PromptAdmission,
     pub mode: Option<StoredMode>,
+    pub controller: Option<Controller>,
 }
 
 pub struct QueueDraft {
@@ -390,6 +488,7 @@ pub enum QueueItem {
         admission: PromptAdmission,
         /// An immediate submission is already visible; a deferred one is drawn when consumed.
         displayed: bool,
+        controller: Option<Controller>,
     },
     Compact {
         run_id: u64,
@@ -436,6 +535,7 @@ pub trait QueueControl: Send + Sync {
         replacement: QueueItem,
     ) -> Result<QueueItemId, Box<QueueItem>>;
     fn resume(&self);
+    fn set_paused(&self, paused: bool);
     fn set_delivery(&self, delivery: QueueDelivery);
     fn toggle_delivery(&self) -> QueueDelivery;
 }

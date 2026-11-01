@@ -7,7 +7,7 @@
 //! set it.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) use caudra_agent::session::control::{PendingPrompt, QueueItem, QueuedMessage};
@@ -24,6 +24,8 @@ use crate::input_document::InputDraft;
 use crate::theme;
 
 const COMPACT_LABEL: &str = "/compact";
+const PAUSED_AFTER_FAILURE: u8 = 1;
+const PAUSED_BY_CONTROLLER: u8 = 2;
 
 impl From<QueueDraft> for InputState {
     fn from(draft: QueueDraft) -> Self {
@@ -173,7 +175,7 @@ pub(crate) struct QueueSender {
     dispatch_guard: SharedDispatchGuard,
     next_ready: Arc<AtomicBool>,
     queue: EditableQueue<QueueItem>,
-    paused: Arc<AtomicBool>,
+    paused: Arc<AtomicU8>,
     claim_gate: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     active_run_id: Arc<AtomicU64>,
@@ -186,7 +188,7 @@ pub(crate) struct QueueReceiver {
     dispatch_guard: SharedDispatchGuard,
     next_ready: Arc<AtomicBool>,
     queue: EditableQueueReceiver<QueueItem>,
-    paused: Arc<AtomicBool>,
+    paused: Arc<AtomicU8>,
     claim_gate: Arc<Mutex<()>>,
     active: Arc<AtomicBool>,
     active_run_id: Arc<AtomicU64>,
@@ -209,7 +211,7 @@ struct Adoption {
 
 pub(crate) fn queue() -> (QueueSender, QueueReceiver) {
     let (queue, receiver) = editable_queue();
-    let paused = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicU8::new(0));
     let claim_gate = Arc::new(Mutex::new(()));
     let active = Arc::new(AtomicBool::new(false));
     let active_run_id = Arc::new(AtomicU64::new(0));
@@ -403,7 +405,8 @@ impl QueueControl for QueueSender {
 
     fn clear(&self) {
         self.queue.clear();
-        self.paused.store(false, Ordering::Release);
+        self.paused
+            .fetch_and(!PAUSED_AFTER_FAILURE, Ordering::AcqRel);
     }
 
     fn replace(
@@ -464,8 +467,20 @@ impl QueueControl for QueueSender {
     }
 
     fn resume(&self) {
-        self.paused.store(false, Ordering::Release);
+        self.paused
+            .fetch_and(!PAUSED_AFTER_FAILURE, Ordering::AcqRel);
         self.queue.wake();
+    }
+
+    fn set_paused(&self, paused: bool) {
+        let _claim = self.lock_dispatch();
+        if paused {
+            self.paused.fetch_or(PAUSED_BY_CONTROLLER, Ordering::AcqRel);
+        } else {
+            self.paused
+                .fetch_and(!PAUSED_BY_CONTROLLER, Ordering::AcqRel);
+            self.queue.wake();
+        }
     }
 
     fn set_delivery(&self, delivery: QueueDelivery) {
@@ -478,6 +493,10 @@ impl QueueControl for QueueSender {
 }
 
 impl QueueSender {
+    pub(crate) fn controller_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire) & PAUSED_BY_CONTROLLER != 0
+    }
+
     pub(crate) fn lock_dispatch(&self) -> MutexGuard<'_, ()> {
         self.claim_gate
             .lock()
@@ -563,12 +582,14 @@ impl QueueSender {
                     input,
                     admission,
                     displayed: false,
+                    controller,
                     ..
                 } => Some(PendingPrompt {
                     text: text.clone(),
                     images: input.images.clone(),
                     paste_ranges: paste_ranges.clone(),
                     admission: *admission,
+                    controller: controller.clone(),
                     mode: Some(if input.mode.is_planning() {
                         StoredMode::Plan
                     } else {
@@ -635,7 +656,7 @@ impl QueueReceiver {
             .claim_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.paused.load(Ordering::Acquire) || !self.dispatch_allowed() {
+        if self.paused.load(Ordering::Acquire) != 0 || !self.dispatch_allowed() {
             return Vec::new();
         }
         self.processing.store(true, Ordering::Release);
@@ -732,7 +753,7 @@ impl QueueReceiver {
             .claim_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.paused.load(Ordering::Acquire) || !self.dispatch_allowed() {
+        if self.paused.load(Ordering::Acquire) != 0 || !self.dispatch_allowed() {
             return Vec::new();
         }
         if !self.active.load(Ordering::Acquire) {
@@ -751,7 +772,7 @@ impl QueueReceiver {
     }
 
     pub(crate) fn pause(&self) {
-        self.paused.store(true, Ordering::Release);
+        self.paused.fetch_or(PAUSED_AFTER_FAILURE, Ordering::AcqRel);
     }
 
     #[cfg(test)]
@@ -1153,6 +1174,7 @@ mod tests {
                 paste_ranges: once(0..EDITED_PROMPT.len()).collect(),
                 admission: PromptAdmission::Steer,
                 mode: Some(stored),
+                controller: None,
             }
         );
         let item = sender.remove_id(id).unwrap();
@@ -1264,6 +1286,7 @@ mod tests {
             run_id: 0,
             admission: PromptAdmission::Queue,
             displayed,
+            controller: None,
         }
     }
 
@@ -1618,6 +1641,37 @@ mod tests {
 
         tx.clear();
         tx.push(msg(false));
+        assert_eq!(rx.claim_idle(0).len(), 1);
+    }
+
+    #[test_case(false; "host_resume")]
+    #[test_case(true; "host_clear")]
+    fn controller_pause_survives_host_failure_recovery(clear: bool) {
+        let (tx, rx) = queue();
+        tx.set_paused(true);
+        rx.pause();
+        if clear {
+            tx.clear();
+        } else {
+            tx.resume();
+        }
+        tx.push(msg(false));
+
+        assert!(rx.claim_idle(0).is_empty());
+        tx.set_paused(false);
+        assert_eq!(rx.claim_idle(0).len(), 1);
+    }
+
+    #[test]
+    fn releasing_controller_pause_does_not_clear_a_failed_run() {
+        let (tx, rx) = queue();
+        tx.push(msg(false));
+        rx.pause();
+        tx.set_paused(true);
+        tx.set_paused(false);
+
+        assert!(rx.claim_idle(0).is_empty());
+        tx.resume();
         assert_eq!(rx.claim_idle(0).len(), 1);
     }
 }
