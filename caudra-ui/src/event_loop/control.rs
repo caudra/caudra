@@ -3,7 +3,7 @@ use std::sync::Arc;
 use caudra_agent::session::control::{
     AgentCommand, AutomationControl, ControlError, ControlReply, Controller, LiveCommand,
     QueueControl, QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl,
-    SessionCommand, SessionControl, SessionRequest, WorkflowControl,
+    SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkflowControl,
 };
 use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_providers::HistoryItem;
@@ -95,6 +95,17 @@ impl SessionRuntime {
     fn apply_control_inner(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
         match request {
             SessionRequest::Command(command) => self.apply_command(command, ctx),
+            SessionRequest::Task {
+                target,
+                operation,
+                reply,
+            } => {
+                let future = self.app.task_operation(target, operation);
+                smol::spawn(async move {
+                    reply.send(future.await);
+                })
+                .detach();
+            }
             SessionRequest::Workflow { request, reply } => {
                 let future = self.handles.workflow_control(request);
                 smol::spawn(async move {
@@ -114,6 +125,18 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::GuideTask {
+                task_id,
+                message,
+                interrupt,
+                reply,
+            } => {
+                reply.send(
+                    self.app
+                        .guide_task_prompt(&task_id, message, interrupt)
+                        .map_err(ControlError::Failed),
+                );
+            }
             SessionCommand::Queue(request) => self.apply_queue_request(request),
             SessionCommand::RunLearner { reply } => {
                 reply.send(self.app.run_learner().map_err(ControlError::Failed));
@@ -314,6 +337,23 @@ impl SessionRuntime {
         self.app.stop_background_work();
     }
 
+    pub(super) fn cancel_task(&mut self, task_id: String) {
+        if let Some(background) = &self.handles.background
+            && let Some(task) = background.resident_status(&task_id)
+        {
+            if let Err(error) = smol::block_on(
+                self.app
+                    .task_operation(TaskTarget::from(&task), TaskOperation::Kill),
+            ) {
+                self.app.flash(error.to_string());
+            }
+            return;
+        }
+        let _ = self.handles.run_command(AgentCommand::CancelSubagent {
+            tool_use_id: task_id,
+        });
+    }
+
     fn reset_history(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
         self.close_peer();
         self.reset_run_notifications();
@@ -370,15 +410,17 @@ mod tests {
     use std::time::Duration;
 
     use arc_swap::ArcSwapOption;
+    use caudra_agent::background::BackgroundTasks;
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
         ControlError, ControlReply, Controller, LiveCommand, QueueControl, QueueItem, QueueOutcome,
         QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage, SessionCommand, SessionControl,
-        SessionRequest,
+        SessionRequest, TaskOperation, TaskTarget,
     };
     use caudra_agent::{
-        AgentMode, ConversationControl, PromptAdmission, QueueDelivery, SettingsChange,
+        AgentEvent, AgentMode, CancelToken, ConversationControl, Envelope, PromptAdmission,
+        QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_providers::{Message, ThinkingConfig};
@@ -414,6 +456,149 @@ mod tests {
     const LOCAL_PROMPT: &str = "native queue prompt";
     const EDITED_PROMPT: &str = "edited queue prompt";
     const EXPECTED_QUEUED: &str = "prompt did not enter the visible queue";
+    const NO_TASK_REPLY: &str = "task control did not reply";
+
+    #[test_case(false; "guide")]
+    #[test_case(true; "interrupt")]
+    fn task_guidance_control_updates_the_native_task_queue_and_turn(interrupt: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (queue, receiver) = steering_queue();
+        let (trigger, turn) = CancelToken::new();
+        receiver.arm(trigger);
+        runtime.app.update(Msg::Agent(Box::new(Envelope {
+            event: AgentEvent::TextDelta {
+                text: INPUT_TEXT.into(),
+            },
+            subagent: Some(SubagentInfo {
+                parent_tool_use_id: LIVE_TASK.into(),
+                task_id: LIVE_TASK.into(),
+                name: LIVE_TASK.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: Some(queue.clone()),
+                control: None,
+            }),
+            task: None,
+            workflow: None,
+            run_id: runtime.app.run_id,
+        })));
+
+        assert_eq!(
+            runtime.control(
+                |reply| SessionCommand::GuideTask {
+                    task_id: LIVE_TASK.into(),
+                    message: queued_message(REMOTE_PROMPT),
+                    interrupt,
+                    reply,
+                },
+                &ctx
+            ),
+            Ok(())
+        );
+
+        let entries = queue.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, REMOTE_PROMPT);
+        assert_eq!(
+            entries[0].admission,
+            if interrupt {
+                PromptAdmission::Interrupt
+            } else {
+                PromptAdmission::Steer
+            }
+        );
+        assert_eq!(turn.is_cancelled(), interrupt);
+        runtime.app.focus_task(LIVE_TASK).unwrap();
+        assert!(crate::app::tests::rendered(&mut runtime.app).contains(REMOTE_PROMPT));
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "guide_unknown_task")]
+    #[test_case(true; "interrupt_unknown_task")]
+    fn task_guidance_refusal_does_not_enqueue_main_input(interrupt: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        assert!(matches!(
+            runtime.control(
+                |reply| SessionCommand::GuideTask {
+                    task_id: LIVE_TASK.into(),
+                    message: queued_message(REMOTE_PROMPT),
+                    interrupt,
+                    reply,
+                },
+                &ctx
+            ),
+            Err(ControlError::Failed(_))
+        ));
+        assert!(runtime.handles.queue.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test_case(TaskOperation::Kill; "kill")]
+    #[test_case(TaskOperation::Promote; "promote")]
+    fn task_operation_reports_an_unavailable_runtime_without_blocking_native_control(
+        operation: TaskOperation,
+    ) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let (reply, response) = ControlReply::channel();
+        runtime
+            .handles
+            .request(SessionRequest::Task {
+                target: TaskTarget {
+                    task_id: LIVE_TASK.into(),
+                    invocation_id: LIVE_TASK.into(),
+                    generation: 1,
+                },
+                operation,
+                reply,
+            })
+            .unwrap();
+        runtime
+            .control(
+                |reply| SessionCommand::SetTitle {
+                    title: LOCAL_TITLE.into(),
+                    reply,
+                },
+                &ctx,
+            )
+            .unwrap();
+
+        let result = smol::block_on(future::race(
+            async { response.recv_async().await.unwrap() },
+            async {
+                Timer::after(REPLY_DEADLINE).await;
+                panic!("{NO_TASK_REPLY}");
+            },
+        ));
+        assert!(matches!(result, Err(ControlError::Failed(_))));
+        assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn task_operation_does_not_start_after_its_session_epoch_changes() {
+        let (mut runtime, _ctx) = idle_runtime_with_context();
+        let tasks = smol::block_on(BackgroundTasks::spawn(
+            runtime.app.storage.clone(),
+            runtime.app.state.session.id,
+        ))
+        .unwrap();
+        runtime.app.background = Some(tasks.clone());
+        let future = runtime.app.task_operation(
+            TaskTarget {
+                task_id: LIVE_TASK.into(),
+                invocation_id: LIVE_TASK.into(),
+                generation: tasks.generation(),
+            },
+            TaskOperation::Kill,
+        );
+        runtime.app.background_delivery.invalidate();
+
+        assert_eq!(smol::block_on(future), Err(ControlError::StaleTask));
+        smol::block_on(tasks.shutdown()).unwrap();
+        runtime.handles.cancel();
+    }
 
     fn queued_message(text: &str) -> QueuedMessage {
         QueuedMessage {

@@ -117,8 +117,8 @@ use crate::restart::{
 };
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, ControlError, LiveCommand, RunControl,
-    SessionCommand, SessionControl, SessionRequest, UnsupportedControl, WorkflowControl,
-    WorkflowFuture,
+    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskOperation,
+    TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -3498,6 +3498,15 @@ impl RunControl for InteractiveHandle {
     }
 }
 
+impl TaskControl for InteractiveHandle {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        let Some(tasks) = &self.background else {
+            return Box::pin(async { Err(ControlError::Unsupported(UnsupportedControl::Tasks)) });
+        };
+        tasks.task_control(target, operation)
+    }
+}
+
 impl WorkflowControl for InteractiveHandle {
     fn workflow_control(&self, request: WorkflowRequest) -> WorkflowFuture {
         let route = Arc::clone(&self.mode_route);
@@ -3549,6 +3558,17 @@ impl SessionControl for InteractiveHandle {
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
         match request {
             SessionRequest::Command(command) => self.apply_session_command(command),
+            SessionRequest::Task {
+                target,
+                operation,
+                reply,
+            } => {
+                let future = self.task_control(target, operation);
+                smol::spawn(async move {
+                    reply.send(future.await);
+                })
+                .detach();
+            }
             SessionRequest::Workflow { request, reply } => {
                 let future = self.workflow_control(request);
                 smol::spawn(async move {
@@ -3571,6 +3591,32 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            SessionCommand::GuideTask {
+                task_id,
+                message,
+                interrupt,
+                reply,
+            } => {
+                if !message.images.is_empty()
+                    || !message.mentions.is_empty()
+                    || !message.commits.is_empty()
+                {
+                    reply.send(Err(ControlError::Unsupported(
+                        UnsupportedControl::TaskAttachments,
+                    )));
+                    return;
+                }
+                let future = self.guide_task(task_id, message.text, interrupt);
+                smol::spawn(async move {
+                    reply.send(
+                        future
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| ControlError::Failed(error.to_string())),
+                    );
+                })
+                .detach();
+            }
             SessionCommand::Queue(request) => {
                 request.reject(ControlError::Unsupported(UnsupportedControl::Queue));
             }
@@ -6335,7 +6381,7 @@ mod tests {
         PermissionAnswer, PermissionError, PermissionLifetime, PermissionRequest, RevokedRuleScope,
     };
     use crate::remote_project_context::tests::AssetService;
-    use crate::session::control::{ControlReply, QueueRequest, SessionSettings};
+    use crate::session::control::{ControlReply, QueueRequest, QueuedMessage, SessionSettings};
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
     use crate::tools::test_support::stub_ctx_with;
@@ -6348,6 +6394,7 @@ mod tests {
     use crate::workflow::store::WorkflowStore;
     use crate::worktree::git::fixture::{Repository, git};
     use crate::{GoalResult, GoalVerdict, McpCommand, SettingsChange, TurnCompleteEvent};
+    use caudra_providers::ImageMediaType;
 
     const SESSION_ID: &str = "CNK1hV6GWoysH3KQMm5wu";
     const CWD: &str = "/project";
@@ -6385,6 +6432,67 @@ mod tests {
         let (sender, receiver) = flume::unbounded();
         handle.cancel_tx = sender;
         (temp, handle, receiver)
+    }
+
+    #[test_case(TaskOperation::Kill; "kill")]
+    #[test_case(TaskOperation::Promote; "promote")]
+    fn task_control_without_background_runtime_is_typed_unsupported(operation: TaskOperation) {
+        let (_temp, handle, cancel) = control_handle();
+        let target = TaskTarget {
+            task_id: CONTROL_TASK_ID.into(),
+            invocation_id: CONTROL_TASK_ID.into(),
+            generation: CONTROL_RUN_ID,
+        };
+        assert_eq!(
+            smol::block_on(handle.task_control(target, operation)),
+            Err(ControlError::Unsupported(UnsupportedControl::Tasks))
+        );
+        assert!(cancel.is_empty());
+    }
+
+    #[test_case(false; "empty_guidance_delegates_validation")]
+    #[test_case(true; "attachments_are_typed_unsupported")]
+    fn task_guidance_control_reports_the_headless_capability(attachments: bool) {
+        let (_temp, handle, cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::GuideTask {
+                    task_id: CONTROL_TASK_ID.into(),
+                    message: QueuedMessage {
+                        text: String::new(),
+                        images: if attachments {
+                            vec![ImageSource::new(
+                                ImageMediaType::Png,
+                                Arc::from(CONTROL_LABEL),
+                            )]
+                        } else {
+                            Vec::new()
+                        },
+                        mentions: Vec::new(),
+                        commits: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    },
+                    interrupt: false,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let result = smol::block_on(future::race(
+            async { response.recv_async().await.unwrap() },
+            async {
+                Timer::after(CONTROL_DEADLINE).await;
+                panic!("{NO_CONTROL_REPLY}");
+            },
+        ));
+        let expected = if attachments {
+            ControlError::Unsupported(UnsupportedControl::TaskAttachments)
+        } else {
+            ControlError::Failed(GuideError::Empty.to_string())
+        };
+        assert_eq!(result, Err(expected));
+        assert!(cancel.is_empty());
     }
 
     #[test_case(AgentCommand::Cancel { run_id: CONTROL_RUN_ID }, UnsupportedControl::CancelRun; "cancel_specific_run")]

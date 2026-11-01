@@ -27,7 +27,8 @@ use caudra_agent::restart::{self, DanglingCall, RestoredWork};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
     AutomationControl, AutomationFuture, ControlError, QueueControl, RunControl, RunController,
-    SessionControl, SessionController, SessionRequest, WorkflowControl, WorkflowFuture,
+    SessionControl, SessionController, SessionRequest, TaskControl, TaskFuture, TaskOperation,
+    TaskTarget, WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::tools::{PathLocks, ToolContext};
 use caudra_agent::types::TodoItem;
@@ -327,6 +328,12 @@ impl RunControl for AgentHandles {
 impl SessionControl for AgentHandles {
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
         self.session_control.request(request)
+    }
+}
+
+impl TaskControl for AgentHandles {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        self.session_control.task_control(target, operation)
     }
 }
 

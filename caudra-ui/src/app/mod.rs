@@ -4451,6 +4451,16 @@ impl App {
         sub: Submission,
         admission: PromptAdmission,
     ) -> Vec<Action> {
+        let _ = self.admit_task_prompt(task_id, sub, admission);
+        Vec::new()
+    }
+
+    fn admit_task_prompt(
+        &mut self,
+        task_id: &str,
+        sub: Submission,
+        admission: PromptAdmission,
+    ) -> Result<(), String> {
         let continuing = self
             .task_continuation
             .as_ref()
@@ -4461,11 +4471,12 @@ impl App {
                 self.subagent_input_box
                     .set_state(InputState::new(sub.draft, sub.images));
                 self.flash(TASK_NOT_RUNNING.into());
-                return vec![];
+                return Err(TASK_NOT_RUNNING.into());
             }
             _ => {
-                self.start_task_continuation(task_id, sub);
-                return vec![];
+                return self
+                    .start_task_continuation(task_id, sub)
+                    .map_err(str::to_owned);
             }
         };
         let Submission {
@@ -4502,7 +4513,7 @@ impl App {
                 draft,
                 from_agent: false,
             });
-            return vec![];
+            return Ok(());
         }
         let replacement = tx.replace(input);
         pending.push_back(PendingSteer {
@@ -4512,7 +4523,7 @@ impl App {
             from_agent: false,
         });
         self.adopt_task_replacement(task_id, replacement.id, replacement.superseded);
-        vec![]
+        Ok(())
     }
 
     /// Lists guidance the agent queued on a running task beside the user's

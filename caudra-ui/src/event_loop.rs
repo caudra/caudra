@@ -4901,17 +4901,7 @@ impl<'t> EventLoop<'t> {
                 self.sessions[idx].cancel_run(run_id);
             }
             Action::CancelSubagent { tool_use_id } => {
-                if let Some(background) = &self.sessions[idx].handles.background
-                    && background.resident_status(&tool_use_id).is_some()
-                {
-                    if let Err(error) = smol::block_on(background.cancel(&tool_use_id)) {
-                        self.sessions[idx].app.flash(error);
-                    }
-                    return;
-                }
-                let _ = self.sessions[idx]
-                    .handles
-                    .run_command(AgentCommand::CancelSubagent { tool_use_id });
+                self.sessions[idx].cancel_task(tool_use_id);
             }
             Action::RequestNewSession | Action::ClearAndImplement(_) => {
                 unreachable!("handled by dispatch")

@@ -7,8 +7,13 @@
 //! types below, so the two can never spell a status differently.
 
 use caudra_agent::background::{BackgroundTasks, SessionWork, ShellSnapshot, TaskSnapshot};
+use caudra_agent::session::control::{
+    ControlError, QueuedMessage, TaskControl, TaskFuture, TaskOperation, TaskTarget,
+};
 use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
-use caudra_agent::{AgentEvent, CancelToken, Envelope, SubagentInfo, TaskCard, TaskProvenance};
+use caudra_agent::{
+    AgentEvent, CancelToken, Envelope, PromptAdmission, SubagentInfo, TaskCard, TaskProvenance,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -267,6 +272,55 @@ fn roster_state(run: &RunSnapshot, agent: &AgentRosterEntry) -> &'static str {
 }
 
 impl App {
+    pub(crate) fn task_operation(
+        &self,
+        target: TaskTarget,
+        operation: TaskOperation,
+    ) -> TaskFuture {
+        let Some(tasks) = &self.background else {
+            return Box::pin(async { Err(ControlError::Failed(TASK_UNAVAILABLE.into())) });
+        };
+        let future = tasks.task_control(target, operation);
+        let fence = Arc::clone(&self.background_delivery.fence);
+        let epoch = fence.epoch();
+        Box::pin(async move {
+            if fence.epoch() != epoch {
+                return Err(ControlError::StaleTask);
+            }
+            future.await
+        })
+    }
+
+    pub(crate) fn guide_task_prompt(
+        &mut self,
+        task_id: &str,
+        message: QueuedMessage,
+        interrupt: bool,
+    ) -> Result<(), String> {
+        if message.text.trim().is_empty() && message.images.is_empty() {
+            return Err(super::queue::EMPTY_PROMPT_ERR.into());
+        }
+        let submission = Submission {
+            draft: InputDraft {
+                text: message.text.clone(),
+                paste_ranges: message.paste_ranges,
+            },
+            text: message.text,
+            images: message.images,
+            mentions: message.mentions,
+            commits: message.commits,
+        };
+        self.admit_task_prompt(
+            task_id,
+            submission,
+            if interrupt {
+                PromptAdmission::Interrupt
+            } else {
+                PromptAdmission::Steer
+            },
+        )
+    }
+
     pub(super) fn task_continuation_target(&self, task_id: &str) -> Option<TaskCard> {
         let runtime = self.background.as_ref()?;
         if runtime.session_id() != self.state.session.id {
@@ -281,24 +335,28 @@ impl App {
         })
     }
 
-    pub(super) fn start_task_continuation(&mut self, task_id: &str, sub: Submission) {
+    pub(super) fn start_task_continuation(
+        &mut self,
+        task_id: &str,
+        sub: Submission,
+    ) -> Result<(), &'static str> {
         self.subagent_input_box
             .set_state(InputState::new(sub.draft.clone(), sub.images.clone()));
         if self.task_continuation.is_some() {
             self.flash(CONTINUATION_PENDING.into());
-            return;
+            return Err(CONTINUATION_PENDING);
         }
         if !sub.images.is_empty() || !sub.mentions.is_empty() || !sub.commits.is_empty() {
             self.flash(CONTINUATION_TEXT_ONLY.into());
-            return;
+            return Err(CONTINUATION_TEXT_ONLY);
         }
         let Some(task) = self.task_continuation_target(task_id) else {
             self.flash(CONTINUATION_UNAVAILABLE.into());
-            return;
+            return Err(CONTINUATION_UNAVAILABLE);
         };
         if task.active() {
             self.flash(CONTINUATION_SETTLING.into());
-            return;
+            return Err(CONTINUATION_SETTLING);
         }
         let (Some(runtime), Some(host), Some(events)) = (
             self.background.clone(),
@@ -306,7 +364,7 @@ impl App {
             self.restore_event_tx.clone(),
         ) else {
             self.flash(TASK_UNAVAILABLE.into());
-            return;
+            return Err(TASK_UNAVAILABLE);
         };
         let session = self.state.session.id;
         let epoch = self.background_delivery.fence.epoch();
@@ -354,6 +412,7 @@ impl App {
             _job: job,
             reply,
         });
+        Ok(())
     }
 
     pub(super) fn task_continuation_prompt(&self, task: &TaskCard) -> Option<String> {
@@ -490,26 +549,20 @@ impl App {
         let session = runtime.session_id();
         let generation = task.generation;
         let epoch = self.background_delivery.fence.epoch();
-        let fence = Arc::clone(&self.background_delivery.fence);
         let focus = self.chats[self.active_chat]
             .task_id()
             .map_or(MAIN_TASK_ID, |id| id.as_ref())
             .to_owned();
         let selection = self.control_selection(modal);
         let sender = self.task_controls.sender.clone();
+        let operation = if promote {
+            TaskOperation::Promote
+        } else {
+            TaskOperation::Kill
+        };
+        let future = self.task_operation(TaskTarget::from(&task), operation);
         self.task_controls.jobs.push(smol::spawn(async move {
-            if fence.epoch() != epoch {
-                return;
-            }
-            let result = if promote {
-                runtime
-                    .promote_invocation(&task.task_id, &task.invocation_id, generation)
-                    .await
-            } else {
-                runtime
-                    .cancel_invocation(&task.task_id, &task.invocation_id, generation)
-                    .await
-            };
+            let result = future.await.map_err(|error| error.to_string());
             let _ = sender.send(TaskControlReply {
                 session,
                 generation,

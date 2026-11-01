@@ -12,12 +12,13 @@ use caudra_storage::sessions::StoredMode;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 
 use crate::automation::handle::AutomationHandle;
+use crate::background::BackgroundTasks;
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource, McpCommand,
-    McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange,
+    McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, TaskCard,
 };
 
 pub enum AgentCommand {
@@ -41,6 +42,10 @@ pub enum UnsupportedControl {
     Learner,
     #[error("control the prompt queue")]
     Queue,
+    #[error("control background tasks")]
+    Tasks,
+    #[error("attach images or references to task guidance")]
+    TaskAttachments,
     #[error("replace the session history")]
     ResetHistory,
     #[error("switch the system prompt profile")]
@@ -59,6 +64,8 @@ pub enum ControlError {
     Unsupported(UnsupportedControl),
     #[error("A session request is already being handled")]
     Reentrant,
+    #[error("The session changed before task control began")]
+    StaleTask,
     #[error("{0}")]
     Failed(String),
     #[error(transparent)]
@@ -111,6 +118,63 @@ impl LiveControl for ConversationControl {
             LiveCommand::Switch(change) => self.live.request(*change),
             LiveCommand::RetryNow => self.retry_now.notify(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskTarget {
+    pub task_id: String,
+    pub invocation_id: String,
+    pub generation: u64,
+}
+
+impl From<&TaskCard> for TaskTarget {
+    fn from(task: &TaskCard) -> Self {
+        Self {
+            task_id: task.task_id.clone(),
+            invocation_id: task.invocation_id.clone(),
+            generation: task.generation,
+        }
+    }
+}
+
+pub enum TaskOperation {
+    Kill,
+    Promote,
+}
+
+pub type TaskFuture = Pin<Box<dyn Future<Output = Result<TaskCard, ControlError>> + Send>>;
+
+pub trait TaskControl: Send + Sync {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture;
+}
+
+impl TaskControl for BackgroundTasks {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        let tasks = self.clone();
+        Box::pin(async move {
+            match operation {
+                TaskOperation::Kill => {
+                    tasks
+                        .cancel_invocation(
+                            &target.task_id,
+                            &target.invocation_id,
+                            target.generation,
+                        )
+                        .await
+                }
+                TaskOperation::Promote => {
+                    tasks
+                        .promote_invocation(
+                            &target.task_id,
+                            &target.invocation_id,
+                            target.generation,
+                        )
+                        .await
+                }
+            }
+            .map_err(ControlError::Failed)
+        })
     }
 }
 
@@ -184,6 +248,12 @@ impl<T> ControlReply<T> {
 
 pub enum SessionCommand {
     Queue(QueueRequest),
+    GuideTask {
+        task_id: String,
+        message: QueuedMessage,
+        interrupt: bool,
+        reply: ControlReply<()>,
+    },
     RunLearner {
         reply: ControlReply<bool>,
     },
@@ -237,6 +307,11 @@ pub enum SessionCommand {
 
 pub enum SessionRequest {
     Command(SessionCommand),
+    Task {
+        target: TaskTarget,
+        operation: TaskOperation,
+        reply: ControlReply<TaskCard>,
+    },
     Workflow {
         request: WorkflowRequest,
         reply: ControlReply<WorkflowResponse>,
@@ -264,7 +339,8 @@ impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
             Self::Queue(request) => request.reject(error),
-            Self::Conversation { reply, .. }
+            Self::GuideTask { reply, .. }
+            | Self::Conversation { reply, .. }
             | Self::SendInput { reply, .. }
             | Self::Compact { reply }
             | Self::Run { reply, .. }
@@ -283,13 +359,14 @@ impl SessionRequest {
     pub fn reject(self, error: ControlError) {
         match self {
             Self::Command(command) => command.reject(error),
+            Self::Task { reply, .. } => reply.send(Err(error)),
             Self::Workflow { reply, .. } => reply.send(Err(error)),
             Self::Automation { reply, .. } => reply.send(Err(error)),
         }
     }
 }
 
-pub trait SessionControl: RunControl + WorkflowControl + AutomationControl {
+pub trait SessionControl: RunControl + TaskControl + WorkflowControl + AutomationControl {
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
 }
 
@@ -312,6 +389,24 @@ impl RunControl for SessionController {
             }
             .into(),
         )
+    }
+}
+
+impl TaskControl for SessionController {
+    fn task_control(&self, target: TaskTarget, operation: TaskOperation) -> TaskFuture {
+        let controller = self.clone();
+        Box::pin(async move {
+            let (reply, response) = ControlReply::channel();
+            controller.request(SessionRequest::Task {
+                target,
+                operation,
+                reply,
+            })?;
+            response
+                .recv_async()
+                .await
+                .map_err(|_| ControlError::Closed)?
+        })
     }
 }
 

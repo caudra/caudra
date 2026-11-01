@@ -3806,6 +3806,9 @@ mod tests {
     };
     use std::time::Duration;
 
+    use crate::session::control::{
+        ControlError, TaskControl as SessionTaskControl, TaskOperation, TaskTarget,
+    };
     use async_lock::Semaphore;
     use caudra_config::FeatureFlags;
     use caudra_providers::{
@@ -5798,6 +5801,95 @@ mod tests {
             fixture.open_receipt().await;
             assert!(fixture.tasks.has_pending());
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(false; "kill")]
+    #[test_case(true; "promote")]
+    fn typed_task_controls_target_the_existing_execution(promote: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let tasks = fixture.tasks.clone();
+            let ctx = fixture.ctx.clone();
+            let waiter =
+                smol::spawn(async move { tasks.execute(&ctx, request(TASK), false).await });
+            fixture.started.recv_async().await.unwrap();
+            let target = TaskTarget::from(&fixture.tasks.status(&fixture.task_id()).unwrap());
+            let operation = if promote {
+                TaskOperation::Promote
+            } else {
+                TaskOperation::Kill
+            };
+
+            let status = fixture
+                .tasks
+                .task_control(target.clone(), operation)
+                .await
+                .unwrap();
+
+            assert_eq!(status.invocation_id, target.invocation_id);
+            if promote {
+                assert!(status.background);
+                assert!(matches!(waiter.await.unwrap(), TaskDelivery::Background(_)));
+                fixture.responses.send(final_response()).unwrap();
+            } else {
+                let _ = waiter.await;
+            }
+            fixture.settled().await;
+            assert_eq!(
+                fixture.tasks.status(&target.task_id).unwrap().state,
+                if promote { SUCCEEDED } else { CANCELLED }
+            );
+            assert!(fixture.started.is_empty());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    #[test_case(false, false; "kill_old_invocation")]
+    #[test_case(true, false; "promote_old_invocation")]
+    #[test_case(false, true; "kill_old_generation")]
+    #[test_case(true, true; "promote_old_generation")]
+    fn typed_task_controls_keep_the_invocation_fence(promote: bool, generation_changed: bool) {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let tasks = &fixture.tasks;
+            let generation = tasks.generation();
+            let mut record = projection_record();
+            record.generation = generation;
+            tasks
+                .lock()
+                .records
+                .insert(INVOCATION.into(), record.clone());
+            let gate = tasks.0.gate.lock().await;
+            let mut control = tasks.task_control(
+                TaskTarget {
+                    task_id: TASK.into(),
+                    invocation_id: INVOCATION.into(),
+                    generation,
+                },
+                if promote {
+                    TaskOperation::Promote
+                } else {
+                    TaskOperation::Kill
+                },
+            );
+            assert!(poll_once(&mut control).await.is_none());
+            if generation_changed {
+                tasks.lock().generation += 1;
+            } else {
+                record.invocation_id = NEXT_INVOCATION.into();
+                record.sequence += 1;
+                tasks.lock().records.insert(NEXT_INVOCATION.into(), record);
+            }
+            drop(gate);
+
+            assert_eq!(
+                control.await,
+                Err(ControlError::Failed(STALE_INVOCATION.into()))
+            );
+            let latest = tasks.status(TASK).unwrap();
+            assert_eq!(latest.state, QUEUED);
+            assert!(!latest.background);
         });
     }
 
