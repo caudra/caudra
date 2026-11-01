@@ -53,7 +53,6 @@ use std::time::{Duration, Instant};
 
 use axum::serve::Listener;
 use axum::{Extension, Router};
-use caudra_link::LinkError;
 use caudra_storage::{StateDir, StorageError};
 use http::StatusCode;
 use hyper::server::conn::http1;
@@ -132,6 +131,7 @@ pub const LOOPBACK_ONLY: &str =
 pub const NO_REACHABLE_ADDRESS: &str = "The Caudra server has no address another device can reach.";
 pub const REBIND_ADVICE: &str = "Restart it on an address other devices reach: caudra serve --replace --bind 0.0.0.0 for every address, or --bind with one address, such as a Tailscale one.";
 const PID_LINE_PREFIX: &str = "PID ";
+const WARNING: &str = "Warning: ";
 const THREAD_NAME: &str = "caudra-serve";
 const STOP_THREAD_NAME: &str = "caudra-serve-stop";
 const STOP_PANICKED: &str = "the sessions' stop panicked";
@@ -225,8 +225,13 @@ pub enum ServeError {
     StillServing { pid: u32, budget: Duration },
     #[error("the Caudra server (PID {pid}) did not answer: {source}")]
     Unreachable { pid: u32, source: io::Error },
+    /// `said` is the body of the answer, empty when it had none.
     #[error("the Caudra server (PID {pid}) answered {status}")]
-    Refused { pid: u32, status: StatusCode },
+    Refused {
+        pid: u32,
+        status: StatusCode,
+        said: String,
+    },
     #[error(
         "serve.json names {addr} for the Caudra server (PID {pid}), which is no longer an address of this machine, so the server secret is not sent there; end that process and start the server again"
     )]
@@ -303,8 +308,9 @@ pub enum ServeError {
         "no node with id {id} is paired with this server; list them with: caudra serve nodes list"
     )]
     NoSuchNode { id: String },
-    #[error("could not open the server's link key or its list of paired nodes: {0}")]
-    Links(#[from] LinkError),
+    /// The running server links no process, for the reason it answered.
+    #[error("{reason}")]
+    LinkingUnavailable { reason: String },
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -434,11 +440,12 @@ impl Server {
             Timestamp::now(),
         )?;
         let auth = Arc::new(Auth::new(Secret::generate()?, devices));
-        let links = Arc::new(LinkHub::open(
-            state_dir.persistent_path(),
-            Arc::clone(&auth),
-            stop.clone(),
-        )?);
+        let links = LinkHub::open(state_dir.persistent_path(), Arc::clone(&auth), stop.clone())
+            .map(Arc::new)
+            .inspect_err(|unavailable| {
+                tracing::warn!(reason = %unavailable, "the server starts without linking");
+                print_warning(format_args!("{WARNING}{unavailable}"));
+            });
         let listens_beyond_loopback = !bound.ip().is_loopback();
         let reachable = reachable_addresses(bound.ip(), dual_stack);
         let pair_addresses: Vec<SocketAddr> = reachable
@@ -460,7 +467,7 @@ impl Server {
                 status,
                 Arc::clone(&acp),
                 state_dir.clone(),
-                Some(Arc::clone(&links)),
+                links.as_ref().ok().cloned(),
                 stop.clone(),
             );
             let expiring = Arc::clone(&auth);
@@ -517,7 +524,7 @@ impl Server {
             },
             stop: stop.clone(),
             sockets,
-            nodes: Nodes::linked(Arc::new(own_node), links),
+            nodes: Nodes::new(Arc::new(own_node), links),
             follow: acp.follow_hub(),
             state_dir,
             status,

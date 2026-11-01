@@ -36,7 +36,6 @@ pub(crate) const NODE_PATH: &str = "/api/nodes/{id}";
 /// What a process on this machine asks the server's socket to switch to
 /// before it sends link records.
 pub(crate) const LINK_PROTOCOL: &str = "caudra-link/1";
-const NO_LINKS: &str = "This server does not accept links\n";
 const NO_NODE: &str = "No node with this id is paired with this server\n";
 const NO_LINK_UPGRADE: &str =
     "Open this route as a WebSocket, or upgrade it to caudra-link/1 on the server's socket\n";
@@ -111,10 +110,9 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 }
 
 fn links(state: &AppState) -> Result<&Arc<LinkHub>, Box<Response>> {
-    state
-        .nodes
-        .links()
-        .ok_or_else(|| Box::new((StatusCode::NOT_FOUND, NO_LINKS).into_response()))
+    state.nodes.links().map_err(|unavailable| {
+        Box::new((StatusCode::SERVICE_UNAVAILABLE, format!("{unavailable}\n")).into_response())
+    })
 }
 
 /// `GET /api/nodes`: every node paired, and each process of this machine

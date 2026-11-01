@@ -30,7 +30,9 @@ const MILLISECONDS_PER_SECOND: u64 = 1000;
 /// pair --node` prints: a `caudra link` command for each address the
 /// server is reachable at, and a warning that the shell may keep it.
 pub fn invite_node(running: &Running) -> Result<String, ServeError> {
-    let invitation = Client::new()?.invite_node(&running.record, REQUEST_TIMEOUT)?;
+    let invitation = Client::new()?
+        .invite_node(&running.record, REQUEST_TIMEOUT)
+        .map_err(unavailable)?;
     let mut lines = NODE_PAIR_LINE.to_owned();
     for url in &invitation.urls {
         lines.push_str(&format!("\n{LINK_COMMAND} '{url}'"));
@@ -43,7 +45,9 @@ pub fn invite_node(running: &Running) -> Result<String, ServeError> {
 /// What `caudra serve nodes list` prints: a line for each node the running
 /// server paired or has linked now.
 pub fn node_lines(running: &Running) -> Result<String, ServeError> {
-    let nodes = Client::new()?.nodes(&running.record, REQUEST_TIMEOUT)?;
+    let nodes = Client::new()?
+        .nodes(&running.record, REQUEST_TIMEOUT)
+        .map_err(unavailable)?;
     if nodes.is_empty() {
         return Ok(NO_NODES_LINE.to_owned());
     }
@@ -60,7 +64,18 @@ pub fn revoke_node(running: &Running, id: &str) -> Result<String, ServeError> {
         Err(ServeError::Refused { status, .. }) if status == StatusCode::NOT_FOUND => {
             Err(ServeError::NoSuchNode { id: id.to_owned() })
         }
-        Err(error) => Err(error),
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
+/// The error that names why, when the server answered that it links no
+/// process.
+fn unavailable(error: ServeError) -> ServeError {
+    match error {
+        ServeError::Refused { status, said, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
+            ServeError::LinkingUnavailable { reason: said }
+        }
+        error => error,
     }
 }
 

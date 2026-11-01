@@ -57,6 +57,10 @@ const FAKE_SOCKET: &str = "fake.sock";
 #[cfg(unix)]
 const PRIVATE_MODE: u32 = 0o700;
 #[cfg(unix)]
+const GROUP_WRITABLE_MODE: u32 = 0o775;
+#[cfg(unix)]
+const STATE_NAMESPACE: &str = "caudra";
+#[cfg(unix)]
 const CLAIM_BUDGET: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const CLAIMED_ALREADY: &str = "another server holds a fresh state directory";
@@ -284,6 +288,24 @@ impl TestServer {
     #[cfg(unix)]
     pub(crate) fn start_claimed() -> Self {
         let (state, state_dir) = fresh_state();
+        Self::claimed(state, state_dir)
+    }
+
+    /// [`Self::start_claimed`] in a private state directory whose parent
+    /// the user's group may write, as a umask of 002 leaves the platform's
+    /// own state directory.
+    #[cfg(unix)]
+    pub(crate) fn start_claimed_in_group_writable() -> Self {
+        let parent = TempDir::new().unwrap();
+        fs::set_permissions(parent.path(), Permissions::from_mode(GROUP_WRITABLE_MODE)).unwrap();
+        let root = parent.path().canonicalize().unwrap().join(STATE_NAMESPACE);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(PRIVATE_MODE)).unwrap();
+        Self::claimed(parent, StateDir::from_path(root))
+    }
+
+    #[cfg(unix)]
+    fn claimed(state: TempDir, state_dir: StateDir) -> Self {
         let Claim::Won(instance) = Instance::claim(&state_dir, CLAIM_BUDGET).unwrap() else {
             panic!("{CLAIMED_ALREADY}");
         };

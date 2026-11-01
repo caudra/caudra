@@ -204,15 +204,17 @@ async fn exchange(
     tokio::spawn(connection);
     let response = sender.send_request(request).await.map_err(failed(record))?;
     let status = response.status();
+    let reply = body::to_bytes(Body::new(response.into_body()), max_reply).await;
     if !status.is_success() {
         return Err(ServeError::Refused {
             pid: record.pid,
             status,
+            said: reply
+                .map(|said| String::from_utf8_lossy(&said).trim_end().to_owned())
+                .unwrap_or_default(),
         });
     }
-    body::to_bytes(Body::new(response.into_body()), max_reply)
-        .await
-        .map_err(failed(record))
+    reply.map_err(failed(record))
 }
 
 /// Sends nothing to a socket another user serves, whatever its path's owner.

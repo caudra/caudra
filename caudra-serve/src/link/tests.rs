@@ -989,23 +989,28 @@ mod over_the_socket {
     use caudra_link::transport::{Transport, UnixTransport};
     use caudra_link::{Invitation, LinkError, Session};
     use caudra_storage::serve_record::{read_serve_record, serve_record_path};
+    use http::{Method, StatusCode};
     use rustix::process::getuid;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
 
     use super::{
-        HEAD_END, KIND_FIELD, LINK_PATH, LOCAL_KIND, Rig, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
+        HEAD_END, INVITATIONS_PATH, KIND_FIELD, LABEL_FIELD, LINK_PATH, LOCAL_KIND, NODES_PATH,
+        NODES_PREFIX, PROJECTS_PATH, Rig, SELF_NODE, SWITCHED, TestNode, UNPAIRED_NODE, WAIT,
         now_ms,
     };
     use crate::link::api::LINK_PROTOCOL;
-    use crate::link::{NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE};
+    use crate::link::{
+        LINKING_OFF, NO_NODES_LINE, NODE_PAIR_LINE, RESTART_TO_LINK, SHELL_HISTORY_LINE, node_path,
+    };
     use crate::test_server::TestServer;
     use crate::{
         Claim, Instance, Running, ServeError, ServeRecord, invite_node, node_lines, revoke_node,
     };
 
     const LINK_COMMAND_PREFIX: &str = "caudra link '";
+    const NEW_LABEL: &str = "laptop";
     const QUOTE: char = '\'';
     const LISTED_LINKED: &str = "linked, 0 sessions";
     const LISTED_REVOKED: &str = "  revoked ";
@@ -1144,5 +1149,56 @@ mod over_the_socket {
             matches!(unknown, Err(ServeError::NoSuchNode { ref id }) if id == UNPAIRED_NODE),
             "{unknown:?}"
         );
+    }
+
+    #[test]
+    fn server_whose_state_its_group_may_write_starts_and_says_why_it_cannot_link() {
+        let rig = Rig::around(TestServer::start_claimed_in_group_writable());
+        let running = running(&rig.hub);
+        let shared = rig.hub.state_dir.persistent_path().parent().unwrap();
+        let unpaired = node_path(UNPAIRED_NODE);
+
+        let projects = rig.send(
+            Method::GET,
+            &format!("{NODES_PREFIX}{SELF_NODE}{PROJECTS_PATH}"),
+            None,
+        );
+        let dialed = rig
+            .hub
+            .send_without_origin(Method::GET, LINK_PATH, |request| request);
+        let answered = [
+            dialed,
+            rig.send(Method::GET, NODES_PATH, None),
+            rig.send(Method::POST, INVITATIONS_PATH, None),
+            rig.send(
+                Method::PATCH,
+                &unpaired,
+                Some(json!({ LABEL_FIELD: NEW_LABEL })),
+            ),
+            rig.send(Method::DELETE, &unpaired, None),
+        ];
+        let told = [
+            invite_node(&running),
+            node_lines(&running),
+            revoke_node(&running, UNPAIRED_NODE),
+        ];
+
+        assert_eq!(projects.status, StatusCode::OK, "{}", projects.body);
+        let reason = answered[0].body.trim_end();
+        assert!(reason.starts_with(LINKING_OFF), "{reason}");
+        assert!(reason.ends_with(RESTART_TO_LINK), "{reason}");
+        assert!(reason.contains(&shared.display().to_string()), "{reason}");
+        for reply in &answered {
+            assert_eq!(
+                (reply.status, reply.body.trim_end()),
+                (StatusCode::SERVICE_UNAVAILABLE, reason)
+            );
+        }
+        for result in told {
+            assert!(
+                matches!(&result, Err(ServeError::LinkingUnavailable { reason: said }) if said == reason),
+                "{result:?}"
+            );
+        }
     }
 }

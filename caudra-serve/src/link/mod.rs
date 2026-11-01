@@ -73,6 +73,9 @@ const ERROR: &str = "error";
 const FRAGMENT: char = '#';
 /// How the nodes list names a process of this machine.
 const LOCAL_LABEL: &str = "This machine";
+/// What a server that cannot link says, before the error and the remedy.
+const LINKING_OFF: &str = "Caudra processes cannot link to this server. It could not open its link key or its list of paired nodes:";
+const RESTART_TO_LINK: &str = "Fix that, then restart the server with caudra serve --replace.";
 
 /// How the hub reaches a node: one that paired from another machine, or a
 /// process of this machine that shares the server's state, and so its key.
@@ -160,6 +163,12 @@ struct Linked {
     policy: Option<PolicyView>,
 }
 
+/// Why a server links no process. It opens its key and its paired nodes
+/// once, as it starts, so this lasts until it restarts.
+#[derive(Debug, thiserror::Error)]
+#[error("{} {}. {}", LINKING_OFF, .0, RESTART_TO_LINK)]
+pub(crate) struct LinkingUnavailable(#[from] LinkError);
+
 /// The server's side of every link: the handshake with its key, the nodes
 /// it trusts, and the links open now.
 pub(crate) struct LinkHub {
@@ -182,8 +191,8 @@ impl LinkHub {
         persistent: &Path,
         auth: Arc<Auth>,
         stop: CancellationToken,
-    ) -> Result<Self, LinkError> {
-        let root = persistent.canonicalize()?;
+    ) -> Result<Self, LinkingUnavailable> {
+        let root = persistent.canonicalize().map_err(LinkError::Io)?;
         let identity = NodeIdentity::load_or_create(&root)?;
         let public = identity.public().clone();
         let pairing = Arc::new(Pairing {

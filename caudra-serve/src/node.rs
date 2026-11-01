@@ -12,6 +12,8 @@ use axum::middleware;
 use axum::response::Response;
 use axum::routing::{delete, get, post, put};
 use caudra_link::CloseCode;
+#[cfg(test)]
+use caudra_link::LinkError;
 use caudra_storage::StateDir;
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -23,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
-use crate::link::LinkHub;
+use crate::link::{LinkHub, LinkingUnavailable};
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
@@ -80,28 +82,24 @@ pub(crate) enum NodeLookup {
     Unknown,
 }
 
-/// The nodes the hub routes to: its own, and those linked to it.
+/// The nodes the hub routes to: its own, and those linked to it, or why
+/// none can link.
 pub(crate) struct Nodes {
     own: Arc<dyn Node>,
-    links: Option<Arc<LinkHub>>,
+    links: Result<Arc<LinkHub>, LinkingUnavailable>,
 }
 
 impl Nodes {
     /// The hub with only its own node.
     #[cfg(test)]
     pub(crate) fn of_self(node: Arc<dyn Node>) -> Self {
-        Self {
-            own: node,
-            links: None,
-        }
+        Self::new(node, Err(LinkError::Authentication.into()))
     }
 
-    /// The hub with its own node and those that link to `links`.
-    pub(crate) fn linked(own: Arc<dyn Node>, links: Arc<LinkHub>) -> Self {
-        Self {
-            own,
-            links: Some(links),
-        }
+    /// The hub with its own node and those that link to `links`, when its
+    /// link storage opened.
+    pub(crate) fn new(own: Arc<dyn Node>, links: Result<Arc<LinkHub>, LinkingUnavailable>) -> Self {
+        Self { own, links }
     }
 
     pub(crate) fn lookup(&self, id: &str) -> NodeLookup {
@@ -113,7 +111,7 @@ impl Nodes {
             .map_or(NodeLookup::Unknown, |links| links.lookup(id))
     }
 
-    pub(crate) fn links(&self) -> Option<&Arc<LinkHub>> {
+    pub(crate) fn links(&self) -> Result<&Arc<LinkHub>, &LinkingUnavailable> {
         self.links.as_ref()
     }
 }
