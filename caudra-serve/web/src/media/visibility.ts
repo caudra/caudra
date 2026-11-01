@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 
-export function useNearMedia() {
-  const ref = useRef<HTMLDivElement>(null)
+export function useNearMedia<T extends Element = HTMLDivElement>() {
+  const ref = useRef<T>(null)
   const [near, setNear] = useState(false)
   useEffect(() => {
     const element = ref.current

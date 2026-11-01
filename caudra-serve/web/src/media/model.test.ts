@@ -5,6 +5,7 @@ import { SignedOut } from "@/store/shell"
 import { frameTicket, mediaError, UNAVAILABLE } from "./client"
 import {
   documentMedia,
+  markdownImagePath,
   mediaKey,
   outputMedia,
   previewLink,
@@ -16,6 +17,7 @@ import { frameTicketUrl, mediaUrl } from "./schema"
 const HASH = "a".repeat(64)
 const MEDIA = { sha256: HASH, bytes: 42, width: 640, height: 480 }
 const TREE = { id: "tree 1", root: "/project" }
+const CWD = "/project/docs"
 
 test("stored image, saved image, and HTML select their content hashes", () => {
   const image = outputMedia({
@@ -80,6 +82,29 @@ test("legacy image paths use the scoped authenticated file endpoint", () => {
     "/api/worktrees/tree%201/read?path=images%2Fmy+image.png"
   )
   expect(worktreeImageUrl("image.png", null)).toBeNull()
+})
+
+test.each([
+  ["chart.png", "/project/docs/chart.png"],
+  ["./images/my%20chart.png", "/project/docs/images/my chart.png"],
+  ["../chart.png?raw=1#top", "/project/chart.png"],
+  ["/project/out/chart.png", "/project/out/chart.png"],
+  ["/elsewhere/../project/chart.png", "/project/chart.png"]
+])("Markdown image %s resolves against the session directory", (src, path) => {
+  expect(markdownImagePath(src, CWD)).toBe(path)
+})
+
+test.each([
+  ["", CWD],
+  ["https://example.com/chart.png", CWD],
+  ["//example.com/chart.png", CWD],
+  ["data:image/png;base64,AAAA", CWD],
+  ["file:///project/chart.png", CWD],
+  ["../../../chart.png", CWD],
+  ["%E0%A4%A.png", CWD],
+  ["chart.png", null]
+])("Markdown image %s names no local file", (src, cwd) => {
+  expect(markdownImagePath(src, cwd)).toBeNull()
 })
 
 test("every frame mount and reload obtains a new ticket", async () => {

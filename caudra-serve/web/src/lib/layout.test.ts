@@ -18,6 +18,16 @@ test("task selections are bounded and do not alter the selected session", () => 
   expect(panelSearch({ panel: "tasks", task: "x".repeat(4097) })).toEqual({ panel: "tasks" })
 })
 
+test("search links open Files with the query and only recognised options", () => {
+  expect(panelSearch({ search: "fn main", regex: true, case: 1, word: "yes", ignored: false, include: "**/*.rs", exclude: {} }))
+    .toEqual({ panel: "files", search: "fn main", regex: true, case: true, include: "**/*.rs" })
+  expect(panelSearch({ search: 42, panel: "changes" })).toEqual({ panel: "changes", search: "42" })
+})
+
+test.each([{ search: "" }, { search: "x".repeat(4097) }, { search: {} }, { regex: true, include: "*.rs" }])("an unusable search link is ignored: %p", (search) => {
+  expect(panelSearch(search)).toEqual({})
+})
+
 test("layout preferences are isolated by session and partial writes retain widths", () => {
   const entries = new Map<string, string>()
   const storage = { getItem: (key: string) => entries.get(key) ?? null, setItem: (key: string, value: string) => { entries.set(key, value) }, removeItem: (key: string) => { entries.delete(key) } }

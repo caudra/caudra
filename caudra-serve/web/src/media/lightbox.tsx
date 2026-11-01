@@ -23,9 +23,9 @@ export default function Lightbox({
   const { setPanel } = usePanel()
   const images = items.filter((entry) => entry.kind === "image")
   const position = images.findIndex((entry) => mediaKey(entry) === mediaKey(item))
+  const browsable = position >= 0 && images.length > 1
   const move = (direction: number) => {
-    if (images.length < 2) return
-    select(images[(Math.max(0, position) + direction + images.length) % images.length])
+    if (browsable) select(images[(position + direction + images.length) % images.length])
   }
   return (
     <Dialog
@@ -65,7 +65,7 @@ export default function Lightbox({
               <PanelRightIcon className="size-4" />
             </button>
           )}
-          {item.kind === "image" && images.length > 1 && (
+          {item.kind === "image" && browsable && (
             <>
               <button className="media-action" aria-label="Previous image" onClick={() => move(-1)}>
                 <ChevronLeftIcon className="size-4" />

@@ -7,6 +7,7 @@ import { MainPane } from "@/components/main-pane"
 import { Button } from "@/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable"
 import { useSidebar } from "@/components/ui/sidebar"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
 import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
@@ -40,14 +41,25 @@ function PanelNavigation({ phone = false }: { phone?: boolean }) {
   const { panel, setPanel } = usePanel()
   const ids = phone ? PHONE_PANELS : PANEL_IDS
   return <nav aria-label={phone ? "Workspace" : "Right panel"} className={phone ? "bottom-bar flex shrink-0 border-t bg-background" : "flex min-w-0 flex-1 overflow-x-auto"}>
-    {ids.map((id) => {
-      const { icon: Icon, label } = PANELS[id]
-      return <button key={id} aria-current={panel === id ? "page" : undefined} onClick={() => setPanel(id)}
-        className={`flex min-h-11 min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "flex-1 flex-col py-2" : "shrink-0 border-b-2"} ${panel === id ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
-        <Icon className="size-4" /><span>{label}</span>
-      </button>
-    })}
+    {ids.map((id) => <PanelTab key={id} id={id} phone={phone} current={panel === id} select={() => setPanel(id)} />)}
   </nav>
+}
+
+/** A desktop tab drops its icon, then its label, as the panel narrows, and
+ * names itself in a tooltip while its label is hidden. */
+function PanelTab({ id, phone, current, select }: { id: PanelSelection; phone: boolean; current: boolean; select: () => void }) {
+  const { icon: Icon, label } = PANELS[id]
+  const text = useRef<HTMLSpanElement>(null)
+  const [tip, setTip] = useState(false)
+  const tab = <button aria-label={phone ? undefined : label} aria-current={current ? "page" : undefined} onClick={select}
+    className={`flex min-h-11 min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "flex-1 flex-col py-2" : "shrink-0 border-b-2"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
+    <Icon className={phone ? "size-4" : "size-4 @min-[25rem]:@max-[33rem]:hidden"} /><span ref={text} className={phone ? undefined : "@max-[25rem]:hidden"}>{label}</span>
+  </button>
+  if (phone) return tab
+  return <Tooltip open={tip} onOpenChange={(open) => setTip(open && text.current?.offsetParent === null)}>
+    <TooltipTrigger asChild>{tab}</TooltipTrigger>
+    <TooltipContent>{label}</TooltipContent>
+  </Tooltip>
 }
 
 function RightPanel({ phone = false }: { phone?: boolean }) {
@@ -62,7 +74,7 @@ function RightPanel({ phone = false }: { phone?: boolean }) {
     undoToast("Panel closed", () => setPanel(panel))
   }
   return <section aria-label="Workspace panel" className="flex h-full min-h-0 min-w-0 flex-col">
-    <div className="flex shrink-0 border-b">
+    <div className="@container flex shrink-0 border-b">
       {phone ? <h2 className="flex min-w-0 flex-1 items-center px-3 text-sm font-medium">{PANELS[panel].label}</h2> : <PanelNavigation />}
       <Button className="min-h-11 min-w-11 rounded-none" variant="ghost" size="icon-sm" aria-label="Close panel" onClick={close}><XIcon /></Button>
     </div>

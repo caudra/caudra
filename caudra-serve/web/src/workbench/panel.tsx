@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react"
 
+import { CLEARED_SEARCH_LINK, type SearchLink } from "@/lib/layout"
 import type { Worktree } from "@/projects/api"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
@@ -38,7 +39,12 @@ function WorktreePanel({ worktree, active }: { worktree: Worktree; active: boole
     return path ? { path, line: 1 } : null
   })
   const [browse, setBrowse] = useState(file === null)
-  const [picker, setPicker] = useState<PickerKind | null>(null)
+  const [picker, setPicker] = useState<{ kind: PickerKind; link?: SearchLink } | null>(null)
+  useEffect(() => {
+    if (!active || panel !== "files" || search.search === undefined) return
+    setPicker({ kind: "search", link: search })
+    setPanel("files", CLEARED_SEARCH_LINK)
+  }, [active, panel, search.search])
   useEffect(() => {
     if (!active || panel !== "files" || !search.file) return
     const location = fileLocation(search.file)
@@ -54,8 +60,8 @@ function WorktreePanel({ worktree, active }: { worktree: Worktree; active: boole
   return <>
     <div className="flex min-h-11 shrink-0 items-center border-b px-2">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={worktree.root}>{worktree.root.split("/").at(-1)}</span>
-      <button className="wb-action" onClick={() => setPicker("quick")}>Quick open</button>
-      <button className="wb-action" onClick={() => setPicker("search")}>Search</button>
+      <button className="wb-action" onClick={() => setPicker({ kind: "quick" })}>Quick open</button>
+      <button className="wb-action" onClick={() => setPicker({ kind: "search" })}>Search</button>
     </div>
     {workbench.watch && <p role="status" className="shrink-0 px-3 py-2 text-xs text-muted-foreground">{workbench.watch}</p>}
     {workbench.backupFailed && <p role="alert" className="wb-error">Browser draft backup is unavailable. Save your edits before reloading or changing the window layout.</p>}
@@ -68,6 +74,6 @@ function WorktreePanel({ worktree, active }: { worktree: Worktree; active: boole
       <div className={!browse ? "flex min-h-0 flex-1 flex-col" : "hidden"}><EditorTabs workbench={workbench} client={client} path={file?.path ?? null} line={file?.line ?? 1} shown={active && panel === "files" && !browse} select={select} browse={() => setBrowse(true)} /></div>
     </div>
     <div className={panel === "changes" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><Changes workbench={workbench} client={client} shown={active && panel === "changes"} /></div>
-    {picker && <Suspense fallback={null}><Picker kind={picker} close={() => setPicker(null)} /></Suspense>}
+    {picker && <Suspense fallback={null}><Picker kind={picker.kind} link={picker.link} close={() => setPicker(null)} /></Suspense>}
   </>
 }

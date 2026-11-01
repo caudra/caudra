@@ -6,6 +6,7 @@ import {
   useContext,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode
 } from "react"
 
@@ -16,6 +17,7 @@ import { sessionMedia, type MediaItem } from "./model"
 import "./media.css"
 
 const Lightbox = lazy(() => import("./lightbox"))
+const NO_SUBSCRIPTION = () => () => {}
 const MediaContext = createContext<{ sessionId: string; open: (item: MediaItem) => void } | null>(
   null
 )
@@ -59,6 +61,12 @@ export function useMedia() {
   return useContext(MediaContext)
 }
 
+export function useMediaCwd(): string | null {
+  const store = useContext(StoreContext)
+  const id = useMedia()?.sessionId
+  return (id && store?.getState().sessions[id]?.cwd) || null
+}
+
 export function useMediaWorktree() {
   const store = useContext(StoreContext)
   const context = useMedia()
@@ -69,4 +77,19 @@ export function useMediaWorktree() {
       ? selectedWorktree(state.projectTree, id, id ? (state.sessions[id]?.cwd ?? null) : null)
       : null
   }, [store, context])
+}
+
+/** Changes when the session's worktree does, so a file read that ran before
+ * the projects loaded runs again. */
+export function useMediaWorktreeKey(): string {
+  const store = useContext(StoreContext)
+  const worktree = useMediaWorktree()
+  return useSyncExternalStore(
+    store?.subscribe ?? NO_SUBSCRIPTION,
+    () => {
+      const tree = worktree()
+      return tree ? `${tree.id}\n${tree.root}` : ""
+    },
+    () => ""
+  )
 }

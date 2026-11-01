@@ -1,5 +1,13 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { CodeIcon, ExternalLinkIcon, LinkIcon, PanelRightIcon, RefreshCwIcon } from "lucide-react"
+import {
+  CodeIcon,
+  ExternalLinkIcon,
+  LinkIcon,
+  MaximizeIcon,
+  MinimizeIcon,
+  PanelRightIcon,
+  RefreshCwIcon
+} from "lucide-react"
 
 import { usePanel } from "@/router"
 import { FollowOutput } from "@/chat/follow"
@@ -27,6 +35,7 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
   const [sourceOpen, setSourceOpen] = useState(false)
   const [interacting, setInteracting] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
   const hash = item.source.sha256
   const theme = () => frame.current?.contentWindow?.postMessage(frameTheme(), "*")
   useLayoutEffect(follow, [follow, height])
@@ -64,6 +73,15 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
       })
     return () => controller.abort()
   }, [hash, generation])
+  useEffect(() => {
+    const change = () => {
+      const entered = document.fullscreenElement === box.current
+      setFullscreen(entered)
+      if (entered) setInteracting(true)
+    }
+    document.addEventListener("fullscreenchange", change)
+    return () => document.removeEventListener("fullscreenchange", change)
+  }, [])
   useEffect(() => {
     const observer = new MutationObserver(theme)
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] })
@@ -135,6 +153,15 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
         >
           <ExternalLinkIcon className="size-4" />
         </a>
+        {document.fullscreenEnabled && (
+          <button
+            className="media-action"
+            aria-label="Enter fullscreen"
+            onClick={() => void box.current?.requestFullscreen().catch(() => {})}
+          >
+            <MaximizeIcon className="size-4" />
+          </button>
+        )}
         {!panel && (
           <button
             className="media-action"
@@ -204,6 +231,15 @@ export default function HtmlPreview({ item, panel = false }: { item: HtmlMedia; 
               Loading preview…
             </p>
           )
+        )}
+        {fullscreen && (
+          <button
+            className="media-action media-frame-exit"
+            onClick={() => void document.exitFullscreen().catch(() => {})}
+          >
+            <MinimizeIcon className="size-4" />
+            Exit fullscreen
+          </button>
         )}
         {loaded && !interacting && (
           <button className="media-touch-cover" onClick={() => setInteracting(true)}>
