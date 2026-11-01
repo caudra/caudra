@@ -170,6 +170,8 @@ export const statusSchema = z.strictObject({
     flavor: flavorSchema,
   }).nullable(),
   missing: z.string().nullable(),
+  refused: z.string().nullable(),
+  unsandboxed: z.string().nullable(),
   running: z.boolean(),
   devtools: z.boolean(),
   tabs: z.array(tabSchema),

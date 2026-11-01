@@ -14,7 +14,7 @@ import { browserClient, type Frame, type Viewer } from "./client"
 import { connectViewer, type ConnectionState } from "./connection"
 import { EMPTY_CONSOLE, consoleLog } from "./console"
 import type { DomMessage } from "./dom-messages"
-import { installing, ownership, selectTab } from "./model"
+import { installing, ownership, selectTab, startable } from "./model"
 import type { BrowserStatus, ClientMessage, ServerMessage, Tab, ViewerKind } from "./schema"
 
 type Download = Extract<ServerMessage, { type: "download" }>["download"]
@@ -133,7 +133,7 @@ export function useBrowser(
     }
   }, [client, visible, retry])
 
-  const available = !!status?.executable
+  const available = startable(status)
   useEffect(() => {
     if (!available || !visible) return
     setCapability(null)

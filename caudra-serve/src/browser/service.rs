@@ -12,7 +12,7 @@ use caudra_browser::discover::{self, Places};
 use caudra_browser::download::{self, CFT_INDEX};
 use caudra_browser::tabs::Files;
 use caudra_browser::wire::{BrowserStatus, InstallProgress};
-use caudra_browser::{BrowserError, Flavor, Found, Launch, Supervisor};
+use caudra_browser::{BrowserError, Flavor, Found, Launch, Sandbox, Supervisor};
 use caudra_storage::StateDir;
 use serde_json::Value;
 use tokio::sync::watch;
@@ -36,6 +36,7 @@ pub(crate) struct Browsers {
     /// Where consented downloads go and discovery looks for them.
     cache: PathBuf,
     configured: Option<PathBuf>,
+    sandbox: Sandbox,
     index: String,
     supervisors: Mutex<HashMap<String, Arc<Supervisor>>>,
     install: watch::Sender<InstallProgress>,
@@ -55,6 +56,7 @@ impl Browsers {
             cache: root.join(CACHE_DIRECTORY),
             root,
             configured: None,
+            sandbox: Sandbox::of_this_machine(false),
             index: CFT_INDEX.to_owned(),
             supervisors: Mutex::default(),
             install: watch::Sender::default(),
@@ -62,9 +64,21 @@ impl Browsers {
         }
     }
 
-    pub(crate) fn configured(mut self, executable: Option<PathBuf>, cache: PathBuf) -> Self {
+    pub(crate) fn configured(
+        mut self,
+        executable: Option<PathBuf>,
+        cache: PathBuf,
+        allow_unsandboxed: bool,
+    ) -> Self {
         self.configured = executable;
         self.cache = cache.join(BROWSER_DIRECTORY);
+        self.sandbox = Sandbox::of_this_machine(allow_unsandboxed);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sandboxed(mut self, sandbox: Sandbox) -> Self {
+        self.sandbox = sandbox;
         self
     }
 
@@ -91,9 +105,12 @@ impl Browsers {
         ))?)
     }
 
-    /// Why no browser can start, with how to get one.
-    pub(crate) fn missing(&self) -> Option<String> {
-        self.find().err().map(|error| error.to_string())
+    /// Why no browser can start, with what fixes it.
+    pub(crate) fn unavailable(&self) -> Option<String> {
+        match self.sandbox.unsandboxed() {
+            Err(refused) => Some(refused.to_string()),
+            Ok(_) => self.find().err().map(|error| error.to_string()),
+        }
     }
 
     /// Project `id`'s browser, not started yet when nothing used it. A browser found since the
@@ -130,17 +147,24 @@ impl Browsers {
                 downloads: files.join(DOWNLOADS_DIRECTORY),
                 uploads: files.join(UPLOADS_DIRECTORY),
             },
+            sandbox: self.sandbox.clone(),
         }
     }
 
     pub(crate) fn status(&self, id: &str) -> BrowserStatus {
         let found = self.find();
         let browser = self.running(id).and_then(|supervisor| supervisor.current());
+        let sandbox = self.sandbox.unsandboxed();
         BrowserStatus {
             devtools: found
                 .as_ref()
                 .is_ok_and(|found| found.flavor == Flavor::Full),
             missing: found.as_ref().err().map(ToString::to_string),
+            refused: sandbox.err().map(|refused| refused.to_string()),
+            unsandboxed: sandbox
+                .ok()
+                .flatten()
+                .map(|blocker| blocker.cause().to_owned()),
             executable: found.ok(),
             running: browser.is_some(),
             tabs: browser

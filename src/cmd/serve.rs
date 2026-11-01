@@ -304,6 +304,7 @@ pub fn run(
     .browsing(
         browser.executable,
         paths::cache_dir().context("resolve the cache directory")?,
+        browser.allow_unsandboxed,
     );
 
     let access = Access {

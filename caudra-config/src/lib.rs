@@ -4961,6 +4961,7 @@ mod tests {
     const GLOBAL_IMAGE_MODEL: &str = "[images]\nmodel = \"chatgpt/gpt-image-2.5-sunburst\"\n";
     const BROWSER_TABLE: &str = "[browser]";
     const BROWSER_EXECUTABLE: &str = "[browser]\nexecutable = \"/opt/chrome/chrome\"\n";
+    const BROWSER_UNSANDBOXED: &str = "[browser]\nallow_unsandboxed = true\n";
     const PRIVATE_HOSTS_ENTRY: &str = "allow_private_hosts = ['localhost:3000']";
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
@@ -5867,6 +5868,7 @@ mod tests {
     }
 
     #[test_case(BROWSER_EXECUTABLE ; "an_executable")]
+    #[test_case(BROWSER_UNSANDBOXED ; "allow_unsandboxed")]
     #[test_case(BROWSER_TABLE ; "an_empty_table")]
     fn a_project_browser_table_is_refused(project: &str) {
         let mut global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();
@@ -5883,6 +5885,14 @@ mod tests {
             config.agent.browser.executable,
             Some(PathBuf::from("/opt/chrome/chrome"))
         );
+    }
+
+    #[test_case(BROWSER_EXECUTABLE, false ; "off_by_default")]
+    #[test_case(BROWSER_UNSANDBOXED, true ; "set_globally")]
+    fn the_global_browser_may_allow_running_unsandboxed(global: &str, expected: bool) {
+        let global: RawConfig = toml::from_str(global).unwrap();
+        let config = global.into_config(false).unwrap();
+        assert_eq!(config.agent.browser.allow_unsandboxed, expected);
     }
 
     #[test]

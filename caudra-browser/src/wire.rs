@@ -631,6 +631,11 @@ pub struct BrowserStatus {
     pub executable: Option<Found>,
     /// Why no browser can start, with how to install one.
     pub missing: Option<String>,
+    /// Why the browser does not start: Chromium's sandbox cannot run, and
+    /// `[browser] allow_unsandboxed` is off.
+    pub refused: Option<String>,
+    /// Why Chromium runs without its sandbox, which `[browser] allow_unsandboxed` permits.
+    pub unsandboxed: Option<String>,
     pub running: bool,
     pub devtools: bool,
     pub tabs: Vec<TabSummary>,

@@ -807,6 +807,8 @@
       "flavor": "full"
     },
     "missing": null,
+    "refused": null,
+    "unsandboxed": "AppArmor restricts unprivileged user namespaces",
     "running": true,
     "devtools": true,
     "tabs": [

@@ -14,6 +14,7 @@ use crate::BrowserError;
 use crate::discover::Found;
 use crate::dom::Capabilities;
 use crate::launch::launch;
+use crate::sandbox::Sandbox;
 use crate::tabs::{Browser, Files};
 use crate::wire::{Owner, ServerMessage};
 
@@ -35,6 +36,7 @@ pub struct Launch {
     pub files: Files,
     /// Where Chromium's stderr goes.
     pub log: PathBuf,
+    pub sandbox: Sandbox,
 }
 
 pub struct Supervisor {
@@ -140,7 +142,13 @@ impl Supervisor {
 
     async fn start(self: &Arc<Self>) -> Result<Arc<Browser>, BrowserError> {
         let setup = &self.launch;
-        let launched = launch(&setup.executable, &setup.profile, &setup.log).await?;
+        let launched = launch(
+            &setup.executable,
+            &setup.profile,
+            &setup.log,
+            &setup.sandbox,
+        )
+        .await?;
         let browser = Browser::start(
             launched,
             self.events.clone(),

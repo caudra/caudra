@@ -161,6 +161,24 @@
   background: var(--muted);
   font-size: 0.75rem;
 }
+.browser-sandbox-notice {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  color: var(--destructive);
+  font-size: 0.75rem;
+}
+.browser-sandbox-notice svg {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+}
+.browser-sandbox-notice span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .browser-dom-frame {
   flex: 1;
   width: 100%;
