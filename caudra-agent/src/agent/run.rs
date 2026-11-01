@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::{
@@ -7,7 +8,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::{Duration, Instant};
-use std::{env, mem};
 
 use crate::tools::json_repair::RepairState;
 use futures_lite::future;
@@ -2509,7 +2509,7 @@ impl<'h> Agent<'h> {
             &self.model_policy,
             self.timeouts,
         );
-        let cwd = env::current_dir().unwrap_or_else(|_| self.permissions.project_cwd());
+        let cwd = self.permissions.project_cwd();
         let inventory = ContextInventory::collect(
             &cwd,
             &self.registry,

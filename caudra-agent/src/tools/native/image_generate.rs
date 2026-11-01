@@ -12,6 +12,7 @@
 use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_lock::Mutex;
@@ -44,7 +45,8 @@ use crate::tools::registry::{
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
 use crate::tools::{
-    BoxFuture, DescriptionContext, ToolAudience, ToolContext, relative_path, resolve_path,
+    BoxFuture, DescriptionContext, ToolAudience, ToolContext, relative_path, relative_path_in,
+    resolve_path_in,
 };
 use crate::types::{ImageProvenance, ToolInput, ToolOutput};
 
@@ -149,7 +151,6 @@ fn parse_call(input: &Value) -> Result<ImageGenerateCall, ParseError> {
     let input = validate(&SCHEMA, input.clone())?;
     let prompt = required_str(&input, "prompt")?.to_owned();
     let raw_out = required_str(&input, "out")?.to_owned();
-    let out = resolve_path(&raw_out).map_err(ParseError::custom)?;
     let optional = |key| {
         input
             .get(key)
@@ -171,20 +172,15 @@ fn parse_call(input: &Value) -> Result<ImageGenerateCall, ParseError> {
             .collect::<Result<Vec<_>, _>>()?,
         None => Vec::new(),
     };
-    let references = raw_references
-        .iter()
-        .map(|path| resolve_path(path).map_err(ParseError::custom))
-        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(ImageGenerateCall {
         prompt,
         raw_out,
-        out,
         quality: optional("quality").map(ToOwned::to_owned),
         size,
         seed: input.get("seed").and_then(Value::as_u64),
-        references,
         raw_references,
+        local: OnceLock::new(),
         remote: Mutex::new(None),
     })
 }
@@ -200,13 +196,19 @@ fn required_str<'a>(input: &'a Value, key: &str) -> Result<&'a str, ParseError> 
 struct ImageGenerateCall {
     prompt: String,
     raw_out: String,
-    out: String,
     quality: Option<String>,
     size: ImageSize,
     seed: Option<u64>,
-    references: Vec<String>,
     raw_references: Vec<String>,
+    /// Resolved against the session's directory once a context names it, so
+    /// the permission scope, the path locks, and the write agree on one file.
+    local: OnceLock<LocalPaths>,
     remote: Mutex<Option<RemoteGeneratePlan>>,
+}
+
+struct LocalPaths {
+    out: String,
+    references: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -217,7 +219,7 @@ struct RemoteGeneratePlan {
 
 impl ToolInvocation for ImageGenerateCall {
     fn start_header(&self) -> HeaderFuture {
-        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.out)))
+        HeaderFuture::Ready(HeaderResult::plain(relative_path(&self.raw_out)))
     }
 
     /// The same value the stream drew, so the prompt the reader was watching
@@ -231,24 +233,14 @@ impl ToolInvocation for ImageGenerateCall {
         })
     }
 
-    fn mutable_path(&self) -> Option<&Path> {
-        Some(Path::new(&self.out))
-    }
-
     fn mutation_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
-        if ctx.workspace_session.is_some() {
-            Vec::new()
-        } else {
-            vec![PathBuf::from(&self.out)]
-        }
+        self.local_targets(ctx, |local| vec![PathBuf::from(&local.out)])
     }
 
     fn read_targets(&self, ctx: &ToolContext) -> Vec<PathBuf> {
-        if ctx.workspace_session.is_some() {
-            Vec::new()
-        } else {
-            self.references.iter().map(PathBuf::from).collect()
-        }
+        self.local_targets(ctx, |local| {
+            local.references.iter().map(PathBuf::from).collect()
+        })
     }
 
     fn plan_mode_access(&self) -> PlanModeAccess {
@@ -256,9 +248,11 @@ impl ToolInvocation for ImageGenerateCall {
     }
 
     fn permission_scopes(&self) -> BoxFuture<'_, Option<PermissionScopes>> {
-        Box::pin(std::future::ready(Some(PermissionScopes::single(
-            self.out.clone(),
-        ))))
+        Box::pin(std::future::ready(
+            self.local
+                .get()
+                .map(|local| PermissionScopes::single(local.out.clone())),
+        ))
     }
 
     fn preflight<'a>(
@@ -267,6 +261,7 @@ impl ToolInvocation for ImageGenerateCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             let Some(session) = ctx.workspace_session.as_ref() else {
+                self.local(ctx)?;
                 return Ok(None);
             };
             let plan = self.resolve_remote_plan(session).await?;
@@ -294,6 +289,39 @@ impl ToolInvocation for ImageGenerateCall {
 }
 
 impl ImageGenerateCall {
+    fn local(&self, ctx: &ToolContext) -> Result<&LocalPaths, ToolError> {
+        if let Some(local) = self.local.get() {
+            return Ok(local);
+        }
+        let cwd = ctx.permissions.project_cwd();
+        let resolve = |path: &str| {
+            resolve_path_in(path, &cwd)
+                .map_err(|error| ToolError::new(ToolFailure::InvalidInput, error))
+        };
+        let local = LocalPaths {
+            out: resolve(&self.raw_out)?,
+            references: self
+                .raw_references
+                .iter()
+                .map(|path| resolve(path))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(self.local.get_or_init(|| local))
+    }
+
+    /// What `targets` names of the local paths: nothing in a remote session,
+    /// whose files dispatch neither locks nor records.
+    fn local_targets(
+        &self,
+        ctx: &ToolContext,
+        targets: impl FnOnce(&LocalPaths) -> Vec<PathBuf>,
+    ) -> Vec<PathBuf> {
+        match ctx.workspace_session {
+            Some(_) => Vec::new(),
+            None => self.local(ctx).map(targets).unwrap_or_default(),
+        }
+    }
+
     async fn run(self, ctx: &ToolContext) -> Result<(ToolOutput, Option<String>), ToolError> {
         let configured = ctx.config.images.model.clone();
         let (spec, endpoint) = smol::unblock(move || {
@@ -309,7 +337,7 @@ impl ImageGenerateCall {
             check_request(
                 &entry,
                 &spec,
-                self.references.len(),
+                self.raw_references.len(),
                 self.quality.as_deref(),
             )
             .map_err(|message| ToolError::new(ToolFailure::InvalidInput, message))?;
@@ -328,7 +356,7 @@ impl ImageGenerateCall {
                 read_remote_references(session, &plan.references).await?
             }
             _ => {
-                let paths = self.references.clone();
+                let paths = self.local(ctx)?.references.clone();
                 smol::unblock(move || read_references(&paths)).await?
             }
         };
@@ -360,12 +388,15 @@ impl ImageGenerateCall {
                 Ok((remote_saved_output(&saved, &plan.out, &note), Some(path)))
             }
             _ => {
-                let requested = self.out.clone();
+                let requested = self.local(ctx)?.out.clone();
+                let cwd = ctx.permissions.project_cwd();
                 let store = crate::media::store_for(ctx.tool_output_store.as_deref());
-                smol::unblock(move || save(&requested, &png, provenance, &note, store.as_ref()))
-                    .await
-                    .map(|output| (output, None))
-                    .map_err(ToolError::from)
+                smol::unblock(move || {
+                    save(&requested, &cwd, &png, provenance, &note, store.as_ref())
+                })
+                .await
+                .map(|output| (output, None))
+                .map_err(ToolError::from)
             }
         }
     }
@@ -670,8 +701,11 @@ fn remote_saved_output(
     ToolOutput::Plain(message.into())
 }
 
+/// The message names the file relative to `cwd`, the session's directory, so
+/// the model can hand it to `view_image`, which resolves against the same one.
 fn save(
     requested: &str,
+    cwd: &Path,
     bytes: &[u8],
     provenance: ImageProvenance,
     note: &str,
@@ -684,11 +718,14 @@ fn save(
     let saved = non_overwriting_path(requested)?;
     std::fs::write(&saved, bytes).map_err(|e| format!("cannot write {saved}: {e}"))?;
 
-    let mut message = format!("{SAVED} {}. {note} {VIEW_HINT}", relative_path(&saved));
+    let mut message = format!(
+        "{SAVED} {}. {note} {VIEW_HINT}",
+        relative_path_in(&saved, cwd)
+    );
     if saved != requested {
         message.push_str(&format!(
             " The requested path {} already existed, so the new image was versioned rather than overwriting it.",
-            relative_path(requested)
+            relative_path_in(requested, cwd)
         ));
     }
     Ok(ToolOutput::SavedImage {
@@ -757,10 +794,12 @@ mod tests {
     use super::*;
     use crate::AgentMode;
     use crate::tools::image_bytes::test_support::{png, write};
-    use crate::tools::test_support::stub_ctx;
+    use crate::tools::test_support::{stub_ctx, stub_ctx_in};
 
     const PROMPT: &str = "a red square";
     const NOTE: &str = "Drawn by a test model.";
+    const SESSION_OUT: &str = "art/session-out.png";
+    const SESSION_REFERENCE: &str = "session-reference.png";
 
     fn provenance() -> ImageProvenance {
         ImageProvenance {
@@ -1104,7 +1143,7 @@ mod tests {
         let nested = dir.path().join("a/b/art.png");
         let requested = nested.to_string_lossy().into_owned();
 
-        let output = save(&requested, &png(2, 2), provenance(), NOTE, None).unwrap();
+        let output = save(&requested, dir.path(), &png(2, 2), provenance(), NOTE, None).unwrap();
 
         assert!(nested.exists());
         assert!(saved_image(&output).1.contains(SAVED), "{output:?}");
@@ -1115,7 +1154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = dir.path().join("art.png").to_string_lossy().into_owned();
 
-        let output = save(&requested, &png(2, 2), provenance(), NOTE, None).unwrap();
+        let output = save(&requested, dir.path(), &png(2, 2), provenance(), NOTE, None).unwrap();
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, requested);
@@ -1128,7 +1167,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = write(&dir, "art.png", &png(1, 1));
 
-        let output = save(&requested, &png(2, 2), provenance(), NOTE, None).unwrap();
+        let output = save(&requested, dir.path(), &png(2, 2), provenance(), NOTE, None).unwrap();
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, dir.path().join("art-v2.png").to_string_lossy());
@@ -1149,7 +1188,15 @@ mod tests {
         let requested = dir.path().join("art.png").to_string_lossy().into_owned();
         let store = MediaStore::new(&StateDir::from_path(dir.path().join("state")));
         let bytes = png(2, 2);
-        let output = save(&requested, &bytes, provenance(), NOTE, Some(&store)).unwrap();
+        let output = save(
+            &requested,
+            dir.path(),
+            &bytes,
+            provenance(),
+            NOTE,
+            Some(&store),
+        )
+        .unwrap();
         let ToolOutput::SavedImage {
             media: Some(media), ..
         } = output
@@ -1352,19 +1399,47 @@ mod tests {
     }
 
     #[test]
-    fn reference_paths_are_resolved_to_absolute_paths_at_parse_time() {
-        let parsed = parse_call(&serde_json::json!({
+    fn relative_paths_resolve_against_the_session_directory() {
+        let session = tempfile::tempdir().unwrap();
+        let ctx = stub_ctx_in(session.path(), Vec::new());
+        let project = ctx.permissions.project_cwd();
+        assert_ne!(Some(&project), std::env::current_dir().ok().as_ref());
+        let call = parse_call(&serde_json::json!({
             "prompt": PROMPT,
-            "out": "a.png",
-            "images": ["ref.png"],
+            "out": SESSION_OUT,
+            "images": [SESSION_REFERENCE],
         }))
         .expect("parse should succeed");
 
-        assert_eq!(parsed.references.len(), 1);
-        let reference = Path::new(&parsed.references[0]);
-        assert!(reference.is_absolute(), "{reference:?}");
-        assert!(reference.ends_with("ref.png"), "{reference:?}");
-        assert!(Path::new(&parsed.out).is_absolute(), "{}", parsed.out);
+        assert!(smol::block_on(call.preflight(&ctx)).unwrap().is_none());
+        let scopes = smol::block_on(call.permission_scopes()).unwrap().scopes;
+
+        assert_eq!(scopes, [project.join(SESSION_OUT).display().to_string()]);
+        assert_eq!(call.mutation_targets(&ctx), [project.join(SESSION_OUT)]);
+        assert_eq!(call.read_targets(&ctx), [project.join(SESSION_REFERENCE)]);
+    }
+
+    #[test]
+    fn the_saved_message_names_the_file_relative_to_the_session_directory() {
+        let session = tempfile::tempdir().unwrap();
+        let requested = session.path().join(SESSION_OUT);
+
+        let output = save(
+            &requested.to_string_lossy(),
+            session.path(),
+            &png(2, 2),
+            provenance(),
+            NOTE,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            saved_image(&output)
+                .1
+                .starts_with(&format!("{SAVED} {SESSION_OUT}.")),
+            "{output:?}"
+        );
     }
 
     #[test]

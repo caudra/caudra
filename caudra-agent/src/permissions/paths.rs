@@ -435,6 +435,40 @@ mod tests {
         ));
     }
 
+    #[test_case(Effect::Allow; "allow")]
+    #[test_case(Effect::Deny; "deny")]
+    fn a_relative_request_path_is_judged_under_the_request_project(effect: Effect) {
+        const RELATIVE_REQUEST: &str = "future/file.txt";
+        let project = tempfile::tempdir().unwrap();
+        let manager = mgr_with(
+            make_config(vec![PermissionRule {
+                tool: ToolKey::native("file_read"),
+                scope: Some("future/**".into()),
+                effect,
+            }]),
+            project.path().to_path_buf(),
+        );
+        let request = PermissionRequest::from_legacy(
+            "relative".into(),
+            ToolKey::native("file_read"),
+            vec![RELATIVE_REQUEST.into()],
+            serde_json::json!({"filePath": RELATIVE_REQUEST}),
+            project.path(),
+            false,
+        );
+        let rules = manager
+            .configured_structured_rules(&request, false)
+            .unwrap();
+        assert_eq!(
+            request.resources[0].value,
+            project.path().join(RELATIVE_REQUEST).display().to_string()
+        );
+        assert!(resource_constraint_matches(
+            &rules[0].rule.resources[0],
+            &request.resources[0]
+        ));
+    }
+
     #[test_case("~"; "home_exact")]
     #[test_case("~/future/**"; "home_subtree")]
     fn configured_home_resolution_fails_closed(scope: &str) {

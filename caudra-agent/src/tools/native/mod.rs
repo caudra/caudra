@@ -26,7 +26,7 @@ pub mod task;
 pub mod task_control;
 pub mod todo_write;
 pub(crate) mod tool_output;
-mod view_image;
+pub mod view_image;
 pub mod workflow;
 
 use std::sync::Arc;

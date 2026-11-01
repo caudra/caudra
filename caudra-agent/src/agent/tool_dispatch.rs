@@ -1,9 +1,8 @@
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, VecDeque};
-use std::env;
 use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -1663,11 +1662,14 @@ fn shell_forecast(
     }
     let shell_eta = ShellEta::shared(ctx.tool_output_store.as_ref()?.state_dir());
     let input = invocation.permission_input().unwrap_or(input);
-    let cwd = ctx.host_cwd.clone().or_else(|| env::current_dir().ok());
+    let cwd = ctx
+        .host_cwd
+        .clone()
+        .unwrap_or_else(|| ctx.permissions.project_cwd());
     let call = Call {
         command: input.get(BASH_COMMAND_FIELD)?.as_str()?,
         workdir: input.get(SHELL_WORKDIR_FIELD).and_then(Value::as_str),
-        cwd: cwd.as_deref().and_then(Path::to_str),
+        cwd: cwd.to_str(),
         timeout_secs: input.get(SHELL_TIMEOUT_FIELD).and_then(Value::as_f64),
     };
     shell_eta.forecast(

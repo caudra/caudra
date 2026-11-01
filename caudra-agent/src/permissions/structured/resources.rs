@@ -166,7 +166,9 @@ pub(super) fn resources_for(
             let default_workdir = input
                 .get("workdir")
                 .and_then(Value::as_str)
-                .and_then(normalized_filesystem_path)
+                .and_then(|workdir| {
+                    normalized_filesystem_path(&cwd.join(workdir).to_string_lossy())
+                })
                 .unwrap_or_else(|| cwd.to_path_buf())
                 .to_string_lossy()
                 .into_owned();
@@ -327,16 +329,23 @@ pub(super) fn mcp_tool_resource(tool: &ToolKey) -> PermissionResource {
     }
 }
 
+/// A relative `value` is taken under `cwd`, the session's directory, the way
+/// configured rules are, rather than under the directory this process runs in.
 pub(super) fn filesystem_resource(
     kind: PermissionResourceKind,
     value: &str,
     access: PermissionResourceAccess,
     cwd: &Path,
 ) -> PermissionResource {
-    let (protected, requires_prompt) = filesystem_resource_flags(value, &access, cwd);
+    let value = if !value.is_empty() && Path::new(value).is_relative() {
+        cwd.join(value).to_string_lossy().into_owned()
+    } else {
+        value.to_owned()
+    };
+    let (protected, requires_prompt) = filesystem_resource_flags(&value, &access, cwd);
     PermissionResource {
         kind,
-        value: value.to_owned(),
+        value,
         access: Some(access),
         protected,
         requires_prompt,
