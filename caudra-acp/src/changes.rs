@@ -15,7 +15,7 @@ use std::sync::Arc;
 use agent_client_protocol_schema::v1::{AgentResponse, Error as AcpError, SessionId};
 use caudra_agent::tools::{ToolEffect, ToolRegistry};
 use caudra_agent::{BatchToolStatus, ToolOutput};
-use caudra_providers::{HistoryItem, HistoryItemKind};
+use caudra_providers::{HistoryItem, HistoryItemKind, UserOrigin};
 use caudra_storage::id::CaudraId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -144,16 +144,19 @@ struct Transcript<'a> {
     cwd: &'a Path,
 }
 
-/// The turns of `items`, each opened by a user message. Calls before the
-/// first belong to none.
+/// The turns of `items`, each opened by a prompt the user sent, under the
+/// message id a client saw it with. A reminder or notice injected mid-turn
+/// opens none. Calls before the first belong to none.
 fn turns(items: &[HistoryItem]) -> Vec<Turn<'_>> {
     let mut turns: Vec<Turn<'_>> = Vec::new();
     for item in items {
         match &item.kind {
-            HistoryItemKind::User { .. }
-                if turns
-                    .last()
-                    .is_none_or(|turn| turn.message != item.group_id) =>
+            HistoryItemKind::User {
+                origin: UserOrigin::Turn,
+                ..
+            } if turns
+                .last()
+                .is_none_or(|turn| turn.message != item.group_id) =>
             {
                 turns.push(Turn {
                     message: item.group_id,
@@ -660,6 +663,24 @@ mod tests {
         );
         assert!(page.turns[1].may_miss_edits, "the command may have written");
         assert_eq!(page.next_cursor, None);
+    }
+
+    #[test]
+    fn a_notice_injected_mid_turn_keeps_the_edits_under_the_prompt() {
+        let items = history_items(&[
+            Message::user("rename foo".into()),
+            Message::observation("a standing reminder".into()),
+            calls(&[("e1", EDIT)]),
+        ]);
+        let outputs = HashMap::from([("e1".into(), Arc::new(edit("a\n", "b\n")))]);
+        let registry = registry();
+        let turns = turns(&items);
+
+        let page = transcript(&outputs, &registry).page(&turns, None).unwrap();
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(page.turns[0].message_id, items[0].group_id);
+        assert_eq!(page.turns[0].files, [change(EDITED, Kind::Modified, 1, 1)]);
     }
 
     #[test]
