@@ -1,0 +1,16 @@
+=== before
+export function SaveButton({ onSave }: Props) {
+  return (
+    <button className="[-primary-]" onClick={onSave} disabled={[-false-]}>
+      Save
+    </button>
+  );
+}
+=== after
+export function SaveButton({ onSave{+, saving+} }: Props) {
+  return (
+    <button className="{+secondary+}" onClick={onSave} disabled={{+saving+}}>
+      Save
+    </button>
+  );
+}

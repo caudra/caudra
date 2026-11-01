@@ -1,0 +1,10 @@
+=== before
+def greet(name):
+	[-größe-] = len(name)
+	mood = "[-🙂-] café"
+	return f"{mood} {name} ({[-größe-]})"
+=== after
+def greet(name):
+	{+länge+} = len(name)
+	mood = "{+🎉+} café{+ au lait+}"
+	return f"{mood} {name} ({{+länge+}})"

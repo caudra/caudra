@@ -1,0 +1,18 @@
+=== before
+impl Buffer {
+    /// Returns the number of [-bytes-] held in the buffer, not counting the
+    /// reserved capacity.
+    pub fn len(&self) -> usize {
+        // The cursor never runs [-ahead-] of the data.
+        self.data.len()
+    }
+}
+=== after
+impl Buffer {
+    /// Returns the number of {+characters+} held in the buffer, not counting the
+    /// reserved capacity.
+    pub fn len(&self) -> usize {
+        // The cursor never runs {+past the end+} of the data.
+        self.data.len()
+    }
+}

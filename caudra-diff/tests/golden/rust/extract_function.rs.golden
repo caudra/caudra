@@ -1,0 +1,22 @@
+=== before
+pub fn report(items: &[Item]) -> String {
+<~    let mut total = 0;
+    for item in items {
+        total += item.price * item.quantity;
+    }
+~>    format!("total: {total}")
+}
+=== after
+pub fn report(items: &[Item]) -> String {
+{+    let total = subtotal(items);
++}    format!("total: {total}")
+}
+{+
+fn subtotal(items: &[Item]) -> u64 {
++}<~    let mut total = 0;
+    for item in items {
+        total += item.price * item.quantity;
+    }
+~>{+    total
+}
++}

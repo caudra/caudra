@@ -1,0 +1,13 @@
+=== before
+def save(self, path):
+[_    _]data = self.encode()
+[_    _]path.write_bytes(data)
+[_    _]self.dirty = False
+    return path
+=== after
+def save(self, path):
+{+    if self.dirty:
++}[_        _]data = self.encode()
+[_        _]path.write_bytes(data)
+[_        _]self.dirty = False
+    return path

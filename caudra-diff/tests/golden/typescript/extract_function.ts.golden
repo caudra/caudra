@@ -1,0 +1,22 @@
+=== before
+export function checkout(cart: Cart): Receipt {
+<~  let total = 0;
+  for (const line of cart.lines) {
+    total += line.price * line.quantity;
+  }
+~>  return { id: cart.id, total };
+}
+=== after
+export function checkout(cart: Cart): Receipt {
+{+  const total = subtotal(cart);
++}  return { id: cart.id, total };
+}
+{+
+function subtotal(cart: Cart): number {
++}<~  let total = 0;
+  for (const line of cart.lines) {
+    total += line.price * line.quantity;
+  }
+~>{+  return total;
+}
++}

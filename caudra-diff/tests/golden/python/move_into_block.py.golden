@@ -1,0 +1,18 @@
+=== before
+def handle(request):
+    user = authenticate(request)
+<~[_    _]log_access(user)
+[_    _]audit(user, request.path)
+[_    _]metrics.record(request)
+~>    if request.is_admin:
+        return admin_response(user)
+    return normal_response(user)
+=== after
+def handle(request):
+    user = authenticate(request)
+    if request.is_admin:
+<~[_        _]log_access(user)
+[_        _]audit(user, request.path)
+[_        _]metrics.record(request)
+~>        return admin_response(user)
+    return normal_response(user)

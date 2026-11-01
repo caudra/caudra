@@ -1,0 +1,12 @@
+=== before
+fn describe(numbers: &[i64]) -> String {
+    let total = [-sum-](numbers);
+    let largest = max(numbers);
+    format!("{total} {largest}")
+}
+=== after
+fn describe(numbers: &[i64]) -> String {
+    let total = {+count+}(numbers);
+    let largest = max(numbers);
+    format!("{total} {largest}")
+}

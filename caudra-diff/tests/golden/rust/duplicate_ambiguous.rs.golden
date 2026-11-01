@@ -1,0 +1,32 @@
+=== before
+fn setup(state: &mut State) {
+[-    state.reset();
+    state.load_config();
+    state.warm_cache();
+-]    state.start();
+}
+
+fn restart(state: &mut State) {
+    state.stop();
+[-    state.reset();
+    state.load_config();
+    state.warm_cache();
+-]    state.start();
+}
+=== after
+{+fn prepare(state: &mut State) {
+    state.reset();
+    state.load_config();
+    state.warm_cache();
+}
+
++}fn setup(state: &mut State) {
+{+    prepare(state);
++}    state.start();
+}
+
+fn restart(state: &mut State) {
+    state.stop();
+{+    prepare(state);
++}    state.start();
+}

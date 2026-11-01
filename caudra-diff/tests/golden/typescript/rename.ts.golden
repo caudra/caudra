@@ -1,0 +1,14 @@
+=== before
+export function formatPrice([-value-]: number, currency: string): string {
+  const rounded = Math.round([-value-] * 100) / 100;
+  return `${rounded.toFixed(2)} ${currency}`;
+}
+
+export const zero = formatPrice(0, "EUR");
+=== after
+export function formatPrice({+amount+}: number, currency: string): string {
+  const rounded = Math.round({+amount+} * 100) / 100;
+  return `${rounded.toFixed(2)} ${currency}`;
+}
+
+export const zero = formatPrice(0, "EUR");

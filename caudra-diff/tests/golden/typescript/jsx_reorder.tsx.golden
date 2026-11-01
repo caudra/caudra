@@ -1,0 +1,26 @@
+=== before
+export function Menu() {
+  return (
+    <nav>
+<~      <Link href="/settings">
+        Settings
+      </Link>
+~>      <Link href="/">Home</Link>
+      <Link href="/docs">Docs</Link>
+      <Link href="/blog">Blog</Link>
+    </nav>
+  );
+}
+=== after
+export function Menu() {
+  return (
+    <nav>
+      <Link href="/">Home</Link>
+      <Link href="/docs">Docs</Link>
+      <Link href="/blog">Blog</Link>
+<~      <Link href="/settings">
+        Settings
+      </Link>
+~>    </nav>
+  );
+}

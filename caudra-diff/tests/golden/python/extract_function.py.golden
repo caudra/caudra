@@ -1,0 +1,18 @@
+=== before
+def invoice(order):
+<~    total = 0
+    for line in order.lines:
+        total += line.price * line.quantity
+~>    return {"id": order.id, "total": total}
+=== after
+def invoice(order):
+{+    total = subtotal(order)
++}    return {"id": order.id, "total": total}
+{+
+
+def subtotal(order):
++}<~    total = 0
+    for line in order.lines:
+        total += line.price * line.quantity
+~>{+    return total
++}

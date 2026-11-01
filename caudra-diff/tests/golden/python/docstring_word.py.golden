@@ -1,0 +1,18 @@
+=== before
+def chunks(items, size):
+    """Yield successive slices of ``items``, each at most ``size`` [-long-].
+
+    The last slice may be shorter when the length is not a multiple.
+    """
+    # Stepping by size keeps the slices [-disjoint-].
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+=== after
+def chunks(items, size):
+    """Yield successive slices of ``items``, each at most ``size`` {+items+}.
+
+    The last slice may be shorter when the length is not a multiple.
+    """
+    # Stepping by size keeps the slices {+from overlapping+}.
+    for start in range(0, len(items), size):
+        yield items[start:start + size]

@@ -1,0 +1,20 @@
+=== before
+def parse_width(text):
+    value = int(text.strip())
+    if value <= 0:
+        raise ValueError("width must be positive")
+    return value
+=== after
+def parse_width(text):
+    value = int(text.strip())
+    if value <= 0:
+        raise ValueError("width must be positive")
+    return value
+{+
+
+def parse_height(text):
+    value = int(text.strip())
+    if value <= 0:
+        raise ValueError("width must be positive")
+    return value
++}

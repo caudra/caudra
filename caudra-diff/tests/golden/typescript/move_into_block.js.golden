@@ -1,0 +1,20 @@
+=== before
+function render(state) {
+<~[_  _]const header = buildHeader(state);
+[_  _]const footer = buildFooter(state);
+[_  _]const sidebar = buildSidebar(state);
+~>  if (state.loggedIn) {
+    return layout(header, footer, sidebar);
+  }
+  return loginPage();
+}
+=== after
+function render(state) {
+  if (state.loggedIn) {
+<~[_    _]const header = buildHeader(state);
+[_    _]const footer = buildFooter(state);
+[_    _]const sidebar = buildSidebar(state);
+~>    return layout(header, footer, sidebar);
+  }
+  return loginPage();
+}

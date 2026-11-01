@@ -1,0 +1,12 @@
+=== before
+GREETING = "Hello, [-world-]!"
+
+
+def welcome(user):
+    return f"{GREETING} Signed in as {user.name} since {user.joined:%Y}."
+=== after
+GREETING = "Hello, {+there+}!"
+
+
+def welcome(user):
+    return f"{GREETING} Signed in as {user.name} {+member +}since {user.joined:%Y}."

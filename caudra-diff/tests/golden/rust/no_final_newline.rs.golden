@@ -1,0 +1,12 @@
+=== before
+fn first() -> u8 {
+    1
+}
+=== after
+fn first() -> u8 {
+    1
+}
+{+
+fn second() -> u8 {
+    2
+}+}

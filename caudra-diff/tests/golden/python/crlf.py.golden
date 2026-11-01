@@ -1,0 +1,9 @@
+=== before
+def add(a, b):
+    [-result-] = a + b
+    return [-result-]
+=== after
+def add(a, b):
+    {+total+} = a + b
+{+    log.debug(total)
++}    return {+total+}
