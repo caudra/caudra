@@ -705,8 +705,8 @@ fn kill_job(meta: &mut JobMeta) {
 ///
 /// @param cmd string Shell command to run.
 /// @param opts table? Optional settings:
-///   `cwd` (string?) working directory (tilde is expanded). Inside a tool
-///     call it defaults to the session's directory, and a relative `cwd` starts there.
+///   `cwd` (string?) working directory (tilde is expanded). It defaults to
+///     the directory `caudra.uv.cwd` returns, and a relative `cwd` starts there.
 ///   `env` (table?) extra environment variables, `{ VAR = "value" }`.
 ///   `on_stdout` (function?) called with `(job_id, line)` for each stdout line.
 ///   `on_stderr` (function?) called with `(job_id, line)` for each stderr line.

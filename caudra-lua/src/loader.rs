@@ -63,15 +63,30 @@ impl Drop for PluginHost {
 
 impl PluginHost {
     pub fn new(registry: Arc<ToolRegistry>) -> Result<Self, PluginError> {
-        Self::with_jit(registry, true)
+        Self::with_jit(registry, true, None)
     }
 
     /// `jit: false` (the `--no-jit` flag) runs plugin Lua on the O1
     /// interpreter with full debug info. Applied at VM creation, so
     /// every chunk gets it, init.lua files included.
-    pub fn with_jit(registry: Arc<ToolRegistry>, jit: bool) -> Result<Self, PluginError> {
+    ///
+    /// `session_dir` names the one session a host serves, as each `caudra
+    /// acp` and `caudra serve` session has its own. Plugin code outside a
+    /// tool call resolves relative paths there; with `None` it uses the
+    /// process directory.
+    pub fn with_jit(
+        registry: Arc<ToolRegistry>,
+        jit: bool,
+        session_dir: Option<PathBuf>,
+    ) -> Result<Self, PluginError> {
         let plugin_rules = Arc::new(PluginRuleStore::default());
-        let lua = runtime::spawn(registry, &LUA_LIB, jit, Arc::clone(&plugin_rules))?;
+        let lua = runtime::spawn(
+            registry,
+            &LUA_LIB,
+            jit,
+            Arc::clone(&plugin_rules),
+            session_dir,
+        )?;
         Ok(Self {
             lua: Some(lua),
             plugin_rules,
@@ -668,7 +683,7 @@ mod tests {
     #[test]
     fn with_jit_off_requires_bundled_modules_and_registers_tools() {
         let reg = Arc::new(ToolRegistry::new());
-        let host = PluginHost::with_jit(Arc::clone(&reg), false).unwrap();
+        let host = PluginHost::with_jit(Arc::clone(&reg), false, None).unwrap();
         host.load_source(
             "jit_off",
             r#"

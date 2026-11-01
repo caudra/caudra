@@ -418,7 +418,7 @@ pub(crate) struct TaskCell {
     pub(crate) command_depth: u8,
     /// Directory of the session whose tool call runs this task, so relative
     /// paths land where its permission check judged them. `None` outside a
-    /// tool call, where the process directory stands in.
+    /// tool call, where [`working_dir`] falls back to the host's directory.
     pub(crate) session_dir: Option<PathBuf>,
     read_only: bool,
 }
@@ -1088,12 +1088,20 @@ pub(crate) fn command_depth(lua: &Lua) -> u8 {
         .map_or(0, |handle| lock_cell(&handle).command_depth)
 }
 
+/// The directory of the one session a host serves, for plugin code that runs
+/// outside a tool call. Absent on a host that serves the whole process.
+struct HostSessionDir(PathBuf);
+
 /// Where a relative path resolves: the session directory of the tool call
-/// running now, else the process directory.
+/// running now, else the host's session, else the process directory.
 pub(crate) fn working_dir(lua: &Lua) -> io::Result<PathBuf> {
     let session_dir = lua
         .app_data_ref::<TaskHandle>()
-        .and_then(|handle| lock_cell(&handle).session_dir.clone());
+        .and_then(|handle| lock_cell(&handle).session_dir.clone())
+        .or_else(|| {
+            lua.app_data_ref::<HostSessionDir>()
+                .map(|host| host.0.clone())
+        });
     session_dir.map_or_else(std::env::current_dir, Ok)
 }
 
@@ -1517,6 +1525,7 @@ impl LuaRuntime {
         hint_writer: HintWriter,
         jit: bool,
         plugin_rules: Arc<PluginRuleStore>,
+        session_dir: Option<PathBuf>,
     ) -> Result<Self, PluginError> {
         let lua = Lua::new();
         let compiler = install_compiler(&lua, jit);
@@ -1557,6 +1566,9 @@ impl LuaRuntime {
         lua.set_app_data(HintStore::new());
         lua.set_app_data(hint_writer);
         lua.set_app_data(Arc::clone(&registry));
+        if let Some(dir) = session_dir {
+            lua.set_app_data(HostSessionDir(dir));
+        }
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
         {
@@ -2810,6 +2822,7 @@ pub fn spawn(
     lib: &'static Dir<'static>,
     jit: bool,
     plugin_rules: Arc<PluginRuleStore>,
+    session_dir: Option<PathBuf>,
 ) -> Result<LuaThread, PluginError> {
     SPAWNED_RUNTIMES.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = flume::unbounded::<Request>();
@@ -2837,6 +2850,7 @@ pub fn spawn(
                 hint_writer,
                 jit,
                 plugin_rules,
+                session_dir,
             ) {
                 Ok(r) => {
                     let _ = init_tx.send(Ok(()));
