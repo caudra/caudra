@@ -1344,8 +1344,8 @@ version = 6
 # Type: string[].
 # services = ["workbench", "terminal", "browser"]
 
-# Links the TUI to a `caudra serve` of the same state on this machine through
-# its socket.
+# Links `caudra node` and the TUI to a `caudra serve` of the same state on this
+# machine, through that server's socket.
 # Type: bool.
 # auto_local = true
 

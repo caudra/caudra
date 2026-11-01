@@ -562,6 +562,28 @@ caudra serve nodes revoke <id>
 
 Starts your [web server](/docs/serve/) on loopback and prints `Caudra server ready`, then a sign-in link. It serves the [web UI](/docs/serve/#web-ui). It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features), as does `caudra serve pair`. While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, then exits with code 0, or 2 when the two versions differ. `--replace` stops the running server and starts in its place. `--port` defaults to `22837`, or `22838` in debug builds, and `0` picks any free port. `--bind` takes another IP address, such as `::1`, one address of this machine, or `0.0.0.0` or `::` for every address, so that [other devices](/docs/serve/#another-device) reach the server. On an address beyond loopback, it also prints a sign-in link for another device at each address that device reaches. `caudra serve pair` prints a sign-in link for another device. `caudra serve pair --node` prints a command that pairs another Caudra process with the server, `caudra serve nodes list` lists the paired processes, and `caudra serve nodes revoke` closes a process's links and refuses it from then on, as [Linked processes](/docs/serve/#linked-processes-experimental) describes.
 
+### `caudra link`
+
+```bash
+caudra link '<url>' --label box
+caudra link
+caudra link list
+caudra link status [<hub>]
+caudra link remove <hub>
+```
+
+Pairs this machine with the hub whose invitation `<url>` is, as `caudra serve pair --node` prints it there. `--label` names the hub, which is its host and port otherwise. `caudra link list`, or `caudra link` alone, prints each paired hub's id, label, and URL. `caudra link status` prints each hub's label and whether it is `paired`, `pending`, `expired`, or `revoked`, with the time. `caudra link remove` forgets a hub by id or label, so that `caudra node` closes its link and never dials it again. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+
+### `caudra node`
+
+```bash
+caudra node
+caudra node --root ~/projects --root ~/notes
+caudra node --hub box
+```
+
+Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its roots and the [`[link]`](/docs/configuration/#link) policy, and prints `Caudra node ready`. Each `--root` replaces `[link] roots`, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+
 ### `caudra index`
 
 ```bash

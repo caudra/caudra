@@ -203,13 +203,13 @@ impl Dialer {
                     if let Some(end) = self.serve(&hub, *session, epoch).await? {
                         return Ok(end);
                     }
-                    print_line(format!("{LOST_LINE} {hub}; {DIALING_AGAIN}"));
+                    print_line(format!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
                 }
                 Tried::Unreachable(error) => {
                     refusals = 0;
                     if let LinkError::Refused { status, said } = &error {
                         tracing::warn!(%hub, status, said, "a hub answered without linking");
-                        let line = format!("{error}; {DIALING_AGAIN}");
+                        let line = format!("{error}, {DIALING_AGAIN}");
                         if told.as_ref() != Some(&line) {
                             print_line(format_args!("{hub}: {line}"));
                             told = Some(line);

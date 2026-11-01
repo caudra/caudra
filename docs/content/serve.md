@@ -462,6 +462,31 @@ The server sends a request for a node over its link. It first drops the browser'
 
 When a node's link ends, its sessions stay in the sidebar as offline, since they may still run there, and its chat sockets close with code `4001`. Revoking a node closes them with `4003`, and a link protocol version that does not match closes them with `4006`. The server's own sessions keep running.
 
+### Run a node
+
+On the machine you want to link, run the `caudra link` command that `caudra serve pair --node` printed, then start the node:
+
+```bash
+caudra link '<url>' --label box
+caudra node --root ~/projects
+```
+
+`caudra link <url>` pairs this machine with the server, which is the node's hub, and keeps the hub's keys in `link/hubs.json` in the state directory. `--label` names the hub, and its host and port name it otherwise. `caudra node` links to every paired hub that has not revoked it, or to each hub a `--hub` names by id or label. It prints `Caudra node ready`, a `Linking to` line for each hub, and the directories its hubs may reach, then runs until you stop it. Both commands are experimental and need `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features).
+
+The node serves each hub its sessions, projects, files, search, terminals, and browser. A hub starts sessions, adds projects, opens terminals, and opens `file:` URLs only under the node's roots. These are each `--root`, else `[link] roots`, else the directory `caudra node` starts in. The node resolves each path, symlinks included, before it checks it, so neither `..` nor a symlink leads out. DevTools does not open for a hub, since it can read any file. A session that a hub starts or changes runs in at most `[link] max_permission_mode`, which is `auto` by default. A hub that asks for more gets an error with the reason, and `caudra serve --yolo` on the hub never raises it. With `[link] allow_new_sessions = false`, a hub reaches only the sessions the node already runs. A service that `[link] services` leaves out answers `403` with `{"error": "This machine does not serve it to hubs: [link] services leaves out terminal"}`, naming the service. [`[link]`](/docs/configuration/#link) lists every key.
+
+When a link drops, the node dials again. It waits up to half a second before the first try, and up to twice as long after each try that fails, at most 30 seconds. Each wait falls at random in the upper half of that limit, so that many nodes do not dial at once. The link sends nothing again, so a prompt or terminal input in flight when it dropped is lost. A hub that answers with an HTTP error, such as `503` while it cannot link, gets the same retries, and the node prints what the hub said. When a hub drops the handshake three times in a row, the node notes that hub as revoked and stops dialing it. `caudra node` exits once every hub it paired with has revoked it or was removed. With `[link] auto_local`, which is on by default, it also links to a `caudra serve` of its own state on this machine through that server's socket, and waits for one while none runs.
+
+```bash
+caudra link list
+caudra link status [<hub>]
+caudra link remove <hub>
+```
+
+`caudra link list`, or `caudra link` alone, prints a line for each paired hub with its id, label, and URL, two spaces apart. `caudra link status` prints each hub's label and its state. The state is `paired` and when it paired, `pending`, `expired` and when, or `revoked` and when the hub revoked this machine. `caudra link remove <hub>` forgets a hub, named by id or label. A running `caudra node` closes its link to that hub within a second and never dials it again, and the hub shows the node offline. A new invitation pairs the two again. With no hub paired, each command prints how to pair one. A name that matches no hub fails with code 1, and so does a label that two hubs share.
+
+`caudra link` and `caudra node` open this machine's key and `link/hubs.json` before they do anything else. When the state directory or one of its parents is writable by your group or by others, as Ubuntu's default umask of `002` leaves `~/.local/state`, they exit with code 1 before anything dials and print which directory to `chmod 700`.
+
 ## API
 
 The server holds one node of its own, `self`, the machine it runs on. Each [linked process](#linked-processes-experimental) is a node too, under its id. Routes for sessions, projects, worktrees, terminals, media, and the built-in browser start with `/api/n/<node>/`, so `/api/n/self/projects` lists this machine's projects. The chat socket names its node in the query, as `/api/acp?node=self`. A request without a valid credential gets `401 Unauthorized` whichever node it names, so nobody learns which ids exist. With one, a node the server does not know gets `404 Not Found`, and a paired node that is not linked now gets `503 Service Unavailable`. A chat socket that names no node gets `400 Bad Request`.

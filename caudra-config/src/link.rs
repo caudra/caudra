@@ -158,7 +158,7 @@ impl LinkConfig {
             max: None,
             env: None,
             choices: &[],
-            description: "Links the TUI to a `caudra serve` of the same state on this machine through its socket",
+            description: "Links `caudra node` and the TUI to a `caudra serve` of the same state on this machine, through that server's socket",
         },
     ];
 

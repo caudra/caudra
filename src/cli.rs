@@ -666,12 +666,12 @@ pub enum Command {
     Node {
         /// A directory hubs may start sessions in and reach files,
         /// terminals, and browser file URLs under. Repeat for more.
-        /// Replaces [link] roots; the current directory without either
+        /// Replaces [link] roots. Without either, the current directory
         #[arg(long = "root", value_name = "DIR")]
         roots: Vec<PathBuf>,
         /// A paired hub to link to, by the id or label caudra link list
-        /// prints. Repeat for more. Replaces [link] hubs; every paired hub
-        /// without either
+        /// prints. Repeat for more. Replaces [link] hubs. Without either, it
+        /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
     },
@@ -684,7 +684,7 @@ pub enum Command {
         /// The pairing URL that caudra serve pair --node printed on the hub
         #[arg(value_name = "URL")]
         url: Option<String>,
-        /// What caudra link list calls the hub; its address by default
+        /// What caudra link list calls the hub, its address by default
         #[arg(long, requires = "url")]
         label: Option<String>,
     },

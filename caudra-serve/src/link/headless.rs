@@ -67,13 +67,13 @@ pub enum NodeError {
     #[error("{NO_PAIRED_HUB_LINE}")]
     NoHubs,
     #[error(
-        "no hub named {0} is paired with this machine; caudra link list shows the ones that are"
+        "no hub named {0} is paired with this machine. caudra link list shows the ones that are"
     )]
     NoSuchHub(String),
-    #[error("more than one hub is labelled {0}; name one by the id caudra link list shows")]
+    #[error("more than one hub is labelled {0}. Name one by the id caudra link list shows")]
     AmbiguousHub(String),
     #[error(
-        "hub {0} revoked this machine; run caudra link remove {0}, then pair again with a new invitation"
+        "hub {0} revoked this machine. Run caudra link remove {0}, then pair again with a new invitation"
     )]
     RevokedHub(String),
     #[error(transparent)]
