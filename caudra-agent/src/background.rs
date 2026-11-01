@@ -280,8 +280,6 @@ struct State {
     cancels: BTreeMap<String, CancelTrigger>,
     claims: HashMap<String, u64>,
     next_claim: u64,
-    /// Where the user's answer to each open deferred question goes, by task id.
-    answers: HashMap<String, flume::Sender<String>>,
     /// How each running agent invocation is steered.
     guidance: HashMap<String, Guidance>,
     generation: u64,
@@ -787,7 +785,6 @@ impl BackgroundTasks {
                 cancels: BTreeMap::new(),
                 claims: HashMap::new(),
                 next_claim: 0,
-                answers: HashMap::new(),
                 guidance: HashMap::new(),
                 generation,
                 open: true,
@@ -1991,10 +1988,11 @@ impl BackgroundTasks {
             !matches!(
                 envelope.event,
                 AgentEvent::Question(_)
-                    | AgentEvent::QuestionClosed
+                    | AgentEvent::QuestionClosed { .. }
+                    | AgentEvent::QuestionResolved { .. }
                     | AgentEvent::PermissionRequest(_)
                     | AgentEvent::PermissionRequestUpdated(_)
-                    | AgentEvent::AuthRequired
+                    | AgentEvent::AuthRequired { .. }
             ) || current_event(&state, record)
         })
     }
@@ -7169,7 +7167,9 @@ mod tests {
             }));
             assert!(!fixture.tasks.owns_event(&envelope));
             envelope.task = Some(origin);
-            envelope.event = AgentEvent::AuthRequired;
+            envelope.event = AgentEvent::AuthRequired {
+                request_id: String::new(),
+            };
             assert!(fixture.tasks.owns_event(&envelope));
             fixture.tasks.stop().await.unwrap();
             assert!(!fixture.tasks.owns_event(&envelope));
@@ -8336,7 +8336,9 @@ mod tests {
             let fixture = Fixture::new().await;
             fixture.launch().await;
             let mut interaction = fixture.events.recv_async().await.unwrap();
-            interaction.event = AgentEvent::AuthRequired;
+            interaction.event = AgentEvent::AuthRequired {
+                request_id: String::new(),
+            };
             assert!(fixture.tasks.event_is_current(&interaction));
             fixture.tasks.shutdown().await.unwrap();
             assert!(!fixture.tasks.event_is_current(&interaction));

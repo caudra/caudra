@@ -6,6 +6,7 @@ mod settings;
 pub(crate) mod shared_queue;
 mod workflow;
 
+use caudra_agent::AnswerBroker;
 use std::collections::HashSet;
 use std::mem;
 use std::path::PathBuf;
@@ -260,7 +261,7 @@ pub(crate) enum AgentCommand {
     CacheWarming(CacheWarmingMode),
 }
 
-/// Input channels (`cmd_tx`, `answer_tx`, `queue`) are per-agent, so an old
+/// Input channels (`cmd_tx`, `queue`) are per-agent, so an old
 /// loop can never steal new input. The output channel (`agent_tx`/`agent_rx`)
 /// is per-tab: `respawn` reuses it, so anyone still holding a sender (a Lua
 /// restore reply, a click, an old agent winding down) can always deliver.
@@ -269,7 +270,7 @@ pub(crate) struct AgentHandles {
     pub(crate) cmd_tx: flume::Sender<AgentCommand>,
     pub(crate) agent_rx: flume::Receiver<Envelope>,
     pub(crate) agent_tx: flume::Sender<Envelope>,
-    pub(crate) answer_tx: flume::Sender<String>,
+    pub(crate) answers: Arc<AnswerBroker>,
     pub(crate) history: SharedHistory,
     /// The rewrite generation the agent's history was restored in.
     rewrite_generation: u64,
@@ -433,6 +434,7 @@ impl AgentHandles {
     /// run it interrupts reaches them.
     pub(crate) fn shutdown_workflow(&mut self) {
         self.shutdown_automations();
+        self.answers.close();
         if let Some(background) = self.background.take()
             && let Err(error) = smol::block_on(background.shutdown())
         {
@@ -535,7 +537,7 @@ impl AgentHandles {
             fence.dispatch_allowed()
                 && sandbox.is_none_or(|id| gate.lock().is_ok_and(|gate| gate.blocker(id).is_none()))
         }));
-        app.answer_tx = Some(self.answer_tx.clone());
+        app.answers = Some(Arc::clone(&self.answers));
         app.cmd_tx = Some(self.cmd_tx.clone());
         app.shared_history = Some(Arc::clone(&self.history));
         app.agent_rewrite_generation = self.rewrite_generation;
@@ -901,7 +903,7 @@ fn spawn_agent_internal(
         })
     });
     let (cmd_tx, cmd_rx) = flume::unbounded::<AgentCommand>();
-    let (answer_tx, answer_rx) = match &workflow {
+    let answers = match &workflow {
         WorkflowSlot::Reuse(current) => current.answer_channel(),
         WorkflowSlot::Fresh(_) => answer_channel(),
     };
@@ -962,7 +964,7 @@ fn spawn_agent_internal(
                         prompt_profiles: &prompt_profiles,
                         task_prompt_profile_name: Arc::clone(&task_prompt_profile_name),
                         context_publisher: context_publisher.clone(),
-                        answer: (answer_tx.clone(), Arc::clone(&answer_rx)),
+                        answer: Arc::clone(&answers),
                         events: agent_tx.clone(),
                         path_locks: Arc::clone(&path_locks),
                         changes: change_recorder.load_full().as_deref().cloned(),
@@ -991,7 +993,7 @@ fn spawn_agent_internal(
         mcp_handle.clone(),
         Arc::clone(permissions),
         agent_tx.clone(),
-        answer_rx,
+        Arc::clone(&answers),
         queue_rx,
         Arc::clone(&cancel_map),
         control.clone(),
@@ -1042,7 +1044,7 @@ fn spawn_agent_internal(
         cmd_tx,
         agent_rx,
         agent_tx,
-        answer_tx,
+        answers,
         history: shared_history,
         rewrite_generation,
         btw_prompt,
@@ -2222,6 +2224,37 @@ mod tests {
         assert!(!Arc::ptr_eq(&handles.execution_mode, &old_mode));
         assert!(!Arc::ptr_eq(&handles.effective_model_slot, &old_route));
         assert_eq!(app.execution_agent_mode(), expected);
+    }
+
+    #[test]
+    fn a_workflow_question_stays_answerable_after_the_main_loop_respawns() {
+        let mut app = crate::app::tests::test_app();
+        Arc::make_mut(&mut app.state.session)
+            .save(&app.storage)
+            .unwrap();
+        let (mut handles, model_slot, permissions) = stub_spawn_with_session(
+            Vec::new(),
+            Some(SessionRef::from(app.state.session.id)),
+            None,
+            Some(app.storage.clone()),
+        );
+        let broker = handles.workflow.as_ref().unwrap().answer_channel();
+        let question = smol::block_on(broker.ask(
+            &caudra_agent::EventSender::new(flume::unbounded().0, 0),
+            caudra_agent::types::QuestionEvent::default(),
+        ));
+
+        respawn(&mut handles, &model_slot, &permissions, &mut app);
+
+        assert!(
+            app.answers
+                .as_ref()
+                .unwrap()
+                .answer(question.request_id(), PROBE_TEXT.into())
+        );
+        assert_eq!(question.try_recv().unwrap(), PROBE_TEXT);
+        handles.shutdown_workflow();
+        smol::block_on(handles.into_task().cancel());
     }
 
     #[test_case(AgentMode::Build, true, false; "build_automatic_keeps_committed_route")]

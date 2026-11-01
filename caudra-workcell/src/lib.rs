@@ -4961,6 +4961,7 @@ impl ShellProgressSink for NativeProgressSink {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use caudra_agent::AnswerBroker;
     use caudra_agent::agent::mention_preamble;
     use caudra_agent::agent::tool_dispatch::{self, Emit};
     use caudra_agent::background::{BackgroundTasks, JobScope, ShellLive};
@@ -5017,7 +5018,6 @@ mod tests {
     use caudra_workspace::{OperationHandle, OperationId, OperationProgress, SequenceMetadata};
     use futures_lite::io::{AsyncReadExt, AsyncWriteExt};
     use serde_json::json;
-    use smol::lock::Mutex as AsyncMutex;
     use smol::net::TcpListener;
     use std::any::TypeId;
     use std::fs;
@@ -5187,8 +5187,7 @@ mod tests {
             let mut ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
             let (events_tx, events) = flume::unbounded();
             ctx.event_tx = EventSender::new(events_tx, 0);
-            let (_response_tx, response_rx) = flume::unbounded();
-            ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(response_rx)));
+            ctx.answers = Some(Arc::default());
             ctx.jobs = Some(scope.clone());
             ctx.session_id = Some(SessionRef::from_id(session.id));
             ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(dir.clone())));
@@ -7245,8 +7244,7 @@ mod tests {
         request: &PermissionRequest,
         events: &EventSender,
     ) -> Result<(), PermissionError> {
-        let (_sender, receiver) = flume::unbounded();
-        let responses = AsyncMutex::new(receiver);
+        let responses = AnswerBroker::default();
         let intent = PermissionIntent::new(
             PermissionScopes {
                 scopes: request.scopes.clone(),
@@ -9407,16 +9405,13 @@ mod tests {
         ));
         permissions.set_seed_mode(permission_mode);
         let (tx, events) = flume::unbounded::<Envelope>();
-        let (_responses, responses) = flume::unbounded();
         let mut ctx = standalone_tool_ctx(
             &mode,
             &EventSender::new(tx, 0),
             CancelToken::none(),
             Arc::clone(&permissions),
             Arc::new(FileReadTracker::new()),
-            answer
-                .is_some()
-                .then(|| Arc::new(AsyncMutex::new(responses))),
+            answer.is_some().then(Arc::default),
             Arc::clone(&registry),
         );
         ctx.hosted = Some(HostedCall::new(

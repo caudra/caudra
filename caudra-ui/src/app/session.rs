@@ -735,7 +735,6 @@ impl App {
         self.chats.push(main);
         self.active_chat = 0;
         self.chat_index.clear();
-        self.subagent_answers.clear();
         self.subagent_steers.clear();
         self.subagent_controls.clear();
         self.pending_subagent_steers.clear();

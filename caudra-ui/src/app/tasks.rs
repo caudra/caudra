@@ -427,7 +427,6 @@ impl App {
                         model: None,
                         thinking: None,
                         fast: false,
-                        answer_tx: None,
                         steer_tx: None,
                         control: None,
                     });
@@ -754,7 +753,6 @@ impl App {
             self.preserve_unconsumed_steers(&task_id);
         }
         self.chat_index.retain(|id, _| owned.contains(id));
-        self.subagent_answers.retain(|id, _| owned.contains(id));
         self.subagent_steers.retain(|id, _| owned.contains(id));
         self.subagent_controls.retain(|id, _| owned.contains(id));
         self.subagent_replacements
@@ -1111,7 +1109,9 @@ pub(super) fn task_response_current(
 ) -> bool {
     background.is_some_and(|background| {
         background.event_is_current(&Envelope {
-            event: AgentEvent::AuthRequired,
+            event: AgentEvent::AuthRequired {
+                request_id: String::new(),
+            },
             subagent: None,
             run_id: BACKGROUND_EVENT_RUN_ID,
             workflow: None,
@@ -1188,7 +1188,6 @@ impl App {
                         model: None,
                         thinking: None,
                         fast: false,
-                        answer_tx: None,
                         steer_tx: None,
                         control: None,
                     });

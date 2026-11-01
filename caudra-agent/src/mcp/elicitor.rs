@@ -11,8 +11,6 @@
 use std::io;
 use std::sync::Arc;
 
-use async_lock::{Mutex, MutexGuard};
-use flume::Receiver;
 use serde_json::{Map, Value};
 use tracing::warn;
 
@@ -20,18 +18,18 @@ use super::call::{ElicitMode, ElicitRequest, ElicitResponse, Elicitor};
 use super::elicitation::{ElicitAction, ElicitForm};
 use super::kind::McpServerKind;
 use super::transport::BoxFuture;
+use crate::AnswerBroker;
+use crate::EventSender;
+use crate::answers::PendingAnswer;
 use crate::autopilot::AutopilotHandle;
 use crate::autopilot::question::QuestionDelegate;
 use crate::cancel::CancelToken;
 use crate::tools::ToolContext;
-use crate::tools::native::question::{
-    Reply, asked_by_main_agent, drop_stale_replies, wait_for_answer,
-};
+use crate::tools::native::question::{Reply, asked_by_main_agent, wait_for_answer};
 use crate::types::{
     Answerer, AskedQuestion, QUESTION_ACCEPTED_REPLY, QUESTION_DECLINED_REPLY,
     QUESTION_DISMISSED_REPLY, QuestionEvent, QuestionSource,
 };
-use crate::{AgentEvent, EventSender};
 
 /// How many times a form is put to the user before an answer it cannot take
 /// ends it.
@@ -58,7 +56,7 @@ type OpenUrl = fn(&str) -> io::Result<()>;
 /// One call's elicitor: the answer channel, where questions go, and whether
 /// autopilot may answer in the user's place.
 pub struct FormElicitor {
-    replies: Arc<Mutex<Receiver<String>>>,
+    replies: Arc<AnswerBroker>,
     event_tx: EventSender,
     cancel: CancelToken,
     autopilot: Option<AutopilotHandle>,
@@ -74,31 +72,13 @@ struct Asked<'a> {
     message: String,
 }
 
-/// Closes the question in the front end if the wait for its answer is
-/// dropped: the server withdrew it, or the call ended first.
-struct Shown<'a>(Option<&'a EventSender>);
-
-impl Shown<'_> {
-    fn answered(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for Shown<'_> {
-    fn drop(&mut self) {
-        if let Some(event_tx) = self.0 {
-            event_tx.try_send(AgentEvent::QuestionClosed);
-        }
-    }
-}
-
 impl FormElicitor {
     /// A call made without an answer channel gets none, so its servers'
     /// questions are declined rather than left waiting. A subagent's call
     /// holds the channel its parent relays answers on.
     pub fn for_call(ctx: &ToolContext) -> Option<Self> {
         Some(Self {
-            replies: Arc::clone(ctx.user_response_rx.as_ref()?),
+            replies: Arc::clone(ctx.answers.as_ref()?),
             event_tx: ctx.event_tx.clone(),
             cancel: ctx.cancel.clone(),
             autopilot: ctx.permissions.autopilot(),
@@ -128,12 +108,12 @@ impl FormElicitor {
 
     /// Asks the user to open `url`, and opens it once they agree.
     async fn open(&self, asked: &Asked<'_>, url: String) -> ElicitResponse {
-        let replies = self.lock_replies().await;
-        let shown = self.show(asked, Vec::new(), asked.message.clone(), Some(url.clone()));
+        let replies = self
+            .show(asked, Vec::new(), asked.message.clone(), Some(url.clone()))
+            .await;
         let Ok(reply) = replies.recv_async().await else {
             return ElicitResponse::unanswered(ElicitAction::Cancel);
         };
-        shown.answered();
         let action = sentinel_action(&reply).unwrap_or(ElicitAction::Cancel);
         if action == ElicitAction::Accept
             && let Err(error) = (self.open_url)(&url)
@@ -147,23 +127,20 @@ impl FormElicitor {
     /// or dismissed. An answer it cannot take puts it again with the reason
     /// ahead of the server's message, at most [`MAX_FORM_ATTEMPTS`] times.
     async fn fill(&self, asked: &Asked<'_>, form: &ElicitForm) -> ElicitResponse {
-        let replies = self.lock_replies().await;
         let questions = form.questions();
         let mut delegate = self.delegate(asked, form, &questions);
         let mut message = asked.message.clone();
         for _ in 0..MAX_FORM_ATTEMPTS {
-            let shown = self.show(asked, questions.clone(), message, None);
+            let replies = self.show(asked, questions.clone(), message, None).await;
             let fit = |picked: &[Vec<String>]| form.content(picked);
             let wait = wait_for_answer(&replies, delegate.take(), &self.cancel, fit);
             let raw = match wait.await {
                 Some(Reply::Human(raw)) => raw,
                 Some(Reply::Autopilot(content)) => {
-                    shown.answered();
                     return accepted(form, content, Answerer::Autopilot);
                 }
                 None => return ElicitResponse::unanswered(ElicitAction::Cancel),
             };
-            shown.answered();
             let picked = match sentinel_action(&raw) {
                 Some(ElicitAction::Accept) => Vec::new(),
                 Some(action) => return ElicitResponse::unanswered(action),
@@ -183,16 +160,6 @@ impl FormElicitor {
             "gave up on an MCP form none of the answers fit"
         );
         ElicitResponse::unanswered(ElicitAction::Cancel)
-    }
-
-    /// The channel, held for the whole request so nothing else consumes its
-    /// reply, with any reply to an earlier form autopilot took dropped.
-    async fn lock_replies(&self) -> MutexGuard<'_, Receiver<String>> {
-        let replies = self.replies.lock().await;
-        if self.autopilot.is_some() {
-            drop_stale_replies(&replies);
-        }
-        replies
     }
 
     /// Autopilot answers only a plain form the main agent's call raised: never
@@ -222,26 +189,29 @@ impl FormElicitor {
         ))
     }
 
-    fn show(
+    async fn show(
         &self,
         asked: &Asked<'_>,
         questions: Vec<AskedQuestion>,
         message: String,
         url: Option<String>,
-    ) -> Shown<'_> {
-        self.event_tx
-            .try_send(AgentEvent::Question(Box::new(QuestionEvent {
-                questions,
-                source: Some(QuestionSource::Mcp {
-                    server: asked.server.to_owned(),
-                    kind: asked.kind,
-                    message,
-                    url,
-                }),
-                call_id: self.tool_use_id.clone(),
-                ..QuestionEvent::default()
-            })));
-        Shown(Some(&self.event_tx))
+    ) -> PendingAnswer {
+        self.replies
+            .ask(
+                &self.event_tx,
+                QuestionEvent {
+                    questions,
+                    source: Some(QuestionSource::Mcp {
+                        server: asked.server.to_owned(),
+                        kind: asked.kind,
+                        message,
+                        url,
+                    }),
+                    call_id: self.tool_use_id.clone(),
+                    ..QuestionEvent::default()
+                },
+            )
+            .await
     }
 }
 
@@ -276,10 +246,12 @@ fn accepted(form: &ElicitForm, content: Map<String, Value>, by: Answerer) -> Eli
 
 #[cfg(test)]
 mod tests {
+    use flume::Receiver;
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::future::Future;
     use std::path::PathBuf;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use caudra_config::PermissionsConfig;
@@ -299,7 +271,7 @@ mod tests {
     use crate::permissions::PermissionManager;
     use crate::tools::test_support::{stub_ctx, stub_ctx_with_permissions};
     use crate::types::AutopilotEvent;
-    use crate::{AgentMode, Envelope};
+    use crate::{AgentEvent, AgentMode, Envelope};
 
     const SERVER: &str = "deploys";
     const MESSAGE: &str = "Where should the release go?";
@@ -358,7 +330,7 @@ cat >/dev/null
     struct Session {
         ctx: ToolContext,
         events: Receiver<Envelope>,
-        replies: flume::Sender<String>,
+        request_id: Mutex<String>,
     }
 
     impl Session {
@@ -373,12 +345,11 @@ cat >/dev/null
             let (raw_tx, events) = flume::unbounded();
             ctx.event_tx = EventSender::new(raw_tx, 0);
             ctx.tool_use_id = Some(MCP_CALL.into());
-            let (replies, rx) = flume::unbounded();
-            ctx.user_response_rx = Some(Arc::new(Mutex::new(rx)));
+            ctx.answers = Some(Arc::default());
             Self {
                 ctx,
                 events,
-                replies,
+                request_id: Mutex::default(),
             }
         }
 
@@ -406,6 +377,9 @@ cat >/dev/null
         async fn next(&self, wanted: impl Fn(&AgentEvent) -> bool) -> AgentEvent {
             loop {
                 let event = self.events.recv_async().await.unwrap().event;
+                if let AgentEvent::Question(question) = &event {
+                    *self.request_id.lock().unwrap() = question.request_id.clone();
+                }
                 if wanted(&event) {
                     return event;
                 }
@@ -433,7 +407,13 @@ cat >/dev/null
         }
 
         fn reply(&self, reply: &str) {
-            self.replies.send(reply.to_owned()).unwrap();
+            assert!(
+                self.ctx
+                    .answers
+                    .as_ref()
+                    .unwrap()
+                    .answer(&self.request_id.lock().unwrap(), reply.to_owned())
+            );
         }
 
         fn answer(&self, labels: &[&str]) {
@@ -443,7 +423,7 @@ cat >/dev/null
         fn closed(&self) -> bool {
             self.events
                 .drain()
-                .any(|envelope| matches!(envelope.event, AgentEvent::QuestionClosed))
+                .any(|envelope| matches!(envelope.event, AgentEvent::QuestionClosed { .. }))
         }
     }
 
@@ -598,7 +578,13 @@ cat >/dev/null
 
         assert_eq!(asked, MAX_FORM_ATTEMPTS);
         assert_eq!(response, ElicitResponse::unanswered(ElicitAction::Cancel));
-        assert!(session.events.is_empty(), "no form is put after the last");
+        assert!(
+            session
+                .events
+                .drain()
+                .all(|event| matches!(event.event, AgentEvent::QuestionResolved { .. })),
+            "no form is put after the last"
+        );
     }
 
     #[test_case(QUESTION_ACCEPTED_REPLY, ElicitAction::Accept, &[URL] ; "accepted_opens_it")]
@@ -745,7 +731,7 @@ cat >/dev/null
     fn only_a_call_someone_can_answer_gets_an_elicitor(channel: bool, asks: bool) -> bool {
         let mut ctx = stub_ctx(&AgentMode::Build);
         if channel {
-            ctx.user_response_rx = Some(Arc::new(Mutex::new(flume::unbounded().1)));
+            ctx.answers = Some(Arc::default());
         }
         let factory = asks.then(|| Arc::new(QuestionForms) as Arc<dyn ElicitorFactory>);
         let mcp = stub_session(&[]).with_elicitors(factory);

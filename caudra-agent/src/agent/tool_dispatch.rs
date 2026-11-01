@@ -1229,7 +1229,7 @@ async fn run_inner(
             owned.steering_observations = None;
             owned.steering_order.clear();
             owned.live_sink = None;
-            owned.user_response_rx = None;
+            owned.answers = None;
             owned.tool_use_id = Some(id.clone());
             let pending_report = Arc::new(PendingShellReport::default());
             let settlement = ShellSettlement {
@@ -1955,7 +1955,7 @@ async fn enforce_permission(
                 intent,
                 input,
                 &ctx.event_tx,
-                ctx.user_response_rx.as_deref(),
+                ctx.answers.as_deref(),
                 id,
                 &ctx.cancel,
                 ctx.mode.plan_path(),
@@ -1974,7 +1974,7 @@ async fn enforce_permission(
                 &scopes,
                 input,
                 &ctx.event_tx,
-                ctx.user_response_rx.as_deref(),
+                ctx.answers.as_deref(),
                 id,
                 &ctx.cancel,
                 ctx.mode.plan_path(),
@@ -2544,7 +2544,7 @@ mod tests {
                     assert!(ctx.steering_observations.is_none());
                     assert!(ctx.steering_order.is_empty());
                     assert!(ctx.live_sink.is_none());
-                    assert!(ctx.user_response_rx.is_none());
+                    assert!(ctx.answers.is_none());
                 }
                 ctx.event_tx.try_send(AgentEvent::ToolAnnotation {
                     id: SHELL_CALL.into(),
@@ -3331,8 +3331,7 @@ mod tests {
             fixture.ctx.steering_observations = Some(observations.clone());
             fixture.ctx.steering_order = vec![0];
             fixture.ctx.live_sink = Some(flume::unbounded().0);
-            fixture.ctx.user_response_rx =
-                Some(Arc::new(async_lock::Mutex::new(flume::unbounded().1)));
+            fixture.ctx.answers = Some(Arc::default());
             let done = fixture.dispatch().await;
             assert!(!done.is_error, "{}", done.output.as_text());
             assert!(done.accounting.outcome.is_none());
@@ -5865,8 +5864,7 @@ mod tests {
             );
             let (event_tx, event_rx) = flume::unbounded();
             ctx.event_tx = crate::EventSender::new(event_tx, 0);
-            let (_response_tx, response_rx) = flume::unbounded();
-            ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(response_rx)));
+            ctx.answers = Some(Arc::default());
             let registry = Arc::new(ToolRegistry::new());
             registry
                 .register(

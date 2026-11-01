@@ -1613,7 +1613,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -1659,7 +1658,9 @@ mod tests {
     fn a_workflow_agents_auth_failure_is_not_swallowed() {
         let mut app = scripted_app();
 
-        app.update(workflow_agent_envelope(AgentEvent::AuthRequired));
+        app.update(workflow_agent_envelope(AgentEvent::AuthRequired {
+            request_id: String::new(),
+        }));
 
         assert_eq!(
             app.status_bar.flash_text(),

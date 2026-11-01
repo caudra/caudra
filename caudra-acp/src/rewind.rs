@@ -297,7 +297,6 @@ mod tests {
     use super::*;
     use crate::commands::COMPACT_COMMAND;
     use crate::errors::SESSION_ENDED;
-    use crate::outbound::AskKind;
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI, PROMPT_ID,
         TestServer, project_dir, state_dir, web_fixture,
@@ -322,7 +321,7 @@ mod tests {
 
     #[test]
     fn a_rewind_while_the_session_waits_on_its_client_is_refused() {
-        let mut test = TestServer::with_ask(AskKind::Elicitation);
+        let mut test = TestServer::with_ask(crate::test_support::elicitation_ask());
         let target = json!({"sessionId": test.sid, "messageId": CaudraId::generate()});
 
         test.server.handle_message(request(SESSION_REWIND, target));
@@ -334,7 +333,7 @@ mod tests {
 
     #[test]
     fn a_retry_while_the_session_waits_on_its_client_is_refused() {
-        let mut test = TestServer::with_ask(AskKind::Elicitation);
+        let mut test = TestServer::with_ask(crate::test_support::elicitation_ask());
 
         test.server
             .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));

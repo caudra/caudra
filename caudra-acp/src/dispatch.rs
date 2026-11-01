@@ -1071,7 +1071,7 @@ impl Server {
                 continue;
             };
             match state.outbound.answer(&state.pending, id, from) {
-                Answer::First { kind, replaced } => return settle(state, id, kind, raw, replaced),
+                Answer::First { kind, replaced } => return settle(state, kind, raw, replaced),
                 Answer::Late => {
                     return debug!(id, connection = %from, "another connection answered first");
                 }
@@ -1275,7 +1275,6 @@ mod tests {
     use super::*;
     use crate::asks::{
         McpElicitor, McpElicitors, PermissionAsker, ask_permission, resolve_presented_permission,
-        untagged,
     };
     use crate::claims::ClaimedRoot;
     use crate::errors::{
@@ -1381,8 +1380,7 @@ mod tests {
         let request_id = request_id.to_owned();
         let scope = scope.to_owned();
         let task = smol::spawn(async move {
-            let (_legacy_tx, legacy_rx) = flume::unbounded();
-            let legacy_rx = smol::lock::Mutex::new(legacy_rx);
+            let legacy_rx = caudra_agent::AnswerBroker::default();
             manager
                 .enforce(
                     &caudra_config::ToolKey::native("bash"),
@@ -1442,10 +1440,16 @@ mod tests {
 
             test.server.handle_response(&allow_once(ANSWERED_ID));
             assert!(task.await);
-            assert!(test.answers.is_empty(), "permission bypasses answer_tx");
+            assert!(
+                test.answers.try_recv().is_err(),
+                "permission bypasses answer_tx"
+            );
 
             test.server.handle_response(&allow_once(ANSWERED_ID));
-            assert!(test.answers.is_empty(), "a replayed answer is dropped");
+            assert!(
+                test.answers.try_recv().is_err(),
+                "a replayed answer is dropped"
+            );
         });
     }
 
@@ -1474,7 +1478,7 @@ mod tests {
 
             assert!(!first.await);
             assert!(second.await);
-            assert!(test.answers.is_empty());
+            assert!(test.answers.try_recv().is_err());
         });
     }
 
@@ -1508,12 +1512,12 @@ mod tests {
 
             assert!(first.await);
             assert!(second.await);
-            assert!(test.answers.is_empty());
+            assert!(test.answers.try_recv().is_err());
             let cancelled = test.frames.recv_async().await.unwrap().message();
             assert_eq!(cancelled["method"], "$/cancel_request");
             assert_eq!(cancelled["params"]["requestId"], UNKNOWN_ID);
             test.server.handle_response(&allow_once(UNKNOWN_ID));
-            assert!(test.answers.is_empty());
+            assert!(test.answers.try_recv().is_err());
         });
     }
 
@@ -1521,7 +1525,6 @@ mod tests {
     const HELD_LINE: usize = 4 * 1024;
     const HELD_CALL_BYTES: usize = 6 * 1024;
     const PERMISSION_METHOD: &str = "session/request_permission";
-    const CANCELLED_FORM: &str = r#"{"action":"cancel"}"#;
 
     /// The permission the broker asks of the session's client while no
     /// connection is attached, on the card `call` names.
@@ -1616,7 +1619,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let state = test.session();
         state.outbound.detach(|_| true);
-        let (answer, answered) = flume::bounded(1);
+        let answered = crate::test_support::pending_answer(&state.handle.answers);
         let held = AgentRequest::RequestPermissionRequest(RequestPermissionRequest::new(
             test.sid.clone(),
             ToolCallUpdate::new(
@@ -1629,7 +1632,10 @@ mod tests {
             .outbound
             .ask(
                 &state.pending,
-                AskKind::McpElicitation(answer),
+                AskKind::Elicitation {
+                    request_id: answered.request_id().to_owned(),
+                    reply: crate::elicitation::ReplyFormat::Mcp,
+                },
                 Rendering::Permission,
                 held,
                 None,
@@ -1639,8 +1645,10 @@ mod tests {
 
         reopen_from(&mut test, page, SESSION_RESUME);
 
-        let cancelled: Value = serde_json::from_str(CANCELLED_FORM).unwrap();
-        assert_eq!(answered.try_recv(), Ok(cancelled));
+        assert_eq!(
+            answered.try_recv().as_deref(),
+            Ok(caudra_agent::types::QUESTION_DISMISSED_REPLY)
+        );
         assert_eq!(permission_asked(&page_frames), None);
         assert!(locked(&test.session().pending).asks.is_empty());
     }
@@ -1673,7 +1681,7 @@ mod tests {
 
         test.server.handle_response(&allow_once(ANSWERED_ID));
         assert!(
-            test.answers.is_empty(),
+            test.answers.try_recv().is_err(),
             "the cancelled turn owns that answer"
         );
     }
@@ -1771,12 +1779,11 @@ mod tests {
 
     #[test]
     fn cancel_withdraws_every_outstanding_ask() {
-        let (mcp_answer, mcp_answered) = flume::bounded(1);
         let mut test = TestServer::with_asks(
             permission_manager(),
             HashMap::from([
                 (ANSWERED_ID, permission_ask(CAUDRA_REQUEST_ID)),
-                (UNKNOWN_ID, AskKind::McpElicitation(mcp_answer)),
+                (UNKNOWN_ID, crate::test_support::elicitation_ask()),
             ]),
         );
 
@@ -1793,7 +1800,10 @@ mod tests {
         withdrawn.sort_unstable();
         assert_eq!(withdrawn, [ANSWERED_ID, UNKNOWN_ID]);
         assert!(locked(&test.session().pending).asks.is_empty());
-        assert_eq!(mcp_answered.try_recv(), Ok(Value::Null));
+        assert_eq!(
+            test.answers.try_recv().as_deref(),
+            Ok(caudra_agent::types::QUESTION_DISMISSED_REPLY)
+        );
     }
 
     /// A prompt still queued for a busy agent is taken back, so it never runs
@@ -1970,7 +1980,7 @@ mod tests {
 
     #[test]
     fn cancel_reaches_only_the_named_session() {
-        let mut test = TestServer::with_ask(AskKind::Elicitation);
+        let mut test = TestServer::with_ask(crate::test_support::elicitation_ask());
         let other = test.add_session();
 
         test.server.handle_message(cancel(&other));
@@ -1983,8 +1993,8 @@ mod tests {
     }
 
     #[test]
-    fn elicitation_response_forwards_the_raw_result() {
-        let test = TestServer::with_ask(AskKind::Elicitation);
+    fn elicitation_response_forwards_the_native_reply() {
+        let test = TestServer::with_ask(crate::test_support::elicitation_ask());
         let raw = json!({
             "id": ANSWERED_ID,
             "result": { "action": "accept", "content": { "q1": "axum" } },
@@ -1993,8 +2003,8 @@ mod tests {
         test.server.handle_response(&raw);
         let forwarded = test.answers.try_recv().unwrap();
         assert_eq!(
-            untagged(&forwarded, ANSWERED_ID),
-            Some(raw["result"].to_string())
+            caudra_agent::types::QuestionReply::decode(&forwarded).answers,
+            Some(vec![vec!["axum".to_owned()]])
         );
     }
 
@@ -2008,11 +2018,14 @@ mod tests {
             },
             test.sid.to_string(),
             Some(MCP_TOOL_CALL.into()),
+            Arc::clone(&test.session().handle.answers),
+            EventSender::new(flume::unbounded().0, 0),
         )
     }
 
-    #[test]
-    fn an_mcp_elicitation_round_trips_through_the_client() {
+    #[test_case(false; "acp_client")]
+    #[test_case(true; "another_controller")]
+    fn an_mcp_elicitation_round_trips_through_the_client(external: bool) {
         let test = TestServer::with_session();
         let elicitor = mcp_elicitor(&test);
 
@@ -2028,8 +2041,23 @@ mod tests {
                     "string"
                 );
                 let result = json!({"action": "accept", "content": {MCP_FIELD: MCP_ANSWER}});
-                test.server
-                    .handle_response(&json!({"id": sent["id"], "result": result}));
+                if external {
+                    let pending = locked(&test.session().pending);
+                    let AskKind::Elicitation { request_id, .. } =
+                        &pending.asks[&sent["id"].as_i64().unwrap()]
+                    else {
+                        panic!("an elicitation is pending");
+                    };
+                    assert!(
+                        test.session()
+                            .handle
+                            .answers
+                            .answer(request_id, json!([[MCP_ANSWER]]).to_string())
+                    );
+                } else {
+                    test.server
+                        .handle_response(&json!({"id": sent["id"], "result": result}));
+                }
             },
         ));
 
@@ -2039,7 +2067,12 @@ mod tests {
             json!({MCP_FIELD: MCP_ANSWER}).as_object().cloned()
         );
         assert_eq!(response.answers, [(MCP_FIELD.into(), MCP_ANSWER.into())]);
-        assert!(test.answers.is_empty(), "{ANSWER_CHANNEL_CLEAR}");
+        assert!(test.answers.try_recv().is_err(), "{ANSWER_CHANNEL_CLEAR}");
+        if external {
+            let withdrawn = test.frames.try_recv().unwrap().message();
+            assert_eq!(withdrawn["method"], CANCEL_REQUEST_METHOD);
+            assert!(test.frames.is_empty());
+        }
     }
 
     #[test]

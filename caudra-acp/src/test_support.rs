@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{RequestId, SessionId};
-use caudra_agent::AgentMode;
+use caudra_agent::answers::PendingAnswer;
 use caudra_agent::headless::InteractiveHandle;
 use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
+use caudra_agent::{AgentEvent, AgentMode, AnswerBroker, EventSender};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
 use caudra_providers::{
@@ -33,6 +34,7 @@ use crate::asks::{ClientProfile, ClientUpdates};
 use crate::btw::Btw;
 use crate::child_work::Children;
 use crate::claims::Claims;
+use crate::elicitation::ReplyFormat;
 use crate::follow::Following;
 use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
@@ -512,11 +514,27 @@ impl DerefMut for Connected {
     }
 }
 
+pub(crate) fn pending_answer(broker: &AnswerBroker) -> PendingAnswer {
+    broker.register(&EventSender::new(flume::unbounded().0, 0), |request_id| {
+        AgentEvent::AuthRequired { request_id }
+    })
+}
+
+pub(crate) fn elicitation_ask() -> AskKind {
+    AskKind::Elicitation {
+        request_id: String::new(),
+        reply: ReplyFormat::Question {
+            input: json!({"questions": [{"question": MCP_MESSAGE}]}),
+            via_permission: false,
+        },
+    }
+}
+
 /// A server past `initialize`, its sessions built without an agent behind them.
 pub(crate) struct TestServer {
     pub(crate) server: Connected,
     pub(crate) frames: Receiver<Frame>,
-    pub(crate) answers: Receiver<String>,
+    pub(crate) answers: PendingAnswer,
     pub(crate) sid: SessionId,
     pub(crate) permissions: Arc<PermissionManager>,
     pub(crate) accounts: Arc<TestAccounts>,
@@ -568,7 +586,7 @@ impl TestServer {
         Self {
             server: Connected { server, outbound },
             frames,
-            answers: flume::unbounded().1,
+            answers: pending_answer(&AnswerBroker::default()),
             sid: SessionId::from(String::new()),
             permissions: permission_manager(),
             accounts,
@@ -579,11 +597,16 @@ impl TestServer {
 
     pub(crate) fn with_asks(
         permissions: Arc<PermissionManager>,
-        asks: HashMap<i64, AskKind>,
+        mut asks: HashMap<i64, AskKind>,
     ) -> Self {
         let mut test = Self::initialized();
         test.permissions = permissions;
         test.sid = test.add_session();
+        for kind in asks.values_mut() {
+            if let AskKind::Elicitation { request_id, .. } = kind {
+                *request_id = test.answers.request_id().to_owned();
+            }
+        }
         for &id in asks.keys() {
             test.session().outbound.opened(id);
         }
@@ -602,18 +625,14 @@ impl TestServer {
     /// Adds a live session sharing this server's permission broker; the first
     /// one added answers its elicitations on [`Self::answers`].
     pub(crate) fn add_session(&mut self) -> SessionId {
-        let (answer_tx, answer_rx) = flume::unbounded();
+        let answers = Arc::new(AnswerBroker::default());
         if self.server.sessions.is_empty() {
-            self.answers = answer_rx;
+            self.answers = pending_answer(&answers);
         }
         let session = SessionRef::from(CaudraId::generate());
         let lease = Arc::new(SessionLease::acquire(&state_dir(), session.id()).unwrap());
-        let handle = InteractiveHandle::for_test(
-            state_dir(),
-            lease,
-            Arc::clone(&self.permissions),
-            answer_tx,
-        );
+        let handle =
+            InteractiveHandle::for_test(state_dir(), lease, Arc::clone(&self.permissions), answers);
         let state = SessionState {
             handle,
             mcp: None,

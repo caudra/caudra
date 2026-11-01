@@ -1164,9 +1164,8 @@ mod tests {
     fn a_prompt_names_the_call_and_whose_history_it_reads(target: Target) {
         let mut fixture = fixture(AgentMode::Build);
         let (events_tx, events) = flume::unbounded();
-        let (_answers, answers_rx) = flume::unbounded::<String>();
         fixture.ctx.event_tx = crate::EventSender::new(events_tx, 0);
-        fixture.ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(answers_rx)));
+        fixture.ctx.answers = Some(Arc::default());
         let whose = match target {
             Target::AllProjects => ALL_PROJECTS_WORDS.to_owned(),
             _ => path_text(&fixture.other),

@@ -1162,7 +1162,7 @@ async fn authorize(
             &intent,
             input,
             &ctx.event_tx,
-            ctx.user_response_rx.as_deref(),
+            ctx.answers.as_deref(),
             ctx.tool_use_id.as_deref().unwrap_or_default(),
             &ctx.cancel,
             ctx.mode.plan_path(),
@@ -2533,7 +2533,6 @@ mod tests {
             };
             let (_dir, permissions) = permissions(config, mode.clone());
             let (tx, events) = flume::unbounded();
-            let (_answers, answers) = flume::unbounded();
             let agent_mode = if plan {
                 AgentMode::Plan(PathBuf::from(PLAN_FILE))
             } else {
@@ -2543,7 +2542,7 @@ mod tests {
             ctx.config.features = FeatureFlags::all();
             ctx.session_id = Some(fixture.session_id().into());
             ctx.event_tx = EventSender::new(tx, 0);
-            ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(answers)));
+            ctx.answers = Some(Arc::default());
             ctx.registry = Arc::new(ToolRegistry::new());
             ctx.registry
                 .register_audited(

@@ -1,3 +1,4 @@
+use crate::AnswerBroker;
 use std::borrow::Cow;
 use std::future::Future;
 use std::io;
@@ -2334,7 +2335,7 @@ pub struct InteractiveHandle {
     /// Compacts the conversation between runs, as the TUI's `/compact` does,
     /// and reports it as one run ending in `Done`.
     pub compact_tx: flume::Sender<()>,
-    pub answer_tx: flume::Sender<String>,
+    pub answers: Arc<AnswerBroker>,
     pub cancel_tx: flume::Sender<()>,
     /// The session's subagents by task id, so a host can stop one without
     /// stopping the run that waits on it.
@@ -2502,11 +2503,15 @@ impl PendingInputs {
 }
 
 /// Lets go of the session's input queue once its task ends.
-struct ClosePendingInputs(PendingInputs);
+struct ClosePendingInputs {
+    inputs: PendingInputs,
+    answers: Arc<AnswerBroker>,
+}
 
 impl Drop for ClosePendingInputs {
     fn drop(&mut self) {
-        self.0.lock().take();
+        self.inputs.lock().take();
+        self.answers.close();
     }
 }
 
@@ -3467,7 +3472,7 @@ impl InteractiveHandle {
         state_dir: StateDir,
         session_lease: Arc<SessionLease>,
         permissions: Arc<PermissionManager>,
-        answer_tx: flume::Sender<String>,
+        answers: Arc<AnswerBroker>,
     ) -> Self {
         Self {
             event_rx: flume::unbounded().1,
@@ -3479,7 +3484,7 @@ impl InteractiveHandle {
             pending_inputs: PendingInputs::default(),
             steering: steering_queue().0,
             compact_tx: flume::unbounded().0,
-            answer_tx,
+            answers,
             cancel_tx: flume::unbounded().0,
             subagent_cancels: Arc::default(),
             model_tx: flume::unbounded().0,
@@ -4163,7 +4168,8 @@ async fn spawn_prepared_session(
     let (steering, steering_rx) = steering_queue();
     let steering_rx = Arc::new(steering_rx);
     let (compact_tx, compact_rx) = flume::unbounded::<()>();
-    let (answer_tx, answer_rx) = flume::unbounded::<String>();
+    let answers = Arc::new(AnswerBroker::default());
+    let answer_rx = Arc::clone(&answers);
     let (cancel_tx, cancel_rx) = flume::bounded::<()>(1);
     let (model_tx, model_rx) = flume::unbounded::<Model>();
     let (workspace_change_tx, workspace_change_rx) = flume::unbounded::<WorkspaceChangeRequest>();
@@ -4300,7 +4306,6 @@ async fn spawn_prepared_session(
     let store = Arc::new(Mutex::new(Some(store)));
     let host_store = Arc::downgrade(&store);
 
-    let answer_rx = Arc::new(Mutex::new(answer_rx));
     let active_prompt_profile_name: Arc<str> = Arc::from(
         params
             .system_prompt_profile_name
@@ -4367,7 +4372,7 @@ async fn spawn_prepared_session(
                 HostExtras {
                     mcp: mcp.clone(),
                     loaded_instructions: baseline.loaded().clone(),
-                    user_response_rx: Some(Arc::clone(&answer_rx)),
+                    answers: Some(Arc::clone(&answer_rx)),
                 },
                 model,
                 Arc::clone(&mode),
@@ -4453,7 +4458,7 @@ async fn spawn_prepared_session(
                     HostExtras {
                         mcp: mcp.clone(),
                         loaded_instructions: baseline.loaded().clone(),
-                        user_response_rx: Some(Arc::clone(&answer_rx)),
+                        answers: Some(Arc::clone(&answer_rx)),
                     },
                     live_resolver(),
                     routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
@@ -4474,7 +4479,7 @@ async fn spawn_prepared_session(
             HostExtras {
                 mcp: mcp.clone(),
                 loaded_instructions: baseline.loaded().clone(),
-                user_response_rx: None,
+                answers: None,
             },
             live_resolver(),
             routed_mode(&mode_route, Arc::new(|| AgentMode::Build)),
@@ -4503,7 +4508,7 @@ async fn spawn_prepared_session(
                 HostExtras {
                     mcp: None,
                     loaded_instructions: baseline.loaded().clone(),
-                    user_response_rx: None,
+                    answers: None,
                 },
                 live_resolver(),
                 Arc::new(|| AgentMode::Build),
@@ -4550,7 +4555,10 @@ async fn spawn_prepared_session(
         let pending_inputs = pending_inputs.clone();
         let run_notice = interrupted.clone();
         async move {
-            let _pending_inputs = ClosePendingInputs(pending_inputs);
+            let _pending_inputs = ClosePendingInputs {
+                inputs: pending_inputs,
+                answers: Arc::clone(&answer_rx),
+            };
             let event_forwarder = smol::spawn({
                 let store = Arc::clone(&store);
                 let raw_tx = raw_tx.clone();
@@ -5751,7 +5759,7 @@ async fn spawn_prepared_session(
                 )
                 .with_loaded_instructions(loaded_instructions)
                 .with_compaction_refresh(&mut refresh)
-                .with_user_response_rx(Arc::clone(&answer_rx))
+                .with_answers(Arc::clone(&answer_rx))
                 .with_cancel(cancel.clone())
                 .with_local_tools(Arc::clone(&params.local_tools))
                 .with_goal(goal.clone())
@@ -5913,7 +5921,7 @@ async fn spawn_prepared_session(
         pending_inputs,
         steering,
         compact_tx,
-        answer_tx,
+        answers,
         cancel_tx,
         subagent_cancels,
         model_tx,
@@ -6547,7 +6555,7 @@ mod tests {
 
     async fn enforce_test_permission(
         permissions: &PermissionManager,
-        response: Option<&Mutex<Receiver<String>>>,
+        response: Option<&AnswerBroker>,
         events: &EventSender,
     ) -> Result<(), PermissionError> {
         permissions
@@ -6577,10 +6585,9 @@ mod tests {
         let (event_tx, event_rx) = flume::unbounded();
         let permissions = Arc::clone(permissions);
         let task = smol::spawn(async move {
-            let (_answer_tx, answer_rx) = flume::unbounded();
             enforce_test_permission(
                 &permissions,
-                Some(&Mutex::new(answer_rx)),
+                Some(&AnswerBroker::default()),
                 &EventSender::new(event_tx, 0),
             )
             .await
@@ -10963,7 +10970,6 @@ return { report: first.output };
             model: None,
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         }

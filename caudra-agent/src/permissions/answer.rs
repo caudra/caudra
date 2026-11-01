@@ -77,7 +77,7 @@ impl PermissionAnswer {
 
     pub(super) fn decision_source_by(&self, by: Answerer) -> &'static str {
         match by {
-            Answerer::User => self.decision_source(),
+            Answerer::User | Answerer::Controller { .. } => self.decision_source(),
             Answerer::Autopilot if self.is_allow() => DECISION_SOURCE_AUTOPILOT_ONCE,
             Answerer::Autopilot => DECISION_SOURCE_AUTOPILOT_DENY,
         }
@@ -550,8 +550,7 @@ mod tests {
             let commands = ["git status --short", "cargo test"];
             let input = serde_json::json!({"command": commands.join(" && ")});
             let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
-            let (_legacy_tx, legacy_rx) = flume::unbounded();
-            let legacy_rx = Arc::new(async_lock::Mutex::new(legacy_rx));
+            let legacy_rx = Arc::new(crate::AnswerBroker::default());
             let task = smol::spawn({
                 let manager = Arc::clone(&manager);
                 let input = input.clone();

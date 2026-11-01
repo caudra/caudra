@@ -34,6 +34,7 @@ pub use registry::{
 };
 pub use report::{ToolReport, ToolState, builtin_report};
 
+use crate::AnswerBroker;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -546,7 +547,7 @@ pub struct ToolContext {
     /// The tool result in this conversation that acknowledges owned job admission.
     /// Unlike the display root, this never names a call in a parent agent's history.
     pub local_root_tool_use_id: Option<String>,
-    pub user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
+    pub answers: Option<Arc<AnswerBroker>>,
     pub loaded_instructions: LoadedInstructions,
     pub cancel: CancelToken,
     pub mcp: Option<McpSession>,
@@ -881,7 +882,7 @@ pub fn standalone_tool_ctx(
     cancel: CancelToken,
     permissions: Arc<PermissionManager>,
     file_tracker: Arc<FileReadTracker>,
-    user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
+    answers: Option<Arc<AnswerBroker>>,
     registry: Arc<ToolRegistry>,
 ) -> ToolContext {
     static PROVIDER: LazyLock<Arc<dyn Provider>> = LazyLock::new(|| Arc::new(NullProvider));
@@ -911,7 +912,7 @@ pub fn standalone_tool_ctx(
         tool_use_id: None,
         root_tool_use_id: None,
         local_root_tool_use_id: None,
-        user_response_rx,
+        answers,
         loaded_instructions: LoadedInstructions::new(),
         cancel,
         mcp: None,
@@ -1199,14 +1200,13 @@ pub mod test_support {
         permissions: Arc<PermissionManager>,
         event_tx: &EventSender,
     ) -> ToolContext {
-        let (_replies, user_responses) = flume::unbounded();
         standalone_tool_ctx(
             mode,
             event_tx,
             CancelToken::none(),
             permissions,
             Arc::new(FileReadTracker::new()),
-            Some(Arc::new(async_lock::Mutex::new(user_responses))),
+            Some(Arc::default()),
             Arc::new(ToolRegistry::new()),
         )
     }

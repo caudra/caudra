@@ -224,8 +224,7 @@ mod peer_tests {
             let mut history = History::default();
             let (mut agent, events) = fixture.outbound_agent(&mut history, mode, Effect::Allow);
             let permissions = Arc::clone(&agent.permissions);
-            let (_responses, response_rx) = flume::unbounded();
-            agent.user_response_rx = Some(Arc::new(async_lock::Mutex::new(response_rx)));
+            agent.answers = Some(Arc::default());
             let mut run = pin!(agent.run(AgentInput {
                 mode: AgentMode::Plan(fixture.directory.path().join(PEER_PLAN)),
                 ..peer_input()

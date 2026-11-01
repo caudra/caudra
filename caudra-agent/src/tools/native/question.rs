@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use caudra_storage::background::{JobOwner, QuestionJobMetadata};
 use caudra_storage::tool_ledger::ToolOutcome;
-use flume::Receiver;
 use futures_lite::future;
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::warn;
 
+use crate::answers::PendingAnswer;
 use crate::autopilot::question::QuestionDelegate;
 use crate::autopilot::{
     AutopilotHandle, DecisionOutcome, DelegateAction, DelegateOutcome, DelegateOutput,
@@ -36,7 +36,7 @@ use crate::types::{
     QuestionEvent, QuestionOption, QuestionReply, TaskCard, TaskProvenance, ToolDoneEvent,
     ToolOutput,
 };
-use crate::{AgentEvent, EventSender};
+use crate::{AgentEvent, AnswerBroker, EventSender};
 
 /// The deferral section, from [`DEFERRAL_HEADING`] on, is withdrawn with the
 /// `background` parameter wherever a question cannot be deferred.
@@ -239,7 +239,7 @@ fn deferral(ctx: &ToolContext) -> Option<JobScope> {
     if !ctx.config.deferred_questions
         || !asked_by_main_agent(ctx)
         || ctx.background.is_none()
-        || ctx.user_response_rx.is_none()
+        || ctx.answers.is_none()
     {
         return None;
     }
@@ -355,7 +355,7 @@ impl ToolInvocation for QuestionCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let Some(rx) = ctx.user_response_rx.as_ref() else {
+            let Some(rx) = ctx.answers.as_ref() else {
                 return error(ToolFailure::Other, NO_UI);
             };
             let deferral = deferral(ctx);
@@ -413,21 +413,14 @@ enum DeferredBy {
 }
 
 impl QuestionCall {
-    /// Puts the form up and waits for whoever answers it. The answer channel
-    /// is shared with re-authentication, so the lock is taken before the ask
-    /// goes out: nothing else may consume the reply meant for this form.
     async fn ask(
         &self,
         ctx: &ToolContext,
-        replies: &async_lock::Mutex<Receiver<String>>,
+        replies: &AnswerBroker,
         delivery: QuestionDelivery,
         delegated: bool,
     ) -> Option<Reply<Vec<Answer>>> {
-        let guard = replies.lock().await;
         let autopilot = ctx.permissions.autopilot();
-        if autopilot.is_some() {
-            drop_stale_replies(&guard);
-        }
         let delegate = autopilot
             .filter(|handle| delegated && asked_by_main_agent(ctx) && handle.is_engaged())
             .map(|handle| {
@@ -438,14 +431,18 @@ impl QuestionCall {
                     &ctx.event_tx,
                 )
             });
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::Question(Box::new(QuestionEvent {
-                questions: self.questions.clone(),
-                source: None,
-                call_id: ctx.tool_use_id.clone(),
-                delivery,
-            })));
+        let guard = replies
+            .ask(
+                &ctx.event_tx,
+                QuestionEvent {
+                    questions: self.questions.clone(),
+                    source: None,
+                    call_id: ctx.tool_use_id.clone(),
+                    delivery,
+                    ..QuestionEvent::default()
+                },
+            )
+            .await;
         let fit = |picked: &[Vec<String>]| {
             delegated_answers(&self.questions, picked).ok_or_else(|| UNFIT_ANSWER.to_owned())
         };
@@ -482,6 +479,7 @@ impl QuestionCall {
                 .autopilot()
                 .filter(|handle| by == DeferredBy::Agent && handle.is_engaged()),
             docked: by == DeferredBy::Agent,
+            answers: ctx.answers.as_ref().ok_or(NO_UI)?.fork(),
         };
         let card = scope
             .admit_question(
@@ -489,7 +487,7 @@ impl QuestionCall {
                 &ctx.subagent_history,
                 &ctx.cancel,
                 ctx.deadline,
-                move |cancel, provenance, answers| pending.wait(cancel, provenance, answers),
+                move |cancel, provenance| pending.wait(cancel, provenance),
             )
             .await?;
         ctx.event_tx
@@ -505,15 +503,11 @@ struct PendingQuestion {
     event_tx: EventSender,
     autopilot: Option<AutopilotHandle>,
     docked: bool,
+    answers: AnswerBroker,
 }
 
 impl PendingQuestion {
-    async fn wait(
-        self,
-        cancel: CancelToken,
-        provenance: TaskProvenance,
-        answers: Receiver<String>,
-    ) -> ToolDoneEvent {
+    async fn wait(self, cancel: CancelToken, provenance: TaskProvenance) -> ToolDoneEvent {
         let task_id = provenance.task_id.clone();
         let event_tx = self.event_tx.clone().with_task(provenance);
         // Admission can fail after the job was set up, and a form nobody
@@ -529,15 +523,22 @@ impl PendingQuestion {
                 &event_tx,
             )
         });
-        let _ = event_tx.send(AgentEvent::Question(Box::new(QuestionEvent {
-            questions: self.questions.clone(),
-            source: None,
-            call_id: Some(self.call_id.clone()),
-            delivery: QuestionDelivery::Deferred {
-                task_id,
-                docked: self.docked,
-            },
-        })));
+        let answers = self
+            .answers
+            .ask(
+                &event_tx,
+                QuestionEvent {
+                    questions: self.questions.clone(),
+                    source: None,
+                    call_id: Some(self.call_id.clone()),
+                    delivery: QuestionDelivery::Deferred {
+                        task_id,
+                        docked: self.docked,
+                    },
+                    ..QuestionEvent::default()
+                },
+            )
+            .await;
         let fit = |picked: &[Vec<String>]| {
             delegated_answers(&self.questions, picked).ok_or_else(|| UNFIT_ANSWER.to_owned())
         };
@@ -548,10 +549,7 @@ impl PendingQuestion {
                 HumanReply::Dismissed { note } => dismissed(&note),
             },
             Some(Reply::Autopilot(answers)) => deferred_answers(&self.questions, answers.into()),
-            None => {
-                let _ = event_tx.send(AgentEvent::QuestionClosed);
-                withdrawn()
-            }
+            None => withdrawn(),
         };
         self.settle(result)
     }
@@ -646,24 +644,12 @@ pub(crate) fn asked_by_main_agent(ctx: &ToolContext) -> bool {
     ctx.audience.contains(ToolAudience::MAIN) && ctx.root_tool_use_id == ctx.local_root_tool_use_id
 }
 
-/// In a session with autopilot, a front end replies only to a form it shows,
-/// and this form is not shown yet. A reply already waiting answered an earlier
-/// form, one autopilot answered while the human was still on it, and must not
-/// answer this one.
-pub(crate) fn drop_stale_replies(replies: &Receiver<String>) {
-    let stale = replies.drain().count();
-    if stale > 0 {
-        debug!(stale, "dropped replies to an earlier question");
-    }
-}
-
 /// Waits for the human, racing the delegate when autopilot may answer.
-/// The human always wins: an answer of theirs ends the delegate's call,
-/// and one that lands with the delegate's is taken over it. `fit` turns the
-/// delegate's picks into what the form accepts, or says why it does not.
+/// The broker accepts the first answer. `fit` turns the delegate's picks
+/// into what the form accepts, or says why it does not.
 /// `None` when the channel closed or `cancel` fired.
 pub(crate) async fn wait_for_answer<T>(
-    replies: &Receiver<String>,
+    replies: &PendingAnswer,
     delegate: Option<QuestionDelegate>,
     cancel: &CancelToken,
     fit: impl FnOnce(&[Vec<String>]) -> Result<T, String>,
@@ -681,8 +667,8 @@ pub(crate) async fn wait_for_answer<T>(
         Woken::Human(reply) => reply?,
         Woken::Delegate(None) => return None,
         Woken::Delegate(Some(mut outcome)) => {
-            if let Some(answer) = claimed(&delegate, &mut outcome, fit)
-                && replies.is_empty()
+            if let Some((answer, payload)) = claimed(&delegate, &mut outcome, fit)
+                && replies.answer_as(payload, Answerer::Autopilot)
             {
                 delegate.record(&outcome, DecisionOutcome::Applied);
                 return Some(Reply::Autopilot(answer));
@@ -702,12 +688,22 @@ fn claimed<T>(
     delegate: &QuestionDelegate,
     outcome: &mut DelegateOutcome,
     fit: impl FnOnce(&[Vec<String>]) -> Result<T, String>,
-) -> Option<T> {
+) -> Option<(T, String)> {
     let answer = match &outcome.answer {
         Ok(DelegateOutput {
             action: DelegateAction::Answer { answers },
             ..
         }) => fit(answers)
+            .map(|answer| {
+                (
+                    answer,
+                    QuestionReply {
+                        answers: Some(answers.clone()),
+                        note: String::new(),
+                    }
+                    .encode(),
+                )
+            })
             .inspect_err(|unfit| outcome.answer = Err(unfit.clone()))
             .ok(),
         _ => None,
@@ -779,7 +775,7 @@ fn answers_to(questions: &[AskedQuestion], picked: &[Vec<String>], by: Answerer)
             labels: picked.get(index).cloned().unwrap_or_default(),
             question: question.question.clone(),
             options: question.options.clone(),
-            by,
+            by: by.clone(),
         })
         .collect()
 }
@@ -824,8 +820,10 @@ fn error(failure: ToolFailure, message: &'static str) -> ToolExecResult {
 
 #[cfg(test)]
 mod tests {
+    use flume::Receiver;
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::sync::Mutex;
 
     use caudra_config::PermissionsConfig;
     use caudra_storage::{
@@ -910,7 +908,7 @@ mod tests {
     struct Asked {
         ctx: ToolContext,
         events: Receiver<Envelope>,
-        replies: flume::Sender<String>,
+        request_id: Mutex<String>,
     }
 
     impl Asked {
@@ -940,12 +938,11 @@ mod tests {
             let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
             let (raw_tx, events) = flume::unbounded();
             ctx.event_tx = EventSender::new(raw_tx, 0);
-            let (replies, rx) = flume::unbounded();
-            ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(rx)));
+            ctx.answers = Some(Arc::default());
             let mut asked = Self {
                 ctx,
                 events,
-                replies,
+                request_id: Mutex::default(),
             };
             asked.call(TOOL_USE_ID);
             asked
@@ -971,6 +968,9 @@ mod tests {
         async fn next(&self, wanted: impl Fn(&AgentEvent) -> bool) -> AgentEvent {
             loop {
                 let event = self.events.recv_async().await.unwrap().event;
+                if let AgentEvent::Question(question) = &event {
+                    *self.request_id.lock().unwrap() = question.request_id.clone();
+                }
                 if wanted(&event) {
                     return event;
                 }
@@ -993,7 +993,15 @@ mod tests {
         }
 
         fn reply(&self, labels: &[&str]) {
-            self.replies.send(json!([labels]).to_string()).unwrap();
+            assert!(self.reply_raw(json!([labels]).to_string()));
+        }
+
+        fn reply_raw(&self, reply: String) -> bool {
+            self.ctx
+                .answers
+                .as_ref()
+                .unwrap()
+                .answer(&self.request_id.lock().unwrap(), reply)
         }
 
         fn autopilot_events(&self) -> Vec<AutopilotEvent> {
@@ -1099,6 +1107,7 @@ mod tests {
         let asked = Asked::new(Some(handle.clone()));
 
         let (result, running) = asked.ask_with(async {
+            asked.asked().await;
             let running = started.recv_async().await.unwrap();
             asked.reply(&[NO]);
             running
@@ -1214,7 +1223,8 @@ mod tests {
         let handle = engaged_handle(ScriptedProvider::new(vec![Step::Answer(ANSWER_YES)]));
         let asked = Asked::new(Some(handle.clone()));
         assert_eq!(answers(asked.ask())[0].by, Answerer::Autopilot);
-        asked.reply(&[NO]);
+        smol::block_on(asked.asked());
+        assert!(!asked.reply_raw(json!([[NO]]).to_string()));
         handle.end(STOPPED);
         asked.events.drain().for_each(drop);
 
@@ -1227,11 +1237,14 @@ mod tests {
     }
 
     #[test]
-    fn without_autopilot_a_reply_sent_ahead_still_answers() {
+    fn without_autopilot_an_id_keyed_reply_answers() {
         let asked = Asked::new(None);
-        asked.reply(&[YES]);
+        let (result, ()) = asked.ask_with(async {
+            asked.asked().await;
+            asked.reply(&[YES]);
+        });
 
-        assert_eq!(answers(asked.ask())[0].labels, [YES], "{UNTOUCHED}");
+        assert_eq!(answers(result)[0].labels, [YES], "{UNTOUCHED}");
     }
 
     #[test_case(&[YES], true ; "an_offered_label")]
@@ -1438,8 +1451,10 @@ mod tests {
     #[test_case(true, ToolFailure::Cancelled ; "when_the_answer_channel_closes")]
     fn an_unanswered_question_states_why(interactive: bool, expected: ToolFailure) {
         let mut ctx = stub_ctx(&AgentMode::Build);
-        let (_, response_rx) = flume::unbounded::<String>();
-        ctx.user_response_rx = interactive.then(|| Arc::new(async_lock::Mutex::new(response_rx)));
+        ctx.answers = interactive.then(Arc::default);
+        if let Some(answers) = &ctx.answers {
+            answers.close();
+        }
         let call = Box::new(QuestionCall {
             questions: vec![question(HEADER, false)],
             background: false,
@@ -1594,9 +1609,7 @@ mod tests {
                 }
             );
             assert_eq!(jobs.tasks.open_questions(), 1);
-            jobs.tasks
-                .answer_question(&task_id, json!([[YES]]).to_string())
-                .unwrap();
+            asked.reply(&[YES]);
             jobs.tasks.shutdown().await.unwrap();
         });
     }
@@ -1613,7 +1626,7 @@ mod tests {
                     QuestionDelivery::Deferrable,
                     "{OFFERED}"
                 );
-                asked.replies.send(QUESTION_DEFERRED_REPLY.into()).unwrap();
+                assert!(asked.reply_raw(QUESTION_DEFERRED_REPLY.into()));
                 asked.delivery().await
             })
             .await;
@@ -1701,9 +1714,12 @@ mod tests {
     #[test]
     fn a_put_off_reply_to_a_form_that_offered_none_reads_as_a_dismissal() {
         let asked = Asked::new(None);
-        asked.replies.send(QUESTION_DEFERRED_REPLY.into()).unwrap();
+        let (result, ()) = asked.ask_with(async {
+            asked.asked().await;
+            assert!(asked.reply_raw(QUESTION_DEFERRED_REPLY.into()));
+        });
 
-        assert_eq!(text(asked.ask()), DISMISSED);
+        assert_eq!(text(result), DISMISSED);
     }
 
     #[test_case(true ; "where_a_question_can_be_deferred")]

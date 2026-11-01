@@ -92,10 +92,24 @@ fn qn_install_native(agent: &Agent<'_>) {
         .unwrap();
 }
 
-fn qn_transport(agent: &mut Agent<'_>) -> flume::Sender<String> {
-    let (sender, receiver) = flume::unbounded();
-    agent.user_response_rx = Some(Arc::new(async_lock::Mutex::new(receiver)));
-    sender
+fn qn_transport(agent: &mut Agent<'_>) -> Arc<AnswerBroker> {
+    let answers = Arc::new(AnswerBroker::default());
+    agent.answers = Some(Arc::clone(&answers));
+    answers
+}
+
+async fn qn_answer(events: &flume::Receiver<Envelope>, answers: Option<&Arc<AnswerBroker>>) -> Vec<Envelope> {
+    let Some(answers) = answers else { return Vec::new(); };
+    let mut seen = Vec::new();
+    loop {
+        let event = events.recv_async().await.unwrap();
+        let answered = match &event.event {
+            AgentEvent::Question(question) => answers.answer(&question.request_id, QN_ANSWER.into()),
+            _ => false,
+        };
+        seen.push(event);
+        if answered { return seen; }
+    }
 }
 
 fn qn_reminders(history: &History) -> usize {
@@ -318,8 +332,8 @@ fn question_nudge_ineligible_handoffs_make_no_decision_call(gate: QnGate) {
         agent.response_text = Some(QN_REPLY.into());
         match gate {
             QnGate::NoTool => {}
-            QnGate::NoTransport => agent.user_response_rx = None,
-            QnGate::DisconnectedTransport => drop(answers.take()),
+            QnGate::NoTransport => agent.answers = None,
+            QnGate::DisconnectedTransport => answers.take().unwrap().close(),
             QnGate::Filter => agent.tool_filter = ToolFilter::All.excluding(&[QUESTION_TOOL_NAME]),
             QnGate::Ceiling => {
                 agent.tool_ceiling = ToolFilter::All.excluding(&[QUESTION_TOOL_NAME])
@@ -400,7 +414,6 @@ fn question_nudge_reopens_the_turn_for_an_actual_question(local_override: bool, 
         } else {
             qn_install_native(&agent);
             let sender = qn_transport(&mut agent);
-            sender.send(QN_ANSWER.into()).unwrap();
             answers = Some(sender);
         }
         agent
@@ -408,16 +421,11 @@ fn question_nudge_reopens_the_turn_for_an_actual_question(local_override: bool, 
             .set_session_mode(Some(PermissionMode::from(yolo)));
         let calls = qn_enable(&agent, &directory, FeatureMode::Advise, QN_POSITIVE, false);
         assert!(agent.can_nudge_question());
-        assert_eq!(
-            agent
-                .run(AgentInput {
-                    message: QN_REQUEST.into(),
-                    ..default_input()
-                })
-                .await
-                .unwrap(),
-            DoneReason::EndTurn
-        );
+        let (outcome, mut seen) = futures_lite::future::zip(
+            agent.run(AgentInput { message: QN_REQUEST.into(), ..default_input() }),
+            qn_answer(&events, answers.as_ref()),
+        ).await;
+        assert_eq!(outcome.unwrap(), DoneReason::EndTurn);
         assert_eq!(agent.response_text(), Some(QN_FINAL));
         assert_eq!(calls.load(Ordering::Relaxed), 1, "{QN_CALL_COUNT}");
         assert_eq!(
@@ -448,7 +456,8 @@ fn question_nudge_reopens_the_turn_for_an_actual_question(local_override: bool, 
                     .any(|block| matches!(block, ContentBlock::Text { text } if text == QN_REPLY))
         }));
         assert_eq!(qn_reminders(&history), 1, "{QN_ONE_REMINDER}");
-        let events = drain_events(&events);
+        seen.extend(drain_events(&events));
+        let events = seen;
         let injected = events.iter().position(|event| matches!(&event.event, AgentEvent::Injected { text, .. } if text == question_tool_nudge::REMINDER)).expect(QN_VISIBLE_REMINDER);
         let done = events
             .iter()
@@ -622,16 +631,15 @@ fn question_nudge_does_not_charge_its_budget_for_a_legitimate_question_call() {
         let (mut agent, events) = make_agent(provider, &mut history);
         qn_install_native(&agent);
         let answers = qn_transport(&mut agent);
-        answers.send(QN_ANSWER.into()).unwrap();
         let calls = qn_enable(&agent, &directory, FeatureMode::Advise, QN_POSITIVE, false);
 
-        assert!(matches!(agent.turn().await.unwrap(), TurnOutcome::Continue));
+        let (outcome, seen) = futures_lite::future::zip(agent.turn(), qn_answer(&events, Some(&answers))).await;
+        assert!(matches!(outcome.unwrap(), TurnOutcome::Continue));
         assert_eq!(calls.load(Ordering::Relaxed), 0, "{QN_CALL_COUNT}");
         assert_eq!(qn_reminders(agent.history), 0, "{QN_NO_REMINDER}");
         assert_eq!(question_nudge_request(agent.history), Some(QN_REQUEST));
         assert_eq!(
-            events
-                .try_iter()
+            seen.into_iter().chain(events.try_iter())
                 .filter(|event| matches!(event.event, AgentEvent::Question(_)))
                 .count(),
             1
@@ -960,7 +968,7 @@ fn question_nudge_revalidates_after_inference(race: QnRace) {
                 QnRace::Service => permissions.set_decisions(None),
                 QnRace::Project => permissions.set_project(project.path()),
                 QnRace::TerminalReport => terminal.store(true, Ordering::Release),
-                QnRace::DisconnectedTransport => drop(answers.take()),
+                QnRace::DisconnectedTransport => answers.take().unwrap().close(),
                 QnRace::EnterYolo => permissions.set_session_mode(Some(PermissionMode::Yolo)),
                 QnRace::YoloRoundTrip => {
                     permissions.set_session_mode(Some(PermissionMode::Yolo));

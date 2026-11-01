@@ -17,7 +17,6 @@ use caudra_agent::headless::SavedRun;
 use caudra_terminal_host::status::BlockKind;
 #[cfg(test)]
 use flume::Receiver;
-use flume::Sender;
 use serde::Serialize;
 use serde_json::Value;
 use tracing::warn;
@@ -136,10 +135,10 @@ pub(crate) enum AskKind {
         tool_call_id: String,
     },
     ResolvedPermission,
-    Elicitation,
-    /// An MCP server's elicitation, answered on its own channel so a late
-    /// result for one the server withdrew reaches nobody.
-    McpElicitation(Sender<Value>),
+    Elicitation {
+        request_id: String,
+        reply: crate::elicitation::ReplyFormat,
+    },
 }
 
 pub(crate) type PendingState = Arc<Mutex<Pending>>;
@@ -1524,7 +1523,16 @@ impl Outbound {
         let mut owed = locked(pending);
         owed.asks.remove(&id);
         let mut audience = locked(&self.0);
-        audience.asks.remove(&id);
+        if let Some(Ask::Open { sent_to, .. }) = audience.asks.remove(&id)
+            && let Some(notice) = frame(Notification {
+                method: Arc::from(CANCEL_REQUEST_METHOD),
+                params: Some(CancelRequestNotification::new(RequestId::Number(id))),
+            })
+        {
+            audience.deliver(&notice, false, |connection, _| {
+                sent_to.contains(&connection)
+            });
+        }
         audience.tell_activity();
     }
 }
@@ -2455,7 +2463,7 @@ mod tests {
         let id = session
             .ask(
                 &pending,
-                AskKind::Elicitation,
+                crate::test_support::elicitation_ask(),
                 Rendering::Form,
                 request(),
                 None,
@@ -2517,7 +2525,13 @@ mod tests {
         let pending = PendingState::default();
 
         let id = session
-            .ask(&pending, AskKind::Elicitation, rendering, request(), None)
+            .ask(
+                &pending,
+                crate::test_support::elicitation_ask(),
+                rendering,
+                request(),
+                None,
+            )
             .unwrap();
         let (page_id, page, page_frames) = connection(&FORMS);
         let unsent = session.join(&page);
@@ -2786,7 +2800,7 @@ mod tests {
         let held = session
             .ask(
                 &pending,
-                AskKind::Elicitation,
+                crate::test_support::elicitation_ask(),
                 Rendering::Form,
                 request(),
                 None,
@@ -2798,7 +2812,7 @@ mod tests {
         let id = session
             .ask(
                 &pending,
-                AskKind::Elicitation,
+                crate::test_support::elicitation_ask(),
                 Rendering::Form,
                 request(),
                 None,

@@ -386,8 +386,7 @@ pub(super) fn pending_scope_enforcement(
     let request_id = request_id.to_owned();
     let tool = ToolKey::native(tool);
     let task = smol::spawn(async move {
-        let (_legacy_tx, legacy_rx) = flume::unbounded();
-        let legacy_rx = async_lock::Mutex::new(legacy_rx);
+        let legacy_rx = crate::AnswerBroker::default();
         manager
             .enforce(
                 &tool,
@@ -486,8 +485,7 @@ pub(super) async fn answer_tool_enforcement(
     let scopes = crate::tools::PermissionScopes::single(scope.to_owned());
     let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
     let event_tx = crate::EventSender::new(event_tx, 0);
-    let (_legacy_tx, legacy_rx) = flume::unbounded();
-    let legacy_rx = Arc::new(async_lock::Mutex::new(legacy_rx));
+    let legacy_rx = Arc::new(crate::AnswerBroker::default());
     let tool = ToolKey::native(tool);
     let task = smol::spawn({
         let manager = Arc::clone(&manager);
@@ -641,8 +639,7 @@ pub(super) async fn answer_plan_command(
     let intent = opaque_intent(command, workdir, true);
     let input = serde_json::json!({ "command": command });
     let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
-    let (_legacy_tx, legacy_rx) = flume::unbounded();
-    let legacy_rx = Arc::new(async_lock::Mutex::new(legacy_rx));
+    let legacy_rx = Arc::new(crate::AnswerBroker::default());
     let task = smol::spawn({
         let manager = Arc::clone(&manager);
         let input = input.clone();
@@ -736,8 +733,7 @@ pub(super) async fn controlled_enforcement(
     event_tx: &EventSender,
     cancel: &CancelToken,
 ) -> Result<(), PermissionError> {
-    let (_legacy_tx, legacy_rx) = flume::unbounded();
-    let legacy_rx = async_lock::Mutex::new(legacy_rx);
+    let legacy_rx = crate::AnswerBroker::default();
     manager
         .enforce(
             &ToolKey::native("bash"),
@@ -815,8 +811,7 @@ pub(super) async fn shell_prompt(
 ) -> Option<Box<PermissionRequest>> {
     let (event_tx, events) = flume::unbounded();
     let event_tx = EventSender::new(event_tx, 0);
-    let (_legacy_tx, legacy_rx) = flume::unbounded();
-    let legacy_rx = async_lock::Mutex::new(legacy_rx);
+    let legacy_rx = crate::AnswerBroker::default();
     let input = serde_json::json!({"command": command, "workdir": SHELL_WORKDIR});
     let tool = ToolKey::native("shell");
     let cancel = CancelToken::none();

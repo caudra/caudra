@@ -427,12 +427,15 @@ pub struct QuestionOption {
 }
 
 /// Who answered a permission prompt or a question.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answerer {
     #[default]
     User,
     Autopilot,
+    Controller {
+        label: String,
+    },
 }
 
 impl Answerer {
@@ -550,13 +553,11 @@ impl QuestionReply {
     }
 }
 
-/// The run has parked on a question. The front end that shows the form answers
-/// through the user-response channel, which the asking tool holds locked for
-/// the duration, so no id is needed to route the reply back. A deferred
-/// question is the exception: nothing is parked, and its answer goes to the
-/// background job named in [`QuestionDelivery::Deferred`].
+/// A form addressed by `request_id`, independently of its tool call or agent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QuestionEvent {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
     pub questions: Vec<AskedQuestion>,
     /// `None` for the agent's own `question` tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3276,7 +3277,13 @@ pub enum AgentEvent {
     Question(Box<QuestionEvent>),
     /// The form this agent opened will never be answered: the server withdrew
     /// it, or the call that asked ended. A front end closes it.
-    QuestionClosed,
+    QuestionClosed {
+        request_id: String,
+    },
+    QuestionResolved {
+        request_id: String,
+        by: Answerer,
+    },
     GoalEvaluating {
         evaluation: u32,
     },
@@ -3490,7 +3497,9 @@ pub enum AgentEvent {
         by: Option<Answerer>,
     },
     StreamReset,
-    AuthRequired,
+    AuthRequired {
+        request_id: String,
+    },
     AuthRestored,
     /// A stall is being answered. The counts let one row report the budget
     /// draining instead of the same line arriving once per attempt.
@@ -4245,8 +4254,6 @@ pub struct SubagentInfo {
     pub thinking: Option<String>,
     #[serde(rename = "parent_fast", skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
-    #[serde(skip)]
-    pub answer_tx: Option<flume::Sender<String>>,
     #[serde(skip)]
     pub steer_tx: Option<crate::SteeringQueue>,
     /// Lets the owner move the running task to another model or level, or
@@ -6910,8 +6917,14 @@ mod tests {
     fn a_workflow_sender_stamps_every_event_it_sends() {
         let (sender, rx) = workflow_sender();
 
-        sender.send(AgentEvent::AuthRequired).unwrap();
-        sender.try_send(AgentEvent::AuthRequired);
+        sender
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
+        sender.try_send(AgentEvent::AuthRequired {
+            request_id: String::new(),
+        });
 
         let stamped: Vec<Envelope> = rx.drain().collect();
         assert_eq!(stamped.len(), 2);
@@ -6932,7 +6945,9 @@ mod tests {
 
         sender
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: 1,
                 workflow: None,
@@ -6941,7 +6956,9 @@ mod tests {
             .unwrap();
         sender
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: 1,
                 workflow: Some(foreign.clone()),
@@ -6959,7 +6976,12 @@ mod tests {
         let (sender, _rx) = workflow_sender();
         let (tx, rx) = flume::unbounded();
 
-        sender.rebind(tx).send(AgentEvent::AuthRequired).unwrap();
+        sender
+            .rebind(tx)
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
 
         let envelope = rx.try_recv().unwrap();
         assert_eq!(envelope.run_id, sender.run_id());
@@ -6969,7 +6991,11 @@ mod tests {
     #[test]
     fn provenance_serializes_flattened_under_workflow_keys() {
         let (sender, rx) = workflow_sender();
-        sender.send(AgentEvent::AuthRequired).unwrap();
+        sender
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
 
         let json = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
 
@@ -6984,7 +7010,9 @@ mod tests {
     fn an_envelope_without_provenance_serializes_without_workflow_keys() {
         let (tx, rx) = flume::unbounded();
         EventSender::new(tx, 1)
-            .send(AgentEvent::AuthRequired)
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
             .unwrap();
 
         let json = serde_json::to_value(rx.try_recv().unwrap()).unwrap();
@@ -7009,7 +7037,11 @@ mod tests {
         let sender = EventSender::new(tx, 1).with_task(origin.clone());
         let (tx, rx) = flume::unbounded();
         let rebound = sender.rebind(tx);
-        rebound.send(AgentEvent::AuthRequired).unwrap();
+        rebound
+            .send(AgentEvent::AuthRequired {
+                request_id: String::new(),
+            })
+            .unwrap();
         let envelope = rx.recv().unwrap();
         assert_eq!(envelope.task.as_deref(), Some(&origin));
         assert_eq!(envelope.run_id, BACKGROUND_EVENT_RUN_ID);
@@ -7017,7 +7049,9 @@ mod tests {
         assert_eq!(value["task"]["session_id"], origin.session_id.to_string());
         rebound
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: 1,
                 workflow: None,
@@ -7033,7 +7067,9 @@ mod tests {
         };
         rebound
             .send_envelope(Envelope {
-                event: AgentEvent::AuthRequired,
+                event: AgentEvent::AuthRequired {
+                    request_id: String::new(),
+                },
                 subagent: None,
                 run_id: BACKGROUND_EVENT_RUN_ID,
                 workflow: None,

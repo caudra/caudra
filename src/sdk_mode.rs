@@ -3553,7 +3553,8 @@ impl EventPump {
             | AgentEvent::BatchProgress(_)
             | AgentEvent::CodeProgress(_)
             | AgentEvent::Question(_)
-            | AgentEvent::QuestionClosed
+            | AgentEvent::QuestionClosed { .. }
+            | AgentEvent::QuestionResolved { .. }
             | AgentEvent::MessageStarted { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
             | AgentEvent::UserDocumentsStored { .. }
@@ -3565,7 +3566,7 @@ impl EventPump {
             | AgentEvent::CompactionDone { .. }
             | AgentEvent::MemoryChanged
             | AgentEvent::SessionTitle { .. }
-            | AgentEvent::AuthRequired
+            | AgentEvent::AuthRequired { .. }
             | AgentEvent::SettingsChanged { .. }
             | AgentEvent::AuthRestored
             | AgentEvent::SubagentProgress { .. }
@@ -3930,8 +3931,8 @@ mod tests {
     use std::time::Duration;
 
     use caudra_agent::{
-        DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, MAX_GOAL_CHARS, SubagentInfo, TaskCard,
-        ToolOutput,
+        AnswerBroker, DEFAULT_GOAL_CONTINUATION_LIMIT, GoalError, MAX_GOAL_CHARS, SubagentInfo,
+        TaskCard, ToolOutput,
     };
     use caudra_automation::event::{ArmedReason, Event, EventDetail};
     use caudra_automation::host::ActionKind;
@@ -4272,15 +4273,14 @@ mod tests {
         let request_id = request_id.to_owned();
         let scopes = PermissionScopes::single(scope.to_owned());
         let task = smol::spawn(async move {
-            let (_legacy_tx, legacy_rx) = flume::unbounded();
-            let legacy_rx = smol::lock::Mutex::new(legacy_rx);
+            let answers = AnswerBroker::default();
             manager
                 .enforce(
                     &caudra_config::ToolKey::native("shell"),
                     &scopes,
                     &input,
                     &event_tx,
-                    Some(&legacy_rx),
+                    Some(&answers),
                     &request_id,
                     &caudra_agent::CancelToken::none(),
                     None,
@@ -4520,7 +4520,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -5765,7 +5764,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -5802,7 +5800,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -5844,7 +5841,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             }),
@@ -6548,7 +6544,7 @@ mod tests {
             state_dir.clone(),
             lease,
             permission_manager(),
-            flume::unbounded().0,
+            Arc::default(),
         );
         session.automations = automations;
         session
@@ -6855,7 +6851,6 @@ mod tests {
             model: None,
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         };

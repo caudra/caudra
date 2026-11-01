@@ -18,6 +18,7 @@ use super::{
     prompt_forcing_reason, remove_pending, subject_kind_and_contract, uncovered_resource_summary,
     update_presentation_coverage,
 };
+use crate::AnswerBroker;
 use crate::CancelToken;
 use crate::autopilot::{
     AutopilotHandle, DecisionKind, DecisionOrigin, DecisionOutcome, DecisionRequest, DecisionSlot,
@@ -159,7 +160,7 @@ pub(super) struct Guidance {
 impl Guidance {
     fn label(&self) -> &'static str {
         match self.by {
-            Answerer::User => USER_GUIDANCE_LABEL,
+            Answerer::User | Answerer::Controller { .. } => USER_GUIDANCE_LABEL,
             Answerer::Autopilot => AUTOPILOT_GUIDANCE_LABEL,
         }
     }
@@ -287,7 +288,10 @@ impl PromptDelegate {
     /// stopped first.
     fn settle(&self, decision: Option<&PendingDecision>) {
         match decision {
-            Some(PendingDecision::Explicit(answer, Answerer::User)) => {
+            Some(PendingDecision::Explicit(
+                answer,
+                Answerer::User | Answerer::Controller { .. },
+            )) => {
                 self.slot.human_answered(&human_answer(answer));
             }
             Some(PendingDecision::MatchedRule | PendingDecision::PolicyDenied(_)) => {
@@ -553,23 +557,13 @@ impl PermissionManager {
         scopes: &crate::tools::PermissionScopes,
         input: &serde_json::Value,
         event_tx: &EventSender,
-        user_response_rx: Option<&async_lock::Mutex<flume::Receiver<String>>>,
+        answers: Option<&AnswerBroker>,
         request_id: &str,
         cancel: &CancelToken,
         plan_path: Option<&Path>,
     ) -> Result<(), PermissionError> {
         self.enforce_with_identity(
-            tool,
-            scopes,
-            input,
-            event_tx,
-            user_response_rx,
-            request_id,
-            cancel,
-            plan_path,
-            None,
-            true,
-            None,
+            tool, scopes, input, event_tx, answers, request_id, cancel, plan_path, None, true, None,
         )
         .await
     }
@@ -581,7 +575,7 @@ impl PermissionManager {
         scopes: &crate::tools::PermissionScopes,
         input: &serde_json::Value,
         event_tx: &EventSender,
-        user_response_rx: Option<&async_lock::Mutex<flume::Receiver<String>>>,
+        answers: Option<&AnswerBroker>,
         request_id: &str,
         cancel: &CancelToken,
         plan_path: Option<&Path>,
@@ -594,7 +588,7 @@ impl PermissionManager {
             scopes,
             input,
             event_tx,
-            user_response_rx,
+            answers,
             request_id,
             cancel,
             plan_path,
@@ -614,7 +608,7 @@ impl PermissionManager {
         intent: &crate::tools::PermissionIntent,
         input: &serde_json::Value,
         event_tx: &EventSender,
-        user_response_rx: Option<&async_lock::Mutex<flume::Receiver<String>>>,
+        answers: Option<&AnswerBroker>,
         request_id: &str,
         cancel: &CancelToken,
         plan_path: Option<&Path>,
@@ -626,7 +620,7 @@ impl PermissionManager {
             &intent.scopes,
             input,
             event_tx,
-            user_response_rx,
+            answers,
             request_id,
             cancel,
             plan_path,
@@ -661,7 +655,7 @@ impl PermissionManager {
             &intent.scopes,
             input,
             &ctx.event_tx,
-            ctx.user_response_rx.as_deref(),
+            ctx.answers.as_deref(),
             request_id,
             &ctx.cancel,
             None,
@@ -681,7 +675,7 @@ impl PermissionManager {
         scopes: &PermissionScopes,
         input: &Value,
         event_tx: &EventSender,
-        user_response_rx: Option<&async_lock::Mutex<flume::Receiver<String>>>,
+        answers: Option<&AnswerBroker>,
         request_id: &str,
         cancel: &CancelToken,
         plan_path: Option<&Path>,
@@ -882,7 +876,7 @@ impl PermissionManager {
         update_presentation_coverage(&mut request.presentation, &coverage.covered);
         let delegate = self.prompt_delegate(&request, &context, event_tx);
 
-        let Some(_) = user_response_rx else {
+        let Some(_) = answers else {
             warn!(
                 tool = %tool,
                 scope = %scope_display(),
@@ -1196,7 +1190,7 @@ impl PermissionManager {
                 receipts,
                 label_advisory,
                 answer,
-                *by,
+                by.clone(),
                 waiting_since.elapsed().as_millis() as u64,
             ) {
                 label.detach();
@@ -1211,7 +1205,7 @@ impl PermissionManager {
                     answer,
                     option_id,
                     lifetime,
-                    explicit.decision_source_by(*by),
+                    explicit.decision_source_by(by.clone()),
                 )
             }
             Some(PendingDecision::MatchedRule) => {
@@ -1258,7 +1252,7 @@ impl PermissionManager {
             PendingDecision::PolicyDenied(_) => false,
         };
         let mut source = match &decision {
-            PendingDecision::Explicit(answer, by) => answer.decision_source_by(*by),
+            PendingDecision::Explicit(answer, by) => answer.decision_source_by(by.clone()),
             PendingDecision::MatchedRule | PendingDecision::PolicyDenied(_) => DECISION_SOURCE_RULE,
         };
         if allow {
@@ -1860,8 +1854,7 @@ pub(super) mod tests {
                 );
                 let (events, receiver) = flume::unbounded();
                 ctx.event_tx = EventSender::new(events, 0);
-                let (_sender, responses) = flume::unbounded();
-                ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(responses)));
+                ctx.answers = Some(Arc::default());
                 let mut enforcement = Box::pin(manager.enforce_active_plan(
                     &intent,
                     &input,
@@ -2098,11 +2091,7 @@ pub(super) mod tests {
                 let (events, receiver) = flume::unbounded();
                 ctx.event_tx = EventSender::new(events, 0);
                 let asks = forced || effect == Some(Effect::Ask);
-                let _sender = asks.then(|| {
-                    let (sender, responses) = flume::unbounded();
-                    ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(responses)));
-                    sender
-                });
+                ctx.answers = asks.then(Arc::default);
                 let mut enforcement = Box::pin(manager.enforce_active_plan(
                     &intent,
                     &input,
@@ -3383,8 +3372,7 @@ pub(super) mod tests {
             let scopes = crate::tools::PermissionScopes::single(scope.clone());
             let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
             let event_tx = crate::EventSender::new(event_tx, 0);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let answer_rx = Arc::new(async_lock::Mutex::new(answer_rx));
+            let answer_rx = Arc::new(crate::AnswerBroker::default());
             let task = smol::spawn({
                 let manager = Arc::clone(&manager);
                 let input = input.clone();
@@ -4464,8 +4452,7 @@ pub(super) mod tests {
         let manager = autopilot_manager(provider.clone());
         let (event_tx, events) = flume::unbounded();
         let event_tx = EventSender::new(event_tx, 0);
-        let (_answers, answers) = flume::unbounded();
-        let answers = async_lock::Mutex::new(answers);
+        let answers = crate::AnswerBroker::default();
         smol::block_on(manager.enforce_with_identity(
             &ToolKey::native("automation"),
             &PermissionScopes::single(scope.to_owned()),
@@ -4526,8 +4513,7 @@ pub(super) mod tests {
         cancel: &CancelToken,
         unattended: bool,
     ) -> Result<(), PermissionError> {
-        let (_legacy_tx, legacy_rx) = flume::unbounded();
-        let legacy_rx = async_lock::Mutex::new(legacy_rx);
+        let legacy_rx = crate::AnswerBroker::default();
         manager
             .enforce_with_intent(
                 &ToolKey::native(SHELL_TOOL_NAME),
@@ -4585,7 +4571,7 @@ pub(super) mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                AgentEvent::PermissionRequestResolved { by, .. } => Some(*by),
+                AgentEvent::PermissionRequestResolved { by, .. } => Some(by.clone()),
                 _ => None,
             })
             .collect()
@@ -5359,7 +5345,7 @@ pub(super) mod tests {
         input: &Value,
         read_only: bool,
         event_tx: &EventSender,
-        answers: Option<&async_lock::Mutex<flume::Receiver<String>>>,
+        answers: Option<&crate::AnswerBroker>,
     ) -> Result<(), PermissionError> {
         let subject = PermissionSubject::Mcp {
             server: server.into(),
@@ -5392,8 +5378,7 @@ pub(super) mod tests {
     ) -> Option<Box<PermissionRequest>> {
         let (event_tx, events) = flume::unbounded();
         let event_tx = EventSender::new(event_tx, 0);
-        let (_answer_tx, answers) = flume::unbounded();
-        let answers = async_lock::Mutex::new(answers);
+        let answers = crate::AnswerBroker::default();
         let mut enforcement = Box::pin(enforce_mcp(
             manager,
             call,
@@ -5596,8 +5581,7 @@ pub(super) mod tests {
             let manager = persistent_manager(state_dir.clone(), &project);
             let (event_tx, events) = flume::unbounded();
             let event_tx = EventSender::new(event_tx, 0);
-            let (_answer_tx, answers) = flume::unbounded();
-            let answers = async_lock::Mutex::new(answers);
+            let answers = crate::AnswerBroker::default();
             let lookup = (HOME_ASSISTANT_SERVER, LOOKUP_TOOL);
             let first_input = json!({"area": "kitchen"});
 

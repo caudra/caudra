@@ -1782,8 +1782,7 @@ mod tests {
     async fn screened_call_notes(manager: &PermissionManager) -> Vec<DecisionNote> {
         let (sender, events) = flume::unbounded();
         let sender = EventSender::new(sender, 0);
-        let (_legacy_tx, legacy_rx) = flume::unbounded();
-        let legacy_rx = async_lock::Mutex::new(legacy_rx);
+        let legacy_rx = crate::AnswerBroker::default();
         let scopes = PermissionScopes::single(FIRST_COMMAND.into());
         let input = json!({"command": SECRET_COMMAND});
         let cancel = CancelToken::none();

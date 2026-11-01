@@ -1694,7 +1694,6 @@ async fn concurrent_registry_regressions(
             let diagnostics = fault.with_file_name("rpc-diagnostics");
             fs::write(&diagnostics, "").unwrap();
             let (cancel, token) = CancelToken::new();
-            let (_response_tx, response_rx) = flume::unbounded();
             let mut prompting_ctx = ctx.clone();
             prompting_ctx.cancel = token;
             prompting_ctx.permissions = Arc::new(PermissionManager::new_nonpersistent(
@@ -1702,7 +1701,7 @@ async fn concurrent_registry_regressions(
                 root.to_path_buf(),
                 Arc::default(),
             ));
-            prompting_ctx.user_response_rx = Some(Arc::new(smol::lock::Mutex::new(response_rx)));
+            prompting_ctx.answers = Some(Arc::default());
             let cancelled_input = json!({"filePath":BATCH_CANCELLED, "content":BATCH_CONTENT});
             let cancelled = tool_dispatch::run(
                 &registry,
@@ -1944,14 +1943,13 @@ async fn lapsed_preparation_regression(client: &RemoteWorkcellClient, root: &Pat
         Arc::default(),
     ));
     let (tx, rx) = flume::unbounded();
-    let (_response_tx, response_rx) = flume::unbounded();
     let mut ctx = standalone_tool_ctx(
         &AgentMode::Build,
         &EventSender::new(tx, 0),
         CancelToken::none(),
         permissions.clone(),
         Arc::new(FileReadTracker::new()),
-        Some(Arc::new(smol::lock::Mutex::new(response_rx))),
+        Some(Arc::default()),
         registry.clone(),
     );
     ctx.workspace_session = Some(

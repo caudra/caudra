@@ -1020,7 +1020,6 @@ mod tests {
             model: Some(MODEL.into()),
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         }

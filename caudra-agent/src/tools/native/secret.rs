@@ -13,10 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::AgentEvent;
 use crate::secrets::scope::{self, ForeignEntry};
 use crate::secrets::{SecretError, SecretScope, SecretValue, SessionSecrets, check_name};
-use crate::tools::native::question::drop_stale_replies;
 use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult, ToolFailure,
     ToolInvocation,
@@ -298,20 +296,19 @@ impl ToolInvocation for SecretRequest {
                 Ok(secrets) => secrets,
                 Err(refusal) => return refused(ToolFailure::Other, refusal),
             };
-            let Some(replies) = ctx.user_response_rx.as_ref() else {
+            let Some(replies) = ctx.answers.as_ref() else {
                 return refused(ToolFailure::Other, NO_UI);
             };
-            let replies = replies.lock().await;
-            if ctx.permissions.autopilot().is_some() {
-                drop_stale_replies(&replies);
-            }
-            let _ = ctx
-                .event_tx
-                .send(AgentEvent::Question(Box::new(QuestionEvent {
-                    questions: vec![self.question(secrets.contains(&self.name))],
-                    call_id: ctx.tool_use_id.clone(),
-                    ..QuestionEvent::default()
-                })));
+            let replies = replies
+                .ask(
+                    &ctx.event_tx,
+                    QuestionEvent {
+                        questions: vec![self.question(secrets.contains(&self.name))],
+                        call_id: ctx.tool_use_id.clone(),
+                        ..QuestionEvent::default()
+                    },
+                )
+                .await;
             let Ok(Ok(raw)) = ctx.cancel.race(replies.recv_async()).await else {
                 return refused(ToolFailure::Cancelled, CANCELLED);
             };
@@ -339,12 +336,13 @@ mod tests {
     use caudra_config::shell_env::GlobalShellEnvFile;
     use caudra_storage::StateDir;
     use caudra_storage::id::CaudraId;
-    use flume::{Receiver, Sender};
+    use flume::Receiver;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::AgentEvent;
     use crate::autopilot::{ScriptedProvider, Step, engaged_handle};
     use crate::cancel::CancelToken;
     use crate::permissions::PermissionManager;
@@ -372,7 +370,7 @@ mod tests {
         state: StateDir,
         ctx: ToolContext,
         events: Receiver<Envelope>,
-        replies: Sender<String>,
+        replies: Arc<crate::AnswerBroker>,
     }
 
     impl Asked {
@@ -396,8 +394,8 @@ mod tests {
             let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
             let (raw_tx, events) = flume::unbounded();
             ctx.event_tx = EventSender::new(raw_tx, 0);
-            let (replies, rx) = flume::unbounded();
-            ctx.user_response_rx = Some(Arc::new(async_lock::Mutex::new(rx)));
+            let replies = Arc::default();
+            ctx.answers = Some(Arc::clone(&replies));
             ctx.secrets = Some(SecretVaults::for_session(&state, CaudraId::generate()));
             ctx.tool_use_id = Some(TOOL_USE_ID.into());
             ctx.root_tool_use_id = Some(TOOL_USE_ID.into());
@@ -441,7 +439,7 @@ mod tests {
                 };
                 let held = match reply {
                     Some(reply) => {
-                        replies.send(reply.encode()).unwrap();
+                        assert!(replies.answer(&event.request_id, reply.encode()));
                         Some(cancel)
                     }
                     None => {
@@ -601,7 +599,7 @@ mod tests {
                 asked.ctx.workspace_session = Some(workspace_for_principal(PARENT_CALL));
             }
             Gap::Sandbox => asked.ctx.host_cwd = Some(PathBuf::from(CWD)),
-            Gap::NoFrontEnd => asked.ctx.user_response_rx = None,
+            Gap::NoFrontEnd => asked.ctx.answers = None,
             Gap::NoSession => asked.ctx.secrets = None,
         }
 

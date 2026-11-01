@@ -493,7 +493,8 @@ pub fn run(
             | AgentEvent::BatchProgress(_)
             | AgentEvent::CodeProgress(_)
             | AgentEvent::Question(_)
-            | AgentEvent::QuestionClosed
+            | AgentEvent::QuestionClosed { .. }
+            | AgentEvent::QuestionResolved { .. }
             | AgentEvent::MessageStarted { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
             | AgentEvent::UserDocumentsStored { .. }
@@ -507,7 +508,7 @@ pub fn run(
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::StreamReset
             | AgentEvent::SettingsChanged { .. }
-            | AgentEvent::AuthRequired
+            | AgentEvent::AuthRequired { .. }
             | AgentEvent::AuthRestored
             | AgentEvent::PermissionRequest(_)
             | AgentEvent::PermissionRequestUpdated(_)

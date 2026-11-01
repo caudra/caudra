@@ -91,7 +91,9 @@ pub enum ChatEventResult {
     PermissionRequestResolved {
         request_id: String,
     },
-    AuthRequired,
+    AuthRequired {
+        request_id: String,
+    },
     AuthRestored,
     Question(Box<QuestionEvent>),
 }
@@ -411,7 +413,8 @@ impl Chat {
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::SessionTitle { .. }
             | AgentEvent::MemoryChanged
-            | AgentEvent::QuestionClosed
+            | AgentEvent::QuestionResolved { .. }
+            | AgentEvent::QuestionClosed { .. }
             | AgentEvent::SubagentFinished { .. }
             | AgentEvent::Autopilot(_) => {}
             AgentEvent::Decision(note) => match self.show_decisions {
@@ -456,8 +459,8 @@ impl Chat {
             AgentEvent::PermissionRequestResolved { request_id, .. } => {
                 return ChatEventResult::PermissionRequestResolved { request_id };
             }
-            AgentEvent::AuthRequired => {
-                return ChatEventResult::AuthRequired;
+            AgentEvent::AuthRequired { request_id } => {
+                return ChatEventResult::AuthRequired { request_id };
             }
             AgentEvent::AuthRestored => {
                 return ChatEventResult::AuthRestored;

@@ -6,7 +6,7 @@ use std::{
 use crate::TransferValidity;
 use async_trait::async_trait;
 use caudra_agent::{
-    CancelToken, EventSender,
+    AnswerBroker, CancelToken, EventSender,
     permissions::{
         PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionResource,
         PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject,
@@ -26,7 +26,6 @@ use caudra_workspace::{
     WorkspaceError, WorkspacePath,
 };
 use serde_json::{Value, json};
-use smol::lock::Mutex as AsyncMutex;
 use workcell::host_contract::{OperationIntent, OperationKind, ResourceAccess};
 
 const LOCAL_CONTRACT: &str = "workspace.transfer.local.v1";
@@ -105,15 +104,13 @@ impl NativeTransferAuthorization {
                 PermissionExecutorKind::Native,
             )
         };
-        let (_legacy_sender, legacy_receiver) = flume::bounded(1);
-        let legacy_receiver = AsyncMutex::new(legacy_receiver);
         self.permissions
             .enforce_with_intent(
                 &ToolKey::native(TOOL),
                 &intent,
                 &input,
                 &self.events,
-                Some(&legacy_receiver),
+                Some(&AnswerBroker::default()),
                 &CaudraId::generate().to_string(),
                 &self.cancel,
                 None,

@@ -1,3 +1,4 @@
+use crate::AnswerBroker;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -555,7 +556,7 @@ pub struct Agent<'h> {
     tools_fixed: bool,
     mode: AgentMode,
     plan: Option<PlanTarget>,
-    user_response_rx: Option<Arc<async_lock::Mutex<flume::Receiver<String>>>>,
+    answers: Option<Arc<AnswerBroker>>,
     interrupt_source: Option<Arc<dyn InterruptSource>>,
     main_prefix: Option<MainPrefix>,
     cancel: CancelToken,
@@ -743,7 +744,7 @@ impl<'h> Agent<'h> {
             tools_fixed: run.tools_fixed,
             mode: AgentMode::default(),
             plan: None,
-            user_response_rx: None,
+            answers: None,
             interrupt_source: None,
             main_prefix: None,
             cancel: CancelToken::none(),
@@ -930,11 +931,8 @@ impl<'h> Agent<'h> {
         self
     }
 
-    pub fn with_user_response_rx(
-        mut self,
-        rx: Arc<async_lock::Mutex<flume::Receiver<String>>>,
-    ) -> Self {
-        self.user_response_rx = Some(rx);
+    pub fn with_answers(mut self, rx: Arc<AnswerBroker>) -> Self {
+        self.answers = Some(rx);
         self
     }
 
@@ -1990,9 +1988,10 @@ impl<'h> Agent<'h> {
         self.is_main_session()
             && self.tool_context().tool_available(QUESTION_TOOL_NAME)
             && (self.local_tools.contains_key(QUESTION_TOOL_NAME)
-                || self.user_response_rx.as_ref().is_some_and(|receiver| {
-                    receiver.try_lock().is_some_and(|rx| !rx.is_disconnected())
-                }))
+                || self
+                    .answers
+                    .as_ref()
+                    .is_some_and(|answers| answers.is_open()))
             && !self.terminal_report_ready()
             && !self.cancel.is_cancelled()
             && !self
@@ -4120,14 +4119,17 @@ impl<'h> Agent<'h> {
             error!(error = %err, attempts = self.reauth_attempts, "max re-auth attempts reached");
             return Err(err);
         }
-        let Some(rx) = self.user_response_rx.as_ref().map(Arc::clone) else {
+        let Some(rx) = self.answers.as_ref().map(Arc::clone) else {
             error!(error = %err, model = %self.model.id, turns = self.num_turns, "stream_message failed");
             return Err(err);
         };
         self.reauth_attempts += 1;
         warn!(error = %err, attempt = self.reauth_attempts, "auth error, waiting for re-authentication");
-        self.event_tx.send(AgentEvent::AuthRequired)?;
-        let rx = rx.lock().await;
+        let rx = rx
+            .request(&self.event_tx, |request_id| AgentEvent::AuthRequired {
+                request_id,
+            })
+            .await;
         enum Wake {
             Response(Result<String, flume::RecvError>),
             Poll,
@@ -4600,7 +4602,7 @@ impl<'h> Agent<'h> {
             tool_use_id: None,
             root_tool_use_id: self.root_tool_use_id.clone(),
             local_root_tool_use_id: None,
-            user_response_rx: self.user_response_rx.clone(),
+            answers: self.answers.clone(),
             loaded_instructions: self.loaded_instructions.clone(),
             cancel: self.cancel.clone(),
             mcp: self.mcp.clone().map(|mcp| {
@@ -9135,9 +9137,7 @@ mod tests {
             };
             let mut history = History::new(Vec::new());
             let (agent, event_rx) = make_agent(provider, &mut history);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let mut agent =
-                agent.with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
+            let mut agent = agent.with_answers(Arc::default());
 
             let outcome = agent.wait_for_reauth(auth_error(), true).await.unwrap();
 
@@ -9152,8 +9152,9 @@ mod tests {
                 events.as_slice(),
                 [
                     AgentEvent::StreamReset,
-                    AgentEvent::AuthRequired,
-                    AgentEvent::AuthRestored
+                    AgentEvent::AuthRequired { .. },
+                    AgentEvent::AuthRestored,
+                    AgentEvent::QuestionClosed { .. }
                 ]
             ));
         });
@@ -9168,12 +9169,20 @@ mod tests {
             };
             let mut history = History::new(Vec::new());
             let (agent, event_rx) = make_agent(provider, &mut history);
-            let (answer_tx, answer_rx) = flume::unbounded();
-            answer_tx.send(String::new()).unwrap();
-            let mut agent =
-                agent.with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
-
-            let outcome = agent.wait_for_reauth(auth_error(), false).await.unwrap();
+            let broker = Arc::new(AnswerBroker::default());
+            let mut agent = agent.with_answers(Arc::clone(&broker));
+            let (outcome, ()) =
+                futures_lite::future::zip(agent.wait_for_reauth(auth_error(), false), async {
+                    let AgentEvent::AuthRequired { request_id } =
+                        event_rx.recv_async().await.unwrap().event
+                    else {
+                        panic!("re-authentication publishes its request id");
+                    };
+                    assert!(broker.answer(&request_id, String::new()));
+                    assert!(!broker.answer(&request_id, String::new()));
+                })
+                .await;
+            let outcome = outcome.unwrap();
 
             assert!(matches!(outcome, TurnOutcome::Continue));
             assert_eq!(state.reloads.load(Ordering::SeqCst), 0);
@@ -9184,7 +9193,10 @@ mod tests {
             let events: Vec<_> = event_rx.try_iter().map(|event| event.event).collect();
             assert!(matches!(
                 events.as_slice(),
-                [AgentEvent::AuthRequired, AgentEvent::AuthRestored]
+                [
+                    AgentEvent::QuestionResolved { .. },
+                    AgentEvent::AuthRestored
+                ]
             ));
         });
     }
@@ -9198,9 +9210,7 @@ mod tests {
             };
             let mut history = History::new(Vec::new());
             let (agent, event_rx) = make_agent(provider, &mut history);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let mut agent =
-                agent.with_user_response_rx(Arc::new(async_lock::Mutex::new(answer_rx)));
+            let mut agent = agent.with_answers(Arc::default());
 
             assert_eq!(
                 agent.run(default_input()).await.unwrap(),
@@ -9216,8 +9226,9 @@ mod tests {
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TextDelta { text },
                     AgentEvent::StreamReset,
-                    AgentEvent::AuthRequired,
+                    AgentEvent::AuthRequired { .. },
                     AgentEvent::AuthRestored,
+                    AgentEvent::QuestionClosed { .. },
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TurnComplete(_),
                     AgentEvent::Done { .. }

@@ -6,12 +6,12 @@
 //! through here. The task path resolves its prompt and tools from a profile;
 //! both paths use the Subagent model purpose unless explicitly overridden.
 
+use crate::AnswerBroker;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use async_lock::Mutex as AsyncMutex;
 use caudra_config::decisions::FeatureMode;
 use caudra_config::{CODE_TOOL_NAME, ModelPolicy, ProfileToolPolicy};
 use caudra_decision::{Answer, DecisionResponse, ScoreAnswer};
@@ -542,8 +542,7 @@ pub struct Subagent {
     sub_event_tx: EventSender,
     child_cancel: crate::cancel::CancelToken,
     interrupt_source: Arc<SteeringQueueReceiver>,
-    answer_rx: Arc<AsyncMutex<flume::Receiver<String>>>,
-    answer_tx: Option<flume::Sender<String>>,
+    answer_rx: Arc<AnswerBroker>,
     steer_tx: Option<SteeringQueue>,
     /// The user's picks of model and level, and the wake for a backoff.
     control: ConversationControl,
@@ -882,7 +881,6 @@ impl Subagent {
                 model: Some(self.model_spec()),
                 thinking: self.effective_thinking(),
                 fast: self.fast,
-                answer_tx: self.answer_tx.take(),
                 steer_tx: self.steer_tx.take(),
                 control: Some(self.control.clone()),
             });
@@ -959,7 +957,7 @@ impl Subagent {
                 memory_store: self.memory_store.clone(),
             },
         )
-        .with_user_response_rx(Arc::clone(&self.answer_rx))
+        .with_answers(Arc::clone(&self.answer_rx))
         .with_interrupt_source(interrupt_source)
         .with_cancel(cancel)
         .with_mcp(self.mcp.clone())
@@ -2012,7 +2010,11 @@ fn build(
     let (sub_tx, sub_rx) = flume::unbounded::<Envelope>();
     let sub_event_tx = ctx.event_tx.rebind(sub_tx);
     let parent_tx = ctx.event_tx.clone();
-    let (answer_tx, answer_rx) = flume::unbounded::<String>();
+    let answer_rx = Arc::new(
+        ctx.answers
+            .as_ref()
+            .map_or_else(AnswerBroker::default, |answers| answers.fork()),
+    );
     let (steer_tx, steer_rx) = steering_queue();
     let subagent_info: Arc<OnceLock<SubagentInfo>> = Arc::new(OnceLock::new());
     let (usage_tx, usage_rx) = flume::unbounded();
@@ -2113,8 +2115,7 @@ fn build(
         sub_event_tx,
         child_cancel,
         interrupt_source: Arc::new(steer_rx),
-        answer_rx: Arc::new(AsyncMutex::new(answer_rx)),
-        answer_tx: Some(answer_tx),
+        answer_rx,
         steer_tx: Some(steer_tx),
         control: ConversationControl::default(),
         parent_cancels: Arc::clone(&ctx.subagent_cancels),
@@ -3270,7 +3271,7 @@ mod tests {
                 HostExtras {
                     mcp: None,
                     loaded_instructions: LoadedInstructions::default(),
-                    user_response_rx: None,
+                    answers: None,
                 },
                 model,
                 Arc::new(|| AgentMode::Build),
@@ -3437,7 +3438,6 @@ mod tests {
             model: None,
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         })

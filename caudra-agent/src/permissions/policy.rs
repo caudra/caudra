@@ -2059,8 +2059,7 @@ mod tests {
             let intent = shell_intent(&["git status --short"]);
             let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
             let event_tx = crate::EventSender::new(event_tx, 0);
-            let (_response_tx, response_rx) = flume::unbounded();
-            let response_rx = Arc::new(async_lock::Mutex::new(response_rx));
+            let response_rx = Arc::new(crate::AnswerBroker::default());
             let task = smol::spawn({
                 let manager = Arc::clone(&manager);
                 let response_rx = Arc::clone(&response_rx);
@@ -2690,8 +2689,7 @@ mod tests {
             let input = serde_json::json!({"command": "cargo test"});
             let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
             let event_tx = crate::EventSender::new(event_tx, 0);
-            let (_legacy_tx, legacy_rx) = flume::unbounded();
-            let legacy_rx = Arc::new(async_lock::Mutex::new(legacy_rx));
+            let legacy_rx = Arc::new(crate::AnswerBroker::default());
             let task = smol::spawn({
                 let manager = Arc::clone(&manager);
                 let legacy_rx = Arc::clone(&legacy_rx);

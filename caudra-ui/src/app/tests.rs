@@ -52,8 +52,8 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{SelectableZone, SelectionState, SelectionZone};
 use crate::test_pattern_discovery_report;
 use arc_swap::ArcSwap;
-use async_lock::Mutex as AsyncMutex;
 use caudra_agent::agent::aside::AsideQuestion;
+use caudra_agent::answers::PendingAnswer;
 use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo::CommitSummary;
 use caudra_agent::context::{
@@ -725,14 +725,6 @@ pub(crate) fn end_turn(app: &mut App) {
 }
 
 fn subagent_info(parent_id: &str, name: &str) -> SubagentInfo {
-    subagent_info_with_tx(parent_id, name, None)
-}
-
-fn subagent_info_with_tx(
-    parent_id: &str,
-    name: &str,
-    answer_tx: Option<flume::Sender<String>>,
-) -> SubagentInfo {
     SubagentInfo {
         parent_tool_use_id: parent_id.into(),
         task_id: parent_id.into(),
@@ -741,7 +733,6 @@ fn subagent_info_with_tx(
         model: None,
         thinking: None,
         fast: false,
-        answer_tx,
         steer_tx: None,
         control: None,
     }
@@ -1319,6 +1310,7 @@ fn terminal_limits_suppress_background_continuation(reason: DoneReason) {
 }
 
 mod background_runtime {
+    use super::{AUTH_REQUEST, pending_answer};
     use std::io;
     use std::path::Path;
     use std::sync::Arc;
@@ -2271,7 +2263,6 @@ mod background_runtime {
                     model: None,
                     thinking: None,
                     fast: false,
-                    answer_tx: None,
                     steer_tx: None,
                     control: None,
                 }),
@@ -2744,7 +2735,9 @@ mod background_runtime {
     fn session_event_provenance_is_validated(change: &str, accepted: bool) {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
-            let mut envelope = fixture.envelope(AgentEvent::AuthRequired);
+            let mut envelope = fixture.envelope(AgentEvent::AuthRequired {
+                request_id: AUTH_REQUEST.into(),
+            });
             match change {
                 "session" => {
                     Arc::make_mut(envelope.task.as_mut().unwrap()).session_id = CaudraId::generate()
@@ -3067,9 +3060,10 @@ mod background_runtime {
         smol::block_on(bounded(async {
             let mut fixture = Fixture::after_final().await;
             let background = fixture.handles.background.as_ref().unwrap().clone();
-            let (sender, receiver) = flume::unbounded();
-            let mut envelope = fixture.envelope(AgentEvent::AuthRequired);
-            envelope.subagent.as_mut().unwrap().answer_tx = Some(sender);
+            let receiver = pending_answer(&mut fixture.app);
+            let envelope = fixture.envelope(AgentEvent::AuthRequired {
+                request_id: receiver.request_id().to_owned(),
+            });
             fixture.app.update(Msg::Agent(Box::new(envelope)));
             if stopped {
                 background.stop().await.unwrap();
@@ -3345,8 +3339,14 @@ mod background_runtime {
                 task_id: card.task_id.clone(),
                 invocation_id: card.invocation_id.clone(),
             });
-            let owner_info =
-                child.then(|| fixture.envelope(AgentEvent::AuthRequired).subagent.unwrap());
+            let owner_info = child.then(|| {
+                fixture
+                    .envelope(AgentEvent::AuthRequired {
+                        request_id: AUTH_REQUEST.into(),
+                    })
+                    .subagent
+                    .unwrap()
+            });
             let envelope = |event| {
                 Msg::Agent(Box::new(Envelope {
                     event,
@@ -8143,7 +8143,7 @@ fn cancel_clears_pending_input() {
     app.status = Status::Streaming;
     app.run_id = 1;
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     cancel_app(&mut app);
     assert_eq!(app.pending_input, PendingInput::None);
@@ -8312,6 +8312,21 @@ fn transcript_scroll_binds_use_the_navigation_keys() {
     for bind in [kb::PAGE_UP, kb::PAGE_DOWN, kb::DOC_TOP, kb::DOC_BOTTOM] {
         assert_eq!(bind.modifiers, KeyModifiers::NONE, "{NAV_KEYS_ARE_BARE}");
     }
+}
+
+const AUTH_REQUEST: &str = "auth-request";
+
+fn pending_answer(app: &mut App) -> PendingAnswer {
+    let broker = app.answers.get_or_insert_with(Default::default);
+    broker.register(
+        &caudra_agent::EventSender::new(flume::unbounded().0, app.run_id),
+        |request_id| AgentEvent::AuthRequired { request_id },
+    )
+}
+
+fn bind_answer(app: &mut App, answer: &PendingAnswer) {
+    app.question_form
+        .redeliver(answer.request_id().to_owned(), QuestionDelivery::Blocking);
 }
 
 const QUESTION_TEXT: &str = "Which one?";
@@ -8496,16 +8511,16 @@ const QUESTION_COMPOSER_DRAFT: &str = "half a thought";
 
 /// The main agent's run waiting on its question, with a note written for it
 /// and the note box closed again.
-fn noted_question_app() -> (App, flume::Receiver<String>) {
+fn noted_question_app() -> (App, PendingAnswer) {
     let mut app = question_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     let _ = rendered(&mut app);
     app.update(Msg::Key(kb::QUESTION_NOTE.to_key_event()));
     app.update(Msg::Paste(QUESTION_NOTE_TEXT.into()));
     app.update(Msg::Key(key(KeyCode::Esc)));
+    bind_answer(&mut app, &answers);
     (app, answers)
 }
 
@@ -8539,7 +8554,7 @@ fn ctrl_c_moves_the_note_to_the_composer(draft: &str) {
         actions.as_slice(),
         [Action::CancelAgent { run_id: 1 }]
     ));
-    assert!(replies.is_empty(), "a cancel sends nothing back");
+    assert!(replies.try_recv().is_err(), "a cancel sends nothing back");
     let expected = match draft.is_empty() {
         true => QUESTION_NOTE_TEXT.to_owned(),
         false => format!("{draft}{NOTE_DRAFT_SEPARATOR}{QUESTION_NOTE_TEXT}"),
@@ -8548,6 +8563,62 @@ fn ctrl_c_moves_the_note_to_the_composer(draft: &str) {
 }
 
 const EXPECT_NO_REPLY: &str = "a withdrawn form has nobody waiting for its answer";
+
+#[test_case(false; "main_agent")]
+#[test_case(true; "subagent")]
+fn a_non_ui_answer_closes_only_its_id_keyed_question(subagent: bool) {
+    use caudra_agent::AnswerBroker;
+    use caudra_agent::types::Answerer;
+
+    const CONTROLLER: &str = "another controller";
+    let mut app = if subagent {
+        app_with_subagent_id(TASK_ID)
+    } else {
+        test_app()
+    };
+    app.status = Status::Streaming;
+    app.run_id = 1;
+    let broker = Arc::new(AnswerBroker::default());
+    app.answers = Some(Arc::clone(&broker));
+    let (tx, events) = flume::unbounded();
+    let sender = caudra_agent::EventSender::new(tx, app.run_id);
+    let question = smol::block_on(broker.ask(
+        &sender,
+        QuestionEvent {
+            questions: vec![AskedQuestion {
+                question: QUESTION_TEXT.into(),
+                ..AskedQuestion::default()
+            }],
+            ..QuestionEvent::default()
+        },
+    ));
+    let mut envelope = events.recv().unwrap();
+    if subagent {
+        envelope.subagent = Some(subagent_info(TASK_ID, RESEARCH_NAME));
+    }
+    app.update(Msg::Agent(Box::new(envelope)));
+    assert!(app.question_form.is_open());
+    app.update(agent_msg(AgentEvent::QuestionResolved {
+        request_id: AUTH_REQUEST.into(),
+        by: Answerer::User,
+    }));
+    assert!(app.question_form.is_open());
+    assert!(broker.answer_as(
+        question.request_id(),
+        QUESTION_DISMISSED_REPLY.into(),
+        Answerer::Controller {
+            label: CONTROLLER.into()
+        }
+    ));
+    app.update(Msg::Agent(Box::new(events.recv().unwrap())));
+    assert!(!app.question_form.is_open());
+    assert!(app.question_subagent.is_none());
+    assert_eq!(
+        smol::block_on(question.recv_async()).unwrap(),
+        QUESTION_DISMISSED_REPLY
+    );
+    assert!(!broker.answer(question.request_id(), QUESTION_DISMISSED_REPLY.into()));
+}
 
 fn server_question(url: Option<&str>) -> AgentEvent {
     AgentEvent::Question(Box::new(QuestionEvent {
@@ -8558,14 +8629,14 @@ fn server_question(url: Option<&str>) -> AgentEvent {
 }
 
 /// The main agent's run, waiting on a server's request for consent.
-fn server_request_app() -> (App, flume::Receiver<String>) {
+fn server_request_app() -> (App, PendingAnswer) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     app.update(agent_msg(server_question(Some(LOOKALIKE_ADDRESS))));
     assert!(app.question_form.is_open());
+    bind_answer(&mut app, &answers);
     (app, answers)
 }
 
@@ -8587,12 +8658,11 @@ const SECRET_VARIABLE: &str = "CLOUDFLARE_API_TOKEN";
 const SECRET_LEAKED: &str = "the secret must reach only the answer channel";
 
 /// The main agent's run, waiting on its `request_secret` card.
-fn secret_request_app() -> (App, flume::Receiver<String>) {
+fn secret_request_app() -> (App, PendingAnswer) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     app.update(agent_msg(AgentEvent::Question(Box::new(QuestionEvent {
         questions: vec![AskedQuestion {
             question: QUESTION_TEXT.into(),
@@ -8607,6 +8677,7 @@ fn secret_request_app() -> (App, flume::Receiver<String>) {
         ..QuestionEvent::default()
     }))));
     assert!(app.question_form.is_open());
+    bind_answer(&mut app, &answers);
     (app, answers)
 }
 
@@ -8637,7 +8708,9 @@ fn a_secret_reaches_only_the_answer_channel() {
 fn a_withdrawn_request_closes_its_form_without_a_reply() {
     let (mut app, answers) = server_request_app();
 
-    app.update(agent_msg(AgentEvent::QuestionClosed));
+    app.update(agent_msg(AgentEvent::QuestionClosed {
+        request_id: answers.request_id().to_owned(),
+    }));
 
     assert!(!app.question_form.is_open());
     assert_eq!(
@@ -8651,7 +8724,13 @@ fn a_withdrawn_request_closes_its_form_without_a_reply() {
 fn a_subagent_cannot_withdraw_the_main_agents_form() {
     let (mut app, answers) = server_request_app();
 
-    app.update(subagent_msg(AgentEvent::QuestionClosed, TASK_ID, None));
+    app.update(subagent_msg(
+        AgentEvent::QuestionClosed {
+            request_id: TASK_ID.into(),
+        },
+        TASK_ID,
+        None,
+    ));
 
     assert!(app.question_form.is_open());
     assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
@@ -8663,10 +8742,18 @@ fn a_subagent_withdraws_only_its_own_form() {
     app.update(subagent_msg(server_question(None), TASK_ID, None));
     assert_eq!(app.question_subagent.as_deref(), Some(TASK_ID));
 
-    app.update(agent_msg(AgentEvent::QuestionClosed));
+    app.update(agent_msg(AgentEvent::QuestionClosed {
+        request_id: TASK_ID.into(),
+    }));
     assert!(app.question_form.is_open(), "the main agent asked nothing");
 
-    app.update(subagent_msg(AgentEvent::QuestionClosed, TASK_ID, None));
+    app.update(subagent_msg(
+        AgentEvent::QuestionClosed {
+            request_id: String::new(),
+        },
+        TASK_ID,
+        None,
+    ));
     assert!(!app.question_form.is_open());
     assert_eq!(app.question_subagent, None);
 }
@@ -19440,14 +19527,15 @@ fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (tx, rx) = flume::unbounded();
-    app.answer_tx = Some(tx);
+    let rx = pending_answer(&mut app);
 
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: rx.request_id().to_owned(),
+    }));
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([None])
+            waiters: HashMap::from([(None, rx.request_id().to_owned())])
         }
     );
 
@@ -19457,20 +19545,32 @@ fn auth_retry_sends_empty_answer(submit: fn(&mut App) -> Vec<Action>) {
     assert_eq!(rx.try_recv().unwrap(), "");
 }
 
-fn app_with_subagent_tx(id: &str) -> (App, flume::Receiver<String>, flume::Receiver<String>) {
-    let (sub_tx, sub_rx) = flume::unbounded();
-    let (main_tx, main_rx) = flume::unbounded();
-    let mut app = test_app();
+#[test]
+fn a_reauth_answer_from_another_controller_clears_the_retry_prompt() {
+    let mut app = streaming_app();
+    let broker = Arc::new(AnswerBroker::default());
+    app.answers = Some(Arc::clone(&broker));
+    let (tx, events) = flume::unbounded();
+    let pending = broker.register(
+        &caudra_agent::EventSender::new(tx, app.run_id),
+        |request_id| AgentEvent::AuthRequired { request_id },
+    );
+    app.update(Msg::Agent(Box::new(events.recv().unwrap())));
+    assert!(matches!(app.pending_input, PendingInput::AuthRetry { .. }));
+
+    assert!(broker.answer(pending.request_id(), String::new()));
+    app.update(Msg::Agent(Box::new(events.recv().unwrap())));
+
+    assert_eq!(app.pending_input, PendingInput::None);
+    assert_eq!(pending.try_recv().unwrap(), "");
+}
+
+fn app_with_subagent_tx(id: &str) -> (App, PendingAnswer, PendingAnswer) {
+    let mut app = app_with_subagent_id(id);
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.answer_tx = Some(main_tx);
-    app.update(Msg::Agent(Box::new(Envelope {
-        task: None,
-        event: AgentEvent::TextDelta { text: "x".into() },
-        subagent: Some(subagent_info_with_tx(id, "research", Some(sub_tx))),
-        run_id: 1,
-        workflow: None,
-    })));
+    let sub_rx = pending_answer(&mut app);
+    let main_rx = pending_answer(&mut app);
     (app, sub_rx, main_rx)
 }
 
@@ -19478,7 +19578,9 @@ fn app_with_subagent_tx(id: &str) -> (App, flume::Receiver<String>, flume::Recei
 fn auth_required_in_subagent_shows_in_both_chats() {
     let mut app = app_with_subagent_id("sub1");
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: AUTH_REQUEST.into(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19488,7 +19590,7 @@ fn auth_required_in_subagent_shows_in_both_chats() {
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([Some("sub1".into())])
+            waiters: HashMap::from([(Some("sub1".into()), AUTH_REQUEST.into())])
         }
     );
 }
@@ -19497,7 +19599,9 @@ fn auth_required_in_subagent_shows_in_both_chats() {
 fn auth_retry_in_subagent_routes_to_subagent_channel() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19512,9 +19616,13 @@ fn auth_retry_in_subagent_routes_to_subagent_channel() {
 #[test]
 fn auth_retry_wakes_every_waiting_agent() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: main_rx.request_id().to_owned(),
+    }));
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19528,10 +19636,14 @@ fn auth_retry_wakes_every_waiting_agent() {
 
 #[test]
 fn auth_restored_clears_only_the_matching_waiter() {
-    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx("sub1");
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: main_rx.request_id().to_owned(),
+    }));
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19545,7 +19657,7 @@ fn auth_restored_clears_only_the_matching_waiter() {
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([None])
+            waiters: HashMap::from([(None, main_rx.request_id().to_owned())])
         }
     );
     app.update(agent_msg(AgentEvent::AuthRestored));
@@ -19556,7 +19668,9 @@ fn auth_restored_clears_only_the_matching_waiter() {
 fn cancel_clears_subagent_auth_retry() {
     let (mut app, sub_rx, _main_rx) = app_with_subagent_tx("sub1");
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19570,9 +19684,13 @@ fn cancel_clears_subagent_auth_retry() {
 #[test]
 fn cancelling_one_auth_waiter_does_not_retry_it_as_the_main_agent() {
     let (mut app, sub_rx, main_rx) = app_with_subagent_tx("sub1");
-    app.update(agent_msg(AgentEvent::AuthRequired));
+    app.update(agent_msg(AgentEvent::AuthRequired {
+        request_id: main_rx.request_id().to_owned(),
+    }));
     app.update(subagent_msg(
-        AgentEvent::AuthRequired,
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
         "sub1",
         Some("research"),
     ));
@@ -19587,7 +19705,7 @@ fn cancelling_one_auth_waiter_does_not_retry_it_as_the_main_agent() {
     assert_eq!(
         app.pending_input,
         PendingInput::AuthRetry {
-            waiters: HashSet::from([None])
+            waiters: HashMap::from([(None, main_rx.request_id().to_owned())])
         }
     );
     app.active_chat = 0;
@@ -19604,7 +19722,9 @@ fn stale_auth_required_after_cancel_is_dropped() {
     let count_before = app.chats[0].message_count();
     app.update(Msg::Agent(Box::new(Envelope {
         task: None,
-        event: AgentEvent::AuthRequired,
+        event: AgentEvent::AuthRequired {
+            request_id: AUTH_REQUEST.into(),
+        },
         subagent: None,
         run_id: 1,
         workflow: None,
@@ -19614,15 +19734,14 @@ fn stale_auth_required_after_cancel_is_dropped() {
 }
 
 #[test]
-fn send_to_agent_unknown_subagent_falls_back_to_main() {
-    let (main_tx, main_rx) = flume::unbounded();
+fn an_auth_answer_uses_its_id_without_subagent_sender_metadata() {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    app.answer_tx = Some(main_tx);
+    let main_rx = pending_answer(&mut app);
 
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([Some("nonexistent".into())]),
+        waiters: HashMap::from([(Some("nonexistent".into()), main_rx.request_id().to_owned())]),
     };
     app.update(Msg::Key(key(KeyCode::Enter)));
 
@@ -22287,13 +22406,13 @@ fn a_btw_is_answered_while_the_main_turn_runs() {
     assert_eq!(app.run_id, 1, "{EXPECT_RUN_LEFT_ALONE}");
 }
 
-fn question_btw_over(mut app: App) -> (App, flume::Receiver<String>) {
+fn question_btw_over(mut app: App) -> (App, PendingAnswer) {
     app.status = Status::Streaming;
     app.run_id = 1;
     app.input_box.set_input(QUESTION_BTW_MAIN_DRAFT.into());
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     open_question(&mut app);
+    bind_answer(&mut app, &answers);
     app.update(Msg::Key(key(KeyCode::Down)));
     app.update(Msg::Key(key(KeyCode::Enter)));
     app.update(Msg::Paste(QUESTION_ANSWER.into()));
@@ -22301,11 +22420,11 @@ fn question_btw_over(mut app: App) -> (App, flume::Receiver<String>) {
     (app, answers)
 }
 
-fn question_btw_app() -> (App, flume::Receiver<String>) {
+fn question_btw_app() -> (App, PendingAnswer) {
     question_btw_over(btw_ready_app())
 }
 
-fn question_btw_scripted() -> (App, flume::Receiver<String>, BtwScript) {
+fn question_btw_scripted() -> (App, PendingAnswer, BtwScript) {
     let (app, script) = btw_scripted_app();
     let (app, answers) = question_btw_over(app);
     (app, answers, script)
@@ -22503,7 +22622,7 @@ fn question_btw_is_discarded_when_the_form_finishes(code: KeyCode) {
             [Action::CancelAgent { run_id: 1 }]
         )),
     }
-    assert_eq!(answers.try_recv(), Err(TryRecvError::Empty));
+    assert!(answers.try_recv().is_err());
 }
 
 #[test_case(false; "visible_clarification")]
@@ -22743,9 +22862,9 @@ fn a_sweep_over_a_question_option_copies_it_and_answers_nothing(workbench: bool)
     let mut app = test_app();
     app.status = Status::Streaming;
     app.run_id = 1;
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     open_question(&mut app);
+    bind_answer(&mut app, &answers);
     if workbench {
         app.execute_command(cmd("/workbench"), 0);
         assert!(app.workbench.is_open());
@@ -27232,9 +27351,9 @@ fn docs_query_preserves_edit_repeats_without_repeating_docs_actions(kind: KeyEve
 #[test_case(KeyEventKind::Repeat; "repeat")]
 fn custom_question_answer_preserves_edit_repeats_without_repeating_decisions(kind: KeyEventKind) {
     let mut app = streaming_app();
-    let (answer_tx, answers) = flume::unbounded();
-    app.answer_tx = Some(answer_tx);
+    let answers = pending_answer(&mut app);
     open_question(&mut app);
+    bind_answer(&mut app, &answers);
     app.update(Msg::Key(key(KeyCode::Down)));
     assert!(dispatch_reported_key(&mut app, key(KeyCode::Enter), KeyEventKind::Repeat).is_empty());
     assert!(!app.question_form.text_input_active());
@@ -27598,10 +27717,9 @@ fn permission_decision_answers_manager_request_id_directly() {
     let manager = Arc::clone(&app.permissions);
     let (event_tx, event_rx) = flume::unbounded();
     let event_sender = caudra_agent::EventSender::new(event_tx, 1);
-    let (legacy_tx, legacy_rx) = flume::unbounded();
     let (_cancel_trigger, cancel) = caudra_agent::CancelToken::new();
     let task = smol::spawn(async move {
-        let legacy_rx = async_lock::Mutex::new(legacy_rx);
+        let legacy_rx = caudra_agent::AnswerBroker::default();
         manager
             .enforce(
                 &ToolKey::native("bash"),
@@ -27632,7 +27750,6 @@ fn permission_decision_answers_manager_request_id_directly() {
     )));
     assert_eq!(app.permissions.pending_count(), 0);
     assert!(app.permission_prompt.request_id().is_none());
-    drop(legacy_tx);
 }
 
 #[test_case(false; "current_request")]
@@ -27932,14 +28049,21 @@ fn esc_in_main_chat_with_active_subagent_no_cancel() {
 }
 
 #[test]
-fn cancel_subagent_removes_answer_sender() {
-    let (mut app, _sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
-    assert!(!app.subagent_answers.is_empty());
+fn cancel_subagent_removes_its_auth_waiter() {
+    let (mut app, sub_rx, _main_rx) = app_with_subagent_tx(TASK_ID);
+    app.update(subagent_msg(
+        AgentEvent::AuthRequired {
+            request_id: sub_rx.request_id().to_owned(),
+        },
+        TASK_ID,
+        None,
+    ));
+    assert!(matches!(app.pending_input, PendingInput::AuthRetry { .. }));
     app.run_builtin(BuiltinAction::NextChat);
     assert_eq!(app.active_chat, 1);
     app.last_esc = Some(Instant::now());
     app.update(Msg::Key(key(KeyCode::Esc)));
-    assert!(!app.subagent_answers.contains_key(TASK_ID));
+    assert_eq!(app.pending_input, PendingInput::None);
 }
 
 #[test]
@@ -28088,7 +28212,7 @@ fn automation_notice_text_is_cut_like_a_response_preview() {
 fn attention_prioritizes_permission_and_normalizes_tool() {
     let mut app = test_app();
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     app.state.mode = Mode::Plan;
     app.state.plan = PlanState::Ready(PathBuf::from("plan.md"));
@@ -28155,7 +28279,7 @@ fn pane_status_permission_outranks_auth_and_streaming(tool: ToolKey) {
     let mut app = test_app();
     app.status = Status::Streaming;
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     app.permission_prompt.open(
         PREVIEW_PERMISSION_ID.into(),
@@ -28377,10 +28501,9 @@ fn pane_status_permission_persistence_is_automatic(closed: bool) {
     let manager = Arc::clone(&app.permissions);
     let (event_tx, event_rx) = flume::unbounded();
     let event_sender = EventSender::new(event_tx, app.run_id);
-    let (_response_tx, response_rx) = flume::unbounded();
     let (_cancel_trigger, cancel) = CancelToken::new();
     let task = smol::spawn(async move {
-        let responses = AsyncMutex::new(response_rx);
+        let responses = caudra_agent::AnswerBroker::default();
         manager
             .enforce(
                 &ToolKey::native(SHELL_TOOL_NAME),
@@ -28489,7 +28612,7 @@ fn pane_status_network_reconciliation(permission: bool, expected: PaneState) {
 fn attention_classifies_auth_and_ready_plan() {
     let mut app = test_app();
     app.pending_input = PendingInput::AuthRetry {
-        waiters: HashSet::from([None]),
+        waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
     };
     assert_eq!(app.attention(), Some(Notification::AuthenticationRequired));
 
@@ -30372,7 +30495,8 @@ fn the_workbench_reports_its_own_keybind_contexts() {
 
 /// The session's side of its automation runtime, against a real runtime of the session.
 pub(crate) mod automation_runtime {
-    use std::collections::HashSet;
+    use super::AUTH_REQUEST;
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -30611,7 +30735,7 @@ pub(crate) mod automation_runtime {
 
     fn auth_retry(app: &mut App) {
         app.pending_input = PendingInput::AuthRetry {
-            waiters: HashSet::from([None]),
+            waiters: HashMap::from([(None, AUTH_REQUEST.into())]),
         };
     }
 
@@ -33804,6 +33928,7 @@ mod theme_colours {
 /// Questions the main agent asked without waiting, sharing the one docked
 /// form with the questions an agent waits on.
 mod deferred_questions {
+    use super::{PendingAnswer, pending_answer};
     use caudra_agent::AgentEvent;
     use caudra_agent::types::{
         AskedQuestion, QUESTION_DEFERRED_REPLY, QuestionDelivery, QuestionEvent, QuestionOption,
@@ -33862,12 +33987,11 @@ mod deferred_questions {
     }
 
     /// The main agent's run, with its answers on the returned channel.
-    fn streaming() -> (App, flume::Receiver<String>) {
+    fn streaming() -> (App, PendingAnswer) {
         let mut app = test_app();
         app.status = Status::Streaming;
         app.run_id = 1;
-        let (answer_tx, answers) = flume::unbounded();
-        app.answer_tx = Some(answer_tx);
+        let answers = pending_answer(&mut app);
         (app, answers)
     }
 
@@ -33877,11 +34001,10 @@ mod deferred_questions {
             .filter(|_| app.question_form.is_open())
     }
 
-    fn ask_blocking(app: &mut App, delivery: QuestionDelivery) {
-        app.update(agent_msg(AgentEvent::Question(Box::new(asked(
-            BLOCKING_CALL,
-            delivery,
-        )))));
+    fn ask_blocking(app: &mut App, answer: &PendingAnswer, delivery: QuestionDelivery) {
+        let mut event = asked(BLOCKING_CALL, delivery);
+        event.request_id = answer.request_id().to_owned();
+        app.update(agent_msg(AgentEvent::Question(Box::new(event))));
     }
 
     #[test]
@@ -33911,7 +34034,10 @@ mod deferred_questions {
 
         assert!(actions.is_empty(), "{RUN_LEFT_ALONE}");
         assert_eq!(app.status, Status::Streaming, "{RUN_LEFT_ALONE}");
-        assert!(answers.is_empty(), "nothing waits on a deferred form");
+        assert!(
+            answers.try_recv().is_err(),
+            "nothing waits on a deferred form"
+        );
         assert!(!app.question_form.is_open());
         assert_eq!(app.waiting_question_count(), 2);
         assert!(rendered(&mut app).contains(TWO_WAITING));
@@ -33973,7 +34099,7 @@ mod deferred_questions {
         let (mut app, answers) = streaming();
         defer(&mut app, FIRST);
 
-        ask_blocking(&mut app, QuestionDelivery::Blocking);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Blocking);
         assert_eq!(app.question_form.call_id(), Some(BLOCKING_CALL));
         assert!(app.awaiting_input());
 
@@ -33985,11 +34111,11 @@ mod deferred_questions {
 
     #[test]
     fn a_blocking_ask_waits_behind_a_deferred_form_the_user_started() {
-        let (mut app, _answers) = streaming();
+        let (mut app, answers) = streaming();
         defer(&mut app, FIRST);
         app.update(Msg::Key(key(KeyCode::Down)));
 
-        ask_blocking(&mut app, QuestionDelivery::Blocking);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Blocking);
 
         assert_eq!(docked(&app), Some(FIRST), "{HELD}");
         assert!(app.awaiting_input(), "the held ask still waits on the user");
@@ -34001,7 +34127,7 @@ mod deferred_questions {
     #[test]
     fn f4_on_an_ask_the_agent_waits_on_answers_later_and_keeps_the_form() {
         let (mut app, answers) = streaming();
-        ask_blocking(&mut app, QuestionDelivery::Deferrable);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Deferrable);
 
         app.update(Msg::Key(kb::QUESTION_LATER.to_key_event()));
 
@@ -34020,7 +34146,7 @@ mod deferred_questions {
     #[test]
     fn the_note_stays_with_a_question_put_off_and_put_aside() {
         let (mut app, answers) = streaming();
-        ask_blocking(&mut app, QuestionDelivery::Deferrable);
+        ask_blocking(&mut app, &answers, QuestionDelivery::Deferrable);
         app.update(Msg::Key(kb::QUESTION_NOTE.to_key_event()));
         app.update(Msg::Paste(NOTE.into()));
         app.update(Msg::Key(key(KeyCode::Esc)));
@@ -34037,7 +34163,7 @@ mod deferred_questions {
 
         app.update(Msg::Key(key(KeyCode::Esc)));
         assert!(!app.question_form.is_open(), "Esc only puts it aside");
-        assert!(answers.is_empty(), "{RUN_LEFT_ALONE}");
+        assert!(answers.try_recv().is_err(), "{RUN_LEFT_ALONE}");
         assert!(app.reopen_question(Some(FIRST)));
         assert_eq!(app.question_form.note_text(), NOTE);
     }
@@ -34099,7 +34225,7 @@ mod deferred_questions {
 
         assert_eq!(app.status_bar.flash_text(), Some(QUESTION_CLOSED_MSG));
         assert!(
-            answers.is_empty(),
+            answers.try_recv().is_err(),
             "a deferred answer never goes to the run"
         );
         assert_eq!(docked(&app), Some(SECOND));

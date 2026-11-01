@@ -50,6 +50,7 @@ pub(crate) mod view;
 mod workbench;
 pub(crate) mod workflow;
 
+use caudra_agent::AnswerBroker;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem;
@@ -450,7 +451,7 @@ pub(super) enum PendingInput {
     #[default]
     None,
     AuthRetry {
-        waiters: HashSet<Option<String>>,
+        waiters: HashMap<Option<String>, String>,
     },
 }
 
@@ -739,7 +740,7 @@ pub struct App {
     task_queue_viewport: usize,
     recoverable_queue: Vec<crate::agent::shared_queue::PendingPrompt>,
     recoverable_queue_together: bool,
-    pub answer_tx: Option<flume::Sender<String>>,
+    pub answers: Option<Arc<AnswerBroker>>,
     pub(crate) cmd_tx: Option<flume::Sender<super::AgentCommand>>,
     pub(super) pending_input: PendingInput,
     pub(crate) run_id: u64,
@@ -846,7 +847,6 @@ pub struct App {
     hints: Watch<HintSnapshot>,
     pub(crate) restore_event_tx: Option<caudra_agent::EventSender>,
     pub(super) restoring: Arc<AtomicBool>,
-    subagent_answers: HashMap<String, flume::Sender<String>>,
     subagent_steers: HashMap<String, SteeringQueue>,
     pending_subagent_steers: HashMap<String, VecDeque<PendingSteer>>,
     /// Each running task's waiting replacement, the task chat's
@@ -1112,7 +1112,7 @@ impl App {
             task_queue_viewport: 0,
             recoverable_queue: Vec::new(),
             recoverable_queue_together: false,
-            answer_tx: None,
+            answers: None,
             cmd_tx: None,
             pending_input: PendingInput::None,
             run_id: 0,
@@ -1183,7 +1183,6 @@ impl App {
             hint_reader,
             restore_event_tx: None,
             restoring: Arc::new(AtomicBool::new(false)),
-            subagent_answers: HashMap::new(),
             subagent_steers: HashMap::new(),
             pending_subagent_steers: HashMap::new(),
             subagent_replacements: HashMap::new(),
@@ -2174,37 +2173,15 @@ impl App {
             QuestionFormAction::Secret(reply) => reply.encode(),
             QuestionFormAction::Submit(answers) => self.question_form.reply(Some(answers)),
         };
-        let subagent = self.question_subagent.take();
+        let request_id = self.question_form.request_id().to_owned();
         self.close_blocking_question();
-        self.send_to_agent(subagent.as_deref(), reply);
+        self.send_answer(&request_id, reply);
         Vec::new()
     }
 
-    /// Closes the form an agent withdrew, and only if it is the one on screen:
-    /// a later question from someone else must stay up for its own answer.
-    /// Nothing is sent back, since nothing waits for this form any more.
-    fn close_withdrawn_question(&mut self, envelope: &Envelope) {
-        let subagent = envelope.subagent.as_ref().map(|s| s.task_id.as_str());
-        let same_asker = self.question_subagent.as_deref() == subagent
-            && self.task_interactions.question.as_deref() == envelope.task.as_deref();
-        if !self.has_blocking_question() || !same_asker {
-            return;
-        }
-        self.close_blocking_question();
-    }
-
-    fn send_answer(&self, answer: String) {
-        if let Some(tx) = &self.answer_tx {
-            let _ = tx.try_send(answer);
-        }
-    }
-
-    fn send_to_agent(&self, subagent_id: Option<&str>, answer: String) {
-        let routed = subagent_id.and_then(|id| self.subagent_answers.get(id));
-        if let Some(tx) = routed {
-            let _ = tx.try_send(answer);
-        } else if !subagent_id.is_some_and(|id| self.session_owns_task(id)) {
-            self.send_answer(answer);
+    fn send_answer(&self, request_id: &str, answer: String) {
+        if let Some(answers) = &self.answers {
+            answers.answer(request_id, answer);
         }
     }
 
@@ -5070,7 +5047,7 @@ impl App {
     ) -> Vec<Action> {
         match std::mem::take(&mut self.pending_input) {
             PendingInput::AuthRetry { waiters } => {
-                for subagent_id in waiters {
+                for (subagent_id, request_id) in waiters {
                     if subagent_id
                         .as_ref()
                         .and_then(|id| self.task_interactions.auth.get(id))
@@ -5078,7 +5055,7 @@ impl App {
                     {
                         continue;
                     }
-                    self.send_to_agent(subagent_id.as_deref(), String::new());
+                    self.send_answer(&request_id, String::new());
                 }
                 self.task_interactions.auth.clear();
                 return vec![];
@@ -5156,7 +5133,6 @@ impl App {
         self.close_all_overlays();
         self.pending_input = PendingInput::None;
         self.finish_subagents(TaskOutcome::Killed, CANCELLED_TEXT);
-        self.subagent_answers.clear();
         self.question_subagent = None;
         self.preserve_all_unconsumed_steers();
         self.subagent_steers.clear();
@@ -5209,7 +5185,6 @@ impl App {
         self.chats[index].mark_finished(TaskOutcome::Killed, CANCELLED_TEXT);
         self.sync_subagents();
         self.sync_todo_panel();
-        self.subagent_answers.remove(&task_id);
         self.clear_auth_waiter(Some(&task_id));
         self.preserve_unconsumed_steers(&task_id);
         // The tool the form was parked on is gone, so the form goes with it.
@@ -5225,7 +5200,7 @@ impl App {
     fn clear_auth_waiter(&mut self, subagent_id: Option<&str>) {
         let empty = match &mut self.pending_input {
             PendingInput::AuthRetry { waiters } => {
-                waiters.retain(|waiter| waiter.as_deref() != subagent_id);
+                waiters.retain(|waiter, _| waiter.as_deref() != subagent_id);
                 waiters.is_empty()
             }
             PendingInput::None => false,
@@ -5294,10 +5269,24 @@ impl App {
             }
             other => envelope.event = other,
         }
-        if let AgentEvent::QuestionClosed = envelope.event
-            && let Some(origin) = &envelope.task
-            && self.close_deferred_question(&origin.task_id)
+        if let AgentEvent::QuestionClosed { request_id }
+        | AgentEvent::QuestionResolved { request_id, .. } = &envelope.event
         {
+            self.resolve_question(request_id);
+            if let PendingInput::AuthRetry { waiters } = &mut self.pending_input {
+                waiters.retain(|task, id| {
+                    if id != request_id {
+                        return true;
+                    }
+                    if let Some(task) = task {
+                        self.task_interactions.auth.remove(task);
+                    }
+                    false
+                });
+                if waiters.is_empty() {
+                    self.pending_input = PendingInput::None;
+                }
+            }
             return Vec::new();
         }
         if let Some(origin) = &envelope.task {
@@ -5311,7 +5300,7 @@ impl App {
                 AgentEvent::Question(_) => {
                     self.task_interactions.question = Some(Arc::clone(origin))
                 }
-                AgentEvent::AuthRequired => {
+                AgentEvent::AuthRequired { .. } => {
                     self.task_interactions
                         .auth
                         .insert(origin.task_id.clone(), Arc::clone(origin));
@@ -5320,10 +5309,6 @@ impl App {
             }
         } else if matches!(envelope.event, AgentEvent::Question(_)) {
             self.task_interactions.question = None;
-        }
-        if matches!(envelope.event, AgentEvent::QuestionClosed) {
-            self.close_withdrawn_question(&envelope);
-            return Vec::new();
         }
         // Sent under their own run id, ahead of the stale-run filter: a run
         // outlives the turn that launched it and reports through every one
@@ -5367,7 +5352,7 @@ impl App {
                     self.permission_prompt.resolve_pending(&request_id);
                     return vec![];
                 }
-                AgentEvent::AuthRequired => {
+                AgentEvent::AuthRequired { .. } => {
                     self.flash(WORKFLOW_AUTH_REQUIRED.into());
                     return vec![];
                 }
@@ -5478,7 +5463,6 @@ impl App {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             });
@@ -5522,7 +5506,6 @@ impl App {
             {
                 return vec![];
             }
-            self.subagent_answers.remove(task_id);
             self.preserve_unconsumed_steers(task_id);
             let items = crate::history_items(messages);
             if parent_tool_use_id == task_id {
@@ -5564,7 +5547,6 @@ impl App {
                             model: Some(model.clone()),
                             thinking: None,
                             fast: false,
-                            answer_tx: None,
                             steer_tx: None,
                             control: None,
                         })
@@ -6239,22 +6221,22 @@ impl App {
             PermissionRouting::Other(result) => result,
         };
 
-        // A subagent's question routes back through that subagent's own
-        // answer channel, so the form remembers which chat asked.
         if let ChatEventResult::Question(event) = result {
             self.receive_question(*event, subagent_id);
             return vec![];
         }
 
-        if let ChatEventResult::AuthRequired = result {
+        if let ChatEventResult::AuthRequired { request_id } = result {
             let inserted = match &mut self.pending_input {
                 PendingInput::None => {
                     self.pending_input = PendingInput::AuthRetry {
-                        waiters: HashSet::from([subagent_id.clone()]),
+                        waiters: HashMap::from([(subagent_id.clone(), request_id)]),
                     };
                     true
                 }
-                PendingInput::AuthRetry { waiters } => waiters.insert(subagent_id.clone()),
+                PendingInput::AuthRetry { waiters } => {
+                    waiters.insert(subagent_id.clone(), request_id).is_none()
+                }
             };
             if !inserted {
                 return vec![];
@@ -6323,7 +6305,7 @@ impl App {
                         self.exit_request = ExitRequest::Error;
                     }
                 }
-                ChatEventResult::AuthRequired
+                ChatEventResult::AuthRequired { .. }
                 | ChatEventResult::PlanWritten(_)
                 | ChatEventResult::AuthRestored
                 | ChatEventResult::Question(_)
@@ -6388,9 +6370,6 @@ impl App {
             .parent_task_ids
             .insert(parent_tool_use_id.clone(), task_id.clone())
             .is_none();
-        if let Some(ref tx) = subagent.answer_tx {
-            self.subagent_answers.insert(task_id.clone(), tx.clone());
-        }
         if let Some(ref tx) = subagent.steer_tx {
             self.subagent_steers.insert(task_id.clone(), tx.clone());
         }

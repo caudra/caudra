@@ -21,7 +21,6 @@ use crate::components::question_form::{QuestionForm, QuestionFormAction};
 pub(crate) const QUESTION_CLOSED_MSG: &str = "That question is no longer open";
 pub(crate) const NO_WAITING_QUESTION_MSG: &str = "No unanswered questions";
 pub(crate) const ANSWER_OPEN_QUESTION_MSG: &str = "Answer or dismiss the open question first";
-const NO_BACKGROUND_RUNTIME: &str = "this session runs no background jobs";
 pub(crate) const NOTE_DRAFT_SEPARATOR: &str = "\n\n";
 
 #[derive(Default)]
@@ -127,7 +126,7 @@ impl App {
             .deferring
             .take_if(|form| call_id.is_some() && form.call_id() == call_id)
         {
-            form.redeliver(event.delivery);
+            form.redeliver(event.request_id, event.delivery);
             return form;
         }
         let mut form = QuestionForm::new();
@@ -278,15 +277,15 @@ impl App {
         let Some(task_id) = self.question_form.deferred_task().map(str::to_owned) else {
             return;
         };
+        let request_id = self.question_form.request_id().to_owned();
         self.discard_question_btw();
         self.question_form.close();
         let answered = self
-            .background
+            .answers
             .as_ref()
-            .ok_or_else(|| NO_BACKGROUND_RUNTIME.to_owned())
-            .and_then(|tasks| tasks.answer_question(&task_id, reply));
-        if let Err(error) = answered {
-            tracing::debug!(%task_id, %error, "a deferred answer found no open question");
+            .is_some_and(|answers| answers.answer(&request_id, reply));
+        if !answered {
+            tracing::debug!(%task_id, "a deferred answer found no open question");
             self.flash(QUESTION_CLOSED_MSG.into());
         }
         self.dock_next_question();
@@ -321,9 +320,10 @@ impl App {
     pub(super) fn defer_question(&mut self) {
         self.discard_question_btw();
         self.task_interactions.question = None;
-        let subagent = self.question_subagent.take();
+        self.question_subagent = None;
+        let request_id = self.question_form.request_id().to_owned();
         self.questions.deferring = Some(mem::replace(&mut self.question_form, QuestionForm::new()));
-        self.send_to_agent(subagent.as_deref(), QUESTION_DEFERRED_REPLY.to_owned());
+        self.send_answer(&request_id, QUESTION_DEFERRED_REPLY.to_owned());
         self.dock_next_question();
     }
 
@@ -342,6 +342,32 @@ impl App {
         self.questions.waiting.remove(index);
         self.place_questions();
         true
+    }
+
+    pub(super) fn resolve_question(&mut self, request_id: &str) {
+        self.questions
+            .waiting
+            .retain(|waiting| waiting.form.request_id() != request_id);
+        if self
+            .questions
+            .blocking
+            .as_ref()
+            .is_some_and(|form| form.request_id() == request_id)
+        {
+            self.questions.blocking = None;
+            self.question_subagent = None;
+            self.task_interactions.question = None;
+        }
+        if self.question_form.is_open() && self.question_form.request_id() == request_id {
+            if self.question_form.deferred_task().is_some() {
+                self.discard_question_btw();
+                self.question_form.close();
+                self.dock_next_question();
+            } else {
+                self.close_blocking_question();
+            }
+        }
+        self.place_questions();
     }
 
     /// The ask an agent waits on is over, docked or held.
@@ -380,10 +406,6 @@ impl App {
                 (self.question_form.is_open() && self.question_form.deferred_task().is_none())
                     .then_some(&self.question_form),
             )
-    }
-
-    pub(super) fn has_blocking_question(&self) -> bool {
-        self.blocking_form().is_some()
     }
 
     /// Whether an agent is parked on a question form the user must answer,

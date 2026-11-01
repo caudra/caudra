@@ -2,13 +2,13 @@
 //! respawn; the runtime outlives them all and only follows a change of
 //! session id, so a run keeps going through a model switch or a revert.
 
+use caudra_agent::AnswerBroker;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use async_lock::Mutex as AsyncMutex;
 use caudra_agent::agent::change_recording::ChangeRecorder;
 use caudra_agent::agent::task_runner::{
     HostExtras, ModeResolver, ModelResolver, SubagentTaskRunner, WorkflowHostContext,
@@ -90,14 +90,10 @@ pub(crate) struct WorkflowSpawn<'a> {
 /// The channel a `question` is answered on. Workflow agents ask through the
 /// same one as the main loop, so it belongs to the session, and a respawned
 /// loop inherits it rather than leaving the runtime's questions unanswerable.
-pub(crate) type AnswerChannel = (
-    flume::Sender<String>,
-    Arc<AsyncMutex<flume::Receiver<String>>>,
-);
+pub(crate) type AnswerChannel = Arc<AnswerBroker>;
 
 pub(crate) fn answer_channel() -> AnswerChannel {
-    let (tx, rx) = flume::unbounded();
-    (tx, Arc::new(AsyncMutex::new(rx)))
+    Arc::default()
 }
 
 pub(crate) struct WorkflowSession {
@@ -222,7 +218,7 @@ impl WorkflowSession {
             HostExtras {
                 mcp,
                 loaded_instructions,
-                user_response_rx: Some(Arc::clone(&spawn.answer.1)),
+                answers: Some(Arc::clone(&spawn.answer)),
             },
             model_resolver,
             Arc::clone(&mode_resolver),
@@ -274,7 +270,7 @@ impl WorkflowSession {
     }
 
     pub(crate) fn answer_channel(&self) -> AnswerChannel {
-        (self.answer.0.clone(), Arc::clone(&self.answer.1))
+        Arc::clone(&self.answer)
     }
 
     pub(crate) fn handle(&self) -> WorkflowHandle {

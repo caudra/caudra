@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use async_lock::Mutex as AsyncMutex;
 use caudra_config::CODE_TOOL_NAME;
 use caudra_providers::{ImageSource, Model};
 use caudra_storage::usage_ledger::LedgerPurpose;
@@ -15,6 +14,7 @@ use thiserror::Error;
 
 use super::budget::{Overrun, RunBudget, Spend};
 use super::{Agent, AgentParams, AgentRunParams, History};
+use crate::AnswerBroker;
 use crate::cancel::CancelTrigger;
 use crate::commits::CommitRef;
 use crate::context::RequestPrefix;
@@ -129,7 +129,8 @@ pub async fn run_aside(
 ) -> Result<DoneReason, AsideError> {
     let (agent_tx, agent_rx) = flume::unbounded();
     let (stop, cancel) = ctx.cancel.child();
-    let (_, unanswered) = flume::unbounded();
+    let answers = Arc::new(AnswerBroker::default());
+    answers.close();
     let params = AgentParams {
         cache_key: prefix.cache_key.clone(),
         tool_filter: aside_filter(ctx, &prefix.model),
@@ -159,7 +160,7 @@ pub async fn run_aside(
     .with_mcp(ctx.mcp.clone())
     .with_cancel(cancel)
     .with_auto_compact(false)
-    .with_user_response_rx(Arc::new(AsyncMutex::new(unanswered)));
+    .with_answers(answers);
     let input = AgentInput {
         message: question.text,
         message_id: None,
@@ -1031,9 +1032,13 @@ mod tests {
             ]),
             PermissionMode::Ask,
         );
-        let (answers, main) = flume::unbounded();
-        answers.send(MAIN_ANSWER.to_owned()).unwrap();
-        fixture.ctx.user_response_rx = Some(Arc::new(AsyncMutex::new(main.clone())));
+        let answers = Arc::new(crate::AnswerBroker::default());
+        let main = smol::block_on(answers.ask(
+            &fixture.ctx.event_tx,
+            crate::types::QuestionEvent::default(),
+        ));
+        assert!(answers.answer(main.request_id(), MAIN_ANSWER.to_owned()));
+        fixture.ctx.answers = Some(answers);
         let mut history = forked();
 
         let done = fixture.ask(&mut history, QUESTION);
@@ -1042,7 +1047,10 @@ mod tests {
             !matches!(done, Ok(DoneReason::EndTurn)),
             "the run must end unanswered"
         );
-        assert_eq!(main.try_recv().as_deref(), Ok(MAIN_ANSWER));
+        assert_eq!(
+            smol::block_on(main.recv_async()).as_deref(),
+            Ok(MAIN_ANSWER)
+        );
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     }
 

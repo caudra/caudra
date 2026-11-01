@@ -9,6 +9,7 @@
 //! inline tool error the subagent can fix within the same run instead of a
 //! failure the caller has to retry.
 
+use crate::AnswerBroker;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -17,7 +18,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use async_lock::{Mutex as AsyncMutex, Semaphore};
+use async_lock::Semaphore;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::model::{Model, ModelPurpose};
 use caudra_providers::provider::Provider;
@@ -657,7 +658,7 @@ pub struct WorkflowHostContext {
     pub subagent_cancels: Arc<CancelMap<String>>,
     pub context_publisher: Option<ContextPublisher>,
     /// Shared with the UI so a workflow agent's permission prompts resolve.
-    pub user_response_rx: Option<Arc<AsyncMutex<flume::Receiver<String>>>>,
+    pub answers: Option<Arc<AnswerBroker>>,
     pub audience: ToolAudience,
     pub tool_filter: ToolFilter,
     pub tool_ceiling: ToolFilter,
@@ -670,7 +671,7 @@ pub struct WorkflowHostContext {
 pub struct HostExtras {
     pub mcp: Option<McpSession>,
     pub loaded_instructions: LoadedInstructions,
-    pub user_response_rx: Option<Arc<AsyncMutex<flume::Receiver<String>>>>,
+    pub answers: Option<Arc<AnswerBroker>>,
 }
 
 impl WorkflowHostContext {
@@ -713,7 +714,7 @@ impl WorkflowHostContext {
             plan: None,
             subagent_cancels,
             context_publisher: params.context_publisher.clone(),
-            user_response_rx: extras.user_response_rx,
+            answers: extras.answers,
             audience: params.audience,
             tool_filter: params.tool_filter.clone(),
             tool_ceiling: params.tool_ceiling.clone(),
@@ -757,7 +758,7 @@ impl WorkflowHostContext {
             plan: ctx.session_plan(),
             subagent_cancels,
             context_publisher: ctx.context_publisher.clone(),
-            user_response_rx: ctx.user_response_rx.clone(),
+            answers: ctx.answers.clone(),
             audience: ctx.audience,
             tool_filter: ctx.tool_filter.clone(),
             tool_ceiling: ctx.tool_ceiling.clone(),
@@ -828,7 +829,7 @@ impl WorkflowHostContext {
             tool_use_id: Some(call_id.to_owned()),
             root_tool_use_id: Some(call_id.to_owned()),
             local_root_tool_use_id: None,
-            user_response_rx: self.user_response_rx.clone(),
+            answers: self.answers.clone(),
             loaded_instructions: self.loaded_instructions.clone(),
             cancel,
             mcp: self.mcp.clone(),

@@ -1,3 +1,4 @@
+use caudra_agent::AnswerBroker;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -421,7 +422,7 @@ pub(super) struct AgentLoop {
     path_locks: Arc<PathLocks>,
     min_run_id: u64,
     agent_tx: flume::Sender<Envelope>,
-    answer_rx: Arc<async_lock::Mutex<flume::Receiver<String>>>,
+    answer_rx: Arc<AnswerBroker>,
     queue: Arc<QueueReceiver>,
     session_id: Option<SessionRef>,
     /// The session's secrets, held for the loop's life so its runs share one vault.
@@ -477,7 +478,7 @@ impl AgentLoop {
         mcp_handle: Option<McpHandle>,
         permissions: Arc<PermissionManager>,
         agent_tx: flume::Sender<Envelope>,
-        answer_rx: Arc<async_lock::Mutex<flume::Receiver<String>>>,
+        answer_rx: Arc<AnswerBroker>,
         queue: Arc<QueueReceiver>,
         cancel_map: Arc<RunCancelMap>,
         control: ConversationControl,
@@ -1157,7 +1158,7 @@ impl AgentLoop {
         .with_peer_checkpoint()
         .with_compaction_refresh(&mut refresh)
         .with_loaded_instructions(loaded_instructions)
-        .with_user_response_rx(answer_rx)
+        .with_answers(answer_rx)
         .with_interrupt_source(queue)
         .with_cancel(cancel)
         .with_retry_now(retry_now)
@@ -1385,7 +1386,7 @@ impl AgentLoop {
             HostExtras {
                 mcp: self.mcp.clone(),
                 loaded_instructions,
-                user_response_rx: Some(Arc::clone(&self.answer_rx)),
+                answers: Some(Arc::clone(&self.answer_rx)),
             },
             Arc::new({
                 let model_slot = Arc::clone(&self.effective_model_slot);

@@ -1247,7 +1247,7 @@ mod tests {
         CloseOf, CloseOutcome, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, StartStep,
         Started, close_session,
     };
-    use crate::outbound::{AskKind, ConnectionId};
+    use crate::outbound::ConnectionId;
     use crate::session::SessionState;
     use crate::test_support::{
         AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, DISCOVERED_SPEC, FRAME_TIMEOUT,
@@ -1751,7 +1751,7 @@ mod tests {
     #[test_case(Busy::Starting ; "starting")]
     fn a_busy_session_keeps_every_session_open(busy: Busy) {
         let mut test = match busy {
-            Busy::Ask => TestServer::with_ask(AskKind::Elicitation),
+            Busy::Ask => TestServer::with_ask(crate::test_support::elicitation_ask()),
             Busy::Turn | Busy::Starting => TestServer::with_session(),
         };
         let idle = test.add_session();
@@ -2192,7 +2192,7 @@ mod tests {
 
     #[test]
     fn discovered_models_are_pushed_to_the_client() {
-        let mut test = TestServer::with_ask(AskKind::Elicitation);
+        let mut test = TestServer::with_ask(crate::test_support::elicitation_ask());
         test.server.model_specs = vec![OFFLINE_SPEC.to_owned()];
         let batch = vec![DISCOVERED_SPEC.to_owned()];
 

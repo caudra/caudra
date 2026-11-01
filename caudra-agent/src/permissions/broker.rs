@@ -325,8 +325,7 @@ mod tests {
             let input = serde_json::json!({"command": "cargo test"});
             let (event_tx, event_rx) = flume::unbounded::<crate::Envelope>();
             let event_tx = crate::EventSender::new(event_tx, 0);
-            let (_answer_tx, answer_rx) = flume::unbounded();
-            let answer_rx = Arc::new(async_lock::Mutex::new(answer_rx));
+            let answer_rx = Arc::new(crate::AnswerBroker::default());
             let start = |manager: Arc<PermissionManager>| {
                 let scopes = scopes.clone();
                 let input = input.clone();
@@ -1393,7 +1392,7 @@ mod tests {
             let (call, events) = pending_call(&manager);
             events.recv_async().await.unwrap();
 
-            assert!(manager.answer_as(CONTROLLED_REQUEST, guided_denial(), first));
+            assert!(manager.answer_as(CONTROLLED_REQUEST, guided_denial(), first.clone()));
             assert!(
                 !manager.answer_as(CONTROLLED_REQUEST, PermissionAnswer::AllowOnce, second),
                 "{SECOND_ANSWER_WON}"

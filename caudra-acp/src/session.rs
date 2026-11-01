@@ -980,7 +980,12 @@ impl EventPump {
                 // see; it is told to sign in and the run stops rather than
                 // resuming behind an answered prompt, whose own end then
                 // answers nothing.
-                AgentEvent::AuthRequired => {
+                AgentEvent::QuestionResolved { request_id, .. }
+                | AgentEvent::QuestionClosed { request_id } => {
+                    crate::asks::resolve_presented_question(&outbound, &pending, &request_id);
+                    continue;
+                }
+                AgentEvent::AuthRequired { .. } => {
                     if turn.owed() {
                         turn.settle_open_calls(&mut announced, &mut plans, true, run);
                         drain_deadline = None;
@@ -1789,7 +1794,9 @@ mod tests {
                 cancel,
                 ..pump
             },
-            vec![AgentEvent::AuthRequired],
+            vec![AgentEvent::AuthRequired {
+                request_id: String::new(),
+            }],
         );
 
         let error = &frames[0]["error"];
@@ -1940,7 +1947,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             });
@@ -2144,7 +2150,6 @@ mod tests {
                 model: None,
                 thinking: None,
                 fast: false,
-                answer_tx: None,
                 steer_tx: None,
                 control: None,
             };
@@ -2216,7 +2221,6 @@ mod tests {
             model: None,
             thinking: None,
             fast: false,
-            answer_tx: None,
             steer_tx: None,
             control: None,
         };

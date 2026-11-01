@@ -1781,8 +1781,7 @@ mod pattern_runtime_tests {
         events: &EventSender,
         forced: bool,
     ) -> Result<(), PermissionError> {
-        let (_sender, receiver) = flume::unbounded();
-        let responses = async_lock::Mutex::new(receiver);
+        let responses = crate::AnswerBroker::default();
         enforce_answerable(manager, request, events, forced, Some(&responses)).await
     }
 
@@ -1791,7 +1790,7 @@ mod pattern_runtime_tests {
         request: &PermissionRequest,
         events: &EventSender,
         forced: bool,
-        responses: Option<&async_lock::Mutex<flume::Receiver<String>>>,
+        responses: Option<&crate::AnswerBroker>,
     ) -> Result<(), PermissionError> {
         let intent = PermissionIntent::new(
             PermissionScopes {
