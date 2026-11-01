@@ -350,7 +350,7 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -365,7 +365,7 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -380,7 +380,7 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
@@ -395,7 +395,7 @@ miniz_oxide = { version = "0.8", features = ["simd"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 objc2 = { version = "0.6" }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFAttributedString", "CFBase", "CFCGTypes", "CFCalendar", "CFCharacterSet", "CFData", "CFDate", "CFDictionary", "CFError", "CFFileSecurity", "CFLocale", "CFMachPort", "CFMessagePort", "CFPlugInCOM", "CFRunLoop", "CFSet", "CFStream", "CFString", "CFURL", "CFUUID", "objc2", "std"] }
-rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "termios", "time"] }
+rustix = { version = "1", features = ["event", "mm", "param", "pipe", "stdio", "system", "termios", "time"] }
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum", "std", "tls12"] }
 socket2 = { version = "0.6", default-features = false, features = ["all"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }

@@ -715,8 +715,8 @@ pub fn dispatch(
             bind,
             replace,
         }) => return serve::run(port, bind, replace, &cli, held).map(Finish::Exit),
-        Some(Command::Node { roots, hubs }) => {
-            return node::run(roots, hubs, &cli, held).map(Finish::Exit);
+        Some(Command::Node { roots, hubs, name }) => {
+            return node::run(roots, hubs, name, &cli, held).map(Finish::Exit);
         }
         Some(Command::Link { action, url, label }) => {
             return link::run(action, url, label.as_deref()).map(Finish::Exit);

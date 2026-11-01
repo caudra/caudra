@@ -23,7 +23,7 @@ use caudra_config::files::{self, ConfigFile};
 use caudra_config::sandbox::LeaseSeconds;
 use caudra_config::{Feature, FeatureDisabled, FeatureFlags, is_disableable_tool};
 use caudra_providers::accounts::parse_account_override;
-use caudra_serve::{BUILD_PORT, LOCALHOST};
+use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
 use caudra_storage::accounts::{AccountName, AccountSelection};
 use caudra_storage::auth::WorkcellCredentialName;
 use caudra_storage::messages::{MAX_ATTEMPTS, MAX_BACKLOG, MAX_CONCURRENCY, WorkState};
@@ -674,6 +674,10 @@ pub enum Command {
         /// links to every paired hub
         #[arg(long = "hub", value_name = "HUB")]
         hubs: Vec<String>,
+        /// What a hub lists this machine as when it links for the first
+        /// time, the host name by default. A rename on the hub wins
+        #[arg(long, value_name = "NAME")]
+        name: Option<NodeLabel>,
     },
     /// Pair this machine with a hub, or list, check, and forget the hubs it
     /// paired with

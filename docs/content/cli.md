@@ -580,9 +580,10 @@ Pairs this machine with the hub whose invitation `<url>` is, as `caudra serve pa
 caudra node
 caudra node --root ~/projects --root ~/notes
 caudra node --hub box
+caudra node --name build-box
 ```
 
-Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its roots and the [`[link]`](/docs/configuration/#link) policy, and prints `Caudra node ready`. Each `--root` replaces `[link] roots`, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
+Serves this machine's sessions, projects, files, terminals, and browser to the hubs it paired with, inside its roots and the [`[link]`](/docs/configuration/#link) policy, and prints `Caudra node ready`. Each `--root` replaces `[link] roots`, which default to the current directory. Each `--hub` names a paired hub to link to, by id or label, and replaces `[link] hubs`. Without `--hub` or `[link] hubs`, it links to every paired hub that has not revoked it. `--name` gives the name a hub lists this machine under, from its first link until someone renames the node on the hub. It defaults to the host name. A name has 1 to 64 characters, not all spaces, and no control characters, and any other name fails with code 2. It dials each hub again after a lost link and runs until you stop it, or until every hub it paired with has revoked it or was removed. It exits with code 1, before anything dials, when no hub is left to link to, a `--hub` names no paired hub, or the link storage is not private. It is experimental and needs `serve = true` under [`[experimental]`](/docs/configuration/#experimental-features). See [Run a node](/docs/serve/#run-a-node).
 
 ### `caudra index`
 

@@ -1,4 +1,5 @@
 use std::fs;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -7,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
-use caudra_link::control::{Counter, Holder, ProcessKind};
+use caudra_link::control::{Counter, Holder, Message as ControlMessage, ProcessKind};
 use caudra_link::identity::{Locator, random_id};
 use caudra_link::transport::{Frames, WebSocketTransport};
 use caudra_link::{
@@ -28,22 +29,23 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use test_case::test_case;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{WebSocketStream, client_async};
+use tokio_tungstenite::{WebSocketStream, accept_async_with_config, client_async};
 use tokio_util::sync::CancellationToken;
 use url::{Url, form_urlencoded};
 
 use super::api::{INVITATIONS_PATH, NODES_PATH};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
+use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::registry::node_id;
-use super::{LINK_PATH, hello, now_ms, parse_state};
+use super::{LINK_PATH, LinkHub, hello, now_ms, parse_state};
 use crate::acp_socket::{
     ACP_PATH, ACP_PROTOCOL, NODE_FIELD, SOCKET_LIMITS, Sockets, TICKET_PATH, TICKET_PROTOCOL_PREFIX,
 };
@@ -104,6 +106,12 @@ const NEVER_ECHOED: &str = "the terminal never echoed what was typed";
 const NEVER_CLOSED: &str = "the socket did not close in time";
 const REUSED_INVITATION: &str = "a spent invitation paired a second node";
 const RECONNECTED_REVOKED: &str = "a revoked node linked again";
+const STRANGER_LISTED: &str = "a key the hub never paired was listed as a node";
+const NEVER_DIALED_AGAIN: &str = "the node stopped dialing a hub that dropped its handshakes";
+const PIN_LOST: &str = "dropped handshakes un-paired the node";
+const HUB_LABEL: &str = "home";
+const ANY_PORT: u16 = 0;
+const HANDSHAKES_DROPPED: usize = 10;
 const EVENT_FIELD: &str = "event: ";
 const DATA_FIELD: &str = "data: ";
 const EVENT_END: &str = "\n\n";
@@ -980,6 +988,134 @@ fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
     assert_eq!(told["held_by"]["node"], Value::from(linked.id.as_str()));
     assert_eq!(told["held_by"][KIND_FIELD], HEADLESS_KIND);
     assert_eq!(offline["node"], Value::from(linked.id.as_str()));
+}
+
+#[test]
+fn a_node_the_hub_revoked_is_told_so_once_it_proves_its_keys() {
+    let Linked {
+        rig,
+        node,
+        open,
+        id,
+    } = Linked::start(Arc::default());
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+    node.ended(open);
+
+    let told = node.reconnect(&rig.hub).err();
+
+    assert!(
+        matches!(told, Some(LinkError::Closed(CloseCode::Revoked))),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_key_the_hub_never_paired_is_dropped_without_a_word() {
+    let Linked { rig, node, .. } = Linked::start(Arc::default());
+    let stranger = TestNode::local(Arc::default());
+    let pin = node.trust.list().unwrap().pop().unwrap();
+    stranger.trust.save(&pin).unwrap();
+
+    let dropped = stranger
+        .reconnect(&rig.hub)
+        .err()
+        .map(|error| error.close_code());
+
+    assert_eq!(dropped, Some(CloseCode::LinkLost));
+    assert!(rig.node(&stranger.id()).is_none(), "{STRANGER_LISTED}");
+}
+
+/// A hub's link side alone, with its key and paired nodes in `state`, on
+/// the runtime of the test that opens it.
+fn link_hub(state: &Path) -> LinkHub {
+    let devices = Devices::load(
+        &state.join(SERVE_DIRECTORY),
+        CancellationToken::new(),
+        Timestamp::now(),
+    )
+    .unwrap();
+    let auth = Arc::new(Auth::new(Secret::generate().unwrap(), devices));
+    LinkHub::open(state, auth, CancellationToken::new()).unwrap()
+}
+
+/// The link records of the next WebSocket dialed to `listener`.
+async fn accepted(listener: &TcpListener) -> Frames {
+    let (stream, _) = listener.accept().await.unwrap();
+    let socket = accept_async_with_config(stream, Some(WebSocketTransport::config()))
+        .await
+        .unwrap();
+    WebSocketTransport.from_socket(socket).unwrap()
+}
+
+/// A hub that restarts mid-handshake time after time, closing the socket or
+/// dropping it, never un-pairs its node: the node keeps its pin and links
+/// once the hub answers again.
+#[tokio::test(start_paused = true)]
+async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
+    let (hub_state, node_state) = (private_dir(), private_dir());
+    let hub = link_hub(&hub_state.path().canonicalize().unwrap());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, ANY_PORT))
+        .await
+        .unwrap();
+    let address = Url::parse(&format!(
+        "{WEBSOCKET_SCHEME}{}{LINK_PATH}",
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let invitation = Invitation::parse(&hub.invite(&[address]).unwrap().urls[0]).unwrap();
+    let store = LinkStore::open(node_state.path()).unwrap();
+    let (pin, paired) = futures_util::join!(dial::pair(&store, &invitation, HUB_LABEL), async {
+        hub.accept(accepted(&listener).await).await
+    });
+    let pin = pin.unwrap();
+    paired.unwrap();
+    let instance = random_id().unwrap();
+    let stop = CancellationToken::new();
+    let dialer = Arc::new(Dialer {
+        hello: hello(
+            store.identity().public(),
+            instance.clone(),
+            ProcessKind::Headless,
+        ),
+        store: Arc::new(store),
+        policy: ControlMessage::PolicyAck {
+            revision: Counter(FIRST_EPOCH),
+        },
+        served: Box::new(move || Served {
+            node: Arc::new(Probe::default()),
+            sessions: Arc::new(NoSessions),
+            holder: Holder {
+                instance: instance.clone(),
+                kind: ProcessKind::Headless,
+            },
+        }),
+        stop: stop.clone(),
+    });
+    let mut linking = tokio::spawn(Arc::clone(&dialer).link(Hub::Paired {
+        id: pin.id.clone(),
+        label: pin.label.clone(),
+    }));
+
+    let answering = async {
+        for dropped in 0..HANDSHAKES_DROPPED {
+            let mut frames = accepted(&listener).await;
+            frames.next().await;
+            if dropped % 2 == 0 {
+                let _ = frames.close().await;
+            }
+        }
+        hub.accept(accepted(&listener).await).await
+    };
+    let linked = tokio::select! {
+        linked = answering => linked,
+        ended = &mut linking => panic!("{NEVER_DIALED_AGAIN}: {ended:?}"),
+    };
+    stop.cancel();
+
+    assert!(linked.is_ok(), "{:?}", linked.err());
+    assert_eq!(linking.await.unwrap().unwrap(), HubEnd::Stopped);
+    let kept = dialer.store.pin(&pin.id).unwrap().unwrap();
+    assert!(kept.authorize(now_ms()).is_ok(), "{PIN_LOST}");
 }
 
 mod headless;

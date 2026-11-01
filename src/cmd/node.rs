@@ -7,8 +7,8 @@ use std::time::Instant;
 use caudra_acp::ConnectionPolicy;
 use caudra_agent::worktree::Backend;
 use caudra_serve::{
-    HeadlessNode, HostSessions, LinkStore, NodeParts, NodePolicy, Projects, Roots, StatusFeed,
-    print_line,
+    HeadlessNode, HostSessions, LinkStore, NodeLabel, NodeParts, NodePolicy, Projects, Roots,
+    StatusFeed, print_line,
 };
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
@@ -25,11 +25,13 @@ use crate::setup;
 const NODE_ALLOWS_NEW_SESSIONS: bool = true;
 
 /// `caudra node`: serves this machine to the hubs it paired with, inside
-/// `roots`, or `[link] roots`, or the current directory, until stopped.
-/// Exits at once, before any dial, when the link storage refuses.
+/// `roots`, or `[link] roots`, or the current directory, until stopped, as
+/// `name` to a hub that has no name for it yet. Exits at once, before any
+/// dial, when the link storage refuses.
 pub fn run(
     roots: Vec<PathBuf>,
     hubs: Vec<String>,
+    name: Option<NodeLabel>,
     cli: &Cli,
     held: &mut HeldToExit,
 ) -> Result<ExitCode> {
@@ -92,6 +94,7 @@ pub fn run(
         policy,
         hubs: if hubs.is_empty() { link.hubs } else { hubs },
         auto_local: link.auto_local,
+        label: name,
     };
     let node = match HeadlessNode::start(store, parts) {
         Ok(node) => node,

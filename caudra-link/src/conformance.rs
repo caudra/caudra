@@ -35,8 +35,8 @@ use crate::{
     clock::{Clock, SystemClock},
     control::{
         Counter, Heartbeat, Hello, Holder, Inventory, InventorySession, LIVENESS_TIMEOUT,
-        MAX_INVENTORY_ENTRIES, Message, MessageQueue, PING_INTERVAL, ProcessKind, read_json,
-        write_json,
+        MAX_INVENTORY_ENTRIES, MAX_LABEL_CHARS, Message, MessageQueue, NodeLabel, PING_INTERVAL,
+        ProcessKind, read_json, write_json,
     },
     handshake::HANDSHAKE_DEADLINE,
     identity::{Encoded, Locator, random_id},
@@ -230,6 +230,7 @@ fn hello(identity: &PublicIdentity) -> Hello {
         features: BTreeSet::from(["native".into(), "http".into()]),
         required_features: BTreeSet::new(),
         policy_revision: Counter(0),
+        label: None,
     }
 }
 
@@ -398,8 +399,65 @@ async fn conformance(transport: TransportCase) {
         Session::reconnect(node_frames, &fixture.node, &fixture.trust, &pin, NOW_MS),
         fixture.acceptor.accept(hub_frames)
     );
-    assert!(node.is_err());
+    assert!(
+        matches!(node, Err(LinkError::Closed(CloseCode::Revoked))),
+        "{:?}",
+        node.err()
+    );
     assert!(matches!(hub, Err(LinkError::Closed(CloseCode::Revoked))));
+}
+
+#[test_case(TransportCase::Memory; "memory")]
+#[cfg_attr(unix, test_case(TransportCase::Unix; "unix"))]
+#[test_case(TransportCase::WebSocket; "websocket")]
+#[tokio::test]
+async fn a_hub_drops_a_key_it_never_paired_without_a_word(transport: TransportCase) {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        fixture.pair(&transport).await.unwrap();
+        let stranger = NodeIdentity::generate().unwrap();
+        let pin = fixture.acceptor.identity().fingerprint().to_string();
+        let (node_frames, hub_frames) = transport.pair().await.unwrap();
+
+        let (node, hub) = futures::join!(
+            Session::reconnect(node_frames, &stranger, &fixture.trust, &pin, NOW_MS),
+            fixture.acceptor.accept(hub_frames)
+        );
+
+        assert!(
+            matches!(hub, Err(LinkError::Authentication)),
+            "{:?}",
+            hub.err()
+        );
+        let dropped = node.err().map(|error| error.close_code());
+        assert_eq!(dropped, Some(CloseCode::LinkLost));
+    })
+    .await
+    .unwrap();
+}
+
+#[test_case("Build box", true ; "a_name")]
+#[test_case(&"n".repeat(MAX_LABEL_CHARS), true ; "the_longest_name")]
+#[test_case(&"n".repeat(MAX_LABEL_CHARS + 1), false ; "a_longer_name")]
+#[test_case("", false ; "nothing")]
+#[test_case("   ", false ; "only_spaces")]
+#[test_case("build\nbox", false ; "a_control_character")]
+fn a_node_label_is_short_printable_text(label: &str, valid: bool) {
+    let identity = NodeIdentity::generate().unwrap();
+    let mut wire = serde_json::to_value(Message::Hello(hello(identity.public()))).unwrap();
+    wire["v"] = WIRE_VERSION.into();
+    wire["label"] = label.into();
+
+    let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap());
+
+    assert_eq!(label.parse::<NodeLabel>().is_ok(), valid);
+    match decoded {
+        Ok(Message::Hello(decoded)) => {
+            assert!(valid);
+            assert_eq!(decoded.label.as_ref().map(NodeLabel::as_str), Some(label));
+        }
+        _ => assert!(!valid, "{decoded:?}"),
+    }
 }
 
 #[test_case(TransportCase::Memory; "memory")]

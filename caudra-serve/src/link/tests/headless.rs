@@ -26,18 +26,18 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Agent, ECHOES_INPUT, ENTER, FILE, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, NEVER_ECHOED,
-    NEW_SESSION, ORIGINAL, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION, REPLY, Rig, TICKET_FIELD,
-    TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, git,
+    Agent, ECHOES_INPUT, ENTER, FILE, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, LABEL_FIELD,
+    NEVER_ECHOED, NEW_SESSION, NODES_PATH, ORIGINAL, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION,
+    REPLY, Rig, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, git,
 };
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::link::LINK_PATH;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
-    HeadlessNode, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts, NodePolicy, hub_lines,
-    hub_status, pair_hub, remove_hub,
+    HeadlessNode, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts, NodePolicy,
+    host_label, hub_lines, hub_status, pair_hub, remove_hub,
 };
 use crate::link::registry::node_id;
+use crate::link::{LINK_PATH, NodeLabel};
 use crate::node::{NODES_PREFIX, NOT_SERVED};
 use crate::projects::PROJECTS_PATH;
 use crate::roots::Roots;
@@ -48,8 +48,11 @@ use crate::terminal::{
 use crate::test_server::TestServer;
 use crate::test_server::{no_status, private_dir, projects_of};
 
-const HUB_LABEL: &str = "home";
 const ROOT_DIRECTORY: &str = "root";
+const SELF_NAMED: &str = "gpu-01";
+const OTHER_NAME: &str = "gpu-02";
+const RENAMED: &str = "Build box";
+const NO_HOST_NAME: &str = "this machine's host name makes no node name";
 const ELSEWHERE: &str = "elsewhere";
 const TRAVERSAL: &str = "root/project/../../elsewhere";
 #[cfg(unix)]
@@ -75,20 +78,31 @@ struct RunningNode {
     id: String,
     ready: String,
     ended: Receiver<Result<(), NodeError>>,
-    _stop: StopOnDrop,
+    stop: StopOnDrop,
 }
 
 impl RunningNode {
-    /// Pairs a node with a fresh hub as `caudra link` does, then starts it
-    /// as `caudra node` does, serving `services` under its root.
     fn start(services: BTreeSet<LinkService>) -> Self {
+        Self::start_as(services, None)
+    }
+
+    /// Pairs a node with a fresh hub as `caudra link` does, then starts it
+    /// as `caudra node --name label` does, serving `services` under its
+    /// root.
+    fn start_as(services: BTreeSet<LinkService>, label: Option<NodeLabel>) -> Self {
         let rig = Rig::start();
         let state = private_dir();
         let store = LinkStore::open(state.path()).unwrap();
         pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
         let id = node_id(store.identity().public());
         let root = tree(state.path());
-        let (stop, ready, ended) = run(store, parts(&state_dir(&state), &root, services, false));
+        let (stop, ready, ended) = run(
+            store,
+            NodeParts {
+                label,
+                ..parts(&state_dir(&state), &root, services, false)
+            },
+        );
         rig.until_online(&id, true);
         Self {
             rig,
@@ -96,8 +110,25 @@ impl RunningNode {
             id,
             ready,
             ended,
-            _stop: stop,
+            stop,
         }
+    }
+
+    /// Stops the node, then starts it again as `caudra node --name label`
+    /// does, once its hub lists it as unlinked, and waits until it lists it
+    /// as linked.
+    fn restart_as(&mut self, label: Option<NodeLabel>) {
+        self.stop.0.cancel();
+        assert!(self.ended().is_ok(), "{NEVER_STOPPED}");
+        self.rig.until_online(&self.id, false);
+        let unnamed = parts(
+            &state_dir(&self.state),
+            &self.at(ROOT_DIRECTORY),
+            LinkService::ALL.into(),
+            false,
+        );
+        (self.stop, self.ready, self.ended) = run(self.store(), NodeParts { label, ..unnamed });
+        self.rig.until_online(&self.id, true);
     }
 
     fn at(&self, relative: &str) -> PathBuf {
@@ -161,6 +192,7 @@ fn parts(
         },
         hubs: Vec::new(),
         auto_local,
+        label: None,
     }
 }
 
@@ -358,6 +390,34 @@ fn a_node_its_hub_revoked_stops_and_says_so() {
         status.starts_with(&format!("{HUB_LABEL}  {REVOKED_STATUS} ")),
         "{status}"
     );
+}
+
+#[test]
+fn a_node_without_a_name_goes_by_its_host_name() {
+    let host = host_label().expect(NO_HOST_NAME);
+    let node = RunningNode::start(LinkService::ALL.into());
+
+    let named = node.rig.node(&node.id).unwrap()[LABEL_FIELD].clone();
+
+    assert_eq!(named, host.as_str());
+}
+
+#[test]
+fn a_node_names_itself_on_its_first_link_and_a_rename_on_the_hub_wins() {
+    let name = |label: &str| label.parse::<NodeLabel>().ok();
+    let mut node = RunningNode::start_as(LinkService::ALL.into(), name(SELF_NAMED));
+    let named = node.rig.node(&node.id).unwrap()[LABEL_FIELD].clone();
+
+    let renamed = node.rig.send(
+        Method::PATCH,
+        &format!("{NODES_PATH}/{}", node.id),
+        Some(json!({ LABEL_FIELD: RENAMED })),
+    );
+    node.restart_as(name(OTHER_NAME));
+
+    assert_eq!(named, SELF_NAMED);
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.body);
+    assert_eq!(node.rig.node(&node.id).unwrap()[LABEL_FIELD], RENAMED);
 }
 
 #[test]

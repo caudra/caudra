@@ -1,8 +1,9 @@
 //! A node's side of linking: it pairs once with an invitation, then dials
 //! each hub it links to whenever its link is down, waiting longer after
-//! each try, until it stops, a hub's pin is removed here, or a hub refuses
-//! it. A refusal of the node's own link storage ends every dial at once,
-//! since waiting never clears it.
+//! each try, until it stops, a hub's pin is removed here, or a hub tells it
+//! that it revoked the node. A handshake that fails in any other way is
+//! dialed again, however often it fails. A refusal of the node's own link
+//! storage ends every dial at once, since waiting never clears it.
 
 use std::fmt;
 use std::path::Path;
@@ -31,10 +32,6 @@ const LAST_RETRY: Duration = Duration::from_secs(30);
 /// How often a linked node reads its pins, so a `caudra link remove` ends
 /// the link soon after.
 const PINS_READ_EVERY: Duration = Duration::from_secs(1);
-/// A hub that answers the transport and then drops the handshake this many
-/// times in a row has revoked the node: the handshake carries no reason, and
-/// one drop alone may be a restart.
-const REFUSALS_TO_REVOKED: u32 = 3;
 /// Another process changes a link file for moments, so a write it holds
 /// up is tried again this often, this long apart, before it fails.
 const BUSY_TRIES: u32 = 20;
@@ -129,7 +126,7 @@ impl fmt::Display for Hub {
 pub(crate) enum HubEnd {
     /// The node stopped.
     Stopped,
-    /// The hub refused the node, which noted it as revoked.
+    /// The hub told the node it revoked it, and the node noted so.
     Revoked,
     /// `caudra link remove` took the hub's pin away.
     Removed,
@@ -168,23 +165,24 @@ pub(crate) struct Dialer {
 /// One try at linking, and what it came to.
 enum Tried {
     Linked(Box<Session>),
-    /// The hub's pin went, or no longer allows a link.
+    /// The hub's pin went, no longer allows a link, or the hub said it
+    /// revoked the node.
     Ended(HubEnd),
-    /// The transport did not connect, the hub answered it over HTTP, or the
-    /// node could not read or write its pin for now.
+    /// The transport did not connect, the hub answered it over HTTP, the
+    /// node could not read or write its pin for now, or the handshake
+    /// failed, as a restart, a network fault, or a hub that does not know
+    /// the node makes it fail.
     Unreachable(LinkError),
-    /// The hub answered the transport and then dropped the handshake.
-    Refused(LinkError),
 }
 
 impl Dialer {
     /// Links to `hub` until the node stops, the hub's pin goes, or the hub
-    /// refuses it, dialing again with backoff each time the link drops.
-    /// Nothing the link carried is sent again: each channel ends with it.
-    /// Fails only when the node's link storage refuses.
+    /// tells it that it revoked the node, dialing again with backoff each
+    /// time the link drops or a handshake fails. Nothing the link carried is
+    /// sent again: each channel ends with it. Fails only when the node's
+    /// link storage refuses.
     pub(crate) async fn link(self: Arc<Self>, hub: Hub) -> Result<HubEnd, LinkError> {
         let mut backoff = Backoff::default();
-        let mut refusals = 0;
         let mut epoch = 0;
         let mut told = None;
         loop {
@@ -196,7 +194,6 @@ impl Dialer {
                 Tried::Ended(end) => return Ok(end),
                 Tried::Linked(session) => {
                     backoff = Backoff::default();
-                    refusals = 0;
                     told = None;
                     epoch += 1;
                     print_line(format!("{LINKED_LINE} {hub}"));
@@ -206,7 +203,6 @@ impl Dialer {
                     print_line(format!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
                 }
                 Tried::Unreachable(error) => {
-                    refusals = 0;
                     if let LinkError::Refused { status, said } = &error {
                         tracing::warn!(%hub, status, said, "a hub answered without linking");
                         let line = format!("{error}, {DIALING_AGAIN}");
@@ -216,15 +212,6 @@ impl Dialer {
                         }
                     } else {
                         tracing::debug!(%hub, %error, "could not reach a hub");
-                    }
-                }
-                Tried::Refused(error) => {
-                    refusals += 1;
-                    tracing::warn!(%hub, %error, refusals, "a hub dropped the handshake");
-                    if let Hub::Paired { id, .. } = &hub
-                        && refusals >= REFUSALS_TO_REVOKED
-                    {
-                        return self.revoked(id);
                     }
                 }
             }
@@ -273,19 +260,22 @@ impl Dialer {
                 Session::local(frames, &self.store.identity, true).await
             }
         };
-        match session {
-            Ok(session) => Ok(Tried::Linked(Box::new(session))),
-            Err(error @ (LinkError::Timeout | LinkError::Storage(_))) => unreachable(error),
-            #[cfg(unix)]
-            Err(error) if matches!(hub, Hub::Local(_)) => unreachable(error),
-            Err(error) if error.is_storage_refusal() => Err(error),
-            Err(error) => Ok(Tried::Refused(error)),
+        match (session, hub) {
+            (Ok(session), _) => Ok(Tried::Linked(Box::new(session))),
+            (Err(LinkError::Closed(CloseCode::Revoked)), Hub::Paired { id, .. }) => {
+                self.revoked(id).map(Tried::Ended)
+            }
+            (Err(error), _) if error.is_storage_refusal() => Err(error),
+            (Err(error), _) => {
+                tracing::warn!(%hub, %error, "a hub dropped the handshake");
+                Ok(Tried::Unreachable(error))
+            }
         }
     }
 
     /// Serves `hub` over `session` until the link drops, then `None`, or
-    /// until the node stops, the hub's pin goes, or the hub revokes the
-    /// node.
+    /// until the node stops, the hub's pin goes, or the hub closes the link
+    /// because it revoked the node.
     async fn serve(
         &self,
         hub: &Hub,

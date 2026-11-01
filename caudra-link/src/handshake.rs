@@ -319,30 +319,34 @@ impl<A: HubAuthenticator> Acceptor<A> {
         }
         .build_responder()?;
         let first = read_handshake(&mut frames, &mut noise).await?;
-        let peer = if pair {
+        let (peer, revoked) = if pair {
             if !first.is_empty() {
                 return Err(LinkError::Protocol("unexpected initial payload"));
             }
             send_handshake(&mut frames, &mut noise, &self.identity.public().payload()).await?;
             let payload = read_handshake(&mut frames, &mut noise).await?;
             let peer = PublicIdentity::from_payload(&payload, noise.get_remote_static())?;
-            self.authenticator
-                .commit_pair(&parsed.locator, &peer)
-                .await?;
-            peer
+            let revoked = revocation(self.authenticator.commit_pair(&parsed.locator, &peer).await)?;
+            (peer, revoked)
         } else {
             let peer = PublicIdentity::from_payload(&first, noise.get_remote_static())?;
-            if local {
+            let revoked = if local {
                 if &peer != self.identity.public() {
                     return Err(LinkError::Authentication);
                 }
+                false
             } else {
-                self.authenticator.authorize(&peer).await?;
-            }
+                revocation(self.authenticator.authorize(&peer).await)?
+            };
             send_handshake(&mut frames, &mut noise, &self.identity.public().payload()).await?;
-            peer
+            (peer, revoked)
         };
         let mut records = SecureRecords::new(frames, noise.into_transport_mode()?);
+        if revoked {
+            let code = CloseCode::Revoked;
+            send_json(&mut records, &Confirmation::Closed { code: code.clone() }).await?;
+            return Err(LinkError::Closed(code));
+        }
         send_json(
             &mut records,
             &Confirmation::Authenticated {
@@ -404,6 +408,20 @@ enum Confirmation {
         hub_key: PublicKey,
     },
     AuthenticatedAck,
+    Closed {
+        code: CloseCode,
+    },
+}
+
+/// Whether the hub's `verdict` on a node whose keys the handshake proved is
+/// a revocation, which the hub tells the node. Any other refusal fails the
+/// handshake untold, so a stranger cannot learn which keys the hub knows.
+fn revocation(verdict: Result<()>) -> Result<bool> {
+    match verdict {
+        Ok(()) => Ok(false),
+        Err(LinkError::Closed(CloseCode::Revoked)) => Ok(true),
+        Err(refusal) => Err(refusal),
+    }
 }
 
 async fn send_json(records: &mut SecureRecords, message: &Confirmation) -> Result<()> {
@@ -438,6 +456,7 @@ async fn node_confirmation(
         {
             Ok(())
         }
+        Confirmation::Closed { code } => Err(LinkError::Closed(code)),
         _ => Err(LinkError::Authentication),
     }
 }

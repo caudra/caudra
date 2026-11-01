@@ -23,7 +23,10 @@ const DEFAULT_LABEL: &str = "Linked node";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NodeRecord {
     pub id: String,
-    pub label: String,
+    /// What the hub renamed the node, or the name its first hello gave,
+    /// once either did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(flatten)]
     pub identity: PublicIdentity,
     pub credential_sha256: PublicKey,
@@ -37,6 +40,10 @@ pub(crate) struct NodeRecord {
 }
 
 impl NodeRecord {
+    pub(crate) fn label(&self) -> &str {
+        self.label.as_deref().unwrap_or(DEFAULT_LABEL)
+    }
+
     fn trusts(&self, identity: &PublicIdentity, now_ms: u64) -> Result<(), LinkError> {
         if self.revoked_at.is_some() || self.expires_at.is_some_and(|expiry| expiry <= now_ms) {
             return Err(LinkError::Closed(CloseCode::Revoked));
@@ -93,7 +100,7 @@ impl NodeRegistry {
             }
             let record = NodeRecord {
                 id: id.clone(),
-                label: DEFAULT_LABEL.to_owned(),
+                label: None,
                 identity: identity.clone(),
                 credential_sha256: identity.credential_sha256(),
                 scopes: DEFAULT_SCOPES.map(str::to_owned).into(),
@@ -141,9 +148,21 @@ impl NodeRegistry {
     pub(crate) fn relabel(&self, id: &str, label: &str) -> Result<Option<NodeRecord>, LinkError> {
         self.update(|nodes| {
             Ok(nodes.iter_mut().find(|node| node.id == id).map(|node| {
-                label.clone_into(&mut node.label);
+                node.label = Some(label.to_owned());
                 node.clone()
             }))
+        })
+    }
+
+    /// Names node `id` `label` unless it has a name already, so the name a
+    /// node gives itself sticks from its first link, and a rename here
+    /// wins over it.
+    pub(crate) fn name(&self, id: &str, label: &str) -> Result<(), LinkError> {
+        self.update(|nodes| {
+            if let Some(node) = nodes.iter_mut().find(|node| node.id == id) {
+                node.label.get_or_insert_with(|| label.to_owned());
+            }
+            Ok(())
         })
     }
 
@@ -251,6 +270,8 @@ mod tests {
     const PAIRED_AT: u64 = 1_000;
     const LATER: u64 = 2_000;
     const LABEL: &str = "Build box";
+    const SELF_NAMED: &str = "gpu-01";
+    const OTHER_NAME: &str = "gpu-02";
     const PRIVATE_MODE: u32 = 0o700;
 
     fn private_directory() -> TempDir {
@@ -328,7 +349,34 @@ mod tests {
 
         registry.relabel(&record.id, LABEL).unwrap();
 
-        assert_eq!(registry.authorize(&node, LATER).unwrap().label, LABEL);
+        assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
+    }
+
+    #[test_case(&[SELF_NAMED, OTHER_NAME], SELF_NAMED ; "the_first_name_a_node_gives")]
+    #[test_case(&[], DEFAULT_LABEL ; "the_default_until_it_names_itself")]
+    fn a_node_is_named_once_by_itself(names: &[&str], expected: &str) {
+        let (_directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+
+        for name in names {
+            registry.name(&record.id, name).unwrap();
+        }
+
+        assert_eq!(registry.authorize(&node, LATER).unwrap().label(), expected);
+    }
+
+    #[test]
+    fn a_rename_wins_over_the_name_a_node_gives_itself() {
+        let (_directory, registry) = registry();
+        let node = identity();
+        let record = registry.trust(&node, PAIRED_AT).unwrap();
+
+        registry.name(&record.id, SELF_NAMED).unwrap();
+        registry.relabel(&record.id, LABEL).unwrap();
+        registry.name(&record.id, OTHER_NAME).unwrap();
+
+        assert_eq!(registry.authorize(&node, LATER).unwrap().label(), LABEL);
     }
 
     #[test]

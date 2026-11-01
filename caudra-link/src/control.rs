@@ -12,10 +12,12 @@ use serde::{
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, VecDeque},
+    str::FromStr,
     sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant},
 };
+use thiserror::Error;
 
 use crate::{
     CloseCode, LinkError, PublicIdentity, PublicKey, Result, WIRE_VERSION,
@@ -28,6 +30,7 @@ pub const MAX_INVENTORY_ENTRIES: usize = 10_000;
 pub const MAX_INVENTORY_BYTES: usize = 4 * 1024 * 1024;
 pub const PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
+pub const MAX_LABEL_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Counter(pub u64);
@@ -59,6 +62,53 @@ pub enum ProcessKind {
     Server,
 }
 
+/// The name a node gives itself in its hello: at most [`MAX_LABEL_CHARS`]
+/// characters, not all spaces, and no control characters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct NodeLabel(String);
+
+#[derive(Debug, Error)]
+#[error(
+    "a node name must be 1 to {} characters, not all spaces, with no control characters",
+    MAX_LABEL_CHARS
+)]
+pub struct InvalidLabel;
+
+impl NodeLabel {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for NodeLabel {
+    type Error = InvalidLabel;
+
+    fn try_from(label: String) -> std::result::Result<Self, InvalidLabel> {
+        if label.trim().is_empty()
+            || label.chars().count() > MAX_LABEL_CHARS
+            || label.chars().any(char::is_control)
+        {
+            return Err(InvalidLabel);
+        }
+        Ok(Self(label))
+    }
+}
+
+impl FromStr for NodeLabel {
+    type Err = InvalidLabel;
+
+    fn from_str(label: &str) -> std::result::Result<Self, InvalidLabel> {
+        label.to_owned().try_into()
+    }
+}
+
+impl From<NodeLabel> for String {
+    fn from(label: NodeLabel) -> Self {
+        label.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub node_key: PublicKey,
@@ -71,6 +121,8 @@ pub struct Hello {
     pub features: BTreeSet<String>,
     pub required_features: BTreeSet<String>,
     pub policy_revision: Counter,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<NodeLabel>,
 }
 
 impl Hello {

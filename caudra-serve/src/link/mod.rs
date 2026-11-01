@@ -49,6 +49,7 @@ pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
 };
 use api::{InstanceView, PolicyView, SessionCounts};
+pub use caudra_link::control::NodeLabel;
 pub use command::{
     NO_HUB_LINE, NO_NODES_LINE, NODE_PAIR_LINE, SHELL_HISTORY_LINE, invite_node, node_lines,
     revoke_node,
@@ -394,11 +395,19 @@ impl LinkHub {
     }
 
     /// Adds the process `hello` names to node `id`, in place of a link it
-    /// had open before. False when the node was revoked meanwhile.
+    /// had open before, and names a paired node as its hello does when it
+    /// has no name yet. False when the node was revoked meanwhile.
     fn attach(&self, id: &str, kind: NodeKind, epoch: u64, hello: &Hello, link: &HubLink) -> bool {
-        if kind == NodeKind::Remote && self.pairing.registry.revoked(id) {
-            link.close(CloseCode::Revoked);
-            return false;
+        if kind == NodeKind::Remote {
+            if self.pairing.registry.revoked(id) {
+                link.close(CloseCode::Revoked);
+                return false;
+            }
+            if let Some(label) = &hello.label
+                && let Err(error) = self.pairing.registry.name(id, label.as_str())
+            {
+                tracing::warn!(node = %id, %error, "could not save the name a node gave itself");
+            }
         }
         let mut linked = self.linked();
         let node = linked.entry(id.to_owned()).or_insert_with(|| Linked {
@@ -580,12 +589,13 @@ impl LinkHub {
 
 /// A paired node as listed, and as it is linked now if it is.
 fn paired_view(record: NodeRecord, linked: Option<&Linked>) -> NodeView {
+    let label = record.label().to_owned();
     NodeView {
         created_at: Some(record.created_at),
         last_seen: Some(record.last_seen),
         revoked_at: record.revoked_at,
         scopes: record.scopes,
-        ..linked_view(record.id, record.label, NodeKind::Remote, linked)
+        ..linked_view(record.id, label, NodeKind::Remote, linked)
     }
 }
 
@@ -644,6 +654,7 @@ pub(crate) fn hello(identity: &PublicIdentity, instance: Locator, kind: ProcessK
         features: BTreeSet::new(),
         required_features: BTreeSet::new(),
         policy_revision: Counter(0),
+        label: None,
     }
 }
 

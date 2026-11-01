@@ -3,11 +3,13 @@
 //! `caudra link` commands that pair this machine with a hub and forget one.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(unix))]
+use std::env;
 use std::io;
 use std::sync::Arc;
 
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, Holder, Message, ProcessKind};
+use caudra_link::control::{Counter, Hello, Holder, Message, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{HubPin, Invitation, LinkError, TrustState};
 use caudra_storage::StateDir;
@@ -57,6 +59,8 @@ const PENDING: &str = "pending";
 const REVOKED: &str = "revoked";
 const EXPIRED: &str = "expired";
 const POLICY_REVISION: Counter = Counter(1);
+#[cfg(not(unix))]
+const HOST_NAME_VAR: &str = "COMPUTERNAME";
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
@@ -216,6 +220,9 @@ pub struct NodeParts {
     pub hubs: Vec<String>,
     /// Links to the server of this state on this machine too.
     pub auto_local: bool,
+    /// What the node calls itself to a hub that has no name for it yet,
+    /// else this machine's host name.
+    pub label: Option<NodeLabel>,
 }
 
 /// A running `caudra node`: the dials to its hubs on a runtime of its own,
@@ -245,6 +252,7 @@ impl HeadlessNode {
             policy,
             hubs,
             auto_local,
+            label,
         } = parts;
         let hubs = chosen(&store, &hubs, auto_local, &state_dir)?;
         let runtime = Builder::new_multi_thread()
@@ -297,7 +305,10 @@ impl HeadlessNode {
             kind: ProcessKind::Headless,
         };
         let dialer = Arc::new(Dialer {
-            hello: hello(&identity, holder.instance.clone(), ProcessKind::Headless),
+            hello: Hello {
+                label: label.or_else(host_label),
+                ..hello(&identity, holder.instance.clone(), ProcessKind::Headless)
+            },
             policy: told(&policy),
             store: Arc::new(store),
             served: Box::new(move || Served {
@@ -458,6 +469,15 @@ fn told(policy: &NodePolicy) -> Message {
         scopes: BTreeSet::new(),
         paused: false,
     }
+}
+
+/// This machine's host name as a node's name, unless it makes no valid one.
+pub(crate) fn host_label() -> Option<NodeLabel> {
+    #[cfg(unix)]
+    let host = rustix::system::uname().nodename().to_str().ok()?.to_owned();
+    #[cfg(not(unix))]
+    let host = env::var(HOST_NAME_VAR).ok()?;
+    host.parse().ok()
 }
 
 /// Waits for every dial to end, printing how each hub's ended, and stops
