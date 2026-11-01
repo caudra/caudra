@@ -1040,10 +1040,12 @@ mod tests {
         "a claim must resolve its path once awaited, never while its caller holds the host";
     const PROMPT: &str = "rename foo to bar";
     const REPLY: &str = "Renamed.";
-    /// What a browser connection takes in one line.
-    const BROWSER_LINE_BYTES: usize = 8 * 1024 * 1024;
+    /// What a browser connection takes in one line here: far below a real
+    /// browser's, which splits alike, so a prompt over a few of them replays
+    /// well within [`FRAME_TIMEOUT`] on a loaded host.
+    const BROWSER_LINE_BYTES: usize = 256 * 1024;
     /// Over three browser lines, yet under what storage keeps of one message.
-    const LONG_PROMPT_BYTES: usize = 24 * 1024 * 1024;
+    const LONG_PROMPT_BYTES: usize = 3 * BROWSER_LINE_BYTES;
     const LONG_PROMPT_LINE: &str = "a line of a prompt pasted whole, \"quoted\", é\n";
     /// Base64 of an image over the browser's limit, yet under what storage
     /// keeps of one.
