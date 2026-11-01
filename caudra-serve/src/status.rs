@@ -3,7 +3,8 @@
 //! server hosts and the ones a terminal of this user holds, then tells only
 //! what changed. The server's own sessions are told by its host as they
 //! change; terminals and leases are asked once a second, and only while a
-//! stream is open.
+//! stream is open. A stream also tells each time a node links, unlinks, or
+//! is revoked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -61,6 +62,8 @@ const MAX_STREAM_AGE: Duration = Duration::from_secs(10 * 60);
 const MAX_STREAMS: usize = 8;
 const SNAPSHOT_EVENT: &str = "snapshot";
 const STATUS_EVENT: &str = "status";
+pub(crate) const NODE_EVENT: &str = "node";
+pub(crate) const NODES_EVENT: &str = "nodes";
 /// The last event of a stream that reached its age, which its page answers
 /// by opening another at once, still showing what it heard until the new
 /// snapshot replaces it.
@@ -236,6 +239,23 @@ pub(crate) struct SessionStatus {
     pub offline: bool,
 }
 
+/// Whether a node has a process linked now, and whether the server revoked
+/// it, as a stream tells it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct NodePresence {
+    pub node: String,
+    pub online: bool,
+    pub revoked: bool,
+}
+
+/// What the streams were told: every session open anywhere, and each node
+/// that linked, unlinked, or was revoked since the server started.
+#[derive(Default)]
+struct Told {
+    sessions: BTreeMap<CaudraId, SessionStatus>,
+    nodes: BTreeMap<String, NodePresence>,
+}
+
 impl SessionStatus {
     fn new(session: CaudraId, holder: Holder, activity: Option<Activity>) -> Self {
         let (state, subagents, more) = activity.map_or((None, Vec::new(), 0), |activity| {
@@ -405,7 +425,7 @@ impl Sources {
         let mut waiting: Vec<Joined> = Vec::new();
         let mut polls = JoinSet::new();
         let mut seen = Seen::default();
-        let mut sent = BTreeMap::new();
+        let mut sent = Told::default();
         let mut next_poll = time::Instant::now();
         let mut keep_alive =
             time::interval_at(time::Instant::now() + KEEP_ALIVE_EVERY, KEEP_ALIVE_EVERY);
@@ -461,7 +481,14 @@ impl Sources {
                 self.ask(&mut polls);
                 next_poll = now + POLL_EVERY;
             }
-            let current = seen.statuses(&self.feed, self.links.as_deref());
+            let current = Told {
+                sessions: seen.statuses(&self.feed, self.links.as_deref()),
+                nodes: self
+                    .links
+                    .as_deref()
+                    .map(LinkHub::presences)
+                    .unwrap_or_default(),
+            };
             tell(&mut streams, &sent, &current);
             sent = current;
         }
@@ -572,46 +599,63 @@ impl Seen {
     }
 }
 
-/// What changed from `sent` to `current`, a session that closed included.
-fn changes(
-    sent: &BTreeMap<CaudraId, SessionStatus>,
-    current: &BTreeMap<CaudraId, SessionStatus>,
-) -> Vec<String> {
+/// The events that tell what changed from `sent` to `current`, a session
+/// that closed included.
+fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
     let changed = current
+        .sessions
         .values()
-        .filter(|status| sent.get(&status.session) != Some(*status))
+        .filter(|status| sent.sessions.get(&status.session) != Some(*status))
         .map(json);
     let closed = sent
+        .sessions
         .values()
-        .filter(|status| !current.contains_key(&status.session))
+        .filter(|status| !current.sessions.contains_key(&status.session))
         .map(|status| json(&status.closed()));
-    changed.chain(closed).collect()
+    let sessions = changed.chain(closed).map(|change| (STATUS_EVENT, change));
+    let nodes = current
+        .nodes
+        .values()
+        .filter(|presence| sent.nodes.get(&presence.node) != Some(*presence))
+        .map(|presence| (NODE_EVENT, json(presence)));
+    sessions.chain(nodes).collect()
 }
 
-/// Tells a stream that just opened every session in `current`, and every
-/// other stream what changed since `sent`. A stream that falls behind, or
-/// whose client went, is dropped, so polling stops once the last page goes
-/// even when nothing changes.
-fn tell(
-    streams: &mut Vec<Joined>,
-    sent: &BTreeMap<CaudraId, SessionStatus>,
-    current: &BTreeMap<CaudraId, SessionStatus>,
-) {
+/// The events a stream opens with: every session in `current`, then every
+/// node presence in it, when it has any. Each is one event, so a stream
+/// opens within its buffer however many nodes there are.
+fn opening(current: &Told) -> Vec<(&'static str, String)> {
+    let snapshot = (
+        SNAPSHOT_EVENT,
+        json(&current.sessions.values().collect::<Vec<_>>()),
+    );
+    let nodes = (!current.nodes.is_empty()).then(|| {
+        (
+            NODES_EVENT,
+            json(&current.nodes.values().collect::<Vec<_>>()),
+        )
+    });
+    [snapshot].into_iter().chain(nodes).collect()
+}
+
+/// Tells a stream that just opened everything in `current`, and every other
+/// stream what changed since `sent`. A stream that falls behind, or whose
+/// client went, is dropped, so polling stops once the last page goes even
+/// when nothing changes.
+fn tell(streams: &mut Vec<Joined>, sent: &Told, current: &Told) {
     let changes = changes(sent, current);
-    let mut snapshot = None;
+    let mut opened = None;
     streams.retain_mut(|stream| {
-        let told = if stream.events.is_closed() {
-            false
+        let events = if stream.events.is_closed() {
+            None
         } else if stream.snapshotted {
-            changes
-                .iter()
-                .all(|change| stream.send(STATUS_EVENT, change))
+            Some(&changes)
         } else {
             stream.snapshotted = true;
-            let snapshot =
-                snapshot.get_or_insert_with(|| json(&current.values().collect::<Vec<_>>()));
-            stream.send(SNAPSHOT_EVENT, snapshot)
+            Some(&*opened.get_or_insert_with(|| opening(current)))
         };
+        let told =
+            events.is_some_and(|events| events.iter().all(|(name, data)| stream.send(name, data)));
         if !told {
             tracing::debug!("dropped a session status stream that fell behind or closed");
         }
@@ -704,6 +748,8 @@ mod tests {
     /// Far past the age of any stream a test runs.
     const NEVER_AGES: Duration = Duration::from_secs(24 * 60 * 60);
     const CLOSE_CYCLES: usize = 1_000;
+    /// A snapshot of the sessions and one list of the nodes.
+    const OPENING_EVENTS: usize = 2;
     /// Enough sessions, each with its subagents listed under long names,
     /// that a snapshot outgrows what a socket and hyper buffer between
     /// them.
@@ -1360,11 +1406,14 @@ mod tests {
         let own = CaudraId::generate();
         let (events, mut received) = mpsc::channel(1);
         let mut streams = vec![joined(events)];
-        let sent = BTreeMap::new();
-        let current = BTreeMap::from([(
-            own,
-            SessionStatus::new(own, Holder::Server, Some(working())),
-        )]);
+        let sent = Told::default();
+        let current = Told {
+            sessions: BTreeMap::from([(
+                own,
+                SessionStatus::new(own, Holder::Server, Some(working())),
+            )]),
+            ..Told::default()
+        };
 
         tell(&mut streams, &sent, &current);
         tell(&mut streams, &current, &sent);
@@ -1375,12 +1424,40 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_opens_in_two_events_however_many_nodes_changed() {
+        let (events, received) = mpsc::channel(OPENING_EVENTS);
+        let mut streams = vec![Joined {
+            snapshotted: false,
+            ..joined(events)
+        }];
+        let current = Told {
+            nodes: (0..STREAM_BUFFER)
+                .map(|index| {
+                    let node = index.to_string();
+                    let presence = NodePresence {
+                        node: node.clone(),
+                        online: true,
+                        revoked: false,
+                    };
+                    (node, presence)
+                })
+                .collect(),
+            ..Told::default()
+        };
+
+        tell(&mut streams, &Told::default(), &current);
+
+        assert_eq!(streams.len(), 1);
+        assert_eq!(received.len(), OPENING_EVENTS);
+    }
+
+    #[test]
     fn a_stream_whose_client_went_is_dropped_though_nothing_changed() {
         let (events, received) = mpsc::channel(STREAM_BUFFER);
         let mut streams = vec![joined(events)];
         drop(received);
 
-        tell(&mut streams, &BTreeMap::new(), &BTreeMap::new());
+        tell(&mut streams, &Told::default(), &Told::default());
 
         assert!(streams.is_empty());
     }

@@ -25,6 +25,7 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use http::header::{AUTHORIZATION, COOKIE, ORIGIN, SEC_WEBSOCKET_PROTOCOL};
 use http::{HeaderMap, Method, StatusCode};
 use jiff::Timestamp;
+use reqwest::Response as HttpReply;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -55,7 +56,7 @@ use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
-use crate::status::STATUS_PATH;
+use crate::status::{NODE_EVENT, NODES_EVENT, STATUS_PATH};
 use crate::take_over::TakeOvers;
 use crate::terminal::{
     OUTPUT_TAG, TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -90,6 +91,7 @@ const REVOKED: u16 = 4003;
 const ID_FIELD: &str = "id";
 const URLS_FIELD: &str = "urls";
 const ONLINE_FIELD: &str = "online";
+const REVOKED_FIELD: &str = "revoked";
 const KIND_FIELD: &str = "kind";
 const REVOKED_AT_FIELD: &str = "revoked_at";
 const WORKTREES_FIELD: &str = "worktrees";
@@ -636,38 +638,68 @@ impl SessionSource for NoSessions {
 
 /// Reads `/api/status` until a session status it tells passes `wanted`.
 fn told_status(rig: &Rig, wanted: impl Fn(&Value) -> bool) -> Value {
-    let request = rig
-        .hub
-        .request(Method::GET, STATUS_PATH)
-        .bearer_auth(&rig.token);
-    rig.hub.block_on(async {
-        let mut reply = request.send().await.unwrap();
-        let mut read = String::new();
-        time::timeout(WAIT, async {
-            loop {
-                while let Some(end) = read.find(EVENT_END) {
-                    let event: String = read.drain(..end + EVENT_END.len()).collect();
-                    let told = event
-                        .lines()
-                        .filter(|line| !line.starts_with(EVENT_FIELD))
-                        .filter_map(|line| line.strip_prefix(DATA_FIELD))
-                        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-                        .flat_map(|data| match data {
-                            Value::Array(statuses) => statuses,
-                            status => vec![status],
-                        })
-                        .find(|status| wanted(status));
-                    if let Some(status) = told {
-                        return status;
+    StatusStream::open(rig).until(rig, |_, status| wanted(status))
+}
+
+/// One `GET /api/status` stream of the signed-in browser, read event by
+/// event.
+struct StatusStream {
+    reply: HttpReply,
+    read: String,
+}
+
+impl StatusStream {
+    fn open(rig: &Rig) -> Self {
+        let request = rig
+            .hub
+            .request(Method::GET, STATUS_PATH)
+            .bearer_auth(&rig.token);
+        let reply = rig.hub.block_on(async { request.send().await }).unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        Self {
+            reply,
+            read: String::new(),
+        }
+    }
+
+    /// The first value told from here on, by its event's name, that
+    /// `wanted` accepts. Each session of a snapshot counts as one.
+    fn until(&mut self, rig: &Rig, wanted: impl Fn(&str, &Value) -> bool) -> Value {
+        rig.hub.block_on(async {
+            time::timeout(WAIT, async {
+                loop {
+                    while let Some(end) = self.read.find(EVENT_END) {
+                        let event: String = self.read.drain(..end + EVENT_END.len()).collect();
+                        let name = event
+                            .lines()
+                            .find_map(|line| line.strip_prefix(EVENT_FIELD))
+                            .unwrap_or_default();
+                        let told = event
+                            .lines()
+                            .filter_map(|line| line.strip_prefix(DATA_FIELD))
+                            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+                            .flat_map(|data| match data {
+                                Value::Array(statuses) => statuses,
+                                status => vec![status],
+                            })
+                            .find(|status| wanted(name, status));
+                        if let Some(status) = told {
+                            return status;
+                        }
                     }
+                    let chunk = self.reply.chunk().await.unwrap().expect(NEVER_TOLD);
+                    self.read.push_str(&String::from_utf8_lossy(&chunk));
                 }
-                let chunk = reply.chunk().await.unwrap().expect(NEVER_TOLD);
-                read.push_str(&String::from_utf8_lossy(&chunk));
-            }
+            })
+            .await
+            .expect(NEVER_TOLD)
         })
-        .await
-        .expect(NEVER_TOLD)
-    })
+    }
+
+    /// The presence of node `id` told next in an `event`.
+    fn presence(&mut self, rig: &Rig, event: &str, id: &str) -> Value {
+        self.until(rig, |name, told| name == event && told[NODE_FIELD] == id)
+    }
 }
 
 #[test_case(PaneState::Idle ; "idle")]
@@ -988,6 +1020,28 @@ fn status_names_each_sessions_node_and_marks_a_lost_nodes_sessions_offline() {
     assert_eq!(told["held_by"]["node"], Value::from(linked.id.as_str()));
     assert_eq!(told["held_by"][KIND_FIELD], HEADLESS_KIND);
     assert_eq!(offline["node"], Value::from(linked.id.as_str()));
+}
+
+#[test]
+fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
+    let rig = Rig::start();
+    let node = TestNode::local(Arc::default());
+    let id = node.id();
+    let presence = |online: bool, revoked: bool| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked });
+    let mut stream = StatusStream::open(&rig);
+
+    let open = node.pair(&rig.invite()).unwrap();
+    let linked = stream.presence(&rig, NODE_EVENT, &id);
+    node.lose(open);
+    let unlinked = stream.presence(&rig, NODE_EVENT, &id);
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+    let revoked = stream.presence(&rig, NODE_EVENT, &id);
+    let opened_later = StatusStream::open(&rig).presence(&rig, NODES_EVENT, &id);
+
+    assert_eq!(linked, presence(true, false));
+    assert_eq!(unlinked, presence(false, false));
+    assert_eq!(revoked, presence(false, true));
+    assert_eq!(opened_later, presence(false, true));
 }
 
 #[test]

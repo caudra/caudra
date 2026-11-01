@@ -44,7 +44,7 @@ use crate::VERSION;
 use crate::auth::Auth;
 use crate::instance::SERVE_DIRECTORY;
 use crate::node::{Node, NodeLookup};
-use crate::status::{HeldBy, SessionStatus};
+use crate::status::{HeldBy, NodePresence, SessionStatus};
 pub(crate) use api::{
     INVITATIONS_PATH, LINK_PATH, NODES_PATH, NodeInvitation, NodeView, node_path, routes, upgrade,
 };
@@ -178,6 +178,9 @@ pub(crate) struct LinkHub {
     hello: Hello,
     epoch: AtomicU64,
     linked: Mutex<HashMap<String, Linked>>,
+    /// Each node that linked, unlinked, or was revoked since the server
+    /// started, as it last did.
+    presences: Mutex<BTreeMap<String, NodePresence>>,
     changed: Notify,
     auth: Arc<Auth>,
     stop: CancellationToken,
@@ -206,6 +209,7 @@ impl LinkHub {
             hello: hello(&public, random_id()?, ProcessKind::Server),
             epoch: AtomicU64::default(),
             linked: Mutex::default(),
+            presences: Mutex::default(),
             changed: Notify::new(),
             auth,
             stop,
@@ -331,11 +335,14 @@ impl LinkHub {
     pub(crate) fn revoke(&self, id: &str) -> Result<bool, LinkError> {
         let revoked = self.pairing.registry.revoke(id, now_ms());
         if !matches!(revoked, Ok(false)) {
-            if let Some(node) = self.linked().remove(id) {
+            let mut linked = self.linked();
+            if let Some(node) = linked.remove(id) {
                 for attached in node.instances {
                     attached.link.close(CloseCode::Revoked);
                 }
             }
+            self.note_presence(id, false, true);
+            drop(linked);
             self.changed.notify_one();
         }
         revoked
@@ -389,6 +396,10 @@ impl LinkHub {
             .collect()
     }
 
+    pub(crate) fn presences(&self) -> BTreeMap<String, NodePresence> {
+        self.noted_presences().clone()
+    }
+
     /// Wakes as a node's sessions or links change.
     pub(crate) async fn changed(&self) {
         self.changed.notified().await;
@@ -434,6 +445,7 @@ impl LinkHub {
             epoch,
             link: link.clone(),
         });
+        self.note_presence(id, true, false);
         drop(linked);
         tracing::info!(node = %id, ?kind, process = ?hello.process_kind, "a node linked");
         self.changed.notify_one();
@@ -448,6 +460,7 @@ impl LinkHub {
             return;
         };
         node.instances.retain(|attached| attached.epoch != epoch);
+        let online = !node.instances.is_empty();
         if !node
             .instances
             .iter()
@@ -457,9 +470,10 @@ impl LinkHub {
                 announced.offline |= announced.holder.instance == *instance;
             }
         }
-        if node.kind == NodeKind::Local && node.instances.is_empty() {
+        if node.kind == NodeKind::Local && !online {
             linked.remove(id);
         }
+        self.note_presence(id, online, false);
         drop(linked);
         self.changed.notify_one();
     }
@@ -578,6 +592,16 @@ impl LinkHub {
         self.changed.notify_one();
     }
 
+    fn note_presence(&self, id: &str, online: bool, revoked: bool) {
+        let presence = NodePresence {
+            node: id.to_owned(),
+            online,
+            revoked,
+        };
+        self.noted_presences()
+            .insert(presence.node.clone(), presence);
+    }
+
     fn note_policy(&self, id: &str, policy: PolicyView) {
         if let Some(node) = self.linked().get_mut(id) {
             node.policy = Some(policy);
@@ -586,6 +610,12 @@ impl LinkHub {
 
     fn linked(&self) -> MutexGuard<'_, HashMap<String, Linked>> {
         self.linked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn noted_presences(&self) -> MutexGuard<'_, BTreeMap<String, NodePresence>> {
+        self.presences
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
