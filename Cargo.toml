@@ -95,6 +95,7 @@ members = [
   "caudra-files",
   "caudra-grab",
   "caudra-highlight",
+  "caudra-link",
   "caudra-lua",
   "caudra-markdown",
   "caudra-mattpocock",
@@ -178,6 +179,7 @@ caudra-config-macro = { path = "caudra-config-macro" }
 caudra-lua-macro = { path = "caudra-lua-macro" }
 caudra-grab = { path = "caudra-grab" }
 caudra-highlight = { path = "caudra-highlight" }
+caudra-link = { path = "caudra-link" }
 caudra-markdown = { path = "caudra-markdown" }
 caudra-emil = { path = "caudra-emil" }
 caudra-mattpocock = { path = "caudra-mattpocock" }
@@ -224,6 +226,8 @@ clap = { version = "4", features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 wasmtime = { version = "=50.0.1", default-features = false, features = ["std", "runtime", "cranelift", "anyhow", "reexport-wasmparser", "parallel-compilation"] }
 ring = "0.17.14"
+snow = { version = "0.10.0", default-features = false, features = ["ring-accelerated", "use-curve25519", "use-chacha20poly1305", "use-sha2"] }
+yamux = "0.14.1"
 hmac = { version = "0.13", default-features = false }
 base64 = "0.23"
 url = "2"

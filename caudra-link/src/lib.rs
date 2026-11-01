@@ -1,0 +1,35 @@
+mod channel;
+mod clock;
+pub mod control;
+mod error;
+mod handshake;
+pub mod identity;
+pub mod invitation;
+mod link;
+mod secure;
+pub mod transport;
+pub mod trust;
+
+pub use channel::Channel;
+pub use error::{CloseCode, LinkError, Result};
+pub use handshake::{
+    Acceptor, HANDSHAKE_DEADLINE, HubAuthenticator, MAX_HANDSHAKES, MAX_LINKS, Mode, Session,
+};
+pub use identity::{NodeIdentity, PublicIdentity, PublicKey};
+pub use invitation::Invitation;
+pub use link::{
+    ChannelKind, ChannelPolicy, Driver, Link, LinkOptions, MAX_DATA_STREAMS, MAX_STREAMS,
+    Negotiated, OpenHeader, Responder,
+};
+pub use secure::REKEY_BYTES;
+pub use trust::{HubPin, HubTrust, TrustState};
+
+pub const WIRE_VERSION: u16 = 1;
+pub const MAX_RECORD: usize = 65_535;
+pub const MAX_PLAINTEXT: usize = 16 * 1024;
+pub const MAX_HANDSHAKE: usize = 4096;
+pub const MAX_PENDING_OUTPUT: usize = 128 * 1024;
+pub const PIPE_CAPACITY: usize = 256 * 1024;
+
+#[cfg(test)]
+mod conformance;
