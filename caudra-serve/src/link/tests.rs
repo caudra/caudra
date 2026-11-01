@@ -1050,9 +1050,7 @@ fn the_status_stream_tells_as_a_node_links_unlinks_and_is_revoked() {
     let rig = Rig::start();
     let node = TestNode::local(Arc::default());
     let id = node.id();
-    let presence = |online: bool, revoked: bool| {
-        json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, POLICY_FIELD: null })
-    };
+    let presence = |online: bool, revoked: bool| json!({ NODE_FIELD: id, ONLINE_FIELD: online, REVOKED_FIELD: revoked, POLICY_FIELD: null });
     let mut stream = StatusStream::open(&rig);
 
     let open = node.pair(&rig.invite()).unwrap();
