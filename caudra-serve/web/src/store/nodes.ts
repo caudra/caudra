@@ -39,6 +39,12 @@ function listedNode(state: Pick<NodesState, "nodeListing">, node: NodeId): Linke
   return listedNodes(state).find((linked) => linked.id === node)
 }
 
+/** `node` as `presence` tells it: linked or not, and revoked once told so. */
+function heardNode(node: LinkedNode, presence: NodePresence | undefined): LinkedNode {
+  if (presence === undefined) return node
+  return { ...node, online: presence.online, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+}
+
 /** The paired machines other than the server's own, revoked ones aside. A
  * process of this machine shares the server's state directory, so its
  * projects are the server's own. */
@@ -110,10 +116,10 @@ export interface NodesState {
   /** What the hub last refused, beside the list it keeps. */
   nodesError: string | null
   refreshNodes: () => Promise<void>
-  /** Applies what the status stream told of a node on top of the list,
-   * listing again for a node it does not hold yet or one that linked, whose
-   * policy and processes may have changed. */
-  hearNode: (presence: NodePresence) => void
+  /** Applies what the status stream told of nodes on top of the list,
+   * listing again for a node it does not hold yet, one that linked, whose
+   * processes may have changed, or one that told another policy. */
+  hearNodes: (presences: NodePresence[]) => void
   /** False when the hub refused, which `nodesError` then names. */
   renameNode: (id: NodeId, label: string) => Promise<boolean>
   /** Closes every link and socket of the node; it cannot link again. */
@@ -130,6 +136,9 @@ export function createNodesSlice(
     const api = nodesApi(fetch, storage)
     const message = (error: unknown) => failureText(error, get().refresh)
     let listing = 0
+    /** What the stream told since the latest listing was asked for, which
+     * that listing may answer too late to hold. */
+    const heard = new Map<NodeId, NodePresence>()
 
     function refused(error: unknown) {
       if (error instanceof LinkingUnavailable) {
@@ -141,10 +150,11 @@ export function createNodesSlice(
 
     async function refreshNodes() {
       const attempt = ++listing
+      heard.clear()
       try {
         const nodes = await api.list()
         if (attempt === listing) {
-          set({ nodeListing: { kind: "listed", nodes }, nodesError: null })
+          set({ nodeListing: { kind: "listed", nodes: nodes.map((node) => heardNode(node, heard.get(node.id))) }, nodesError: null })
         }
       } catch (error) {
         if (attempt === listing) {
@@ -153,14 +163,18 @@ export function createNodesSlice(
       }
     }
 
-    function hearNode({ node, online, revoked }: NodePresence) {
+    function hearNodes(presences: NodePresence[]) {
+      const told = new Map(presences.map((presence) => [presence.node, presence]))
+      const changed = presences.some(({ node, online, policy }) => {
+        const listed = listedNode(get(), node)
+        return listed === undefined || (online && !listed.online) || policy !== (listed.policy?.revision ?? null)
+      })
+      for (const presence of presences) heard.set(presence.node, presence)
       const listing = get().nodeListing
-      const listed = listedNode(get(), node)
-      if (listing?.kind === "listed" && listed !== undefined) {
-        const heard = { ...listed, online, revoked_at: revoked ? (listed.revoked_at ?? Date.now()) : listed.revoked_at }
-        set({ nodeListing: { kind: "listed", nodes: listing.nodes.map((linked) => (linked.id === node ? heard : linked)) } })
+      if (listing?.kind === "listed") {
+        set({ nodeListing: { kind: "listed", nodes: listing.nodes.map((node) => heardNode(node, told.get(node.id))) } })
       }
-      if (listed === undefined || (online && !listed.online)) {
+      if (changed) {
         void refreshNodes()
       }
     }
@@ -169,7 +183,7 @@ export function createNodesSlice(
       nodeListing: null,
       nodesError: null,
       refreshNodes,
-      hearNode,
+      hearNodes,
       renameNode: async (id, label) => {
         try {
           await api.rename(id, label.trim())

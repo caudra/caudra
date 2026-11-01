@@ -10,6 +10,7 @@ import { NODE_NOTE, NODE_NOTE_TEXT, NODE_PROMPT, NODE_REPLY } from "./model"
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
+const TOLD_REVOKED = /revoked this machine, so caudra node no longer dials it$/m
 const NODE_CONFIG = `version = 6\n[experimental]\nserve = true\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[link]\nauto_local = false\n`
 const MODEL = "scripted/scripted"
 const FIXTURE = "node-fixture.txt"
@@ -118,7 +119,6 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await showSidebar()
       await page.getByTestId("open-nodes").filter({ visible: true }).click()
       await expect(sheet).toBeVisible()
-      const paired = await sheet.getByTestId("node-card").evaluateAll((cards) => cards.map((card) => (card as HTMLElement).dataset.nodeId))
       await sheet.getByTestId("pair-node").click()
       const pair = page.getByRole("dialog", { name: "Pair a node", exact: true })
       const command = await pair.getByTestId("link-command").locator("code").first().textContent()
@@ -128,41 +128,34 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await expect(pair).not.toBeVisible()
 
       await exec(runtime.binary, ["link", invitation!], { env: machine.env, cwd: machine.root })
-      node = spawn(runtime.binary, ["node", "--root", machine.root], { env: machine.env, cwd: machine.root, stdio: ["ignore", "pipe", "pipe"] })
+      node = spawn(runtime.binary, ["node", "--root", machine.root, "--name", label], { env: machine.env, cwd: machine.root, stdio: ["ignore", "pipe", "pipe"] })
       node.stderr!.on("data", (chunk) => { void appendFile(join(machine.dir, NODE_LOG), chunk) })
       await printed(node, LINKED)
 
-      const card = sheet.getByTestId("node-card").filter({ hasNotText: REVOKED }).filter({ hasText: ONLINE })
-      await expect.poll(async () => (await card.evaluateAll((cards) => cards.map((card) => (card as HTMLElement).dataset.nodeId)))
-        .filter((node) => !paired.includes(node)), { timeout: LINK_TIMEOUT }).toHaveLength(1)
-      id = (await card.evaluateAll((cards) => cards.map((card) => (card as HTMLElement).dataset.nodeId!)))
-        .find((node) => !paired.includes(node))!
-      const ours = sheet.locator(`[data-testid="node-card"][data-node-id="${id}"]`)
+      const ours = sheet.getByTestId("node-card").filter({ has: page.getByTestId("node-label").getByText(label, { exact: true }) })
+      await expect(ours).toContainText(ONLINE, { timeout: LINK_TIMEOUT })
       await expect(ours.getByTestId("node-policy")).toBeVisible()
-      await ours.getByTestId("rename-node").click()
-      await ours.getByRole("textbox", { name: "Node name", exact: true }).fill(label)
-      await ours.getByRole("button", { name: "Save", exact: true }).click()
-      await expect(ours.getByTestId("node-label")).toHaveText(label)
+      id = (await ours.getAttribute("data-node-id"))!
       await page.keyboard.press("Escape")
       await expect(sheet).not.toBeVisible()
       await expect(page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })).toContainText(label)
     })
 
     const projects = page.locator(`[data-testid="machine-projects"][data-node="${id}"]`).filter({ visible: true })
-    await test.step("2. add its root, start a session on it, prompt, and approve a tool call", async () => {
-      await projects.getByTestId("add-project").click()
-      await projects.getByRole("textbox", { name: "Add project", exact: true }).fill(machine.root)
-      await projects.getByRole("button", { name: "Add project", exact: true }).click()
-      await expect(projects.getByTestId("project")).toHaveText(basename(machine.root))
+    await test.step("2. start a session in the node's root, prompt, and approve a tool call", async () => {
       await hideSidebar()
-
       const flow = page.getByTestId("new-session-flow")
       await flow.getByRole("combobox", { name: "Machine", exact: true }).selectOption(id)
-      await flow.getByRole("combobox", { name: "Project", exact: true }).selectOption({ label: basename(machine.root) })
+      const project = flow.getByRole("combobox", { name: "Project", exact: true })
+      await expect(project.getByRole("option", { name: machine.root, exact: true })).toBeAttached()
+      await project.selectOption({ label: machine.root })
       await flow.getByRole("combobox", { name: "Model for new session", exact: true }).selectOption(MODEL)
       await flow.getByTestId("new-session").click()
       await expect(page.getByTestId("prompt")).toBeVisible()
       await expect(page.getByTestId("node-chip").filter({ visible: true }).first()).toContainText(label)
+      await showSidebar()
+      await expect(projects.getByTestId("project")).toHaveText(basename(machine.root))
+      await hideSidebar()
 
       await page.getByTestId("prompt").fill(NODE_PROMPT)
       await page.getByTestId("send").click()
@@ -209,8 +202,10 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
       await showSidebar()
       await page.getByTestId("open-nodes").filter({ visible: true }).click()
       const ours = sheet.locator(`[data-testid="node-card"][data-node-id="${id}"]`)
+      const told = printed(node!, TOLD_REVOKED)
       await ours.getByTestId("revoke-node").click()
       await page.getByTestId("confirm-revoke-node").click()
+      await told
       await expect(ours).toContainText(REVOKED)
       await expect(ours.getByTestId("revoke-node")).toHaveCount(0)
       await page.keyboard.press("Escape")

@@ -54,6 +54,7 @@ const REMOTE_NODE: LinkedNode = {
     allow_new_sessions: true,
     max_permission_mode: "auto",
     services: ["terminal", "workbench"],
+    roots: [],
   },
   created_at: SEEN,
   last_seen: SEEN,

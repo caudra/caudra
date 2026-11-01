@@ -6,8 +6,10 @@ import { DEVICE_TOKEN, type Fetch, type TokenStorage } from "@/store/shell"
 export const STATUS_PATH = "/api/status"
 export const SNAPSHOT_EVENT = "snapshot"
 export const STATUS_EVENT = "status"
-/** A node linked, dropped its link, or was revoked. */
+/** A node linked, dropped its link, was revoked, or told its policy. */
 export const NODE_EVENT = "node"
+/** Every node that changed since the server started, once as a stream opens. */
+export const NODES_EVENT = "nodes"
 /** The last event of a stream the server ended at its age, to be opened
  * again at once. */
 export const RENEW_EVENT = "renew"
@@ -54,19 +56,36 @@ export interface SessionStatus {
   offline?: boolean
 }
 
-const nodePresenceSchema = z.object({ node: nodeIdSchema, online: z.boolean(), revoked: z.boolean() })
-/** Whether a node is linked now, and whether the hub revoked it. */
+const nodePresenceSchema = z.object({
+  node: nodeIdSchema,
+  online: z.boolean(),
+  revoked: z.boolean(),
+  policy: z.number().int().nonnegative().nullable(),
+})
+/** Whether a node is linked now, whether the hub revoked it, and the
+ * revision of the policy it told since it linked, if it told one. */
 export type NodePresence = z.infer<typeof nodePresenceSchema>
 
 export type StatusEvent =
   | { kind: typeof SNAPSHOT_EVENT; sessions: SessionStatus[] }
   | { kind: typeof STATUS_EVENT; status: SessionStatus }
-  | { kind: typeof NODE_EVENT; presence: NodePresence }
+  | { kind: typeof NODE_EVENT; presences: NodePresence[] }
   | { kind: typeof RENEW_EVENT }
+
+/** The presences among `values` that have a node event's shape, as one
+ * event, or none when no value has it. */
+function presenceEvents(values: unknown[]): StatusEvent[] {
+  const presences = values.flatMap((value) => {
+    const presence = nodePresenceSchema.safeParse(value)
+    return presence.success ? [presence.data] : []
+  })
+  return presences.length === 0 ? [] : [{ kind: NODE_EVENT, presences }]
+}
 
 /** Splits server-sent events off the front of `text`, and what is left of
  * an event still arriving. Comments, such as keep-alives, events of other
- * names, and node events of another shape are skipped. */
+ * names, and node presences of another shape are skipped. A `node` and a
+ * `nodes` event both tell presences. */
 export function parseEvents(text: string): { events: StatusEvent[]; rest: string } {
   const blocks = text.split(EVENT_END)
   const rest = blocks.pop() ?? ""
@@ -90,8 +109,9 @@ export function parseEvents(text: string): { events: StatusEvent[]; rest: string
     } else if (name === STATUS_EVENT) {
       events.push({ kind: STATUS_EVENT, status: value as SessionStatus })
     } else if (name === NODE_EVENT) {
-      const presence = nodePresenceSchema.safeParse(value)
-      if (presence.success) events.push({ kind: NODE_EVENT, presence: presence.data })
+      events.push(...presenceEvents([value]))
+    } else if (name === NODES_EVENT && Array.isArray(value)) {
+      events.push(...presenceEvents(value))
     } else if (name === RENEW_EVENT) {
       events.push({ kind: RENEW_EVENT })
     }

@@ -1,11 +1,12 @@
 import { expect, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
-import { NODE_EVENT, parseEvents, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, type SessionStatus } from "@/status/stream"
+import { NODE_EVENT, NODES_EVENT, parseEvents, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, type SessionStatus } from "@/status/stream"
 
 const WORKING: SessionStatus = { session: "s1", state: "working", subagents: [], more: 0, holder: "server" }
 const KEEP_ALIVE = ":\n\n"
 const NODE = nodeIdSchema.parse("r".repeat(43))
+const OTHER_NODE = nodeIdSchema.parse("o".repeat(43))
 
 function frame(name: string, data: unknown): string {
   return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
@@ -32,13 +33,23 @@ test("events of other names are skipped", () => {
 })
 
 test("a node's presence is told with its id", () => {
-  const presence = { node: NODE, online: false, revoked: true }
-  expect(parseEvents(frame(NODE_EVENT, presence)).events).toEqual([{ kind: NODE_EVENT, presence }])
+  const presence = { node: NODE, online: false, revoked: true, policy: null }
+  expect(parseEvents(frame(NODE_EVENT, presence)).events).toEqual([{ kind: NODE_EVENT, presences: [presence] }])
+})
+
+test("the nodes a stream opens with are told as one event, without the ones of another shape", () => {
+  const revoked = { node: NODE, online: false, revoked: true, policy: null }
+  const linked = { node: OTHER_NODE, online: true, revoked: false, policy: 1 }
+  const events = parseEvents(frame(NODES_EVENT, [revoked, { node: NODE }, linked])).events
+  expect(events).toEqual([{ kind: NODE_EVENT, presences: [revoked, linked] }])
 })
 
 test.each([
-  ["an id no node has", { node: "not a node", online: true, revoked: false }],
-  ["no revocation", { node: NODE, online: true }],
-])("a node event with %s is skipped", (_, data) => {
-  expect(parseEvents(frame(NODE_EVENT, data)).events).toEqual([])
+  ["an id no node has", NODE_EVENT, { node: "not a node", online: true, revoked: false, policy: null }],
+  ["no revocation", NODE_EVENT, { node: NODE, online: true, policy: null }],
+  ["no policy", NODE_EVENT, { node: NODE, online: true, revoked: false }],
+  ["one node rather than a list", NODES_EVENT, { node: NODE, online: true, revoked: false, policy: null }],
+  ["no node of a node event's shape", NODES_EVENT, [{ node: NODE }]],
+])("a presence with %s is skipped", (_, name, data) => {
+  expect(parseEvents(frame(name, data)).events).toEqual([])
 })

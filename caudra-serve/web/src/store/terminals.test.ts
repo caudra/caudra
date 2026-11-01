@@ -47,6 +47,7 @@ const MACHINE: LinkedNode = {
     allow_new_sessions: true,
     max_permission_mode: "auto",
     services: ["terminal"],
+    roots: [],
   },
   created_at: SEEN,
   last_seen: SEEN,

@@ -228,7 +228,7 @@ function TurnAnnouncer({ session }: { session: ChatSession }) {
 /** What the open session's machine means for it while the page cannot
  * change it. */
 export const MACHINE_NOTICES: Partial<Record<Reach, string>> = {
-  revoked: "This server revoked this machine. Its sessions keep running there, but this server cannot reach them again.",
+  revoked: "This server revoked this machine and never links it again, so this session stays read-only here.",
   offline: "This machine is offline. Prompts and approvals work again once it links, and your draft stays here.",
   paused: "This machine paused control from this server. Your draft stays here until it resumes.",
 }

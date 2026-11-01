@@ -24,8 +24,8 @@ const policySchema = z.object({
   allow_new_sessions: z.boolean(),
   max_permission_mode: z.string(),
   services: z.array(z.string()),
-  /** The directories a hub may start sessions in, once the hub passes them on. */
-  roots: z.array(z.string()).optional(),
+  /** The directories a hub may start sessions in, each resolved by the node. */
+  roots: z.array(z.string()),
 })
 
 export const nodeSchema = z.object({
@@ -37,7 +37,7 @@ export const nodeSchema = z.object({
   instances: z.array(instanceSchema),
   sessions: z.object({ total: z.number().int().nonnegative(), offline: z.number().int().nonnegative() }),
   scopes: z.array(z.string()),
-  /** What the node last told of its own policy. */
+  /** What the node told of its own policy since it last linked. */
   policy: policySchema.nullable(),
   created_at: millis.nullable(),
   last_seen: millis.nullable(),

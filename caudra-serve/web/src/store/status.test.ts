@@ -1,8 +1,17 @@
 import { expect, test } from "bun:test"
 
 import { nodeIdSchema } from "@/lib/node"
-import { NODES_PATH, type LinkedNode } from "@/nodes/api"
-import { NODE_EVENT, RENEW_EVENT, SNAPSHOT_EVENT, STATUS_EVENT, STATUS_PATH, type SessionStatus } from "@/status/stream"
+import { NODES_PATH, type LinkedNode, type NodePolicy } from "@/nodes/api"
+import {
+  NODE_EVENT,
+  NODES_EVENT,
+  RENEW_EVENT,
+  SNAPSHOT_EVENT,
+  STATUS_EVENT,
+  STATUS_PATH,
+  type NodePresence,
+  type SessionStatus,
+} from "@/status/stream"
 import { createAppStore, machineOf, STATUS_RETRY_FIRST_MS, STATUS_RETRY_MAX_MS, UNAUTHORIZED } from "@/store"
 
 const SERVER_BUSY = 503
@@ -25,6 +34,15 @@ const LINKED: LinkedNode = {
   created_at: SEEN,
   last_seen: SEEN,
   revoked_at: null,
+}
+const SHARED_REVISION = 1
+const POLICY: NodePolicy = {
+  revision: SHARED_REVISION,
+  paused: false,
+  allow_new_sessions: true,
+  max_permission_mode: "ask",
+  services: [],
+  roots: [],
 }
 
 const status = (session: string, state: SessionStatus["state"], holder: SessionStatus["holder"] = "server") => ({
@@ -192,16 +210,16 @@ test("a signed-out browser stops asking", async () => {
   expect(timers).toEqual([])
 })
 
-/** A store following an open status stream, whose hub lists `nodes` and
- * counts how often it was asked to. */
-async function presenceStore(nodes: LinkedNode[]) {
+/** A store following an open status stream, whose hub lists `nodes`, or
+ * answers with `listed` when given, and counts how often it was asked to. */
+async function presenceStore(nodes: LinkedNode[], listed?: Promise<LinkedNode[]>) {
   const opened = stream()
   let listings = 0
   const store = createAppStore({
     fetch: (async (path: string) => {
       if (path === NODES_PATH) {
         listings++
-        return Response.json(nodes)
+        return Response.json(await (listed ?? nodes))
       }
       expect(path).toBe(STATUS_PATH)
       return opened.response
@@ -219,10 +237,36 @@ async function presenceStore(nodes: LinkedNode[]) {
   await until(() => store.getState().statusLive)
   return {
     reach: () => machineOf(store.getState(), NODE)?.reach,
-    send: (node: string, online: boolean, revoked: boolean) => opened.send(frame(NODE_EVENT, { node, online, revoked })),
+    send: (node: string, online: boolean, revoked: boolean, policy: number | null = null) =>
+      opened.send(frame(NODE_EVENT, { node, online, revoked, policy })),
+    sendOpening: (presences: NodePresence[]) => opened.send(frame(NODES_EVENT, presences)),
     listings: () => listings,
   }
 }
+
+test("the nodes a stream opens with apply on top of the list", async () => {
+  const { reach, sendOpening, listings } = await presenceStore([{ ...LINKED, online: false }])
+
+  sendOpening([{ node: NODE, online: false, revoked: true, policy: null }])
+  await until(() => reach() === "revoked")
+  await settled()
+
+  expect(listings()).toBe(0)
+})
+
+test("a presence told while the hub lists the nodes outlives that listing", async () => {
+  let answer!: (nodes: LinkedNode[]) => void
+  const { reach, send, listings } = await presenceStore([LINKED], new Promise((resolve) => (answer = resolve)))
+
+  send(UNLISTED, true, false)
+  await until(() => listings() === 1)
+  send(NODE, false, false)
+  await until(() => reach() === "offline")
+  answer([LINKED])
+  await settled()
+
+  expect(reach()).toBe("offline")
+})
 
 test("a node that drops its link shows offline at once, without listing again", async () => {
   const { reach, send, listings } = await presenceStore([LINKED])
@@ -245,13 +289,16 @@ test("a node revoked while offline shows revoked", async () => {
 })
 
 test.each([
-  ["a node the list does not hold yet", UNLISTED, true, true],
-  ["a node that links again", NODE, false, true],
-  ["a node that stays linked", NODE, true, false],
-])("%s is listed again only when its row may have changed", async (_, node, listedOnline, again) => {
-  const { send, listings } = await presenceStore([{ ...LINKED, online: listedOnline }])
+  ["a node the list does not hold yet", UNLISTED, true, null, null, true],
+  ["a node that links again", NODE, false, null, null, true],
+  ["a node that stays linked", NODE, true, null, null, false],
+  ["a node that tells its first policy", NODE, true, null, SHARED_REVISION, true],
+  ["a node that tells another policy", NODE, true, POLICY, SHARED_REVISION + 1, true],
+  ["a node that keeps its policy", NODE, true, POLICY, SHARED_REVISION, false],
+])("%s is listed again only when its row may have changed", async (_, node, listedOnline, listedPolicy, told, again) => {
+  const { send, listings } = await presenceStore([{ ...LINKED, online: listedOnline, policy: listedPolicy }])
 
-  send(node, true, false)
+  send(node, true, false, told)
   await settled()
 
   expect(listings()).toBe(again ? 1 : 0)

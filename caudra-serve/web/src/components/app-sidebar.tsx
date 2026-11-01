@@ -15,9 +15,10 @@ import { linkedMachines, useApp } from "@/store"
 
 /** Lists the sessions and projects again once the server is reachable,
  * once the chat reconnects, and when the page comes back into focus, so a
- * session a terminal let go of, or a worktree it made, shows; the projects
- * when a machine links; and the sessions when one opens that the list does
- * not hold. */
+ * session a terminal let go of, or a worktree it made, shows; the nodes
+ * once the server is reachable, which the status stream then keeps
+ * current; the projects when a machine links; and the sessions when one
+ * opens that the list does not hold. */
 function useListedSessions() {
   const online = useApp((state) => state.connection === "online")
   const chatOpen = useApp((state) => state.chatConnection === "open")
@@ -30,7 +31,13 @@ function useListedSessions() {
   )
   const refreshSessions = useApp((state) => state.refreshSessions)
   const refreshProjects = useApp((state) => state.refreshProjects)
+  const refreshNodes = useApp((state) => state.refreshNodes)
   const linked = useApp((state) => linkedMachines(state).map((node) => node.id).join(" "))
+  useEffect(() => {
+    if (online) {
+      void refreshNodes()
+    }
+  }, [online, refreshNodes])
   useEffect(() => {
     if (online) {
       void refreshSessions()

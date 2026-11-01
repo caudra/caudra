@@ -71,7 +71,7 @@ test.each([
 })
 
 function paused(): LinkedNode["policy"] {
-  return { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [] }
+  return { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [] }
 }
 
 test("the server's own node names no machine", () => {

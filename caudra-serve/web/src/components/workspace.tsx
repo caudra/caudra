@@ -11,7 +11,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { isEdgeSwipe, type Point } from "@/lib/edge-swipe"
 import { PANEL_IDS, readLayout, saveLayout, type PanelSelection } from "@/lib/layout"
 import { undoToast } from "@/lib/toast"
-import { useNodePresence } from "@/nodes/presence"
 import { usePanel } from "@/router"
 import { useApp } from "@/store"
 
@@ -153,7 +152,6 @@ export function Workspace() {
   const { panel, setPanel, sessionId } = usePanel()
   const view = useApp((state) => state.view)
   const previousView = useRef(view)
-  useNodePresence()
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => {
     if (view !== previousView.current && view.kind === "terminal") setPanel("terminal")

@@ -93,7 +93,7 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
             : {}),
         })
       } else if (event.kind === NODE_EVENT) {
-        get().hearNode(event.presence)
+        get().hearNodes(event.presences)
       } else if (event.kind === RENEW_EVENT) {
         renewed = true
       }
