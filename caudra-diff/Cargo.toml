@@ -11,6 +11,11 @@ rust-version.workspace = true
 [dependencies]
 serde = { workspace = true }
 similar = { workspace = true }
+tracing = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+unicode-segmentation = { workspace = true }
+workcell-source-languages = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]

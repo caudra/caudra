@@ -1,0 +1,345 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::num::NonZeroU16;
+use std::ops::{ControlFlow, Range};
+use std::time::Instant;
+
+use tree_sitter::{ParseOptions, ParseState, Parser, Tree as ParsedTree};
+use unicode_segmentation::UnicodeSegmentation;
+
+use super::budget::{Budget, PARSE_DEADLINE};
+use super::language::Grammar;
+use crate::FallbackReason;
+
+const ERROR_RATIO_DENOMINATOR: usize = 5;
+
+pub(super) struct Node {
+    pub kind: u16,
+    pub field: Option<NonZeroU16>,
+    pub name: Option<Range<usize>>,
+    pub bytes: Range<usize>,
+    pub parent: Option<usize>,
+    pub children: Range<usize>,
+    pub end: usize,
+    pub height: usize,
+    pub hash: u64,
+    pub error: bool,
+    pub punct: bool,
+    pub tokens: Range<usize>,
+}
+
+pub(super) struct Token {
+    pub node: usize,
+    pub leading_trivia: Range<usize>,
+}
+
+pub(super) struct Tree<'a> {
+    pub source: &'a str,
+    pub nodes: Vec<Node>,
+    pub children: Vec<usize>,
+    pub tokens: Vec<Token>,
+    pub lines: Vec<Range<usize>>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn parse(
+        source: &'a str,
+        grammar: Grammar,
+        budget: &mut Budget,
+    ) -> Result<Self, FallbackReason> {
+        budget.gate(source)?;
+        let mut parser = Parser::new();
+        parser
+            .set_language(&grammar.parser())
+            .map_err(|_| FallbackReason::Parser)?;
+        let started = budget.clock.map(|_| Instant::now());
+        let mut progress = |_: &ParseState| {
+            if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE)
+                || budget.deadline().is_err()
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let parsed = parser
+            .parse_with_options(
+                &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
+                None,
+                Some(ParseOptions::new().progress_callback(&mut progress)),
+            )
+            .ok_or_else(|| {
+                budget
+                    .deadline()
+                    .err()
+                    .unwrap_or(FallbackReason::ParseDeadline)
+            })?;
+        budget.deadline()?;
+        if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE) {
+            return Err(FallbackReason::ParseDeadline);
+        }
+        inspect(&parsed, source.len(), budget)?;
+        Self::normalize(source, &parsed, grammar, budget)
+    }
+
+    fn normalize(
+        source: &'a str,
+        parsed: &ParsedTree,
+        grammar: Grammar,
+        budget: &mut Budget,
+    ) -> Result<Self, FallbackReason> {
+        let mut tree = Self {
+            source,
+            nodes: Vec::new(),
+            children: Vec::new(),
+            tokens: Vec::new(),
+            lines: Vec::new(),
+        };
+        let mut cursor = parsed.walk();
+        let mut parents: Vec<(usize, bool)> = Vec::new();
+        loop {
+            budget.check()?;
+            let node = cursor.node();
+            let parent = parents.last().map(|&(index, _)| index);
+            let under_error = node.is_error()
+                || node.is_missing()
+                || parents.last().is_some_and(|&(_, error)| error);
+            let id = tree.nodes.len();
+            if id >= budget.tree_nodes {
+                return Err(FallbackReason::TreeNodes);
+            }
+            let atom = grammar.atom(node.kind());
+            tree.nodes.push(Node {
+                kind: node.kind_id(),
+                field: cursor.field_id(),
+                name: node
+                    .child_by_field_name("name")
+                    .map(|name| name.byte_range()),
+                bytes: node.byte_range(),
+                parent,
+                children: 0..0,
+                end: id + 1,
+                height: 1,
+                hash: 0,
+                error: under_error || node.has_error(),
+                punct: grammar.punctuation(node.kind()),
+                tokens: tree.tokens.len()..tree.tokens.len(),
+            });
+            if let Some(parent) = parent {
+                tree.nodes[parent].children.end += 1;
+            }
+            if !atom && cursor.goto_first_child() {
+                parents.push((id, under_error));
+                continue;
+            }
+            if atom {
+                for (offset, word) in source[node.byte_range()].split_word_bound_indices() {
+                    budget.check()?;
+                    let start = node.start_byte() + offset;
+                    let child = tree.nodes.len();
+                    if child >= budget.tree_nodes {
+                        return Err(FallbackReason::TreeNodes);
+                    }
+                    tree.nodes.push(Node {
+                        kind: node.kind_id(),
+                        field: None,
+                        name: None,
+                        bytes: start..start + word.len(),
+                        parent: Some(id),
+                        children: 0..0,
+                        end: child + 1,
+                        height: 1,
+                        hash: 0,
+                        error: under_error,
+                        punct: false,
+                        tokens: tree.tokens.len()..tree.tokens.len() + 1,
+                    });
+                    tree.nodes[id].children.end += 1;
+                    tree.push_token(child);
+                }
+            } else if !source[node.byte_range()].trim().is_empty() {
+                tree.push_token(id);
+            }
+            tree.nodes[id].end = tree.nodes.len();
+            tree.nodes[id].tokens.end = tree.tokens.len();
+            loop {
+                budget.check()?;
+                if cursor.goto_next_sibling() {
+                    break;
+                }
+                if !cursor.goto_parent() {
+                    tree.finish(budget)?;
+                    return Ok(tree);
+                }
+                if let Some((parent, _)) = parents.pop() {
+                    tree.nodes[parent].end = tree.nodes.len();
+                    tree.nodes[parent].tokens.end = tree.tokens.len();
+                }
+            }
+        }
+    }
+
+    fn push_token(&mut self, node: usize) {
+        let previous = self
+            .tokens
+            .last()
+            .map_or(0, |token| self.nodes[token.node].bytes.end);
+        self.tokens.push(Token {
+            node,
+            leading_trivia: previous..self.nodes[node].bytes.start,
+        });
+    }
+
+    fn finish(&mut self, budget: &mut Budget) -> Result<(), FallbackReason> {
+        let mut total = 0;
+        let mut positions = Vec::with_capacity(self.nodes.len());
+        for node in &mut self.nodes {
+            budget.check()?;
+            let count = node.children.end;
+            node.children = total..total + count;
+            positions.push(total);
+            total += count;
+        }
+        self.children.resize(total, 0);
+        for (id, node) in self.nodes.iter().enumerate() {
+            budget.check()?;
+            if let Some(parent) = node.parent {
+                self.children[positions[parent]] = id;
+                positions[parent] += 1;
+            }
+        }
+        for id in (0..self.nodes.len()).rev() {
+            budget.check()?;
+            let mut hash = DefaultHasher::new();
+            self.nodes[id].kind.hash(&mut hash);
+            let mut height = 1;
+            if self.nodes[id].children.is_empty() {
+                self.text(id).hash(&mut hash);
+            } else {
+                for &child in self.children(id) {
+                    budget.check()?;
+                    self.nodes[child].hash.hash(&mut hash);
+                    self.nodes[child].field.hash(&mut hash);
+                    height = height.max(self.nodes[child].height + 1);
+                }
+            }
+            self.nodes[id].hash = hash.finish();
+            self.nodes[id].height = height;
+        }
+        let mut offset = 0;
+        for line in self.source.split_inclusive('\n') {
+            budget.check()?;
+            let text = line.strip_suffix('\n').unwrap_or(line);
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            self.lines.push(offset..offset + text.len());
+            offset += line.len();
+        }
+        Ok(())
+    }
+
+    pub fn children(&self, node: usize) -> &[usize] {
+        &self.children[self.nodes[node].children.clone()]
+    }
+    pub fn text(&self, node: usize) -> &str {
+        &self.source[self.nodes[node].bytes.clone()]
+    }
+    pub fn line_at(&self, byte: usize) -> usize {
+        self.lines
+            .partition_point(|range| range.start <= byte)
+            .saturating_sub(1)
+    }
+    pub fn token_node(&self, token: usize) -> &Node {
+        &self.nodes[self.tokens[token].node]
+    }
+
+    pub fn isomorphic(
+        &self,
+        own: usize,
+        other: &Self,
+        theirs: usize,
+        budget: &mut Budget,
+    ) -> Result<bool, FallbackReason> {
+        let left = &self.nodes[own];
+        let right = &other.nodes[theirs];
+        if left.hash != right.hash || left.end - own != right.end - theirs {
+            return Ok(false);
+        }
+        for offset in 0..left.end - own {
+            budget.check()?;
+            let a = &self.nodes[own + offset];
+            let b = &other.nodes[theirs + offset];
+            if a.kind != b.kind
+                || a.children.len() != b.children.len()
+                || (offset > 0 && a.field != b.field)
+                || (a.children.is_empty() && self.text(own + offset) != other.text(theirs + offset))
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn inspect(tree: &ParsedTree, bytes: usize, budget: &mut Budget) -> Result<(), FallbackReason> {
+    let mut cursor = tree.walk();
+    let mut count = 0;
+    let mut error_end = 0;
+    let mut error_bytes = 0;
+    loop {
+        budget.check()?;
+        count += 1;
+        budget.nodes += 1;
+        if count > budget.tree_nodes {
+            return Err(FallbackReason::TreeNodes);
+        }
+        let node = cursor.node();
+        if node.is_error() || node.is_missing() {
+            let range = node.byte_range();
+            error_bytes += range.end.saturating_sub(error_end.max(range.start));
+            error_end = error_end.max(range.end);
+            if node.is_missing() {
+                error_bytes += 1;
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            budget.check()?;
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                return if error_bytes.saturating_mul(ERROR_RATIO_DENOMINATOR) > bytes {
+                    Err(FallbackReason::ErrorRatio)
+                } else {
+                    Ok(())
+                };
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::Tree;
+    use crate::syntax::{budget::Budget, language::Grammar};
+
+    const TREE: &str = "normalization preserves syntax and literal contents, but excludes trivia";
+
+    #[test_case(Grammar::Rust, "fn f(){x();}", "fn f() {\n  x();\n}\n", true; "formatting")]
+    #[test_case(Grammar::Python, "if x:\n    a()\n    b()\n", "if x:\n    a()\nb()\n", false; "semantic indentation")]
+    #[test_case(Grammar::Python, "x = 'a b'\n", "x = 'a  b'\n", false; "literal whitespace")]
+    fn tree_identity(grammar: Grammar, before: &str, after: &str, expected: bool) {
+        let budget = &mut Budget::deterministic();
+        let before = Tree::parse(before, grammar, budget).unwrap();
+        let after = Tree::parse(after, grammar, budget).unwrap();
+        assert_eq!(
+            before.isomorphic(0, &after, 0, budget).unwrap(),
+            expected,
+            "{TREE}"
+        );
+    }
+}

@@ -2314,7 +2314,7 @@ impl DiffColumns {
 
 fn diff_gutter(row: &DiffRow, columns: DiffColumns) -> String {
     let mark = match row.kind {
-        _ if !row.moved.is_empty() => MARK_MOVED,
+        _ if row.is_moved() => MARK_MOVED,
         DiffKind::Added => MARK_ADDED,
         DiffKind::Removed => MARK_REMOVED,
         DiffKind::Reindented => MARK_REINDENTED,
@@ -2347,7 +2347,7 @@ fn text_row(
     window: (usize, usize),
 ) -> Line<'static> {
     let diff = tab.diff_rows().and_then(|rows| rows.get(line));
-    let moved = diff.is_some_and(|row| !row.moved.is_empty());
+    let moved = diff.is_some_and(DiffRow::is_moved);
     let (base, fill) = match diff.map(|row| row.kind) {
         _ if moved => (styles.diff_moved, Some(styles.diff_moved)),
         Some(DiffKind::Added | DiffKind::Reindented) => (styles.diff_new, Some(styles.diff_new)),

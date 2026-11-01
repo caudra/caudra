@@ -1067,6 +1067,11 @@ dependencies = [
  "serde_json",
  "similar",
  "test-case",
+ "tracing",
+ "tree-sitter",
+ "tree-sitter-typescript",
+ "unicode-segmentation",
+ "workcell-source-languages",
  "workspace-hack",
 ]
 

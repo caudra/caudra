@@ -43,6 +43,7 @@ use caudra_agent::{
 use caudra_config::ToolOutputLines;
 use caudra_diff::{
     ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff,
+    is_moved_line,
 };
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
@@ -739,10 +740,7 @@ fn render_hunk_line(
 /// A line of a moved block is marked and banded as moved on whichever side
 /// it sits, so the move reads apart from an ordinary removal or addition.
 fn change_look(spans: &[DiffSpan], mark: char, base: Style) -> (char, Style) {
-    match spans
-        .iter()
-        .any(|span| matches!(span.kind, SpanKind::Moved(_)))
-    {
+    match is_moved_line(spans) {
         true => (MARK_MOVED, theme::current().diff_moved),
         false => (mark, base),
     }

@@ -18,8 +18,10 @@ use similar::{ChangeTag, TextDiff};
 
 mod line;
 mod line_moves;
+mod syntax;
 
 pub use line::compute_hunks;
+pub use syntax::language::Grammar;
 
 const MOVED_FROM: &str = "moved from L";
 const MOVED_TO: &str = "moved to L";
@@ -87,9 +89,7 @@ impl DiffLine {
 
     fn is_moved(&self) -> bool {
         match self {
-            Self::Added(spans) | Self::Removed(spans) => spans
-                .iter()
-                .any(|span| matches!(span.kind, SpanKind::Moved(_))),
+            Self::Added(spans) | Self::Removed(spans) => is_moved_line(spans),
             Self::Unchanged(_) | Self::Reindented { .. } => false,
         }
     }
@@ -100,7 +100,9 @@ impl DiffLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChangeKind {
     Whitespace,
+    Formatting,
     Moved,
+    Rewritten,
     Edited,
 }
 
@@ -146,10 +148,21 @@ pub struct MovePair {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FallbackReason {
     NoGrammar,
+    FileTooLarge,
+    LineTooLong,
+    Minified,
+    TreeNodes,
+    ErrorRatio,
+    MatchNodes,
+    WorkLimit,
+    ParseDeadline,
+    DiffDeadline,
+    Parser,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
+    Syntax(Grammar),
     Line(FallbackReason),
 }
 
@@ -161,15 +174,19 @@ pub struct Diff {
     pub engine: Engine,
 }
 
-/// The diff a renderer draws. `path` picks the engine once there is more than
-/// one; today every file takes the line engine.
-pub fn diff(_path: Option<&Path>, before: &str, after: &str) -> Diff {
+/// The diff a renderer draws. Supported paths use syntax matching within a
+/// bounded budget; unsupported or unaffordable inputs use the line engine.
+pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
+    let reason = match syntax::diff(path, before, after) {
+        Ok(diff) => return diff,
+        Err(reason) => reason,
+    };
     let mut hunks = compute_hunks(before, after);
     let moves = line_moves::line_moves(&mut hunks);
     Diff {
         hunks,
         moves,
-        engine: Engine::Line(FallbackReason::NoGrammar),
+        engine: Engine::Line(reason),
     }
 }
 
@@ -291,6 +308,16 @@ pub fn moved_ranges(spans: &[DiffSpan]) -> Vec<Range<usize>> {
     char_ranges(spans, |kind| matches!(kind, SpanKind::Moved(_)))
 }
 
+/// Whether a renderer may mark and band the whole line as moved.
+pub fn is_moved_line(spans: &[DiffSpan]) -> bool {
+    spans
+        .iter()
+        .any(|span| matches!(span.kind, SpanKind::Moved(_)))
+        && spans
+            .iter()
+            .all(|span| span.text.trim().is_empty() || matches!(span.kind, SpanKind::Moved(_)))
+}
+
 fn char_ranges(spans: &[DiffSpan], wanted: impl Fn(SpanKind) -> bool) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0;
@@ -316,6 +343,26 @@ mod tests {
     const REPLACED_LINE_STAT: &str = "+2 -1";
     const REINDENT_ALIGNS: &str = "a re-indented line must stay aligned, not be re-emitted";
     const PATCH_ROUND_TRIPS: &str = "a patch must rebuild both sides byte for byte";
+    const MOVE_BAND: &str = "a move band requires every non-trivia span to be moved";
+
+    #[test_case(SpanKind::Plain, "x", false; "kept code")]
+    #[test_case(SpanKind::Changed, "x", false; "edited code")]
+    #[test_case(SpanKind::Whitespace, "  ", true; "changed indentation")]
+    #[test_case(SpanKind::Plain, "\t", true; "kept indentation")]
+    #[test_case(SpanKind::Moved(MoveId(0)), "x", true; "whole move")]
+    fn whole_line_move_rule(kind: SpanKind, text: &str, expected: bool) {
+        let spans = [
+            DiffSpan {
+                text: "moved".to_owned(),
+                kind: SpanKind::Moved(MoveId(0)),
+            },
+            DiffSpan {
+                text: text.to_owned(),
+                kind,
+            },
+        ];
+        assert_eq!(is_moved_line(&spans), expected, "{MOVE_BAND}");
+    }
 
     /// The two edit shapes reach the stat by different routes, so they are
     /// pinned to the same answer for the same change.

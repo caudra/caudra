@@ -8,7 +8,7 @@ use similar::{
 
 use crate::{ChangeKind, DiffHunk, DiffLine, DiffSpan, SpanKind};
 
-const CONTEXT_LINES: usize = 3;
+pub(crate) const CONTEXT_LINES: usize = 3;
 const ALGORITHM: Algorithm = Algorithm::Patience;
 /// Below `similar`'s default of `0.5`, inline refinement gives up on exactly
 /// the lopsided replacements worth refining: a line rewritten around a kept
@@ -209,7 +209,7 @@ fn is_reindent(before: &[&str], after: &[&str]) -> bool {
 /// Two lines that agree once trimmed, so the only thing to mark is the
 /// whitespace that differs. Computed directly rather than by diffing, because
 /// the shape is known: the same core between possibly different margins.
-fn reindented(before: &str, after: &str) -> DiffLine {
+pub(crate) fn reindented(before: &str, after: &str) -> DiffLine {
     let side = |line: &str, other: &str| {
         let (lead, core, trail) = split_margins(line);
         let (other_lead, _, other_trail) = split_margins(other);

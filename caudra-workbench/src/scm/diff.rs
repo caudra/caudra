@@ -44,6 +44,15 @@ pub struct DiffRow {
     pub segments: Vec<StyledSegment>,
 }
 
+impl DiffRow {
+    pub(crate) fn is_moved(&self) -> bool {
+        (!self.moved.is_empty() || self.counterpart.is_some())
+            && self.text.chars().enumerate().all(|(index, ch)| {
+                ch.is_whitespace() || self.moved.iter().any(|range| range.contains(&index))
+            })
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct Diff {
     pub rows: Vec<DiffRow>,
@@ -270,10 +279,14 @@ fn row(
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
+
     use caudra_workspace::{ScmDiffLine, ScmDiffLineKind, WorkspacePath};
     use test_case::test_case;
 
-    use super::{DiffKind, IDENTICAL, structured, unified, windows};
+    use super::{DiffKind, DiffRow, IDENTICAL, structured, unified, windows};
+
+    const MOVE_BAND: &str = "partial moves retain their added or removed line band";
 
     const PATH: &str = "x.rs";
     const LARGE: usize = 5_000;
@@ -287,6 +300,19 @@ mod tests {
     const WINDOW_SPLIT: &str = "hunks within a lookback of each other must be parsed in one pass";
     const WINDOW_MERGED: &str = "hunks a lookback apart must not drag the parse across the gap";
     const STRUCTURE_CHANGED: &str = "structured remote diff rows must be projected exactly";
+
+    #[test_case("move keep", Some(0..4), false; "partial move")]
+    #[test_case("move", Some(0..4), true; "whole move")]
+    #[test_case("  café", Some(2..6), true; "unicode and indentation")]
+    #[test_case("keep", None, false; "no move")]
+    fn move_bands_cover_only_whole_lines(text: &str, moved: Option<Range<usize>>, expected: bool) {
+        let row = DiffRow {
+            text: text.to_owned(),
+            moved: moved.into_iter().collect(),
+            ..DiffRow::default()
+        };
+        assert_eq!(row.is_moved(), expected, "{MOVE_BAND}");
+    }
 
     #[test]
     fn structured_rows_keep_protocol_kinds_numbers_and_continuation_notice() {

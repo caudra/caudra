@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! cargo run --release -p caudra-diff --example diff_eval -- \
-//!     --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv]
+//!     --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line]
 //! ```
 
 #[path = "../tests/support/golden.rs"]
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, SpanKind, diff};
+use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, SpanKind, diff, is_moved_line};
 use serde::Deserialize;
 
 use golden::{Side, load_cases};
@@ -27,7 +27,7 @@ const MANIFEST: &str = "manifest.jsonl";
 const GOLDEN_SOURCE: &str = "golden";
 const DEFAULT_LABEL: &str = "run";
 const TOTAL: &str = "(all)";
-const COLUMNS: [&str; 14] = [
+const COLUMNS: [&str; 15] = [
     "label",
     "source",
     "lang",
@@ -37,6 +37,7 @@ const COLUMNS: [&str; 14] = [
     "engine",
     "fallback",
     "changed_lines",
+    "moved_lines",
     "changed_bytes",
     "emphasized_bytes",
     "moved_bytes",
@@ -47,7 +48,7 @@ const PERCENTILES: [f64; 3] = [0.50, 0.95, 0.99];
 const NEAR_MATCH_RATIO: f64 = 0.01;
 const MICROS_PER_MILLI: f64 = 1000.0;
 const PERCENT: f64 = 100.0;
-const USAGE: &str = "usage: diff_eval --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv]";
+const USAGE: &str = "usage: diff_eval --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line]";
 
 #[derive(Default)]
 struct Args {
@@ -56,6 +57,7 @@ struct Args {
     out: Option<PathBuf>,
     label: Option<String>,
     compare: Option<PathBuf>,
+    line: bool,
 }
 
 impl Args {
@@ -63,6 +65,11 @@ impl Args {
         let mut args = Self::default();
         let mut flag = None;
         for word in raw {
+            if word == "--line" {
+                args.line = true;
+                flag = None;
+                continue;
+            }
             if word.starts_with("--") {
                 flag = Some(word);
                 continue;
@@ -106,6 +113,7 @@ struct Row {
     engine: String,
     fallback: bool,
     changed_lines: usize,
+    moved_lines: usize,
     changed_bytes: usize,
     emphasized_bytes: usize,
     moved_bytes: usize,
@@ -129,6 +137,7 @@ impl Row {
             self.engine.clone(),
             self.fallback.to_string(),
             self.changed_lines.to_string(),
+            self.moved_lines.to_string(),
             self.changed_bytes.to_string(),
             self.emphasized_bytes.to_string(),
             self.moved_bytes.to_string(),
@@ -150,6 +159,7 @@ impl Row {
             engine,
             fallback,
             changed_lines,
+            moved_lines,
             changed_bytes,
             emphasized_bytes,
             moved_bytes,
@@ -178,6 +188,7 @@ impl Row {
                 .parse()
                 .map_err(|error| format!("`{fallback}`: {error}"))?,
             changed_lines: number(changed_lines)?,
+            moved_lines: number(moved_lines)?,
             changed_bytes: number(changed_bytes)?,
             emphasized_bytes: number(emphasized_bytes)?,
             moved_bytes: number(moved_bytes)?,
@@ -197,6 +208,7 @@ impl Row {
 #[derive(Default)]
 struct Shown {
     changed_lines: usize,
+    moved_lines: usize,
     changed_bytes: usize,
     emphasized_bytes: usize,
     moved_bytes: usize,
@@ -212,6 +224,10 @@ impl Shown {
                 DiffLine::Removed(spans) | DiffLine::Added(spans) => &[spans],
             };
             shown.changed_lines += 1;
+            shown.moved_lines += usize::from(matches!(
+                line,
+                DiffLine::Removed(spans) | DiffLine::Added(spans) if is_moved_line(spans)
+            ));
             for span in sides.iter().copied().flatten() {
                 let bytes = span.text.len();
                 shown.changed_bytes += bytes;
@@ -231,9 +247,9 @@ struct Measured {
     micros: u64,
 }
 
-fn measure(path: &Path, before: &str, after: &str) -> Measured {
+fn measure(path: &Path, before: &str, after: &str, line: bool) -> Measured {
     let start = Instant::now();
-    let diff = diff(Some(path), before, after);
+    let diff = diff((!line).then_some(path), before, after);
     let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     Measured { diff, micros }
 }
@@ -257,6 +273,7 @@ fn row(
         engine: format!("{:?}", measured.diff.engine),
         fallback: matches!(measured.diff.engine, Engine::Line(_)),
         changed_lines: shown.changed_lines,
+        moved_lines: shown.moved_lines,
         changed_bytes: shown.changed_bytes,
         emphasized_bytes: shown.emphasized_bytes,
         moved_bytes: shown.moved_bytes,
@@ -265,12 +282,17 @@ fn row(
     }
 }
 
-fn golden_rows(dir: &Path, label: &str) -> Result<Vec<Row>, String> {
+fn golden_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> {
     let cases = load_cases(dir).map_err(|error| error.to_string())?;
     Ok(cases
         .iter()
         .map(|case| {
-            let measured = measure(&case.path, case.side(Side::Before), case.side(Side::After));
+            let measured = measure(
+                &case.path,
+                case.side(Side::Before),
+                case.side(Side::After),
+                line,
+            );
             let (_, score) = case.score(&measured.diff);
             Row {
                 mismatched: Some(score),
@@ -287,7 +309,7 @@ fn golden_rows(dir: &Path, label: &str) -> Result<Vec<Row>, String> {
         .collect())
 }
 
-fn corpus_rows(dir: &Path, label: &str) -> Result<Vec<Row>, String> {
+fn corpus_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> {
     let read = |path: &Path| {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
     };
@@ -297,12 +319,12 @@ fn corpus_rows(dir: &Path, label: &str) -> Result<Vec<Row>, String> {
     );
     let manifest = dir.join(MANIFEST);
     let mut rows = Vec::new();
-    for line in read(&manifest)?.lines() {
-        let entry: ManifestRow = serde_json::from_str(line)
+    for entry in read(&manifest)?.lines() {
+        let entry: ManifestRow = serde_json::from_str(entry)
             .map_err(|error| format!("{}: {error}", manifest.display()))?;
         let before = read(&dir.join(&entry.before))?;
         let after = read(&dir.join(&entry.after))?;
-        let measured = measure(Path::new(&entry.path), &before, &after);
+        let measured = measure(Path::new(&entry.path), &before, &after, line);
         rows.push(row(
             label,
             &source,
@@ -330,6 +352,7 @@ struct CorpusSummary {
     reasons: BTreeMap<String, usize>,
     emphasis_ratio: f64,
     moves: usize,
+    non_moved_lines: BTreeMap<(String, String), usize>,
 }
 
 impl CorpusSummary {
@@ -352,6 +375,15 @@ impl CorpusSummary {
             reasons,
             emphasis_ratio: ratios.iter().sum::<f64>() / ratios.len().max(1) as f64,
             moves: rows.iter().map(|row| row.moves).sum(),
+            non_moved_lines: rows
+                .iter()
+                .map(|row| {
+                    (
+                        (row.source.clone(), row.pair.clone()),
+                        row.changed_lines - row.moved_lines,
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -480,6 +512,23 @@ impl Summary {
         }
         for (lang, new) in &self.corpus {
             if let Some(old) = old.corpus.get(lang) {
+                let mut compared = 0;
+                let mut worse = 0;
+                let (mut old_lines, mut new_lines) = (0, 0);
+                for (pair, &new) in &new.non_moved_lines {
+                    if let Some(&old) = old.non_moved_lines.get(pair) {
+                        compared += 1;
+                        worse += usize::from(new > old);
+                        old_lines += old;
+                        new_lines += new;
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "corpus {lang:<12} non-moved changed lines {} worse {worse}/{compared} ({:.2}%)",
+                    count_delta(new_lines, old_lines),
+                    PERCENT * worse as f64 / compared.max(1) as f64,
+                );
                 let _ = writeln!(
                     out,
                     "corpus {lang:<12} p50 {} p95 {} p99 {} fallback% {} emphasis% {}",
@@ -497,6 +546,12 @@ impl Summary {
 
 fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if text.lines().next() != Some(COLUMNS.join("\t").as_str()) {
+        return Err(format!(
+            "{}: incompatible columns; rerun diff_eval to record moved_lines (use --line for the line baseline)",
+            path.display()
+        ));
+    }
     text.lines()
         .skip(1)
         .map(|line| Row::from_tsv(line).map_err(|error| format!("{}: {error}", path.display())))
@@ -508,10 +563,10 @@ fn run() -> Result<(), String> {
     let label = args.label.as_deref().unwrap_or(DEFAULT_LABEL);
     let mut rows = Vec::new();
     if let Some(dir) = &args.goldens {
-        rows.extend(golden_rows(dir, label)?);
+        rows.extend(golden_rows(dir, label, args.line)?);
     }
     for dir in &args.corpora {
-        rows.extend(corpus_rows(dir, label)?);
+        rows.extend(corpus_rows(dir, label, args.line)?);
     }
 
     let out = args.out.as_deref().ok_or(USAGE)?;
@@ -539,5 +594,67 @@ fn main() -> ExitCode {
             eprintln!("diff_eval: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use test_case::test_case;
+
+    use super::{Row, Shown, Summary, measure, row};
+
+    const COUNTS: &str = "only whole moved lines are excluded from changed lines";
+    const COMPARISON: &str = "comparisons join source and pair, regardless of row order";
+    const TSV: &str = "TSV preserves the moved-line count";
+
+    #[test_case("fn a() {\n    first();\n}\nfn b() {\n    second();\n}\n", "fn b() {\n    second();\n}\nfn a() {\n    first();\n}\n", 6, 6; "whole move")]
+    #[test_case("fn f() { first(a,b,c,d,e,f); second(g,h,i,j,k,l); }\n", "fn f() { second(g,h,i,j,k,l); first(a,b,c,d,e,f); }\n", 2, 0; "inline move")]
+    #[test_case("fn a() {}\n", "fn b() {}\n", 2, 0; "edit")]
+    #[test_case("fn a() {}\n", "  fn a() {}\n", 1, 0; "reindent")]
+    fn counts_non_moved_changes(before: &str, after: &str, changed: usize, moved: usize) {
+        let measured = measure(Path::new("a.rs"), before, after, false);
+        let shown = Shown::of(&measured.diff);
+        assert_eq!(
+            (shown.changed_lines, shown.moved_lines),
+            (changed, moved),
+            "{COUNTS}"
+        );
+        let row = row(
+            "test",
+            "corpus",
+            "rust",
+            "pair".to_owned(),
+            before.len() + after.len(),
+            &measured,
+        );
+        assert_eq!(
+            Row::from_tsv(&row.to_tsv()).expect(TSV).moved_lines,
+            moved,
+            "{TSV}"
+        );
+    }
+
+    #[test_case("non-moved changed lines 6->6 (+0) worse 1/2 (50.00%)"; "joined_pairs")]
+    fn compares_only_matching_pairs(expected: &str) {
+        let measured = measure(Path::new("a.rs"), "", "", true);
+        let pair = |source: &str, name: &str, changed_lines, moved_lines| Row {
+            changed_lines,
+            moved_lines,
+            ..row("test", source, "rust", name.to_owned(), 0, &measured)
+        };
+        let old = Summary::of(&[
+            pair("one", "a", 8, 6),
+            pair("two", "a", 4, 0),
+            pair("one", "old-only", 100, 0),
+        ]);
+        let new = Summary::of(&[
+            pair("one", "new-only", 100, 0),
+            pair("two", "a", 2, 0),
+            pair("one", "a", 4, 0),
+        ]);
+        let text = new.compare(&old);
+        assert!(text.contains(expected), "{COMPARISON}: {text}");
     }
 }

@@ -8,8 +8,8 @@
 //! removed.
 
 use std::array;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use crate::line::split_margins;
 use crate::{ChangeKind, DiffHunk, DiffLine, DiffSpan, MoveId, MovePair, SpanKind, span_text};
@@ -40,11 +40,27 @@ struct Block {
 /// Finds the moved blocks, rewrites their lines' spans as moved, and returns
 /// where each block's two ends sit.
 pub(crate) fn line_moves(hunks: &mut [DiffHunk]) -> Vec<MovePair> {
+    let mut moves = Vec::new();
+    extend_moves(hunks, &mut moves);
+    if !moves.is_empty() {
+        for hunk in hunks {
+            hunk.kind = ChangeKind::of(&hunk.lines);
+        }
+    }
+    moves
+}
+
+pub(crate) fn extend_moves(hunks: &mut [DiffHunk], moves: &mut Vec<MovePair>) {
     let (removed, added) = sides(hunks);
     let blocks = blocks(&removed, &added);
-    let mut moves = Vec::with_capacity(blocks.len());
-    for (index, block) in blocks.iter().enumerate() {
-        let id = MoveId(index as u32);
+    for block in &blocks {
+        let before_ids = move_ids(hunks, &removed[block.removed..block.removed + block.len]);
+        let after_ids = move_ids(hunks, &added[block.added..block.added + block.len]);
+        if before_ids != after_ids || before_ids.len() > 1 {
+            continue;
+        }
+        let existing = before_ids.into_iter().next();
+        let id = existing.unwrap_or(MoveId(moves.len() as u32));
         for offset in 0..block.len {
             let (from, to) = (
                 &removed[block.removed + offset],
@@ -54,18 +70,34 @@ pub(crate) fn line_moves(hunks: &mut [DiffHunk]) -> Vec<MovePair> {
             set_spans(hunks, to, moved_spans(&to.text, &from.text, id));
         }
         let last = block.len - 1;
-        moves.push(MovePair {
+        let pair = MovePair {
             id,
             before_lines: removed[block.removed].number..removed[block.removed + last].number + 1,
             after_lines: added[block.added].number..added[block.added + last].number + 1,
-        });
-    }
-    if !moves.is_empty() {
-        for hunk in hunks.iter_mut() {
-            hunk.kind = ChangeKind::of(&hunk.lines);
+        };
+        if let Some(existing) = moves.iter_mut().find(|pair| pair.id == id) {
+            existing.before_lines.start = existing.before_lines.start.min(pair.before_lines.start);
+            existing.before_lines.end = existing.before_lines.end.max(pair.before_lines.end);
+            existing.after_lines.start = existing.after_lines.start.min(pair.after_lines.start);
+            existing.after_lines.end = existing.after_lines.end.max(pair.after_lines.end);
+        } else {
+            moves.push(pair);
         }
     }
-    moves
+}
+
+fn move_ids(hunks: &[DiffHunk], lines: &[Changed]) -> HashSet<MoveId> {
+    lines
+        .iter()
+        .flat_map(|at| match &hunks[at.hunk].lines[at.line] {
+            DiffLine::Removed(spans) | DiffLine::Added(spans) => spans.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|span| match span.kind {
+            SpanKind::Moved(id) => Some(id),
+            _ => None,
+        })
+        .collect()
 }
 
 fn sides(hunks: &[DiffHunk]) -> (Vec<Changed>, Vec<Changed>) {
@@ -217,12 +249,18 @@ mod tests {
 
     use test_case::test_case;
 
-    use crate::{ChangeKind, DiffLine, diff, emphasis_ranges, moved_ranges};
+    use super::extend_moves;
+    use crate::{
+        ChangeKind, DiffLine, MoveId, MovePair, SpanKind, diff, emphasis_ranges, moved_ranges,
+        span_text,
+    };
 
     const MOVES_WRONG: &str = "the moved blocks must be exactly the unique relocated runs";
     const KIND_WRONG: &str = "a hunk made only of moved lines reads as a move";
     const MARGIN_WRONG: &str = "a moved line marks the margin that changed and nothing else";
     const FILLER_LINES: usize = 30;
+    const EXTENSION: &str =
+        "exact moved lines extend an existing move without changing its identity";
 
     fn text(lines: &[&str]) -> String {
         lines.iter().map(|line| format!("{line}\n")).collect()
@@ -317,5 +355,48 @@ mod tests {
 
         assert_eq!(emphasis_ranges(added), vec![0..4], "{MARGIN_WRONG}");
         assert_eq!(moved_ranges(added), vec![4..7], "{MARGIN_WRONG}");
+    }
+
+    #[test_case("one\ntwo\nthree\nkeep1\nkeep2\nkeep3\nkeep4\n", "keep1\nkeep2\nkeep3\nkeep4\none\ntwo\nthree\n"; "partially_marked_move")]
+    fn extends_a_partially_marked_move(before: &str, after: &str) {
+        let expected = diff(None, before, after);
+        let mut actual = expected.clone();
+        for line in actual.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines) {
+            if let DiffLine::Removed(spans) | DiffLine::Added(spans) = line
+                && span_text(spans) != "two"
+            {
+                for span in spans {
+                    span.kind = SpanKind::Changed;
+                }
+            }
+        }
+        actual.moves[0].before_lines = 2..3;
+        actual.moves[0].after_lines = 6..7;
+        extend_moves(&mut actual.hunks, &mut actual.moves);
+        assert_eq!(actual, expected, "{EXTENSION}");
+    }
+
+    #[test_case("one\ntwo\nthree\nkeep1\nkeep2\nkeep3\nkeep4\n", "keep1\nkeep2\nkeep3\nkeep4\none\ntwo\nthree\n"; "distinct_existing_identities")]
+    fn does_not_merge_distinct_moves(before: &str, after: &str) {
+        let mut actual = diff(None, before, after);
+        for line in actual.hunks.iter_mut().flat_map(|hunk| &mut hunk.lines) {
+            if let DiffLine::Removed(spans) | DiffLine::Added(spans) = line
+                && span_text(spans) == "three"
+            {
+                for span in spans {
+                    span.kind = SpanKind::Moved(MoveId(1));
+                }
+            }
+        }
+        actual.moves[0].before_lines.end = 3;
+        actual.moves[0].after_lines.end = 7;
+        actual.moves.push(MovePair {
+            id: MoveId(1),
+            before_lines: 3..4,
+            after_lines: 7..8,
+        });
+        let expected = actual.clone();
+        extend_moves(&mut actual.hunks, &mut actual.moves);
+        assert_eq!(actual, expected, "{EXTENSION}");
     }
 }
