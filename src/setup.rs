@@ -7,7 +7,7 @@ use color_eyre::eyre::{Context, eyre};
 
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::{Model, ModelPurpose};
-use caudra_providers::provider::{PROVIDER_PRIORITY, signed_in_defaults};
+use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_defaults};
 use caudra_providers::{HistoryItem, active_history_items, resolve_history_head};
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
@@ -126,6 +126,7 @@ fn auto_detect_model(policy: &caudra_config::ModelPolicy) -> Option<Model> {
     [ModelPurpose::Best, ModelPurpose::Fast]
         .into_iter()
         .find_map(|purpose| signed_in_defaults(purpose, policy).next())
+        .or_else(|| custom_default(policy))
 }
 
 /// Built-in slugs keep their compiled protocol, model catalog and auth wiring,

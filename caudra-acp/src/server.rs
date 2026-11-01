@@ -74,6 +74,12 @@ pub(crate) enum Incoming {
     /// The skills or MCP prompts a session offers may have changed.
     CommandsChanged(SessionId),
     Authenticated(Box<AuthOutcome>),
+    /// A default with an account, resolved after the one named by `replaces`
+    /// turned out to have none.
+    DefaultFound {
+        replaces: String,
+        model: Box<Model>,
+    },
     Started(Box<StartOutcome>),
     Replayed(Box<Replayed>),
     ReplayReleased {
@@ -739,6 +745,7 @@ impl Server {
                 }
             }
             Incoming::Authenticated(outcome) => self.settle_authenticate(*outcome),
+            Incoming::DefaultFound { replaces, model } => self.adopt_default(&replaces, *model),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::ReplayReleased {
@@ -854,6 +861,8 @@ impl Server {
     /// Discovery lands in batches after the client built its selector from the
     /// offline list, so every batch that adds something announces the fuller
     /// list, to each session and, once initialized, as the model catalog.
+    /// A listing can also bring the first model with an account, so the
+    /// default is looked at again.
     pub(crate) fn refresh_models(&mut self, batch: Vec<String>) {
         let known = self.model_specs.len();
         for spec in batch {
@@ -871,6 +880,7 @@ impl Server {
             }
         }
         self.announce_catalog();
+        self.revisit_default();
     }
 
     /// The agent already runs the new model, so the session only follows it

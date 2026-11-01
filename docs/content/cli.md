@@ -148,7 +148,7 @@ A state is one of `pending`, `leased`, `pausing`, `paused`, `completed`, `failed
 | `--ephemeral` | Store the session, outputs, file change records, input history, and stash in a temporary root removed at exit. Credentials, trust, and preferences remain persistent |
 | `--no-snapshots` | Turn off file change recording and file revert for this process, locally and remotely. Also applies to ACP. Records already made stay stored, and an existing file revert can still be unreverted. See [Disable change recording](/docs/sessions/#disable-change-recording) |
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
-| `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used → `provider.default_model` in config → auto-detect from available providers |
+| `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used → `provider.default_model` in config → a signed-in built-in provider → a custom provider with an account, see [Default model](/docs/quick-start/#default-model-optional) |
 | `--account <PROVIDER:NAME>` | Use one [account](/docs/accounts/#choose-the-account) of a provider for this run, or `PROVIDER:auto` to let Caudra choose (repeatable, once per provider). Nothing is saved. `CAUDRA_ACCOUNT` takes the same values separated by commas, and the flag wins over it |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
 | `-c`, `--continue` | Resume the most recent session in this directory (TUI / SDK only) |

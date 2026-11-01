@@ -130,6 +130,10 @@ default_model = "anthropic/claude-sonnet-4-6"
 
 Without it, Caudra remembers the last model you used in each mode. Pick a strong model while planning and a cheaper one for building, and `Tab` moves between them with you.
 
+With nothing remembered and no `default_model`, Caudra opens on the default model of the first signed-in built-in provider. When no built-in provider is signed in, it opens on a model of a [custom provider](/docs/providers/#providers-toml) that has an account. A provider that needs no key always has one. Custom providers go in slug order. Within one, Caudra tries its own `default_model` first, then its `models` entries in file order, then the models that `discover_models` found. Among the entries and found models, those that match its `best` prefixes go first. `allowed_models` and `excluded_models` still apply.
+
+Caudra keeps no copy of a provider's model list between runs. So a model that should be the default while its server is down needs a `models` entry. When `caudra acp` or the experimental [`caudra serve`](/docs/serve/) started on a model with no account, and discovery then lists a model that has one, new sessions open on that model, and editors get [`_caudra/models/changed`](/docs/acp/#model-catalog).
+
 Settings live in `caudra.toml` (Windows: `%APPDATA%\caudra\caudra.toml`) and need no Lua. Workflows, managed sandboxes, direct remote Workcell connections, Lua plugins, and cross-session messages are experimental and stay off until you turn them on in the global file. See [Experimental features](/docs/configuration/#experimental-features).
 
 ## Teach it your project
