@@ -1,4 +1,5 @@
 use bytes::{Bytes, BytesMut};
+use caudra_storage::private_file::PrivateFileError;
 use futures::{
     Future, Sink, SinkExt, Stream, StreamExt,
     channel::oneshot,
@@ -11,10 +12,11 @@ use std::{
     io,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     task::{Context, Poll, Waker},
+    thread,
     time::{Duration, Instant},
 };
 #[cfg(unix)]
@@ -57,6 +59,9 @@ const REPLAY: u8 = 2;
 const OVERSIZED: u8 = 3;
 const EMPTY: u8 = 4;
 const DIRECTORY_MODE: u32 = 0o700;
+const KEPT_HUB: &str = "kept-hub";
+const REMOVED_HUB: &str = "removed-hub";
+const CONCURRENT_WRITES: usize = 32;
 
 fn private_tempdir() -> io::Result<TempDir> {
     let mut builder = Builder::new();
@@ -693,6 +698,114 @@ fn counters_have_canonical_wire_strings(text: &str, valid: bool) {
         valid
     );
     assert!(serde_json::from_value::<Counter>(1.into()).is_err());
+}
+
+fn hub_pin(id: &str) -> HubPin {
+    HubPin {
+        id: id.into(),
+        url: TEST_ADDRESS.into(),
+        label: String::new(),
+        identity: NodeIdentity::generate().unwrap().public().clone(),
+        state: TrustState::Active,
+        created_at: NOW_MS,
+        expires_at: None,
+        revoked_at: None,
+    }
+}
+
+/// Runs `write` until no other writer holds the hubs file's lock.
+fn when_unlocked<T>(write: impl Fn() -> Result<T>) -> T {
+    loop {
+        match write() {
+            Err(LinkError::Storage(PrivateFileError::Busy)) => thread::yield_now(),
+            written => return written.unwrap(),
+        }
+    }
+}
+
+#[test]
+fn removing_a_hub_never_pinned_keeps_the_others() {
+    let directory = private_tempdir().unwrap();
+    let trust = HubTrust::open(directory.path()).unwrap();
+    let kept = hub_pin(KEPT_HUB);
+    trust.save(&kept).unwrap();
+
+    assert!(!trust.remove(REMOVED_HUB).unwrap());
+    assert_eq!(trust.list().unwrap(), vec![kept]);
+}
+
+#[tokio::test]
+async fn a_node_pairs_again_with_a_hub_it_removed_after_revoking() {
+    timeout(DEADLINE, async {
+        let fixture = Fixture::new();
+        let (node, _hub) = fixture.pair(&TransportCase::Memory).await.unwrap();
+        let hub = node.peer_identity().clone();
+        fixture.trust.revoke(&hub.ed25519_public, NOW_MS).unwrap();
+        let again =
+            Invitation::generate(Url::parse(TEST_ADDRESS).unwrap(), hub.fingerprint()).unwrap();
+        fixture
+            .authority
+            .invitations
+            .lock()
+            .unwrap()
+            .insert(&again, Instant::now())
+            .unwrap();
+
+        assert!(
+            fixture
+                .trust
+                .remove(&hub.fingerprint().to_string())
+                .unwrap()
+        );
+        let frames = memory_pair();
+        futures::try_join!(
+            Session::pair(frames.0, &fixture.node, &again, &fixture.trust, NOW_MS),
+            fixture.acceptor.accept(frames.1)
+        )
+        .unwrap();
+
+        let pins = fixture.trust.list().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].authorize(NOW_MS).unwrap(), &hub);
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn removing_a_hub_while_another_writer_saves_keeps_every_other_pin() {
+    let directory = private_tempdir().unwrap();
+    let saver = HubTrust::open(directory.path()).unwrap();
+    let remover = HubTrust::open(directory.path()).unwrap();
+    let kept: Vec<HubPin> = (0..CONCURRENT_WRITES)
+        .map(|index| hub_pin(&format!("{KEPT_HUB}-{index}")))
+        .collect();
+    let removed = hub_pin(REMOVED_HUB);
+    let barrier = Barrier::new(2);
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for pin in &kept {
+                when_unlocked(|| saver.save(pin));
+            }
+        });
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..CONCURRENT_WRITES {
+                when_unlocked(|| remover.save(&removed));
+                assert!(when_unlocked(|| remover.remove(&removed.id)));
+            }
+        });
+    });
+
+    let stored: BTreeSet<String> = saver
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|pin| pin.id)
+        .collect();
+    assert_eq!(stored, kept.into_iter().map(|pin| pin.id).collect());
 }
 
 #[cfg(unix)]

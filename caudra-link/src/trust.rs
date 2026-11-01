@@ -90,10 +90,8 @@ impl HubTrust {
 
     pub fn save(&self, pin: &HubPin) -> Result<()> {
         pin.identity.verify()?;
-        loop {
-            let snapshot = self.file.load()?;
-            let mut registry = Self::decode(snapshot.data.as_deref())?;
-            if let Some(old) = registry.hubs.iter_mut().find(|old| old.id == pin.id) {
+        self.update(|hubs| {
+            if let Some(old) = hubs.iter_mut().find(|old| old.id == pin.id) {
                 if old.identity != pin.identity {
                     return Err(LinkError::Authentication);
                 }
@@ -102,13 +100,34 @@ impl HubTrust {
                 }
                 *old = pin.clone();
             } else {
-                registry.hubs.push(pin.clone());
+                hubs.push(pin.clone());
             }
+            Ok(())
+        })
+    }
+
+    /// Forgets hub `id`, revoked or not, so this node stops dialing it and
+    /// may pair with it again. False when no hub has that id.
+    pub fn remove(&self, id: &str) -> Result<bool> {
+        self.update(|hubs| {
+            let before = hubs.len();
+            hubs.retain(|pin| pin.id != id);
+            Ok(hubs.len() != before)
+        })
+    }
+
+    /// Applies `change` to the hubs as stored now, again on a fresh read
+    /// whenever another writer saved first, so no writer loses another's pin.
+    fn update<T>(&self, mut change: impl FnMut(&mut Vec<HubPin>) -> Result<T>) -> Result<T> {
+        loop {
+            let snapshot = self.file.load()?;
+            let mut registry = Self::decode(snapshot.data.as_deref())?;
+            let changed = change(&mut registry.hubs)?;
             match self
                 .file
                 .compare_exchange(&snapshot.revision, Some(&serde_json::to_vec(&registry)?))
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(changed),
                 Err(PrivateFileError::Conflict) => continue,
                 Err(error) => return Err(error.into()),
             }
