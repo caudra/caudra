@@ -41,7 +41,7 @@ impl BrowserReach for InProcess {
     }
 
     fn unavailable(&self) -> Option<String> {
-        self.browsers.missing()
+        self.browsers.unavailable()
     }
 }
 

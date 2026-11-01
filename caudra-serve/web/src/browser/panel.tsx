@@ -24,6 +24,7 @@ import { fallbackText } from "./dom-messages"
 import { receiveGrab } from "./grab"
 import { installing, selectedProject } from "./model"
 import { Favicon } from "./favicon"
+import { SandboxRefused, UnsandboxedNotice } from "./sandbox"
 import type { Flavor, InstallProgress, ListeningPort, Tab } from "./schema"
 import { useBrowser, type BrowserSession } from "./use-browser"
 import { BrowserView } from "./views"
@@ -194,6 +195,7 @@ function ProjectBrowser({
         </span>
         <span>Experimental</span>
       </div>
+      {status?.unsandboxed && <UnsandboxedNotice cause={status.unsandboxed} />}
       {browser.error && (
         <div className="browser-error">
           <p role="alert">{browser.error}</p>
@@ -213,6 +215,8 @@ function ProjectBrowser({
         <p className="browser-empty" role="status">
           Checking browser…
         </p>
+      ) : status.refused ? (
+        <SandboxRefused reason={status.refused} />
       ) : !status.executable ? (
         <InstallBrowser browser={browser} />
       ) : (

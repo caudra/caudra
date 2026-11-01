@@ -1,3 +1,4 @@
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -14,6 +15,7 @@ use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::ports::ListeningPort;
 use caudra_browser::render::{Frame, Theme};
+use caudra_browser::sandbox::{ROOT, ROOT_REFUSAL, Sandbox, SandboxBlocker};
 use caudra_browser::wire::{
     BrowserStatus, ClientMessage, ConsoleEntry, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
     DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
@@ -66,6 +68,7 @@ const OLD_PROTOCOL: u32 = 0;
 const SKIPPED: &str = "skipped: no Chrome or Chromium on this machine";
 const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
+const PROJECT_ID: &str = "p1";
 const DOT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><circle cx="10" cy="10" r="8"/></svg>"#;
 const SVG: &str = "image/svg+xml";
 const HTML: &str = "text/html";
@@ -80,6 +83,8 @@ const NOT_PROXIED: &str = "the copy loads its image through no capability URL";
 const CAPABILITY_OUTLIVED: &str = "a closed viewer's capability still serves";
 const PLAIN_CHARACTER: char = 'x';
 const ESCAPED_CHARACTER: char = '\u{1}';
+/// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
+const ALLOW_UNSANDBOXED: bool = true;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -120,7 +125,21 @@ impl Fixture {
     /// No browser: the configured executable is not there.
     fn without_browser() -> Self {
         Self::browsing(|state, cache| {
-            Browsers::new(state).configured(Some(cache.join(NO_BROWSER)), cache.to_owned())
+            Browsers::new(state).configured(
+                Some(cache.join(NO_BROWSER)),
+                cache.to_owned(),
+                ALLOW_UNSANDBOXED,
+            )
+        })
+    }
+
+    /// A browser whose sandbox cannot run, which the user does not let start without it.
+    fn refusing_to_start() -> Self {
+        let executable = env::current_exe().unwrap();
+        Self::browsing(move |state, cache| {
+            Browsers::new(state)
+                .configured(Some(executable), cache.to_owned(), false)
+                .sandboxed(blocked_sandbox(false))
         })
     }
 
@@ -135,7 +154,7 @@ impl Fixture {
             }
         };
         Some(Self::browsing(move |state, cache| {
-            Browsers::new(state).configured(Some(found.path), cache.to_owned())
+            Browsers::new(state).configured(Some(found.path), cache.to_owned(), ALLOW_UNSANDBOXED)
         }))
     }
 
@@ -209,6 +228,13 @@ impl Fixture {
     }
 }
 
+fn blocked_sandbox(allow_unsandboxed: bool) -> Sandbox {
+    Sandbox {
+        blocker: Some(SandboxBlocker::Root),
+        allow_unsandboxed,
+    }
+}
+
 fn body(reply: &Reply) -> Value {
     serde_json::from_str(&reply.body).unwrap()
 }
@@ -269,7 +295,11 @@ fn one_download_runs_at_a_time() {
     let index = format!("http://{}/index.json", silent.local_addr().unwrap());
     let fixture = Fixture::browsing(move |state, cache| {
         Browsers::new(state)
-            .configured(Some(cache.join(NO_BROWSER)), cache.to_owned())
+            .configured(
+                Some(cache.join(NO_BROWSER)),
+                cache.to_owned(),
+                ALLOW_UNSANDBOXED,
+            )
             .indexed_at(index)
     });
     let consented = json!(InstallRequest {
@@ -358,6 +388,44 @@ fn an_agent_open_without_a_browser_never_starts_a_download() {
 
     assert!(why.contains(MISSING_EXECUTABLE), "{why}");
     assert_eq!(status.install, InstallProgress::Idle);
+}
+
+#[test_case(AgentRequest::Open { url: PAGE.to_owned() } ; "open")]
+#[test_case(AgentRequest::Render { page: PAGE_TITLE.to_owned(), frame: Frame::new(None, None, false, Theme::Light).unwrap() } ; "render_screenshot")]
+fn an_agent_call_answers_why_the_sandbox_keeps_the_browser_from_starting(request: AgentRequest) {
+    let fixture = Fixture::refusing_to_start();
+
+    let answered = fixture.agent(&fixture.call(request));
+
+    assert_eq!(answered, AgentReply::Error(ROOT_REFUSAL.to_owned()));
+}
+
+#[test_case(false, Some(ROOT_REFUSAL), None ; "refused_without_opt_in")]
+#[test_case(true, None, Some(ROOT) ; "unsandboxed_by_opt_in")]
+fn status_says_how_the_sandbox_stands(
+    allow_unsandboxed: bool,
+    refused: Option<&str>,
+    unsandboxed: Option<&str>,
+) {
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .sandboxed(blocked_sandbox(allow_unsandboxed));
+
+    let status = browsers.status(PROJECT_ID);
+
+    assert_eq!(
+        (status.refused.as_deref(), status.unsandboxed.as_deref()),
+        (refused, unsandboxed)
+    );
+}
+
+#[test]
+fn a_refused_sandbox_makes_the_browser_unavailable_to_sessions() {
+    let state = TempDir::new().unwrap();
+    let browsers = Browsers::new(&StateDir::from_path(state.path().to_owned()))
+        .sandboxed(blocked_sandbox(false));
+
+    assert_eq!(browsers.unavailable().as_deref(), Some(ROOT_REFUSAL));
 }
 
 #[test]
@@ -1065,6 +1133,8 @@ fn golden_wire_fixtures_match() {
         "status": BrowserStatus {
             executable: Some(found),
             missing: None,
+            refused: None,
+            unsandboxed: Some(SandboxBlocker::AppArmor.cause().to_owned()),
             running: true,
             devtools: true,
             tabs: vec![tab_summary()],

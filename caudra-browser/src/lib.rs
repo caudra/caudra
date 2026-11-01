@@ -11,6 +11,7 @@ pub mod download;
 mod launch;
 pub mod ports;
 pub mod render;
+pub mod sandbox;
 mod snapshot;
 pub mod supervisor;
 pub mod tabs;
@@ -19,6 +20,7 @@ pub mod wire;
 
 pub use cdp::CdpError;
 pub use discover::{Flavor, Found, NotFound};
+pub use sandbox::{Sandbox, SandboxBlocker};
 pub use supervisor::{Launch, Supervisor};
 pub use tabs::Browser;
 
@@ -33,6 +35,8 @@ pub enum BrowserError {
     Cdp(#[from] CdpError),
     #[error(transparent)]
     NotFound(#[from] NotFound),
+    #[error(transparent)]
+    Sandbox(#[from] SandboxBlocker),
     #[error("could not start the browser: {0}")]
     Launch(String),
     #[error("no tab {0}; browser.status() lists the open tabs")]

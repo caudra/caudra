@@ -1,5 +1,5 @@
 import type { Project } from "@/projects/api"
-import type { ClientMessage, InstallProgress, Tab } from "./schema"
+import type { BrowserStatus, ClientMessage, InstallProgress, Tab } from "./schema"
 
 const INSTALLING = new Set<InstallProgress["state"]>(["resolving", "downloading", "unpacking"])
 
@@ -52,6 +52,11 @@ export function ownership(owner: Tab["owner"], message: ClientMessage): "allow" 
 
 export function installing(progress: InstallProgress) {
   return INSTALLING.has(progress.state)
+}
+
+/** Whether a viewer may start the browser: one is installed and its sandbox does not refuse. */
+export function startable(status: BrowserStatus | null) {
+  return !!status?.executable && !status.refused
 }
 
 export function selectTab(tabs: Tab[], preferred: string | null, active: string | null) {

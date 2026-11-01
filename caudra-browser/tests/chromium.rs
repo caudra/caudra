@@ -26,7 +26,7 @@ use caudra_browser::wire::{
     MouseEvent, Owner, RegionHeader, ServerMessage, TabSummary, TouchEvent, ViewerKind,
     decode_frame,
 };
-use caudra_browser::{Browser, BrowserError, CdpError, Launch, Supervisor};
+use caudra_browser::{Browser, BrowserError, CdpError, Launch, Sandbox, Supervisor};
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -35,6 +35,8 @@ use tokio::sync::mpsc;
 use tokio::time;
 
 const DEADLINE: Duration = Duration::from_secs(30);
+/// Hosts such as containers or Ubuntu's AppArmor forbid the namespaces Chromium's sandbox needs.
+const ALLOW_UNSANDBOXED: bool = true;
 const POLL: Duration = Duration::from_millis(50);
 const LAB: &str = "/lab";
 const SECOND: &str = "/second";
@@ -152,6 +154,7 @@ fn lab() -> Option<Lab> {
             uploads: state.path().join("uploads"),
         },
         log: state.path().join("chromium.log"),
+        sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
     });
     Some(Lab {
         supervisor,

@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 
 /** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
 const AGENT_PROTOCOL_VERSION = 2
+const UNSANDBOXED = "Running without Chromium's sandbox:"
 
 interface Runtime {
   binary: string
@@ -351,6 +352,24 @@ test("full browser DevTools loads inside its opaque sandbox", async ({ page }, i
   await page.getByRole("button", { name: "Close DevTools", exact: true }).click()
 })
 
+test("a browser running without Chromium's sandbox keeps a warning in the panel", async ({
+  page
+}, info) => {
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  await signIn(page, runtime)
+  const status = page.waitForResponse((response) =>
+    /^\/api\/browser\/[^/]+\/status$/.test(new URL(response.url()).pathname)
+  )
+  await browserPanel(page, info.project.name === "phone")
+  const { unsandboxed } = await (await status).json()
+  test.skip(!unsandboxed, "Chromium's sandbox runs on this host")
+  const panel = page.getByRole("region", { name: "Built-in browser" })
+  await expect(panel.getByRole("status").filter({ hasText: UNSANDBOXED })).toHaveText(
+    `${UNSANDBOXED} ${unsandboxed}`
+  )
+  await expect(page.getByRole("textbox", { name: "Browser address" })).toBeEnabled()
+})
+
 test("DOM view renders, forwards input and touch, reconnects, and falls back without relaxing CSP", async ({ page }, info) => {
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const phone = info.project.name === "phone"
@@ -448,6 +467,8 @@ test("browser download asks for consent and shows progress without downloading",
       json: {
         executable: null,
         missing: "No Chromium executable found",
+        refused: null,
+        unsandboxed: null,
         running: false,
         devtools: false,
         tabs: [],

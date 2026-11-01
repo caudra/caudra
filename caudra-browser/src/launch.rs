@@ -11,7 +11,9 @@ use tokio::process::{Child, Command};
 use crate::BrowserError;
 use crate::cdp::Cdp;
 use crate::discover::{Flavor, Found};
+use crate::sandbox::{Sandbox, SandboxBlocker};
 
+const NO_SANDBOX: &str = "--no-sandbox";
 const FLAGS: &[&str] = &[
     "--no-first-run",
     "--no-default-browser-check",
@@ -32,17 +34,37 @@ pub(crate) struct Launched {
     pub cdp: Arc<Cdp>,
 }
 
-/// Starts `executable` on `profile`, writing its stderr to `log`.
+/// Starts `executable` on `profile`, writing its stderr to `log`, unless `sandbox` refuses.
 pub(crate) async fn launch(
     executable: &Found,
     profile: &Path,
     log: &Path,
+    sandbox: &Sandbox,
 ) -> Result<Launched, BrowserError> {
     let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
+    let mut command = command(executable, profile, sandbox)?;
     fs::create_dir_all(profile).map_err(failed)?;
+    command.stderr(File::create(log).map_err(failed)?);
+    transport::start(command, profile).await
+}
+
+fn command(
+    executable: &Found,
+    profile: &Path,
+    sandbox: &Sandbox,
+) -> Result<Command, SandboxBlocker> {
+    let unsandboxed = sandbox.unsandboxed()?;
     let mut command = Command::new(&executable.path);
     if executable.flavor == Flavor::Full {
         command.arg("--headless=new");
+    }
+    if let Some(blocker) = unsandboxed {
+        tracing::warn!(
+            cause = blocker.cause(),
+            executable = %executable.path.display(),
+            "starting the browser without Chromium's sandbox, as [browser] allow_unsandboxed permits"
+        );
+        command.arg(NO_SANDBOX);
     }
     command
         .arg(format!("--user-data-dir={}", profile.display()))
@@ -50,9 +72,8 @@ pub(crate) async fn launch(
         .args(probes::flags())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(File::create(log).map_err(failed)?)
         .kill_on_drop(true);
-    transport::start(command, profile).await
+    Ok(command)
 }
 
 #[cfg(unix)]
@@ -185,40 +206,13 @@ mod transport {
 /// Flags only some machines need, each decided by a probe of this one.
 mod probes {
     #[cfg(target_os = "linux")]
-    pub(super) fn flags() -> Vec<&'static str> {
-        let mut flags = Vec::new();
-        if sandbox_blocked() {
-            flags.push("--no-sandbox");
-        }
-        if shm_too_small() {
-            flags.push("--disable-dev-shm-usage");
-        }
-        flags
+    pub(super) fn flags() -> Option<&'static str> {
+        shm_too_small().then_some("--disable-dev-shm-usage")
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn flags() -> Vec<&'static str> {
-        Vec::new()
-    }
-
-    /// Chromium's sandbox needs unprivileged user namespaces, which AppArmor on Ubuntu 23.10 and
-    /// later, and the seccomp profile of many containers, forbid. It also refuses to run as root.
-    #[cfg(target_os = "linux")]
-    fn sandbox_blocked() -> bool {
-        use std::fs;
-        use std::process::{Command, Stdio};
-
-        const APPARMOR_USERNS: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
-        const RESTRICTED: &str = "1";
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let root = unsafe { libc::geteuid() } == 0;
-        root || fs::read_to_string(APPARMOR_USERNS).is_ok_and(|value| value.trim() == RESTRICTED)
-            || !Command::new("unshare")
-                .args(["--user", "--map-root-user", "true"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
+    pub(super) fn flags() -> Option<&'static str> {
+        None
     }
 
     /// Containers default to a 64 MB `/dev/shm`. Every visible headless window keeps compositor
@@ -243,8 +237,65 @@ mod probes {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    use test_case::test_case;
+
+    use super::{NO_SANDBOX, command};
+    use crate::discover::{Flavor, Found, Source};
+    use crate::sandbox::{Sandbox, SandboxBlocker};
+
+    const EXECUTABLE: &str = "/opt/chrome/chrome";
+    const PROFILE: &str = "/tmp/profile";
+
+    fn args(sandbox: &Sandbox) -> Result<Vec<String>, SandboxBlocker> {
+        let found = Found {
+            path: PathBuf::from(EXECUTABLE),
+            source: Source::Config,
+            flavor: Flavor::Full,
+        };
+        let built = command(&found, Path::new(PROFILE), sandbox)?;
+        Ok(built
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect())
+    }
+
+    #[test]
+    fn a_blocked_sandbox_without_opt_in_builds_no_command() {
+        let sandbox = Sandbox {
+            blocker: Some(SandboxBlocker::AppArmor),
+            allow_unsandboxed: false,
+        };
+        assert_eq!(args(&sandbox), Err(SandboxBlocker::AppArmor));
+    }
+
+    #[test_case(Some(SandboxBlocker::Root), true, true ; "blocked_with_opt_in")]
+    #[test_case(None, true, false ; "opt_in_with_a_working_sandbox")]
+    #[test_case(None, false, false ; "a_working_sandbox")]
+    fn no_sandbox_is_passed_only_when_blocked_and_allowed(
+        blocker: Option<SandboxBlocker>,
+        allow_unsandboxed: bool,
+        expected: bool,
+    ) {
+        let sandbox = Sandbox {
+            blocker,
+            allow_unsandboxed,
+        };
+        let args = args(&sandbox).unwrap();
+        assert_eq!(
+            args.iter().any(|arg| arg == NO_SANDBOX),
+            expected,
+            "{args:?}"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod temp_dir_tests {
     use std::path::Path;
 
     use test_case::test_case;

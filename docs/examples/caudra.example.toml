@@ -1310,6 +1310,13 @@ version = 6
 # this machine, then Chrome for Testing in Caudra's cache, then Playwright's.
 # executable = <string>
 
+# Start the built-in browser without Chromium's sandbox when the sandbox cannot
+# run here: as root, or where AppArmor or a container forbids unprivileged user
+# namespaces. A page that exploits the browser then runs with the server user's
+# rights.
+# Type: bool.
+# allow_unsandboxed = false
+
 [websearch]
 # Backends of the websearch tool. Only the global caudra.toml may hold this
 # table and its backend tables, because they hold credentials and decide where

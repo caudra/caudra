@@ -660,10 +660,17 @@ impl Projects {
         Arc::clone(&self.terminals)
     }
 
-    /// Runs `executable` as each project's browser in place of the one discovery finds, and
-    /// keeps the browser the user downloads under `cache`.
-    pub fn browsing(mut self, executable: Option<PathBuf>, cache: PathBuf) -> Self {
-        self.browsers = Arc::new(Browsers::new(&self.storage).configured(executable, cache));
+    /// Runs `executable` as each project's browser in place of the one discovery finds, without
+    /// Chromium's sandbox where it cannot run when `allow_unsandboxed`, and keeps the browser the
+    /// user downloads under `cache`.
+    pub fn browsing(
+        mut self,
+        executable: Option<PathBuf>,
+        cache: PathBuf,
+        allow_unsandboxed: bool,
+    ) -> Self {
+        self.browsers =
+            Arc::new(Browsers::new(&self.storage).configured(executable, cache, allow_unsandboxed));
         self
     }
 
