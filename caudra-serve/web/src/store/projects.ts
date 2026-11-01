@@ -1,6 +1,6 @@
 import type { StateCreator } from "zustand/vanilla"
 
-import { projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { covers, projectGroup, projectsApi, worktreeGroup, type Project, type SessionGroup, type Worktree } from "@/projects/api"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -15,6 +15,10 @@ export interface ProjectsState {
    * answers, or {@link ADDING}. */
   refusals: Record<string, string>
   refreshProjects: () => Promise<void>
+  /** Lists the projects again when they are listed and none holds `cwd`,
+   * so a session opened in a repository the list has not seen gets its
+   * files. */
+  refreshProjectsFor: (cwd: string) => Promise<void>
   /** Lists the project `path` is in from now on and picks it. False when
    * the server refused, which `refusals` then names. */
   addProject: (path: string) => Promise<boolean>
@@ -76,6 +80,12 @@ export function createProjectsSlice(
       projectsError: null,
       refusals: {},
       refreshProjects,
+      refreshProjectsFor: async (cwd) => {
+        const listed = get().projectTree
+        if (listed !== null && !covers(listed, cwd)) {
+          await refreshProjects()
+        }
+      },
       dismissRefusal,
       chatIn,
       addProject: async (path) => {

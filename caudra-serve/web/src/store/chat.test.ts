@@ -371,6 +371,21 @@ async function running(store: AppStore, agent: ScriptedAgent) {
 
 const OPENED_TERMINAL = 7
 
+test.each([
+  ["created", (store: AppStore) => store.getState().newSession(DIR)],
+  ["opened", (store: AppStore) => store.getState().open({ id: SESSION, cwd: DIR, title: null })],
+])("a session %s asks the projects to cover its directory", async (_, opening) => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  const covered: string[] = []
+  store.setState({ refreshProjectsFor: async (cwd) => void covered.push(cwd) })
+
+  await opening(store)
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+
+  expect(covered).toEqual([DIR])
+})
+
 test("the originating tab shows sent images before the server replays the prompt", async () => {
   const agent = new ScriptedAgent()
   const { store } = start(agent)

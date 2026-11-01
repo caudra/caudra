@@ -6,12 +6,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use caudra_agent::tools::native::browser::BrowserReach;
+use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
 use caudra_browser::devtools::NO_FRONTEND;
 use caudra_browser::discover::{self, Flavor, Found, Source};
 use caudra_browser::ports::ListeningPort;
+use caudra_browser::render::{Frame, Theme};
 use caudra_browser::wire::{
     BrowserStatus, ClientMessage, ConsoleEntry, DevtoolsTicketReply, DevtoolsTicketRequest, Dialog,
     DomFallbackReason, DomFrameTicketReply, DomFrameTicketRequest, DomInputError, DomInputKind,
@@ -39,8 +41,8 @@ use super::dom::{
 use super::reach::{NOT_SERVING, OverSocket};
 use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
-    ALREADY_INSTALLING, ANY_ORIGIN, Browsers, CONSENT_REQUIRED, DEVICE_ONLY, DEVTOOLS_CSP,
-    NOT_A_PROJECT,
+    AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, Browsers, CONSENT_REQUIRED, DEVICE_ONLY,
+    DEVTOOLS_CSP, NOT_A_PROJECT,
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
@@ -76,6 +78,8 @@ const OUT_OF_RANGE: u32 = 999_999;
 const POLL: Duration = Duration::from_millis(50);
 const NOT_PROXIED: &str = "the copy loads its image through no capability URL";
 const CAPABILITY_OUTLIVED: &str = "a closed viewer's capability still serves";
+const PLAIN_CHARACTER: char = 'x';
+const ESCAPED_CHARACTER: char = '\u{1}';
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -379,6 +383,25 @@ fn an_agent_call_names_the_protocol_and_the_project() {
         fixture.agent(&nowhere),
         AgentReply::Error(NOT_A_PROJECT.to_owned())
     );
+}
+
+#[test_case(MAX_HTML_BYTES, PLAIN_CHARACTER, StatusCode::OK ; "a_page_at_the_render_limit")]
+#[test_case(MAX_HTML_BYTES, ESCAPED_CHARACTER, StatusCode::OK ; "the_same_page_escaped_in_full")]
+#[test_case(AGENT_BODY_LIMIT, PLAIN_CHARACTER, StatusCode::PAYLOAD_TOO_LARGE ; "a_call_past_the_body_limit")]
+fn an_agent_call_carries_a_render_page_up_to_the_body_limit(
+    page_bytes: usize,
+    character: char,
+    status: StatusCode,
+) {
+    let fixture = Fixture::without_browser();
+    let call = fixture.call(AgentRequest::Render {
+        page: character.to_string().repeat(page_bytes),
+        frame: Frame::new(None, None, false, Theme::Light).unwrap(),
+    });
+
+    let reply = fixture.cli(AGENT_PATH, &call);
+
+    assert_eq!(reply.status, status, "{}", reply.body);
 }
 
 #[test]

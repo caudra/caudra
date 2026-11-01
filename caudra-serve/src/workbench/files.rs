@@ -30,6 +30,7 @@ const BINARY_HEADER: &str = "x-caudra-binary";
 const HASH_HEADER: &str = "x-caudra-content-hash";
 const MAX_QUERY_BYTES: usize = 4096;
 const QUICK_LIMIT: usize = 50;
+const IMAGE_TYPE: &str = "image/";
 
 #[derive(Default, Deserialize)]
 pub(super) struct FileQuery {
@@ -128,15 +129,11 @@ fn binary(bytes: &[u8]) -> bool {
     bytes.contains(&0) || str::from_utf8(bytes).is_err()
 }
 
+/// The type a raster image or PDF sniffs as; any other file is text or bytes.
 fn content_type(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if bytes.starts_with(b"%PDF-") {
-        "application/pdf"
+    let kind = media::content_type(bytes);
+    if kind == media::PDF_KIND || kind.0.starts_with(IMAGE_TYPE) && kind != media::SVG_KIND {
+        kind.0
     } else if binary(bytes) {
         "application/octet-stream"
     } else {
@@ -433,4 +430,30 @@ pub(super) async fn quick_open(
         ))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::content_type;
+
+    const OCTETS: &str = "application/octet-stream";
+    const TEXT: &str = "text/plain; charset=utf-8";
+
+    #[test_case(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "image/png"; "png")]
+    #[test_case(b"\xff\xd8\xff\xe0\0\x10JFIF", "image/jpeg"; "jpeg")]
+    #[test_case(b"GIF89a\x01\0\x01\0", "image/gif"; "gif")]
+    #[test_case(b"RIFF\x24\0\0\0WEBPVP8 ", "image/webp"; "webp")]
+    #[test_case(b"\0\0\0\x1cftypavif\0\0\0\0avifmif1", "image/avif"; "avif")]
+    #[test_case(b"\0\0\0\x1cftypavis\0\0\0\0avismif1", "image/avif"; "avif_sequence")]
+    #[test_case(b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0", "image/bmp"; "bmp")]
+    #[test_case(b"%PDF-1.7\n", "application/pdf"; "pdf")]
+    #[test_case(b"RIFF\x24\0\0\0WAVEfmt ", OCTETS; "riff_wave_is_no_image")]
+    #[test_case(b"\0\0\0\x18ftypmp42\0\0\0\0mp42isom", OCTETS; "other_ftyp_brand_is_no_image")]
+    #[test_case(b"BMW owners' manual\n", TEXT; "text_starting_bm_is_no_image")]
+    #[test_case(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", TEXT; "svg_stays_text")]
+    fn read_types_files_by_their_header(bytes: &[u8], expected: &str) {
+        assert_eq!(content_type(bytes), expected);
+    }
 }

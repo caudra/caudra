@@ -16,7 +16,7 @@ use crate::BrowserError;
 use crate::cdp::{Cdp, Event};
 use crate::tabs::Browser;
 
-/// The web UI frame's response policy (`FRAME_CSP` in caudra-serve's `media.rs`): scripts in an
+/// The policy a `render.html` page runs under, here and in the web UI's frame: scripts in an
 /// opaque origin, HTTPS scripts, styles and images, and no fetch, WebSocket, form or frame.
 pub const FRAME_CSP: &str = "sandbox allow-scripts; default-src 'none'; script-src https: 'unsafe-inline'; style-src https: 'unsafe-inline'; img-src https: data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 pub const MIN_SIDE: u32 = 100;

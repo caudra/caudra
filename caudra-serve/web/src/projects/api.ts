@@ -55,6 +55,13 @@ export interface Project {
   sessions: ProjectSession[]
 }
 
+/** Whether a listed checkout, or a project outside git, holds `cwd`. */
+export function covers(projects: Project[], cwd: string): boolean {
+  return projects
+    .flatMap((project) => project.worktrees?.map((tree) => tree.root) ?? [project.root])
+    .some((root) => cwd === root || cwd.startsWith(`${root}/`))
+}
+
 export interface ProjectsApi {
   list: () => Promise<Project[]>
   add: (path: string) => Promise<Project>

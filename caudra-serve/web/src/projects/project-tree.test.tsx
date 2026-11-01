@@ -47,6 +47,14 @@ const APP: Project = {
   sessions: [],
 }
 const NOT_GIT: Project = { id: "notes", root: NOTES, name: "notes ü", worktrees: null, sessions: [] }
+const UNSEEN = "/work/fresh"
+const UNSEEN_PROJECT: Project = {
+  id: "fresh",
+  root: UNSEEN,
+  name: "fresh",
+  worktrees: [worktree("fresh-main", UNSEEN, "main", true)],
+  sessions: [],
+}
 const APP_GROUP = projectGroup(APP)
 const LINKED_GROUP = worktreeGroup(APP.worktrees![1]!)
 const NO_SESSIONS = { sessions: [], nextCursor: null }
@@ -308,4 +316,28 @@ test.each([
 
   expect(store.getState().projectTree).toEqual([APP])
   expect(store.getState().projectsError).toBeNull()
+})
+
+test.each([
+  ["the main checkout", `${MAIN}/src`, false],
+  ["a linked worktree", LINKED, false],
+  ["a project outside git", `${NOTES}/drafts`, false],
+  ["a sibling sharing the root's prefix", `${MAIN}-old`, true],
+  ["a repository the list has not seen", UNSEEN, true],
+])("a session opened in %s lists the projects again only when none holds it", async (_, cwd, again) => {
+  const { store, asked } = projectsStore(listing([APP, NOT_GIT, UNSEEN_PROJECT]))
+  store.setState({ projectTree: [APP, NOT_GIT] })
+
+  await store.getState().refreshProjectsFor(cwd)
+
+  expect(asked.filter((request) => request.path === PROJECTS_PATH)).toHaveLength(again ? 1 : 0)
+  expect(store.getState().projectTree).toEqual(again ? [APP, NOT_GIT, UNSEEN_PROJECT] : [APP, NOT_GIT])
+})
+
+test("a session opened before the first list asks for none of its own", async () => {
+  const { store, asked } = projectsStore(listing([UNSEEN_PROJECT]))
+
+  await store.getState().refreshProjectsFor(UNSEEN)
+
+  expect(asked).toEqual([])
 })
