@@ -174,12 +174,21 @@ mod unix {
     use rustix::fs::{self, AtFlags, Mode, OFlags};
     use rustix::io::Errno;
     use rustix::process::geteuid;
+    #[cfg(test)]
+    use std::cell::RefCell;
     use std::ffi::{OsStr, OsString};
     use std::fs::{File, Metadata};
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
     use std::path::{Component, Path, PathBuf};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
+    /// How long an open keeps opening a name again while it finds the file
+    /// a writer just replaced there. Overlay filesystems keep serving the
+    /// old, unlinked file under the name for some hundreds of microseconds
+    /// after the rename.
+    const REPLACED_SETTLE: Duration = Duration::from_millis(100);
     const FILE_MODE: Mode = Mode::RUSR.union(Mode::WUSR);
     const DIRECTORY_MODE: Mode = FILE_MODE.union(Mode::XUSR);
     const OTHER_ACCESS: u32 = 0o077;
@@ -193,6 +202,14 @@ mod unix {
     const FILE_FLAGS: OFlags = OFlags::NOFOLLOW
         .union(OFlags::NONBLOCK)
         .union(OFlags::CLOEXEC);
+
+    #[cfg(test)]
+    thread_local! {
+        /// Runs between each open of a file and its check, where a writer
+        /// replacing the file lands when it races a read.
+        pub(super) static AFTER_OPEN: RefCell<Option<Box<dyn FnMut()>>> =
+            const { RefCell::new(None) };
+    }
 
     /// `path` is the validated parent directory, kept so a refusal can name the
     /// file it is about instead of leaving the caller to walk the tree by hand.
@@ -297,17 +314,27 @@ mod unix {
         }
 
         fn open_file(&self, name: &OsStr, flags: OFlags) -> Result<Option<File>, PrivateFileError> {
-            let file = match fs::openat(&self.file, name, flags | FILE_FLAGS, FILE_MODE) {
-                Ok(file) => File::from(file),
-                Err(Errno::NOENT) => return Ok(None),
-                Err(error) => return Err(syscall(error)),
-            };
-            validate_file(
-                &self.path.join(name),
-                &file.metadata()?,
-                self.public_read && name == self.name,
-            )?;
-            Ok(Some(file))
+            let settled_by = Instant::now() + REPLACED_SETTLE;
+            loop {
+                let file = match fs::openat(&self.file, name, flags | FILE_FLAGS, FILE_MODE) {
+                    Ok(file) => File::from(file),
+                    Err(Errno::NOENT) => return Ok(None),
+                    Err(error) => return Err(syscall(error)),
+                };
+                #[cfg(test)]
+                AFTER_OPEN.with_borrow_mut(|replace| replace.as_mut().map(|replace| replace()));
+                let metadata = file.metadata()?;
+                if metadata.nlink() == 0 && Instant::now() < settled_by {
+                    thread::yield_now();
+                    continue;
+                }
+                validate_file(
+                    &self.path.join(name),
+                    &metadata,
+                    self.public_read && name == self.name,
+                )?;
+                return Ok(Some(file));
+            }
         }
 
         pub(super) fn read(&self, max_bytes: usize) -> Result<Option<Vec<u8>>, PrivateFileError> {
@@ -503,6 +530,45 @@ mod tests {
             file.compare_exchange(&second, None).unwrap(),
             FileRevision::Missing
         );
+    }
+
+    /// Has a writer publish [`UPDATED`] over `path` right after each of the
+    /// next `times` opens of a file, before the open checks it.
+    fn replace_after_open(path: &Path, times: usize) {
+        let path = path.to_path_buf();
+        let mut replaced = 0;
+        unix::AFTER_OPEN.set(Some(Box::new(move || {
+            if replaced == times {
+                return;
+            }
+            replaced += 1;
+            let next = path.with_extension(replaced.to_string());
+            fs::write(&next, UPDATED).unwrap();
+            fs::set_permissions(&next, Permissions::from_mode(OWNER_MODE)).unwrap();
+            fs::rename(&next, &path).unwrap();
+        })));
+    }
+
+    #[test]
+    fn a_load_racing_a_writer_that_replaced_the_file_reads_the_new_contents() {
+        let temp = tempdir().unwrap();
+        let file = PrivateFile::new(temp.path().join(FILE_NAME), LIMIT).unwrap();
+        file.compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
+            .unwrap();
+        replace_after_open(file.path(), 1);
+
+        assert_eq!(file.load().unwrap().data.as_deref(), Some(UPDATED));
+    }
+
+    #[test]
+    fn a_load_whose_file_is_replaced_at_every_open_fails_rather_than_reading_nothing() {
+        let temp = tempdir().unwrap();
+        let file = PrivateFile::new(temp.path().join(FILE_NAME), LIMIT).unwrap();
+        file.compare_exchange(&FileRevision::Missing, Some(ORIGINAL))
+            .unwrap();
+        replace_after_open(file.path(), usize::MAX);
+
+        assert_eq!(file.load().err(), Some(PrivateFileError::NotRegular));
     }
 
     #[test]
