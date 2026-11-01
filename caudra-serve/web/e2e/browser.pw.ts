@@ -5,6 +5,9 @@ import { createServer } from "node:http"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+/** `AGENT_PROTOCOL_VERSION` in caudra-browser/src/agent.rs. */
+const AGENT_PROTOCOL_VERSION = 2
+
 interface Runtime {
   binary: string
   env: Record<string, string>
@@ -111,7 +114,7 @@ async function agent(runtime: Runtime, request: object) {
   const response = await fetch(`${record.url}/api/browser/agent`, {
     method: "POST",
     headers: { Authorization: `Bearer ${record.secret}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ version: 1, directory: runtime.project, request })
+    body: JSON.stringify({ version: AGENT_PROTOCOL_VERSION, directory: runtime.project, request })
   })
   expect(response.ok).toBe(true)
   const reply = await response.json()
