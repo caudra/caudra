@@ -117,9 +117,10 @@ use crate::restart::{
 };
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    ControlError, ControlReply, GoalRequest, LiveCommand, RemoteDirectoryChange, RunControl,
-    SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture, TaskOperation,
-    TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture, WorkspaceRebindTarget,
+    ControlError, ControlReply, GoalRequest, LiveCommand, RemoteDirectoryChange, RestoreOutcome,
+    RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture,
+    TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
+    WorkspaceRebindTarget,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -3592,6 +3593,27 @@ impl SessionControl for InteractiveHandle {
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
         match command {
+            SessionCommand::Rewind { message, reply } => {
+                let future = self.rewind(message);
+                smol::spawn(async move {
+                    reply.send(
+                        future
+                            .await
+                            .map(|prompt| RestoreOutcome::Rewound(Box::new(prompt)))
+                            .map_err(|error| ControlError::Failed(error.to_string())),
+                    );
+                })
+                .detach();
+            }
+            SessionCommand::Revert { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Revert)))
+            }
+            SessionCommand::Unrevert { reply } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Unrevert)))
+            }
+            SessionCommand::Fork { reply, .. } => {
+                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Fork)))
+            }
             SessionCommand::RebindWorkspace { target, reply } => match *target {
                 WorkspaceRebindTarget::Local { .. } => reply.send(Err(ControlError::Unsupported(
                     UnsupportedControl::LocalWorkspace,
@@ -6478,7 +6500,7 @@ mod tests {
     use crate::remote_project_context::tests::AssetService;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, ControlReply, QueueRequest, QueuedMessage,
-        SessionSettings,
+        RestoreMode, SessionSettings,
     };
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
@@ -6746,6 +6768,52 @@ mod tests {
             response.try_recv(),
             Ok(Err(ControlError::Unsupported(unsupported)))
         );
+        assert!(cancel.is_empty());
+    }
+
+    #[test_case(false; "revert")]
+    #[test_case(true; "unrevert")]
+    fn session_control_reports_missing_revert_support(unrevert: bool) {
+        let (_temp, handle, cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        let command = if unrevert {
+            SessionCommand::Unrevert { reply }
+        } else {
+            SessionCommand::Revert {
+                item_id: CaudraId::generate(),
+                mode: RestoreMode::Both,
+                reply,
+            }
+        };
+        handle.request(command.into()).unwrap();
+        assert_eq!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(if unrevert {
+                UnsupportedControl::Unrevert
+            } else {
+                UnsupportedControl::Revert
+            })))
+        );
+        assert!(cancel.is_empty());
+    }
+
+    #[test]
+    fn session_control_reports_missing_fork_support() {
+        let (_temp, handle, cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Fork {
+                    item_id: None,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            response.try_recv(),
+            Ok(Err(ControlError::Unsupported(UnsupportedControl::Fork)))
+        ));
         assert!(cancel.is_empty());
     }
 
@@ -10037,6 +10105,54 @@ return { report: first.output };
             assert!(said.contains(&PROMPT), "{said:?}");
             assert!(said.contains(&RETRIED_PROMPT), "{said:?}");
             assert!(!said.contains(&SECOND_PROMPT), "{said:?}");
+        });
+    }
+
+    #[test_case(false; "last_prompt")]
+    #[test_case(true; "named_prompt")]
+    fn session_control_rewind_delegates_to_existing_persisted_rewind(named: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn(false).await;
+            let message = CaudraId::generate();
+            handle
+                .input_tx
+                .send(AgentInput {
+                    message_id: Some(message),
+                    ..prompt(PROMPT)
+                })
+                .unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::Rewind {
+                        message: named.then_some(message),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let result = within(NO_CONTROL_REPLY, response.recv_async())
+                .await
+                .unwrap()
+                .unwrap();
+            let RestoreOutcome::Rewound(before) = result else {
+                panic!("expected rewound prompt");
+            };
+            assert_eq!(before.message, message);
+            assert_eq!(before.text, PROMPT);
+            handle.input_tx.send(prompt(RETRIED_PROMPT)).unwrap();
+            within(TURN_NEVER_ENDED, wait_for_turn(&handle.event_rx)).await;
+            let requests = session.provider.requests.lock().unwrap();
+            let said: Vec<_> = requests
+                .last()
+                .unwrap()
+                .iter()
+                .filter_map(Message::first_text_content)
+                .collect();
+            assert!(!said.contains(&PROMPT), "{said:?}");
+            assert!(said.contains(&RETRIED_PROMPT), "{said:?}");
         });
     }
 

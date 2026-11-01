@@ -753,8 +753,8 @@ impl SessionRuntime {
 
     /// Restarts the agent on `history` under the session's lease.
     fn respawn_agent(&mut self, history: Vec<HistoryItem>, ctx: &SpawnCtx) {
-        if let Err(error) =
-            self.control(|reply| ControlRequest::ResetHistory { history, reply }, ctx)
+        if let Err(error) = self
+            .apply_prepared_command(|reply| ControlRequest::ResetHistory { history, reply }, ctx)
         {
             self.app.flash(error.to_string());
         }
@@ -2585,7 +2585,7 @@ impl<'t> EventLoop<'t> {
             Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
             Wake::Ui(action) => self.handle_ui_action(action),
             Wake::Agent(i, envelope) => self.handle_agent(i, envelope),
-            Wake::Control(i, request) => self.sessions[i].apply_control(*request, &self.ctx),
+            Wake::Control(i, request) => self.apply_session_control(i, *request),
             Wake::Automation(i, event) => {
                 let session = &mut self.sessions[i];
                 session.notifications.on_automation_event(&event);
@@ -2639,16 +2639,13 @@ impl<'t> EventLoop<'t> {
             }
         };
         let display_path = change.display_path.clone();
-        if let Err(error) = self.sessions[index].control(
-            |reply| ControlRequest::RebindWorkspace {
-                target: Box::new(WorkspaceRebindTarget::Remote {
-                    previous,
-                    change: Box::new(change),
-                }),
-                reply,
-            },
-            &self.ctx,
-        ) {
+        if let Err(error) = self.session_control(index, |reply| ControlRequest::RebindWorkspace {
+            target: Box::new(WorkspaceRebindTarget::Remote {
+                previous,
+                change: Box::new(change),
+            }),
+            reply,
+        }) {
             self.sessions[index].app.flash(error.to_string());
             return;
         }
@@ -3811,14 +3808,11 @@ impl<'t> EventLoop<'t> {
     /// stored one is loaded, retitled, and written back under a lease.
     fn set_session_title(&mut self, id: CaudraId, title: &str) -> Result<(), String> {
         if let Some(i) = self.position(id) {
-            return self.sessions[i]
-                .control(
-                    |reply| ControlRequest::SetTitle {
-                        title: title.to_owned(),
-                        reply,
-                    },
-                    &self.ctx,
-                )
+            return self
+                .session_control(i, |reply| ControlRequest::SetTitle {
+                    title: title.to_owned(),
+                    reply,
+                })
                 .map_err(|error| error.to_string());
         }
         let title = normalize_title(title);
@@ -3955,18 +3949,15 @@ impl<'t> EventLoop<'t> {
             commits: Vec::new(),
             paste_ranges: Vec::new(),
         };
-        match self.sessions[idx]
-            .control(
-                |reply| {
-                    ControlRequest::Queue(QueueRequest::Submit {
-                        message: msg,
-                        admission,
-                        controller: None,
-                        reply,
-                    })
-                },
-                &self.ctx,
-            )
+        match self
+            .session_control(idx, |reply| {
+                ControlRequest::Queue(QueueRequest::Submit {
+                    message: msg,
+                    admission,
+                    controller: None,
+                    reply,
+                })
+            })
             .map_err(|error| error.to_string())?
         {
             QueueOutcome::Started { .. } => Ok(json!("started")),
@@ -4120,7 +4111,7 @@ impl<'t> EventLoop<'t> {
             .then_some(runtime.id());
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {
-                let actions = self.sessions[self.focused].handle_native_input(msg, &self.ctx);
+                let actions = self.controlled_input(self.focused, msg);
                 self.dispatch(self.focused, actions);
             }
             let runtime = &mut self.sessions[self.focused];
@@ -4378,32 +4369,6 @@ impl<'t> EventLoop<'t> {
         self.dispatch(target, actions);
     }
 
-    fn workspace_group_quiescent(&self, idx: usize) -> bool {
-        if let Some(target) = self.sessions[idx].app.state.session.workspace_binding() {
-            return matching_remote_workspace_quiescent(
-                target,
-                self.sessions.iter().map(|runtime| {
-                    (
-                        runtime.app.state.session.workspace_binding(),
-                        runtime.quiescent(),
-                    )
-                }),
-            );
-        }
-        let Ok(target) = canonical_cwd(Path::new(&self.sessions[idx].app.state.session.cwd)) else {
-            return false;
-        };
-        matching_workspace_quiescent(
-            &target,
-            self.sessions.iter().map(|runtime| {
-                (
-                    Path::new(&runtime.app.state.session.cwd),
-                    runtime.quiescent(),
-                )
-            }),
-        )
-    }
-
     fn relocation_inventory(&self) -> Result<Vec<SessionLocation>, String> {
         relocation_inventory(
             &self.ctx.storage,
@@ -4411,33 +4376,6 @@ impl<'t> EventLoop<'t> {
                 .iter()
                 .map(|runtime| runtime.app.state.session.as_ref()),
         )
-    }
-
-    fn reserve_workspace_restore(&mut self, idx: usize) -> Result<(), String> {
-        if !self.workspace_group_quiescent(idx) {
-            return Err(crate::app::REVERT_BUSY_MSG.into());
-        }
-        let target = &self.sessions[idx].app.state.session;
-        let mut transitions = Vec::new();
-        for runtime in &self.sessions {
-            let session = &runtime.app.state.session;
-            let same_workspace = match target.workspace_binding() {
-                Some(binding) => session.workspace_binding() == Some(binding),
-                None => {
-                    canonical_cwd(Path::new(&target.cwd))?
-                        == canonical_cwd(Path::new(&session.cwd))?
-                }
-            };
-            if same_workspace {
-                transitions.push(SessionTransition::reserve(&runtime.handles)?);
-            }
-        }
-        self.sessions[idx].restore_transitions = transitions;
-        for runtime in &mut self.sessions {
-            runtime.close_peer();
-            runtime.install_peer(&self.ctx);
-        }
-        Ok(())
     }
 
     fn relocation_available(&self) -> Result<(), String> {
@@ -4834,10 +4772,6 @@ impl<'t> EventLoop<'t> {
         })
     }
 
-    fn respawn_agent(&mut self, idx: usize, history: Vec<HistoryItem>) {
-        self.sessions[idx].respawn_agent(history, &self.ctx);
-    }
-
     fn handle_action(&mut self, idx: usize, action: Action) {
         match action {
             Action::ListPeers => self.list_peers(idx),
@@ -4852,10 +4786,9 @@ impl<'t> EventLoop<'t> {
             }
             Action::SetPeerInbound(policy) => self.set_peer_inbound(idx, policy),
             Action::SendMessage(input) => {
-                if let Err(error) = self.sessions[idx].control(
-                    |reply| ControlRequest::SendInput { input, reply },
-                    &self.ctx,
-                ) {
+                if let Err(error) =
+                    self.session_control(idx, |reply| ControlRequest::SendInput { input, reply })
+                {
                     self.sessions[idx].app.flash(error.to_string());
                 }
             }
@@ -4902,20 +4835,13 @@ impl<'t> EventLoop<'t> {
             },
             Action::NewSession(lease) => self.sessions[idx].start_new_session(lease, &self.ctx),
             Action::LoadSession(loaded) => {
-                let loaded = *loaded;
-                if loaded.model_spec != self.ctx.model_slot.load().model.spec()
-                    && self.ctx.model_policy.allows(&loaded.model_spec)
-                    && let Ok(mut new_model) = Model::from_spec(&loaded.model_spec)
-                    && let Ok(new_provider) = from_model(&mut new_model, self.ctx.timeouts)
-                {
-                    self.sessions[idx].app.usage_slot.store(None);
-                    self.ctx.model_slot.store(Arc::new(ModelSlot {
-                        model: new_model,
-                        provider: Arc::from(new_provider),
-                        home: None,
-                    }));
+                self.sessions[idx].load_history(*loaded, &self.ctx);
+            }
+            Action::RequestFork(item_id) => {
+                match self.session_control(idx, |reply| ControlRequest::Fork { item_id, reply }) {
+                    Ok(forked) => self.handle_action(idx, Action::ForkSession(Box::new(forked))),
+                    Err(error) => self.sessions[idx].app.flash(error.to_string()),
                 }
-                self.respawn_agent(idx, loaded.messages);
             }
             Action::ForkSession(forked) => {
                 let ForkedSession {
@@ -4979,28 +4905,32 @@ impl<'t> EventLoop<'t> {
                 );
             }
             Action::RevertSession { source, mode } => {
-                if let Err(error) = self.reserve_workspace_restore(idx) {
-                    self.sessions[idx].app.flash(error);
-                    return;
+                let item_id = crate::app::source_target_id(source);
+                if let Err(error) = self.session_control(idx, |reply| ControlRequest::Revert {
+                    item_id,
+                    mode,
+                    reply,
+                }) {
+                    self.sessions[idx].app.flash(error.to_string());
                 }
-                let actions = self.sessions[idx].app.revert_at(source, mode);
-                self.dispatch(idx, actions);
             }
-            Action::RewindSession(entry) => {
-                if let Err(error) = self.reserve_workspace_restore(idx) {
-                    self.sessions[idx].app.flash(error);
-                    return;
+            Action::RewindSession(entry) => match self.sessions[idx].app.rewind_message(&entry) {
+                Ok(message) => {
+                    if let Err(error) = self.session_control(idx, |reply| ControlRequest::Rewind {
+                        message: Some(message),
+                        reply,
+                    }) {
+                        self.sessions[idx].app.flash(error.to_string());
+                    }
                 }
-                let actions = self.sessions[idx].app.rewind_to(entry);
-                self.dispatch(idx, actions);
-            }
+                Err(error) => self.sessions[idx].app.flash(error),
+            },
             Action::UnrevertSession => {
-                if let Err(error) = self.reserve_workspace_restore(idx) {
-                    self.sessions[idx].app.flash(error);
-                    return;
+                if let Err(error) =
+                    self.session_control(idx, |reply| ControlRequest::Unrevert { reply })
+                {
+                    self.sessions[idx].app.flash(error.to_string());
                 }
-                let actions = self.sessions[idx].app.unrevert();
-                self.dispatch(idx, actions);
             }
             Action::ChangeWorkingDirectory(cwd) => {
                 self.change_working_directory(idx, cwd);
@@ -5102,10 +5032,9 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::ChangeSystemPromptProfile(name) => {
-                if let Err(error) = self.sessions[idx].control(
-                    |reply| ControlRequest::SwitchProfile { name, reply },
-                    &self.ctx,
-                ) {
+                if let Err(error) =
+                    self.session_control(idx, |reply| ControlRequest::SwitchProfile { name, reply })
+                {
                     self.sessions[idx].app.flash(error.to_string());
                 }
             }
@@ -5190,7 +5119,7 @@ impl<'t> EventLoop<'t> {
             }
             Action::Compact => {
                 if let Err(error) =
-                    self.sessions[idx].control(|reply| ControlRequest::Compact { reply }, &self.ctx)
+                    self.session_control(idx, |reply| ControlRequest::Compact { reply })
                 {
                     self.sessions[idx].app.flash(error.to_string());
                 }
@@ -5296,10 +5225,10 @@ impl<'t> EventLoop<'t> {
                 }
             }
             Action::Btw(question) => {
-                self.sessions[idx].start_aside(AsidePrompt::Question(question), &self.ctx);
+                self.start_controlled_aside(idx, AsidePrompt::Question(question));
             }
             Action::Catchup(focus) => {
-                self.sessions[idx].start_aside(AsidePrompt::CatchUp(focus), &self.ctx);
+                self.start_controlled_aside(idx, AsidePrompt::CatchUp(focus));
             }
             Action::Extract => {
                 let chat = self.ctx.model_slot.load_full();
@@ -5443,7 +5372,7 @@ impl<'t> EventLoop<'t> {
 
     fn control_mcp(&mut self, idx: usize, command: McpCommand) {
         if let Err(error) =
-            self.sessions[idx].control(|reply| ControlRequest::Mcp { command, reply }, &self.ctx)
+            self.session_control(idx, |reply| ControlRequest::Mcp { command, reply })
         {
             self.sessions[idx].app.flash(error.to_string());
         }

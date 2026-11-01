@@ -1,24 +1,32 @@
+use std::path::Path;
+#[cfg(test)]
+use std::slice;
 use std::sync::Arc;
 
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
-    QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RunControl, SessionCommand,
-    SessionControl, SessionRequest, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
-    WorkspaceRebindTarget,
+    QueueDraft, QueueItem, QueueOutcome, QueueRefusal, QueueRequest, RestoreOutcome, RunControl,
+    SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget, UnsupportedControl,
+    WorkflowControl, WorkspaceRebindTarget,
 };
 use caudra_agent::{AgentInput, PromptAdmission};
-use caudra_providers::HistoryItem;
+use caudra_providers::provider::from_model;
+use caudra_providers::{HistoryItem, Model};
 use caudra_storage::sessions::normalize_title;
 use flume::{Receiver, TryRecvError};
 
+use crate::agent::ModelSlot;
 use crate::app::Msg;
 use crate::app::queue::{
     HELD_QUEUE_ERR, NO_QUEUE_ERR, REPLACE_BUSY_ERR, SubmissionEffect, SubmitOutcome,
 };
-use crate::components::Action;
+use crate::components::{Action, LoadedSession};
 
-use super::{SessionRuntime, SessionTransition, SpawnCtx, cwd_change_blocker, prepend_preamble};
+use super::{
+    EventLoop, SessionRuntime, SessionTransition, SpawnCtx, canonical_cwd, cwd_change_blocker,
+    matching_remote_workspace_quiescent, matching_workspace_quiescent, prepend_preamble,
+};
 
 const PROFILE_FIXED: &str = "System prompt is fixed by --system-prompt-profile for this invocation";
 const PROFILE_BUSY: &str =
@@ -29,14 +37,199 @@ const WORKSPACE_HOST_REQUIRED: &str =
 const WORKSPACE_CURSOR_CHANGED: &str = "cd: workspace cursor changed while resolving the directory";
 const WORKSPACE_ACQUIRED_WORK: &str =
     "cd: session acquired active or queued work while resolving the directory";
+const RESTORE_EFFECT_INVALID: &str = "History restore returned an unsupported action";
+
+struct SessionControls<'a> {
+    sessions: &'a mut [SessionRuntime],
+    ctx: &'a SpawnCtx,
+}
+
+impl SessionControls<'_> {
+    fn control<T>(
+        &mut self,
+        index: usize,
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> Result<T, ControlError> {
+        if self.sessions[index].handling_control {
+            return Err(ControlError::Reentrant);
+        }
+        let (reply, response) = ControlReply::channel();
+        self.sessions[index]
+            .handles
+            .request(request(reply).into())?;
+        self.drain_until(index, &response)
+    }
+
+    fn drain_until<T>(
+        &mut self,
+        index: usize,
+        response: &Receiver<Result<T, ControlError>>,
+    ) -> Result<T, ControlError> {
+        if self.sessions[index].handling_control {
+            return Err(ControlError::Reentrant);
+        }
+        loop {
+            match response.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
+                Err(TryRecvError::Empty) => {}
+            }
+            let request = self.sessions[index]
+                .handles
+                .control_rx
+                .try_recv()
+                .map_err(|_| ControlError::Closed)?;
+            self.apply(index, request);
+        }
+    }
+
+    fn drain_pending(&mut self, index: usize) -> Result<(), ControlError> {
+        if self.sessions[index].handling_control {
+            return Err(ControlError::Reentrant);
+        }
+        let pending = self.sessions[index].handles.control_rx.len();
+        for _ in 0..pending {
+            let Ok(request) = self.sessions[index].handles.control_rx.try_recv() else {
+                break;
+            };
+            self.apply(index, request);
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, index: usize, request: SessionRequest) {
+        if self.sessions[index].handling_control {
+            request.reject(ControlError::Reentrant);
+            return;
+        }
+        if matches!(
+            &request,
+            SessionRequest::Command(
+                SessionCommand::Rewind { .. }
+                    | SessionCommand::Revert { .. }
+                    | SessionCommand::Unrevert { .. }
+            )
+        ) {
+            self.sessions[index].handling_control = true;
+            match self.reserve_workspace_restore(index) {
+                Ok(()) => self.sessions[index].apply_control_inner(request, self.ctx),
+                Err(error) => request.reject(error),
+            }
+            self.sessions[index].handling_control = false;
+        } else {
+            self.sessions[index].apply_control(request, self.ctx);
+        }
+    }
+
+    fn reserve_workspace_restore(&mut self, index: usize) -> Result<(), ControlError> {
+        for sibling in 0..self.sessions.len() {
+            if sibling != index && !self.sessions[sibling].handling_control {
+                self.drain_pending(sibling)?;
+            }
+        }
+        let target = &self.sessions[index].app.state.session;
+        for (sibling, runtime) in self.sessions.iter().enumerate() {
+            let session = &runtime.app.state.session;
+            let quiescent = runtime.quiescent() && (sibling == index || !runtime.handling_control);
+            let group_quiescent = match target.workspace_binding() {
+                Some(binding) => matching_remote_workspace_quiescent(
+                    binding,
+                    [(session.workspace_binding(), quiescent)],
+                ),
+                None => matching_workspace_quiescent(
+                    &canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?,
+                    [(Path::new(&session.cwd), quiescent)],
+                ),
+            };
+            if !group_quiescent {
+                return Err(ControlError::Busy {
+                    session_id: runtime.id(),
+                });
+            }
+        }
+        let mut transitions = Vec::new();
+        for runtime in self.sessions.iter() {
+            let session = &runtime.app.state.session;
+            let same_workspace = match target.workspace_binding() {
+                Some(binding) => session
+                    .workspace_binding()
+                    .is_some_and(|other| binding.exact_scope_eq(other)),
+                None => {
+                    canonical_cwd(Path::new(&target.cwd)).map_err(ControlError::Failed)?
+                        == canonical_cwd(Path::new(&session.cwd)).map_err(ControlError::Failed)?
+                }
+            };
+            if same_workspace {
+                transitions.push(SessionTransition::reserve(&runtime.handles).map_err(|_| {
+                    ControlError::Busy {
+                        session_id: runtime.id(),
+                    }
+                })?);
+            }
+        }
+        self.sessions[index].restore_transitions = transitions;
+        for runtime in self.sessions.iter_mut() {
+            runtime.close_peer();
+            runtime.install_peer(self.ctx);
+        }
+        Ok(())
+    }
+}
+
+impl EventLoop<'_> {
+    fn controls(&mut self) -> SessionControls<'_> {
+        SessionControls {
+            sessions: &mut self.sessions,
+            ctx: &self.ctx,
+        }
+    }
+
+    pub(super) fn session_control<T>(
+        &mut self,
+        index: usize,
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+    ) -> Result<T, ControlError> {
+        self.controls().control(index, request)
+    }
+
+    pub(super) fn apply_session_control(&mut self, index: usize, request: SessionRequest) {
+        self.controls().apply(index, request);
+    }
+
+    pub(super) fn controlled_input(&mut self, index: usize, msg: Msg) -> Vec<Action> {
+        if let Err(error) = self.controls().drain_pending(index) {
+            self.sessions[index].app.flash(error.to_string());
+            return Vec::new();
+        }
+        self.sessions[index].app.update(msg)
+    }
+
+    pub(super) fn start_controlled_aside(&mut self, index: usize, prompt: AsidePrompt) {
+        let task_id = self.sessions[index]
+            .app
+            .active_subagent_id()
+            .map(str::to_owned);
+        if let Err(error) = self.session_control(index, |reply| {
+            SessionCommand::Aside(AsideRequest::Start {
+                task_id,
+                prompt,
+                reply,
+            })
+        }) {
+            self.sessions[index].app.flash(error.to_string());
+        }
+    }
+}
 
 pub(super) fn prepare_workspace_rebind(
     sessions: &mut [SessionRuntime],
     ctx: &SpawnCtx,
 ) -> Result<Vec<SessionTransition>, ControlError> {
-    for runtime in sessions.iter_mut() {
-        runtime.drain_pending_control(ctx)?;
+    let mut controls = SessionControls { sessions, ctx };
+    for index in 0..controls.sessions.len() {
+        controls.drain_pending(index)?;
     }
+    let sessions = controls.sessions;
     if let Some(error) = cwd_change_blocker(sessions.iter().map(|runtime| {
         (
             runtime.quiescent(),
@@ -52,6 +245,7 @@ pub(super) fn prepare_workspace_rebind(
 }
 
 impl SessionRuntime {
+    #[cfg(test)]
     pub(super) fn start_aside(&mut self, prompt: AsidePrompt, ctx: &SpawnCtx) {
         let task_id = self.app.active_subagent_id().map(str::to_owned);
         if let Err(error) = self.control(
@@ -68,6 +262,7 @@ impl SessionRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn handle_native_input(&mut self, msg: Msg, ctx: &SpawnCtx) -> Vec<Action> {
         if let Err(error) = self.drain_pending_control(ctx) {
             self.app.flash(error.to_string());
@@ -76,57 +271,42 @@ impl SessionRuntime {
         self.app.update(msg)
     }
 
+    #[cfg(test)]
     fn drain_pending_control(&mut self, ctx: &SpawnCtx) -> Result<(), ControlError> {
-        if self.handling_control {
-            return Err(ControlError::Reentrant);
+        SessionControls {
+            sessions: slice::from_mut(self),
+            ctx,
         }
-        let pending = self.handles.control_rx.len();
-        for _ in 0..pending {
-            let Ok(request) = self.handles.control_rx.try_recv() else {
-                break;
-            };
-            self.apply_control(request, ctx);
-        }
-        Ok(())
+        .drain_pending(0)
     }
 
+    #[cfg(test)]
     pub(super) fn control<T>(
         &mut self,
         request: impl FnOnce(ControlReply<T>) -> SessionCommand,
         ctx: &SpawnCtx,
     ) -> Result<T, ControlError> {
-        if self.handling_control {
-            return Err(ControlError::Reentrant);
+        SessionControls {
+            sessions: slice::from_mut(self),
+            ctx,
         }
-        let (reply, response) = ControlReply::channel();
-        self.handles.request(request(reply).into())?;
-        self.drain_control_until(&response, ctx)
+        .control(0, request)
     }
 
+    #[cfg(test)]
     fn drain_control_until<T>(
         &mut self,
         response: &Receiver<Result<T, ControlError>>,
         ctx: &SpawnCtx,
     ) -> Result<T, ControlError> {
-        if self.handling_control {
-            return Err(ControlError::Reentrant);
+        SessionControls {
+            sessions: slice::from_mut(self),
+            ctx,
         }
-        loop {
-            match response.try_recv() {
-                Ok(result) => return result,
-                Err(TryRecvError::Disconnected) => return Err(ControlError::Closed),
-                Err(TryRecvError::Empty) => {}
-            }
-            let request = self
-                .handles
-                .control_rx
-                .try_recv()
-                .map_err(|_| ControlError::Closed)?;
-            self.apply_control(request, ctx);
-        }
+        .drain_until(0, response)
     }
 
-    pub(super) fn apply_control(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
+    fn apply_control(&mut self, request: SessionRequest, ctx: &SpawnCtx) {
         if self.handling_control {
             request.reject(ControlError::Reentrant);
             return;
@@ -169,6 +349,25 @@ impl SessionRuntime {
 
     fn apply_command(&mut self, command: SessionCommand, ctx: &SpawnCtx) {
         match command {
+            SessionCommand::Rewind { message, reply } => {
+                let result = self.app.control_rewind(message);
+                reply.send(self.finish_history_control(result, ctx));
+            }
+            SessionCommand::Revert {
+                item_id,
+                mode,
+                reply,
+            } => {
+                let result = self.app.control_revert(item_id, mode);
+                reply.send(self.finish_history_control(Ok(result), ctx));
+            }
+            SessionCommand::Unrevert { reply } => {
+                let result = self.app.control_unrevert();
+                reply.send(self.finish_history_control(Ok(result), ctx));
+            }
+            SessionCommand::Fork { item_id, reply } => {
+                reply.send(self.app.control_fork(item_id).map_err(ControlError::Failed));
+            }
             SessionCommand::RebindWorkspace { target, reply } => {
                 reply.send(self.rebind_workspace(*target, ctx));
             }
@@ -470,21 +669,59 @@ impl SessionRuntime {
         });
     }
 
+    fn finish_history_control(
+        &mut self,
+        result: Result<(RestoreOutcome, Vec<Action>), String>,
+        ctx: &SpawnCtx,
+    ) -> Result<RestoreOutcome, ControlError> {
+        let (outcome, actions) = result.map_err(ControlError::Failed)?;
+        for action in actions {
+            let Action::LoadSession(loaded) = action else {
+                return Err(ControlError::Failed(RESTORE_EFFECT_INVALID.into()));
+            };
+            self.load_history(*loaded, ctx);
+        }
+        Ok(outcome)
+    }
+
+    pub(super) fn load_history(&mut self, loaded: LoadedSession, ctx: &SpawnCtx) {
+        if loaded.model_spec != ctx.model_slot.load().model.spec()
+            && ctx.model_policy.allows(&loaded.model_spec)
+            && let Ok(mut model) = Model::from_spec(&loaded.model_spec)
+            && let Ok(provider) = from_model(&mut model, ctx.timeouts)
+        {
+            self.app.usage_slot.store(None);
+            ctx.model_slot.store(Arc::new(ModelSlot {
+                model,
+                provider: Arc::from(provider),
+                home: None,
+            }));
+        }
+        self.reset_history(loaded.messages, ctx);
+    }
+
+    pub(super) fn apply_prepared_command<T>(
+        &mut self,
+        request: impl FnOnce(ControlReply<T>) -> SessionCommand,
+        ctx: &SpawnCtx,
+    ) -> Result<T, ControlError> {
+        let (reply, response) = ControlReply::channel();
+        self.apply_control(request(reply).into(), ctx);
+        response.try_recv().map_err(|_| ControlError::Closed)?
+    }
+
     pub(super) fn apply_prepared_workspace_rebind(
         &mut self,
         target: WorkspaceRebindTarget,
         ctx: &SpawnCtx,
     ) -> Result<(), ControlError> {
-        let (reply, response) = ControlReply::channel();
-        self.apply_control(
-            SessionCommand::RebindWorkspace {
+        self.apply_prepared_command(
+            |reply| SessionCommand::RebindWorkspace {
                 target: Box::new(target),
                 reply,
-            }
-            .into(),
+            },
             ctx,
-        );
-        response.try_recv().map_err(|_| ControlError::Closed)?
+        )
     }
 
     fn rebind_workspace(
@@ -608,8 +845,8 @@ mod tests {
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
         ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
         QueueControl, QueueItem, QueueOutcome, QueueReceipt, QueueRefusal, QueueRequest,
-        QueuedMessage, RemoteDirectoryChange, SessionCommand, SessionControl, SessionRequest,
-        TaskOperation, TaskTarget, WorkspaceRebindTarget,
+        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, SessionCommand,
+        SessionControl, SessionRequest, TaskOperation, TaskTarget, WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
@@ -617,7 +854,7 @@ mod tests {
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_config::{FeatureFlags, PermissionsConfig};
-    use caudra_providers::{Message, ThinkingConfig};
+    use caudra_providers::{ContentBlock, HistoryItem, Message, Role, ThinkingConfig};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
@@ -631,16 +868,17 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        PROFILE_BUSY, PROFILE_FIXED, WORKSPACE_ACQUIRED_WORK, WORKSPACE_CURSOR_CHANGED,
-        WORKSPACE_HOST_REQUIRED, prepare_workspace_rebind,
+        PROFILE_BUSY, PROFILE_FIXED, SessionControls, WORKSPACE_ACQUIRED_WORK,
+        WORKSPACE_CURSOR_CHANGED, WORKSPACE_HOST_REQUIRED, prepare_workspace_rebind,
     };
-    use crate::AppSession;
     use crate::agent::shared_queue;
     use crate::app::Msg;
     use crate::app::tests::{EmptyRemoteAssets, btw_ready_app, remote_workspace_session};
     use crate::components::{Action, Status, key};
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
+    use crate::loading_screen::LoadProgress;
+    use crate::{AppSession, SessionTab};
 
     const EARLIER_TITLE: &str = "earlier controller";
     const LOCAL_TITLE: &str = "local controller";
@@ -665,6 +903,224 @@ mod tests {
     const PREVIOUS_GOAL: &str = "finish the current work";
     const EXPECTED_GOAL_KICKOFF: &str = "the admitted goal did not enqueue its kickoff";
     const NEXT_DIRECTORY: &str = "nested";
+    const HISTORY_REPLY: &str = "previous reply";
+    const FORK_COMMAND: &str = "/fork";
+
+    fn history_runtime() -> (SessionRuntime, SpawnCtx, Vec<HistoryItem>) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let items = crate::history_items(&[
+            Message::user(INPUT_TEXT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: HISTORY_REPLY.into(),
+                }],
+                ..Default::default()
+            },
+            Message::user(LOCAL_PROMPT.into()),
+        ]);
+        runtime.app.shared_history = None;
+        runtime
+            .app
+            .state
+            .session_mut()
+            .replace_messages(items.clone());
+        (runtime, ctx, items)
+    }
+
+    #[test_case(false; "controller")]
+    #[test_case(true; "native")]
+    fn history_control_refuses_busy_workspace_sibling_without_partial_restore(native: bool) {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+        sessions.push(idle_runtime_with_context().0);
+        sessions[1].app.status = Status::Streaming;
+        let blocker = sessions[1].id();
+        let before = sessions[0].app.run_id;
+        let mut controls = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        };
+        let command = |reply| SessionCommand::Rewind {
+            message: Some(items[2].group_id),
+            reply,
+        };
+        let result = if native {
+            controls.control(0, command)
+        } else {
+            let (reply, response) = ControlReply::channel();
+            controls.sessions[0]
+                .handles
+                .request(command(reply).into())
+                .unwrap();
+            controls.drain_pending(0).unwrap();
+            response.try_recv().unwrap()
+        };
+        assert_eq!(
+            result,
+            Err(ControlError::Busy {
+                session_id: blocker
+            })
+        );
+        assert_eq!(sessions[0].app.state.session.messages(), items);
+        assert!(sessions[0].app.state.session.meta.pending_revert.is_none());
+        assert!(sessions[0].restore_transitions.is_empty());
+        assert_eq!(sessions[0].app.run_id, before);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test]
+    fn history_control_drains_sibling_fifo_before_reserving_workspace() {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+        sessions.push(idle_runtime_with_context().0);
+        let (queue, receiver) = shared_queue::queue();
+        sessions[1].app.queue.set_shared(queue.clone());
+        sessions[1].handles.queue = queue;
+        sessions[1].app.status = Status::Streaming;
+        let blocker = sessions[1].id();
+        let (reply, pushed) = ControlReply::channel();
+        sessions[1]
+            .handles
+            .request(queue_submit(REMOTE_PROMPT, reply).into())
+            .unwrap();
+        let result = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .control(0, |reply| SessionCommand::Rewind {
+            message: None,
+            reply,
+        });
+        assert_eq!(
+            result,
+            Err(ControlError::Busy {
+                session_id: blocker
+            })
+        );
+        assert!(matches!(
+            pushed.try_recv().unwrap().unwrap(),
+            QueueOutcome::Queued(_)
+        ));
+        assert_eq!(sessions[0].app.state.session.messages(), items);
+        assert_eq!(receiver.claim_idle(sessions[1].app.run_id).len(), 1);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test_case(false; "rewind")]
+    #[test_case(true; "revert")]
+    fn history_control_restores_and_unreverts_through_existing_respawn(revert: bool) {
+        let (runtime, ctx, items) = history_runtime();
+        let mut sessions = vec![runtime];
+        let before = sessions[0].app.run_id;
+        let mut controls = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        };
+        let outcome = controls
+            .control(0, |reply| {
+                if revert {
+                    SessionCommand::Revert {
+                        item_id: items[2].id,
+                        mode: RestoreMode::Conversation,
+                        reply,
+                    }
+                } else {
+                    SessionCommand::Rewind {
+                        message: None,
+                        reply,
+                    }
+                }
+            })
+            .unwrap();
+        if revert {
+            assert_eq!(outcome, RestoreOutcome::Applied);
+        } else {
+            let RestoreOutcome::Rewound(prompt) = outcome else {
+                panic!("expected rewound prompt");
+            };
+            assert_eq!(prompt.text, LOCAL_PROMPT);
+        }
+        assert_eq!(
+            crate::active_session_history(&controls.sessions[0].app.state.session).unwrap(),
+            items[..2]
+        );
+        assert_eq!(
+            controls.sessions[0].app.input_box.buffer.value(),
+            LOCAL_PROMPT
+        );
+        assert_eq!(controls.sessions[0].app.run_id, before + 1);
+        assert_eq!(
+            controls.control(0, |reply| SessionCommand::Unrevert { reply }),
+            Ok(RestoreOutcome::Applied)
+        );
+        assert_eq!(
+            crate::active_session_history(&controls.sessions[0].app.state.session).unwrap(),
+            items
+        );
+        assert_eq!(controls.sessions[0].app.run_id, before + 2);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
+
+    #[test_case(false; "controller")]
+    #[test_case(true; "native_tab")]
+    fn history_control_fork_returns_saved_child_draft_and_opens_native_tab(native: bool) {
+        let (mut runtime, ctx, items) = history_runtime();
+        runtime.app.status = Status::Streaming;
+        let mut sessions = vec![runtime];
+        let item_id = if native {
+            let actions = sessions[0].app.update(Msg::Paste(FORK_COMMAND.into()));
+            assert!(actions.is_empty());
+            let actions = sessions[0].app.update(Msg::Key(key(KeyCode::Enter)));
+            let [Action::RequestFork(item_id)] = actions.as_slice() else {
+                panic!("expected native fork request");
+            };
+            *item_id
+        } else {
+            None
+        };
+        let forked = SessionControls {
+            sessions: &mut sessions,
+            ctx: &ctx,
+        }
+        .control(0, |reply| SessionCommand::Fork { item_id, reply })
+        .unwrap();
+        assert_ne!(forked.session.id, sessions[0].id());
+        assert_eq!(forked.session.messages(), &items[..2]);
+        assert_eq!(forked.draft.as_ref().unwrap().text, LOCAL_PROMPT);
+        assert!(forked.warning.is_none());
+        let persisted =
+            crate::load_app_session(forked.session.id, &sessions[0].app.storage).unwrap();
+        assert_eq!(persisted.meta.input_draft.as_deref(), Some(LOCAL_PROMPT));
+        assert_eq!(persisted.messages(), &items[..2]);
+        if native {
+            let id = forked.session.id;
+            let child = ctx
+                .spawn_runtime(
+                    SessionTab {
+                        session: forked.session,
+                        lease: forked.lease,
+                        cursor: None,
+                    },
+                    Vec::new(),
+                    LoadProgress::SILENT,
+                )
+                .unwrap();
+            assert_eq!(child.id(), id);
+            assert_eq!(child.app.input_box.buffer.value(), LOCAL_PROMPT);
+            child.handles.cancel();
+        }
+        assert_eq!(sessions[0].app.state.session.messages(), items);
+        for runtime in sessions {
+            runtime.handles.cancel();
+        }
+    }
 
     fn remote_rebind_target(runtime: &mut SessionRuntime) -> WorkspaceRebindTarget {
         let original = remote_workspace_session();

@@ -825,17 +825,16 @@ impl EventLoop<'_> {
     }
 
     fn publish_settings(&mut self) {
-        for runtime in &mut self.sessions {
+        for index in 0..self.sessions.len() {
             let settings = Box::new(Settings {
                 config: self.ctx.config.clone(),
                 prompt_profiles: Arc::clone(&self.ctx.prompt_profiles),
                 mcp: self.ctx.mcp_handle.clone(),
             });
-            if let Err(error) = runtime.control(
-                |reply| SessionCommand::ReloadSettings { settings, reply },
-                &self.ctx,
-            ) {
-                runtime.app.flash(error.to_string());
+            if let Err(error) = self.session_control(index, |reply| {
+                SessionCommand::ReloadSettings { settings, reply }
+            }) {
+                self.sessions[index].app.flash(error.to_string());
             }
         }
     }

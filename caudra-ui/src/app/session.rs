@@ -29,7 +29,8 @@ use caudra_agent::follow::Epoch;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
-use caudra_agent::session_fork::{before_prompt, history_output_ids};
+use caudra_agent::session::control::RestoreOutcome;
+use caudra_agent::session_fork::{before_prompt, history_output_ids, last_prompt};
 use caudra_agent::worktree::ClosePlan;
 use caudra_config::Feature;
 use caudra_providers::{
@@ -66,6 +67,7 @@ const PARALLEL_RESTORE_MIN_CHATS: usize = 4;
 const RENAME_USAGE: &str = "Usage: /rename <title>";
 pub(crate) const REVERT_BUSY_MSG: &str = "Wait for the session to become idle before reverting";
 pub(crate) const NOTHING_TO_FORK: &str = "Nothing to fork yet";
+const REWIND_UNAVAILABLE: &str = "Selected turn is no longer available";
 
 /// A fresh session to take a tab's place, and its lease once taken off
 /// the event loop.
@@ -1282,29 +1284,65 @@ impl App {
         }
     }
 
+    pub(crate) fn rewind_message(&self, entry: &RewindEntry) -> Result<CaudraId, String> {
+        let history = crate::active_session_history(&self.state.session)
+            .map_err(|error| format!("Failed to read session history: {error}"))?;
+        history
+            .get(entry.turn_index)
+            .map(|item| item.group_id)
+            .ok_or_else(|| REWIND_UNAVAILABLE.into())
+    }
+
+    #[cfg(test)]
     pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
-        let active_history = match crate::active_session_history(&self.state.session) {
-            Ok(history) => history,
+        match self
+            .rewind_message(&entry)
+            .and_then(|message| self.control_rewind(Some(message)))
+        {
+            Ok((_, actions)) => actions,
             Err(error) => {
-                self.status_bar
-                    .flash(format!("Failed to read session history: {error}"));
-                return Vec::new();
+                self.flash(error);
+                Vec::new()
             }
-        };
-        let Some(selected) = active_history.get(entry.turn_index) else {
-            self.status_bar
-                .flash("Selected turn is no longer available".into());
-            return Vec::new();
-        };
-        self.revert_to(selected.id, RestoreMode::Conversation)
+        }
+    }
+
+    pub(crate) fn control_rewind(
+        &mut self,
+        message: Option<CaudraId>,
+    ) -> Result<(RestoreOutcome, Vec<Action>), String> {
+        let history = crate::active_session_history(&self.state.session)
+            .map_err(|error| format!("Failed to read session history: {error}"))?;
+        let message = message
+            .or_else(|| last_prompt(&history))
+            .ok_or_else(|| REWIND_UNAVAILABLE.to_owned())?;
+        let prompt =
+            before_prompt(&history, message).ok_or_else(|| REWIND_UNAVAILABLE.to_owned())?;
+        let (outcome, actions) = self.control_revert(prompt.first, RestoreMode::Conversation);
+        Ok((
+            if outcome == RestoreOutcome::Applied {
+                RestoreOutcome::Rewound(Box::new(prompt))
+            } else {
+                outcome
+            },
+            actions,
+        ))
     }
 
     /// Reverts to `item_id`. A file revert previews first and runs when the
     /// same action is repeated; a conflict aborts both halves.
     pub fn revert_to(&mut self, item_id: CaudraId, mode: RestoreMode) -> Vec<Action> {
+        self.control_revert(item_id, mode).1
+    }
+
+    pub(crate) fn control_revert(
+        &mut self,
+        item_id: CaudraId,
+        mode: RestoreMode,
+    ) -> (RestoreOutcome, Vec<Action>) {
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return Vec::new();
+            return (RestoreOutcome::Refused, Vec::new());
         }
         self.checkpoint_now();
         let conversation_source = crate::session_history_head(&self.state.session);
@@ -1316,22 +1354,35 @@ impl App {
             Ok(target) => target,
             Err(error) => {
                 self.status_bar.flash(error);
-                return Vec::new();
+                return (RestoreOutcome::Refused, Vec::new());
             }
         };
         let mut blocked = None;
         if mode.restores_files() {
             match self.revert_files(conversation_source, &target, mode) {
                 FileRevert::Reverted if mode.restores_conversation() => {
-                    return self.finish_conversation_restore(conversation_source, target);
+                    return (
+                        RestoreOutcome::Applied,
+                        self.finish_conversation_restore(conversation_source, target),
+                    );
                 }
-                FileRevert::Reverted | FileRevert::Held => return Vec::new(),
+                FileRevert::Reverted => return (RestoreOutcome::Applied, Vec::new()),
+                FileRevert::Held => {
+                    return (
+                        if self.revert_confirmation.is_some() {
+                            RestoreOutcome::Preview
+                        } else {
+                            RestoreOutcome::Refused
+                        },
+                        Vec::new(),
+                    );
+                }
                 FileRevert::Blocked(reason) if mode.restores_conversation() => {
                     blocked = Some(reason);
                 }
                 FileRevert::Blocked(reason) => {
                     self.status_bar.flash(reason);
-                    return Vec::new();
+                    return (RestoreOutcome::Refused, Vec::new());
                 }
             }
         }
@@ -1351,7 +1402,7 @@ impl App {
         if let Some(reason) = blocked {
             self.status_bar.flash(reason);
         }
-        actions
+        (RestoreOutcome::Applied, actions)
     }
 
     fn is_reverting_blocked(&self) -> bool {
@@ -1359,12 +1410,16 @@ impl App {
     }
 
     pub fn unrevert(&mut self) -> Vec<Action> {
+        self.control_unrevert().1
+    }
+
+    pub(crate) fn control_unrevert(&mut self) -> (RestoreOutcome, Vec<Action>) {
         if self.is_reverting_blocked() {
             self.status_bar.flash(REVERT_BUSY_MSG.into());
-            return Vec::new();
+            return (RestoreOutcome::Refused, Vec::new());
         }
         let Some(pending) = self.state.session.meta.pending_revert.clone() else {
-            return Vec::new();
+            return (RestoreOutcome::Unchanged, Vec::new());
         };
         self.release_revert_confirmation();
         if let Err(error) =
@@ -1372,10 +1427,10 @@ impl App {
         {
             self.status_bar
                 .flash(format!("Failed to read session history: {error}"));
-            return Vec::new();
+            return (RestoreOutcome::Refused, Vec::new());
         }
         if file_revert::files_pending(&pending) && !self.unrevert_files() {
-            return Vec::new();
+            return (RestoreOutcome::Refused, Vec::new());
         }
         let current_head = crate::session_history_head(&self.state.session);
         self.state
@@ -1392,7 +1447,10 @@ impl App {
         self.input_box.discard();
         let loaded = self.install_local_history();
         self.checkpoint_now();
-        vec![Action::LoadSession(Box::new(loaded))]
+        (
+            RestoreOutcome::Applied,
+            vec![Action::LoadSession(Box::new(loaded))],
+        )
     }
 
     pub fn revert_at(&mut self, source: DisplaySource, mode: RestoreMode) -> Vec<Action> {
@@ -1443,36 +1501,42 @@ impl App {
     /// before the prompt that started the running turn, with that prompt
     /// drafted into the child's composer.
     pub(super) fn fork_latest(&mut self) -> Vec<Action> {
-        let busy = self.status == Status::Streaming || self.awaiting_input();
-        let item = if busy {
-            crate::active_session_history(&self.state.session)
-                .ok()
-                .and_then(|history| {
-                    history
-                        .iter()
-                        .rev()
-                        .find(|item| starts_run(&item.kind))
-                        .map(|item| item.id)
-                })
-        } else {
-            crate::session_history_head(&self.state.session)
-        };
-        let Some(item) = item else {
-            self.flash(NOTHING_TO_FORK.into());
-            return Vec::new();
-        };
-        let forked = self.fork_at_item(item);
-        self.fork_actions(forked)
+        vec![Action::RequestFork(None)]
     }
 
-    pub(super) fn fork_actions(&mut self, forked: Result<ForkedSession, String>) -> Vec<Action> {
-        match forked {
-            Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
-            Err(error) => {
-                self.flash(error);
-                Vec::new()
+    pub(crate) fn control_fork(
+        &mut self,
+        item_id: Option<CaudraId>,
+    ) -> Result<ForkedSession, String> {
+        let busy = self.status == Status::Streaming || self.awaiting_input();
+        let item = item_id.or_else(|| {
+            if busy {
+                crate::active_session_history(&self.state.session)
+                    .ok()
+                    .and_then(|history| {
+                        history
+                            .iter()
+                            .rev()
+                            .find(|item| starts_run(&item.kind))
+                            .map(|item| item.id)
+                    })
+            } else {
+                crate::session_history_head(&self.state.session)
             }
+        });
+        let Some(item) = item else {
+            return Err(NOTHING_TO_FORK.into());
+        };
+        let mut forked = self.fork_at_item(item)?;
+        if let Some(draft) = &forked.draft {
+            forked.session.meta.input_draft = Some(draft.text.clone());
+            forked.session.meta.input_draft_images =
+                draft.images.iter().map(StoredImage::from).collect();
         }
+        self.storage_writer
+            .save_sync(Arc::new(forked.session.clone()))
+            .map_err(|error| error.to_string())?;
+        Ok(forked)
     }
 
     fn fork_at_item(&self, item_id: CaudraId) -> Result<ForkedSession, String> {
@@ -1889,7 +1953,7 @@ fn starts_run(kind: &HistoryItemKind) -> bool {
     )
 }
 
-pub(super) fn source_target_id(source: DisplaySource) -> CaudraId {
+pub(crate) fn source_target_id(source: DisplaySource) -> CaudraId {
     match source {
         DisplaySource::User(id)
         | DisplaySource::AssistantText(id)

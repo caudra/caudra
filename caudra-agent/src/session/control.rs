@@ -9,7 +9,8 @@ use caudra_automation::request::{
 };
 use caudra_config::{CacheWarmingMode, PermissionsConfig};
 use caudra_providers::HistoryItem;
-use caudra_storage::sessions::StoredMode;
+use caudra_storage::id::CaudraId;
+use caudra_storage::sessions::{SessionLease, StoredMode};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
@@ -19,11 +20,13 @@ use crate::automation::handle::AutomationHandle;
 use crate::background::BackgroundTasks;
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::remote_project_context::RemoteProjectContext;
+use crate::session_fork::BeforePrompt;
 use crate::types::Answerer;
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentInput, AgentMode, CommitRef, ConversationControl, ImageSource, McpCommand,
-    McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, TaskCard,
+    McpHandle, Mention, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, StoredSession,
+    TaskCard,
 };
 
 pub enum AgentCommand {
@@ -61,6 +64,12 @@ pub enum UnsupportedControl {
     LocalWorkspace,
     #[error("rebind a remote workspace")]
     RemoteWorkspace,
+    #[error("revert conversation or files")]
+    Revert,
+    #[error("restore a reverted conversation or files")]
+    Unrevert,
+    #[error("fork the current conversation")]
+    Fork,
     #[error("replace the session history")]
     ResetHistory,
     #[error("switch the system prompt profile")]
@@ -79,6 +88,8 @@ pub enum ControlError {
     Unsupported(UnsupportedControl),
     #[error("A session request is already being handled")]
     Reentrant,
+    #[error("session {session_id} has active or queued work")]
+    Busy { session_id: CaudraId },
     #[error("The session changed before task control began")]
     StaleTask,
     #[error("{0}")]
@@ -356,7 +367,61 @@ pub enum WorkspaceRebindTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreMode {
+    Conversation,
+    Files,
+    Both,
+}
+
+impl RestoreMode {
+    pub fn restores_conversation(self) -> bool {
+        matches!(self, Self::Conversation | Self::Both)
+    }
+
+    pub fn restores_files(self) -> bool {
+        matches!(self, Self::Files | Self::Both)
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum RestoreOutcome {
+    Applied,
+    Rewound(Box<BeforePrompt>),
+    Preview,
+    Unchanged,
+    Refused,
+}
+
+pub struct ForkedSession {
+    pub session: StoredSession,
+    pub lease: Arc<SessionLease>,
+    pub draft: Option<ForkDraft>,
+    pub warning: Option<String>,
+}
+
+pub struct ForkDraft {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+}
+
 pub enum SessionCommand {
+    Rewind {
+        message: Option<CaudraId>,
+        reply: ControlReply<RestoreOutcome>,
+    },
+    Revert {
+        item_id: CaudraId,
+        mode: RestoreMode,
+        reply: ControlReply<RestoreOutcome>,
+    },
+    Unrevert {
+        reply: ControlReply<RestoreOutcome>,
+    },
+    Fork {
+        item_id: Option<CaudraId>,
+        reply: ControlReply<ForkedSession>,
+    },
     RebindWorkspace {
         target: Box<WorkspaceRebindTarget>,
         reply: ControlReply<()>,
@@ -458,6 +523,10 @@ pub struct SessionSettings {
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::Rewind { reply, .. } | Self::Revert { reply, .. } | Self::Unrevert { reply } => {
+                reply.send(Err(error))
+            }
+            Self::Fork { reply, .. } => reply.send(Err(error)),
             Self::RebindWorkspace { reply, .. } => reply.send(Err(error)),
             Self::Aside(request) => request.reject(error),
             Self::Goal(request) => request.reject(error),

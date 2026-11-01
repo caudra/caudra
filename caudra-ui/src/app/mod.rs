@@ -250,6 +250,7 @@ pub(crate) use queue::{MODE_DECISION_ERR, MessageQueue, SubmitOutcome};
 use session::{MergedHistory, Sent};
 pub(crate) use session::{
     REVERT_BUSY_MSG, ResetReservation, reachable_subagent_ids, session_has_content,
+    source_target_id,
 };
 use session_state::SessionState;
 
@@ -3443,8 +3444,7 @@ impl App {
         };
         match kind {
             MessageActionKind::Fork => {
-                let forked = self.fork_at(source);
-                self.fork_actions(forked)
+                vec![Action::RequestFork(Some(session::source_target_id(source)))]
             }
             MessageActionKind::RevertBoth => vec![Action::RevertSession {
                 source,

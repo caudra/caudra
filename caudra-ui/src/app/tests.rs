@@ -17524,6 +17524,7 @@ fn fork_at_unfinished_tool_is_inclusive_and_does_not_continue_automatically() {
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
 
+    let actions = finish_fork_request(&mut app, actions);
     assert!(matches!(actions.as_slice(), [Action::ForkSession(_)]));
     assert!(
         !actions
@@ -17578,12 +17579,26 @@ fn ending_on_tool_result() -> Vec<Message> {
 }
 
 fn forked_by_command(app: &mut App) -> ForkedSession {
-    let mut actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let mut actions = finish_fork_request(app, actions);
     assert_eq!(actions.len(), 1, "{:?}", app.status_bar.flash_text());
     let Action::ForkSession(forked) = actions.remove(0) else {
         panic!("/fork must fork");
     };
     *forked
+}
+
+fn finish_fork_request(app: &mut App, actions: Vec<Action>) -> Vec<Action> {
+    let [Action::RequestFork(item_id)] = actions.as_slice() else {
+        panic!("expected fork request");
+    };
+    match app.control_fork(*item_id) {
+        Ok(forked) => vec![Action::ForkSession(Box::new(forked))],
+        Err(error) => {
+            app.flash(error);
+            Vec::new()
+        }
+    }
 }
 
 #[test_case(ending_on_reply ; "assistant_text")]
@@ -17628,6 +17643,7 @@ fn fork_command_with_nothing_to_fork_says_so(status: Status) {
     app.status = status;
 
     let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let actions = finish_fork_request(&mut app, actions);
 
     assert!(actions.is_empty());
     assert_eq!(
@@ -17664,6 +17680,7 @@ fn fork_command_waits_for_a_cancellation() {
     app.cancelling_run = Some(1);
 
     let actions = app.execute_command(cmd(FORK_COMMAND), 0);
+    let actions = finish_fork_request(&mut app, actions);
 
     assert!(actions.is_empty());
     assert_eq!(app.status_bar.flash_text(), Some(REVERT_BUSY_MSG));

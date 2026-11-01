@@ -1174,6 +1174,7 @@ pub enum Action {
     NewSession(Arc<caudra_storage::sessions::SessionLease>),
     LoadSession(Box<LoadedSession>),
     ForkSession(Box<ForkedSession>),
+    RequestFork(Option<CaudraId>),
     RevertSession {
         source: DisplaySource,
         mode: RestoreMode,
@@ -1271,34 +1272,7 @@ pub enum Action {
     OpenUpdatePrompt,
 }
 
-pub struct ForkedSession {
-    pub session: crate::AppSession,
-    pub lease: Arc<caudra_storage::sessions::SessionLease>,
-    pub draft: Option<ForkDraft>,
-    pub warning: Option<String>,
-}
-
-pub struct ForkDraft {
-    pub text: String,
-    pub images: Vec<ImageSource>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreMode {
-    Conversation,
-    Files,
-    Both,
-}
-
-impl RestoreMode {
-    pub(crate) fn restores_conversation(self) -> bool {
-        matches!(self, Self::Conversation | Self::Both)
-    }
-
-    pub(crate) fn restores_files(self) -> bool {
-        matches!(self, Self::Files | Self::Both)
-    }
-}
+pub use caudra_agent::session::control::{ForkDraft, ForkedSession, RestoreMode};
 
 const ERROR_DISPLAY: Duration = Duration::from_secs(5);
 
