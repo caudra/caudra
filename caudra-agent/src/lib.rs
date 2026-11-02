@@ -196,7 +196,11 @@ impl AgentMode {
 pub enum ExtractedCommand {
     Interrupt(Box<AgentInput>, u64, QueueItemId),
     InterruptBatch(Vec<QueuedInterrupt>),
-    Compact(u64),
+    Compact {
+        run_id: u64,
+        id: QueueItemId,
+        message_id: Option<CaudraId>,
+    },
 }
 
 pub struct QueuedInterrupt {

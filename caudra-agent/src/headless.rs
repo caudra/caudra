@@ -117,9 +117,9 @@ use crate::restart::{
 };
 use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
-    ControlError, ControlReply, GoalRequest, LiveCommand, RemoteDirectoryChange, RestoreOutcome,
-    RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture,
-    TaskGuideReceipt, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
+    ControlCapabilities, ControlError, ControlReply, GoalRequest, RemoteDirectoryChange,
+    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl,
+    TaskFuture, TaskGuideReceipt, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
     WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
@@ -3477,9 +3477,11 @@ impl InteractiveModelRoute {
 
 impl RunControl for InteractiveHandle {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        let capability = command.capability();
+        self.require_control(&capability)?;
         match command {
-            AgentCommand::Cancel { .. } => {
-                return Err(ControlError::Unsupported(UnsupportedControl::CancelRun));
+            AgentCommand::Cancel { .. } | AgentCommand::RetryNow => {
+                return Err(ControlError::Unsupported(capability));
             }
             AgentCommand::CancelAll => {
                 self.cancel_tx
@@ -3489,9 +3491,6 @@ impl RunControl for InteractiveHandle {
             }
             AgentCommand::CancelSubagent { tool_use_id } => {
                 self.subagent_cancels.cancel_or_precancel(tool_use_id);
-            }
-            AgentCommand::RetryNow => {
-                return Err(ControlError::Unsupported(UnsupportedControl::RetryNow));
             }
             AgentCommand::PrefixChanged => self.cache_warmer.stop(WarmStop::PrefixChanged),
             AgentCommand::CacheWarming(mode) => self.cache_warmer.set_mode(mode),
@@ -3557,7 +3556,15 @@ impl AutomationControl for InteractiveHandle {
 }
 
 impl SessionControl for InteractiveHandle {
+    fn capabilities(&self) -> ControlCapabilities {
+        ControlCapabilities::matching(|capability| self.require_control(capability).is_ok())
+    }
+
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
+        if let Err(error) = self.require_control(&request.capability()) {
+            request.reject(error);
+            return Ok(());
+        }
         match request {
             SessionRequest::Command(command) => self.apply_session_command(command),
             SessionRequest::Task {
@@ -3592,15 +3599,8 @@ impl SessionControl for InteractiveHandle {
 
 impl InteractiveHandle {
     fn apply_session_command(&self, command: SessionCommand) {
+        let capability = command.capability();
         match command {
-            command @ (SessionCommand::SetModel { .. }
-            | SessionCommand::SetMode { .. }
-            | SessionCommand::SetThinking { .. }
-            | SessionCommand::SetFast { .. }) => {
-                command.reject(ControlError::Unsupported(
-                    UnsupportedControl::SelectSettings,
-                ));
-            }
             SessionCommand::Rewind { message, reply } => {
                 let future = self.rewind(message);
                 smol::spawn(async move {
@@ -3613,26 +3613,11 @@ impl InteractiveHandle {
                 })
                 .detach();
             }
-            SessionCommand::Revert { reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Revert)))
-            }
-            SessionCommand::Unrevert { reply } => {
-                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Unrevert)))
-            }
-            SessionCommand::Fork { reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Fork)))
-            }
             SessionCommand::RebindWorkspace { target, reply } => match *target {
-                WorkspaceRebindTarget::Local { .. } => reply.send(Err(ControlError::Unsupported(
-                    UnsupportedControl::LocalWorkspace,
-                ))),
+                WorkspaceRebindTarget::Local { .. } => {
+                    reply.send(Err(ControlError::Unsupported(capability)));
+                }
                 WorkspaceRebindTarget::Remote { previous, change } => {
-                    if self.remote_workspace.is_none() {
-                        reply.send(Err(ControlError::Unsupported(
-                            UnsupportedControl::RemoteWorkspace,
-                        )));
-                        return;
-                    }
                     let future = self.rebind_remote_directory(previous, *change);
                     smol::spawn(async move {
                         reply.send(future.await.map_err(ControlError::Failed));
@@ -3640,13 +3625,10 @@ impl InteractiveHandle {
                     .detach();
                 }
             },
-            SessionCommand::Aside(request) => {
-                request.reject(ControlError::Unsupported(UnsupportedControl::AsideThreads));
-            }
             SessionCommand::Goal(request) => match request {
-                GoalRequest::Set { reply, .. } => reply.send(Err(ControlError::Unsupported(
-                    UnsupportedControl::GoalAdmission,
-                ))),
+                GoalRequest::Set { reply, .. } => {
+                    reply.send(Err(ControlError::Unsupported(capability)));
+                }
                 GoalRequest::Clear { reply } => {
                     if let Some(autopilot) = &self.autopilot {
                         autopilot.drop_goal_ownership();
@@ -3662,16 +3644,12 @@ impl InteractiveHandle {
             },
             SessionCommand::Autopilot { request, reply } => {
                 let Some(autopilot) = &self.autopilot else {
-                    reply.send(Err(ControlError::Unsupported(
-                        UnsupportedControl::Autopilot,
-                    )));
+                    reply.send(Err(ControlError::Unsupported(capability)));
                     return;
                 };
                 match request {
                     AutopilotRequest::Engage { goal: Some(_) } => {
-                        reply.send(Err(ControlError::Unsupported(
-                            UnsupportedControl::GoalAdmission,
-                        )));
+                        reply.send(Err(ControlError::Unsupported(capability)));
                         return;
                     }
                     AutopilotRequest::Engage { goal: None } => self.engage_autopilot(false),
@@ -3690,15 +3668,6 @@ impl InteractiveHandle {
                 interrupt,
                 reply,
             } => {
-                if !message.images.is_empty()
-                    || !message.mentions.is_empty()
-                    || !message.commits.is_empty()
-                {
-                    reply.send(Err(ControlError::Unsupported(
-                        UnsupportedControl::TaskAttachments,
-                    )));
-                    return;
-                }
                 let future = self.guide_task(task_id, message.text, interrupt);
                 smol::spawn(async move {
                     reply.send(
@@ -3709,18 +3678,6 @@ impl InteractiveHandle {
                     );
                 })
                 .detach();
-            }
-            SessionCommand::Queue(request) => {
-                request.reject(ControlError::Unsupported(UnsupportedControl::Queue));
-            }
-            SessionCommand::RunLearner { reply } => {
-                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Learner)));
-            }
-            SessionCommand::Conversation { command, reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(match command {
-                    LiveCommand::Switch(_) => UnsupportedControl::LiveSwitch,
-                    LiveCommand::RetryNow => UnsupportedControl::RetryNow,
-                })));
             }
             SessionCommand::AutomationSignal { signal, reply } => {
                 self.automation_signal(signal);
@@ -3741,9 +3698,6 @@ impl InteractiveHandle {
                 );
             }
             SessionCommand::Run { command, reply } => reply.send(self.run_command(command)),
-            SessionCommand::CancelRun { reply, .. } => reply.send(Err(ControlError::Unsupported(
-                UnsupportedControl::CancelRun,
-            ))),
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
                 smol::spawn(async move {
@@ -3759,26 +3713,67 @@ impl InteractiveHandle {
             } => {
                 reply.send(Ok(self.answers.answer_as(&request_id, payload, by)));
             }
-            SessionCommand::ResetHistory { reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(
-                    UnsupportedControl::ResetHistory,
-                )));
-            }
-            SessionCommand::SwitchProfile { reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(
-                    UnsupportedControl::SwitchProfile,
-                )));
-            }
-            SessionCommand::ReloadSettings { reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(
-                    UnsupportedControl::ReloadSettings,
-                )));
-            }
-            SessionCommand::Mcp { reply, .. } => {
-                reply.send(Err(ControlError::Unsupported(UnsupportedControl::Mcp)));
-            }
+            command @ (SessionCommand::SetModel { .. }
+            | SessionCommand::SetMode { .. }
+            | SessionCommand::SetThinking { .. }
+            | SessionCommand::SetFast { .. }
+            | SessionCommand::Revert { .. }
+            | SessionCommand::Unrevert { .. }
+            | SessionCommand::Fork { .. }
+            | SessionCommand::Aside(_)
+            | SessionCommand::Queue(_)
+            | SessionCommand::RunLearner { .. }
+            | SessionCommand::Conversation { .. }
+            | SessionCommand::CancelRun { .. }
+            | SessionCommand::ResetHistory { .. }
+            | SessionCommand::SwitchProfile { .. }
+            | SessionCommand::ReloadSettings { .. }
+            | SessionCommand::Mcp { .. }) => command.reject(ControlError::Unsupported(capability)),
         }
     }
+
+    fn require_control(&self, capability: &UnsupportedControl) -> Result<(), ControlError> {
+        let supported = match capability {
+            UnsupportedControl::CancelRun
+            | UnsupportedControl::RetryNow
+            | UnsupportedControl::LiveSwitch
+            | UnsupportedControl::Learner
+            | UnsupportedControl::Queue
+            | UnsupportedControl::TaskAttachments
+            | UnsupportedControl::GoalAdmission
+            | UnsupportedControl::AsideThreads
+            | UnsupportedControl::LocalWorkspace
+            | UnsupportedControl::Revert
+            | UnsupportedControl::Unrevert
+            | UnsupportedControl::Fork
+            | UnsupportedControl::ResetHistory
+            | UnsupportedControl::SwitchProfile
+            | UnsupportedControl::ReloadSettings
+            | UnsupportedControl::SelectSettings
+            | UnsupportedControl::Mcp => false,
+            UnsupportedControl::Autopilot => self.autopilot.is_some(),
+            UnsupportedControl::Tasks => self.background.is_some(),
+            UnsupportedControl::RemoteWorkspace => self.remote_workspace.is_some(),
+            UnsupportedControl::Workflow => self.workflow.is_some(),
+            UnsupportedControl::Automation => self.automations.is_some(),
+            UnsupportedControl::Input
+            | UnsupportedControl::Compact
+            | UnsupportedControl::Title
+            | UnsupportedControl::Answer
+            | UnsupportedControl::Rewind
+            | UnsupportedControl::CancelAll
+            | UnsupportedControl::CancelSubagent
+            | UnsupportedControl::CacheWarming
+            | UnsupportedControl::TaskGuidance
+            | UnsupportedControl::GoalState => true,
+        };
+        if supported {
+            Ok(())
+        } else {
+            Err(ControlError::Unsupported(capability.clone()))
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
         state_dir: StateDir,
@@ -6506,8 +6501,8 @@ mod tests {
     };
     use crate::remote_project_context::tests::AssetService;
     use crate::session::control::{
-        AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, QueueRequest,
-        QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
+        AsideAdmission, AsidePrompt, AsideRequest, CancelTarget, ControlReply, LiveCommand,
+        QueueRequest, QueuedMessage, RestoreMode, SessionSettings, TaskGuideState,
     };
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
@@ -6570,6 +6565,48 @@ mod tests {
                 panic!("{NO_CONTROL_REPLY}");
             },
         ))
+    }
+
+    #[test_case(false; "without_autopilot")]
+    #[test_case(true; "with_autopilot")]
+    fn headless_capabilities_follow_the_typed_refusal_gate(autopilot: bool) {
+        let (_temp, mut handle, cancel) = control_handle();
+        handle.autopilot = autopilot.then(AutopilotHandle::default);
+        let capabilities = handle.capabilities();
+        assert_eq!(
+            capabilities.supports(&UnsupportedControl::Autopilot),
+            autopilot
+        );
+        for capability in [
+            UnsupportedControl::Tasks,
+            UnsupportedControl::Workflow,
+            UnsupportedControl::Automation,
+            UnsupportedControl::RemoteWorkspace,
+        ] {
+            assert!(!capabilities.supports(&capability));
+        }
+        assert!(capabilities.supports(&UnsupportedControl::CancelAll));
+        assert!(capabilities.supports(&UnsupportedControl::Title));
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Autopilot {
+                    request: AutopilotRequest::Engage { goal: None },
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        match await_control(response) {
+            Ok(receipt) => assert!(autopilot && receipt.engaged),
+            Err(ControlError::Unsupported(capability)) => {
+                assert!(!autopilot);
+                assert!(!capabilities.supports(&capability));
+                assert_eq!(capability, UnsupportedControl::Autopilot);
+            }
+            Err(error) => panic!("autopilot control returned an unexpected error: {error}"),
+        }
+        assert!(cancel.is_empty());
     }
 
     #[test_case(false; "ended")]
@@ -6849,6 +6886,7 @@ mod tests {
         let (reply, response) = ControlReply::channel();
         let control: &dyn SessionControl = &handle;
 
+        assert!(!control.capabilities().supports(&unsupported));
         control.request(request(reply).into()).unwrap();
 
         assert!(matches!(

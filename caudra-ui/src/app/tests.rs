@@ -1650,9 +1650,7 @@ mod background_runtime {
             assert_eq!(self.app.status, Status::Idle);
             let actions = self.app.execute_command(super::cmd(COMPACT_COMMAND), 0);
             assert!(matches!(actions.as_slice(), [Action::Compact]));
-            self.handles.queue.push(QueueItem::Compact {
-                run_id: self.app.run_id,
-            });
+            self.handles.queue.push(QueueItem::compact(self.app.run_id));
             self.requests.recv_async().await.unwrap()
         }
 

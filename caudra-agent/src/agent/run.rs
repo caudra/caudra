@@ -95,7 +95,7 @@ use crate::tools::{
     BATCH_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME, TASK_TOOL_NAME,
 };
 use crate::tools::{Deadline, FileReadTracker, LocalTools, PathLocks, ToolAudience, ToolContext};
-use crate::types::{AutopilotEvent, TodoItem, TodoStatus};
+use crate::types::{AutopilotEvent, CompactOutcome, TodoItem, TodoStatus};
 use crate::workflow::WorkflowHandle;
 use crate::{
     AgentConfig, AgentError, AgentEvent, AgentInput, AgentMode, BackgroundReminderContext,
@@ -4926,8 +4926,20 @@ impl<'h> Agent<'h> {
                 )
                 .await;
             }
-            ExtractedCommand::Compact(_) => {
-                self.do_compact().await?;
+            ExtractedCommand::Compact { id, message_id, .. } => {
+                if let Some(message_id) = message_id {
+                    self.event_tx
+                        .try_send(AgentEvent::QueueCompactStarted { id, message_id });
+                }
+                let result = self.do_compact().await;
+                if let Some(message_id) = message_id {
+                    self.event_tx.try_send(AgentEvent::QueueCompactFinished {
+                        id,
+                        message_id,
+                        outcome: CompactOutcome::of(&result),
+                    });
+                }
+                result?;
             }
         }
         Ok(true)
@@ -5728,6 +5740,7 @@ mod tests {
     };
     use isahc::error::ErrorKind as HttpErrorKind;
     use serde_json::Value;
+    use smol::Timer;
     use test_case::test_case;
 
     use super::*;
@@ -7589,7 +7602,11 @@ mod tests {
             });
             if queued {
                 agent.interrupt_source =
-                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact(0)]));
+                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                        run_id: 0,
+                        id: QueueItemId::new(),
+                        message_id: None,
+                    }]));
                 assert!(agent.handle_queued_command().await.unwrap());
             } else {
                 assert!(agent.try_auto_compact().await.unwrap());
@@ -10291,7 +10308,11 @@ mod tests {
             });
             if queued {
                 agent.interrupt_source =
-                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact(0)]));
+                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                        run_id: 0,
+                        id: QueueItemId::new(),
+                        message_id: None,
+                    }]));
                 assert!(agent.handle_queued_command().await.unwrap());
             } else {
                 assert!(agent.try_auto_compact().await.unwrap());
@@ -11884,9 +11905,70 @@ mod tests {
         });
     }
 
+    #[test_case(CompactOutcome::Done; "done")]
+    #[test_case(CompactOutcome::Failed { reason: REFRESH_FAILED.into() }; "failed")]
+    #[test_case(CompactOutcome::Cancelled; "cancelled")]
+    fn controlled_in_turn_compaction_publishes_its_own_outcome(expected: CompactOutcome) {
+        smol::block_on(future::race(
+            async {
+                let id = QueueItemId::new();
+                let message_id = CaudraId::generate();
+                let mut history = History::new(vec![Message::user(GO.into())]);
+                let provider_result = match &expected {
+                    CompactOutcome::Done => Ok(text_response(StopReason::EndTurn)),
+                    CompactOutcome::Failed { reason } => Err(AgentError::Config {
+                        message: reason.clone(),
+                    }),
+                    CompactOutcome::Cancelled => Err(AgentError::Cancelled),
+                };
+                let (mut agent, events) = make_agent(
+                    MockProvider::with_results(vec![provider_result]),
+                    &mut history,
+                );
+                agent.interrupt_source =
+                    Some(MockInterruptSource::new(vec![ExtractedCommand::Compact {
+                        run_id: 0,
+                        id,
+                        message_id: Some(message_id),
+                    }]));
+                let result = agent.handle_queued_command().await;
+                assert_eq!(result.is_ok(), matches!(expected, CompactOutcome::Done));
+                let compact: Vec<_> = events
+                    .try_iter()
+                    .filter_map(|envelope| match envelope.event {
+                        AgentEvent::QueueCompactStarted {
+                            id: actual,
+                            message_id: actual_message,
+                        } => {
+                            assert_eq!((actual, actual_message), (id, message_id));
+                            Some(None)
+                        }
+                        AgentEvent::QueueCompactFinished {
+                            id: actual,
+                            message_id: actual_message,
+                            outcome,
+                        } => {
+                            assert_eq!((actual, actual_message), (id, message_id));
+                            Some(Some(outcome))
+                        }
+                        AgentEvent::Done { .. } => {
+                            panic!("in-turn compact ended the containing prompt")
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(compact, vec![None, Some(expected)]);
+            },
+            async {
+                Timer::after(EFFECT_TEST_TIMEOUT).await;
+                panic!("controlled compact did not finish");
+            },
+        ));
+    }
+
     #[test_case(
         (0..10).map(|i| Message::user(format!("msg {i}"))).collect(),
-        vec![ExtractedCommand::Compact(0)],
+        vec![ExtractedCommand::Compact { run_id: 0, id: QueueItemId::new(), message_id: None }],
         vec![tool_call_response("glob", "t1"), text_response(StopReason::EndTurn), text_response(StopReason::EndTurn)]
         ; "compaction_via_interrupt_source"
     )]

@@ -46,7 +46,7 @@ use caudra_agent::tools::{
     DescriptionContext, FileReadTracker, PathLocks, TASK_TOOL_NAME, ToolAudience, ToolDefinitions,
     ToolFilter, ToolRegistry,
 };
-use caudra_agent::types::{LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, TodoItem};
+use caudra_agent::types::{CompactOutcome, LEARNING_EVENT_RUN_ID, MEMORY_EVENT_RUN_ID, TodoItem};
 use caudra_agent::workflow::WorkflowHandle;
 use caudra_agent::{
     Agent, AgentConfig, AgentEvent, AgentInput, AgentMode, AgentParams, AgentRunParams,
@@ -696,7 +696,26 @@ impl AgentLoop {
                 }
                 self.do_agent_run(*input, event_tx, run_id).await
             }
-            QueueItem::Compact { .. } => self.do_compact(&event_tx).await,
+            QueueItem::Compact { message_id, .. } => {
+                if let Some(message_id) = message_id {
+                    event_tx.try_send(AgentEvent::QueueCompactStarted { id, message_id });
+                    let (trigger, cancel) = CancelToken::new();
+                    self.set_cancel_trigger(run_id, trigger);
+                    let result = cancel
+                        .race(Box::pin(self.do_compact(&event_tx)))
+                        .await
+                        .unwrap_or(Err(AgentError::Cancelled));
+                    self.clear_cancel_trigger(run_id);
+                    event_tx.try_send(AgentEvent::QueueCompactFinished {
+                        id,
+                        message_id,
+                        outcome: CompactOutcome::of(&result),
+                    });
+                    result
+                } else {
+                    self.do_compact(&event_tx).await
+                }
+            }
         };
         let proceed = self.queue.finish_run(run_id, result.is_err());
         if let Err(error) = result {

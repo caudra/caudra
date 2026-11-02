@@ -15,7 +15,7 @@ use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
-use caudra_agent::session::control::{SessionController, SessionRequest};
+use caudra_agent::session::control::{ControlCapabilities, SessionController, SessionRequest};
 use caudra_agent::{AgentEvent, AgentMode, AnswerBroker, EventSender};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -660,7 +660,7 @@ impl TestServer {
     }
 
     pub(crate) fn adopt_session_control(&mut self) -> Receiver<SessionRequest> {
-        let (control, requests) = SessionController::channel();
+        let (control, requests) = SessionController::channel(ControlCapabilities::all());
         let state = self.session_mut();
         let resources = SessionResources {
             session: state.owner.session().clone(),

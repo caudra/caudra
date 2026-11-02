@@ -411,6 +411,8 @@ impl Chat {
             }
             AgentEvent::QueueDrained
             | AgentEvent::QueueItemRemoved { .. }
+            | AgentEvent::QueueCompactStarted { .. }
+            | AgentEvent::QueueCompactFinished { .. }
             | AgentEvent::UserExchangeAdmitted { .. }
             | AgentEvent::UserDocumentsStored { .. }
             | AgentEvent::TaskGuidanceQueued { .. }

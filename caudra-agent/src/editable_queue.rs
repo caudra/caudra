@@ -1104,7 +1104,7 @@ mod tests {
                 .into_iter()
                 .map(|queued| queued.input.message)
                 .collect(),
-            Some(ExtractedCommand::Compact(_)) => panic!("steering never compacts"),
+            Some(ExtractedCommand::Compact { .. }) => panic!("steering never compacts"),
         }
     }
 

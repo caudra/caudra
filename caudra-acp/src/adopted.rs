@@ -6,9 +6,10 @@ use agent_client_protocol_schema::v1::{
     AgentResponse, Error as AcpError, Meta, PromptRequest, StopReason,
 };
 use caudra_agent::session::control::{
-    CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, QueueOutcome, QueuePrompt,
-    QueueRefusal, QueueRequest, SessionCommand, SessionControl,
+    CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, QueueAdmission,
+    QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, SessionCommand, SessionControl,
 };
+use caudra_agent::types::CompactOutcome;
 use caudra_agent::{AgentInput, PromptAdmission};
 use caudra_storage::id::CaudraId;
 use flume::Receiver;
@@ -16,7 +17,7 @@ use serde_json::json;
 use tracing::warn;
 
 use crate::dispatch::ext_response;
-use crate::errors::{PROMPT_ACTIVE, control_error, invalid_request, invalid_target};
+use crate::errors::{PROMPT_ACTIVE, control_error, invalid_request, invalid_target, session_ended};
 use crate::locked;
 use crate::outbound::{Caller, ConnectionId, Outbound};
 use crate::session::{SessionState, Submission};
@@ -32,6 +33,7 @@ pub(crate) type SharedTurns = Arc<Mutex<Turns>>;
 pub(crate) struct Turns {
     controllers: HashMap<ConnectionId, Controller>,
     prompts: Vec<Prompt>,
+    boundary: Option<u64>,
 }
 
 struct Prompt {
@@ -41,6 +43,8 @@ struct Prompt {
     controller: Controller,
     skips: Option<ConnectionId>,
     run: Option<u64>,
+    compact: bool,
+    admission_sequence: Option<u64>,
 }
 
 impl Turns {
@@ -92,7 +96,10 @@ impl Turns {
             TurnEnd::Stopped { stop, spend } => (Ok(stop), Some(spend)),
             TurnEnd::Failed(error) => (Err(error), None),
         };
-        for prompt in self.prompts.extract_if(.., |prompt| prompt.run.is_some()) {
+        for prompt in self
+            .prompts
+            .extract_if(.., |prompt| prompt.run.is_some() && !prompt.compact)
+        {
             let response = result.clone().map(|stop| {
                 AgentResponse::PromptResponse(
                     spend
@@ -106,9 +113,49 @@ impl Turns {
         outbound.turn_ended(&result);
     }
 
+    pub(crate) fn compact_finished(
+        &mut self,
+        message_id: CaudraId,
+        outcome: CompactOutcome,
+        outbound: &Outbound,
+    ) {
+        let Some(index) = self
+            .prompts
+            .iter()
+            .position(|prompt| prompt.group == message_id && prompt.compact)
+        else {
+            return;
+        };
+        let prompt = self.prompts.remove(index);
+        let result = match outcome {
+            CompactOutcome::Done => Ok(StopReason::EndTurn),
+            CompactOutcome::Cancelled => Ok(StopReason::Cancelled),
+            CompactOutcome::Failed { reason } => Err(control_error(ControlError::Failed(reason))),
+        };
+        outbound.reply(
+            prompt.caller,
+            result.map(|stop| {
+                AgentResponse::PromptResponse(
+                    TurnSpend::default().into_response(stop, &prompt.identity),
+                )
+            }),
+        );
+    }
+
     pub(crate) fn close(&mut self, outbound: &Outbound, error: AcpError) {
         for prompt in self.prompts.drain(..) {
             outbound.reply(prompt.caller, Err(error.clone()));
+        }
+    }
+
+    pub(crate) fn boundary(&mut self, sequence: u64, outbound: &Outbound) {
+        self.boundary = Some(sequence);
+        for prompt in self.prompts.extract_if(.., |prompt| {
+            prompt
+                .admission_sequence
+                .is_some_and(|admitted| admitted < sequence)
+        }) {
+            outbound.reply(prompt.caller, Err(session_ended()));
         }
     }
 
@@ -135,17 +182,30 @@ impl Turns {
     fn receipt(
         &mut self,
         group: CaudraId,
-        outcome: Result<QueueOutcome, AcpError>,
+        outcome: Result<QueueAdmission, AcpError>,
         outbound: &Outbound,
     ) {
         let result = match outcome {
-            Ok(
-                QueueOutcome::Queued(_)
-                | QueueOutcome::Steered(_)
-                | QueueOutcome::Started { .. }
-                | QueueOutcome::Replaced { .. },
-            ) => return,
-            Ok(QueueOutcome::Refused(reason)) => Err(refused(reason)),
+            Ok(QueueAdmission {
+                outcome:
+                    QueueOutcome::Queued(_)
+                    | QueueOutcome::Steered(_)
+                    | QueueOutcome::Started { .. }
+                    | QueueOutcome::Replaced { .. },
+                sequence,
+            }) => {
+                if let Some(prompt) = self.prompts.iter_mut().find(|prompt| prompt.group == group) {
+                    prompt.admission_sequence = Some(sequence);
+                }
+                if self.boundary.is_none_or(|boundary| sequence >= boundary) {
+                    return;
+                }
+                Err(session_ended())
+            }
+            Ok(QueueAdmission {
+                outcome: QueueOutcome::Refused(reason),
+                ..
+            }) => Err(refused(reason)),
             Err(error) => Err(error),
         };
         if let Some(index) = self.prompts.iter().position(|prompt| prompt.group == group) {
@@ -190,6 +250,9 @@ pub(crate) fn cancel(
     run_id: Option<u64>,
     caller: Option<Caller>,
 ) {
+    if run_id.is_none() {
+        withdraw_retry(state, connection);
+    }
     let controller = run_id
         .is_none()
         .then(|| {
@@ -227,6 +290,7 @@ pub(crate) fn cancel(
 }
 
 pub(crate) fn detach(state: &SessionState, turns: &SharedTurns, connection: ConnectionId) {
+    withdraw_retry(state, connection);
     let Some(controller) = locked(turns).controllers.remove(&connection) else {
         return;
     };
@@ -249,6 +313,18 @@ pub(crate) fn detach(state: &SessionState, turns: &SharedTurns, connection: Conn
             }
         }
     });
+}
+
+fn withdraw_retry(state: &SessionState, connection: ConnectionId) {
+    let mut pending = locked(&state.pending);
+    if pending
+        .prompt
+        .as_ref()
+        .is_some_and(|owed| owed.request.connection == connection)
+        && let Some(owed) = pending.prompt.take()
+    {
+        owed.detach(&state.outbound, TurnEnd::cancelled());
+    }
 }
 
 pub(crate) fn withdraw_all(state: &SessionState, turns: &SharedTurns) -> Receiver<()> {
@@ -324,21 +400,6 @@ pub(crate) fn prompt(
     let directive = PromptDirective::of(request.meta.as_ref())?;
     let group = directive.message.unwrap_or_else(CaudraId::generate);
     let submission = state.submission(&request.prompt, Some(group))?;
-    let Submission::Turn(input) = submission else {
-        let compacting = state
-            .owner
-            .command(|reply| SessionCommand::Compact { reply });
-        let outbound = state.outbound.clone();
-        state.owner.dispatch(async move {
-            let result = compacting.await.map_err(control_error).map(|()| {
-                AgentResponse::PromptResponse(
-                    TurnSpend::default().into_response(StopReason::EndTurn, &directive.identity),
-                )
-            });
-            outbound.reply(caller, result);
-        });
-        return Ok(());
-    };
     let controller = {
         let mut pending = locked(turns);
         if pending.prompts.iter().any(|prompt| prompt.group == group) {
@@ -353,8 +414,26 @@ pub(crate) fn prompt(
             controller: controller.clone(),
             skips,
             run: None,
+            compact: matches!(submission, Submission::Compact),
+            admission_sequence: None,
         });
         controller
+    };
+    let Submission::Turn(input) = submission else {
+        let compacting = state.owner.command(move |reply| {
+            SessionCommand::Queue(QueueRequest::Compact {
+                message_id: group,
+                controller,
+                reply,
+            })
+        });
+        let outbound = state.outbound.clone();
+        let turns = Arc::clone(turns);
+        state.owner.dispatch(async move {
+            let outcome = compacting.await.map_err(control_error);
+            locked(&turns).receipt(group, outcome, &outbound);
+        });
+        return Ok(());
     };
     let admission = match directive.delivery {
         Delivery::Start | Delivery::Queue => PromptAdmission::Queue,
@@ -396,6 +475,8 @@ pub(crate) fn submit_retry(
             controller: controller.clone(),
             skips: owed.echo.skips,
             run: None,
+            compact: false,
+            admission_sequence: None,
         });
         controller
     };
@@ -429,8 +510,10 @@ mod tests {
 
     use agent_client_protocol_schema::v1::RequestId;
     use caudra_agent::session::control::{
-        QueueListing, QueuePrompt, QueueReceipt, QueueRemoval, QueueWithdrawal, SessionRequest,
+        QueueAdmission, QueueListing, QueuePrompt, QueueReceipt, QueueRemoval, QueueWithdrawal,
+        SessionRequest,
     };
+    use caudra_agent::types::CompactOutcome;
     use caudra_agent::{AgentEvent, Envelope, History, Message, QueueItemId};
     use serde_json::Value;
     use test_case::test_case;
@@ -439,8 +522,10 @@ mod tests {
         CancelOutcome, CancelTarget, ControlError, Controller, QueueOutcome, QueueRequest,
         SessionCommand, locked,
     };
+    use crate::commands::COMPACT_COMMAND;
     use crate::dispatch::{SESSION_CANCEL, SESSION_CANCEL_FENCED};
-    use crate::outbound::ConnectionId;
+    use crate::errors::SESSION_ENDED;
+    use crate::outbound::{BOUNDARY_METHOD, ConnectionId};
     use crate::owner::Owner;
     use crate::prompt_queue::QUEUE_REMOVE;
     use crate::rename::SESSION_RENAME;
@@ -464,6 +549,245 @@ mod tests {
     const TASK: &str = "task-7";
     const EDITED: &str = "the owner edited this prompt";
     const QUEUE_REVISION: u64 = 17;
+    const COMPACT_ID: i64 = 85;
+    const COMPACT_FAILED: &str = "compaction provider failed";
+    const END_TURN: &str = "end_turn";
+    const CANCELLED: &str = "cancelled";
+
+    #[test]
+    fn a_delayed_pre_boundary_admission_receipt_cannot_revive_the_owed_prompt() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let pump = test.session_mut().event_pump(no_server(), None);
+        test.server.handle_message(
+            json!({"id": PROMPT_ID, "method": "session/prompt", "params": {
+                "sessionId": test.sid, "prompt": [{"type": "text", "text": PROMPT}]
+            }}),
+        );
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit { reply, .. })) =
+            control_request(&requests)
+        else {
+            panic!("expected owner prompt admission");
+        };
+        let events = test.session().owner.events().clone();
+        let admission = events.with_sequence(|sequence| QueueAdmission {
+            sequence,
+            outcome: QueueOutcome::Queued(QueueReceipt {
+                id: QueueItemId::new(),
+                position: 1,
+            }),
+        });
+        events.reset(events.snapshot().session_id, RUN, QUEUE_REVISION);
+        pump.spawn();
+        assert_eq!(test.awaited_message()["method"], BOUNDARY_METHOD);
+        reply.send(Ok(admission));
+        let result = response(&mut test, PROMPT_ID);
+        assert_eq!(result["error"]["message"], SESSION_ENDED);
+        let Owner::Adopted { turns, .. } = &test.session().owner else {
+            unreachable!()
+        };
+        assert!(locked(turns).prompts.is_empty());
+    }
+
+    fn accepted_compact(
+        test: &mut TestServer,
+        requests: &Receiver<SessionRequest>,
+    ) -> (Controller, QueueItemId, CaudraId) {
+        let message_id = CaudraId::generate();
+        test.server.handle_message(json!({"id": COMPACT_ID, "method": "session/prompt", "params": {
+            "sessionId": test.sid, "prompt": [{"type": "text", "text": format!("/{COMPACT_COMMAND}")}],
+            "_meta": {"caudra": {"messageId": message_id}}
+        }}));
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Compact {
+            message_id: actual,
+            controller,
+            reply,
+        })) = control_request(requests)
+        else {
+            panic!("expected identified compact admission");
+        };
+        assert_eq!(actual, message_id);
+        let id = QueueItemId::new();
+        test.session().owner.events().with_sequence(|sequence| {
+            reply.send(Ok(QueueAdmission {
+                outcome: QueueOutcome::Queued(QueueReceipt { id, position: 0 }),
+                sequence,
+            }))
+        });
+        settled(test);
+        assert!(test.frames.drain().next().is_none());
+        (controller, id, message_id)
+    }
+
+    fn publish(test: &TestServer, event: AgentEvent) {
+        test.session()
+            .owner
+            .events()
+            .publish(Envelope {
+                event,
+                run_id: RUN,
+                subagent: None,
+                workflow: None,
+                task: None,
+            })
+            .unwrap();
+    }
+
+    fn response(test: &mut TestServer, id: i64) -> Value {
+        loop {
+            let frame = test.awaited_message();
+            if frame["id"] == id {
+                return frame;
+            }
+        }
+    }
+
+    #[test_case(false; "compact_finishes_first")]
+    #[test_case(true; "prompt_finishes_first")]
+    fn compact_and_prompt_sharing_a_run_settle_only_on_their_own_completion(prompt_first: bool) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let (_, compact_id, compact_message) = accepted_compact(&mut test, &requests);
+        let (_, prompt_id, prompt_message) =
+            accepted_prompt(&mut test, &requests, ConnectionId::TEST, PROMPT_ID, false);
+        test.session_mut().start_pump(no_server(), None);
+        publish(
+            &test,
+            AgentEvent::QueueItemConsumed {
+                id: prompt_id,
+                message_id: Some(prompt_message),
+                text: PROMPT.into(),
+                images: Vec::new(),
+            },
+        );
+        publish(
+            &test,
+            AgentEvent::QueueCompactStarted {
+                id: compact_id,
+                message_id: compact_message,
+            },
+        );
+        let done = AgentEvent::Done {
+            usage: Default::default(),
+            num_turns: 1,
+            reason: caudra_agent::DoneReason::EndTurn,
+        };
+        let completed = AgentEvent::QueueCompactFinished {
+            id: compact_id,
+            message_id: compact_message,
+            outcome: CompactOutcome::Done,
+        };
+        let (first, first_id, second, second_id, remaining) = if prompt_first {
+            (done, PROMPT_ID, completed, COMPACT_ID, compact_message)
+        } else {
+            (completed, COMPACT_ID, done, PROMPT_ID, prompt_message)
+        };
+        publish(&test, first);
+        assert_eq!(
+            response(&mut test, first_id)["result"]["stopReason"],
+            END_TURN
+        );
+        let Owner::Adopted { turns, .. } = &test.session().owner else {
+            unreachable!()
+        };
+        assert_eq!(
+            locked(turns)
+                .prompts
+                .iter()
+                .map(|prompt| prompt.group)
+                .collect::<Vec<_>>(),
+            vec![remaining]
+        );
+        publish(&test, second);
+        assert_eq!(
+            response(&mut test, second_id)["result"]["stopReason"],
+            END_TURN
+        );
+        let Owner::Adopted { turns, .. } = &test.session().owner else {
+            unreachable!()
+        };
+        assert!(locked(turns).prompts.is_empty());
+    }
+
+    #[test_case(CompactOutcome::Failed { reason: COMPACT_FAILED.into() }; "failed")]
+    #[test_case(CompactOutcome::Cancelled; "cancelled")]
+    fn compact_completion_preserves_failure_and_cancellation(outcome: CompactOutcome) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let (_, id, message_id) = accepted_compact(&mut test, &requests);
+        test.session_mut().start_pump(no_server(), None);
+        publish(&test, AgentEvent::QueueCompactStarted { id, message_id });
+        publish(
+            &test,
+            AgentEvent::QueueCompactFinished {
+                id,
+                message_id,
+                outcome: outcome.clone(),
+            },
+        );
+        let result = response(&mut test, COMPACT_ID);
+        match outcome {
+            CompactOutcome::Failed { reason } => assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&reason)
+            ),
+            CompactOutcome::Cancelled => assert_eq!(result["result"]["stopReason"], CANCELLED),
+            CompactOutcome::Done => unreachable!(),
+        }
+    }
+
+    #[test_case(false; "cancel")]
+    #[test_case(true; "detach")]
+    fn compact_can_be_withdrawn_before_claim_without_blocking_owner_operations(detach: bool) {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: usize::MAX };
+        let requests = test.adopt_session_control();
+        let (controller, id, message_id) = accepted_compact(&mut test, &requests);
+        if detach {
+            assert!(
+                test.server
+                    .handle_incoming(Incoming::Disconnected(ConnectionId::TEST))
+                    .is_continue()
+            );
+        } else {
+            cancel(&mut test, None);
+        }
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::WithdrawController {
+            controller: actual,
+            reply,
+        })) = control_request(&requests)
+        else {
+            panic!("expected compact controller withdrawal");
+        };
+        assert_eq!(actual, controller.id);
+        reply.send(Ok(QueueWithdrawal {
+            revision: QUEUE_REVISION,
+            removed: vec![QueueRemoval {
+                id,
+                message_id: Some(message_id),
+            }],
+        }));
+        if !detach {
+            let SessionRequest::Command(SessionCommand::CancelRun { reply, .. }) =
+                control_request(&requests)
+            else {
+                panic!("expected cancellation after compact withdrawal");
+            };
+            reply.send(Ok(CancelOutcome::Idle));
+            assert_eq!(
+                response(&mut test, COMPACT_ID)["result"]["stopReason"],
+                "cancelled"
+            );
+            assert!(response(&mut test, CANCEL_ID).get("error").is_none());
+        }
+        settled(&test);
+        let Owner::Adopted { turns, .. } = &test.session().owner else {
+            unreachable!()
+        };
+        assert!(locked(turns).prompts.is_empty());
+    }
 
     #[test]
     fn removing_an_adopted_queue_item_resolves_its_owed_prompt() {
@@ -573,11 +897,16 @@ mod tests {
             panic!("expected a queued prompt");
         };
         let id = QueueItemId::new();
-        reply.send(Ok(if immediate {
-            QueueOutcome::Started { id, run_id: RUN }
-        } else {
-            QueueOutcome::Queued(QueueReceipt { id, position: 0 })
-        }));
+        test.session().owner.events().with_sequence(|sequence| {
+            reply.send(Ok(QueueAdmission {
+                outcome: if immediate {
+                    QueueOutcome::Started { id, run_id: RUN }
+                } else {
+                    QueueOutcome::Queued(QueueReceipt { id, position: 0 })
+                },
+                sequence,
+            }))
+        });
         settled(test);
         (controller, id, input.message_id.unwrap())
     }

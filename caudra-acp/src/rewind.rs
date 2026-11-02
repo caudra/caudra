@@ -283,20 +283,30 @@ mod tests {
 
     use agent_client_protocol_schema::v1::{ErrorCode, ForkSessionRequest};
     use caudra_agent::mentions::Mention;
-    use caudra_agent::session::control::{ControlError, SessionCommand, SessionRequest};
-    use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
+    use caudra_agent::session::control::{
+        CancelOutcome, ControlError, QueueAdmission, QueueOutcome, QueuePrompt, QueueReceipt,
+        QueueRequest, RestoreOutcome, SessionCommand, SessionRequest,
+    };
+    use caudra_agent::{
+        AgentEvent, DoneReason, Envelope, History, ImageMediaType, ImageSource, QueueItemId,
+        StoredSession,
+    };
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::SessionRef;
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
     use url::Url;
 
     use super::*;
     use crate::commands::COMPACT_COMMAND;
+    use crate::dispatch::SESSION_CANCEL_FENCED;
     use crate::errors::SESSION_ENDED;
+    use crate::outbound::{BOUNDARY_METHOD, ConnectionId};
+    use crate::server::{Hosting, Incoming};
     use crate::test_support::{
         FIXTURE_MESSAGE_ID, FIXTURE_SESSION_ID, OFFLINE_SPEC, PDF_DATA, PDF_URI, PROMPT_ID,
-        TestServer, control_request, project_dir, state_dir, web_fixture,
+        TestServer, control_request, no_server, project_dir, state_dir, web_fixture,
     };
     use crate::translate::META_NAMESPACE;
 
@@ -307,6 +317,165 @@ mod tests {
     const FIXTURE_CWD: &str = "/work/project";
     const LINKED_DIR: &str = "src";
     const LINKED_FILE: &str = "src/lib.rs";
+    const RETRY_RUN: u64 = 11;
+    const RETRY_REVISION: u64 = 3;
+    const CANCEL_ID: i64 = 82;
+    const END_TURN: &str = "end_turn";
+    const CANCELLED: &str = "cancelled";
+
+    fn before_prompt() -> BeforePrompt {
+        BeforePrompt {
+            message: CaudraId::generate(),
+            first: CaudraId::generate(),
+            head: None,
+            text: PROMPT_TEXT.into(),
+            images: Vec::new(),
+            documents: Vec::new(),
+        }
+    }
+
+    #[test_case(false; "same_prompt")]
+    #[test_case(true; "edited_prompt")]
+    fn adopted_retry_survives_a_pump_held_back_across_its_rewind_boundary(edited: bool) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let pump = test.session_mut().event_pump(no_server(), None);
+        let message_id = CaudraId::generate();
+        let mut params =
+            json!({"sessionId": test.sid, "_meta": {"caudra": {"messageId": message_id}}});
+        if edited {
+            params["prompt"] = json!([{"type": "text", "text": EDITED_TEXT}]);
+        }
+        test.server.handle_message(request(SESSION_RETRY, params));
+        let SessionRequest::Command(SessionCommand::Rewind { message, reply }) =
+            control_request(&requests)
+        else {
+            panic!("expected owner retry rewind");
+        };
+        assert!(message.is_none());
+        let events = test.session().owner.events().clone();
+        events.reset(
+            Some(test.session().owner.session().id()),
+            RETRY_RUN,
+            RETRY_REVISION,
+        );
+        let before = before_prompt();
+        let previous_message = before.message;
+        reply.send(Ok(RestoreOutcome::Rewound(Box::new(before))));
+        let rewound = test.awaited_message();
+        assert_eq!(rewound["method"], SESSION_REWOUND);
+        assert_eq!(rewound["params"]["messageId"], json!(previous_message));
+        let SessionRequest::Command(SessionCommand::Queue(QueueRequest::Submit {
+            prompt: QueuePrompt::Prepared(input),
+            controller: Some(controller),
+            reply,
+            ..
+        })) = control_request(&requests)
+        else {
+            panic!("expected retry in owner queue");
+        };
+        assert_eq!(input.message_id, Some(message_id));
+        assert_eq!(
+            input.message,
+            if edited { EDITED_TEXT } else { PROMPT_TEXT }
+        );
+        assert!(!controller.label.is_empty());
+        pump.spawn();
+        assert_eq!(test.awaited_message()["method"], BOUNDARY_METHOD);
+        assert!(test.frames.drain().next().is_none());
+        let id = QueueItemId::new();
+        events.with_sequence(|sequence| {
+            reply.send(Ok(QueueAdmission {
+                outcome: QueueOutcome::Queued(QueueReceipt { id, position: 1 }),
+                sequence,
+            }))
+        });
+        for event in [
+            AgentEvent::QueueItemConsumed {
+                id,
+                message_id: Some(message_id),
+                text: input.message.clone(),
+                images: Vec::new(),
+            },
+            AgentEvent::Done {
+                usage: Default::default(),
+                num_turns: 1,
+                reason: DoneReason::EndTurn,
+            },
+        ] {
+            events
+                .publish(Envelope {
+                    event,
+                    run_id: RETRY_RUN,
+                    subagent: None,
+                    workflow: None,
+                    task: None,
+                })
+                .unwrap();
+        }
+        let response = test.awaited_message();
+        assert_eq!(response["id"], PROMPT_ID);
+        assert_eq!(response["result"]["stopReason"], END_TURN);
+    }
+
+    #[test_case(false; "cancel")]
+    #[test_case(true; "detach")]
+    fn adopted_retry_withdrawn_while_rewinding_never_submits_a_replacement(detach: bool) {
+        let mut test = TestServer::with_session();
+        test.server.hosting = Hosting::Shared { budget: usize::MAX };
+        let requests = test.adopt_session_control();
+        test.server
+            .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));
+        let SessionRequest::Command(SessionCommand::Rewind { reply, .. }) =
+            control_request(&requests)
+        else {
+            panic!("expected owner retry rewind");
+        };
+        if detach {
+            assert!(
+                test.server
+                    .handle_incoming(Incoming::Disconnected(ConnectionId::TEST))
+                    .is_continue()
+            );
+        } else {
+            test.server.handle_message(json!({"id": CANCEL_ID, "method": SESSION_CANCEL_FENCED, "params": {"sessionId": test.sid}}));
+            assert_eq!(test.awaited_message()["result"]["stopReason"], CANCELLED);
+        }
+        reply.send(Ok(RestoreOutcome::Rewound(Box::new(before_prompt()))));
+        if !detach {
+            let SessionRequest::Command(SessionCommand::CancelRun { reply, .. }) =
+                control_request(&requests)
+            else {
+                panic!("expected cancellation, not retry admission");
+            };
+            reply.send(Ok(CancelOutcome::Idle));
+        }
+        let (done, arrived) = flume::bounded(1);
+        test.session().owner.dispatch(async move {
+            done.send(()).unwrap();
+        });
+        arrived
+            .recv_timeout(crate::test_support::FRAME_TIMEOUT)
+            .unwrap();
+        assert!(requests.is_empty());
+        assert!(!test.session().busy());
+    }
+
+    #[test]
+    fn adopted_retry_preserves_the_owner_rewind_refusal_and_releases_the_reservation() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server
+            .handle_message(request(SESSION_RETRY, json!({"sessionId": test.sid})));
+        control_request(&requests).reject(ControlError::Rewind(RewindError::NoPrompt));
+        let response = test.awaited_message();
+        assert_eq!(
+            response["error"]["message"],
+            RewindError::NoPrompt.to_string()
+        );
+        assert!(!test.session().busy());
+        assert!(requests.is_empty());
+    }
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})

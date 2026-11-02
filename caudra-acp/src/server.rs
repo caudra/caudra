@@ -1355,7 +1355,8 @@ mod tests {
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
     use caudra_agent::session::control::{
-        ControlReply, SessionCommand, SessionControl, SessionController, SessionRequest,
+        ControlCapabilities, ControlReply, SessionCommand, SessionControl, SessionController,
+        SessionRequest,
     };
     use caudra_agent::session::{SessionEvents, SessionSnapshot};
     use caudra_agent::types::AgentEvent;
@@ -1441,7 +1442,7 @@ mod tests {
                 guard: Some(Box::new(CountingGuard(Arc::clone(&stopped)))),
                 ..AcpRuntime::default()
             };
-            let (control, commands) = SessionController::channel();
+            let (control, commands) = SessionController::channel(ControlCapabilities::all());
             let control = Arc::new(control);
             let native = smol::spawn(async move {
                 while let Ok(request) = commands.recv_async().await {
@@ -1545,7 +1546,7 @@ mod tests {
         let mut test = TestServer::with_session();
         test.server.stopping = true;
         let state = test.session();
-        let (control, _commands) = SessionController::channel();
+        let (control, _commands) = SessionController::channel(ControlCapabilities::all());
         let session = AdoptedSession {
             control: Arc::new(control),
             events: state.owner.events().clone(),

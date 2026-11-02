@@ -26,9 +26,9 @@ use caudra_agent::remote_project_context::{RemoteProjectContext, load_remote_pro
 use caudra_agent::restart::{self, DanglingCall, RestoredWork};
 pub(crate) use caudra_agent::session::control::AgentCommand;
 use caudra_agent::session::control::{
-    AutomationControl, AutomationFuture, ControlError, QueueControl, RunControl, RunController,
-    SessionControl, SessionController, SessionRequest, TaskControl, TaskFuture, TaskOperation,
-    TaskTarget, WorkflowControl, WorkflowFuture,
+    AutomationControl, AutomationFuture, ControlCapabilities, ControlError, QueueControl,
+    RunControl, RunController, SessionControl, SessionController, SessionRequest, TaskControl,
+    TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
 use caudra_agent::tools::{PathLocks, ToolContext};
 use caudra_agent::types::TodoItem;
@@ -326,6 +326,10 @@ impl RunControl for AgentHandles {
 }
 
 impl SessionControl for AgentHandles {
+    fn capabilities(&self) -> ControlCapabilities {
+        self.session_control.capabilities()
+    }
+
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
         self.session_control.request(request)
     }
@@ -967,7 +971,7 @@ fn spawn_agent_internal(
         })
     });
     let (run_control, cmd_rx) = RunController::channel();
-    let (session_control, control_rx) = SessionController::channel();
+    let (session_control, control_rx) = SessionController::channel(ControlCapabilities::all());
     let answers = match &workflow {
         WorkflowSlot::Reuse(current) => current.answer_channel(),
         WorkflowSlot::Fresh(_) => answer_channel(),
@@ -1318,7 +1322,9 @@ mod tests {
         CONFIGURATION_CHANGED_MARKER, CONFIGURATION_RESTORED_PROMPT, ENVIRONMENT_MARKER,
         INSTRUCTIONS_CHANGED_MARKER, INSTRUCTIONS_RESTORED_PROMPT, MEMORY_UPDATED_MARKER,
     };
+    use caudra_agent::session::control::Controller;
     use caudra_agent::tools::TODOWRITE_TOOL_NAME;
+    use caudra_agent::types::CompactOutcome;
     use caudra_agent::{AgentEvent, AgentInput, McpPromptRef, PromptAdmission, QueueDelivery};
     use caudra_automation::host::{Failure, FailureKind};
     use caudra_automation::request::{AutomationRequest, AutomationResponse};
@@ -1393,6 +1399,7 @@ mod tests {
     const COMPACTION_FINISHED: &str = "manual compaction must finish before the next turn";
     const BATCH_PROMPT: &str = "test:batch";
     const BATCH_PROMPT_MISSING: &str = "a batched MCP prompt was not expanded";
+    const COMPACTION_PROVIDER_FAILED: &str = "compaction provider failed";
 
     struct StubProvider(Option<flume::Sender<String>>);
 
@@ -1696,6 +1703,124 @@ mod tests {
         }
     }
 
+    struct ControlledCompactionProvider {
+        requests: flume::Sender<()>,
+        replies: flume::Receiver<Result<StreamResponse, AgentError>>,
+    }
+
+    impl Provider for ControlledCompactionProvider {
+        fn stream_message<'a>(
+            &'a self,
+            _model: &'a Model,
+            _messages: &'a [Message],
+            _system: &'a str,
+            _tools: &'a serde_json::Value,
+            _event_tx: &'a flume::Sender<ProviderEvent>,
+            _opts: RequestOptions,
+            _cache_key: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            Box::pin(async move {
+                self.requests.send(()).map_err(|_| AgentError::Channel)?;
+                self.replies
+                    .recv_async()
+                    .await
+                    .map_err(|_| AgentError::Channel)?
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[test_case(CompactOutcome::Done; "done")]
+    #[test_case(CompactOutcome::Failed { reason: COMPACTION_PROVIDER_FAILED.into() }; "failed")]
+    #[test_case(CompactOutcome::Cancelled; "cancelled")]
+    fn controlled_idle_compaction_publishes_its_own_outcome(expected: CompactOutcome) {
+        smol::block_on(future::race(
+            async {
+                let (requests, received) = flume::unbounded();
+                let (responses, replies) = flume::unbounded();
+                let (handles, _, _) = spawn_with_provider(
+                    Arc::new(ControlledCompactionProvider { requests, replies }),
+                    vec![Message::user(RESUMED_HISTORY_TEXT.into())],
+                    None,
+                    None,
+                    None,
+                );
+                let mut handles = Box::new(handles);
+                handles.publish_settings(Settings {
+                    config: turns_only(),
+                    prompt_profiles: Arc::default(),
+                    mcp: None,
+                });
+                let message_id = CaudraId::generate();
+                let id = handles.queue.push(QueueItem::Compact {
+                    run_id: FIRST_RUN,
+                    message_id: Some(message_id),
+                    controller: Some(Controller {
+                        id: CaudraId::generate(),
+                        label: PROBE_TEXT.into(),
+                    }),
+                });
+                received.recv_async().await.unwrap();
+                match &expected {
+                    CompactOutcome::Done => responses
+                        .send(Ok(StreamResponse {
+                            message: Message {
+                                role: Role::Assistant,
+                                content: vec![ContentBlock::Text {
+                                    text: ANSWER_TEXT.into(),
+                                }],
+                                ..Default::default()
+                            },
+                            stop_reason: Some(StopReason::EndTurn),
+                            ..Default::default()
+                        }))
+                        .unwrap(),
+                    CompactOutcome::Failed { reason } => responses
+                        .send(Err(AgentError::Config {
+                            message: reason.clone(),
+                        }))
+                        .unwrap(),
+                    CompactOutcome::Cancelled => handles
+                        .run_command(AgentCommand::Cancel { run_id: FIRST_RUN })
+                        .unwrap(),
+                }
+                let mut started = false;
+                loop {
+                    let envelope = handles.agent_rx.recv_async().await.unwrap();
+                    match envelope.event {
+                        AgentEvent::QueueCompactStarted {
+                            id: actual,
+                            message_id: actual_message,
+                        } => {
+                            assert!(!started);
+                            started = true;
+                            assert_eq!((actual, actual_message), (id, message_id));
+                        }
+                        AgentEvent::QueueCompactFinished {
+                            id: actual,
+                            message_id: actual_message,
+                            outcome,
+                        } => {
+                            assert!(started);
+                            assert_eq!((actual, actual_message), (id, message_id));
+                            assert_eq!(outcome, expected);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                handles.cancel();
+            },
+            async {
+                Timer::after(LONG_TIMEOUT).await;
+                panic!("{COMPACTION_FINISHED}");
+            },
+        ));
+    }
+
     #[test_case(false; "summarized_reminders")]
     #[test_case(true; "retained_reminders")]
     fn manual_compaction_refreshes_standing_context_without_an_extra_turn(retained: bool) {
@@ -1730,7 +1855,7 @@ mod tests {
             prompt_profiles: Arc::default(),
             mcp: None,
         });
-        handles.queue.push(QueueItem::Compact { run_id: FIRST_RUN });
+        handles.queue.push(QueueItem::compact(FIRST_RUN));
         let events = finished_events(&handles);
         received.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST);
         assert!(received.is_empty());
@@ -1899,9 +2024,7 @@ mod tests {
             provider: Arc::clone(&selected.provider),
             home: None,
         }));
-        handles
-            .queue
-            .push(QueueItem::Compact { run_id: app.run_id });
+        handles.queue.push(QueueItem::compact(app.run_id));
         let events = finished_events(&handles);
         received.recv_timeout(LONG_TIMEOUT).expect(NO_REQUEST);
         let prompt = handles.btw_prompt.load_full();

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -14,6 +15,7 @@ use caudra_storage::sessions::{SessionLease, StoredMode};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_workflow::{WorkflowError, WorkflowRequest, WorkflowResponse};
 use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
+use strum::{EnumIter, IntoEnumIterator};
 
 use crate::agent::aside::AsideReply;
 use crate::automation::handle::AutomationHandle;
@@ -39,6 +41,18 @@ pub enum AgentCommand {
     CacheWarming(CacheWarmingMode),
 }
 
+impl AgentCommand {
+    pub fn capability(&self) -> UnsupportedControl {
+        match self {
+            Self::Cancel { .. } => UnsupportedControl::CancelRun,
+            Self::CancelAll => UnsupportedControl::CancelAll,
+            Self::CancelSubagent { .. } => UnsupportedControl::CancelSubagent,
+            Self::RetryNow => UnsupportedControl::RetryNow,
+            Self::PrefixChanged | Self::CacheWarming(_) => UnsupportedControl::CacheWarming,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum CancelTarget {
     Current,
@@ -52,8 +66,32 @@ pub enum CancelOutcome {
     Idle,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, EnumIter, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
 pub enum UnsupportedControl {
+    #[error("send a prompt")]
+    Input,
+    #[error("compact conversation history")]
+    Compact,
+    #[error("rename the conversation")]
+    Title,
+    #[error("answer a pending question")]
+    Answer,
+    #[error("rewind conversation history")]
+    Rewind,
+    #[error("cancel running work")]
+    CancelAll,
+    #[error("cancel a subagent")]
+    CancelSubagent,
+    #[error("control prompt cache warming")]
+    CacheWarming,
+    #[error("guide a task")]
+    TaskGuidance,
+    #[error("change goal continuation settings")]
+    GoalState,
+    #[error("control workflows")]
+    Workflow,
+    #[error("control automations")]
+    Automation,
     #[error("cancel a specific run")]
     CancelRun,
     #[error("retry immediately")]
@@ -96,6 +134,27 @@ pub enum UnsupportedControl {
     Mcp,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ControlCapabilities(BTreeSet<UnsupportedControl>);
+
+impl ControlCapabilities {
+    pub fn all() -> Self {
+        Self::matching(|_| true)
+    }
+
+    pub fn matching(supported: impl Fn(&UnsupportedControl) -> bool) -> Self {
+        Self(UnsupportedControl::iter().filter(supported).collect())
+    }
+
+    pub fn supports(&self, capability: &UnsupportedControl) -> bool {
+        self.0.contains(capability)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &UnsupportedControl> {
+        self.0.iter()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     #[error("The session has ended")]
@@ -129,7 +188,9 @@ pub enum ControlError {
 impl From<ControlError> for WorkflowError {
     fn from(error: ControlError) -> Self {
         match error {
-            ControlError::Closed => Self::Unavailable,
+            ControlError::Closed | ControlError::Unsupported(UnsupportedControl::Workflow) => {
+                Self::Unavailable
+            }
             ControlError::Workflow(error) => error,
             error => Self::Internal(error.to_string()),
         }
@@ -139,7 +200,9 @@ impl From<ControlError> for WorkflowError {
 impl From<ControlError> for AutomationError {
     fn from(error: ControlError) -> Self {
         match error {
-            ControlError::Closed => Self::Unavailable,
+            ControlError::Closed | ControlError::Unsupported(UnsupportedControl::Automation) => {
+                Self::Unavailable
+            }
             ControlError::Automation(error) => error,
             error => Self::Internal(error.to_string()),
         }
@@ -594,6 +657,60 @@ impl From<TaskCard> for TaskGuideReceipt {
 }
 
 impl SessionCommand {
+    pub fn capability(&self) -> UnsupportedControl {
+        match self {
+            Self::SetModel { .. }
+            | Self::SetMode { .. }
+            | Self::SetThinking { .. }
+            | Self::SetFast { .. } => UnsupportedControl::SelectSettings,
+            Self::Rewind { .. } => UnsupportedControl::Rewind,
+            Self::Revert { .. } => UnsupportedControl::Revert,
+            Self::Unrevert { .. } => UnsupportedControl::Unrevert,
+            Self::Fork { .. } => UnsupportedControl::Fork,
+            Self::RebindWorkspace { target, .. } => match target.as_ref() {
+                WorkspaceRebindTarget::Local { .. } => UnsupportedControl::LocalWorkspace,
+                WorkspaceRebindTarget::Remote { .. } => UnsupportedControl::RemoteWorkspace,
+            },
+            Self::Aside(_) => UnsupportedControl::AsideThreads,
+            Self::Goal(GoalRequest::Set { .. })
+            | Self::Autopilot {
+                request: AutopilotRequest::Engage { goal: Some(_) },
+                ..
+            } => UnsupportedControl::GoalAdmission,
+            Self::Goal(_) => UnsupportedControl::GoalState,
+            Self::Autopilot { .. } => UnsupportedControl::Autopilot,
+            Self::Queue(_) => UnsupportedControl::Queue,
+            Self::GuideTask { message, .. }
+                if !message.images.is_empty()
+                    || !message.mentions.is_empty()
+                    || !message.commits.is_empty() =>
+            {
+                UnsupportedControl::TaskAttachments
+            }
+            Self::GuideTask { .. } => UnsupportedControl::TaskGuidance,
+            Self::RunLearner { .. } => UnsupportedControl::Learner,
+            Self::Conversation {
+                command: LiveCommand::Switch(_),
+                ..
+            } => UnsupportedControl::LiveSwitch,
+            Self::Conversation {
+                command: LiveCommand::RetryNow,
+                ..
+            } => UnsupportedControl::RetryNow,
+            Self::SendInput { .. } => UnsupportedControl::Input,
+            Self::Compact { .. } => UnsupportedControl::Compact,
+            Self::Run { command, .. } => command.capability(),
+            Self::CancelRun { .. } => UnsupportedControl::CancelRun,
+            Self::SetTitle { .. } => UnsupportedControl::Title,
+            Self::Answer { .. } => UnsupportedControl::Answer,
+            Self::ResetHistory { .. } => UnsupportedControl::ResetHistory,
+            Self::SwitchProfile { .. } => UnsupportedControl::SwitchProfile,
+            Self::ReloadSettings { .. } => UnsupportedControl::ReloadSettings,
+            Self::Mcp { .. } => UnsupportedControl::Mcp,
+            Self::AutomationSignal { .. } => UnsupportedControl::Automation,
+        }
+    }
+
     pub fn reject(self, error: ControlError) {
         match self {
             Self::SetModel { reply, .. } => reply.send(Err(error)),
@@ -627,6 +744,15 @@ impl SessionCommand {
 }
 
 impl SessionRequest {
+    pub fn capability(&self) -> UnsupportedControl {
+        match self {
+            Self::Command(command) => command.capability(),
+            Self::Task { .. } => UnsupportedControl::Tasks,
+            Self::Workflow { .. } => UnsupportedControl::Workflow,
+            Self::Automation { .. } => UnsupportedControl::Automation,
+        }
+    }
+
     pub fn reject(self, error: ControlError) {
         match self {
             Self::Command(command) => command.reject(error),
@@ -638,21 +764,35 @@ impl SessionRequest {
 }
 
 pub trait SessionControl: RunControl + TaskControl + WorkflowControl + AutomationControl {
+    fn capabilities(&self) -> ControlCapabilities;
     fn request(&self, request: SessionRequest) -> Result<(), ControlError>;
 }
 
 #[derive(Clone)]
-pub struct SessionController(flume::Sender<SessionRequest>);
+pub struct SessionController {
+    sender: flume::Sender<SessionRequest>,
+    capabilities: ControlCapabilities,
+}
 
 impl SessionController {
-    pub fn channel() -> (Self, flume::Receiver<SessionRequest>) {
+    pub fn channel(capabilities: ControlCapabilities) -> (Self, flume::Receiver<SessionRequest>) {
         let (sender, receiver) = flume::unbounded();
-        (Self(sender), receiver)
+        (
+            Self {
+                sender,
+                capabilities,
+            },
+            receiver,
+        )
     }
 }
 
 impl RunControl for SessionController {
     fn run_command(&self, command: AgentCommand) -> Result<(), ControlError> {
+        let capability = command.capability();
+        if !self.capabilities.supports(&capability) {
+            return Err(ControlError::Unsupported(capability));
+        }
         self.request(
             SessionCommand::Run {
                 command,
@@ -722,8 +862,19 @@ impl AutomationControl for SessionController {
 }
 
 impl SessionControl for SessionController {
+    fn capabilities(&self) -> ControlCapabilities {
+        self.capabilities.clone()
+    }
+
     fn request(&self, request: SessionRequest) -> Result<(), ControlError> {
-        self.0.try_send(request).map_err(|_| ControlError::Closed)
+        let capability = request.capability();
+        if !self.capabilities.supports(&capability) {
+            request.reject(ControlError::Unsupported(capability));
+            return Ok(());
+        }
+        self.sender
+            .try_send(request)
+            .map_err(|_| ControlError::Closed)
     }
 }
 
@@ -803,6 +954,12 @@ pub enum QueueOutcome {
     Refused(QueueRefusal),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueAdmission {
+    pub outcome: QueueOutcome,
+    pub sequence: u64,
+}
+
 pub enum QueuePrompt {
     Draft(QueuedMessage),
     Prepared(Box<AgentInput>),
@@ -820,7 +977,12 @@ pub enum QueueRequest {
         prompt: QueuePrompt,
         admission: PromptAdmission,
         controller: Option<Controller>,
-        reply: ControlReply<QueueOutcome>,
+        reply: ControlReply<QueueAdmission>,
+    },
+    Compact {
+        message_id: CaudraId,
+        controller: Controller,
+        reply: ControlReply<QueueAdmission>,
     },
     Edit {
         id: QueueItemId,
@@ -906,6 +1068,7 @@ impl QueueRequest {
             Self::List { .. }
             | Self::WithdrawController { .. }
             | Self::Submit { .. }
+            | Self::Compact { .. }
             | Self::Pause { .. }
             | Self::SetDelivery { .. } => None,
         }
@@ -916,6 +1079,7 @@ impl QueueRequest {
             Self::List { reply } => reply.send(Err(error)),
             Self::WithdrawController { reply, .. } => reply.send(Err(error)),
             Self::Submit { reply, .. } => reply.send(Err(error)),
+            Self::Compact { reply, .. } => reply.send(Err(error)),
             Self::BeginEdit { reply, .. } => reply.send(Err(error)),
             Self::Remove { reply, .. } => reply.send(Err(error)),
             Self::Edit { reply, .. }
@@ -961,20 +1125,30 @@ pub enum QueueItem {
     },
     Compact {
         run_id: u64,
+        message_id: Option<CaudraId>,
+        controller: Option<Controller>,
     },
 }
 
 impl QueueItem {
+    pub fn compact(run_id: u64) -> Self {
+        Self::Compact {
+            run_id,
+            message_id: None,
+            controller: None,
+        }
+    }
+
     pub fn message_id(&self) -> Option<CaudraId> {
         match self {
             Self::Message { input, .. } => input.message_id,
-            Self::Compact { .. } => None,
+            Self::Compact { message_id, .. } => *message_id,
         }
     }
 
     pub fn run_id(&self) -> u64 {
         match self {
-            Self::Message { run_id, .. } | Self::Compact { run_id } => *run_id,
+            Self::Message { run_id, .. } | Self::Compact { run_id, .. } => *run_id,
         }
     }
 }
@@ -1030,8 +1204,9 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        AgentCommand, ControlError, RunControl, RunController, SessionCommand, SessionControl,
-        SessionController, SessionRequest,
+        AgentCommand, AutomationControl, ControlCapabilities, ControlError, ControlReply,
+        RunControl, RunController, SessionCommand, SessionControl, SessionController,
+        SessionRequest, UnsupportedControl, WorkflowControl,
     };
 
     const WORKFLOW_RUN: &str = "controlled-workflow";
@@ -1041,6 +1216,62 @@ mod tests {
     const AUTOMATION_NAME: &str = "controlled-automation";
     const AUTOMATION_STORAGE_ERROR: &str = "automation storage unavailable";
     const NO_AUTOMATION_REPLY: &str = "automation control did not reply";
+
+    #[test_case(false; "unsupported")]
+    #[test_case(true; "supported")]
+    fn declared_capabilities_gate_commands_before_the_owner(supported: bool) {
+        let capabilities = ControlCapabilities::matching(|capability| {
+            supported && *capability == UnsupportedControl::Title
+        });
+        let (controller, requests) = SessionController::channel(capabilities.clone());
+        assert_eq!(controller.capabilities(), capabilities);
+        let (reply, response) = ControlReply::channel();
+        controller
+            .request(
+                SessionCommand::SetTitle {
+                    title: WORKFLOW_RUN.into(),
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        if supported {
+            let SessionRequest::Command(SessionCommand::SetTitle { title, reply }) =
+                requests.try_recv().unwrap()
+            else {
+                panic!("declared title control did not reach its owner");
+            };
+            assert_eq!(title, WORKFLOW_RUN);
+            assert!(response.is_empty());
+            reply.send(Ok(()));
+            assert!(matches!(response.try_recv(), Ok(Ok(()))));
+        } else {
+            assert!(requests.is_empty());
+            assert!(matches!(
+                response.try_recv(),
+                Ok(Err(ControlError::Unsupported(UnsupportedControl::Title)))
+            ));
+        }
+        assert!(matches!(
+            controller.run_command(AgentCommand::RetryNow),
+            Err(ControlError::Unsupported(UnsupportedControl::RetryNow))
+        ));
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn unavailable_runtime_capabilities_keep_their_typed_domain_error() {
+        let (controller, requests) = SessionController::channel(ControlCapabilities::default());
+        assert_eq!(
+            smol::block_on(controller.workflow_control(WorkflowRequest::List)),
+            Err(WorkflowError::Unavailable)
+        );
+        assert_eq!(
+            smol::block_on(controller.automation_control(AutomationRequest::List)),
+            Err(AutomationError::Unavailable)
+        );
+        assert!(requests.is_empty());
+    }
 
     #[test]
     fn run_controller_reports_closed_receiver() {
@@ -1059,7 +1290,7 @@ mod tests {
     fn workflow_control_keeps_the_request_and_typed_result(
         expected: Result<WorkflowResponse, WorkflowError>,
     ) {
-        let (controller, requests) = SessionController::channel();
+        let (controller, requests) = SessionController::channel(ControlCapabilities::all());
         let control: &dyn SessionControl = &controller;
         let result = smol::block_on(future::race(
             async {
@@ -1095,7 +1326,7 @@ mod tests {
 
     #[test]
     fn workflow_controller_reports_closed_receiver() {
-        let (controller, receiver) = SessionController::channel();
+        let (controller, receiver) = SessionController::channel(ControlCapabilities::all());
         drop(receiver);
         let control: &dyn SessionControl = &controller;
 
@@ -1110,7 +1341,7 @@ mod tests {
     fn automation_control_keeps_signal_order_and_typed_result(
         expected: Result<AutomationResponse, AutomationError>,
     ) {
-        let (controller, requests) = SessionController::channel();
+        let (controller, requests) = SessionController::channel(ControlCapabilities::all());
         let control: &dyn SessionControl = &controller;
         control.automation_signal(SessionSignal::Pause {
             by: PauseSource::User,
@@ -1163,7 +1394,7 @@ mod tests {
 
     #[test]
     fn automation_controller_reports_closed_receiver() {
-        let (controller, receiver) = SessionController::channel();
+        let (controller, receiver) = SessionController::channel(ControlCapabilities::all());
         drop(receiver);
         let control: &dyn SessionControl = &controller;
 

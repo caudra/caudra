@@ -3566,6 +3566,8 @@ impl EventPump {
             | AgentEvent::QueueItemConsumed { .. }
             | AgentEvent::QueueBatchConsumed { .. }
             | AgentEvent::QueueItemRemoved { .. }
+            | AgentEvent::QueueCompactStarted { .. }
+            | AgentEvent::QueueCompactFinished { .. }
             | AgentEvent::TaskGuidanceQueued { .. }
             | AgentEvent::QueueDrained
             | AgentEvent::Compacting

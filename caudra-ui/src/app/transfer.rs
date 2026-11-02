@@ -1111,7 +1111,7 @@ mod tests {
         });
         ready.recv_timeout(TIMEOUT).unwrap();
         let (queued, dispatch) = queue();
-        queued.push(QueueItem::Compact { run_id: 1 });
+        queued.push(QueueItem::compact(1));
         assert!(dispatch.claim_idle(0).is_empty());
         assert_eq!(queued.len(), 1);
         let mut other = test_app();

@@ -7,10 +7,10 @@ use caudra_agent::headless::TitleError;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     CancelOutcome, CancelTarget, ControlError, ControlReply, Controller, GoalAdmission,
-    GoalRequest, LiveCommand, QueueControl, QueueDraft, QueueItem, QueueListing, QueueOutcome,
-    QueuePrompt, QueueRefusal, QueueRequest, QueueWithdrawal, RestoreOutcome, RunControl,
-    SessionCommand, SessionControl, SessionModel, SessionRequest, TaskOperation, TaskTarget,
-    UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
+    GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueDraft, QueueItem, QueueListing,
+    QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueueWithdrawal,
+    RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest,
+    TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
@@ -476,9 +476,7 @@ impl SessionRuntime {
             }
             SessionCommand::Compact { reply } => {
                 self.reset_run_notifications();
-                self.handles.queue.push(QueueItem::Compact {
-                    run_id: self.app.run_id,
-                });
+                self.handles.queue.push(QueueItem::compact(self.app.run_id));
                 reply.send(Ok(()));
             }
             SessionCommand::Run { command, reply } => {
@@ -617,6 +615,30 @@ impl SessionRuntime {
                     removed,
                 }));
             }
+            QueueRequest::Compact {
+                message_id,
+                controller,
+                reply,
+            } => {
+                if !self.app.queue.is_connected() {
+                    reply.send(Err(ControlError::Closed));
+                    return;
+                }
+                let _dispatch = queue.lock_dispatch();
+                self.reset_run_notifications();
+                let id = queue.push(QueueItem::Compact {
+                    run_id: self.app.run_id,
+                    message_id: Some(message_id),
+                    controller: Some(controller),
+                });
+                self.reply_queue_admission(
+                    reply,
+                    QueueOutcome::Queued(QueueReceipt {
+                        id,
+                        position: queue.len(),
+                    }),
+                );
+            }
             QueueRequest::Submit {
                 prompt,
                 admission,
@@ -624,7 +646,7 @@ impl SessionRuntime {
                 reply,
             } => {
                 if !self.app.queue.is_connected() {
-                    reply.send(Ok(QueueOutcome::Refused(QueueRefusal::Closed)));
+                    self.reply_queue_admission(reply, QueueOutcome::Refused(QueueRefusal::Closed));
                     return;
                 }
                 let outcome = match prompt {
@@ -679,7 +701,7 @@ impl SessionRuntime {
                         return;
                     }
                 };
-                reply.send(Ok(result));
+                self.reply_queue_admission(reply, result);
             }
             QueueRequest::Edit {
                 id, input, reply, ..
@@ -724,6 +746,12 @@ impl SessionRuntime {
             }
             QueueRequest::Hold { id, reply, .. } => reply.send(Ok(self.app.queue.hold_item(id))),
         }
+    }
+
+    fn reply_queue_admission(&self, reply: ControlReply<QueueAdmission>, outcome: QueueOutcome) {
+        self.handles.events.with_sequence(|sequence| {
+            reply.send(Ok(QueueAdmission { outcome, sequence }));
+        });
     }
 
     fn apply_goal_request(&mut self, request: GoalRequest) {
@@ -1001,11 +1029,11 @@ mod tests {
     use caudra_agent::session::control::{
         AgentCommand, AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt,
         AutopilotRequest, CancelOutcome, CancelTarget, ControlError, ControlReply, Controller,
-        GoalAdmission, GoalRequest, LiveCommand, QueueControl, QueueItem, QueueLane, QueueOutcome,
-        QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest, QueuedMessage,
-        RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunController, SessionCommand,
-        SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState, TaskOperation,
-        TaskTarget, WorkspaceRebindTarget,
+        GoalAdmission, GoalRequest, LiveCommand, QueueAdmission, QueueControl, QueueItem,
+        QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal, QueueRequest,
+        QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome, RunController,
+        SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
+        TaskOperation, TaskTarget, WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
@@ -1512,7 +1540,7 @@ mod tests {
             }) if session_id == blocker
         ));
         assert!(matches!(
-            pushed.try_recv().unwrap().unwrap(),
+            pushed.try_recv().unwrap().unwrap().outcome,
             QueueOutcome::Queued(_)
         ));
         assert_eq!(sessions[0].app.state.session.messages(), items);
@@ -1761,7 +1789,7 @@ mod tests {
         assert!(prepare_workspace_rebind(&mut sessions, &ctx).is_err());
 
         assert!(matches!(
-            pushed.try_recv().unwrap().unwrap(),
+            pushed.try_recv().unwrap().unwrap().outcome,
             QueueOutcome::Queued(_)
         ));
         assert!(matches!(titled.try_recv(), Ok(Ok(()))));
@@ -1803,7 +1831,7 @@ mod tests {
         drop(transitions);
         runtime.drain_pending_control(&ctx).unwrap();
         assert!(matches!(
-            pushed.try_recv().unwrap().unwrap(),
+            pushed.try_recv().unwrap().unwrap().outcome,
             QueueOutcome::Started { .. }
         ));
         for session in sessions {
@@ -2210,6 +2238,77 @@ mod tests {
         (runtime, ctx, receiver)
     }
 
+    #[test_case(false; "claim")]
+    #[test_case(true; "withdraw")]
+    fn controlled_compact_admission_preserves_owner_queue_identity(withdraw: bool) {
+        let (runtime, ctx, receiver) = queue_runtime();
+        let mut runtime = Box::new(runtime);
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: EARLIER_TITLE.into(),
+        };
+        let message_id = CaudraId::generate();
+        let receipt = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::Compact {
+                        message_id,
+                        controller: controller.clone(),
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+        let entries = runtime.app.queue.snapshot_entries();
+        let QueueOutcome::Queued(receipt) = receipt.outcome else {
+            panic!("expected queued compact receipt");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(receipt.id, entries[0].id);
+        assert_eq!(receipt.position, 1);
+        assert_eq!(entries[0].message_id, Some(message_id));
+        assert_eq!(entries[0].controller, Some(controller.clone()));
+        assert_eq!(entries[0].lane, QueueLane::Compact);
+        if withdraw {
+            let removed = runtime
+                .control(
+                    |reply| {
+                        SessionCommand::Queue(QueueRequest::WithdrawController {
+                            controller: controller.id,
+                            reply,
+                        })
+                    },
+                    &ctx,
+                )
+                .unwrap();
+            assert_eq!(removed.removed.len(), 1);
+            assert_eq!(removed.removed[0].id, receipt.id);
+            assert_eq!(removed.removed[0].message_id, Some(message_id));
+            assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
+        } else {
+            let claimed = receiver.claim_idle(runtime.app.run_id);
+            let [
+                (
+                    id,
+                    QueueItem::Compact {
+                        message_id: actual_message,
+                        controller: actual_controller,
+                        run_id,
+                    },
+                ),
+            ] = claimed.as_slice()
+            else {
+                panic!("expected identified compact queue entry");
+            };
+            assert_eq!(*id, receipt.id);
+            assert_eq!(*actual_message, Some(message_id));
+            assert_eq!(*actual_controller, Some(controller));
+            assert_eq!(*run_id, runtime.app.run_id);
+        }
+        runtime.handles.cancel();
+    }
+
     #[cfg(unix)]
     mod adopted_queue {
         use std::future::Future;
@@ -2529,7 +2628,7 @@ mod tests {
         }
     }
 
-    fn queue_submit(text: &str, reply: ControlReply<QueueOutcome>) -> SessionCommand {
+    fn queue_submit(text: &str, reply: ControlReply<QueueAdmission>) -> SessionCommand {
         SessionCommand::Queue(QueueRequest::Submit {
             prompt: QueuePrompt::Draft(queued_message(text)),
             admission: PromptAdmission::Queue,
@@ -2547,9 +2646,10 @@ mod tests {
         lane: &QueueLane,
     ) -> QueueItemId {
         if *lane == QueueLane::Compact {
-            return runtime.handles.queue.push(QueueItem::Compact {
-                run_id: runtime.app.run_id,
-            });
+            return runtime
+                .handles
+                .queue
+                .push(QueueItem::compact(runtime.app.run_id));
         }
         let input = runtime
             .app
@@ -2833,6 +2933,7 @@ mod tests {
                 &ctx,
             )
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -2945,6 +3046,7 @@ mod tests {
         let QueueOutcome::Queued(item) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -3029,6 +3131,7 @@ mod tests {
         let QueueOutcome::Queued(item) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -3086,6 +3189,7 @@ mod tests {
         let QueueOutcome::Queued(item) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -3150,6 +3254,7 @@ mod tests {
                 &ctx,
             )
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -3211,7 +3316,7 @@ mod tests {
             [REMOTE_PROMPT, LOCAL_PROMPT]
         );
         assert_eq!(
-            remote.try_recv().unwrap().unwrap(),
+            remote.try_recv().unwrap().unwrap().outcome,
             QueueOutcome::Queued(QueueReceipt {
                 id: entries[0].id,
                 position: 1
@@ -3219,7 +3324,7 @@ mod tests {
         );
         if let Some(local) = local {
             assert_eq!(
-                local,
+                local.outcome,
                 QueueOutcome::Queued(QueueReceipt {
                     id: entries[1].id,
                     position: 2
@@ -3263,12 +3368,14 @@ mod tests {
         let QueueOutcome::Queued(remote) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
         let QueueOutcome::Queued(local) = runtime
             .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -3415,7 +3522,8 @@ mod tests {
         assert_eq!(
             runtime
                 .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
-                .unwrap(),
+                .unwrap()
+                .outcome,
             QueueOutcome::Refused(expected)
         );
         assert_eq!(runtime.app.run_id, run_id);
@@ -3468,7 +3576,8 @@ mod tests {
         assert_eq!(
             runtime
                 .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
-                .unwrap(),
+                .unwrap()
+                .outcome,
             QueueOutcome::Refused(expected)
         );
         assert_eq!(runtime.app.run_id, run_id);
@@ -3503,7 +3612,8 @@ mod tests {
                 },
                 &ctx,
             )
-            .unwrap();
+            .unwrap()
+            .outcome;
 
         match admission {
             PromptAdmission::Queue => {
@@ -3552,6 +3662,7 @@ mod tests {
         let QueueOutcome::Queued(first) = runtime
             .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
             .unwrap()
+            .outcome
         else {
             panic!("{EXPECTED_QUEUED}");
         };
@@ -4010,7 +4121,7 @@ mod tests {
         assert!(runtime.app.shell.drain_results().is_empty());
         let second = receiver.claim_idle(run_id);
         assert!(
-            matches!(second.as_slice(), [(_, QueueItem::Compact { run_id: queued })] if *queued == run_id)
+            matches!(second.as_slice(), [(_, QueueItem::Compact { run_id: queued, .. })] if *queued == run_id)
         );
         assert!(runtime.handles.queue.is_empty());
         runtime.handles.cancel();

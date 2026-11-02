@@ -83,7 +83,7 @@ trait QueueItemExt {
 impl QueueItemExt for QueueItem {
     fn set_run_id(&mut self, next: u64) {
         match self {
-            Self::Message { run_id, .. } | Self::Compact { run_id } => *run_id = next,
+            Self::Message { run_id, .. } | Self::Compact { run_id, .. } => *run_id = next,
         }
     }
 
@@ -155,7 +155,13 @@ impl QueueItemExt for QueueItem {
     fn into_extracted_command(self, id: QueueItemId) -> ExtractedCommand {
         match self {
             Self::Message { input, run_id, .. } => ExtractedCommand::Interrupt(input, run_id, id),
-            Self::Compact { run_id } => ExtractedCommand::Compact(run_id),
+            Self::Compact {
+                run_id, message_id, ..
+            } => ExtractedCommand::Compact {
+                run_id,
+                id,
+                message_id,
+            },
         }
     }
 
@@ -546,7 +552,9 @@ impl QueueSender {
                     controller.clone(),
                     text.clone(),
                 ),
-                QueueItem::Compact { .. } => (QueueLane::Compact, None, COMPACT_LABEL.into()),
+                QueueItem::Compact { controller, .. } => {
+                    (QueueLane::Compact, controller.clone(), COMPACT_LABEL.into())
+                }
             };
             QueueEntrySnapshot {
                 id,
@@ -1313,7 +1321,7 @@ mod tests {
         if next_first {
             sender.push(msg(false));
         }
-        sender.push(QueueItem::Compact { run_id: 0 });
+        sender.push(QueueItem::compact(0));
         assert_eq!(receiver.claim_idle(0).is_empty(), next_first);
     }
 
@@ -1467,7 +1475,7 @@ mod tests {
 
     #[test_case(msg(false),                       true  ; "deferred_message_visible")]
     #[test_case(msg(true),                        false ; "displayed_message_hidden")]
-    #[test_case(QueueItem::Compact { run_id: 0 }, true  ; "compact_visible")]
+    #[test_case(QueueItem::compact(0), true  ; "compact_visible")]
     fn panel_visibility(item: QueueItem, visible: bool) {
         let (tx, _rx) = queue();
         tx.push(item);
@@ -1523,7 +1531,7 @@ mod tests {
     #[test]
     fn compact_is_a_hard_barrier_for_together_claim() {
         let (tx, rx) = queue();
-        tx.push(QueueItem::Compact { run_id: 0 });
+        tx.push(QueueItem::compact(0));
         tx.push(msg(false));
         tx.push(msg(false));
         tx.set_delivery(QueueDelivery::TogetherNextTurn);
@@ -1539,7 +1547,7 @@ mod tests {
     #[test]
     fn claimed_work_stays_processing_until_cleared() {
         let (tx, rx) = queue();
-        tx.push(QueueItem::Compact { run_id: 0 });
+        tx.push(QueueItem::compact(0));
 
         assert!(!tx.is_processing());
         assert_eq!(rx.claim_idle(0).len(), 1);

@@ -935,7 +935,7 @@ impl EventPump {
                     }
                     outbound.boundary(&sid, &snapshot);
                     if let PumpSource::Adopted { turns, .. } = &source {
-                        locked(turns).close(&outbound, session_ended());
+                        locked(turns).boundary(snapshot.sequence, &outbound);
                     }
                     turn_run = None;
                     answerless.clear();
@@ -1108,6 +1108,20 @@ impl EventPump {
                         && let Some(message_id) = message_id
                     {
                         locked(turns).withdrawn([message_id], &outbound);
+                    }
+                    continue;
+                }
+                AgentEvent::QueueCompactStarted { message_id, .. } => {
+                    turn.consumed(Some(message_id), run_id);
+                    continue;
+                }
+                AgentEvent::QueueCompactFinished {
+                    message_id,
+                    outcome,
+                    ..
+                } => {
+                    if let PumpSource::Adopted { turns, .. } = &source {
+                        locked(turns).compact_finished(message_id, outcome, &outbound);
                     }
                     continue;
                 }

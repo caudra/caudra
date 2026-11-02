@@ -302,6 +302,13 @@ impl SessionEvents {
         lock(&self.0).snapshot()
     }
 
+    /// Completes an owner admission in publication order. The callback must
+    /// not publish events or call another method on this hub.
+    pub fn with_sequence<T>(&self, admission: impl FnOnce(u64) -> T) -> T {
+        let state = lock(&self.0);
+        admission(state.snapshot.sequence)
+    }
+
     pub fn track_queue(&self, revision: QueueRevision) {
         lock(&self.0).queue_revision = Some(revision);
     }

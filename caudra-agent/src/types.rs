@@ -3181,6 +3181,26 @@ pub enum AutopilotEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CompactOutcome {
+    Done,
+    Failed { reason: String },
+    Cancelled,
+}
+
+impl CompactOutcome {
+    pub fn of(result: &Result<(), AgentError>) -> Self {
+        match result {
+            Ok(()) => Self::Done,
+            Err(AgentError::Cancelled) => Self::Cancelled,
+            Err(error) => Self::Failed {
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -3416,6 +3436,15 @@ pub enum AgentEvent {
     QueueItemRemoved {
         id: crate::QueueItemId,
         message_id: Option<CaudraId>,
+    },
+    QueueCompactStarted {
+        id: crate::QueueItemId,
+        message_id: CaudraId,
+    },
+    QueueCompactFinished {
+        id: crate::QueueItemId,
+        message_id: CaudraId,
+        outcome: CompactOutcome,
     },
     /// The agent queued guidance on a running task's steering queue, which a
     /// task chat shows as waiting until the task consumes it. With

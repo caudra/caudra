@@ -3969,6 +3969,7 @@ impl<'t> EventLoop<'t> {
                 })
             })
             .map_err(|error| error.to_string())?
+            .outcome
         {
             QueueOutcome::Started { .. } => Ok(json!("started")),
             QueueOutcome::Queued(_) => Ok(json!("queued")),

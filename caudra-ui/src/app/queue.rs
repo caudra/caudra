@@ -1943,9 +1943,7 @@ impl App {
         let Some(ref shared) = self.queue.shared else {
             return;
         };
-        shared.push(QueueItem::Compact {
-            run_id: self.run_id,
-        });
+        shared.push(QueueItem::compact(self.run_id));
     }
 
     /// Agent reached a deferred message: time to draw the bubble. Restored
