@@ -68,7 +68,7 @@ impl App {
         let Some(interruption) =
             Interruption::new(work, dangling, open_run, self.state.session.updated_at)
         else {
-            self.state.session_mut().meta.open_run = None;
+            self.state.session_mut().set_open_run(None);
             return;
         };
         let choice = interruption.choice(
@@ -91,7 +91,7 @@ impl App {
         let wakes_main = interruption.main == MainState::AwaitingBackground;
         if choice == ResumeInterrupted::Off || !(interruption.resumable() || wakes_main) {
             self.abandon_code_runs(code_resumes.into_iter().map(|run| run.run_id).collect());
-            self.state.session_mut().meta.open_run = None;
+            self.state.session_mut().set_open_run(None);
             if let Some(nudge) = interruption.main_nudge(false) {
                 self.resume_preamble = Some(Message::synthetic(nudge));
             }
@@ -140,12 +140,12 @@ impl App {
                 self.start_run(input, String::new(), StartedBy::Resume)
             }
             MainState::AwaitingBackground if !jobs.is_empty() => {
-                self.state.session_mut().meta.open_run = None;
+                self.state.session_mut().set_open_run(None);
                 self.resume_preamble = nudge;
                 Vec::new()
             }
             MainState::AwaitingBackground | MainState::Idle => {
-                self.state.session_mut().meta.open_run = None;
+                self.state.session_mut().set_open_run(None);
                 match nudge {
                     Some(nudge) => self.start_mailbox_run(vec![nudge], StartedBy::Resume),
                     None => Vec::new(),
@@ -166,7 +166,7 @@ impl App {
             resumed,
             SystemClock::new().now_ms(),
         );
-        self.state.session_mut().meta.open_run = Some(run);
+        self.state.session_mut().set_open_run(Some(run));
         if !resumed {
             self.interrupted = None;
             self.resume_due = false;
@@ -186,8 +186,8 @@ impl App {
     /// cut off stays open for the next start.
     pub(super) fn settle_open_run(&mut self) {
         if self.state.session.meta.open_run.is_some() {
-            let meta = &mut self.state.session_mut().meta;
-            meta.open_run = StoredOpenRun::settle(meta.open_run.take());
+            let settled = StoredOpenRun::settle(self.state.session.meta.open_run.clone());
+            self.state.session_mut().set_open_run(settled);
         }
     }
 
@@ -203,8 +203,9 @@ impl App {
     }
 
     pub(super) fn mark_open_run_shut_down(&mut self) {
-        if let Some(run) = &mut self.state.session_mut().meta.open_run {
+        if let Some(mut run) = self.state.session.meta.open_run.clone() {
             run.shut_down_at = Some(SystemClock::new().now_ms());
+            self.state.session_mut().set_open_run(Some(run));
         }
     }
 
@@ -341,7 +342,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use caudra_agent::restart::{InterruptedJob, RestoredWork, StopCause};
+    use caudra_agent::restart::{InterruptedJob, Interruption, RestoredWork, StopCause};
     use caudra_agent::{AgentEvent, DoneReason, QueueConsumedItem, QueueItemId};
     use caudra_config::ResumeInterrupted;
     use caudra_providers::TokenUsage;
@@ -365,6 +366,9 @@ mod tests {
     const QUEUED_PROMPT: &str = "queued before the restart";
     const QUEUED_RUN_OPENS: &str = "a run the queue starts must be open, so a crash resumes it";
     const HELD_LEAVES_RESUME: &str = "held prompts must not hold back the resume";
+    const SETTLE_UNWRITTEN: &str =
+        "an open-run change must move the revision, or the save is skipped";
+    const FINISHED_RESTORES: &str = "a finished run must not restore as interrupted";
 
     fn reopened(open_run: Option<u32>, work: RestoredWork, configured: ResumeInterrupted) -> App {
         let mut app = test_app();
@@ -557,6 +561,71 @@ mod tests {
             reason: DoneReason::Cancelled,
         }));
         app.automatic_wakes_suppressed
+    }
+
+    fn reopened_finding(app: &App) -> Option<Interruption> {
+        Interruption::new(
+            RestoredWork::default(),
+            Vec::new(),
+            app.state.session.meta.open_run.as_ref(),
+            app.state.session.updated_at,
+        )
+    }
+
+    fn done() -> AgentEvent {
+        AgentEvent::Done {
+            usage: TokenUsage::default(),
+            num_turns: 1,
+            reason: DoneReason::EndTurn,
+        }
+    }
+
+    #[test]
+    fn a_run_that_ends_is_written_as_settled() {
+        let mut app = streaming_app();
+        app.open_run(false);
+        let revision = app.state.session.revision();
+
+        app.update(agent_msg(done()));
+
+        assert!(
+            app.state.session.revision() > revision,
+            "{SETTLE_UNWRITTEN}"
+        );
+        assert!(reopened_finding(&app).is_none(), "{FINISHED_RESTORES}");
+    }
+
+    #[test_case(false => false; "an_idle_session")]
+    #[test_case(true => true; "a_replacement_run")]
+    fn a_cancelled_run_settles_unless_a_replacement_owns_the_record(replaced: bool) -> bool {
+        let mut app = streaming_app();
+        app.open_run(false);
+        app.begin_main_cancel(true, true);
+        if replaced {
+            app.replacement_item = Some(QueueItemId::new());
+        }
+
+        app.update(agent_msg(done()));
+
+        app.state.session.meta.open_run.is_some()
+    }
+
+    #[test]
+    fn a_shutdown_mark_is_written_and_restores_as_a_shutdown() {
+        let mut app = streaming_app();
+        app.open_run(false);
+        let revision = app.state.session.revision();
+
+        app.prepare_shutdown();
+
+        assert!(
+            app.state.session.revision() > revision,
+            "{SETTLE_UNWRITTEN}"
+        );
+        assert_eq!(
+            reopened_finding(&app).map(|finding| finding.cause),
+            Some(StopCause::Shutdown)
+        );
     }
 
     #[test_case(false; "one_item")]

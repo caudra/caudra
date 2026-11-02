@@ -5180,6 +5180,7 @@ impl App {
             self.replacement_item = None;
             if !await_terminal {
                 self.status = Status::Idle;
+                self.settle_open_run();
             }
         }
         self.recoverable_queue.clear();
@@ -5654,6 +5655,9 @@ impl App {
                     } else {
                         Status::Idle
                     };
+                if self.status == Status::Idle {
+                    self.settle_open_run();
+                }
                 self.refresh_record_index();
                 if cancelled_error {
                     self.queue.resume();
