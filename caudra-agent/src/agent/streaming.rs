@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use caudra_providers::accounts::{Failover, Reroute};
 use caudra_providers::provider::Provider;
-use caudra_providers::retry::{MAX_RETRIES, RetryDecision, RetryState};
+use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, MAX_TOOL_INPUT_BYTES, Message, Model, ProviderEvent,
     ReasoningSource, RequestOptions, StopReason, StreamResponse,
@@ -655,7 +655,12 @@ impl StreamRetry {
         let hint_ms = error
             .retry_after()
             .and_then(|after| u64::try_from(after.as_millis()).ok());
-        let (attempt, delay, source) = match self.state.decide(error.retry_after()) {
+        let budget = if error.is_outage() {
+            Budget::Unbounded
+        } else {
+            Budget::Attempts
+        };
+        let (attempt, delay, source) = match self.state.decide_within(error.retry_after(), budget) {
             RetryDecision::Wait {
                 attempt,
                 delay,
@@ -1130,7 +1135,7 @@ mod tests {
     const EARLY_FAILURE: &str = "earlier call failed";
     const QUOTA_RESET: Duration = Duration::from_secs(13 * 3_600);
     const WEEKLY_RESET: Duration = Duration::from_secs(7 * 24 * 3_600);
-    const RETRY_STATUS: u16 = 503;
+    const RETRY_STATUS: u16 = 500;
     const RETRY_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 
     struct RetryProvider {
