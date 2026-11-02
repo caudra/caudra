@@ -19,11 +19,13 @@ use caudra_diff::{
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
 
+use super::conflict;
+use super::repo::ConflictSides;
 use crate::editor::DiffKind;
 use crate::editor::highlight::MAX_LOOKBACK;
 
 const IDENTICAL: &str = "@@ no changes @@";
-const GAP: &str = "@@ \u{2026} @@";
+const GAP: &str = "\u{2026}";
 const SCOPE_OPEN: &str = "@@ ";
 const SCOPE_CLOSE: &str = " @@";
 const BADGE_SEPARATOR: &str = " \u{b7} ";
@@ -156,20 +158,53 @@ fn colours_at(side: &SideColours, line: usize) -> Vec<StyledSegment> {
 type SideColours = HashMap<usize, Vec<StyledSegment>>;
 type Sides = (SideColours, SideColours);
 
+/// What a diff tab compares: two versions of a file, or the stages a merge
+/// left behind for a conflicted one.
+pub enum DiffSides {
+    Change { old: String, new: String },
+    Conflict(ConflictSides),
+}
+
+impl DiffSides {
+    /// See [`unified`].
+    pub fn unified(&self, path: &str) -> Diff {
+        match self {
+            Self::Change { old, new } => unified(path, old, new),
+            Self::Conflict(sides) => conflict::sections(path, sides, Some(Path::new(path))),
+        }
+    }
+
+    /// See [`line_unified`].
+    pub fn line_unified(&self, path: &str) -> Diff {
+        match self {
+            Self::Change { old, new } => line_unified(path, old, new),
+            Self::Conflict(sides) => conflict::sections(path, sides, None),
+        }
+    }
+}
+
 /// The rows of a change, matched by syntax where the file's language allows.
 /// That can take half a second, so a tab opens on [`line_unified`] and takes
 /// these from a worker.
 pub fn unified(path: &str, old: &str, new: &str) -> Diff {
-    rendered(path, old, new, diff(Some(Path::new(path)), old, new))
+    rendered(path, old, new, diff(Some(Path::new(path)), old, new), &[])
 }
 
 /// The rows of a change matched line by line, which is quick enough to open a
 /// tab on.
 pub fn line_unified(path: &str, old: &str, new: &str) -> Diff {
-    rendered(path, old, new, diff(None, old, new))
+    rendered(path, old, new, diff(None, old, new), &[])
 }
 
-fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
+/// The rows of `computed`, each hunk's heading followed by the note `notes`
+/// holds at the hunk's index, if any.
+pub(super) fn rendered(
+    path: &str,
+    old: &str,
+    new: &str,
+    computed: ComputedDiff,
+    notes: &[Option<&str>],
+) -> Diff {
     let mut diff = Diff {
         badge: computed.badge(),
         ..Diff::default()
@@ -191,13 +226,20 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
         )
     });
     for (index, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
-        match &hunk.scope {
-            Some(scope) => diff.push(
-                format!("{SCOPE_OPEN}{scope}{SCOPE_CLOSE}"),
+        let heading = match &hunk.scope {
+            Some(scope) => Some(scope.as_str()),
+            None if index > 0 => Some(GAP),
+            None => None,
+        };
+        let heading = match (heading, notes.get(index).copied().flatten()) {
+            (Some(heading), Some(note)) => Some(format!("{heading}{BADGE_SEPARATOR}{note}")),
+            (heading, note) => heading.or(note).map(str::to_owned),
+        };
+        if let Some(heading) = heading {
+            diff.push(
+                format!("{SCOPE_OPEN}{heading}{SCOPE_CLOSE}"),
                 DiffKind::Header,
-            ),
-            None if index > 0 => diff.push(GAP.to_owned(), DiffKind::Header),
-            None => {}
+            );
         }
         let mut cursor = (hunk.before_start, hunk.after_start);
         let mut rows = hunk

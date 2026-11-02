@@ -12,6 +12,7 @@
 
 pub use caudra_files::scm::{backend, repo};
 pub mod commit;
+pub mod conflict;
 pub mod diff;
 pub mod graph;
 pub(crate) mod syntax_diffs;
@@ -25,6 +26,7 @@ use caudra_workspace::{
 };
 
 use crate::fs::tree::GitMark;
+use diff::DiffSides;
 use graph::Rail;
 use repo::{Change, Commit, CommitFiles, CommitPath, Repo, ScmError};
 use tree::{Dir, Layout, Node, SEPARATOR};
@@ -835,13 +837,24 @@ impl Scm {
         self.armed = None;
     }
 
-    /// The selected change, and its two sides.
-    pub fn selected_sides(&self) -> Result<Option<(Change, String, String)>, ScmError> {
+    /// The selected change, and what its diff compares: its two sides, or the
+    /// stages of a conflict.
+    pub fn selected_sides(&self) -> Result<Option<(Change, DiffSides)>, ScmError> {
         let Some((repo, change)) = self.repo.as_ref().zip(self.selected_change()) else {
             return Ok(None);
         };
-        let (old, new) = repo.sides(&change.relative, change.staged)?;
-        Ok(Some((change.clone(), old, new)))
+        let conflict = match change.mark {
+            GitMark::Conflicted => repo.conflict_sides(&change.relative)?,
+            _ => None,
+        };
+        let sides = match conflict {
+            Some(conflict) => DiffSides::Conflict(conflict),
+            None => {
+                let (old, new) = repo.sides(&change.relative, change.staged)?;
+                DiffSides::Change { old, new }
+            }
+        };
+        Ok(Some((change.clone(), sides)))
     }
 
     /// The path under a commit the cursor is on, and the commit listing it.

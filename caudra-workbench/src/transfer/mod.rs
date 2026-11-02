@@ -19,7 +19,7 @@ use ratatui::layout::Rect;
 
 use crate::editor::Tab;
 use crate::editor::text_field::{EditCommand, FieldKind, TextCommand, TextField, TextKey};
-use crate::scm::diff;
+use crate::scm::diff::{self, DiffSides};
 use crate::{Drag, Focus, SCROLL_LINES, SidebarView, Workbench, WorkbenchAction, keys, taken};
 use tree::{
     ComparisonTree, MAX_PATH_LENGTH, Note, NoteAction, Row, ancestors, depth, join, name, parent,
@@ -1537,8 +1537,10 @@ impl Workbench {
                 let token = self.syntax_diffs.send(
                     &preview.path,
                     title.clone(),
-                    local.to_owned(),
-                    remote.to_owned(),
+                    DiffSides::Change {
+                        old: local.to_owned(),
+                        new: remote.to_owned(),
+                    },
                 );
                 let tab =
                     Tab::synthetic(Path::new(&preview.path), title, rows, self.theme_generation)

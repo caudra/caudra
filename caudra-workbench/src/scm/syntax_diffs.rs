@@ -8,7 +8,7 @@ use std::thread;
 use smol::channel::{self, Receiver, Sender};
 use tracing::error;
 
-use super::diff::{DiffRow, unified};
+use super::diff::{DiffRow, DiffSides};
 
 const THREAD_NAME: &str = "workbench-diff";
 
@@ -16,13 +16,12 @@ struct DiffJob {
     token: u64,
     path: String,
     title: String,
-    old: String,
-    new: String,
+    sides: DiffSides,
 }
 
 impl DiffJob {
     fn run(self) -> Landed {
-        let diff = unified(&self.path, &self.old, &self.new);
+        let diff = self.sides.unified(&self.path);
         Landed {
             token: self.token,
             title: diff.titled(self.title),
@@ -84,15 +83,14 @@ impl SyntaxDiffs {
 
     /// Queues the syntax diff of a change titled `title`, and returns the
     /// token the tab showing it waits under.
-    pub(crate) fn send(&mut self, path: &str, title: String, old: String, new: String) -> u64 {
+    pub(crate) fn send(&mut self, path: &str, title: String, sides: DiffSides) -> u64 {
         self.next_token += 1;
         let token = self.next_token;
         let job = DiffJob {
             token,
             path: path.to_owned(),
             title,
-            old,
-            new,
+            sides,
         };
         if self.jobs.try_send(job).is_ok() {
             self.in_flight += 1;
