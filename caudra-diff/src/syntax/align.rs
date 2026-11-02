@@ -21,7 +21,10 @@ pub(super) fn hunks(
 ) -> Result<Vec<DiffHunk>, FallbackReason> {
     let old_labels = spans::label(before, after, &map.before, &moves.before, budget)?;
     let new_labels = spans::label(after, before, &map.after, &moves.after, budget)?;
-    let pairs = line_pairs(before, after, map, moves, budget)?;
+    let mut pairs = line_pairs(before, after, map, moves, budget)?;
+    if !moves.in_place.is_empty() {
+        pairs = refine_pairs(pairs, moves.in_place.clone(), &[], budget)?;
+    }
     let mut moved_before = vec![false; before.lines.len()];
     let mut moved_after = vec![false; after.lines.len()];
     for pair in &moves.pairs {
@@ -458,6 +461,7 @@ mod tests {
             before: vec![None; before.tokens.len()],
             after: vec![None; after.tokens.len()],
             pairs: Vec::new(),
+            in_place: Vec::new(),
         };
         let hunks = hunks(&before, &after, &map, &mut moves, &mut budget).expect(ALIGN);
         assert_eq!(

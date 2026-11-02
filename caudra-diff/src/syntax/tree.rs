@@ -4,7 +4,9 @@ use std::num::NonZeroU16;
 use std::ops::{ControlFlow, Range};
 use std::time::Instant;
 
-use tree_sitter::{ParseOptions, ParseState, Parser, Tree as ParsedTree};
+use tree_sitter::{
+    Node as ParsedNode, ParseOptions, ParseState, Parser, Tree as ParsedTree, TreeCursor,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::budget::{Budget, PARSE_DEADLINE};
@@ -12,6 +14,8 @@ use super::language::Grammar;
 use crate::FallbackReason;
 
 const ERROR_RATIO_DENOMINATOR: usize = 5;
+const CHAIN_FIELD: &str = "left";
+const OPERATOR_FIELD: &str = "operator";
 
 pub(super) struct Node {
     pub kind: u16,
@@ -31,6 +35,14 @@ pub(super) struct Node {
 pub(super) struct Token {
     pub node: usize,
     pub leading_trivia: Range<usize>,
+}
+
+/// An open parsed node during normalization. A chain link shares the `id` of
+/// the operand chain it continues.
+struct Frame<'t> {
+    id: usize,
+    error: bool,
+    node: ParsedNode<'t>,
 }
 
 pub(super) struct Tree<'a> {
@@ -115,14 +127,26 @@ impl<'a> Tree<'a> {
             lines: Vec::new(),
         };
         let mut cursor = parsed.walk();
-        let mut parents: Vec<(usize, bool)> = Vec::new();
+        let mut parents: Vec<Frame<'_>> = Vec::new();
         loop {
             budget.check()?;
             let node = cursor.node();
-            let parent = parents.last().map(|&(index, _)| index);
             let under_error = node.is_error()
                 || node.is_missing()
-                || parents.last().is_some_and(|&(_, error)| error);
+                || parents.last().is_some_and(|frame| frame.error);
+            if let Some(&Frame { id, .. }) = parents
+                .last()
+                .filter(|frame| continues_chain(source, &cursor, frame.node))
+                && cursor.goto_first_child()
+            {
+                parents.push(Frame {
+                    id,
+                    error: under_error,
+                    node,
+                });
+                continue;
+            }
+            let parent = parents.last().map(|frame| frame.id);
             let id = tree.nodes.len();
             if id >= budget.tree_nodes {
                 return Err(FallbackReason::TreeNodes);
@@ -148,7 +172,11 @@ impl<'a> Tree<'a> {
                 tree.nodes[parent].children.end += 1;
             }
             if !atom && cursor.goto_first_child() {
-                parents.push((id, under_error));
+                parents.push(Frame {
+                    id,
+                    error: under_error,
+                    node,
+                });
                 continue;
             }
             if atom {
@@ -190,7 +218,7 @@ impl<'a> Tree<'a> {
                     tree.finish(budget)?;
                     return Ok(tree);
                 }
-                if let Some((parent, _)) = parents.pop() {
+                if let Some(Frame { id: parent, .. }) = parents.pop() {
                     tree.nodes[parent].end = tree.nodes.len();
                     tree.nodes[parent].tokens.end = tree.tokens.len();
                 }
@@ -299,6 +327,20 @@ impl<'a> Tree<'a> {
     }
 }
 
+/// Whether the cursor's node is the left operand of `parent` with the same
+/// operator, as in `a + b + c`. Its operands then join the parent's children,
+/// so a long chain is one wide node instead of a deep left spine.
+fn continues_chain(source: &str, cursor: &TreeCursor<'_>, parent: ParsedNode<'_>) -> bool {
+    let node = cursor.node();
+    let operator = |node: ParsedNode<'_>| {
+        node.child_by_field_name(OPERATOR_FIELD)
+            .map(|operator| &source[operator.byte_range()])
+    };
+    cursor.field_name() == Some(CHAIN_FIELD)
+        && node.kind_id() == parent.kind_id()
+        && operator(node).is_some_and(|own| operator(parent) == Some(own))
+}
+
 fn inspect(tree: &ParsedTree, bytes: usize, budget: &mut Budget) -> Result<(), FallbackReason> {
     let mut cursor = tree.walk();
     let mut count = 0;
@@ -348,6 +390,32 @@ mod tests {
     use crate::syntax::{budget::Budget, language::Grammar};
 
     const TREE: &str = "normalization preserves syntax and literal contents, but excludes trivia";
+    const CHAIN: &str =
+        "a same-operator chain is one wide node, while mixed operators keep nesting";
+    const CHAIN_OPERANDS: usize = 40;
+    const OPERANDS: &str = "{operands}";
+
+    fn height(grammar: Grammar, template: &str, operators: &[&str], operands: usize) -> usize {
+        let mut expression = String::from("a0");
+        for index in 1..operands {
+            expression.push_str(operators[index % operators.len()]);
+            expression.push_str(&format!("a{index}"));
+        }
+        let source = template.replace(OPERANDS, &expression);
+        let budget = &mut Budget::deterministic();
+        Tree::parse(&source, grammar, budget).unwrap().nodes[0].height
+    }
+
+    #[test_case(Grammar::Language(Language::Rust), "fn f() { x = {operands}; }\n", &[" + "], true; "rust_sum")]
+    #[test_case(Grammar::Language(Language::Go), "package p\n\nvar x = {operands}\n", &[" + "], true; "go_concatenation")]
+    #[test_case(Grammar::Language(Language::Python), "x = {operands}\n", &[" or "], true; "python_boolean")]
+    #[test_case(Grammar::Language(Language::TypeScript), "const x = {operands};\n", &[" || "], true; "typescript_logical")]
+    #[test_case(Grammar::Language(Language::Rust), "fn f() { x = {operands}; }\n", &[" + ", " - "], false; "mixed_operators")]
+    fn operator_chains_flatten(grammar: Grammar, template: &str, operators: &[&str], flat: bool) {
+        let pair = height(grammar, template, operators, 2);
+        let chain = height(grammar, template, operators, CHAIN_OPERANDS);
+        assert_eq!(chain == pair, flat, "{CHAIN}: {pair} {chain}");
+    }
 
     #[test_case(Grammar::Language(Language::Rust), "fn f(){x();}", "fn f() {\n  x();\n}\n", true; "formatting")]
     #[test_case(Grammar::Language(Language::Python), "if x:\n    a()\n    b()\n", "if x:\n    a()\nb()\n", false; "semantic indentation")]

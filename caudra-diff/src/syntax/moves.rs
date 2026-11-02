@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use similar::{Algorithm, DiffOp, capture_diff_slices};
+
 use super::budget::Budget;
 use super::matching::Mapping;
 use super::tree::Tree;
@@ -12,11 +14,15 @@ pub(super) struct Moves {
     pub before: Vec<Option<MoveId>>,
     pub after: Vec<Option<MoveId>>,
     pub pairs: Vec<MovePair>,
+    /// Line pairs of blocks that changed parent but kept their place.
+    pub in_place: Vec<(usize, usize)>,
 }
 
 struct Block {
     before: Range<usize>,
     after: Range<usize>,
+    /// No token left the global token order: only its parent changed.
+    ordered: bool,
 }
 
 pub(super) fn detect(
@@ -29,6 +35,7 @@ pub(super) fn detect(
         before: vec![None; before.tokens.len()],
         after: vec![None; after.tokens.len()],
         pairs: Vec::new(),
+        in_place: Vec::new(),
     };
     if map.identical {
         return Ok(result);
@@ -116,46 +123,131 @@ pub(super) fn detect(
             {
                 last.before.end = node.tokens.end;
                 last.after.end = other.tokens.end;
+                last.ordered &= displaced == 0;
             }
             _ => blocks.push(Block {
                 before: node.tokens.clone(),
                 after: other.tokens.clone(),
+                ordered: displaced == 0,
             }),
         }
     }
+    let paired = if blocks.is_empty() {
+        Vec::new()
+    } else {
+        paired_lines(before, after, budget)?
+    };
+    let mut claimed = vec![false; after.tokens.len()];
     for block in blocks {
         budget.check()?;
-        let id = MoveId(result.pairs.len() as u32);
         let mut overlaps = false;
         for token in block.after.clone() {
             budget.check()?;
-            overlaps |= result.after[token].is_some();
+            overlaps |= claimed[token];
         }
         if overlaps {
             continue;
         }
+        let before_lines = line_range(before, &block.before);
+        let after_lines = line_range(after, &block.after);
+        let stayed = block.ordered && in_place(before, after, &paired, &before_lines, &after_lines);
+        let id = MoveId(result.pairs.len() as u32);
         let mut marked = false;
         for token in block.before.clone() {
             budget.check()?;
             if let Some(target) = map.before[before.tokens[token].node] {
                 let target = after.nodes[target].tokens.start;
                 if block.after.contains(&target) {
-                    result.before[token] = Some(id);
-                    result.after[target] = Some(id);
+                    claimed[target] = true;
                     marked = true;
+                    if !stayed {
+                        result.before[token] = Some(id);
+                        result.after[target] = Some(id);
+                    }
                 }
             }
         }
         if !marked {
             continue;
         }
+        if stayed {
+            for pair in before_lines.zip(after_lines) {
+                budget.check()?;
+                let pair = (pair.0 - 1, pair.1 - 1);
+                if result.in_place.last() != Some(&pair) {
+                    result.in_place.push(pair);
+                }
+            }
+            continue;
+        }
         result.pairs.push(MovePair {
             id,
-            before_lines: line_range(before, &block.before),
-            after_lines: line_range(after, &block.after),
+            before_lines,
+            after_lines,
         });
     }
     Ok(result)
+}
+
+/// The after line the patience line diff pairs with each before line.
+fn paired_lines(
+    before: &Tree<'_>,
+    after: &Tree<'_>,
+    budget: &mut Budget,
+) -> Result<Vec<Option<usize>>, FallbackReason> {
+    fn keys<'a>(tree: &Tree<'a>) -> Vec<&'a str> {
+        tree.lines
+            .iter()
+            .map(|range| tree.source[range.clone()].trim())
+            .collect()
+    }
+    let mut pairs = vec![None; before.lines.len()];
+    for op in capture_diff_slices(Algorithm::Patience, &keys(before), &keys(after)) {
+        if let DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } = op
+        {
+            for offset in 0..len {
+                budget.check()?;
+                pairs[old_index + offset] = Some(new_index + offset);
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+/// Whether the line diff shows a block as unchanged lines that continue the
+/// alignment of a neighbouring line, so the block never left its place. A
+/// block the line diff pairs only after an inserted or deleted run, as in an
+/// extracted function, still moved.
+fn in_place(
+    before: &Tree<'_>,
+    after: &Tree<'_>,
+    paired: &[Option<usize>],
+    old: &Range<usize>,
+    new: &Range<usize>,
+) -> bool {
+    let (old, new) = (old.start - 1..old.end - 1, new.start - 1..new.end - 1);
+    let aligned = |line: Option<usize>, target: Option<usize>| match (line, target) {
+        (Some(line), Some(target)) => paired[line] == Some(target),
+        (None, None) => true,
+        _ => false,
+    };
+    let identical = old.len() == new.len()
+        && old.clone().zip(new.clone()).all(|(line, target)| {
+            paired[line] == Some(target)
+                && before.source[before.lines[line].clone()]
+                    == after.source[after.lines[target].clone()]
+        });
+    let at_end = |line: usize, lines: usize| (line < lines).then_some(line);
+    identical
+        && (aligned(old.start.checked_sub(1), new.start.checked_sub(1))
+            || aligned(
+                at_end(old.end, before.lines.len()),
+                at_end(new.end, after.lines.len()),
+            ))
 }
 
 fn frequencies(

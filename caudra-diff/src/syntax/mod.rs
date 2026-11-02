@@ -95,6 +95,7 @@ mod tests {
     const PARSE: &str = "the syntax engine must handle the supported source";
     const CHANGED: &str = "only edited tokens receive change emphasis";
     const MOVED: &str = "only unique relocated blocks receive move links";
+    const IN_PLACE: &str = "lines the line alignment pairs in place are not moved";
     const BUDGET: &str = "resource limits must return deterministic fallback reasons";
     const COORDINATES: &str =
         "span boundaries preserve UTF-8 bytes and expose character coordinates";
@@ -189,6 +190,12 @@ mod tests {
             .map(|pair| (pair.before_lines.clone(), pair.after_lines.clone()))
             .collect();
         assert_eq!(actual, expected, "{MOVED}: {diff:?}");
+    }
+
+    #[test_case(Grammar::Language(Language::C), "#if defined(A)\nstatic int first(int value)\n{\n    return value + 1;\n}\n#endif\n\n#if defined(B)\n    #pragma push\n", "#if defined(A)\nstatic int first(int value)\n{\n    return value + 1;\n}\n#endif\n\n#if defined(B)\n    #pragma push\n#endif\n"; "closed_conditional")]
+    fn reparented_lines_in_place_are_not_moves(grammar: Grammar, before: &str, after: &str) {
+        let diff = syntax(grammar, before, after);
+        assert!(diff.moves.is_empty(), "{IN_PLACE}: {diff:?}");
     }
 
     #[test_case("fn f() { first(a,b,c,d,e,f); second(g,h,i,j,k,l); }\n", "fn f() { second(g,h,i,j,k,l); first(a,b,c,d,e,f); }\n"; "inline reorder")]
