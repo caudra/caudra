@@ -619,6 +619,10 @@ impl TaskReporter {
 }
 
 impl BackgroundTasks {
+    pub fn same_runtime(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub async fn spawn(dir: StateDir, session: CaudraId) -> Result<Self, String> {
         let load_dir = dir.clone();
         let (records, shells, recent, generation, sequence, restored) =

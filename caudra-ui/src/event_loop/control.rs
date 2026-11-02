@@ -2346,18 +2346,29 @@ mod tests {
     mod adopted_queue {
         use std::future::Future;
         use std::os::unix::net::UnixStream;
+        use std::panic::Location;
         use std::sync::Arc;
 
         use caudra_acp::{
             AcpAccounts, AcpHost, AcpParams, AdoptedSession, Adoption, ForkHandoff,
             SessionResources, SessionView,
         };
+        use caudra_agent::permissions::PermissionAnswer;
         use caudra_agent::session::control::{
-            AsideRequest, ControlCapabilities, ControlError, ForkedSession, SessionCommand,
+            AsideRequest, CancelOutcome, CancelTarget, ControlCapabilities, ControlError,
+            ForkedSession, QueueControl, QueueRequest, SessionCommand,
         };
-        use caudra_agent::{AgentEvent, AgentMode, DoneReason, Envelope, History};
+        use caudra_agent::tools::PermissionScopes;
+        use caudra_agent::types::{Answerer, AskedQuestion, QuestionEvent};
+        use caudra_agent::{
+            AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, EventSender, History,
+            SubagentInfo, steering_queue,
+        };
+        use caudra_config::{Feature, ToolKey};
         use caudra_providers::{Message, Model};
         use caudra_storage::id::{CaudraId, SessionRef};
+        use caudra_storage::sessions::PermissionMode;
+        use caudra_workflow::{LaunchRequest, WorkflowRequest, WorkflowResponse};
         use crossterm::event::KeyCode;
         use flume::{Receiver, Sender};
         use futures_lite::{
@@ -2368,10 +2379,15 @@ mod tests {
         use smol::{Async, Timer};
         use test_case::test_case;
 
+        use crate::agent::ModelSlot;
+        use crate::app::tests::{BtwScript, btw_reply, gated_provider};
+        use crate::components::Overlay;
+
         use super::{
-            LOCAL_PROMPT, LoadProgress, Mode, Msg, QueueItem, REMOTE_PROMPT, REPLY_DEADLINE,
-            SessionRuntime, SessionTab, SpawnCtx, Status, btw_ready_app, history_runtime, key,
-            queue_runtime,
+            EDITED_PROMPT, LIVE_TASK, LOCAL_PROMPT, LoadProgress, Mode, Msg, QueueItem,
+            REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SessionTab, SpawnCtx, Status,
+            btw_ready_app, history_runtime, idle_runtime_with_context, key, queue_runtime,
+            queue_submit, queued_message,
         };
 
         const INITIALIZE: u64 = 1;
@@ -2392,6 +2408,25 @@ mod tests {
         const MISSING_METHOD: i64 = -32601;
         const FEATURE_TITLE: &str = "controlled through ACP";
         const ASIDE: u64 = 23;
+        const SECOND_PROMPT: u64 = 24;
+        const SECOND_REMOTE: &str = "second remote prompt";
+        const SCRIPTED_REPLY: &str = "scripted owner answer";
+        const QUESTION: &str = "which configuration should this session use?";
+        const PRIVATE_REPLY: &str = "private configuration answer";
+        const LOSING_REPLY: &str = "late losing answer";
+        const QUESTION_METHOD: &str = "_caudra/question";
+        const QUESTION_RESOLVED: &str = "_caudra/question/resolved";
+        const PERMISSION_METHOD: &str = "session/request_permission";
+        const PERMISSION_RESOLVED: &str = "_caudra/permission/resolved";
+        const REQUEST_RESOLVED: &str = "_caudra/request/resolved";
+        const REQUEST_CANCELLED: &str = "$/cancel_request";
+        const PERMISSION_ID: &str = "race-approval";
+        const PERMISSION_COMMAND: &str = "cargo test";
+        const CONTROLLER_PREFIX: &str = "ACP ";
+        const BOUNDARY: &str = "_caudra/session/boundary";
+        const AFTER_BOUNDARY: &str = "do not show this before a reload";
+        const REVIEW_WORKFLOW: &str = "review-changes";
+        const WORKFLOW_BUDGET: u32 = 1;
 
         enum Ending {
             Remove,
@@ -2455,6 +2490,19 @@ mod tests {
                     }
                 }
             }
+
+            async fn method(&mut self, method: &str) -> Value {
+                loop {
+                    let frame = self.next().await;
+                    if frame["method"] == method {
+                        return frame;
+                    }
+                }
+            }
+
+            async fn text(&mut self, text: &str) {
+                while self.next().await["params"]["update"]["content"]["text"] != text {}
+            }
         }
 
         async fn service<T>(
@@ -2478,6 +2526,72 @@ mod tests {
                 .await
             })
             .await
+        }
+
+        #[track_caller]
+        fn drive<T>(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            work: impl Future<Output = T>,
+        ) -> impl Future<Output = T> {
+            let caller = Location::caller();
+            async move {
+                future::race(work, async {
+                    future::race(
+                        async {
+                            loop {
+                                let next = future::race(
+                                    async {
+                                        Ok(runtime.handles.control_rx.recv_async().await.unwrap())
+                                    },
+                                    async {
+                                        Err(runtime.handles.agent_rx.recv_async().await.unwrap())
+                                    },
+                                )
+                                .await;
+                                match next {
+                                    Ok(request) => runtime.apply_control(request, ctx),
+                                    Err(event) => {
+                                        let actions = runtime.handle_agent(Box::new(event));
+                                        assert!(actions.is_none_or(|actions| actions.is_empty()));
+                                    }
+                                }
+                                let ready = runtime.app.status == Status::Idle
+                                    && !runtime.app.awaiting_input()
+                                    && !runtime.app.has_session_work()
+                                    && !runtime.app.automatic_wakes_suppressed
+                                    && !runtime.app.holds_recovery_text()
+                                    && runtime.app.shell.active_ids().is_empty();
+                                runtime.handles.queue.allow_next_turn(ready);
+                            }
+                        },
+                        async {
+                            Timer::after(REPLY_DEADLINE).await;
+                            panic!("{DEADLINE} at {caller}");
+                        },
+                    )
+                    .await
+                })
+                .await
+            }
+        }
+
+        fn drain_native(runtime: &mut SessionRuntime) {
+            while let Ok(event) = runtime.handles.agent_rx.try_recv() {
+                let actions = runtime.handle_agent(Box::new(event));
+                assert!(actions.is_none_or(|actions| actions.is_empty()));
+            }
+        }
+
+        fn assert_answerer(value: &Value, native: bool) {
+            let by: Answerer = serde_json::from_value(value.clone()).unwrap();
+            if native {
+                assert_eq!(by, Answerer::User);
+            } else {
+                assert!(
+                    matches!(by, Answerer::Controller { label } if label.starts_with(CONTROLLER_PREFIX))
+                );
+            }
         }
 
         fn emit(runtime: &SessionRuntime, event: AgentEvent) {
@@ -2523,13 +2637,9 @@ mod tests {
                 events: runtime.handles.events.clone(),
                 resources: SessionResources {
                     session: SessionRef::from(runtime.id()),
-                    history: Arc::clone(&runtime.handles.history),
+                    live: runtime.handles.read_resources.clone(),
                     storage: runtime.app.storage.clone(),
                     permissions: Arc::clone(&runtime.app.permissions),
-                    answers: Arc::clone(&runtime.handles.answers),
-                    background: None,
-                    workflow: None,
-                    aside: None,
                 },
                 cwd: runtime.app.state.session.cwd.clone().into(),
                 remote: false,
@@ -2570,6 +2680,622 @@ mod tests {
                 client,
                 loaded["result"]["_meta"]["caudra"]["features"].clone(),
             )
+        }
+
+        fn scripted_runtime() -> (Box<SessionRuntime>, SpawnCtx, BtwScript) {
+            let (runtime, mut ctx) = idle_runtime_with_context();
+            let mut runtime = Box::new(runtime);
+            let (provider, script) = gated_provider();
+            ctx.model_slot.store(Arc::new(ModelSlot {
+                model: runtime.app.state.model.clone(),
+                provider,
+                home: None,
+            }));
+            runtime.app.state.mode = Mode::Build;
+            runtime.app.state.applied_mode = Mode::Build;
+            ctx.config.generate_titles = false;
+            runtime.respawn_agent(Vec::new(), &ctx);
+            (runtime, ctx, script)
+        }
+
+        #[test_case(false; "initial_incarnation")]
+        #[test_case(true; "replacement_incarnation")]
+        fn native_and_remote_prompts_run_once_in_owner_order_through_a_scripted_provider(
+            respawn: bool,
+        ) {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx, script) = scripted_runtime();
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                if respawn {
+                    respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                }
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
+                let first = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    first
+                        .messages
+                        .iter()
+                        .filter(|message| message.first_text_content() == Some(REMOTE_PROMPT))
+                        .count(),
+                    1
+                );
+                runtime
+                    .control(|reply| queue_submit(LOCAL_PROMPT, reply), &ctx)
+                    .unwrap();
+                client.send(json!({"id": SECOND_PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": SECOND_REMOTE}], "_meta": {"caudra": {"delivery": "queue"}}}})).await;
+                client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
+                let listed = drive(&mut runtime, &ctx, client.response(LIST)).await;
+                let entries = runtime.app.queue.snapshot_entries();
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].summary, LOCAL_PROMPT);
+                assert!(entries[0].controller.is_none());
+                assert_eq!(entries[1].summary, SECOND_REMOTE);
+                let controller = entries[1].controller.as_ref().unwrap();
+                assert!(controller.label.starts_with(CONTROLLER_PREFIX));
+                assert_eq!(
+                    listed["result"]["items"][1]["controller"]["label"],
+                    controller.label
+                );
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                assert_eq!(
+                    drive(&mut runtime, &ctx, client.response(PROMPT)).await["result"]["stopReason"],
+                    END_TURN
+                );
+                let second = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    second.messages.last().unwrap().first_text_content(),
+                    Some(LOCAL_PROMPT)
+                );
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                let third = drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    third.messages.last().unwrap().first_text_content(),
+                    Some(SECOND_REMOTE)
+                );
+                for prompt in [REMOTE_PROMPT, LOCAL_PROMPT, SECOND_REMOTE] {
+                    assert_eq!(
+                        third
+                            .messages
+                            .iter()
+                            .filter(|message| message.first_text_content() == Some(prompt))
+                            .count(),
+                        1
+                    );
+                }
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                assert_eq!(
+                    drive(&mut runtime, &ctx, client.response(SECOND_PROMPT)).await["result"]["stopReason"],
+                    END_TURN
+                );
+                for id in [PROMPT, SECOND_PROMPT] {
+                    assert_eq!(
+                        client
+                            .frames
+                            .iter()
+                            .filter(|frame| frame["id"] == id)
+                            .count(),
+                        1
+                    );
+                }
+                let echoes: Vec<_> = client
+                    .frames
+                    .iter()
+                    .filter(|frame| {
+                        frame["params"]["update"]["sessionUpdate"] == "user_message_chunk"
+                            && frame["params"]["update"]["content"]["text"] == SECOND_REMOTE
+                    })
+                    .collect();
+                assert_eq!(echoes.len(), 1);
+                assert_eq!(
+                    echoes[0]["params"]["_meta"]["caudra"]["controller"]["label"],
+                    controller.label
+                );
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test_case(false, false; "remote_wins")]
+        #[test_case(true, false; "native_wins")]
+        #[test_case(false, true; "remote_wins_after_respawn")]
+        #[test_case(true, true; "native_wins_after_respawn")]
+        fn native_and_remote_question_answers_close_both_cards_once(native: bool, respawn: bool) {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                if respawn {
+                    let retired = Arc::clone(&runtime.handles.answers);
+                    respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                    assert!(!Arc::ptr_eq(&retired, &runtime.handles.answers));
+                }
+                let answers = Arc::clone(&runtime.handles.answers);
+                let sender = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
+                let pending = answers
+                    .ask(
+                        &sender,
+                        QuestionEvent {
+                            questions: vec![AskedQuestion {
+                                question: QUESTION.into(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                let asked = drive(&mut runtime, &ctx, client.method(QUESTION_METHOD)).await;
+                drain_native(&mut runtime);
+                assert!(runtime.app.question_form.is_open());
+                assert_eq!(
+                    asked["params"]["question"]["request_id"],
+                    pending.request_id()
+                );
+                if native {
+                    assert!(answers.answer(pending.request_id(), PRIVATE_REPLY.into()));
+                }
+                client.send(json!({"id": asked["id"], "result": {"reply": if native { LOSING_REPLY } else { PRIVATE_REPLY }}})).await;
+                let resolved = drive(&mut runtime, &ctx, client.method(QUESTION_RESOLVED)).await;
+                drain_native(&mut runtime);
+                assert!(!runtime.app.question_form.is_open());
+                assert!(!answers.answer(pending.request_id(), LOSING_REPLY.into()));
+                assert_eq!(pending.try_recv().unwrap(), PRIVATE_REPLY);
+                assert!(pending.try_recv().is_err());
+                assert_eq!(resolved["params"]["requestId"], pending.request_id());
+                assert_answerer(&resolved["params"]["by"], native);
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| (frame["method"] == REQUEST_RESOLVED
+                            || frame["method"] == REQUEST_CANCELLED)
+                            && frame["params"]["requestId"] == asked["id"])
+                        .count(),
+                    1
+                );
+                assert!(
+                    client
+                        .frames
+                        .iter()
+                        .all(|frame| !frame.to_string().contains(PRIVATE_REPLY))
+                );
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test_case(false; "remote_wins")]
+        #[test_case(true; "native_wins")]
+        fn native_and_remote_permission_answers_close_both_cards_once(native: bool) {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime
+                    .app
+                    .permissions
+                    .set_session_mode(Some(PermissionMode::Ask));
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let permissions = Arc::clone(&runtime.app.permissions);
+                let checking = Arc::clone(&permissions);
+                let answers = Arc::clone(&runtime.handles.answers);
+                let events = EventSender::new(runtime.handles.agent_tx.clone(), runtime.app.run_id);
+                let enforced = smol::spawn(async move {
+                    checking
+                        .enforce(
+                            &ToolKey::native("bash"),
+                            &PermissionScopes::single(PERMISSION_COMMAND.into()),
+                            &json!({"command": PERMISSION_COMMAND}),
+                            &events,
+                            Some(&answers),
+                            PERMISSION_ID,
+                            &CancelToken::none(),
+                            None,
+                        )
+                        .await
+                        .is_ok()
+                });
+                let asked = drive(&mut runtime, &ctx, client.method(PERMISSION_METHOD)).await;
+                drain_native(&mut runtime);
+                assert!(runtime.app.permission_prompt.is_open());
+                if native {
+                    assert!(permissions.answer(PERMISSION_ID, PermissionAnswer::Deny));
+                }
+                client.send(json!({"id": asked["id"], "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}})).await;
+                let resolved = drive(&mut runtime, &ctx, client.method(PERMISSION_RESOLVED)).await;
+                drain_native(&mut runtime);
+                assert!(!runtime.app.permission_prompt.is_open());
+                assert!(!permissions.answer(PERMISSION_ID, PermissionAnswer::Deny));
+                assert_eq!(drive(&mut runtime, &ctx, enforced).await, !native);
+                assert_eq!(resolved["params"]["requestId"], PERMISSION_ID);
+                assert_answerer(&resolved["params"]["by"], native);
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| (frame["method"] == REQUEST_RESOLVED
+                            || frame["method"] == REQUEST_CANCELLED)
+                            && frame["params"]["requestId"] == asked["id"])
+                        .count(),
+                    1
+                );
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test_case(false; "remote_cancel")]
+        #[test_case(true; "native_cancel")]
+        fn cancelling_a_real_turn_from_either_side_cannot_cancel_the_next_run(native: bool) {
+            smol::block_on(Box::pin(async {
+                let (mut runtime, ctx, script) = scripted_runtime();
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}]}})).await;
+                drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                let run_id = runtime.app.run_id;
+                client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": runtime.id(), "_meta": {"caudra": {"runId": run_id + 1}}}})).await;
+                let stale = drive(&mut runtime, &ctx, client.response(CANCEL)).await;
+                assert_eq!(
+                    stale["result"]["_meta"]["caudra"]["cancel"],
+                    json!({"status": "stale", "currentRunId": run_id})
+                );
+                if native {
+                    assert_eq!(
+                        runtime
+                            .control(
+                                |reply| SessionCommand::CancelRun {
+                                    target: CancelTarget::Run(run_id),
+                                    reply
+                                },
+                                &ctx
+                            )
+                            .unwrap(),
+                        CancelOutcome::Cancelled { run_id }
+                    );
+                } else {
+                    client.send(json!({"method": "session/cancel", "params": {"sessionId": runtime.id(), "_meta": {"caudra": {"runId": run_id}}}})).await;
+                }
+                assert_eq!(
+                    drive(&mut runtime, &ctx, client.response(PROMPT)).await["result"]["stopReason"],
+                    CANCELLED
+                );
+                drain_native(&mut runtime);
+                client.send(json!({"id": SECOND_PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": SECOND_REMOTE}]}})).await;
+                drive(&mut runtime, &ctx, script.requests.recv_async())
+                    .await
+                    .unwrap();
+                let next_run = runtime.app.run_id;
+                assert!(next_run > run_id);
+                client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": runtime.id(), "_meta": {"caudra": {"runId": run_id}}}})).await;
+                let stale = drive(&mut runtime, &ctx, client.response(CANCEL)).await;
+                assert_eq!(
+                    stale["result"]["_meta"]["caudra"]["cancel"],
+                    json!({"status": "stale", "currentRunId": next_run})
+                );
+                script.responses.send(btw_reply(SCRIPTED_REPLY)).unwrap();
+                assert_eq!(
+                    drive(&mut runtime, &ctx, client.response(SECOND_PROMPT)).await["result"]["stopReason"],
+                    END_TURN
+                );
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test]
+        fn queue_edits_from_either_side_refuse_the_other_sides_stale_revision() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.state.mode = Mode::Build;
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}], "_meta": {"caudra": {"delivery": "queue"}}}})).await;
+                client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
+                let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
+                let old_revision = listed["result"]["revision"].as_u64().unwrap();
+                let original = runtime.app.queue.snapshot_entries().remove(0);
+                let input = Box::new(runtime.app.build_agent_input(&queued_message(LOCAL_PROMPT)));
+                assert!(
+                    runtime
+                        .control(
+                            |reply| SessionCommand::Queue(QueueRequest::Edit {
+                                id: original.id,
+                                expected_revision: Some(old_revision),
+                                input,
+                                reply
+                            }),
+                            &ctx
+                        )
+                        .unwrap()
+                );
+                client.send(json!({"id": CONTROL, "method": "_caudra/queue/edit", "params": {"sessionId": runtime.id(), "id": original.id, "expectedRevision": old_revision, "prompt": [{"type": "text", "text": EDITED_PROMPT}]}})).await;
+                let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
+                assert_eq!(stale["result"]["outcome"]["status"], "stale");
+                assert_eq!(
+                    stale["result"]["queue"]["items"][0]["summary"],
+                    LOCAL_PROMPT
+                );
+                let revision = stale["result"]["queue"]["revision"].as_u64().unwrap();
+                client.send(json!({"id": CONTROL, "method": "_caudra/queue/edit", "params": {"sessionId": runtime.id(), "id": original.id, "expectedRevision": revision, "prompt": [{"type": "text", "text": EDITED_PROMPT}]}})).await;
+                let applied = service(&mut runtime, &ctx, client.response(CONTROL)).await;
+                assert_eq!(applied["result"]["outcome"]["status"], "applied");
+                let input = Box::new(runtime.app.build_agent_input(&queued_message(LOCAL_PROMPT)));
+                assert!(
+                    matches!(runtime.control(|reply| SessionCommand::Queue(QueueRequest::Edit { id: original.id, expected_revision: Some(revision), input, reply }), &ctx), Err(ControlError::StaleQueue { expected, .. }) if expected == revision)
+                );
+                let edited = runtime.app.queue.snapshot_entries().remove(0);
+                assert_eq!(edited.summary, EDITED_PROMPT);
+                assert_eq!(edited.message_id, original.message_id);
+                assert_eq!(edited.controller, original.controller);
+                client
+                    .send(
+                        json!({"method": "session/cancel", "params": {"sessionId": runtime.id()}}),
+                    )
+                    .await;
+                assert_eq!(
+                    service(&mut runtime, &ctx, client.response(PROMPT)).await["result"]["stopReason"],
+                    CANCELLED
+                );
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test_case(false; "remote_cancel")]
+        #[test_case(true; "native_cancel")]
+        fn task_guidance_and_subagent_cancellation_share_the_native_runtime(native: bool) {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let (queue, _guidance) = steering_queue();
+                let cancels =
+                    Arc::clone(&runtime.handles.task_host.as_ref().unwrap().subagent_cancels);
+                let (trigger, cancelled) = CancelToken::new();
+                let slot = cancels.insert(LIVE_TASK.into(), trigger);
+                runtime
+                    .handles
+                    .events
+                    .publish(Envelope {
+                        event: AgentEvent::TextDelta {
+                            text: REMOTE_PROMPT.into(),
+                        },
+                        run_id: runtime.app.run_id,
+                        subagent: Some(SubagentInfo {
+                            parent_tool_use_id: LIVE_TASK.into(),
+                            task_id: LIVE_TASK.into(),
+                            name: LIVE_TASK.into(),
+                            prompt: None,
+                            model: None,
+                            thinking: None,
+                            fast: false,
+                            steer_tx: Some(queue.clone()),
+                            control: None,
+                        }),
+                        task: None,
+                        workflow: None,
+                    })
+                    .unwrap();
+                emit(
+                    &runtime,
+                    AgentEvent::TextDelta {
+                        text: MARKER.into(),
+                    },
+                );
+                drive(&mut runtime, &ctx, client.text(MARKER)).await;
+                drain_native(&mut runtime);
+                runtime
+                    .control(
+                        |reply| SessionCommand::GuideTask {
+                            task_id: LIVE_TASK.into(),
+                            message: queued_message(LOCAL_PROMPT),
+                            interrupt: false,
+                            reply,
+                        },
+                        &ctx,
+                    )
+                    .unwrap();
+                client.send(json!({"id": CONTROL, "method": "_caudra/task/guide", "params": {"sessionId": runtime.id(), "taskId": LIVE_TASK, "message": REMOTE_PROMPT}})).await;
+                let guided = drive(&mut runtime, &ctx, client.response(CONTROL)).await;
+                assert_eq!(
+                    guided["result"],
+                    json!({"taskId": LIVE_TASK, "state": "running", "guidance": "queued"})
+                );
+                assert_eq!(
+                    queue
+                        .entries()
+                        .iter()
+                        .map(|entry| entry.text.as_str())
+                        .collect::<Vec<_>>(),
+                    [LOCAL_PROMPT, REMOTE_PROMPT]
+                );
+                if native {
+                    runtime.cancel_task(LIVE_TASK.into());
+                } else {
+                    client.send(json!({"id": CANCEL, "method": "_caudra/subagent/cancel", "params": {"sessionId": runtime.id(), "subagentId": LIVE_TASK}})).await;
+                    assert_eq!(
+                        drive(&mut runtime, &ctx, client.response(CANCEL)).await["result"]["outcome"],
+                        "stopped"
+                    );
+                }
+                drive(&mut runtime, &ctx, cancelled.cancelled()).await;
+                assert!(cancelled.is_cancelled());
+                cancels.retire(&LIVE_TASK.into(), slot);
+                drop(adoption);
+                drive(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test]
+        fn a_native_history_boundary_stops_live_delivery_until_load_resynchronizes() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.status = Status::Idle;
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let before = runtime.handles.events.snapshot();
+                let retired = Arc::clone(&runtime.handles.history);
+                let history = crate::history_items(&[Message::user(LOCAL_PROMPT.into())]);
+                runtime
+                    .control(
+                        |reply| SessionCommand::ResetHistory { history, reply },
+                        &ctx,
+                    )
+                    .unwrap();
+                let boundary = service(&mut runtime, &ctx, client.method(BOUNDARY)).await;
+                assert!(boundary["params"]["sequence"].as_u64().unwrap() > before.sequence);
+                assert!(boundary["params"]["runId"].as_u64().unwrap() > before.run_id);
+                assert!(!Arc::ptr_eq(&retired, &runtime.handles.history));
+                let mut retiring_writer = History::default().with_mirror(retired);
+                retiring_writer.push(Message::user(AFTER_BOUNDARY.into()));
+                emit(
+                    &runtime,
+                    AgentEvent::TextDelta {
+                        text: AFTER_BOUNDARY.into(),
+                    },
+                );
+                client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
+                let loaded = service(&mut runtime, &ctx, client.response(LOAD)).await;
+                assert!(loaded.get("error").is_none(), "{loaded}");
+                emit(
+                    &runtime,
+                    AgentEvent::TextDelta {
+                        text: MARKER.into(),
+                    },
+                );
+                service(&mut runtime, &ctx, client.text(MARKER)).await;
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .filter(|frame| frame["method"] == BOUNDARY)
+                        .count(),
+                    1
+                );
+                assert_eq!(client.frames.iter().filter(|frame| frame["params"]["update"]["content"]["text"] == LOCAL_PROMPT).count(), 1);
+                assert!(client.frames.iter().all(|frame| frame["params"]["update"]["content"]["text"] != AFTER_BOUNDARY));
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        async fn respawn_and_reload(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            client: &mut Client,
+        ) {
+            runtime.app.status = Status::Idle;
+            runtime
+                .control(
+                    |reply| SessionCommand::ResetHistory {
+                        history: Vec::new(),
+                        reply,
+                    },
+                    ctx,
+                )
+                .unwrap();
+            service(runtime, ctx, client.method(BOUNDARY)).await;
+            client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
+            let loaded = service(runtime, ctx, client.response(LOAD)).await;
+            assert!(loaded.get("error").is_none(), "{loaded}");
+        }
+
+        #[test]
+        fn an_adopted_owner_lists_workflows_started_by_a_replacement_runtime() {
+            smol::block_on(Box::pin(async {
+                let (runtime, mut ctx, _) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                Arc::make_mut(&mut runtime.app.state.session)
+                    .save(&runtime.app.storage)
+                    .unwrap();
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                assert!(runtime.handles.read_resources.load().workflow.is_none());
+                ctx.config.features = ctx.config.features.with(Feature::Workflows);
+                runtime
+                    .app
+                    .permissions
+                    .set_session_mode(Some(PermissionMode::Yolo));
+                respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                let workflow = runtime.handles.workflow_handle().unwrap();
+                let started = service(
+                    &mut runtime,
+                    &ctx,
+                    workflow.request(WorkflowRequest::Start(LaunchRequest {
+                        name: REVIEW_WORKFLOW.into(),
+                        args: json!({"scope": LOCAL_PROMPT}),
+                        agent_budget: Some(WORKFLOW_BUDGET),
+                    })),
+                )
+                .await
+                .unwrap();
+                let WorkflowResponse::Started(started) = started else {
+                    panic!("expected a workflow run")
+                };
+                client.send(json!({"id": LIST, "method": "_caudra/task/list", "params": {"sessionId": runtime.id()}})).await;
+                let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
+                assert_eq!(listed["result"]["workflows"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    listed["result"]["workflows"][0]["run_id"],
+                    json!(started.run_id)
+                );
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test]
+        fn an_adopted_aside_uses_the_replacement_apps_context() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                respawn_and_reload(&mut runtime, &ctx, &mut client).await;
+                runtime.app.state.mode = Mode::Build;
+                let source = btw_ready_app();
+                runtime.app.task_host = source.task_host;
+                runtime.app.btw_prompt = source.btw_prompt;
+                runtime.app.shared_history = source.shared_history;
+                client.send(json!({"id": ASIDE, "method": "_caudra/btw/ask", "params": {"sessionId": runtime.id(), "question": REMOTE_PROMPT}})).await;
+                let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
+                assert!(started.get("error").is_none(), "{started}");
+                assert!(runtime.app.btw.is_running());
+                let run_id = started["result"]["runId"].as_u64().unwrap();
+                runtime
+                    .control(
+                        |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }),
+                        &ctx,
+                    )
+                    .unwrap();
+                let ended = service(&mut runtime, &ctx, client.method("_caudra/btw/ended")).await;
+                assert_eq!(ended["params"]["asideId"], run_id.to_string());
+                assert_eq!(ended["params"]["outcome"], CANCELLED);
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
         }
 
         #[test]
@@ -2920,13 +3646,9 @@ mod tests {
                     events: runtime.handles.events.clone(),
                     resources: SessionResources {
                         session: SessionRef::from(sid),
-                        history: Arc::clone(&runtime.handles.history),
+                        live: runtime.handles.read_resources.clone(),
                         storage: runtime.app.storage.clone(),
                         permissions: Arc::clone(&runtime.app.permissions),
-                        answers: Arc::clone(&runtime.handles.answers),
-                        background: None,
-                        workflow: None,
-                        aside: None,
                     },
                     cwd: runtime.app.state.session.cwd.clone().into(),
                     remote: false,

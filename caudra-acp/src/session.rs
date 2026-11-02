@@ -22,7 +22,9 @@ use caudra_agent::session::control::{
     AgentCommand, CancelOutcome, CancelTarget, ControlError, ControlReply, SessionCommand,
     SessionControl, UnsupportedControl,
 };
-use caudra_agent::session::{NativeSubscription, SessionEvent, SessionSnapshot};
+use caudra_agent::session::{
+    NativeSubscription, SessionEvent, SessionResourceSlot, SessionSnapshot,
+};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
@@ -32,7 +34,7 @@ use caudra_agent::types::{
 };
 use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
-    QueueItemId, SharedHistory, SteeringQueue,
+    QueueItemId, SteeringQueue,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -637,7 +639,7 @@ impl SessionState {
         server: WeakSender<Incoming>,
         initial_cost: Option<f64>,
     ) -> EventPump {
-        let background = self.owner.background().cloned();
+        let background = self.owner.background();
         let ends = background
             .clone()
             .filter(|_| self.child_tier == ChildTier::Vendor)
@@ -683,7 +685,7 @@ impl SessionState {
                 ..
             } => PumpSource::Adopted {
                 control: Arc::clone(control),
-                history: Arc::clone(&resources.history),
+                resources: resources.live.clone(),
                 turns: Arc::clone(turns),
                 media: MediaStore::new(&resources.storage),
             },
@@ -741,7 +743,7 @@ pub(crate) enum PumpSource {
     },
     Adopted {
         control: Arc<dyn SessionControl>,
-        history: SharedHistory,
+        resources: SessionResourceSlot,
         turns: SharedTurns,
         media: MediaStore,
     },
@@ -821,7 +823,7 @@ impl EventPump {
             initial_cost,
             updates,
             mut child,
-            background,
+            mut background,
         } = self;
         let render_outbound = outbound.clone();
         let _render_host = sid
@@ -829,15 +831,18 @@ impl EventPump {
             .parse()
             .ok()
             .map(|session| RenderHost::new(session, move || render_outbound.renders_html()));
-        let ends = child.task_ends();
-        let _task_watch = background.map(|background| {
-            smol::spawn(watch_tasks(
-                background,
-                outbound.clone(),
-                sid.clone(),
-                ends.clone(),
-            ))
-        });
+        let mut ends = child.task_ends();
+        let watch = |background: &Option<BackgroundTasks>, ends: &Option<TaskEnds>| {
+            background.as_ref().map(|background| {
+                smol::spawn(watch_tasks(
+                    background.clone(),
+                    outbound.clone(),
+                    sid.clone(),
+                    ends.clone(),
+                ))
+            })
+        };
+        let mut task_watch = watch(&background, &ends);
         let turn = TurnOutput {
             outbound: &outbound,
             sid: &sid,
@@ -945,8 +950,24 @@ impl EventPump {
                         continue;
                     }
                     outbound.boundary(&sid, &snapshot);
-                    if let PumpSource::Adopted { turns, .. } = &source {
+                    if let PumpSource::Adopted {
+                        turns, resources, ..
+                    } = &source
+                    {
                         locked(turns).boundary(snapshot.sequence, &outbound);
+                        let current = resources.load().background.clone();
+                        let unchanged = match (&background, &current) {
+                            (Some(before), Some(after)) => before.same_runtime(after),
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if !unchanged {
+                            drop(task_watch.take());
+                            background = current;
+                            child.replace_background(background.clone());
+                            ends = child.task_ends();
+                            task_watch = watch(&background, &ends);
+                        }
                     }
                     turn_run = None;
                     answerless.clear();
@@ -1386,7 +1407,7 @@ impl TurnOutput<'_> {
         home: Option<&Path>,
     ) {
         let PumpSource::Adopted {
-            history,
+            resources,
             turns,
             media,
             ..
@@ -1401,7 +1422,7 @@ impl TurnOutput<'_> {
             } else {
                 (None, None)
             };
-        let snapshot = history.load_full();
+        let snapshot = resources.load().history.load_full();
         let items = snapshot
             .messages
             .iter()
@@ -1756,13 +1777,16 @@ mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
     use caudra_agent::headless::SavedRun;
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
-    use caudra_agent::session::SessionEvents;
+    use caudra_agent::session::{SessionEvents, SessionReadResources};
     use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
     use caudra_agent::types::{
         AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionSource,
         ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
     };
-    use caudra_agent::{DoneReason, EventSender, History, SubagentInfo, steering_queue};
+    use caudra_agent::{
+        DoneReason, EventSender, History, StoredSession, SubagentEnd, SubagentHistoryStore,
+        SubagentInfo, steering_queue,
+    };
     use caudra_config::FeatureFlags;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
@@ -1771,6 +1795,7 @@ mod tests {
     use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::StoredMode;
     use caudra_storage::usage_ledger::LedgerPurpose;
+    use caudra_storage::{StateDir, background::ShellJobMetadata};
     use caudra_terminal_host::status::PaneState;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1779,10 +1804,12 @@ mod tests {
     use super::*;
     use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
     use crate::asks::{NATIVE_QUESTION, permission_scope_summary};
+    use crate::child_work::SUBAGENT_FINISHED;
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
     use crate::outbound::{
-        AskKind, CANCEL_REQUEST_METHOD, ConnectionId, Frame, REQUEST_RESOLVED_METHOD,
+        AskKind, BOUNDARY_METHOD, CANCEL_REQUEST_METHOD, ConnectionId, Frame,
+        REQUEST_RESOLVED_METHOD,
     };
     use crate::restore::{restored_mode, restored_plan};
     use crate::server::SessionSlot;
@@ -1837,6 +1864,9 @@ mod tests {
     const PRIVATE_ANSWER: &str = "private-native-answer-never-broadcast";
     const SECRET_NAME: &str = "DEPLOY_TOKEN";
     const NATIVE_QUESTION_FRAME: &str = "native question frame";
+    const BACKGROUND_SWAP: &str = "replacement background task completion";
+    const SHELL_TIMEOUT_MS: u64 = 5_000;
+    const SHELL_MODE: &str = "build";
 
     fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
@@ -1919,6 +1949,151 @@ mod tests {
             .message()
     }
 
+    #[test_case(false; "previously_unavailable")]
+    #[test_case(true; "replacement_runtime")]
+    fn adopted_task_reads_and_notifications_follow_the_replacement_background(present: bool) {
+        smol::block_on(Box::pin(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let temp = TempDir::new().unwrap();
+            let storage = StateDir::from_path(temp.path().to_path_buf());
+            let mut stored = StoredSession::new(FAST_SPEC, temp.path().to_str().unwrap());
+            stored.id = test.session().owner.session().id();
+            stored.save(&storage).unwrap();
+            let resources = match &test.session().owner {
+                Owner::Adopted { resources, .. } => resources.live.clone(),
+                _ => unreachable!(),
+            };
+            let retired = if present {
+                Some(
+                    BackgroundTasks::spawn(storage.clone(), stored.id)
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            resources.replace(Arc::new(SessionReadResources {
+                background: retired.clone(),
+                ..(*resources.load()).clone()
+            }));
+            test.server.outbound.structured(true);
+            test.session().outbound.structured(true);
+            test.session_mut().child_tier = ChildTier::Vendor;
+            let events = test.session().owner.events().clone();
+            let pump = smol::spawn(test.session_mut().event_pump(no_server(), None).run());
+            let replacement = BackgroundTasks::spawn(storage, stored.id).await.unwrap();
+            let current = Arc::new(SessionReadResources {
+                background: Some(replacement.clone()),
+                ..(*resources.load()).clone()
+            });
+            events.reset_with(Some(stored.id), PROMPTED_RUN, 0, || {
+                resources.replace(current)
+            });
+            let boundary = native_question_frame(&test.frames).await;
+            assert_eq!(boundary["method"], BOUNDARY_METHOD);
+            let outbound = test.session().outbound.clone();
+            let (reading, subscription) =
+                outbound.begin_live_replay(&test.server.outbound, &test.sid, &events);
+            outbound
+                .attach_live_snapshot(
+                    &test.server.outbound,
+                    &test.sid,
+                    Vec::new(),
+                    subscription.snapshot.sequence,
+                    HashSet::new(),
+                )
+                .unwrap();
+            drop(reading);
+            let (release, released) = flume::bounded::<()>(1);
+            let card = replacement
+                .main_scope()
+                .admit_shell(
+                    ShellJobMetadata {
+                        call_id: TASK_CALL.into(),
+                        root_call_id: TASK_CALL.into(),
+                        command: TITLE.into(),
+                        workdir: temp.path().to_string_lossy().into(),
+                        timeout_ms: SHELL_TIMEOUT_MS,
+                        mode: SHELL_MODE.into(),
+                        eta: None,
+                    },
+                    &SubagentHistoryStore::default(),
+                    move |cancel, _| async move {
+                        let _ = cancel.race(released.recv_async()).await;
+                        ToolDoneEvent::error(TASK_CALL.into(), TITLE)
+                    },
+                )
+                .await
+                .unwrap();
+            test.server.handle_message(json!({"id": PROMPT_ID, "method": "_caudra/task/list", "params": {"sessionId": test.sid}}));
+            let listed = loop {
+                let frame = native_question_frame(&test.frames).await;
+                if frame["id"] == PROMPT_ID {
+                    break frame;
+                }
+            };
+            assert_eq!(listed["result"]["tasks"][0]["task_id"], card.task_id);
+            events
+                .publish(Envelope {
+                    event: AgentEvent::SubagentFinished {
+                        end: SubagentEnd::Completed {
+                            output: TITLE.into(),
+                        },
+                    },
+                    subagent: Some(SubagentInfo {
+                        parent_tool_use_id: TASK_CALL.into(),
+                        task_id: card.task_id.clone(),
+                        name: TITLE.into(),
+                        prompt: None,
+                        model: None,
+                        thinking: None,
+                        fast: false,
+                        steer_tx: None,
+                        control: None,
+                    }),
+                    run_id: PROMPTED_RUN,
+                    task: None,
+                    workflow: None,
+                })
+                .unwrap();
+            events
+                .publish(Envelope {
+                    run_id: PROMPTED_RUN,
+                    ..envelope(AgentEvent::TextDelta {
+                        text: END_MARKER.into(),
+                    })
+                })
+                .unwrap();
+            loop {
+                let frame = native_question_frame(&test.frames).await;
+                assert_ne!(frame["method"], SUBAGENT_FINISHED);
+                if frame["params"]["update"]["content"]["text"] == END_MARKER {
+                    break;
+                }
+            }
+            release.send(()).unwrap();
+            let saved = settled(BACKGROUND_SWAP, async {
+                loop {
+                    let frame = test.frames.recv_async().await.unwrap().message();
+                    if frame["method"] == SUBAGENT_FINISHED {
+                        break frame;
+                    }
+                }
+            })
+            .await;
+            assert_eq!(saved["params"]["subagentId"], card.task_id);
+            assert!(replacement.status(&card.task_id).is_ok());
+            if let Some(retired) = retired {
+                assert!(retired.snapshot().card(&card.task_id).is_none());
+                retired.shutdown().await.unwrap();
+            }
+            events.close();
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+            replacement.shutdown().await.unwrap();
+        }));
+    }
+
     fn native_question(delivery: QuestionDelivery) -> QuestionEvent {
         QuestionEvent {
             questions: vec![
@@ -1971,7 +2146,7 @@ mod tests {
             let pump = smol::spawn(pump.run());
             let (broker_tx, broker_rx) = flume::unbounded();
             let sender = EventSender::new(broker_tx, PROMPTED_RUN);
-            let broker = Arc::clone(test.session().owner.answers());
+            let broker = test.session().owner.answers();
             let mut question = native_question(delivery);
             let answer = broker.ask(&sender, question.clone()).await;
             question.request_id = answer.request_id().to_owned();
@@ -2093,7 +2268,7 @@ mod tests {
                 .run(),
             );
             let sender = EventSender::new(publisher, PROMPTED_RUN);
-            let broker = Arc::clone(test.session().owner.answers());
+            let broker = test.session().owner.answers();
             let answer = broker
                 .ask(&sender, native_question(QuestionDelivery::Blocking))
                 .await;

@@ -314,7 +314,20 @@ impl SessionEvents {
     }
 
     pub fn reset(&self, session_id: Option<CaudraId>, first_run_id: u64, history_revision: u64) {
+        self.reset_with(session_id, first_run_id, history_revision, || {});
+    }
+
+    /// Installs already-prepared read resources in the Boundary's publication
+    /// order. The callback must only swap pointers, never await or call this hub.
+    pub fn reset_with<T>(
+        &self,
+        session_id: Option<CaudraId>,
+        first_run_id: u64,
+        history_revision: u64,
+        install: impl FnOnce() -> T,
+    ) -> T {
         let mut state = lock(&self.0);
+        let retired = install();
         state.snapshot.session_id = session_id;
         state.snapshot.run_id = first_run_id;
         state.snapshot.first_run_id = first_run_id;
@@ -323,6 +336,7 @@ impl SessionEvents {
         state.snapshot.sequence += 1;
         let event = SessionEvent::Boundary(state.snapshot());
         state.broadcast(event);
+        retired
     }
 
     pub fn publish(&self, envelope: Envelope) -> Result<(), Box<SendError<Envelope>>> {

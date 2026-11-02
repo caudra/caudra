@@ -13,7 +13,9 @@ use caudra_agent::session::control::{
     ControlError, ControlReply, ForkedSession, QueuedMessage, RestoreOutcome, SessionCommand,
     SessionControl, SessionRequest, TaskGuideReceipt,
 };
-use caudra_agent::session::{NativeSubscription, SessionEvents, SessionSnapshot};
+use caudra_agent::session::{
+    NativeSubscription, SessionEvents, SessionResourceSlot, SessionSnapshot,
+};
 use caudra_agent::session_fork::BeforePrompt;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::workflow::WorkflowHandle;
@@ -112,13 +114,9 @@ impl From<&AcpRuntime> for SessionView {
 /// Read-side resources shared with ACP, not ownership of the session runtime.
 pub struct SessionResources {
     pub session: SessionRef,
-    pub history: SharedHistory,
+    pub live: SessionResourceSlot,
     pub storage: StateDir,
     pub permissions: Arc<PermissionManager>,
-    pub answers: Arc<AnswerBroker>,
-    pub background: Option<BackgroundTasks>,
-    pub workflow: Option<WorkflowHandle>,
-    pub aside: Option<AsideSource>,
 }
 
 pub(crate) struct LiveReplay {
@@ -412,31 +410,31 @@ impl Owner {
         }
     }
 
-    pub(crate) fn answers(&self) -> &Arc<AnswerBroker> {
+    pub(crate) fn answers(&self) -> Arc<AnswerBroker> {
         match self {
-            Self::Spawned { handle, .. } => &handle.answers,
-            Self::Adopted { resources, .. } => &resources.answers,
+            Self::Spawned { handle, .. } => Arc::clone(&handle.answers),
+            Self::Adopted { resources, .. } => Arc::clone(&resources.live.load().answers),
         }
     }
 
-    pub(crate) fn background(&self) -> Option<&BackgroundTasks> {
+    pub(crate) fn background(&self) -> Option<BackgroundTasks> {
         match self {
-            Self::Spawned { handle, .. } => handle.background.as_ref(),
-            Self::Adopted { resources, .. } => resources.background.as_ref(),
+            Self::Spawned { handle, .. } => handle.background.clone(),
+            Self::Adopted { resources, .. } => resources.live.load().background.clone(),
         }
     }
 
     pub(crate) fn aside(&self) -> Option<&AsideSource> {
         match self {
             Self::Spawned { handle, .. } => handle.aside.as_ref(),
-            Self::Adopted { resources, .. } => resources.aside.as_ref(),
+            Self::Adopted { .. } => None,
         }
     }
 
-    pub(crate) fn workflow(&self) -> Option<&WorkflowHandle> {
+    pub(crate) fn workflow(&self) -> Option<WorkflowHandle> {
         match self {
-            Self::Spawned { handle, .. } => handle.workflow.as_ref(),
-            Self::Adopted { resources, .. } => resources.workflow.as_ref(),
+            Self::Spawned { handle, .. } => handle.workflow.clone(),
+            Self::Adopted { resources, .. } => resources.live.load().workflow.clone(),
         }
     }
 }

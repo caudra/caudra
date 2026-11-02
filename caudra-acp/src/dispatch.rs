@@ -562,7 +562,7 @@ impl Server {
                     Some((
                         subscription,
                         events.clone(),
-                        Arc::clone(&resources.history),
+                        resources.live.clone(),
                         state.cwd.clone(),
                     )),
                 )
@@ -604,12 +604,12 @@ impl Server {
                     Err(error) => (None, Err(error)),
                     Ok(queue) => (
                         queue,
-                        if let Some((subscription, hub, history, cwd)) = live {
+                        if let Some((subscription, hub, resources, cwd)) = live {
                             #[cfg(test)]
                             if let Some(reached) = &steps {
                                 reached(session_ref.id(), StartStep::ReadingHistory);
                             }
-                            LiveReplay::read(subscription, &hub, &history)
+                            LiveReplay::read(subscription, &hub, &resources.load().history)
                                 .map_err(|_| replay_changed())
                                 .and_then(|captured| {
                                     let history =
@@ -1186,7 +1186,7 @@ impl Server {
             Err(error) => return self.respond(caller, Err(error)),
         };
         let background = match self.attached(&target.session_id, caller.connection) {
-            Ok(state) => state.owner.background().cloned(),
+            Ok(state) => state.owner.background(),
             Err(error) => return self.respond(caller, Err(error)),
         };
         let Some(background) = background else {
@@ -2975,7 +2975,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let requests = test.adopt_session_control();
         let mirror = match &test.session().owner {
-            Owner::Adopted { resources, .. } => Arc::clone(&resources.history),
+            Owner::Adopted { resources, .. } => Arc::clone(&resources.live.load().history),
             _ => unreachable!(),
         };
         let mut history = History::default().with_mirror(mirror);

@@ -30,6 +30,7 @@ use caudra_agent::session::control::{
     RunControl, RunController, SessionControl, SessionController, SessionRequest, TaskControl,
     TaskFuture, TaskOperation, TaskTarget, WorkflowControl, WorkflowFuture,
 };
+use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
 use caudra_agent::tools::{PathLocks, ToolContext};
 use caudra_agent::types::TodoItem;
 use caudra_agent::workflow::{WorkflowHandle, WorkspaceRebind, prepare_workspace_transition};
@@ -267,6 +268,7 @@ pub(crate) struct AgentHandles {
     pub(crate) events: SessionEvents,
     pub(crate) answers: Arc<AnswerBroker>,
     pub(crate) history: SharedHistory,
+    pub(crate) read_resources: SessionResourceSlot,
     /// The rewrite generation the agent's history was restored in.
     rewrite_generation: u64,
     pub(crate) btw_prompt: SharedBtwPrompt,
@@ -425,6 +427,8 @@ impl AgentHandles {
                 history_revision: rewrite_generation,
                 ..SessionSnapshot::default()
             }),
+            None,
+            None,
             model_slot,
             Arc::new(ArcSwap::new(model_slot.load_full())),
             Arc::new(ArcSwap::from_pointee(AgentMode::default())),
@@ -779,14 +783,14 @@ impl AgentHandles {
             } else {
                 0
             });
-        self.events
-            .reset(Some(app.state.session.id), app.run_id, rewrite_generation);
         let mut new = spawn_agent_internal(
             (
                 self.agent_tx.clone(),
                 self.events.clone(),
                 NativeSubscription::closed(),
             ),
+            same_session.then(|| self.read_resources.clone()),
+            Some(app.run_id),
             model_slot,
             if same_session {
                 Arc::clone(&self.effective_model_slot)
@@ -925,6 +929,8 @@ enum WorkflowSlot {
 #[allow(clippy::too_many_arguments)]
 fn spawn_agent_internal(
     (agent_tx, events, agent_rx): (EnvelopeSender, SessionEvents, NativeSubscription),
+    read_resources: Option<SessionResourceSlot>,
+    boundary: Option<u64>,
     model_slot: &Arc<ArcSwap<ModelSlot>>,
     effective_model_slot: Arc<ArcSwap<ModelSlot>>,
     execution_mode: SharedMode,
@@ -1104,6 +1110,25 @@ fn spawn_agent_internal(
         .map(Arc::new)
         .map_err(|error| warn!(%error, "task continuation host unavailable"))
         .ok();
+    let resources = SessionReadResources {
+        history: Arc::clone(&shared_history),
+        answers: Arc::clone(&answers),
+        background: background.clone(),
+        workflow: workflow.as_ref().map(WorkflowSession::handle),
+    };
+    let read_resources = if let Some(first_run_id) = boundary {
+        let slot = read_resources.unwrap_or_else(|| SessionResourceSlot::new(resources.clone()));
+        let resources = Arc::new(resources);
+        events.reset_with(
+            session_id.as_ref().map(SessionRef::id),
+            first_run_id,
+            rewrite_generation,
+            || slot.replace(resources),
+        );
+        slot
+    } else {
+        SessionResourceSlot::new(resources)
+    };
     let session_lease = session_lease.map(LetGoOffLoop::new);
     let task = smol::spawn(async move {
         let _session_lease = session_lease;
@@ -1119,6 +1144,7 @@ fn spawn_agent_internal(
         events,
         answers,
         history: shared_history,
+        read_resources,
         rewrite_generation,
         btw_prompt,
         context_store,
@@ -1322,6 +1348,7 @@ mod tests {
         CONFIGURATION_CHANGED_MARKER, CONFIGURATION_RESTORED_PROMPT, ENVIRONMENT_MARKER,
         INSTRUCTIONS_CHANGED_MARKER, INSTRUCTIONS_RESTORED_PROMPT, MEMORY_UPDATED_MARKER,
     };
+    use caudra_agent::session::SessionEvent;
     use caudra_agent::session::control::Controller;
     use caudra_agent::tools::TODOWRITE_TOOL_NAME;
     use caudra_agent::types::CompactOutcome;
@@ -2713,6 +2740,36 @@ mod tests {
             caudra_providers::HistoryItemKind::User { text, .. }
                 if text == RESUMED_HISTORY_TEXT
         ));
+    }
+
+    #[test]
+    fn respawn_readers_follow_a_recovered_background_runtime_and_keep_it_afterward() {
+        let mut app = Box::new(crate::app::tests::test_app());
+        Arc::make_mut(&mut app.state.session)
+            .save(&app.storage)
+            .unwrap();
+        let (handles, model_slot, permissions) = stub_spawn_with_session(
+            Vec::new(),
+            Some(SessionRef::from(app.state.session.id)),
+            None,
+            None,
+        );
+        let mut handles = Box::new(handles);
+        let reader = handles.read_resources.clone();
+        let events = handles.events.subscribe();
+        assert!(reader.load().background.is_none());
+        handles.background_enabled = true;
+        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        assert!(matches!(
+            events.try_recv_event().unwrap(),
+            SessionEvent::Boundary(_)
+        ));
+        let recovered = reader.load().background.clone().unwrap();
+        assert!(recovered.same_runtime(handles.background.as_ref().unwrap()));
+        respawn(&mut handles, &model_slot, &permissions, &mut app);
+        assert!(recovered.same_runtime(reader.load().background.as_ref().unwrap()));
+        smol::block_on(recovered.shutdown()).unwrap();
+        handles.cancel();
     }
 
     /// An app with automations and workflows on, whose session has its record,

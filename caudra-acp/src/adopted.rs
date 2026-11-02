@@ -850,7 +850,8 @@ mod tests {
         else {
             unreachable!()
         };
-        let mut history = History::default().with_mirror(Arc::clone(&resources.history));
+        let mut history =
+            History::default().with_mirror(Arc::clone(&resources.live.load().history));
         let group = locked(turns).prompts[0].group;
         let events = events.clone();
         history.push_in(Message::user(EDITED.into()), group);

@@ -1362,7 +1362,9 @@ mod tests {
         ControlCapabilities, ControlReply, SessionCommand, SessionControl, SessionController,
         SessionRequest,
     };
-    use caudra_agent::session::{SessionEvents, SessionSnapshot};
+    use caudra_agent::session::{
+        SessionEvents, SessionReadResources, SessionResourceSlot, SessionSnapshot,
+    };
     use caudra_agent::types::AgentEvent;
     use caudra_agent::{AgentMode, AnswerBroker, Envelope, StoredSession};
     use caudra_providers::accounts::{Reroute, RerouteReason};
@@ -1478,13 +1480,14 @@ mod tests {
                     events: events.clone(),
                     resources: SessionResources {
                         session: session.clone(),
-                        history: Arc::default(),
+                        live: SessionResourceSlot::new(SessionReadResources {
+                            history: Arc::default(),
+                            answers: Arc::new(AnswerBroker::default()),
+                            background: None,
+                            workflow: None,
+                        }),
                         storage: storage.clone(),
                         permissions: permission_manager(),
-                        answers: Arc::new(AnswerBroker::default()),
-                        background: None,
-                        workflow: None,
-                        aside: None,
                     },
                     cwd: PathBuf::from(project_dir()),
                     remote: false,
@@ -1557,13 +1560,14 @@ mod tests {
             events: state.owner.events().clone(),
             resources: SessionResources {
                 session: state.owner.session().clone(),
-                history: Arc::default(),
+                live: SessionResourceSlot::new(SessionReadResources {
+                    history: Arc::default(),
+                    answers: Arc::new(AnswerBroker::default()),
+                    background: None,
+                    workflow: None,
+                }),
                 storage: state_dir(),
                 permissions: permission_manager(),
-                answers: Arc::new(AnswerBroker::default()),
-                background: None,
-                workflow: None,
-                aside: None,
             },
             cwd: PathBuf::from(project_dir()),
             remote: false,

@@ -394,6 +394,12 @@ impl ChildWork {
         self.ends.clone()
     }
 
+    pub(crate) fn replace_background(&mut self, background: Option<BackgroundTasks>) {
+        self.ends = background
+            .filter(|_| self.route.tier == ChildTier::Vendor)
+            .map(|tasks| TaskEnds::new(tasks, self.route.parent.clone()));
+    }
+
     /// The first event of a subagent announces it, so nothing of it reaches
     /// the client before the client knows it exists.
     pub(crate) fn observe(

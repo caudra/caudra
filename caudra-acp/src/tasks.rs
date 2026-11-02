@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
-use caudra_agent::background::{BackgroundTasks, TranscriptSave};
+use caudra_agent::background::TranscriptSave;
 use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::TaskGuideState;
 use caudra_agent::tools::ToolRegistry;
@@ -258,7 +258,7 @@ impl Server {
             let owner = &self.attached(&target.session_id, caller.connection)?.owner;
             let tasks = owner
                 .background()
-                .map(BackgroundTasks::list)
+                .map(|background| background.list())
                 .unwrap_or_default();
             let workflows = owner.workflow().map_or_else(Vec::new, |workflow| {
                 workflow
@@ -282,7 +282,7 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let Some(background) = state.owner.background().cloned() else {
+        let Some(background) = state.owner.background() else {
             return self.respond(caller, Err(unknown_task(&request.task_id)));
         };
         let registry = Arc::clone(&state.runtime.registry);

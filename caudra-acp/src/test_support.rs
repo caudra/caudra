@@ -16,6 +16,7 @@ use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
 use caudra_agent::session::control::{ControlCapabilities, SessionController, SessionRequest};
+use caudra_agent::session::{SessionReadResources, SessionResourceSlot};
 use caudra_agent::{AgentEvent, AgentMode, AnswerBroker, EventSender};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -664,13 +665,14 @@ impl TestServer {
         let state = self.session_mut();
         let resources = SessionResources {
             session: state.owner.session().clone(),
-            history: Arc::default(),
+            live: SessionResourceSlot::new(SessionReadResources {
+                history: Arc::default(),
+                answers: state.owner.answers(),
+                background: state.owner.background(),
+                workflow: state.owner.workflow(),
+            }),
             storage: state.owner.storage().clone(),
             permissions: Arc::clone(state.owner.permissions()),
-            answers: Arc::clone(state.owner.answers()),
-            background: state.owner.background().cloned(),
-            workflow: state.owner.workflow().cloned(),
-            aside: state.owner.aside().cloned(),
         };
         state.owner = Owner::adopted(
             Arc::new(control),
