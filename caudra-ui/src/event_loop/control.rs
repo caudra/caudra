@@ -3259,17 +3259,14 @@ mod tests {
                     .set_session_mode(Some(PermissionMode::Yolo));
                 respawn_and_reload(&mut runtime, &ctx, &mut client).await;
                 let workflow = runtime.handles.workflow_handle().unwrap();
-                let started = service(
-                    &mut runtime,
-                    &ctx,
-                    workflow.request(WorkflowRequest::Start(LaunchRequest {
+                let started = workflow
+                    .request(WorkflowRequest::Start(LaunchRequest {
                         name: REVIEW_WORKFLOW.into(),
                         args: json!({"scope": LOCAL_PROMPT}),
                         agent_budget: Some(WORKFLOW_BUDGET),
-                    })),
-                )
-                .await
-                .unwrap();
+                    }))
+                    .await
+                    .unwrap();
                 let WorkflowResponse::Started(started) = started else {
                     panic!("expected a workflow run")
                 };
