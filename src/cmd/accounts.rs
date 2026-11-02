@@ -414,6 +414,7 @@ mod tests {
             blocked_until: None,
             tier: AccountTier::Healthy,
             left_percent: None,
+            tightest_window: None,
         }
     }
 
