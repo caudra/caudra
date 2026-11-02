@@ -6,7 +6,7 @@ import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { messageId, RETRY_FEATURE, NEWER_SERVER, type QueueChange } from "@/acp/composer"
-import { answeredText, controllerOf, QUEUE_LANES_FEATURE, questionReply, type QueuedDelivery } from "@/acp/controls"
+import { answeredText, CANCEL_FEATURE, controllerOf, QUEUE_LANES_FEATURE, questionReply, type QueuedDelivery } from "@/acp/controls"
 import { draftFromBlocks } from "@/composer/draft"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
@@ -169,6 +169,8 @@ export interface ChatState {
   /** Lists the models of `node`, the server's own unless given, which a
    * linked node's channel opens to list. */
   refreshModels: (node?: NodeId, instance?: string) => Promise<void>
+  /** Stops the open session's run: the run the page last saw, where the
+   * session fences a cancel, which says so in the chat when that run ended. */
   stop: () => void
   setOption: (configId: string, value: string) => Promise<void>
   answer: (requestId: RequestId, answer: AskAnswer) => void
@@ -1222,9 +1224,20 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       stop: () => {
         const open = ready()
-        if (open !== null) {
-          void open[1].cancel(open[0].id)
+        if (open === null) return
+        const [{ id }, through] = open
+        if (!supports(id, CANCEL_FEATURE)) {
+          void through.cancel(id)
+          return
         }
+        get().cancelRun(id).then(
+          (text) => {
+            if (text !== null) deliver(id, { type: "notice", text })
+          },
+          (error) => {
+            if (live(through)) set({ chatError: shown(error) })
+          }
+        )
       },
       setOption: async (configId, value) => {
         const open = ready()
