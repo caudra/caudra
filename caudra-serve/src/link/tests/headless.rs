@@ -9,12 +9,14 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use caudra_config::LinkService;
 use caudra_link::HubTrust;
 use caudra_storage::StateDir;
+use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::PermissionMode;
 use futures_util::{SinkExt, StreamExt};
 use http::{Method, StatusCode};
@@ -25,16 +27,20 @@ use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use super::told_status;
 use super::{
     Agent, ECHOES_INPUT, ENTER, FILE, HUB_LABEL, ID_FIELD, ID_PLACEHOLDER, INITIALIZE, LABEL_FIELD,
     NEVER_ECHOED, NEW_SESSION, NODES_PATH, ORIGINAL, PROJECT_DIRECTORY, PROMPT, PROTOCOL_VERSION,
     REPLY, Rig, TICKET_FIELD, TYPED, WAIT, WEBSOCKET_SCHEME, WORKTREES_FIELD, eventually, git,
 };
+#[cfg(unix)]
+use crate::acp_socket::NODE_FIELD;
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
-    HeadlessNode, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts, NodePolicy,
-    host_label, hub_lines, hub_status, pair_hub, remove_hub,
+    HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
+    NodePolicy, host_label, hub_lines, hub_status, pair_hub, remove_hub,
 };
 use crate::link::registry::node_id;
 use crate::link::{LINK_PATH, NodeLabel};
@@ -64,6 +70,24 @@ const ROOTS_FIELD: &str = "roots";
 const NO_POLICY: &str = "the hub never listed the node's policy";
 const NEVER_STOPPED: &str = "the node did not stop in time";
 const STILL_LINKS: &str = "a node with no hub left to link to started";
+const INSTANCES_FIELD: &str = "instances";
+#[cfg(unix)]
+const INSTANCE_FIELD: &str = "instance";
+#[cfg(unix)]
+const PROCESS_KIND_FIELD: &str = "process_kind";
+#[cfg(unix)]
+const TUI_KIND: &str = "tui";
+#[cfg(unix)]
+const HELD_BY_FIELD: &str = "held_by";
+#[cfg(unix)]
+const SESSION_FIELD: &str = "session";
+#[cfg(unix)]
+const KIND_FIELD: &str = "kind";
+const NEVER_LISTED_INSTANCES: &str = "the hub did not list both TUI instances";
+#[cfg(unix)]
+const STILL_LISTED_INSTANCE: &str = "the disconnected TUI instance stayed listed";
+const STOPPED_TUI: &str = "disconnecting or revoking a TUI stopped its host";
+const RUNNING_HEADLESS: &str = "stopping a headless node left its host running";
 
 /// Stops a node when the test that started it ends.
 struct StopOnDrop(CancellationToken);
@@ -480,4 +504,193 @@ fn a_node_of_the_servers_state_links_to_it_over_its_socket() {
 
     rig.until_online(&id, true);
     assert_eq!(answer(&rig, &id, root.path()), json!(REPLY));
+}
+
+#[test_case(false; "paired_hub")]
+#[test_case(true; "local_hub")]
+#[cfg(unix)]
+fn tui_instances_share_one_node_and_disconnect_without_stopping_sessions(local: bool) {
+    let rig = if local {
+        Rig::around(TestServer::start_claimed())
+    } else {
+        Rig::start()
+    };
+    let state = private_dir();
+    let storage = if local {
+        rig.hub.state_dir.clone()
+    } else {
+        state_dir(&state)
+    };
+    let store = LinkStore::open(storage.persistent_path()).unwrap();
+    if !local {
+        pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    }
+    let id = node_id(store.identity().public());
+    let first_session = CaudraId::generate();
+    let second_session = CaudraId::generate();
+    let first_host = Agent::holding(first_session);
+    let second_host = Agent::holding(second_session);
+    let start = |host: Arc<Agent>| {
+        LinkedProcess::tui(
+            LinkStore::open(storage.persistent_path()).unwrap(),
+            NodeParts {
+                acp: host,
+                ..parts(&storage, state.path(), LinkService::ALL.into(), local)
+            },
+        )
+        .unwrap()
+    };
+    let first = start(Arc::clone(&first_host));
+    let second = start(Arc::clone(&second_host));
+    eventually(NEVER_LISTED_INSTANCES, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD]
+                .as_array()
+                .is_some_and(|instances| instances.len() == 2)
+        })
+    });
+    let listed = rig.node(&id).unwrap();
+    let instances = listed[INSTANCES_FIELD].as_array().unwrap();
+    assert!(
+        instances
+            .iter()
+            .all(|instance| instance[PROCESS_KIND_FIELD] == TUI_KIND)
+    );
+    assert_ne!(instances[0][INSTANCE_FIELD], instances[1][INSTANCE_FIELD]);
+    let first_status = told_status(&rig, |status| {
+        status[SESSION_FIELD] == first_session.to_string()
+    });
+    let second_status = told_status(&rig, |status| {
+        status[SESSION_FIELD] == second_session.to_string()
+    });
+    for status in [&first_status, &second_status] {
+        assert_eq!(status[HELD_BY_FIELD][KIND_FIELD], TUI_KIND);
+        assert_eq!(status[HELD_BY_FIELD][NODE_FIELD], id);
+    }
+    assert_ne!(
+        first_status[HELD_BY_FIELD][INSTANCE_FIELD],
+        second_status[HELD_BY_FIELD][INSTANCE_FIELD]
+    );
+
+    first.disconnect().unwrap();
+
+    eventually(STILL_LISTED_INSTANCE, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD].as_array().is_some_and(|instances| {
+                instances.len() == 1
+                    && instances[0][INSTANCE_FIELD] == second_status[HELD_BY_FIELD][INSTANCE_FIELD]
+            })
+        })
+    });
+    assert!(!first_host.stopped.load(Ordering::Relaxed), "{STOPPED_TUI}");
+    second.disconnect().unwrap();
+    if local {
+        eventually(STILL_LISTED_INSTANCE, || rig.node(&id).is_none());
+    } else {
+        rig.until_online(&id, false);
+    }
+    assert!(
+        !second_host.stopped.load(Ordering::Relaxed),
+        "{STOPPED_TUI}"
+    );
+}
+
+#[test_case(1; "one_tui")]
+#[test_case(2; "two_tuis")]
+fn revoking_a_hub_disconnects_tuis_without_stopping_their_hosts(count: usize) {
+    let rig = Rig::start();
+    let state = private_dir();
+    let storage = state_dir(&state);
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    let id = node_id(store.identity().public());
+    let hosts: Vec<_> = (0..count)
+        .map(|_| Agent::holding(CaudraId::generate()))
+        .collect();
+    let processes: Vec<_> = hosts
+        .iter()
+        .map(|host| {
+            LinkedProcess::tui(
+                LinkStore::open(state.path()).unwrap(),
+                NodeParts {
+                    acp: Arc::clone(host) as _,
+                    ..parts(&storage, state.path(), LinkService::ALL.into(), false)
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    eventually(NEVER_LISTED_INSTANCES, || {
+        rig.node(&id).is_some_and(|node| {
+            node[INSTANCES_FIELD]
+                .as_array()
+                .is_some_and(|instances| instances.len() == count)
+        })
+    });
+
+    assert_eq!(rig.revoke(&id), StatusCode::NO_CONTENT);
+
+    rig.until_online(&id, false);
+    eventually(REVOKED_STATUS, || {
+        hub_status(&store, None).unwrap().contains(REVOKED_STATUS)
+    });
+    for process in processes {
+        process.disconnect().unwrap();
+    }
+    assert!(
+        hosts
+            .iter()
+            .all(|host| !host.stopped.load(Ordering::Relaxed)),
+        "{STOPPED_TUI}"
+    );
+}
+
+#[test_case(false; "tui_may_have_no_hubs")]
+#[test_case(true; "headless_requires_a_hub")]
+fn empty_hub_selection_depends_on_session_ownership(headless: bool) {
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    let parts = parts(
+        &state_dir(&state),
+        state.path(),
+        LinkService::ALL.into(),
+        false,
+    );
+    if headless {
+        assert!(
+            matches!(HeadlessNode::start(store, parts), Err(NodeError::NoHubs)),
+            "{STILL_LINKS}"
+        );
+    } else {
+        LinkedProcess::tui(store, parts)
+            .unwrap()
+            .disconnect()
+            .unwrap();
+    }
+}
+
+#[test]
+fn stopping_a_headless_node_still_stops_its_host() {
+    let rig = Rig::start();
+    let state = private_dir();
+    let store = LinkStore::open(state.path()).unwrap();
+    pair_hub(&store, &rig.invite(), Some(HUB_LABEL)).unwrap();
+    let host = Agent::holding(CaudraId::generate());
+    let (stop, _, ended) = run(
+        store,
+        NodeParts {
+            acp: Arc::clone(&host) as _,
+            ..parts(
+                &state_dir(&state),
+                state.path(),
+                LinkService::ALL.into(),
+                false,
+            )
+        },
+    );
+
+    stop.0.cancel();
+
+    ended.recv_timeout(WAIT).expect(NEVER_STOPPED).unwrap();
+    assert!(host.stopped.load(Ordering::Relaxed), "{RUNNING_HEADLESS}");
 }

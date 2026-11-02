@@ -56,8 +56,8 @@ pub use command::{
 };
 pub use dial::LinkStore;
 pub use headless::{
-    HeadlessNode, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts, NodePolicy, hub_lines,
-    hub_status, pair_hub, remove_hub,
+    HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE, NodeError, NodeParts,
+    NodePolicy, hub_lines, hub_status, pair_hub, remove_hub,
 };
 pub(crate) use linked::HUB_HEADER_PREFIX;
 use linked::{HubLink, LinkedNode};

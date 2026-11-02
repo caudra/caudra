@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::env;
-use std::io;
 use std::sync::Arc;
+use std::{io, mem};
 
 use caudra_config::LinkService;
 use caudra_link::control::{Counter, Hello, Holder, Message, NodeLabel, ProcessKind};
@@ -208,7 +208,7 @@ pub struct NodePolicy {
     pub services: BTreeSet<LinkService>,
 }
 
-/// What a headless node is built from.
+/// The sessions, services, policy, and hub selection of a linked process.
 pub struct NodeParts {
     pub state_dir: StateDir,
     pub acp: Arc<dyn AcpConnector>,
@@ -225,9 +225,9 @@ pub struct NodeParts {
     pub label: Option<NodeLabel>,
 }
 
-/// A running `caudra node`: the dials to its hubs on a runtime of its own,
-/// and what it stops once they end.
-pub struct HeadlessNode {
+/// A process serving its host to hubs on a runtime of its own. Disconnecting
+/// it closes remote services but leaves the host's sessions running.
+pub struct LinkedProcess {
     runtime: Runtime,
     stop: CancellationToken,
     links: Vec<(Hub, JoinHandle<Result<HubEnd, LinkError>>)>,
@@ -238,12 +238,14 @@ pub struct HeadlessNode {
     browsers: Arc<Browsers>,
 }
 
-impl HeadlessNode {
-    /// Dials each hub `parts` names, and serves each one that links its
-    /// sessions, and the projects, files, terminals, and browser under the
-    /// policy's roots, within that policy. Fails before anything dials when
-    /// a named hub is unknown or revoked, or none is left to link to.
-    pub fn start(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+impl LinkedProcess {
+    /// Serves a TUI's adopted host without taking ownership of its sessions
+    /// or process signals. Having no selected hubs is allowed.
+    pub fn tui(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+        Self::start(store, parts, ProcessKind::Tui)
+    }
+
+    fn start(store: LinkStore, parts: NodeParts, kind: ProcessKind) -> Result<Self, NodeError> {
         let NodeParts {
             state_dir,
             acp,
@@ -255,6 +257,9 @@ impl HeadlessNode {
             label,
         } = parts;
         let hubs = chosen(&store, &hubs, auto_local, &state_dir)?;
+        if hubs.is_empty() && kind == ProcessKind::Headless {
+            return Err(NodeError::NoHubs);
+        }
         let runtime = Builder::new_multi_thread()
             .worker_threads(WORKER_THREADS)
             .thread_name(THREAD_NAME)
@@ -267,15 +272,15 @@ impl HeadlessNode {
             projects.changing(),
             projects.browsers(),
         );
-        let signals = {
+        if kind == ProcessKind::Headless {
             let _context = runtime.enter();
-            StopSignals::register()?
-        };
-        runtime.spawn(hear_stop_requests(
-            signals,
-            stop.clone(),
-            Arc::clone(&changing),
-        ));
+            let signals = StopSignals::register()?;
+            runtime.spawn(hear_stop_requests(
+                signals,
+                stop.clone(),
+                Arc::clone(&changing),
+            ));
+        }
         runtime.spawn(Arc::clone(&browsers).stop_when_idle(stop.clone()));
         browser::serve_sessions(Arc::clone(&browsers), runtime.handle().clone());
         let devices = Devices::load(
@@ -302,12 +307,12 @@ impl HeadlessNode {
         });
         let holder = Holder {
             instance: random_id()?,
-            kind: ProcessKind::Headless,
+            kind: kind.clone(),
         };
         let dialer = Arc::new(Dialer {
             hello: Hello {
                 label: label.or_else(host_label),
-                ..hello(&identity, holder.instance.clone(), ProcessKind::Headless)
+                ..hello(&identity, holder.instance.clone(), kind)
             },
             policy: told(&policy),
             store: Arc::new(store),
@@ -337,16 +342,60 @@ impl HeadlessNode {
         })
     }
 
+    /// Closes every link and remote service without shutting down the host.
+    pub fn disconnect(mut self) -> Result<(), NodeError> {
+        self.stop.cancel();
+        let links = mem::take(&mut self.links);
+        let refused = self.runtime.block_on(async move {
+            let mut refused = Ok(());
+            for (hub, linking) in links {
+                match linking.await {
+                    Ok(Err(error)) => refused = Err(error),
+                    Err(error) => tracing::error!(%hub, %error, "the dial to a hub panicked"),
+                    Ok(Ok(_)) => {}
+                }
+            }
+            refused
+        });
+        self.runtime.block_on(self.browsers.stop_all());
+        self.finish()?;
+        Ok(refused?)
+    }
+
+    fn finish(self) -> Result<(), ServeError> {
+        self.terminals.close_every();
+        match finish_worktree_changes(&self.changing) {
+            Ok(()) => stop_runtime(self.runtime),
+            Err(unfinished) => {
+                self.runtime.shutdown_background();
+                Err(unfinished)
+            }
+        }
+    }
+}
+
+/// A headless process that owns its sessions and stops them when its links end.
+pub struct HeadlessNode(LinkedProcess);
+
+impl HeadlessNode {
+    /// Dials the selected hubs and serves them within `parts.policy`. Fails
+    /// before dialing if a named hub is unknown or revoked, or none is selected.
+    pub fn start(store: LinkStore, parts: NodeParts) -> Result<Self, NodeError> {
+        LinkedProcess::start(store, parts, ProcessKind::Headless).map(Self)
+    }
+
     /// What a started node prints: [`NODE_READY_LINE`], each hub it links
     /// to, and where those hubs may reach.
     pub fn ready_lines(&self) -> String {
         let mut lines = vec![NODE_READY_LINE.to_owned()];
         lines.extend(
-            self.links
+            self.0
+                .links
                 .iter()
                 .map(|(hub, _)| format!("{LINKING_LINE} {hub}")),
         );
         let roots: Vec<String> = self
+            .0
             .roots
             .paths()
             .iter()
@@ -360,27 +409,12 @@ impl HeadlessNode {
     /// it or was removed, or its link storage refused, then stops its
     /// sessions, terminals, and browsers.
     pub fn wait(self) -> Result<(), NodeError> {
-        let Self {
-            runtime,
-            stop,
-            links,
-            roots: _,
-            acp,
-            terminals,
-            changing,
-            browsers,
-        } = self;
-        let refused = runtime.block_on(ended(links, stop));
-        runtime.block_on(browsers.stop_all());
-        let sessions = stop_sessions(acp);
-        terminals.close_every();
-        let runtime_stopped = match finish_worktree_changes(&changing) {
-            Ok(()) => stop_runtime(runtime),
-            Err(unfinished) => {
-                runtime.shutdown_background();
-                Err(unfinished)
-            }
-        };
+        let mut process = self.0;
+        let links = mem::take(&mut process.links);
+        let refused = process.runtime.block_on(ended(links, process.stop.clone()));
+        process.runtime.block_on(process.browsers.stop_all());
+        let sessions = stop_sessions(Arc::clone(&process.acp));
+        let runtime_stopped = process.finish();
         let stopped = sessions_stopped(sessions, SOCKET_LIMITS.stop_deadline).and(runtime_stopped);
         match (refused, stopped) {
             (Err(refusal), Ok(())) => Err(refusal.into()),
@@ -394,7 +428,7 @@ impl HeadlessNode {
 
     /// Requests the stop [`Self::wait`] waits for.
     pub fn stopper(&self) -> CancellationToken {
-        self.stop.clone()
+        self.0.stop.clone()
     }
 }
 
@@ -440,9 +474,6 @@ fn chosen(
     }
     #[cfg(not(unix))]
     let _ = (auto_local, state_dir);
-    if hubs.is_empty() {
-        return Err(NodeError::NoHubs);
-    }
     Ok(hubs)
 }
 

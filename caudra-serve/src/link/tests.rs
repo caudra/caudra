@@ -3,6 +3,7 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -544,6 +545,7 @@ fn eventually(what: &str, mut probe: impl FnMut() -> bool) {
 #[derive(Default)]
 struct Agent {
     open: Vec<OpenSession>,
+    stopped: AtomicBool,
 }
 
 impl Agent {
@@ -553,6 +555,7 @@ impl Agent {
                 id: session,
                 cwd: None,
             }],
+            ..Self::default()
         })
     }
 }
@@ -591,6 +594,7 @@ impl AcpConnector for Agent {
     }
 
     fn shutdown(&self) -> Result<(), AcpStopError> {
+        self.stopped.store(true, Ordering::Relaxed);
         Ok(())
     }
 }

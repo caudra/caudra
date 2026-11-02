@@ -97,9 +97,10 @@ pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeReco
 #[cfg(unix)]
 pub use instance::{SOCKET_DIRECTORY, SOCKET_FILE};
 pub use link::{
-    HeadlessNode, LinkStore, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE, NODE_PAIR_LINE,
-    NODE_READY_LINE, NodeError, NodeLabel, NodeParts, NodePolicy, SHELL_HISTORY_LINE, hub_lines,
-    hub_status, invite_node, node_lines, pair_hub, remove_hub, revoke_node,
+    HeadlessNode, LinkStore, LinkedProcess, NO_HUB_LINE, NO_NODES_LINE, NO_PAIRED_HUB_LINE,
+    NODE_PAIR_LINE, NODE_READY_LINE, NodeError, NodeLabel, NodeParts, NodePolicy,
+    SHELL_HISTORY_LINE, hub_lines, hub_status, invite_node, node_lines, pair_hub, remove_hub,
+    revoke_node,
 };
 pub use projects::{CLOSING_WITHIN, Projects};
 pub use removals::{Holders, HostClaim, IdleClose};

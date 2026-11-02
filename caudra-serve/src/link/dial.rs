@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use caudra_link::control::{Counter, Hello, Message};
+use caudra_link::control::{Counter, Hello, Message, ProcessKind};
 use caudra_link::transport::WebSocketTransport;
 use caudra_link::{
     CloseCode, HubPin, HubTrust, Invitation, Link, LinkError, LinkOptions, NodeIdentity, Session,
@@ -196,18 +196,18 @@ impl Dialer {
                     backoff = Backoff::default();
                     told = None;
                     epoch += 1;
-                    print_line(format!("{LINKED_LINE} {hub}"));
+                    self.tell(format_args!("{LINKED_LINE} {hub}"));
                     if let Some(end) = self.serve(&hub, *session, epoch).await? {
                         return Ok(end);
                     }
-                    print_line(format!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
+                    self.tell(format_args!("{LOST_LINE} {hub}, {DIALING_AGAIN}"));
                 }
                 Tried::Unreachable(error) => {
                     if let LinkError::Refused { status, said } = &error {
                         tracing::warn!(%hub, status, said, "a hub answered without linking");
                         let line = format!("{error}, {DIALING_AGAIN}");
                         if told.as_ref() != Some(&line) {
-                            print_line(format_args!("{hub}: {line}"));
+                            self.tell(format_args!("{hub}: {line}"));
                             told = Some(line);
                         }
                     } else {
@@ -219,6 +219,14 @@ impl Dialer {
                 () = time::sleep(backoff.next_wait()) => {}
                 () = self.stop.cancelled() => return Ok(HubEnd::Stopped),
             }
+        }
+    }
+
+    fn tell(&self, line: fmt::Arguments<'_>) {
+        if self.hello.process_kind == ProcessKind::Headless {
+            print_line(line);
+        } else {
+            tracing::info!(message = %line, "link state changed");
         }
     }
 
