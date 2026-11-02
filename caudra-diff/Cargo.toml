@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 serde = { workspace = true }
 similar = { workspace = true }
@@ -19,6 +22,7 @@ workcell-source-languages = { workspace = true }
 workspace-hack.workspace = true
 
 [dev-dependencies]
+caudra-diff = { workspace = true, features = ["test-support"] }
 criterion = { workspace = true }
 serde_json = { workspace = true }
 test-case = { workspace = true }

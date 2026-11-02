@@ -12,7 +12,7 @@ use std::fs;
 use std::path::Path;
 
 use caudra_diff::{
-    ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, Engine, FallbackReason, SpanKind, diff,
+    ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, Engine, FallbackReason, SpanKind, diff_untimed,
 };
 use test_case::test_case;
 
@@ -40,7 +40,7 @@ fn cases() -> Vec<Case> {
 }
 
 fn engine_diff(case: &Case) -> Diff {
-    diff(
+    diff_untimed(
         Some(&case.path),
         case.side(Side::Before),
         case.side(Side::After),

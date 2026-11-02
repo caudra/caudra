@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use budget::Budget;
+pub(crate) use budget::Budget;
 use language::Grammar;
 use scope::Parsed;
 use tree::Tree;
@@ -29,9 +29,9 @@ pub(crate) fn diff(
     path: Option<&Path>,
     before: &str,
     after: &str,
+    mut budget: Budget,
 ) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
     let started = Instant::now();
-    let mut budget = Budget::default();
     let grammar = path.and_then(Grammar::from_path);
     let (result, parsed) = match grammar {
         Some(grammar) => run(grammar, before, after, &mut budget),

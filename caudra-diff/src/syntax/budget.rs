@@ -12,7 +12,7 @@ const DEADLINE_STRIDE: usize = 1024;
 const DIFF_DEADLINE: Duration = Duration::from_millis(500);
 pub(super) const PARSE_DEADLINE: Duration = Duration::from_millis(150);
 
-pub(super) struct Budget {
+pub(crate) struct Budget {
     pub tree_nodes: usize,
     pub match_nodes: usize,
     pub clock: Option<Instant>,
@@ -33,7 +33,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn deterministic() -> Self {
         Self {
             clock: None,

@@ -4,8 +4,12 @@
 //!
 //! ```text
 //! cargo run --release -p caudra-diff --example diff_eval -- \
-//!     --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line]
+//!     --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line | --untimed]
 //! ```
+//!
+//! `--untimed` holds the syntax engine to its size and work limits but not the
+//! clock, so quality comparisons do not depend on machine load. Judge latency
+//! and deadline fallbacks only from a timed release run.
 
 #[path = "../tests/support/golden.rs"]
 mod golden;
@@ -18,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, SpanKind, diff, is_moved_line};
+use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, SpanKind, diff, diff_untimed, is_moved_line};
 use serde::Deserialize;
 
 use golden::{Side, load_cases};
@@ -27,7 +31,7 @@ const MANIFEST: &str = "manifest.jsonl";
 const GOLDEN_SOURCE: &str = "golden";
 const DEFAULT_LABEL: &str = "run";
 const TOTAL: &str = "(all)";
-const COLUMNS: [&str; 15] = [
+const COLUMNS: [&str; 19] = [
     "label",
     "source",
     "lang",
@@ -38,9 +42,13 @@ const COLUMNS: [&str; 15] = [
     "fallback",
     "changed_lines",
     "moved_lines",
+    "blank_lines",
+    "format_lines",
+    "content_lines",
     "changed_bytes",
     "emphasized_bytes",
     "moved_bytes",
+    "content_bytes",
     "moves",
     "mismatched",
 ];
@@ -48,7 +56,16 @@ const PERCENTILES: [f64; 3] = [0.50, 0.95, 0.99];
 const NEAR_MATCH_RATIO: f64 = 0.01;
 const MICROS_PER_MILLI: f64 = 1000.0;
 const PERCENT: f64 = 100.0;
-const USAGE: &str = "usage: diff_eval --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line]";
+const USAGE: &str = "usage: diff_eval --corpus DIR... [--goldens DIR] --out FILE.tsv [--label NAME] [--compare OLD.tsv] [--line | --untimed]";
+
+/// Which engine a run measures.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Mode {
+    #[default]
+    Timed,
+    Untimed,
+    Line,
+}
 
 #[derive(Default)]
 struct Args {
@@ -57,7 +74,7 @@ struct Args {
     out: Option<PathBuf>,
     label: Option<String>,
     compare: Option<PathBuf>,
-    line: bool,
+    mode: Mode,
 }
 
 impl Args {
@@ -65,8 +82,16 @@ impl Args {
         let mut args = Self::default();
         let mut flag = None;
         for word in raw {
-            if word == "--line" {
-                args.line = true;
+            let mode = match word.as_str() {
+                "--line" => Some(Mode::Line),
+                "--untimed" => Some(Mode::Untimed),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                if args.mode != Mode::Timed {
+                    return Err(USAGE.to_owned());
+                }
+                args.mode = mode;
                 flag = None;
                 continue;
             }
@@ -114,9 +139,13 @@ struct Row {
     fallback: bool,
     changed_lines: usize,
     moved_lines: usize,
+    blank_lines: usize,
+    format_lines: usize,
+    content_lines: usize,
     changed_bytes: usize,
     emphasized_bytes: usize,
     moved_bytes: usize,
+    content_bytes: usize,
     moves: usize,
     mismatched: Option<usize>,
 }
@@ -138,9 +167,13 @@ impl Row {
             self.fallback.to_string(),
             self.changed_lines.to_string(),
             self.moved_lines.to_string(),
+            self.blank_lines.to_string(),
+            self.format_lines.to_string(),
+            self.content_lines.to_string(),
             self.changed_bytes.to_string(),
             self.emphasized_bytes.to_string(),
             self.moved_bytes.to_string(),
+            self.content_bytes.to_string(),
             self.moves.to_string(),
             mismatched,
         ]
@@ -160,9 +193,13 @@ impl Row {
             fallback,
             changed_lines,
             moved_lines,
+            blank_lines,
+            format_lines,
+            content_lines,
             changed_bytes,
             emphasized_bytes,
             moved_bytes,
+            content_bytes,
             moves,
             mismatched,
         ] = fields[..]
@@ -189,9 +226,13 @@ impl Row {
                 .map_err(|error| format!("`{fallback}`: {error}"))?,
             changed_lines: number(changed_lines)?,
             moved_lines: number(moved_lines)?,
+            blank_lines: number(blank_lines)?,
+            format_lines: number(format_lines)?,
+            content_lines: number(content_lines)?,
             changed_bytes: number(changed_bytes)?,
             emphasized_bytes: number(emphasized_bytes)?,
             moved_bytes: number(moved_bytes)?,
+            content_bytes: number(content_bytes)?,
             moves: number(moves)?,
             mismatched: (!mismatched.is_empty())
                 .then(|| number(mismatched))
@@ -204,30 +245,47 @@ impl Row {
     }
 }
 
-/// What one diff shows, counted from its spans.
+/// What one diff shows, counted from its spans. Every non-moved changed line
+/// is exactly one of blank, format, or content.
 #[derive(Default)]
 struct Shown {
     changed_lines: usize,
     moved_lines: usize,
+    blank_lines: usize,
+    format_lines: usize,
+    content_lines: usize,
     changed_bytes: usize,
     emphasized_bytes: usize,
     moved_bytes: usize,
+    content_bytes: usize,
 }
 
 impl Shown {
     fn of(diff: &Diff) -> Self {
+        let line_engine = matches!(diff.engine, Engine::Line(_));
         let mut shown = Self::default();
         for line in diff.hunks.iter().flat_map(|hunk| &hunk.lines) {
-            let sides: &[&Vec<DiffSpan>] = match line {
+            let (sides, moved): (&[&Vec<DiffSpan>], bool) = match line {
                 DiffLine::Unchanged(_) => continue,
-                DiffLine::Reindented { before, after } => &[before, after],
-                DiffLine::Removed(spans) | DiffLine::Added(spans) => &[spans],
+                DiffLine::Reindented { before, after } => {
+                    shown.format_lines += 1;
+                    (&[before, after], false)
+                }
+                DiffLine::Removed(spans) | DiffLine::Added(spans) => {
+                    let moved = is_moved_line(spans);
+                    if moved {
+                        shown.moved_lines += 1;
+                    } else if spans.iter().all(|span| span.text.trim().is_empty()) {
+                        shown.blank_lines += 1;
+                    } else if changes_content(spans, line_engine) {
+                        shown.content_lines += 1;
+                    } else {
+                        shown.format_lines += 1;
+                    }
+                    (&[spans], moved)
+                }
             };
             shown.changed_lines += 1;
-            shown.moved_lines += usize::from(matches!(
-                line,
-                DiffLine::Removed(spans) | DiffLine::Added(spans) if is_moved_line(spans)
-            ));
             for span in sides.iter().copied().flatten() {
                 let bytes = span.text.len();
                 shown.changed_bytes += bytes;
@@ -236,10 +294,33 @@ impl Shown {
                     SpanKind::Moved(_) => shown.moved_bytes += bytes,
                     SpanKind::Plain => {}
                 }
+                if !moved && matches!(span.kind, SpanKind::Changed) {
+                    shown.content_bytes += non_whitespace_bytes(&span.text);
+                }
             }
         }
         shown
     }
+}
+
+/// Whether a removed or added line changes content rather than layout: it
+/// emphasizes non-whitespace text, or it is a line-engine whole-line insertion
+/// or deletion, which the line engine leaves entirely plain.
+fn changes_content(spans: &[DiffSpan], line_engine: bool) -> bool {
+    spans
+        .iter()
+        .any(|span| matches!(span.kind, SpanKind::Changed) && !span.text.trim().is_empty())
+        || (line_engine
+            && spans
+                .iter()
+                .all(|span| matches!(span.kind, SpanKind::Plain)))
+}
+
+fn non_whitespace_bytes(text: &str) -> usize {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .map(char::len_utf8)
+        .sum()
 }
 
 struct Measured {
@@ -247,9 +328,13 @@ struct Measured {
     micros: u64,
 }
 
-fn measure(path: &Path, before: &str, after: &str, line: bool) -> Measured {
+fn measure(path: &Path, before: &str, after: &str, mode: Mode) -> Measured {
     let start = Instant::now();
-    let diff = diff((!line).then_some(path), before, after);
+    let diff = match mode {
+        Mode::Timed => diff(Some(path), before, after),
+        Mode::Untimed => diff_untimed(Some(path), before, after),
+        Mode::Line => diff(None, before, after),
+    };
     let micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     Measured { diff, micros }
 }
@@ -274,15 +359,19 @@ fn row(
         fallback: matches!(measured.diff.engine, Engine::Line(_)),
         changed_lines: shown.changed_lines,
         moved_lines: shown.moved_lines,
+        blank_lines: shown.blank_lines,
+        format_lines: shown.format_lines,
+        content_lines: shown.content_lines,
         changed_bytes: shown.changed_bytes,
         emphasized_bytes: shown.emphasized_bytes,
         moved_bytes: shown.moved_bytes,
+        content_bytes: shown.content_bytes,
         moves: measured.diff.moves.len(),
         mismatched: None,
     }
 }
 
-fn golden_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> {
+fn golden_rows(dir: &Path, label: &str, mode: Mode) -> Result<Vec<Row>, String> {
     let cases = load_cases(dir).map_err(|error| error.to_string())?;
     Ok(cases
         .iter()
@@ -291,7 +380,7 @@ fn golden_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> 
                 &case.path,
                 case.side(Side::Before),
                 case.side(Side::After),
-                line,
+                mode,
             );
             let (_, score) = case.score(&measured.diff);
             Row {
@@ -309,7 +398,7 @@ fn golden_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> 
         .collect())
 }
 
-fn corpus_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> {
+fn corpus_rows(dir: &Path, label: &str, mode: Mode) -> Result<Vec<Row>, String> {
     let read = |path: &Path| {
         fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))
     };
@@ -324,7 +413,7 @@ fn corpus_rows(dir: &Path, label: &str, line: bool) -> Result<Vec<Row>, String> 
             .map_err(|error| format!("{}: {error}", manifest.display()))?;
         let before = read(&dir.join(&entry.before))?;
         let after = read(&dir.join(&entry.after))?;
-        let measured = measure(Path::new(&entry.path), &before, &after, line);
+        let measured = measure(Path::new(&entry.path), &before, &after, mode);
         rows.push(row(
             label,
             &source,
@@ -353,6 +442,7 @@ struct CorpusSummary {
     emphasis_ratio: f64,
     moves: usize,
     non_moved_lines: BTreeMap<(String, String), usize>,
+    content_lines: BTreeMap<(String, String), usize>,
 }
 
 impl CorpusSummary {
@@ -368,6 +458,11 @@ impl CorpusSummary {
             .filter(|row| row.changed_bytes > 0)
             .map(|row| row.emphasized_bytes as f64 / row.changed_bytes as f64)
             .collect();
+        let per_pair = |count: fn(&Row) -> usize| {
+            rows.iter()
+                .map(|row| ((row.source.clone(), row.pair.clone()), count(row)))
+                .collect()
+        };
         Self {
             pairs: rows.len(),
             latency_ms: PERCENTILES.map(|fraction| percentile(&micros, fraction)),
@@ -375,15 +470,8 @@ impl CorpusSummary {
             reasons,
             emphasis_ratio: ratios.iter().sum::<f64>() / ratios.len().max(1) as f64,
             moves: rows.iter().map(|row| row.moves).sum(),
-            non_moved_lines: rows
-                .iter()
-                .map(|row| {
-                    (
-                        (row.source.clone(), row.pair.clone()),
-                        row.changed_lines - row.moved_lines,
-                    )
-                })
-                .collect(),
+            non_moved_lines: per_pair(|row| row.changed_lines - row.moved_lines),
+            content_lines: per_pair(|row| row.content_lines),
         }
     }
 }
@@ -471,8 +559,16 @@ impl Summary {
         if !self.corpus.is_empty() {
             let _ = writeln!(
                 out,
-                "corpus\n{:<12} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10} {:>6}  fallback reasons",
-                "lang", "pairs", "p50 ms", "p95 ms", "p99 ms", "fallback%", "emphasis%", "moves"
+                "corpus\n{:<12} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10} {:>6} {:>8}  fallback reasons",
+                "lang",
+                "pairs",
+                "p50 ms",
+                "p95 ms",
+                "p99 ms",
+                "fallback%",
+                "emphasis%",
+                "moves",
+                "content"
             );
             for (lang, corpus) in &self.corpus {
                 let [p50, p95, p99] = corpus.latency_ms;
@@ -483,11 +579,12 @@ impl Summary {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{lang:<12} {:>6} {p50:>9.3} {p95:>9.3} {p99:>9.3} {:>9.1} {:>10.1} {:>6}  {}",
+                    "{lang:<12} {:>6} {p50:>9.3} {p95:>9.3} {p99:>9.3} {:>9.1} {:>10.1} {:>6} {:>8}  {}",
                     corpus.pairs,
                     PERCENT * corpus.fallback_rate,
                     PERCENT * corpus.emphasis_ratio,
                     corpus.moves,
+                    corpus.content_lines.values().sum::<usize>(),
                     reasons.join(","),
                 );
             }
@@ -512,22 +609,22 @@ impl Summary {
         }
         for (lang, new) in &self.corpus {
             if let Some(old) = old.corpus.get(lang) {
-                let mut compared = 0;
-                let mut worse = 0;
-                let (mut old_lines, mut new_lines) = (0, 0);
-                for (pair, &new) in &new.non_moved_lines {
-                    if let Some(&old) = old.non_moved_lines.get(pair) {
-                        compared += 1;
-                        worse += usize::from(new > old);
-                        old_lines += old;
-                        new_lines += new;
-                    }
-                }
+                let non_moved = Joined::of(&new.non_moved_lines, &old.non_moved_lines);
                 let _ = writeln!(
                     out,
-                    "corpus {lang:<12} non-moved changed lines {} worse {worse}/{compared} ({:.2}%)",
-                    count_delta(new_lines, old_lines),
-                    PERCENT * worse as f64 / compared.max(1) as f64,
+                    "corpus {lang:<12} non-moved changed lines {} worse {}/{} ({:.2}%)",
+                    count_delta(non_moved.new, non_moved.old),
+                    non_moved.worse,
+                    non_moved.compared,
+                    PERCENT * non_moved.worse as f64 / non_moved.compared.max(1) as f64,
+                );
+                let content = Joined::of(&new.content_lines, &old.content_lines);
+                let _ = writeln!(
+                    out,
+                    "corpus {lang:<12} content lines {}, worse-by-content {}/{}",
+                    count_delta(content.new, content.old),
+                    content.worse,
+                    content.compared,
                 );
                 let _ = writeln!(
                     out,
@@ -544,11 +641,39 @@ impl Summary {
     }
 }
 
+/// One per-pair count summed over the pairs two runs share, and how many of
+/// those pairs it rose on.
+#[derive(Default)]
+struct Joined {
+    compared: usize,
+    worse: usize,
+    old: usize,
+    new: usize,
+}
+
+impl Joined {
+    fn of(
+        new: &BTreeMap<(String, String), usize>,
+        old: &BTreeMap<(String, String), usize>,
+    ) -> Self {
+        let mut joined = Self::default();
+        for (pair, &new) in new {
+            if let Some(&old) = old.get(pair) {
+                joined.compared += 1;
+                joined.worse += usize::from(new > old);
+                joined.old += old;
+                joined.new += new;
+            }
+        }
+        joined
+    }
+}
+
 fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if text.lines().next() != Some(COLUMNS.join("\t").as_str()) {
         return Err(format!(
-            "{}: incompatible columns; rerun diff_eval to record moved_lines (use --line for the line baseline)",
+            "{}: incompatible columns; TSVs older than the blank/format/content counters do not load, so rerun diff_eval on the old engine (use --line for the line baseline)",
             path.display()
         ));
     }
@@ -563,10 +688,10 @@ fn run() -> Result<(), String> {
     let label = args.label.as_deref().unwrap_or(DEFAULT_LABEL);
     let mut rows = Vec::new();
     if let Some(dir) = &args.goldens {
-        rows.extend(golden_rows(dir, label, args.line)?);
+        rows.extend(golden_rows(dir, label, args.mode)?);
     }
     for dir in &args.corpora {
-        rows.extend(corpus_rows(dir, label, args.line)?);
+        rows.extend(corpus_rows(dir, label, args.mode)?);
     }
 
     let out = args.out.as_deref().ok_or(USAGE)?;
@@ -603,18 +728,19 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::{Row, Shown, Summary, measure, row};
+    use super::{Mode, Row, Shown, Summary, measure, row};
 
     const COUNTS: &str = "only whole moved lines are excluded from changed lines";
     const COMPARISON: &str = "comparisons join source and pair, regardless of row order";
-    const TSV: &str = "TSV preserves the moved-line count";
+    const TSV: &str = "TSV preserves the per-pair counts";
+    const CLASSES: &str = "non-moved changed lines split into blank, format, and content";
 
     #[test_case("fn a() {\n    first();\n}\nfn b() {\n    second();\n}\n", "fn b() {\n    second();\n}\nfn a() {\n    first();\n}\n", 6, 6; "whole move")]
     #[test_case("fn f() { first(a,b,c,d,e,f); second(g,h,i,j,k,l); }\n", "fn f() { second(g,h,i,j,k,l); first(a,b,c,d,e,f); }\n", 2, 0; "inline move")]
     #[test_case("fn a() {}\n", "fn b() {}\n", 2, 0; "edit")]
     #[test_case("fn a() {}\n", "  fn a() {}\n", 1, 0; "reindent")]
     fn counts_non_moved_changes(before: &str, after: &str, changed: usize, moved: usize) {
-        let measured = measure(Path::new("a.rs"), before, after, false);
+        let measured = measure(Path::new("a.rs"), before, after, Mode::Untimed);
         let shown = Shown::of(&measured.diff);
         assert_eq!(
             (shown.changed_lines, shown.moved_lines),
@@ -636,23 +762,79 @@ mod tests {
         );
     }
 
+    #[test_case("fn f(a: u8, b: u8) {}\n", "fn f(\n    a: u8,\n    b: u8\n) {}\n", Mode::Untimed, (0, 4, 0), 0; "syntax reflow is format")]
+    #[test_case("fn a() {}\n", "  fn a() {}\n", Mode::Untimed, (0, 1, 0), 0; "reindent is format")]
+    #[test_case("fn a() {}\nfn b() {}\n", "fn a() {}\n\nfn b() {}\n", Mode::Untimed, (1, 0, 0), 0; "blank insert is blank")]
+    #[test_case("fn a() {}\n", "fn b() {}\n", Mode::Untimed, (0, 0, 2), 2; "renamed identifier is content")]
+    #[test_case("a\n", "a\nb\n", Mode::Line, (0, 0, 1), 0; "line engine whole line insert is content")]
+    #[test_case("let x = 1;\n", "let x = 22;\n", Mode::Line, (0, 0, 2), 3; "line engine word edit is content")]
+    fn classifies_non_moved_lines(
+        before: &str,
+        after: &str,
+        mode: Mode,
+        (blank, format, content): (usize, usize, usize),
+        content_bytes: usize,
+    ) {
+        let measured = measure(Path::new("a.rs"), before, after, mode);
+        let shown = Shown::of(&measured.diff);
+        assert_eq!(
+            (
+                shown.blank_lines,
+                shown.format_lines,
+                shown.content_lines,
+                shown.content_bytes
+            ),
+            (blank, format, content, content_bytes),
+            "{CLASSES}"
+        );
+        assert_eq!(
+            blank + format + content,
+            shown.changed_lines - shown.moved_lines,
+            "{CLASSES}"
+        );
+        let row = Row::from_tsv(
+            &row(
+                "test",
+                "corpus",
+                "rust",
+                "pair".to_owned(),
+                before.len() + after.len(),
+                &measured,
+            )
+            .to_tsv(),
+        )
+        .expect(TSV);
+        assert_eq!(
+            (
+                row.blank_lines,
+                row.format_lines,
+                row.content_lines,
+                row.content_bytes
+            ),
+            (blank, format, content, content_bytes),
+            "{TSV}"
+        );
+    }
+
     #[test_case("non-moved changed lines 6->6 (+0) worse 1/2 (50.00%)"; "joined_pairs")]
+    #[test_case("content lines 6->4 (-2), worse-by-content 1/2"; "joined_content")]
     fn compares_only_matching_pairs(expected: &str) {
-        let measured = measure(Path::new("a.rs"), "", "", true);
-        let pair = |source: &str, name: &str, changed_lines, moved_lines| Row {
+        let measured = measure(Path::new("a.rs"), "", "", Mode::Line);
+        let pair = |source: &str, name: &str, changed_lines, moved_lines, content_lines| Row {
             changed_lines,
             moved_lines,
+            content_lines,
             ..row("test", source, "rust", name.to_owned(), 0, &measured)
         };
         let old = Summary::of(&[
-            pair("one", "a", 8, 6),
-            pair("two", "a", 4, 0),
-            pair("one", "old-only", 100, 0),
+            pair("one", "a", 8, 6, 2),
+            pair("two", "a", 4, 0, 4),
+            pair("one", "old-only", 100, 0, 100),
         ]);
         let new = Summary::of(&[
-            pair("one", "new-only", 100, 0),
-            pair("two", "a", 2, 0),
-            pair("one", "a", 4, 0),
+            pair("one", "new-only", 100, 0, 100),
+            pair("two", "a", 2, 0, 1),
+            pair("one", "a", 4, 0, 3),
         ]);
         let text = new.compare(&old);
         assert!(text.contains(expected), "{COMPARISON}: {text}");

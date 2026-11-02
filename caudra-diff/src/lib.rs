@@ -16,6 +16,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use similar::{ChangeTag, TextDiff};
 
+use syntax::Budget;
+
 mod line;
 mod line_moves;
 mod syntax;
@@ -202,7 +204,18 @@ impl Diff {
 /// The diff a renderer draws. Supported paths use syntax matching within a
 /// bounded budget; unsupported or unaffordable inputs use the line engine.
 pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
-    let (result, parsed) = syntax::diff(path, before, after);
+    diff_within(path, before, after, Budget::default())
+}
+
+/// `diff` held to its size and work limits but not to the clock, so a test
+/// gets the same answer on a slow or unoptimised build.
+#[cfg(feature = "test-support")]
+pub fn diff_untimed(path: Option<&Path>, before: &str, after: &str) -> Diff {
+    diff_within(path, before, after, Budget::deterministic())
+}
+
+fn diff_within(path: Option<&Path>, before: &str, after: &str, budget: Budget) -> Diff {
+    let (result, parsed) = syntax::diff(path, before, after, budget);
     let mut diff = result.unwrap_or_else(|reason| {
         let mut hunks = compute_hunks(before, after);
         let moves = line_moves::line_moves(&mut hunks);
