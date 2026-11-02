@@ -957,6 +957,15 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           return
         } catch (error) {
           if (!reading && heldElsewhere(error)) {
+            const owner = get().statuses[sessionId]?.held_by
+            if (owner) {
+              const session = get().sessions[sessionId]
+              if (session?.node === SELF_NODE) {
+                get().open({ id: sessionId, cwd, title: session.title, node: owner.node, instance: owner.instance })
+                return
+              }
+              throw error
+            }
             reading = true
             request = read(through, sessionId, cwd, await holderOf(sessionId))
             if (!current()) {
@@ -1275,14 +1284,14 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       },
       open: (listed) => {
         const shown = get().sessions[listed.id]
-        const node = listed.node ?? shown?.node ?? SELF_NODE
+        const owner = get().statuses[listed.id]?.held_by
+        const node = owner?.node ?? listed.node ?? shown?.node ?? SELF_NODE
         set({ activeSessionId: listed.id, chatError: null })
         deps.route.write(listed.id)
         let target: InstanceTarget
         try {
-          const owner = get().statuses[listed.id]?.held_by
           target = selectTarget(get(), node, {
-            instance: listed.instance ?? shown?.instance ?? owner?.instance,
+            instance: owner?.instance ?? listed.instance ?? shown?.instance,
             cwd: listed.cwd ?? undefined,
             savedSession: true,
           })

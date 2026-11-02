@@ -485,7 +485,13 @@ impl Sources {
                 next_poll = now + POLL_EVERY;
             }
             let current = Told {
-                sessions: seen.statuses(&self.feed, self.links.as_deref()),
+                sessions: seen.statuses(
+                    &self.feed,
+                    self.links
+                        .as_ref()
+                        .map(|links| links.statuses())
+                        .unwrap_or_default(),
+                ),
                 nodes: self
                     .links
                     .as_deref()
@@ -565,13 +571,12 @@ async fn any_closed<'a>(streams: impl Iterator<Item = &'a Joined>) {
 }
 
 impl Seen {
-    /// Every session open anywhere: the host's own as it told them, then
-    /// those a terminal lists, then those only a lease names, then those the
-    /// nodes linked to `links` announced.
+    /// A connected linked owner wins over a local holder; a local holder wins
+    /// over an offline announcement.
     fn statuses(
         &self,
         feed: &StatusFeed,
-        links: Option<&LinkHub>,
+        linked: Vec<SessionStatus>,
     ) -> BTreeMap<CaudraId, SessionStatus> {
         let hosted = feed.hosted_sessions();
         let mut statuses: BTreeMap<CaudraId, SessionStatus> = self
@@ -600,8 +605,12 @@ impl Seen {
                 .entry(session)
                 .or_insert_with(|| SessionStatus::new(session, Holder::Terminal, None));
         }
-        for status in links.map(LinkHub::statuses).unwrap_or_default() {
-            statuses.entry(status.session).or_insert(status);
+        for status in linked {
+            if status.offline {
+                statuses.entry(status.session).or_insert(status);
+            } else {
+                statuses.insert(status.session, status);
+            }
         }
         statuses
     }
@@ -730,6 +739,7 @@ mod tests {
     use reqwest::Response as Reply;
     use serde_json::Value;
     use tempfile::TempDir;
+    use test_case::test_case;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpSocket, TcpStream};
     use tokio::runtime::Builder;
@@ -764,6 +774,50 @@ mod tests {
     const STALLED_SESSIONS: usize = 2_000;
     const TINY_RECEIVE_BUFFER: u32 = 1024;
     const READ_CHUNK: usize = 64 * 1024;
+    const LINKED_NODE: &str = "local-node";
+    const LINKED_INSTANCE: &str = "tui-instance";
+    const LINKED_PID: u32 = 42;
+
+    #[test_case(false; "local_holder_arrives_first")]
+    #[test_case(true; "linked_owner_arrives_first")]
+    fn a_linked_tui_owns_a_shared_state_session_until_it_unlinks(linked_first: bool) {
+        let id = CaudraId::generate();
+        let feed = StatusFeed::new(Arc::new(Terminals::default()));
+        let owner = SessionStatus::held(
+            id,
+            HeldBy {
+                node: LINKED_NODE.into(),
+                instance: LINKED_INSTANCE.into(),
+                kind: ProcessKind::Tui,
+                pid: LINKED_PID,
+            },
+            Some(PaneState::Working),
+            false,
+        );
+        let local = Seen {
+            listed: vec![listed(id, working())],
+            elsewhere: vec![id],
+            ..Seen::default()
+        };
+        if linked_first {
+            assert_eq!(
+                Seen::default().statuses(&feed, vec![owner.clone()])[&id],
+                owner
+            );
+        } else {
+            assert!(local.statuses(&feed, Vec::new())[&id].held_by.is_none());
+        }
+        assert_eq!(local.statuses(&feed, vec![owner.clone()])[&id], owner);
+        let offline = SessionStatus {
+            offline: true,
+            ..owner
+        };
+        let fallback = local.statuses(&feed, vec![offline]);
+        assert_eq!(fallback[&id].node, SELF_NODE);
+        assert_eq!(fallback[&id].holder, Some(Holder::Terminal));
+        assert!(fallback[&id].held_by.is_none());
+        assert_eq!(local.statuses(&feed, Vec::new()), fallback);
+    }
 
     #[derive(Default)]
     struct Terminals(Mutex<Vec<ListedSession>>);

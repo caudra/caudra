@@ -511,7 +511,7 @@ The hub reaches only the tabs this TUI has open and shares. A fork opens a nativ
 | `/link pause` | Refuse remote changes while keeping reads and native controls available |
 | `/link resume` | Allow remote changes again within the policy |
 
-The status bar shows linked chat viewers, or **off**, **paused**, **offline**, or **private**. Each open chat connection counts as a viewer. Click the indicator for details. Notices for remote prompts and answers name the controller, without copying the answer into the notice.
+The status bar shows linked chat viewers, or **off**, **paused**, **offline**, or **private**. Each ACP chat connection to this TUI counts as a viewer. Opening its tab in the browser increases the count; the hub connection alone does not. Click the indicator for details. Notices for remote prompts and answers name the controller, without copying the answer into the notice.
 
 Off, pause, and tab privacy survive `/reload` in memory, but are not saved across a process restart. Use `[link]` for persistent policy. Making a tab private also survives an agent respawn. An existing remote view loses that tab and gets no later events. Turning linking off closes its sockets with code `1008` and reason `linking turned off in the TUI`. It leaves native sessions running. A revoked hub is not retried by `/link on`.
 

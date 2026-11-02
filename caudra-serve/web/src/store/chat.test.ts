@@ -2314,6 +2314,47 @@ async function openLinked(store: AppStore) {
   await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
 }
 
+test.each([false, true])("a linked owner overrides a self listing, including an in-flight held refusal (%s)", async (late) => {
+  const own = new ScriptedAgent()
+  own.heldLoads = []
+  const linked = new ScriptedAgent()
+  const { store, nodes } = startLinked(own, linked)
+  const statuses = { [SESSION]: {
+    session: SESSION, node: LINKED, state: "idle" as const, subagents: [], more: 0, holder: "terminal" as const,
+    held_by: { node: LINKED, instance: INSTANCE, kind: "tui" as const, pid: HOLDER_PID },
+  } }
+  if (!late) store.setState({ statuses })
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: SELF_NODE, instance: SECOND_INSTANCE })
+  if (late) {
+    await until(() => own.heldLoads!.length === 1)
+    store.setState({ statuses })
+    own.heldLoads[0]!({ code: SESSION_IN_USE, message: IN_USE })
+  }
+  await until(() => store.getState().sessions[SESSION]?.readiness === "ready")
+
+  expect(store.getState().sessions[SESSION]).toMatchObject({ node: LINKED, instance: INSTANCE, heldBy: null })
+  expect(nodes).toEqual(late ? [SELF_NODE, LINKED] : [LINKED])
+  expect(own.requests(SESSION_READ)).toEqual([])
+  expect(linked.loads()).toHaveLength(1)
+  expect(store.getState().send(FIRST_PROMPT)).toBe(true)
+  await until(() => linked.requests("session/prompt").length === 1)
+  expect(own.requests("session/prompt")).toEqual([])
+})
+
+test("an owner's held refusal never falls back to read-only storage", async () => {
+  const linked = new ScriptedAgent()
+  linked.heldElsewhere.add(SESSION)
+  const { store } = startLinked(new ScriptedAgent(), linked)
+  store.setState({ statuses: { [SESSION]: {
+    session: SESSION, node: LINKED, state: "idle", subagents: [], more: 0, holder: "terminal",
+    held_by: { node: LINKED, instance: INSTANCE, kind: "tui", pid: HOLDER_PID },
+  } } })
+  store.getState().open({ id: SESSION, cwd: DIR, title: null, node: SELF_NODE })
+  await until(() => store.getState().sessions[SESSION]?.readiness === "failed")
+  expect(linked.requests(SESSION_READ)).toEqual([])
+  expect(store.getState().sessions[SESSION]?.failure).toContain(IN_USE)
+})
+
 test("a session on a linked node loads over that node's socket, and its asks answer there", async () => {
   const own = new ScriptedAgent()
   const linked = new ScriptedAgent()
