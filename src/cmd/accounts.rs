@@ -28,6 +28,10 @@ const MILLIS_PER_MINUTE: u64 = 60_000;
 const MINUTES_PER_HOUR: u64 = 60;
 const FULL_PERCENT: f32 = 100.0;
 const INPUT_CLOSED: &str = "input closed before an answer was entered";
+const MENU_ADD: &str = "Add an account";
+const MENU_SUBSCRIPTION: &str = "subscription";
+const MENU_API_KEY: &str = "API key";
+const MENU_SIGNED_OUT: &str = "signed out";
 
 /// A provider's header line and one line per account, or `None` when it has
 /// no account to show: none at all, or only the one a keyless provider
@@ -321,6 +325,75 @@ pub(super) fn save(
     Ok(saved)
 }
 
+/// Which account a login with no `--name` is for. A provider with accounts a
+/// login can renew asks at a terminal; anywhere else, or with none, the
+/// login lands as [`login_name`] decides.
+pub(super) fn pick_account(slug: &str) -> Result<Option<AccountName>> {
+    if !io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    let accounts = pool_status(slug, None)
+        .map(|pool| pool.accounts)
+        .unwrap_or_default();
+    let mut menu = account_menu(&accounts);
+    if menu.is_empty() {
+        return Ok(None);
+    }
+    println!();
+    for (number, (label, _)) in menu.iter().enumerate() {
+        println!("  {}. {label}", number + 1);
+    }
+    print!("  Select [1-{}] (Enter adds): ", menu.len());
+    io::stdout().flush()?;
+    let mut input = String::new();
+    if io::stdin().read_line(&mut input)? == 0 {
+        bail!(INPUT_CLOSED);
+    }
+    let typed = input.trim();
+    if typed.is_empty() {
+        return Ok(None);
+    }
+    let number: usize = typed.parse().context("enter a number")?;
+    if number == 0 || number > menu.len() {
+        bail!("invalid selection");
+    }
+    Ok(menu.swap_remove(number - 1).1)
+}
+
+/// "Add an account" and a way to sign in again to each account a login can
+/// renew, or nothing while there is none.
+fn account_menu(accounts: &[AccountStatus]) -> Vec<(String, Option<AccountName>)> {
+    let again: Vec<_> = accounts
+        .iter()
+        .filter_map(|account| {
+            let detail = match account.kind {
+                AccountKind::Subscription => account
+                    .identity
+                    .email
+                    .clone()
+                    .unwrap_or_else(|| MENU_SUBSCRIPTION.into()),
+                AccountKind::StoredKey => MENU_API_KEY.into(),
+                AccountKind::SignedOut => MENU_SIGNED_OUT.into(),
+                _ => return None,
+            };
+            let name = account.name.parse().ok()?;
+            Some((
+                format!(
+                    "Sign in again as {}{DETAIL_SEPARATOR}{detail}",
+                    account.name
+                ),
+                Some(name),
+            ))
+        })
+        .collect();
+    if again.is_empty() {
+        return again;
+    }
+    std::iter::once((MENU_ADD.into(), None))
+        .chain(again)
+        .collect()
+}
+
 /// A login that signs in as an account already stored refreshes it. Any
 /// other is new: it fills the first account `providers.toml` lists as signed
 /// out, or else takes a name drawn from who it signs in as. The user confirms
@@ -453,6 +526,33 @@ mod tests {
         );
         pool.overridden = overridden;
         selection_label(&pool)
+    }
+
+    #[test_case(&[], &[] ; "no_accounts_asks_nothing")]
+    #[test_case(&[(WORK, AccountKind::EnvKey)], &[] ; "an_env_key_cannot_be_renewed")]
+    #[test_case(
+        &[(WORK, AccountKind::Subscription)],
+        &[MENU_ADD, "Sign in again as work · subscription"]
+        ; "a_subscription_can_be_signed_in_again"
+    )]
+    #[test_case(
+        &[(WORK, AccountKind::SignedOut), (PERSONAL, AccountKind::StoredKey), ("env", AccountKind::EnvKey)],
+        &[MENU_ADD, "Sign in again as work · signed out", "Sign in again as personal · API key"]
+        ; "signed_out_and_stored_keys_are_listed"
+    )]
+    fn the_account_menu_offers_what_a_login_can_renew(
+        accounts: &[(&str, AccountKind)],
+        expected: &[&str],
+    ) {
+        let accounts: Vec<_> = accounts
+            .iter()
+            .map(|(name, kind)| account(name, *kind))
+            .collect();
+        let labels: Vec<_> = account_menu(&accounts)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(labels, expected);
     }
 
     fn subscription_with_quota() -> AccountStatus {

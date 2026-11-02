@@ -1448,7 +1448,8 @@ pub enum AuthAction {
         /// GitHub Enterprise hostname for copilot-enterprise (e.g. company or company.ghe.com)
         #[arg(long, requires = "provider")]
         hostname: Option<String>,
-        /// Account to sign in as. A new login is named after who it signs in as, and a
+        /// Account to sign in as. Without it, a terminal asks whether to add an account or
+        /// sign in again to one. A new login is named after who it signs in as, and a
         /// login as an account already stored refreshes it.
         #[arg(long, requires = "provider")]
         name: Option<AccountName>,

@@ -205,6 +205,10 @@ fn login_slug(
     storage: &StateDir,
 ) -> Result<()> {
     let route = login_route(slug, decision, method, hostname.is_some())?;
+    let name = match name {
+        None if !decision => accounts::pick_account(slug)?,
+        name => name,
+    };
     let login = match route {
         LoginRoute::Decision(target) => return login_decision(target, storage),
         LoginRoute::ApiKey => return login_api_key_slug(slug, name, storage),
@@ -494,9 +498,13 @@ fn login_interactive(storage: &StateDir) -> Result<()> {
             };
             login_slug(slug, false, method, None, None, storage)?;
         }
-        LoginChoice::CustomSlug(index) => login_provider(custom_slugs[index], None, storage)?,
+        LoginChoice::CustomSlug(index) => {
+            let slug = custom_slugs[index];
+            login_provider(slug, accounts::pick_account(slug)?, storage)?
+        }
         LoginChoice::Catalog(index) => {
-            login_catalog_provider(&catalog_entries[index], None, storage)?
+            let entry = &catalog_entries[index];
+            login_catalog_provider(entry, accounts::pick_account(&entry.slug)?, storage)?
         }
         LoginChoice::Decision(choice) => configure_decision(choice, decision_entries, storage)?,
     }
