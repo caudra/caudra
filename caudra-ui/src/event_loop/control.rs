@@ -950,8 +950,8 @@ mod tests {
         ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
         QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
         QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
-        SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
-        WorkspaceRebindTarget,
+        SessionCommand, SessionControl, SessionRequest, TaskGuideReceipt, TaskGuideState,
+        TaskOperation, TaskTarget, WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
@@ -1948,18 +1948,24 @@ mod tests {
             run_id: runtime.app.run_id,
         })));
 
-        assert!(matches!(
-            runtime.control(
+        let receipt = runtime
+            .control(
                 |reply| SessionCommand::GuideTask {
                     task_id: LIVE_TASK.into(),
                     message: queued_message(REMOTE_PROMPT),
                     interrupt,
                     reply,
                 },
-                &ctx
-            ),
-            Ok(())
-        ));
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(
+            receipt,
+            TaskGuideReceipt {
+                task_id: LIVE_TASK.into(),
+                state: TaskGuideState::LiveSubagent,
+            }
+        );
 
         let entries = queue.entries();
         assert_eq!(entries.len(), 1);

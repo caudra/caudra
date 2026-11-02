@@ -11,7 +11,8 @@ use caudra_agent::background::{
 };
 use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{
-    ControlError, QueuedMessage, TaskControl, TaskFuture, TaskOperation, TaskTarget,
+    ControlError, QueuedMessage, TaskControl, TaskFuture, TaskGuideReceipt, TaskGuideState,
+    TaskOperation, TaskTarget,
 };
 use caudra_agent::types::BACKGROUND_EVENT_RUN_ID;
 use caudra_agent::{
@@ -299,21 +300,22 @@ impl App {
         task_id: &str,
         message: QueuedMessage,
         interrupt: bool,
-    ) -> Result<(), GuideError> {
+    ) -> Result<TaskGuideReceipt, GuideError> {
         if message.text.trim().is_empty() && message.images.is_empty() {
             return Err(GuideError::Empty);
         }
         if message.text.len() > MAX_REQUEST_BYTES {
             return Err(GuideError::TooLarge);
         }
-        if !self.subagent_steers.contains_key(task_id)
-            && !self
-                .task_history_cards()
-                .iter()
-                .any(|task| task.task_id == task_id)
+        let state = match self
+            .task_history_cards()
+            .into_iter()
+            .find(|task| task.task_id == task_id)
         {
-            return Err(GuideError::UnknownTask(task_id.into()));
-        }
+            Some(task) => TaskGuideState::Managed(task.state),
+            None if self.subagent_steers.contains_key(task_id) => TaskGuideState::LiveSubagent,
+            None => return Err(GuideError::UnknownTask(task_id.into())),
+        };
         let submission = Submission {
             draft: InputDraft {
                 text: message.text.clone(),
@@ -333,7 +335,11 @@ impl App {
                 PromptAdmission::Steer
             },
         )
-        .map_err(GuideError::Refused)
+        .map_err(GuideError::Refused)?;
+        Ok(TaskGuideReceipt {
+            task_id: task_id.into(),
+            state,
+        })
     }
 
     pub(super) fn task_continuation_target(&self, task_id: &str) -> Option<TaskCard> {

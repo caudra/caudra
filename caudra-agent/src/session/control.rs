@@ -464,7 +464,7 @@ pub enum SessionCommand {
         task_id: String,
         message: QueuedMessage,
         interrupt: bool,
-        reply: ControlReply<()>,
+        reply: ControlReply<TaskGuideReceipt>,
     },
     RunLearner {
         reply: ControlReply<bool>,
@@ -553,6 +553,27 @@ pub struct SessionModel {
     pub fast: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct TaskGuideReceipt {
+    pub task_id: String,
+    pub state: TaskGuideState,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskGuideState {
+    Managed(String),
+    LiveSubagent,
+}
+
+impl From<TaskCard> for TaskGuideReceipt {
+    fn from(card: TaskCard) -> Self {
+        Self {
+            task_id: card.task_id,
+            state: TaskGuideState::Managed(card.state),
+        }
+    }
+}
+
 impl SessionCommand {
     pub fn reject(self, error: ControlError) {
         match self {
@@ -568,8 +589,8 @@ impl SessionCommand {
             Self::Goal(request) => request.reject(error),
             Self::Autopilot { reply, .. } => reply.send(Err(error)),
             Self::Queue(request) => request.reject(error),
-            Self::GuideTask { reply, .. }
-            | Self::Conversation { reply, .. }
+            Self::GuideTask { reply, .. } => reply.send(Err(error)),
+            Self::Conversation { reply, .. }
             | Self::SendInput { reply, .. }
             | Self::Compact { reply }
             | Self::Run { reply, .. }

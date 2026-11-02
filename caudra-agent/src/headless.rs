@@ -119,8 +119,8 @@ use crate::session::control::{
     AgentCommand, AutomationControl, AutomationFuture, AutopilotReceipt, AutopilotRequest,
     ControlError, ControlReply, GoalRequest, LiveCommand, RemoteDirectoryChange, RestoreOutcome,
     RunControl, SessionCommand, SessionControl, SessionRequest, TaskControl, TaskFuture,
-    TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl, WorkflowFuture,
-    WorkspaceRebindTarget,
+    TaskGuideReceipt, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
+    WorkflowFuture, WorkspaceRebindTarget,
 };
 use crate::session_fork::{BeforePrompt, ReachableTasks, before_prompt, last_prompt};
 use crate::template;
@@ -3701,7 +3701,12 @@ impl InteractiveHandle {
                 }
                 let future = self.guide_task(task_id, message.text, interrupt);
                 smol::spawn(async move {
-                    reply.send(future.await.map(|_| ()).map_err(ControlError::Guide));
+                    reply.send(
+                        future
+                            .await
+                            .map(TaskGuideReceipt::from)
+                            .map_err(ControlError::Guide),
+                    );
                 })
                 .detach();
             }
@@ -6499,7 +6504,7 @@ mod tests {
     use crate::remote_project_context::tests::AssetService;
     use crate::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, ControlReply, QueueRequest, QueuedMessage,
-        RestoreMode, SessionSettings,
+        RestoreMode, SessionSettings, TaskGuideState,
     };
     use crate::tools::native::plan::{self, PlanTarget, PlanWriteResult};
     use crate::tools::registry::BoxFuture;
@@ -8924,6 +8929,49 @@ return { report: first.output };
                 }
             })
             .await;
+            shutdown_interactive(handle).await;
+        });
+    }
+
+    #[test_case(false; "guide")]
+    #[test_case(true; "interrupt")]
+    fn session_control_guidance_receipt_preserves_the_managed_task_state(interrupt: bool) {
+        smol::block_on(async {
+            let session = WorkflowSession::new(false);
+            let handle = session.spawn_session(false, None, true).await;
+            let tasks = handle.background.as_ref().unwrap();
+            let (_responses, _starts, task_id) = background_child(tasks, CONTROL_TASK_ID).await;
+            let accepted_state = tasks.status(&task_id).unwrap().state;
+            let (reply, response) = ControlReply::channel();
+            handle
+                .request(
+                    SessionCommand::GuideTask {
+                        task_id: task_id.clone(),
+                        message: QueuedMessage {
+                            text: CHANGE_PROMPT.into(),
+                            images: Vec::new(),
+                            mentions: Vec::new(),
+                            commits: Vec::new(),
+                            paste_ranges: Vec::new(),
+                        },
+                        interrupt,
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            let receipt = within(NO_CONTROL_REPLY, response.recv_async())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                receipt,
+                TaskGuideReceipt {
+                    task_id,
+                    state: TaskGuideState::Managed(accepted_state),
+                }
+            );
+            tasks.stop().await.unwrap();
             shutdown_interactive(handle).await;
         });
     }
