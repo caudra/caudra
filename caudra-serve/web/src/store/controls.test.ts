@@ -1,9 +1,13 @@
 import { expect, test } from "bun:test"
 import { PROTOCOL_VERSION, type AnyMessage } from "@agentclientprotocol/sdk"
+import { createElement } from "react"
+import { renderToStaticMarkup } from "react-dom/server"
 
 import {
   CANCEL_FEATURE,
   CANCEL_STALE_TEXT,
+  COMPACT_FEATURE,
+  COMPACT_PROMPT,
   NATIVE_QUESTION,
   QUESTION_RESOLVED,
   QUEUE_CHANGED,
@@ -15,14 +19,16 @@ import {
   questionReply,
 } from "@/acp/controls"
 import type { AcpSocket } from "@/acp/socket"
-import { controlsOf, createAppStore, sessionFeatures, type AppStore } from "@/store"
+import { EDITING_TEXT } from "@/composer/lanes"
+import { OwnerQueue } from "@/composer/owner-queue"
+import { controlsOf, createAppStore, sessionFeatures, StoreContext, type AppStore } from "@/store"
 
 const SESSION = "s1"
 const DIR = "/proj"
 const RUN = 7
 const NEXT_RUN = 8
 const REVISION = 3
-const FEATURES = [QUEUE_LANES_FEATURE, CANCEL_FEATURE]
+const FEATURES = [QUEUE_LANES_FEATURE, CANCEL_FEATURE, COMPACT_FEATURE]
 const QUEUE_MOVE = "_caudra/queue/move"
 const QUESTION_ID = "q-1"
 const ASKED = 41
@@ -31,7 +37,7 @@ const SETTLE_TIMEOUT_MS = 2000
 
 type Request = { id?: number | string; method: string; params: Record<string, unknown> }
 
-function ownerQueue(revision: number) {
+function adoptedListing(revision: number) {
   return {
     revision,
     delivery: "separate",
@@ -47,7 +53,7 @@ class OwnerAgent {
     initialize: { protocolVersion: PROTOCOL_VERSION, agentCapabilities: {} },
     "session/new": { sessionId: SESSION, _meta: { caudra: { features: FEATURES } } },
     "session/load": { _meta: { caudra: { features: FEATURES } } },
-    [QUEUE_LIST]: ownerQueue(REVISION),
+    [QUEUE_LIST]: adoptedListing(REVISION),
   }
   private controller!: ReadableStreamDefaultController<AnyMessage>
 
@@ -114,10 +120,10 @@ test("a session's own controls stand in for what its server lists", async () => 
 test("an owner's queue changes only forward", async () => {
   const [store, agent] = await opened()
 
-  agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...ownerQueue(REVISION + 1) } })
+  agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...adoptedListing(REVISION + 1) } })
   await until(() => controlsOf(store.getState(), SESSION).queue?.revision === REVISION + 1)
-  agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...ownerQueue(REVISION) } })
-  agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...ownerQueue(REVISION + 2), items: [] } })
+  agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...adoptedListing(REVISION) } })
+  agent.push({ method: QUEUE_CHANGED, params: { sessionId: SESSION, ...adoptedListing(REVISION + 2), items: [] } })
   await until(() => controlsOf(store.getState(), SESSION).queue?.revision === REVISION + 2)
 
   expect(controlsOf(store.getState(), SESSION).queue?.items).toEqual([])
@@ -128,14 +134,14 @@ test("a queue change sent at a stale revision shows the latest and says why", as
   await store.getState().refreshQueue(SESSION)
   agent.answers[QUEUE_MOVE] = {
     outcome: { status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 },
-    queue: ownerQueue(REVISION + 1),
+    queue: adoptedListing(REVISION + 1),
   }
 
   const applied = await store.getState().changeOwnerQueue(SESSION, { kind: "move", id: 1, up: true })
 
   expect(applied).toBe(false)
   expect(agent.requests(QUEUE_MOVE)).toEqual([{ sessionId: SESSION, expectedRevision: REVISION, id: 1, up: true }])
-  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queue: { revision: REVISION + 1 }, notice: QUEUE_STALE_TEXT })
+  expect(controlsOf(store.getState(), SESSION)).toMatchObject({ queue: { revision: REVISION + 1 }, queueNotice: QUEUE_STALE_TEXT })
 })
 
 test("a cancel names the run the page last saw, and one that ended says so quietly", async () => {
@@ -147,10 +153,10 @@ test("a cancel names the run the page last saw, and one that ended says so quiet
   })
   await until(() => controlsOf(store.getState(), SESSION).runId === RUN)
 
-  await store.getState().cancelRun(SESSION)
+  const said = await store.getState().cancelRun(SESSION)
 
   expect(agent.requests(SESSION_CANCEL)).toEqual([{ sessionId: SESSION, _meta: { caudra: { runId: RUN } } }])
-  expect(controlsOf(store.getState(), SESSION).notice).toBe(CANCEL_STALE_TEXT)
+  expect(said).toBe(CANCEL_STALE_TEXT)
 })
 
 test("a prompt another controller sent carries its label", async () => {
@@ -206,4 +212,56 @@ test("a boundary loads the session again", async () => {
   await until(() => store.getState().sessions[SESSION].readiness === "ready")
 
   expect(controlsOf(store.getState(), SESSION).runId).toBe(NEXT_RUN)
+})
+
+function draft(text: string) {
+  return { text, attachments: [] }
+}
+
+function prompts(agent: OwnerAgent) {
+  return agent.requests("session/prompt").map((params) => ({
+    text: (params.prompt as { text: string }[])[0].text,
+    delivery: (params._meta as { caudra: { delivery?: string } }).caudra.delivery,
+  }))
+}
+
+test.each(["interrupt", "queue"] as const)("a prompt sent to %p while a run goes says so", async (delivery) => {
+  const [store, agent] = await opened()
+  store.getState().submitDraft(SESSION, draft("first"), "queue")
+
+  expect(store.getState().submitDraft(SESSION, draft("next"), delivery)).toBe(true)
+  await until(() => prompts(agent).length === 2)
+
+  expect(prompts(agent)[1]).toEqual({ text: "next", delivery })
+})
+
+test.each([
+  [FEATURES, true],
+  [[QUEUE_LANES_FEATURE], false],
+])("/compact while a run goes with controls %p waits in the queue: %p", async (features, queued) => {
+  const agent = new OwnerAgent()
+  agent.answers["session/new"] = { sessionId: SESSION, _meta: { caudra: { features } } }
+  const [store] = await opened(agent)
+  store.getState().submitDraft(SESSION, draft("first"), "queue")
+
+  expect(store.getState().submitDraft(SESSION, draft(COMPACT_PROMPT), "queue")).toBe(queued)
+})
+
+test("the owner's queue shows each lane, who queued each prompt, and an entry open in the TUI", async () => {
+  const [store] = await opened()
+  store.getState().receiveOwnerQueue(SESSION, {
+    revision: REVISION + 1,
+    delivery: "batch",
+    items: [
+      { id: 1, messageId: "m1", lane: "steer", controller: { id: "c1", label: PHONE }, summary: "use the cache", editing: false },
+      { id: 2, messageId: null, lane: "held", controller: null, summary: "later", editing: true },
+    ],
+  })
+
+  store.getInitialState = store.getState
+  const html = renderToStaticMarkup(createElement(StoreContext.Provider, { value: store }, createElement(OwnerQueue, { sessionId: SESSION })))
+
+  for (const shown of ["Guide", "Held until sent", PHONE, EDITING_TEXT, "Mode: Together", "Replace current run"]) {
+    expect(html).toContain(shown)
+  }
 })

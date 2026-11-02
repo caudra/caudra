@@ -41,7 +41,7 @@ export const COMPACT_PROMPT = "/compact"
 
 export const QUEUE_STALE_TEXT = "The queue changed before your edit arrived. It now shows the latest, so try again."
 export const QUEUE_EDITING_TEXT = "That prompt is open in the TUI editor, so it was left as it was."
-export const QUEUE_GONE_TEXT = "That prompt already left the queue."
+export const QUEUE_UNCHANGED_TEXT = "That change did not apply. The queue shows its current state."
 export const CANCEL_STALE_TEXT = "That run had already ended, so nothing was stopped."
 export const CANCEL_IDLE_TEXT = "Nothing was running, so nothing was stopped."
 export const TUI_CONTROLLER = "TUI"
@@ -87,6 +87,8 @@ export const DELIVERIES = ["separate", "batch"] as const
 export type QueueLane = (typeof QUEUE_LANES)[number]
 export type Admission = (typeof ADMISSIONS)[number]
 export type QueueDelivery = (typeof DELIVERIES)[number]
+/** How a prompt sent while a turn runs waits in the owner's queue. */
+export type QueuedDelivery = Exclude<Admission, "steer">
 
 const ownerQueueItemSchema = z.object({
   id: count,
@@ -129,7 +131,7 @@ export function queueOutcomeText(outcome: QueueOutcome): string | null {
     case "stale":
       return QUEUE_STALE_TEXT
     case "notApplied":
-      return outcome.reason === "beingEdited" ? QUEUE_EDITING_TEXT : QUEUE_GONE_TEXT
+      return outcome.reason === "beingEdited" ? QUEUE_EDITING_TEXT : QUEUE_UNCHANGED_TEXT
   }
 }
 

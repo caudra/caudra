@@ -39,8 +39,8 @@ export interface SessionControls {
   runId: number | null
   /** The owner's queue, for a session with `queue/lanes`. */
   queue: OwnerQueue | null
-  /** One line about the last control that changed nothing. */
-  notice: string | null
+  /** Why the last change to the owner's queue did not apply. */
+  queueNotice: string | null
   runtime: RuntimeState
   /** What the owner warned of when it forked this session off another. */
   forkWarning: string | null
@@ -50,7 +50,7 @@ export const NO_CONTROLS: SessionControls = {
   features: null,
   runId: null,
   queue: null,
-  notice: null,
+  queueNotice: null,
   runtime: NO_RUNTIME,
   forkWarning: null,
 }
@@ -89,9 +89,9 @@ export interface ControlsState {
   /** Sends `change` at the listed revision. False when the owner did not
    * apply it, which then shows why in one line. */
   changeOwnerQueue: (sessionId: string, change: OwnerQueueChange) => Promise<boolean>
-  /** Stops the run the page last saw. One that already ended stops nothing,
-   * which shows as a quiet line. */
-  cancelRun: (sessionId: string) => Promise<void>
+  /** Stops the run the page last saw, and says why nothing stopped when
+   * that run had already ended. */
+  cancelRun: (sessionId: string) => Promise<string | null>
   workflowControl: (sessionId: string, request: WorkflowRequest) => Promise<ControlResult>
   automationControl: (sessionId: string, request: AutomationRequest) => Promise<ControlResult>
   setGoal: (sessionId: string, condition: string) => Promise<string>
@@ -106,6 +106,13 @@ export interface ControlsState {
 
 export function controlsOf(state: Pick<ControlsState, "sessionControls">, sessionId: string): SessionControls {
   return state.sessionControls[sessionId] ?? NO_CONTROLS
+}
+
+/** Whether the session's own list of controls leaves `feature` out, as an
+ * owner without it does. A session that lists none withholds nothing. */
+export function withheld(state: Pick<ControlsState, "sessionControls">, sessionId: string, feature: string): boolean {
+  const own = controlsOf(state, sessionId).features
+  return own !== null && !own.includes(feature)
 }
 
 export function createControlsSlice(): StateCreator<AppState, [], [], ControlsState> {
@@ -150,14 +157,14 @@ export function createControlsSlice(): StateCreator<AppState, [], [], ControlsSt
           get().readyChannel(sessionId).changeOwnerQueue(sessionId, listed.revision, change)
         )
         get().receiveOwnerQueue(sessionId, queue)
-        const notice = queueOutcomeText(outcome)
-        patch(sessionId, { notice })
-        return notice === null
+        const queueNotice = queueOutcomeText(outcome)
+        patch(sessionId, { queueNotice })
+        return queueNotice === null
       },
       cancelRun: async (sessionId) => {
         const { runId } = controlsOf(get(), sessionId)
         const outcome = await explained(get().readyChannel(sessionId).cancelRun(sessionId, runId))
-        patch(sessionId, { notice: outcome === null ? null : cancelText(outcome) })
+        return outcome === null ? null : cancelText(outcome)
       },
       workflowControl: async (sessionId, request) =>
         controlResultSchema.parse(await control(sessionId, WORKFLOW_CONTROL, { request })),

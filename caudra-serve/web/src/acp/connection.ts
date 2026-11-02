@@ -87,6 +87,7 @@ import {
   type OwnerQueue,
   type OwnerQueueChange,
   type QueueMutation,
+  type QueuedDelivery,
   type QuestionResolved,
 } from "@/acp/controls"
 
@@ -185,7 +186,7 @@ export interface AcpChannel {
     content: ContentBlock[],
     steer: boolean,
     messageId?: string,
-    queue?: boolean
+    queued?: QueuedDelivery
   ) => Promise<PromptResponse>
   cancel: (sessionId: string) => Promise<void>
   /** Closes a session for every client, which lets go of its lease. */
@@ -415,7 +416,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
     loadSession: (sessionId, cwd) =>
       agent.request("session/load", { sessionId, cwd, mcpServers: [] }),
     listSessions: (cursor, cwd, archived) => agent.request("session/list", { ...(cursor === undefined ? {} : { cursor }), ...(cwd === undefined ? {} : { cwd }), ...(archived ? { _meta: { caudra: { archived: true } } } : {}) }),
-    prompt: (sessionId, promptId, content, steer, messageId, queue = false) =>
+    prompt: (sessionId, promptId, content, steer, messageId, queued) =>
       agent.request("session/prompt", {
         sessionId,
         prompt: content,
@@ -423,7 +424,7 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
           promptId,
           caudra: {
             ...(messageId ? { messageId } : {}),
-            ...(queue ? { delivery: "queue" } : steer ? { delivery: STEER_DELIVERY } : {})
+            ...(queued ? { delivery: queued } : steer ? { delivery: STEER_DELIVERY } : {})
           }
         }
       }),

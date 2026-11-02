@@ -11,7 +11,8 @@ import RenameSession from "@/sessions/rename-form"
 import { actionFailed, PIN_DRAG_TYPE } from "@/sessions/session-row"
 import { SessionSubagents } from "@/status/session-status"
 import { nodeOf } from "@/lib/node"
-import { machineReachable, useApp } from "@/store"
+import { FORK_FEATURE } from "@/acp/composer"
+import { machineReachable, useApp, withheld } from "@/store"
 
 const MENU_ITEM =
   "flex min-h-11 cursor-default items-center rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40"
@@ -31,6 +32,7 @@ export default function SessionActions({
   const listed = useApp((state) => state.listed)
   const busy = useApp((state) => state.sessionActionBusy)
   const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
+  const forkWithheld = useApp((state) => withheld(state, session.id, FORK_FEATURE))
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
   const [menu, setMenu] = useState(initiallyOpen)
@@ -160,19 +162,21 @@ export default function SessionActions({
             >
               {session.archivedAt == null ? "Archive" : "Unarchive"}
             </DropdownMenu.Item>
-            <DropdownMenu.Item
-              className={MENU_ITEM}
-              disabled={!reachable}
-              onSelect={() => {
-                void fork(session.id)
-                  .then(() => {
-                    if (isMobile) setOpenMobile(false)
-                  })
-                  .catch(actionFailed)
-              }}
-            >
-              Fork
-            </DropdownMenu.Item>
+            {!forkWithheld && (
+              <DropdownMenu.Item
+                className={MENU_ITEM}
+                disabled={!reachable}
+                onSelect={() => {
+                  void fork(session.id)
+                    .then(() => {
+                      if (isMobile) setOpenMobile(false)
+                    })
+                    .catch(actionFailed)
+                }}
+              >
+                Fork
+              </DropdownMenu.Item>
+            )}
             <DropdownMenu.Separator className="my-1 h-px bg-border" />
             <DropdownMenu.Item
               className={MENU_ITEM}

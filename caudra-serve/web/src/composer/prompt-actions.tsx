@@ -1,10 +1,10 @@
 import { useContext, useState } from "react"
 import { toast } from "sonner"
 
-import { NEWER_SERVER, RETRY_FEATURE } from "@/acp/composer"
+import { NEWER_SERVER, RETRY_FEATURE, REWIND_FEATURE } from "@/acp/composer"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { chatOpenFor, sessionFeatures, StoreContext, useApp } from "@/store"
+import { chatOpenFor, sessionFeatures, StoreContext, useApp, withheld } from "@/store"
 
 export function EditPromptAction({ sessionId, messageKey }: { sessionId: string; messageKey: string }) {
   const store = useContext(StoreContext)!
@@ -16,9 +16,10 @@ export function EditPromptAction({ sessionId, messageKey }: { sessionId: string;
       state.sessions[sessionId]?.turn === null &&
       state.sessions[sessionId]?.asks.length === 0
   )
+  const hidden = useApp((state) => withheld(state, sessionId, REWIND_FEATURE))
   const [open, setOpen] = useState(false)
   const [pending, setPending] = useState(false)
-  if (!messageKey.startsWith("user:")) return null
+  if (hidden || !messageKey.startsWith("user:")) return null
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>

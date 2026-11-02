@@ -5,6 +5,7 @@ import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
 import { changeQueue, type QueueItem, type QueueChange } from "@/acp/composer"
+import { COMPACT_FEATURE, COMPACT_PROMPT } from "@/acp/controls"
 import {
   EMPTY_DRAFT,
   MAX_TEXT_BYTES,
@@ -21,6 +22,7 @@ import {
 import { fileProvider, type FileProvider } from "@/composer/suggestions"
 import { signedIn } from "@/lib/api"
 import type { AppState } from "@/store"
+import { sessionFeatures } from "@/store/chat"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 export const COMPOSER_STORAGE = "caudra-composer-drafts-v1"
@@ -181,9 +183,10 @@ export function createComposerSlice(
           draftRefusal(draft)
         )
           return false
-        if (session.turn !== null && delivery === "queue") {
-          if (draft.text.trim().split(/\s/)[0] === "/compact") return false
-          if (!state.queuePrompt(sessionId, promptBlocks(draft))) return false
+        if (session.turn !== null && delivery !== "steer") {
+          const compact = draft.text.trim().split(/\s/)[0] === COMPACT_PROMPT
+          if (compact && !sessionFeatures(state, sessionId).includes(COMPACT_FEATURE)) return false
+          if (!state.queuePrompt(sessionId, promptBlocks(draft), delivery)) return false
         } else {
           const sent =
             draft.attachments.length === 0 && state.activeSessionId === sessionId

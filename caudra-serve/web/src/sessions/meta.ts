@@ -7,6 +7,7 @@ import { documentSchema } from "../media/schema"
  * the turn, a queued prompt waits for a turn of its own. */
 export const DELIVERY_STEER = "steer"
 export const DELIVERY_QUEUE = "queue"
+export const DELIVERY_INTERRUPT = "interrupt"
 
 export const MODELS_FAVORITE = "_caudra/models/favorite"
 export const QUEUE_LIST = "_caudra/queue/list"
@@ -133,7 +134,7 @@ export const favoriteParamsSchema = z.strictObject({ modelId: z.string(), favori
 export const promptMetaSchema = z.strictObject({
   promptId: z.string().optional(),
   caudra: z.strictObject({
-    delivery: z.enum([DELIVERY_STEER, DELIVERY_QUEUE]).optional(),
+    delivery: z.enum([DELIVERY_STEER, DELIVERY_QUEUE, DELIVERY_INTERRUPT]).optional(),
     messageId: z.string().optional(),
   }).optional(),
 })

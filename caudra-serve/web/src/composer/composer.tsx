@@ -16,6 +16,7 @@ import { toast } from "sonner"
 import type { ChatSession } from "@/chat/types"
 import { PDF_FEATURE, NEWER_SERVER } from "@/acp/composer"
 import { BTW_FEATURE } from "@/acp/btw"
+import { QUEUE_LANES_FEATURE } from "@/acp/controls"
 import { MCP_RESOURCES_FEATURE } from "@/acp/mcp"
 import { Attachments } from "@/composer/attachments"
 import {
@@ -31,8 +32,10 @@ import {
   readAttachment,
   largePaste,
   textAttachment,
-  type Attachment
+  type Attachment,
+  type Delivery
 } from "@/composer/draft"
+import { OwnerQueue } from "@/composer/owner-queue"
 import { Pickers } from "@/composer/pickers"
 import { PromptQueue } from "@/composer/queue"
 import {
@@ -69,6 +72,11 @@ const NO_SESSIONS: ListedSession[] = []
 const NO_HISTORY: string[] = []
 const SEARCH_DELAY_MS = 120
 const BTW_PROMPT = /^\/btw(?:\s+([\s\S]*))?$/
+const DELIVERY_LABELS: Record<Delivery, string> = { queue: "Queue", steer: "Steer", interrupt: "Interrupt" }
+
+function deliveryOf(value: string): Delivery {
+  return value === "steer" || value === "interrupt" ? value : "queue"
+}
 const BTW_COMMAND: AvailableCommand = {
   name: "btw",
   description: "Ask a side question that never enters the conversation",
@@ -113,6 +121,8 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
   const delivery = useApp((state) => state.delivery)
   const setDelivery = useApp((state) => state.setDelivery)
   const pdf = useApp((state) => sessionFeatures(state, session.id).includes(PDF_FEATURE))
+  const lanes = useApp((state) => sessionFeatures(state, session.id).includes(QUEUE_LANES_FEATURE))
+  const chosen = lanes || delivery !== "interrupt" ? delivery : "queue"
   const stop = useApp((state) => state.stop)
   const mcp = useApp((state) => sessionFeatures(state, session.id).includes(MCP_RESOURCES_FEATURE))
   const mcpRead = useApp((state) => state.mcpRead)
@@ -353,7 +363,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
       toast.error(refusal)
       return
     }
-    const action = opposite ? (delivery === "queue" ? "steer" : "queue") : delivery
+    const action = opposite ? (chosen === "queue" ? "steer" : "queue") : chosen
     if (submitDraft(session.id, draft, action)) {
       setDismissed(true)
       setHistoryIndex(-1)
@@ -409,7 +419,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
 
   return (
     <div ref={root} className="composer" data-testid="composer">
-      <PromptQueue sessionId={session.id} />
+      {lanes ? <OwnerQueue sessionId={session.id} /> : <PromptQueue sessionId={session.id} />}
       {trigger && (
         <div className="composer-popup">
           <div className="flex items-center justify-between px-3 py-2 text-xs text-muted-foreground">
@@ -580,11 +590,12 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
               <select
                 className="h-11 max-w-24 rounded-lg border bg-background px-2 text-base"
                 aria-label="Follow-up action"
-                value={delivery}
-                onChange={(event) => setDelivery(event.target.value === "steer" ? "steer" : "queue")}
+                value={chosen}
+                onChange={(event) => setDelivery(deliveryOf(event.target.value))}
               >
-                <option value="queue">Queue</option>
-                <option value="steer">Steer</option>
+                <option value="queue">{DELIVERY_LABELS.queue}</option>
+                <option value="steer">{DELIVERY_LABELS.steer}</option>
+                {lanes && <option value="interrupt">{DELIVERY_LABELS.interrupt}</option>}
               </select>
               <Button
                 type="button"
@@ -607,7 +618,7 @@ export function Composer({ session, ready }: { session: ChatSession; ready: bool
             title={running ? "Ctrl+Enter or Cmd+Enter uses the other action" : "Enter sends"}
           >
             <ArrowUpIcon />
-            <span>{running ? (delivery === "queue" ? "Queue" : "Steer") : "Send"}</span>
+            <span>{running ? DELIVERY_LABELS[chosen] : "Send"}</span>
           </Button>
         </div>
         {reading > 0 && (

@@ -29,6 +29,8 @@ export type QueueChange =
 
 export const PDF_FEATURE = "prompt/pdf"
 export const RETRY_FEATURE = "session/retry"
+export const REWIND_FEATURE = "session/rewind"
+export const FORK_FEATURE = "session/fork"
 export const QUEUE_MESSAGE_IDS_FEATURE = "queue/messageId"
 export const NEWER_SERVER = "Needs a newer server"
 const featuresSchema = z.object({ features: z.array(z.string()) })

@@ -6,7 +6,7 @@ import { interrupted, interruptionOpen, omittedCount } from "@/acp/meta"
 import { TOO_BIG_CLOSE, type OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { messageId, RETRY_FEATURE, NEWER_SERVER, type QueueChange } from "@/acp/composer"
-import { answeredText, controllerOf, QUEUE_LANES_FEATURE, questionReply } from "@/acp/controls"
+import { answeredText, controllerOf, QUEUE_LANES_FEATURE, questionReply, type QueuedDelivery } from "@/acp/controls"
 import { draftFromBlocks } from "@/composer/draft"
 import { rewoundSession } from "@/composer/rewind"
 import { emptySession, reduce, UNSHOWN_TEXT } from "@/chat/reducer"
@@ -139,7 +139,7 @@ export interface ChatState {
   mcpRead: AcpChannel["mcpRead"]
   orchestrationRevision: Record<string, number>
   taskTranscriptSaves: Record<string, Record<string, TranscriptSaved>>
-  queuePrompt: (sessionId: string, content: ContentBlock[]) => boolean
+  queuePrompt: (sessionId: string, content: ContentBlock[], delivery?: QueuedDelivery) => boolean
   refreshQueue: (sessionId: string) => Promise<void>
   changeServerQueue: (sessionId: string, change: QueueChange) => Promise<void>
   favoriteModel: (modelId: string, favorite: boolean, node?: NodeId, instance?: string) => Promise<void>
@@ -1069,12 +1069,12 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
     }
 
     return {
-      queuePrompt: (sessionId, content) => {
+      queuePrompt: (sessionId, content, delivery = "queue") => {
         const through = channelOf(sessionId)
         if (!through || get().sessions[sessionId]?.readiness !== "ready") return false
         const id = messageId()
         sent.add(id)
-        void through.prompt(sessionId, id, content, false, id, true).catch((error) => {
+        void through.prompt(sessionId, id, content, false, id, delivery).catch((error) => {
           if (live(through)) set({ chatError: shown(error) })
         })
         return true

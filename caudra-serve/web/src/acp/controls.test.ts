@@ -7,7 +7,7 @@ import {
   QUESTION_DECLINED_REPLY,
   QUESTION_DISMISSED_REPLY,
   QUEUE_EDITING_TEXT,
-  QUEUE_GONE_TEXT,
+  QUEUE_UNCHANGED_TEXT,
   QUEUE_STALE_TEXT,
   answeredText,
   applyRuntimeEvent,
@@ -43,9 +43,7 @@ const SECRET_NAME = "DEPLOY_TOKEN"
 const MODEL = "anthropic/claude-sonnet"
 const WORKFLOW_RUN = "run-1"
 const GOAL = "ship the release"
-/** A `queue/changed` an adopted owner sends, shaped as `adopted_listing`
- * in caudra-acp's prompt_queue.rs writes it. */
-const OWNER_QUEUE_CHANGED = {
+const PROMPT_QUEUE_ADOPTED_LISTING_CHANGED = {
   sessionId: SESSION,
   revision: REVISION,
   delivery: "batch",
@@ -55,9 +53,7 @@ const OWNER_QUEUE_CHANGED = {
     { id: 3, messageId: null, lane: "compact", controller: null, summary: "/compact", editing: false },
   ],
 }
-/** The `_caudra/question` caudra-acp's session.rs tests present: a masked
- * field and an optional yes or no, from an MCP server. */
-const NATIVE_QUESTION = {
+const SESSION_NATIVE_QUESTION = {
   sessionId: SESSION,
   question: {
     request_id: "q-1",
@@ -66,7 +62,7 @@ const NATIVE_QUESTION = {
       {
         question: TITLE,
         header: "",
-        options: [{ label: "Yes", description: "" }, { label: "No", description: "" }],
+        options: [],
         multiple: false,
         answer: { kind: "boolean" },
         optional: true,
@@ -76,6 +72,14 @@ const NATIVE_QUESTION = {
     delivery: { kind: "deferrable" },
   },
   subagentId: null,
+}
+const STRUCTURED_RUNTIME_EVENTS = {
+  workflowLog: { type: "workflow", kind: "log", run_id: WORKFLOW_RUN, revision: 2, at: 1, message: "step" },
+  autopilotEngaged: { type: "autopilot", event: "engaged", engagement: 1, goal: GOAL },
+  goalEvaluating: { type: "goal_evaluating", evaluation: 2 },
+  goalWaiting: { type: "goal_waiting", evaluations: 2, attempt: 1, limit: 3, delay_ms: 1000 },
+  settingsChanged: { type: "settings_changed", model: MODEL },
+  memoryChanged: { type: "memory_changed" },
 }
 
 test("a session lists its own controls, and one that lists none reads as null", () => {
@@ -95,9 +99,9 @@ test("an update names its run and the controller that sent it", () => {
 })
 
 test("an owner's queue change parses every lane and who queued each entry", () => {
-  const parsed = ownerQueueChangedSchema.parse(OWNER_QUEUE_CHANGED)
+  const parsed = ownerQueueChangedSchema.parse(PROMPT_QUEUE_ADOPTED_LISTING_CHANGED)
 
-  expect(parsed).toEqual(OWNER_QUEUE_CHANGED as typeof parsed)
+  expect(parsed).toEqual(PROMPT_QUEUE_ADOPTED_LISTING_CHANGED as typeof parsed)
   expect(parsed.items.map((item) => controllerLabel(item.controller))).toEqual(["TUI", WEB.label, "TUI"])
 })
 
@@ -109,7 +113,7 @@ test.each<[QueueOutcome, string | null]>([
   [{ status: "applied" }, null],
   [{ status: "stale", expectedRevision: REVISION, actualRevision: REVISION + 1 }, QUEUE_STALE_TEXT],
   [{ status: "notApplied", reason: "beingEdited", id: 2 }, QUEUE_EDITING_TEXT],
-  [{ status: "notApplied" }, QUEUE_GONE_TEXT],
+  [{ status: "notApplied" }, QUEUE_UNCHANGED_TEXT],
 ])("a queue mutation answered %p shows %p", (outcome, text) => {
   const parsed = queueMutationSchema.parse({ outcome, queue: { revision: REVISION, delivery: "separate", items: [] } })
 
@@ -145,7 +149,7 @@ test("a fork hands its child the draft and the warning", () => {
 })
 
 test("a native question parses as the owner sends it", () => {
-  const parsed = nativeQuestionSchema.parse(NATIVE_QUESTION)
+  const parsed = nativeQuestionSchema.parse(SESSION_NATIVE_QUESTION)
 
   expect(parsed.question.questions.map((question) => question.answer?.kind)).toEqual(["secret", "boolean"])
   expect(parsed.question.questions[1].optional).toBe(true)
@@ -193,19 +197,19 @@ test("a revert the TUI previews says nothing changed yet", () => {
 })
 
 test.each([
-  [{ type: "settings_changed", model: MODEL }, { settings: { model: MODEL, thinking: null } }],
-  [{ type: "autopilot", event: "engaged", engagement: 1, goal: GOAL }, { autopilot: true }],
+  [STRUCTURED_RUNTIME_EVENTS.settingsChanged, { settings: { model: MODEL, thinking: null } }],
+  [STRUCTURED_RUNTIME_EVENTS.autopilotEngaged, { autopilot: true }],
   [{ type: "autopilot", event: "ended" }, { autopilot: false }],
-  [{ type: "goal_evaluating", evaluation: 2 }, { goal: "Checking the goal" }],
-  [{ type: "goal_waiting", evaluations: 2, attempt: 1, limit: 3, delay_ms: 1000 }, { goal: "Waiting before checking the goal again" }],
+  [STRUCTURED_RUNTIME_EVENTS.goalEvaluating, { goal: "Checking the goal" }],
+  [STRUCTURED_RUNTIME_EVENTS.goalWaiting, { goal: "Waiting before checking the goal again" }],
   [{ type: "retry", attempt: 2, message: "overloaded", delay_ms: 4000 }, { retry: { attempt: 2, delayMs: 4000, message: "overloaded" } }],
 ])("the runtime event %p updates the controls", (event, change) => {
   expect(applyRuntimeEvent(NO_RUNTIME, event)).toEqual({ ...NO_RUNTIME, ...change })
 })
 
 test.each([
-  [{ type: "workflow", kind: "log", run_id: WORKFLOW_RUN, revision: 2, at: 1, message: "step" }],
-  [{ type: "memory_changed" }],
+  [STRUCTURED_RUNTIME_EVENTS.workflowLog],
+  [STRUCTURED_RUNTIME_EVENTS.memoryChanged],
   ["not an event"],
 ])("the runtime event %p leaves the controls as they were", (event) => {
   expect(applyRuntimeEvent(NO_RUNTIME, event)).toBe(NO_RUNTIME)

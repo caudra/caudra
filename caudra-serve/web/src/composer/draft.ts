@@ -1,5 +1,6 @@
 import type { ContentBlock } from "@agentclientprotocol/sdk"
 import { NEWER_SERVER } from "@/acp/composer"
+import type { QueuedDelivery } from "@/acp/controls"
 
 export const LARGE_PASTE_BYTES = 32 * 1024
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -49,7 +50,7 @@ export interface Draft {
   text: string
   attachments: Attachment[]
 }
-export type Delivery = "queue" | "steer"
+export type Delivery = QueuedDelivery | "steer"
 export const EMPTY_DRAFT: Draft = { text: "", attachments: [] }
 
 export function byteLength(text: string): number {
