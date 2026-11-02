@@ -2505,27 +2505,32 @@ mod tests {
             }
         }
 
-        async fn service<T>(
+        #[track_caller]
+        fn service<T>(
             runtime: &mut SessionRuntime,
             ctx: &SpawnCtx,
             work: impl Future<Output = T>,
-        ) -> T {
-            future::race(work, async {
-                future::race(
-                    async {
-                        loop {
-                            let request = runtime.handles.control_rx.recv_async().await.unwrap();
-                            runtime.apply_control(request, ctx);
-                        }
-                    },
-                    async {
-                        Timer::after(REPLY_DEADLINE).await;
-                        panic!("{DEADLINE}");
-                    },
-                )
+        ) -> impl Future<Output = T> {
+            let caller = Location::caller();
+            async move {
+                future::race(work, async {
+                    future::race(
+                        async {
+                            loop {
+                                let request =
+                                    runtime.handles.control_rx.recv_async().await.unwrap();
+                                runtime.apply_control(request, ctx);
+                            }
+                        },
+                        async {
+                            Timer::after(REPLY_DEADLINE).await;
+                            panic!("{DEADLINE} at {caller}");
+                        },
+                    )
+                    .await
+                })
                 .await
-            })
-            .await
+            }
         }
 
         #[track_caller]

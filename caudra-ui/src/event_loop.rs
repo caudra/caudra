@@ -5770,6 +5770,7 @@ mod tests {
     use caudra_config::{FeatureFlags, PermissionsConfig, ToolKey};
     use caudra_providers::copilot_auth::CopilotIdentity;
     use caudra_providers::provider::BoxFuture;
+    use caudra_providers::tokens::estimate_tokens;
     use caudra_providers::{CacheKey, ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_providers::{ImageMediaType, ImageSource, TokenUsage};
     use caudra_storage::sessions::PendingConversationRevert;
@@ -7195,8 +7196,12 @@ mod tests {
         (runtime, Arc::clone(&ctx.storage_writer))
     }
 
-    /// [`idle_runtime`] and the context it was spawned in.
+    /// [`idle_runtime`] and the context it was spawned in. The tokenizer is
+    /// warmed first: cold, it loads inside the new agent's startup, on the one
+    /// executor thread an adopted ACP host shares, so a caller's first reply
+    /// deadline would wait on it.
     pub(super) fn idle_runtime_with_context() -> (SessionRuntime, SpawnCtx) {
+        estimate_tokens("");
         let mut source = plan_app();
         let ctx = plan_spawn_context(&mut source);
         let runtime = ctx
