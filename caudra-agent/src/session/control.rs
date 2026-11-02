@@ -18,6 +18,7 @@ use caudra_workspace::{WorkspaceCursor, WorkspaceSession};
 use crate::agent::aside::AsideReply;
 use crate::automation::handle::AutomationHandle;
 use crate::background::BackgroundTasks;
+use crate::headless::{GuideError, RewindError, TitleError};
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::remote_project_context::RemoteProjectContext;
 use crate::session_fork::BeforePrompt;
@@ -82,7 +83,7 @@ pub enum UnsupportedControl {
     Mcp,
 }
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum ControlError {
     #[error("The session has ended")]
     Closed,
@@ -98,6 +99,12 @@ pub enum ControlError {
     StaleQueue { expected: u64, actual: u64 },
     #[error("{0}")]
     Failed(String),
+    #[error(transparent)]
+    Title(#[from] TitleError),
+    #[error(transparent)]
+    Guide(#[from] GuideError),
+    #[error(transparent)]
+    Rewind(#[from] RewindError),
     #[error(transparent)]
     Workflow(#[from] WorkflowError),
     #[error(transparent)]
@@ -689,7 +696,39 @@ pub struct QueuedMessage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Controller {
+    pub id: CaudraId,
     pub label: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum QueueLane {
+    Submitted,
+    Queue,
+    Steer,
+    Interrupt,
+    Held,
+    Compact,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueEntrySnapshot {
+    pub id: QueueItemId,
+    pub lane: QueueLane,
+    pub controller: Option<Controller>,
+    pub summary: String,
+    pub editing: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueListing {
+    pub revision: u64,
+    pub entries: Vec<QueueEntrySnapshot>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct QueueWithdrawal {
+    pub revision: u64,
+    pub removed: Vec<QueueItemId>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -722,6 +761,13 @@ pub enum QueuePrompt {
 }
 
 pub enum QueueRequest {
+    List {
+        reply: ControlReply<QueueListing>,
+    },
+    WithdrawController {
+        controller: CaudraId,
+        reply: ControlReply<QueueWithdrawal>,
+    },
     Submit {
         prompt: QueuePrompt,
         admission: PromptAdmission,
@@ -800,12 +846,18 @@ impl QueueRequest {
             | Self::Hold {
                 expected_revision, ..
             } => *expected_revision,
-            Self::Submit { .. } | Self::Pause { .. } | Self::SetDelivery { .. } => None,
+            Self::List { .. }
+            | Self::WithdrawController { .. }
+            | Self::Submit { .. }
+            | Self::Pause { .. }
+            | Self::SetDelivery { .. } => None,
         }
     }
 
     pub fn reject(self, error: ControlError) {
         match self {
+            Self::List { reply } => reply.send(Err(error)),
+            Self::WithdrawController { reply, .. } => reply.send(Err(error)),
             Self::Submit { reply, .. } => reply.send(Err(error)),
             Self::BeginEdit { reply, .. } => reply.send(Err(error)),
             Self::FinishEdit { reply, .. }
@@ -931,10 +983,10 @@ mod tests {
         drop(receiver);
         let control: &dyn RunControl = &controller;
 
-        assert_eq!(
+        assert!(matches!(
             control.run_command(AgentCommand::CancelAll),
             Err(ControlError::Closed)
-        );
+        ));
     }
 
     #[test_case(Ok(WorkflowResponse::Ack); "success")]

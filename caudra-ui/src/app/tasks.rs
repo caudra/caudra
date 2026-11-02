@@ -6,7 +6,10 @@
 //! Both `caudra.task.list()` and the `TaskStatusChanged` autocmd serialize the
 //! types below, so the two can never spell a status differently.
 
-use caudra_agent::background::{BackgroundTasks, SessionWork, ShellSnapshot, TaskSnapshot};
+use caudra_agent::background::{
+    BackgroundTasks, MAX_REQUEST_BYTES, SessionWork, ShellSnapshot, TaskSnapshot,
+};
+use caudra_agent::headless::GuideError;
 use caudra_agent::session::control::{
     ControlError, QueuedMessage, TaskControl, TaskFuture, TaskOperation, TaskTarget,
 };
@@ -296,9 +299,20 @@ impl App {
         task_id: &str,
         message: QueuedMessage,
         interrupt: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), GuideError> {
         if message.text.trim().is_empty() && message.images.is_empty() {
-            return Err(super::queue::EMPTY_PROMPT_ERR.into());
+            return Err(GuideError::Empty);
+        }
+        if message.text.len() > MAX_REQUEST_BYTES {
+            return Err(GuideError::TooLarge);
+        }
+        if !self.subagent_steers.contains_key(task_id)
+            && !self
+                .task_history_cards()
+                .iter()
+                .any(|task| task.task_id == task_id)
+        {
+            return Err(GuideError::UnknownTask(task_id.into()));
         }
         let submission = Submission {
             draft: InputDraft {
@@ -319,6 +333,7 @@ impl App {
                 PromptAdmission::Steer
             },
         )
+        .map_err(GuideError::Refused)
     }
 
     pub(super) fn task_continuation_target(&self, task_id: &str) -> Option<TaskCard> {

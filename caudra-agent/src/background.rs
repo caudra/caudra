@@ -60,7 +60,7 @@ use crate::{
 };
 
 const MAX_ACTIVE: usize = 32;
-pub(crate) const MAX_REQUEST_BYTES: usize = 128 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 128 * 1024;
 const MAX_ID_BYTES: usize = 256;
 const MAX_REPORT_BYTES: usize = 16 * 1024;
 const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
@@ -5883,10 +5883,10 @@ mod tests {
             }
             drop(gate);
 
-            assert_eq!(
+            assert!(matches!(
                 control.await,
-                Err(ControlError::Failed(STALE_INVOCATION.into()))
-            );
+                Err(ControlError::Failed(reason)) if reason == STALE_INVOCATION
+            ));
             let latest = tasks.status(TASK).unwrap();
             assert_eq!(latest.state, QUEUED);
             assert!(!latest.background);

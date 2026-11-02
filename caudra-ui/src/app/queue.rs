@@ -6,7 +6,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use caudra_agent::autopilot::ActionName;
-use caudra_agent::session::control::{Controller, QueueControl, QueueReceipt};
+use caudra_agent::session::control::{
+    Controller, QueueControl, QueueEntrySnapshot, QueueLane, QueueReceipt,
+};
 use caudra_agent::{AgentInput, AgentMode};
 use caudra_agent::{PromptAdmission, QueueDelivery, QueueItemId, is_run_failure_marker};
 use caudra_automation::event::StartedBy;
@@ -332,6 +334,21 @@ impl MessageQueue {
         entries
     }
 
+    pub(crate) fn snapshot_entries(&self) -> Vec<QueueEntrySnapshot> {
+        let mut entries = self
+            .shared
+            .as_ref()
+            .map_or_else(Vec::new, QueueSender::snapshot_entries);
+        entries.extend(self.held.iter().map(|held| QueueEntrySnapshot {
+            id: held.id,
+            lane: QueueLane::Held,
+            controller: held.prompt.controller.clone(),
+            summary: held.prompt.text.clone(),
+            editing: false,
+        }));
+        entries
+    }
+
     #[cfg(test)]
     pub(crate) fn text_messages(&self) -> Vec<String> {
         self.shared.as_ref().map_or(vec![], |s| s.text_messages())
@@ -497,6 +514,18 @@ impl App {
             self.finish_queue_removal(id);
         }
         removed
+    }
+
+    pub(crate) fn withdraw_controller_prompts(&mut self, controller: CaudraId) -> Vec<QueueItemId> {
+        self.queue
+            .snapshot_entries()
+            .into_iter()
+            .filter_map(|entry| {
+                (entry.controller.is_some_and(|owner| owner.id == controller)
+                    && self.remove_main_queue_item(entry.id))
+                .then_some(entry.id)
+            })
+            .collect()
     }
 
     fn finish_queue_removal(&mut self, id: QueueItemId) {
@@ -2193,6 +2222,7 @@ mod tests {
     use caudra_agent::session::control::Controller;
     use caudra_agent::{McpPromptRef, PromptAdmission};
     use caudra_providers::{DocumentSource, Message};
+    use caudra_storage::id::CaudraId;
     use test_case::test_case;
 
     use super::{QueueItem, QueuedMessage, SubmitOutcome};
@@ -2243,6 +2273,7 @@ mod tests {
             Box::new(input),
             PromptAdmission::Queue,
             Some(Controller {
+                id: CaudraId::generate(),
                 label: CONTROLLER.into(),
             }),
         ) else {

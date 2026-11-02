@@ -26,6 +26,7 @@ use caudra_agent::GoalHandle;
 use caudra_agent::HistorySnapshot;
 use caudra_agent::agent::estimate_message_tokens;
 use caudra_agent::follow::Epoch;
+use caudra_agent::headless::RewindError;
 use caudra_agent::peers::PeerSession;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::recover_session_activity;
@@ -1295,10 +1296,10 @@ impl App {
 
     #[cfg(test)]
     pub(crate) fn rewind_to(&mut self, entry: RewindEntry) -> Vec<Action> {
-        match self
-            .rewind_message(&entry)
-            .and_then(|message| self.control_rewind(Some(message)))
-        {
+        match self.rewind_message(&entry).and_then(|message| {
+            self.control_rewind(Some(message))
+                .map_err(|error| error.to_string())
+        }) {
             Ok((_, actions)) => actions,
             Err(error) => {
                 self.flash(error);
@@ -1310,14 +1311,12 @@ impl App {
     pub(crate) fn control_rewind(
         &mut self,
         message: Option<CaudraId>,
-    ) -> Result<(RestoreOutcome, Vec<Action>), String> {
-        let history = crate::active_session_history(&self.state.session)
-            .map_err(|error| format!("Failed to read session history: {error}"))?;
+    ) -> Result<(RestoreOutcome, Vec<Action>), RewindError> {
+        let history = crate::active_session_history(&self.state.session)?;
         let message = message
             .or_else(|| last_prompt(&history))
-            .ok_or_else(|| REWIND_UNAVAILABLE.to_owned())?;
-        let prompt =
-            before_prompt(&history, message).ok_or_else(|| REWIND_UNAVAILABLE.to_owned())?;
+            .ok_or(RewindError::NoPrompt)?;
+        let prompt = before_prompt(&history, message).ok_or(RewindError::UnknownPrompt(message))?;
         let (outcome, actions) = self.control_revert(prompt.first, RestoreMode::Conversation);
         Ok((
             if outcome == RestoreOutcome::Applied {

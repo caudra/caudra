@@ -3608,7 +3608,7 @@ impl InteractiveHandle {
                         future
                             .await
                             .map(|prompt| RestoreOutcome::Rewound(Box::new(prompt)))
-                            .map_err(|error| ControlError::Failed(error.to_string())),
+                            .map_err(ControlError::Rewind),
                     );
                 })
                 .detach();
@@ -3701,12 +3701,7 @@ impl InteractiveHandle {
                 }
                 let future = self.guide_task(task_id, message.text, interrupt);
                 smol::spawn(async move {
-                    reply.send(
-                        future
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| ControlError::Failed(error.to_string())),
-                    );
+                    reply.send(future.await.map(|_| ()).map_err(ControlError::Guide));
                 })
                 .detach();
             }
@@ -3744,11 +3739,7 @@ impl InteractiveHandle {
             SessionCommand::SetTitle { title, reply } => {
                 let future = self.set_title(title);
                 smol::spawn(async move {
-                    reply.send(
-                        future
-                            .await
-                            .map_err(|error| ControlError::Failed(error.to_string())),
-                    );
+                    reply.send(future.await.map_err(ControlError::Title));
                 })
                 .detach();
             }
@@ -6563,6 +6554,64 @@ mod tests {
         (temp, handle, receiver)
     }
 
+    fn await_control<T>(response: Receiver<Result<T, ControlError>>) -> Result<T, ControlError> {
+        smol::block_on(future::race(
+            async { response.recv_async().await.unwrap() },
+            async {
+                Timer::after(CONTROL_DEADLINE).await;
+                panic!("{NO_CONTROL_REPLY}");
+            },
+        ))
+    }
+
+    #[test_case(false; "ended")]
+    #[test_case(true; "too_long")]
+    fn session_control_preserves_title_error_kinds(too_long: bool) {
+        let (_temp, handle, _cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::SetTitle {
+                    title: if too_long {
+                        CONTROL_LABEL.repeat(MAX_TITLE_BYTES + 1)
+                    } else {
+                        CONTROL_LABEL.into()
+                    },
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        let error = await_control(response);
+        if too_long {
+            assert!(matches!(
+                error,
+                Err(ControlError::Title(TitleError::TooLong))
+            ));
+        } else {
+            assert!(matches!(error, Err(ControlError::Title(TitleError::Ended))));
+        }
+    }
+
+    #[test]
+    fn session_control_preserves_rewind_error_kinds() {
+        let (_temp, handle, _cancel) = control_handle();
+        let (reply, response) = ControlReply::channel();
+        handle
+            .request(
+                SessionCommand::Rewind {
+                    message: None,
+                    reply,
+                }
+                .into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            await_control(response),
+            Err(ControlError::Rewind(RewindError::Ended))
+        ));
+    }
+
     #[test_case(false; "set_goal")]
     #[test_case(true; "engage_with_goal")]
     fn goal_admission_without_host_prompt_context_is_unsupported(autopilot: bool) {
@@ -6582,12 +6631,12 @@ mod tests {
                     .into(),
                 )
                 .unwrap();
-            assert_eq!(
+            assert!(matches!(
                 response.try_recv(),
                 Ok(Err(ControlError::Unsupported(
                     UnsupportedControl::GoalAdmission
                 )))
-            );
+            ));
         } else {
             let (reply, response) = ControlReply::channel();
             handle
@@ -6599,12 +6648,12 @@ mod tests {
                     .into(),
                 )
                 .unwrap();
-            assert_eq!(
+            assert!(matches!(
                 response.try_recv(),
                 Ok(Err(ControlError::Unsupported(
                     UnsupportedControl::GoalAdmission
                 )))
-            );
+            ));
         }
         assert_eq!(
             handle.goal.active_condition().as_deref(),
@@ -6624,7 +6673,10 @@ mod tests {
         handle
             .request(SessionCommand::Goal(GoalRequest::Clear { reply }).into())
             .unwrap();
-        assert_eq!(response.try_recv(), Ok(Ok(Some(CONTROL_LABEL.into()))));
+        assert_eq!(
+            response.try_recv().unwrap().unwrap(),
+            Some(CONTROL_LABEL.into())
+        );
         assert!(!handle.autopilot.as_ref().unwrap().owns_goal());
         for (request, engaged) in [
             (AutopilotRequest::Stop, false),
@@ -6635,11 +6687,11 @@ mod tests {
                 .request(SessionCommand::Autopilot { request, reply }.into())
                 .unwrap();
             assert_eq!(
-                response.try_recv(),
-                Ok(Ok(AutopilotReceipt {
+                response.try_recv().unwrap().unwrap(),
+                AutopilotReceipt {
                     engaged,
                     goal: None
-                }))
+                }
             );
         }
         let (reply, response) = ControlReply::channel();
@@ -6652,7 +6704,7 @@ mod tests {
                 .into(),
             )
             .unwrap();
-        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert!(matches!(response.try_recv(), Ok(Ok(()))));
         assert_eq!(handle.goal.continuation_limit(), CONTROL_GOAL_LIMIT);
         assert!(cancel.is_empty());
     }
@@ -6666,10 +6718,10 @@ mod tests {
             invocation_id: CONTROL_TASK_ID.into(),
             generation: CONTROL_RUN_ID,
         };
-        assert_eq!(
+        assert!(matches!(
             smol::block_on(handle.task_control(target, operation)),
             Err(ControlError::Unsupported(UnsupportedControl::Tasks))
-        );
+        ));
         assert!(cancel.is_empty());
     }
 
@@ -6702,19 +6754,20 @@ mod tests {
                 .into(),
             )
             .unwrap();
-        let result = smol::block_on(future::race(
-            async { response.recv_async().await.unwrap() },
-            async {
-                Timer::after(CONTROL_DEADLINE).await;
-                panic!("{NO_CONTROL_REPLY}");
-            },
-        ));
-        let expected = if attachments {
-            ControlError::Unsupported(UnsupportedControl::TaskAttachments)
+        let result = await_control(response);
+        if attachments {
+            assert!(matches!(
+                result,
+                Err(ControlError::Unsupported(
+                    UnsupportedControl::TaskAttachments
+                ))
+            ));
         } else {
-            ControlError::Failed(GuideError::Empty.to_string())
-        };
-        assert_eq!(result, Err(expected));
+            assert!(matches!(
+                result,
+                Err(ControlError::Guide(GuideError::Empty))
+            ));
+        }
         assert!(cancel.is_empty());
     }
 
@@ -6731,10 +6784,10 @@ mod tests {
             .insert(CONTROL_TASK_ID.into(), trigger);
         let control: &dyn RunControl = &handle;
 
-        assert_eq!(
+        assert!(matches!(
             control.run_command(command),
-            Err(ControlError::Unsupported(unsupported))
-        );
+            Err(ControlError::Unsupported(actual)) if actual == unsupported
+        ));
         assert!(!token.is_cancelled());
         assert!(cancel.is_empty());
     }
@@ -6773,10 +6826,10 @@ mod tests {
 
         control.request(request(reply).into()).unwrap();
 
-        assert_eq!(
+        assert!(matches!(
             response.try_recv(),
-            Ok(Err(ControlError::Unsupported(unsupported)))
-        );
+            Ok(Err(ControlError::Unsupported(actual))) if actual == unsupported
+        ));
         assert!(cancel.is_empty());
     }
 
@@ -6795,14 +6848,14 @@ mod tests {
             }
         };
         handle.request(command.into()).unwrap();
-        assert_eq!(
+        assert!(matches!(
             response.try_recv(),
-            Ok(Err(ControlError::Unsupported(if unrevert {
+            Ok(Err(ControlError::Unsupported(actual))) if actual == if unrevert {
                 UnsupportedControl::Unrevert
             } else {
                 UnsupportedControl::Revert
-            })))
-        );
+            }
+        ));
         assert!(cancel.is_empty());
     }
 
@@ -6857,12 +6910,12 @@ mod tests {
                 .into(),
             )
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             response.try_recv(),
             Ok(Err(ControlError::Unsupported(
                 UnsupportedControl::AsideThreads
             )))
-        );
+        ));
         assert!(cancel.is_empty());
     }
 
@@ -6874,10 +6927,10 @@ mod tests {
         control
             .request(SessionCommand::RunLearner { reply }.into())
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             response.try_recv(),
             Ok(Err(ControlError::Unsupported(UnsupportedControl::Learner)))
-        );
+        ));
     }
 
     #[test]
@@ -6907,7 +6960,7 @@ mod tests {
                     .into(),
                 )
                 .unwrap();
-            assert_eq!(response.try_recv(), Ok(Ok(accepted)));
+            assert_eq!(response.try_recv().unwrap().unwrap(), accepted);
         }
 
         assert_eq!(request.try_recv().unwrap(), CONTROL_ANSWER);
@@ -6940,13 +6993,13 @@ mod tests {
                 .into(),
             )
             .unwrap();
-        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert!(matches!(response.try_recv(), Ok(Ok(()))));
         assert_eq!(inputs.try_recv().unwrap().message, CHANGE_PROMPT);
         let (reply, response) = ControlReply::channel();
         handle
             .request(SessionCommand::Compact { reply }.into())
             .unwrap();
-        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert!(matches!(response.try_recv(), Ok(Ok(()))));
         assert_eq!(compactions.try_recv(), Ok(()));
     }
 
@@ -6966,7 +7019,7 @@ mod tests {
 
         handle.request(request.into()).unwrap();
 
-        assert_eq!(response.try_recv(), Ok(Err(ControlError::Closed)));
+        assert!(matches!(response.try_recv(), Ok(Err(ControlError::Closed))));
     }
 
     #[test_case(false; "registered")]

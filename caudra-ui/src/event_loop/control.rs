@@ -3,17 +3,19 @@ use std::path::Path;
 use std::slice;
 use std::sync::Arc;
 
+use caudra_agent::headless::TitleError;
 use caudra_agent::session::control::{
     AgentCommand, AsidePrompt, AsideRequest, AutomationControl, AutopilotReceipt, AutopilotRequest,
     ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand, QueueControl,
-    QueueDraft, QueueItem, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest, RestoreOutcome,
-    RunControl, SessionCommand, SessionControl, SessionModel, SessionRequest, TaskOperation,
-    TaskTarget, UnsupportedControl, WorkflowControl, WorkspaceRebindTarget,
+    QueueDraft, QueueItem, QueueListing, QueueOutcome, QueuePrompt, QueueRefusal, QueueRequest,
+    QueueWithdrawal, RestoreOutcome, RunControl, SessionCommand, SessionControl, SessionModel,
+    SessionRequest, TaskOperation, TaskTarget, UnsupportedControl, WorkflowControl,
+    WorkspaceRebindTarget,
 };
 use caudra_agent::{AgentInput, PromptAdmission, SettingsChange};
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model};
-use caudra_storage::sessions::normalize_title;
+use caudra_storage::sessions::{MAX_TITLE_BYTES, normalize_title};
 use flume::{Receiver, TryRecvError};
 
 use crate::agent::ModelSlot;
@@ -382,7 +384,10 @@ impl SessionRuntime {
                 reply.send(self.app.set_fast(fast).map_err(ControlError::Failed));
             }
             SessionCommand::Rewind { message, reply } => {
-                let result = self.app.control_rewind(message);
+                let result = self
+                    .app
+                    .control_rewind(message)
+                    .map_err(ControlError::Rewind);
                 reply.send(self.finish_history_control(result, ctx));
             }
             SessionCommand::Revert {
@@ -440,7 +445,7 @@ impl SessionRuntime {
                 reply.send(
                     self.app
                         .guide_task_prompt(&task_id, message, interrupt)
-                        .map_err(ControlError::Failed),
+                        .map_err(ControlError::Guide),
                 );
             }
             SessionCommand::Queue(request) => self.apply_queue_request(request),
@@ -480,10 +485,12 @@ impl SessionRuntime {
                 reply.send(self.handles.run_command(command));
             }
             SessionCommand::SetTitle { title, reply } => {
-                self.app
-                    .state
-                    .session_mut()
-                    .set_title(normalize_title(&title));
+                let title = normalize_title(&title);
+                if title.len() > MAX_TITLE_BYTES {
+                    reply.send(Err(ControlError::Title(TitleError::TooLong)));
+                    return;
+                }
+                self.app.state.session_mut().set_title(title);
                 reply.send(Ok(()));
             }
             SessionCommand::Answer {
@@ -558,7 +565,12 @@ impl SessionRuntime {
 
     fn apply_queue_request(&mut self, request: QueueRequest) {
         let queue = self.handles.queue.clone();
-        let _dispatch = request.expected_revision().map(|_| queue.lock_dispatch());
+        let _dispatch = (request.expected_revision().is_some()
+            || matches!(
+                &request,
+                QueueRequest::List { .. } | QueueRequest::WithdrawController { .. }
+            ))
+        .then(|| queue.lock_dispatch());
         if let Some(expected) = request.expected_revision() {
             let actual = queue.revision().get();
             if expected != actual {
@@ -567,6 +579,18 @@ impl SessionRuntime {
             }
         }
         match request {
+            QueueRequest::List { reply } => reply.send(Ok(QueueListing {
+                entries: self.app.queue.snapshot_entries(),
+                revision: queue.revision().get(),
+            })),
+            QueueRequest::WithdrawController { controller, reply } => {
+                let removed = self.app.withdraw_controller_prompts(controller);
+                queue.wake_dispatch();
+                reply.send(Ok(QueueWithdrawal {
+                    revision: queue.revision().get(),
+                    removed,
+                }));
+            }
             QueueRequest::Submit {
                 prompt,
                 admission,
@@ -747,10 +771,10 @@ impl SessionRuntime {
 
     fn finish_history_control(
         &mut self,
-        result: Result<(RestoreOutcome, Vec<Action>), String>,
+        result: Result<(RestoreOutcome, Vec<Action>), ControlError>,
         ctx: &SpawnCtx,
     ) -> Result<RestoreOutcome, ControlError> {
-        let (outcome, actions) = result.map_err(ControlError::Failed)?;
+        let (outcome, actions) = result?;
         for action in actions {
             let Action::LoadSession(loaded) = action else {
                 return Err(ControlError::Failed(RESTORE_EFFECT_INVALID.into()));
@@ -912,32 +936,36 @@ impl SessionRuntime {
 mod tests {
     use std::env;
     use std::process::Command;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
     use std::time::Duration;
 
     use arc_swap::ArcSwapOption;
-    use caudra_agent::background::BackgroundTasks;
+    use caudra_agent::background::{BackgroundTasks, MAX_REQUEST_BYTES};
+    use caudra_agent::headless::{GuideError, RewindError, TitleError};
     use caudra_agent::learning::LearnerHandle;
     use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile};
     use caudra_agent::session::control::{
         AsideAdmission, AsidePrompt, AsideRequest, AutopilotReceipt, AutopilotRequest,
         ControlError, ControlReply, Controller, GoalAdmission, GoalRequest, LiveCommand,
-        QueueControl, QueueItem, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
+        QueueControl, QueueItem, QueueLane, QueueOutcome, QueuePrompt, QueueReceipt, QueueRefusal,
         QueueRequest, QueuedMessage, RemoteDirectoryChange, RestoreMode, RestoreOutcome,
         SessionCommand, SessionControl, SessionRequest, TaskOperation, TaskTarget,
         WorkspaceRebindTarget,
     };
     use caudra_agent::{
         AgentEvent, AgentMode, CancelToken, ConversationControl, DoneReason, Envelope,
-        McpPromptRef, PromptAdmission, QueueDelivery, SettingsChange, SubagentInfo, steering_queue,
+        McpPromptRef, PromptAdmission, QueueDelivery, QueueItemId, SettingsChange, SubagentInfo,
+        steering_queue,
     };
     use caudra_automation::request::{AutomationError, AutomationRequest};
     use caudra_config::{FeatureFlags, ModelPolicy, PermissionsConfig};
     use caudra_providers::{
         ContentBlock, DocumentSource, HistoryItem, Message, Model, Role, ThinkingConfig,
     };
+    use caudra_storage::id::CaudraId;
     use caudra_storage::local_documents::LocalDocumentStore;
-    use caudra_storage::sessions::StoredMode;
+    use caudra_storage::sessions::{MAX_TITLE_BYTES, StoredMode};
     use caudra_storage::workspace_binding::StoredWorkspaceBinding;
     use caudra_workflow::{WorkflowError, WorkflowRequest};
     use caudra_workspace::{
@@ -1001,6 +1029,7 @@ mod tests {
     const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
     const LOCAL_MODEL_HOST: &str = "http://127.0.0.1:1";
+    const LIMIT_TEST_CHARACTER: &str = "x";
 
     #[test]
     fn a_controller_changes_the_unfocused_session_not_the_native_composer() {
@@ -1084,13 +1113,13 @@ mod tests {
             )
             .err()
             .unwrap();
-        assert_eq!(
+        assert!(matches!(
             error,
-            ControlError::Failed(format!(
+            ControlError::Failed(reason) if reason == format!(
                 "{}: {CONTROLLED_MODEL}",
                 crate::event_loop::MODEL_POLICY_ERR
-            ))
-        );
+            )
+        ));
         assert_eq!(runtime.app.model_state(), before);
         assert!(Arc::ptr_eq(&ctx.model_slot.load_full(), &slot));
         runtime.handles.cancel();
@@ -1175,23 +1204,96 @@ mod tests {
         );
         let fast = runtime.control(|reply| SessionCommand::SetFast { fast: true, reply }, &ctx);
         if unsupported {
-            assert_eq!(
+            assert!(matches!(
                 thinking,
-                Err(ControlError::Failed(THINKING_UNSUPPORTED_MSG.into()))
+                Err(ControlError::Failed(reason)) if reason == THINKING_UNSUPPORTED_MSG
+            ));
+            assert!(
+                matches!(fast, Err(ControlError::Failed(reason)) if reason == FAST_UNSUPPORTED_MSG)
             );
-            assert_eq!(fast, Err(ControlError::Failed(FAST_UNSUPPORTED_MSG.into())));
             assert_eq!(runtime.app.state.thinking, ThinkingConfig::Off);
             assert!(!runtime.app.state.fast);
         } else {
             let expected = ThinkingConfig::Effort(SELECTED_THINKING.into());
-            assert_eq!(thinking, Ok(expected.clone()));
+            assert_eq!(thinking.unwrap(), expected);
             assert_eq!(runtime.app.state.thinking, expected);
             assert_eq!(
                 caudra_storage::thinking::read(&runtime.app.storage, REASONING_MODEL),
                 Some(expected.into())
             );
-            assert_eq!(fast, Ok(()));
+            assert!(matches!(fast, Ok(())));
             assert!(runtime.app.state.fast);
+        }
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn title_control_keeps_oversize_refusal_typed_and_leaves_title_unchanged() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let before = runtime.app.state.session.title.clone();
+        let result = runtime.control(
+            |reply| SessionCommand::SetTitle {
+                title: LIMIT_TEST_CHARACTER.repeat(MAX_TITLE_BYTES + 1),
+                reply,
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            result,
+            Err(ControlError::Title(TitleError::TooLong))
+        ));
+        assert_eq!(runtime.app.state.session.title, before);
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "empty")]
+    #[test_case(true; "oversized")]
+    fn guidance_control_keeps_validation_errors_typed(oversized: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let text = if oversized {
+            LIMIT_TEST_CHARACTER.repeat(MAX_REQUEST_BYTES + 1)
+        } else {
+            String::new()
+        };
+        let result = runtime.control(
+            |reply| SessionCommand::GuideTask {
+                task_id: LIVE_TASK.into(),
+                message: queued_message(&text),
+                interrupt: false,
+                reply,
+            },
+            &ctx,
+        );
+        if oversized {
+            assert!(matches!(
+                result,
+                Err(ControlError::Guide(GuideError::TooLarge))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Guide(GuideError::Empty))
+            ));
+        }
+        assert!(runtime.handles.queue.is_empty());
+        runtime.handles.cancel();
+    }
+
+    #[test_case(false; "no_prompt")]
+    #[test_case(true; "unknown_prompt")]
+    fn rewind_control_keeps_missing_prompt_errors_typed(named: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let message = named.then(CaudraId::generate);
+        let result = runtime.control(|reply| SessionCommand::Rewind { message, reply }, &ctx);
+        if let Some(message) = message {
+            assert!(
+                matches!(result, Err(ControlError::Rewind(RewindError::UnknownPrompt(actual))) if actual == message)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(ControlError::Rewind(RewindError::NoPrompt))
+            ));
         }
         runtime.handles.cancel();
     }
@@ -1246,12 +1348,12 @@ mod tests {
             controls.drain_pending(0).unwrap();
             response.try_recv().unwrap()
         };
-        assert_eq!(
+        assert!(matches!(
             result,
             Err(ControlError::Busy {
-                session_id: blocker
-            })
-        );
+                session_id
+            }) if session_id == blocker
+        ));
         assert_eq!(sessions[0].app.state.session.messages(), items);
         assert!(sessions[0].app.state.session.meta.pending_revert.is_none());
         assert!(sessions[0].restore_transitions.is_empty());
@@ -1284,12 +1386,12 @@ mod tests {
             message: None,
             reply,
         });
-        assert_eq!(
+        assert!(matches!(
             result,
             Err(ControlError::Busy {
-                session_id: blocker
-            })
-        );
+                session_id
+            }) if session_id == blocker
+        ));
         assert!(matches!(
             pushed.try_recv().unwrap().unwrap(),
             QueueOutcome::Queued(_)
@@ -1344,10 +1446,10 @@ mod tests {
             LOCAL_PROMPT
         );
         assert_eq!(controls.sessions[0].app.run_id, before + 1);
-        assert_eq!(
+        assert!(matches!(
             controls.control(0, |reply| SessionCommand::Unrevert { reply }),
             Ok(RestoreOutcome::Applied)
-        );
+        ));
         assert_eq!(
             crate::active_session_history(&controls.sessions[0].app.state.session).unwrap(),
             items
@@ -1489,17 +1591,14 @@ mod tests {
             &ctx,
         );
         if stale || busy {
-            assert_eq!(
+            assert!(matches!(
                 result,
-                Err(ControlError::Failed(
-                    if stale {
+                Err(ControlError::Failed(reason)) if reason == if stale {
                         WORKSPACE_CURSOR_CHANGED
                     } else {
                         WORKSPACE_ACQUIRED_WORK
                     }
-                    .into()
-                ))
-            );
+            ));
             assert_eq!(runtime.app.state.session.cwd, ".");
             assert_eq!(runtime.app.run_id, before);
         } else {
@@ -1546,7 +1645,7 @@ mod tests {
             pushed.try_recv().unwrap().unwrap(),
             QueueOutcome::Queued(_)
         ));
-        assert_eq!(titled.try_recv(), Ok(Ok(())));
+        assert!(matches!(titled.try_recv(), Ok(Ok(()))));
         assert_eq!(sessions[1].app.state.session.title, EARLIER_TITLE);
         assert_eq!(sessions[0].handles.events.snapshot().epoch, epoch);
         assert_eq!(receiver.claim_idle(sessions[0].app.run_id).len(), 1);
@@ -1579,7 +1678,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(pushed.try_recv(), Err(TryRecvError::Empty));
+        assert!(matches!(pushed.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(runtime.app.run_id, run_id + 1);
         assert_eq!(runtime.app.state.session.cwd, cwd.to_string_lossy());
         drop(transitions);
@@ -1613,10 +1712,10 @@ mod tests {
             prepare_workspace_rebind(&mut sessions, &ctx),
             Err(ControlError::Reentrant)
         ));
-        assert_eq!(response.try_recv(), Err(TryRecvError::Empty));
+        assert!(matches!(response.try_recv(), Err(TryRecvError::Empty)));
         sessions[0].handling_control = false;
         sessions[0].drain_pending_control(&ctx).unwrap();
-        assert_eq!(response.try_recv(), Ok(Ok(())));
+        assert!(matches!(response.try_recv(), Ok(Ok(()))));
         for session in sessions {
             session.handles.cancel();
         }
@@ -1628,7 +1727,7 @@ mod tests {
         let destination = tempfile::tempdir().unwrap();
         let before = runtime.app.state.session.cwd.clone();
         let epoch = runtime.handles.events.snapshot().epoch;
-        assert_eq!(
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::RebindWorkspace {
                     target: Box::new(WorkspaceRebindTarget::Local {
@@ -1639,8 +1738,8 @@ mod tests {
                 },
                 &ctx
             ),
-            Err(ControlError::Failed(WORKSPACE_HOST_REQUIRED.into()))
-        );
+            Err(ControlError::Failed(reason)) if reason == WORKSPACE_HOST_REQUIRED
+        ));
         assert_eq!(runtime.app.state.session.cwd, before);
         assert_eq!(runtime.handles.events.snapshot().epoch, epoch);
         runtime.handles.cancel();
@@ -1678,13 +1777,13 @@ mod tests {
         };
         assert!(completion.is_empty());
         assert!(runtime.app.btw.is_running());
-        assert_eq!(
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }),
                 &ctx
             ),
             Ok(true)
-        );
+        ));
         assert_eq!(completion.try_recv().unwrap().1, Ok(DoneReason::Cancelled));
         assert!(!runtime.app.btw.is_running());
         runtime.handles.cancel();
@@ -1710,12 +1809,12 @@ mod tests {
         );
 
         assert_eq!(
-            result,
-            Ok(if deferred {
+            result.unwrap(),
+            if deferred {
                 GoalAdmission::Pending
             } else {
                 GoalAdmission::Started { run_id: before + 1 }
-            })
+            }
         );
         let goal = runtime.app.state.goal.snapshot().unwrap();
         assert_eq!(goal.condition.as_ref(), GOAL_CONDITION);
@@ -1750,7 +1849,7 @@ mod tests {
             .store(Arc::new(AgentMode::Build));
         runtime.app.enter_plan();
 
-        assert_eq!(
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::Goal(GoalRequest::Set {
                     condition: GOAL_CONDITION.into(),
@@ -1759,7 +1858,7 @@ mod tests {
                 &ctx
             ),
             Ok(GoalAdmission::Refused(QueueRefusal::PlanChoice))
-        );
+        ));
         assert_eq!(
             runtime.app.state.goal.active_condition().as_deref(),
             Some(PREVIOUS_GOAL)
@@ -1771,7 +1870,7 @@ mod tests {
     #[test]
     fn autopilot_control_owns_its_goal_and_clear_relinquishes_only_ownership() {
         let (mut runtime, ctx, receiver) = queue_runtime();
-        assert_eq!(
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::Autopilot {
                     request: AutopilotRequest::Engage {
@@ -1785,26 +1884,28 @@ mod tests {
                 engaged: true,
                 goal: Some(GoalAdmission::Pending)
             })
-        );
+        ));
         assert!(runtime.app.state.autopilot.owns_goal());
         assert!(receiver.claim_idle(runtime.app.run_id).is_empty());
         assert_eq!(
-            runtime.control(
-                |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
-                &ctx
-            ),
-            Ok(Some(GOAL_CONDITION.into()))
+            runtime
+                .control(
+                    |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
+                    &ctx
+                )
+                .unwrap(),
+            Some(GOAL_CONDITION.into())
         );
         assert!(!runtime.app.state.autopilot.owns_goal());
         assert!(runtime.app.state.autopilot.is_engaged());
-        assert_eq!(
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::Goal(GoalRequest::Clear { reply }),
                 &ctx
             ),
             Ok(None)
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::Autopilot {
                     request: AutopilotRequest::Stop,
@@ -1816,7 +1917,7 @@ mod tests {
                 engaged: false,
                 goal: None
             })
-        );
+        ));
         runtime.handles.cancel();
     }
 
@@ -1847,7 +1948,7 @@ mod tests {
             run_id: runtime.app.run_id,
         })));
 
-        assert_eq!(
+        assert!(matches!(
             runtime.control(
                 |reply| SessionCommand::GuideTask {
                     task_id: LIVE_TASK.into(),
@@ -1858,7 +1959,7 @@ mod tests {
                 &ctx
             ),
             Ok(())
-        );
+        ));
 
         let entries = queue.entries();
         assert_eq!(entries.len(), 1);
@@ -1891,7 +1992,7 @@ mod tests {
                 },
                 &ctx
             ),
-            Err(ControlError::Failed(_))
+            Err(ControlError::Guide(GuideError::UnknownTask(task))) if task == LIVE_TASK
         ));
         assert!(runtime.handles.queue.is_empty());
         runtime.handles.cancel();
@@ -1957,7 +2058,10 @@ mod tests {
         );
         runtime.app.background_delivery.invalidate();
 
-        assert_eq!(smol::block_on(future), Err(ControlError::StaleTask));
+        assert!(matches!(
+            smol::block_on(future),
+            Err(ControlError::StaleTask)
+        ));
         smol::block_on(tasks.shutdown()).unwrap();
         runtime.handles.cancel();
     }
@@ -1986,10 +2090,190 @@ mod tests {
             prompt: QueuePrompt::Draft(queued_message(text)),
             admission: PromptAdmission::Queue,
             controller: (text == REMOTE_PROMPT).then(|| Controller {
+                id: CaudraId::generate(),
                 label: EARLIER_TITLE.into(),
             }),
             reply,
         })
+    }
+
+    fn controller_entry(
+        runtime: &mut SessionRuntime,
+        controller: Option<Controller>,
+        lane: &QueueLane,
+    ) -> QueueItemId {
+        if *lane == QueueLane::Compact {
+            return runtime.handles.queue.push(QueueItem::Compact {
+                run_id: runtime.app.run_id,
+            });
+        }
+        let input = runtime
+            .app
+            .build_agent_input(&queued_message(REMOTE_PROMPT));
+        let id = runtime.handles.queue.push(QueueItem::Message {
+            input: Box::new(input),
+            run_id: runtime.app.run_id,
+            text: REMOTE_PROMPT.into(),
+            image_count: 0,
+            paste_ranges: Vec::new(),
+            admission: match lane {
+                QueueLane::Steer => PromptAdmission::Steer,
+                QueueLane::Interrupt => PromptAdmission::Interrupt,
+                _ => PromptAdmission::Queue,
+            },
+            displayed: *lane == QueueLane::Submitted,
+            prepared: true,
+            controller,
+        });
+        if *lane == QueueLane::Held {
+            assert!(runtime.app.queue.hold_item(id));
+        }
+        id
+    }
+
+    #[test]
+    fn queue_listing_includes_every_lane_and_hidden_pending_inputs() {
+        let (mut runtime, ctx, _) = queue_runtime();
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: EARLIER_TITLE.into(),
+        };
+        let lanes = [
+            QueueLane::Submitted,
+            QueueLane::Queue,
+            QueueLane::Steer,
+            QueueLane::Interrupt,
+            QueueLane::Compact,
+            QueueLane::Held,
+        ];
+        let ids: Vec<_> = lanes
+            .iter()
+            .map(|lane| controller_entry(&mut runtime, Some(controller.clone()), lane))
+            .collect();
+        let listing = runtime
+            .control(
+                |reply| SessionCommand::Queue(QueueRequest::List { reply }),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(listing.revision, runtime.handles.queue.revision().get());
+        assert_eq!(listing.entries.len(), lanes.len());
+        for ((entry, lane), id) in listing.entries.iter().zip(lanes).zip(ids) {
+            assert_eq!(entry.id, id);
+            assert_eq!(entry.lane, lane);
+            if lane == QueueLane::Compact {
+                assert!(entry.controller.is_none());
+            } else {
+                assert_eq!(entry.controller.as_ref(), Some(&controller));
+                assert_eq!(entry.summary, REMOTE_PROMPT);
+            }
+        }
+        runtime.handles.cancel();
+    }
+
+    #[test_case(QueueLane::Submitted, false; "idle_unclaimed_immediate")]
+    #[test_case(QueueLane::Queue, false; "idle_queued")]
+    #[test_case(QueueLane::Steer, false; "idle_steered")]
+    #[test_case(QueueLane::Interrupt, false; "idle_replacement")]
+    #[test_case(QueueLane::Held, false; "idle_held")]
+    #[test_case(QueueLane::Submitted, true; "running_unclaimed_immediate")]
+    #[test_case(QueueLane::Queue, true; "running_queued")]
+    #[test_case(QueueLane::Steer, true; "running_steered")]
+    #[test_case(QueueLane::Interrupt, true; "running_replacement")]
+    #[test_case(QueueLane::Held, true; "running_held")]
+    fn withdrawal_uses_controller_identity_not_display_label(lane: QueueLane, running: bool) {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let owner = Controller {
+            id: CaudraId::generate(),
+            label: EARLIER_TITLE.into(),
+        };
+        let other = Controller {
+            id: CaudraId::generate(),
+            label: owner.label.clone(),
+        };
+        let owned = controller_entry(&mut runtime, Some(owner.clone()), &lane);
+        let theirs = controller_entry(&mut runtime, Some(other), &lane);
+        let native = controller_entry(&mut runtime, None, &lane);
+        let compact = controller_entry(&mut runtime, None, &QueueLane::Compact);
+        if running {
+            receiver.set_active_run(runtime.app.run_id);
+        }
+        let revision = runtime.handles.queue.revision().get();
+        let withdrawn = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::WithdrawController {
+                        controller: owner.id,
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(withdrawn.removed, [owned]);
+        assert!(withdrawn.revision > revision);
+        let remaining = runtime.app.queue.snapshot_entries();
+        for retained in [theirs, native, compact] {
+            assert!(remaining.iter().any(|entry| entry.id == retained));
+        }
+        assert!(!remaining.iter().any(|entry| entry.id == owned));
+        let repeated = runtime
+            .control(
+                |reply| {
+                    SessionCommand::Queue(QueueRequest::WithdrawController {
+                        controller: owner.id,
+                        reply,
+                    })
+                },
+                &ctx,
+            )
+            .unwrap();
+        assert!(repeated.removed.is_empty());
+        assert_eq!(repeated.revision, withdrawn.revision);
+        assert_eq!(runtime.handles.queue.is_processing(), running);
+        assert!(runtime.app.cancelling_run.is_none());
+        runtime.handles.cancel();
+    }
+
+    #[test]
+    fn controller_withdrawal_and_agent_claim_are_mutually_exclusive() {
+        let (mut runtime, ctx, receiver) = queue_runtime();
+        let controller = Controller {
+            id: CaudraId::generate(),
+            label: EARLIER_TITLE.into(),
+        };
+        let id = controller_entry(
+            &mut runtime,
+            Some(controller.clone()),
+            &QueueLane::Submitted,
+        );
+        let start = Barrier::new(2);
+        thread::scope(|scope| {
+            let claimed = scope.spawn(|| {
+                start.wait();
+                receiver.claim_idle(0)
+            });
+            start.wait();
+            let withdrawn = runtime
+                .control(
+                    |reply| {
+                        SessionCommand::Queue(QueueRequest::WithdrawController {
+                            controller: controller.id,
+                            reply,
+                        })
+                    },
+                    &ctx,
+                )
+                .unwrap();
+            let claimed = claimed.join().unwrap();
+            assert_ne!(
+                withdrawn.removed.contains(&id),
+                claimed.iter().any(|(claimed, _)| *claimed == id)
+            );
+            assert!(runtime.app.queue.snapshot_entries().is_empty());
+            assert!(runtime.app.cancelling_run.is_none());
+        });
+        runtime.handles.cancel();
     }
 
     #[test_case(PromptAdmission::Queue, false; "immediate")]
@@ -2027,6 +2311,7 @@ mod tests {
                         prompt: QueuePrompt::Prepared(Box::new(input)),
                         admission,
                         controller: Some(Controller {
+                            id: CaudraId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
                         reply,
@@ -2108,7 +2393,9 @@ mod tests {
             },
             &ctx,
         );
-        assert_eq!(result, Err(ControlError::StaleQueue { expected, actual }));
+        assert!(
+            matches!(result, Err(ControlError::StaleQueue { expected: stale, actual: current }) if stale == expected && current == actual)
+        );
         assert_eq!(
             runtime.handles.events.snapshot().queue_revision,
             Some(actual)
@@ -2158,14 +2445,14 @@ mod tests {
                 .unwrap();
         }
         runtime.drain_pending_control(&ctx).unwrap();
-        assert_eq!(first_reply.try_recv().unwrap(), Ok(true));
-        assert_eq!(
+        assert!(matches!(first_reply.try_recv().unwrap(), Ok(true)));
+        assert!(matches!(
             second_reply.try_recv().unwrap(),
             Err(ControlError::StaleQueue {
-                expected,
-                actual: runtime.handles.queue.revision().get()
-            })
-        );
+                expected: stale,
+                actual
+            }) if stale == expected && actual == runtime.handles.queue.revision().get()
+        ));
         assert_eq!(runtime.app.queue.pending_prompts()[0].text, LOCAL_PROMPT);
         runtime.handles.cancel();
     }
@@ -2191,6 +2478,7 @@ mod tests {
                         prompt: QueuePrompt::Prepared(Box::new(input)),
                         admission: PromptAdmission::Queue,
                         controller: Some(Controller {
+                            id: CaudraId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
                         reply,
@@ -2260,11 +2548,11 @@ mod tests {
             [REMOTE_PROMPT, LOCAL_PROMPT]
         );
         assert_eq!(
-            remote.try_recv(),
-            Ok(Ok(QueueOutcome::Queued(QueueReceipt {
+            remote.try_recv().unwrap().unwrap(),
+            QueueOutcome::Queued(QueueReceipt {
                 id: entries[0].id,
                 position: 1
-            })))
+            })
         );
         if let Some(local) = local {
             assert_eq!(
@@ -2460,8 +2748,10 @@ mod tests {
         let run_id = runtime.app.run_id;
 
         assert_eq!(
-            runtime.control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx),
-            Ok(QueueOutcome::Refused(expected))
+            runtime
+                .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+                .unwrap(),
+            QueueOutcome::Refused(expected)
         );
         assert_eq!(runtime.app.run_id, run_id);
         assert!(receiver.claim_idle(run_id).is_empty());
@@ -2479,11 +2769,11 @@ mod tests {
             .unwrap();
         runtime.handling_control = true;
 
-        assert_eq!(
+        assert!(matches!(
             runtime.drain_pending_control(&ctx),
             Err(ControlError::Reentrant)
-        );
-        assert_eq!(response.try_recv(), Err(TryRecvError::Empty));
+        ));
+        assert!(matches!(response.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(runtime.handles.control_rx.len(), 1);
         assert!(runtime.app.queue.is_empty());
         runtime.handling_control = false;
@@ -2511,8 +2801,10 @@ mod tests {
         let run_id = runtime.app.run_id;
 
         assert_eq!(
-            runtime.control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx),
-            Ok(QueueOutcome::Refused(expected))
+            runtime
+                .control(|reply| queue_submit(REMOTE_PROMPT, reply), &ctx)
+                .unwrap(),
+            QueueOutcome::Refused(expected)
         );
         assert_eq!(runtime.app.run_id, run_id);
         assert!(receiver.claim_idle(run_id).is_empty());
@@ -2538,6 +2830,7 @@ mod tests {
                         prompt: QueuePrompt::Draft(queued_message(REMOTE_PROMPT)),
                         admission,
                         controller: Some(Controller {
+                            id: CaudraId::generate(),
                             label: EARLIER_TITLE.into(),
                         }),
                         reply,
@@ -2666,8 +2959,10 @@ mod tests {
         runtime.app.learner = running.then(|| Arc::new(ArcSwapOption::from_pointee(handle)));
 
         assert_eq!(
-            runtime.control(|reply| SessionCommand::RunLearner { reply }, &ctx),
-            Ok(running)
+            runtime
+                .control(|reply| SessionCommand::RunLearner { reply }, &ctx)
+                .unwrap(),
+            running
         );
         assert_eq!(probe.asked_to_run_now(), running);
         runtime.handles.cancel();
@@ -2766,7 +3061,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(earlier.try_recv(), Ok(Ok(())));
+        assert!(matches!(earlier.try_recv(), Ok(Ok(()))));
         assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
         assert!(runtime.handles.control_rx.is_empty());
         runtime.handles.cancel();
@@ -2803,10 +3098,10 @@ mod tests {
                 panic!("{NO_WORKFLOW_REPLY}");
             },
         ));
-        assert_eq!(
+        assert!(matches!(
             result,
             Err(ControlError::Workflow(WorkflowError::Unavailable))
-        );
+        ));
         runtime.handles.cancel();
     }
 
@@ -2840,10 +3135,10 @@ mod tests {
                 panic!("{NO_AUTOMATION_REPLY}");
             },
         ));
-        assert_eq!(
+        assert!(matches!(
             result,
             Err(ControlError::Automation(AutomationError::Unavailable))
-        );
+        ));
         runtime.handles.cancel();
     }
 
@@ -2873,14 +3168,14 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(runtime.drain_control_until(&local, &ctx), Ok(()));
+        assert!(matches!(runtime.drain_control_until(&local, &ctx), Ok(())));
         assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
-        assert_eq!(later.try_recv(), Err(TryRecvError::Empty));
+        assert!(matches!(later.try_recv(), Err(TryRecvError::Empty)));
         assert_eq!(runtime.handles.control_rx.len(), 1);
 
         let request = runtime.handles.control_rx.try_recv().unwrap();
         runtime.apply_control(request, &ctx);
-        assert_eq!(later.try_recv(), Ok(Ok(())));
+        assert!(matches!(later.try_recv(), Ok(Ok(()))));
         assert_eq!(runtime.app.state.session.title, LATER_TITLE);
         runtime.handles.cancel();
     }
@@ -2924,11 +3219,11 @@ mod tests {
             )
         };
 
-        assert_eq!(result, Err(ControlError::Reentrant));
+        assert!(matches!(result, Err(ControlError::Reentrant)));
         assert!(runtime.handling_control);
         assert_eq!(runtime.app.state.session.title, initial_title);
         assert_eq!(runtime.handles.control_rx.len(), 1);
-        assert_eq!(earlier.try_recv(), Err(TryRecvError::Empty));
+        assert!(matches!(earlier.try_recv(), Err(TryRecvError::Empty)));
         runtime.handling_control = false;
         runtime.handles.cancel();
     }
@@ -2959,7 +3254,7 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(reset.try_recv(), Ok(Ok(())));
+        assert!(matches!(reset.try_recv(), Ok(Ok(()))));
         assert_eq!(runtime.app.run_id, run_id + 1);
         assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
         assert!(!runtime.handling_control);
@@ -2975,7 +3270,7 @@ mod tests {
             .unwrap();
         let request = runtime.handles.control_rx.try_recv().unwrap();
         runtime.apply_control(request, &ctx);
-        assert_eq!(later.try_recv(), Ok(Ok(())));
+        assert!(matches!(later.try_recv(), Ok(Ok(()))));
         assert_eq!(runtime.app.state.session.title, LATER_TITLE);
         runtime.handles.cancel();
     }
@@ -3071,7 +3366,7 @@ mod tests {
             &ctx,
         );
 
-        assert_eq!(result, Err(ControlError::Failed(expected.into())));
+        assert!(matches!(result, Err(ControlError::Failed(reason)) if reason == expected));
         assert_eq!(runtime.app.state.system_prompt_profile_name, profile);
         assert_eq!(runtime.app.run_id, run_id);
         runtime.handles.cancel();
@@ -3117,7 +3412,10 @@ mod tests {
                 .into(),
             )
             .unwrap();
-        assert_eq!(runtime.drain_control_until(&response, &ctx), Ok(()));
+        assert!(matches!(
+            runtime.drain_control_until(&response, &ctx),
+            Ok(())
+        ));
         assert_eq!(runtime.app.state.session.title, LOCAL_TITLE);
         runtime.handles.cancel();
     }

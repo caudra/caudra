@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) use caudra_agent::session::control::{PendingPrompt, QueueItem, QueuedMessage};
-use caudra_agent::session::control::{QueueControl, QueueDraft};
+use caudra_agent::session::control::{QueueControl, QueueDraft, QueueEntrySnapshot, QueueLane};
 use caudra_agent::{
     AgentInput, AgentMode, EditableQueue, EditableQueueReceiver, ExtractedCommand, InterruptSource,
     PromptAdmission, QueueDelivery, QueueItemId, QueueRevision, QueuedInterrupt, editable_queue,
@@ -495,6 +495,40 @@ impl QueueControl for QueueSender {
 }
 
 impl QueueSender {
+    pub(crate) fn snapshot_entries(&self) -> Vec<QueueEntrySnapshot> {
+        self.queue.entries(|id, item, editing| {
+            let (lane, controller, summary) = match item {
+                QueueItem::Message {
+                    text,
+                    admission,
+                    displayed,
+                    controller,
+                    ..
+                } => (
+                    if *displayed {
+                        QueueLane::Submitted
+                    } else {
+                        match admission {
+                            PromptAdmission::Queue => QueueLane::Queue,
+                            PromptAdmission::Steer => QueueLane::Steer,
+                            PromptAdmission::Interrupt => QueueLane::Interrupt,
+                        }
+                    },
+                    controller.clone(),
+                    text.clone(),
+                ),
+                QueueItem::Compact { .. } => (QueueLane::Compact, None, COMPACT_LABEL.into()),
+            };
+            QueueEntrySnapshot {
+                id,
+                lane,
+                controller,
+                summary,
+                editing,
+            }
+        })
+    }
+
     pub(crate) fn unrestorable_inputs(&self) -> Vec<QueueItemId> {
         self.queue
             .entries(|id, item, _| match item {
