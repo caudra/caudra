@@ -1670,7 +1670,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let (trigger, token) = CancelToken::new();
         test.session()
-            .handle
+            .headless()
             .subagent_cancels
             .insert(SUBAGENT.to_owned(), trigger);
         test.session().children.insert(SUBAGENT);
@@ -1709,7 +1709,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let (trigger, token) = CancelToken::new();
         test.session()
-            .handle
+            .headless()
             .subagent_cancels
             .insert(SUBAGENT.to_owned(), trigger);
         test.session().children.insert(SUBAGENT);
@@ -1794,7 +1794,7 @@ mod tests {
         let mut test = TestServer::with_session();
         let (trigger, token) = CancelToken::new();
         test.session()
-            .handle
+            .headless()
             .subagent_cancels
             .insert(SUBAGENT.to_owned(), trigger);
         test.session().children.insert(SUBAGENT);

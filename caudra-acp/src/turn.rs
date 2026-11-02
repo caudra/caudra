@@ -259,6 +259,22 @@ impl OwedPrompt {
         steering: &SteeringQueue,
         end: TurnEnd,
     ) -> (Result<StopReason, AcpError>, Vec<Leftover>) {
+        self.finish_with_queue(outbound, Some(steering), end)
+    }
+
+    pub(crate) fn detach(self, outbound: &Outbound, end: TurnEnd) {
+        let (end, leftovers) = self.finish_with_queue(outbound, None, end);
+        for leftover in leftovers {
+            leftover.answer(outbound, &end);
+        }
+    }
+
+    fn finish_with_queue(
+        self,
+        outbound: &Outbound,
+        steering: Option<&SteeringQueue>,
+        end: TurnEnd,
+    ) -> (Result<StopReason, AcpError>, Vec<Leftover>) {
         let end = match end {
             TurnEnd::Stopped { stop, spend } => {
                 let stop = if self.cancelled {
@@ -279,7 +295,7 @@ impl OwedPrompt {
         let mut leftovers: Vec<Leftover> = self.next.into_iter().collect();
         for steer in self.steers {
             let untaken = (!steer.consumed)
-                .then(|| steering.remove(steer.item))
+                .then(|| steering.and_then(|steering| steering.remove(steer.item)))
                 .flatten();
             match untaken {
                 Some(input) if resumable => {

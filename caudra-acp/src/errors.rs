@@ -2,6 +2,7 @@ use std::fmt::Display;
 use std::path::Path;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
+use caudra_agent::session::control::ControlError;
 use caudra_providers::UserFailure;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -147,6 +148,23 @@ fn try_again(text: &str) -> AcpError {
 
 pub(crate) fn session_ended() -> AcpError {
     AcpError::new(ErrorCode::InternalError.into(), SESSION_ENDED)
+}
+
+pub(crate) fn control_error(error: ControlError) -> AcpError {
+    match error {
+        ControlError::Title(error) => crate::rename::refusal(&error),
+        ControlError::Guide(error) => crate::tasks::refusal(error),
+        ControlError::Rewind(error) => crate::rewind::refusal(&error),
+        ControlError::Closed => session_ended(),
+        ControlError::Unsupported(_)
+        | ControlError::Reentrant
+        | ControlError::Busy { .. }
+        | ControlError::StaleTask
+        | ControlError::StaleQueue { .. } => invalid_request(&error.to_string()),
+        ControlError::Failed(_) | ControlError::Workflow(_) | ControlError::Automation(_) => {
+            internal(&error)
+        }
+    }
 }
 
 pub(crate) fn params(raw: &Value) -> &Value {

@@ -12,11 +12,14 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::background::BackgroundTasks;
 use caudra_agent::code::render::RenderHost;
-use caudra_agent::headless::{InteractiveHandle, InteractiveRun, billed_cost};
+#[cfg(test)]
+use caudra_agent::headless::InteractiveHandle;
+use caudra_agent::headless::{InteractiveRun, billed_cost};
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
-use caudra_agent::session::NativeSubscription;
+use caudra_agent::session::control::{AgentCommand, SessionControl};
+use caudra_agent::session::{NativeSubscription, SessionEvent, SessionSnapshot};
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::native::skill::{self, SkillServe};
@@ -25,8 +28,8 @@ use caudra_agent::types::{
     MEMORY_EVENT_RUN_ID, WORKFLOW_EVENT_RUN_ID,
 };
 use caudra_agent::{
-    AgentInput, AgentMode, Envelope, ImageMediaType, ImageSource, McpPromptRef, Message,
-    QueueItemId, SteeringQueue,
+    AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
+    QueueItemId, SharedHistory, SteeringQueue,
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -44,6 +47,7 @@ use smol::{Timer, future};
 use tracing::warn;
 use url::Url;
 
+use crate::adopted::SharedTurns;
 use crate::asks::{
     ClientUpdates, PermissionAsker, present_permission_update, request_permission,
     resolve_presented_permission, withdraw_asks,
@@ -56,10 +60,11 @@ use crate::child_work::{
 use crate::commands::{CommandCatalog, Invocation};
 use crate::errors::{
     AUTH_REQUIRED_DETAILS, PROMPT_ACTIVE, STEER_COMPACT, agent_failure, auth_required,
-    invalid_params, invalid_request, invalid_target, session_ended,
+    control_error, invalid_params, invalid_request, invalid_target, session_ended,
 };
 use crate::methods::SessionSettings;
 use crate::outbound::{Caller, INTERRUPTION_ENDED_METHOD, Outbound, Pending, PendingState};
+use crate::owner::{AdoptedSession, Owner, SessionView};
 use crate::plan_drafts::PlanDrafts;
 use crate::server::Incoming;
 use crate::translate::{MessageCursor, OpenCalls};
@@ -67,7 +72,7 @@ use crate::turn::{
     DRAIN_TIMEOUT, Delivery, Echo, Leftover, OwedPrompt, PromptDirective, Steer, TurnEnd, resubmit,
     resumes,
 };
-use crate::{AcpRuntime, locked, methods, structured, translate};
+use crate::{AcpRuntimeGuard, locked, methods, structured, translate};
 
 const MISSING_PROMPT_ARGUMENTS: &str = "missing required MCP prompt arguments";
 pub(crate) const LINK_OUTSIDE_TREE: &str =
@@ -96,7 +101,7 @@ pub(crate) enum Submission {
 /// One live session: its agent, the MCP servers it started, and the runtime
 /// it was resolved against.
 pub(crate) struct SessionState {
-    pub(crate) handle: InteractiveHandle,
+    pub(crate) owner: Owner,
     pub(crate) mcp: Option<McpHandle>,
     pub(crate) current_mode: AgentMode,
     /// Outlives mode switches, so each return to Plan revises the same plan.
@@ -121,15 +126,55 @@ pub(crate) struct SessionState {
     /// Resolves the relative paths an `@` mention names in a prompt.
     pub(crate) cwd: PathBuf,
     pub(crate) remote: bool,
-    pub(crate) runtime: AcpRuntime,
+    pub(crate) runtime: SessionView,
     /// What the builtin skills this session loads tailor their text to.
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) btw: Btw,
 }
 
 impl SessionState {
+    pub(crate) fn adopted(session: AdoptedSession, model_policy: Arc<ModelPolicy>) -> Self {
+        Self {
+            owner: Owner::adopted(session.control, session.events, session.resources),
+            mcp: session.mcp,
+            current_mode: session.mode,
+            plan: None,
+            model: session.model,
+            thinking: session.thinking,
+            fast: session.fast,
+            boolean_options: true,
+            updates: ClientUpdates {
+                compaction: true,
+                notices: true,
+            },
+            child_tier: ChildTier::Vendor,
+            children: Children::default(),
+            announced: Vec::new(),
+            commands: Vec::new(),
+            pending: PendingState::default(),
+            outbound: Outbound::unattached(),
+            cwd: session.cwd,
+            remote: session.remote,
+            runtime: session.runtime,
+            model_policy,
+            btw: Btw::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless(&self) -> &InteractiveHandle {
+        self.owner
+            .spawned()
+            .expect("the fixture owns a spawned session")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless_mut(&mut self) -> &mut InteractiveHandle {
+        self.owner.spawned_mut()
+    }
+
     pub(crate) fn id(&self) -> SessionId {
-        SessionId::from(self.handle.session_id.to_string())
+        SessionId::from(self.owner.session().to_string())
     }
 
     pub(crate) fn mode_id(&self) -> &'static str {
@@ -147,7 +192,7 @@ impl SessionState {
             thinking: &self.thinking,
             fast: self.fast,
             mode_id: self.mode_id(),
-            permission_mode: &self.handle.permissions.mode(),
+            permission_mode: &self.owner.permissions().mode(),
             boolean_options: self.boolean_options,
         })
     }
@@ -216,7 +261,7 @@ impl SessionState {
             &self.cwd,
             self.runtime.workspace_session.as_ref(),
             self.runtime.local_documents.as_deref(),
-            self.handle.session_id.as_str(),
+            self.owner.session().as_str(),
             self.plan.as_ref(),
         )
         .ok_or_else(|| invalid_params(&format!("unknown mode: {mode_id}")))?;
@@ -232,6 +277,12 @@ impl SessionState {
     /// the running turn, one delivered to the queue waits for a turn of its
     /// own, and any other is refused.
     pub(crate) fn prompt(&self, caller: Caller, request: &PromptRequest) -> Result<(), AcpError> {
+        let handle = match &self.owner {
+            Owner::Spawned { handle, .. } => handle,
+            Owner::Adopted { turns, .. } => {
+                return crate::adopted::prompt(self, turns, caller, request);
+            }
+        };
         let directive = PromptDirective::of(request.meta.as_ref())?;
         let mut pending = locked(&self.pending);
         if pending.agent_gone {
@@ -264,7 +315,7 @@ impl SessionState {
                 echo: self.echo(&caller, &input, Delivery::Steer),
                 request: caller,
                 identity: directive.identity,
-                item: self.handle.steering.push(*input),
+                item: handle.steering.push(*input),
                 consumed: false,
             });
             return Ok(());
@@ -272,9 +323,9 @@ impl SessionState {
         let (sent, echo) = match self.submission(&request.prompt, directive.message)? {
             Submission::Turn(input) => {
                 let echo = self.echo(&caller, &input, directive.delivery);
-                (self.handle.input_tx.send(*input).is_ok(), echo)
+                (handle.input_tx.send(*input).is_ok(), echo)
             }
-            Submission::Compact => (self.handle.compact_tx.send(()).is_ok(), Echo::default()),
+            Submission::Compact => (handle.compact_tx.send(()).is_ok(), Echo::default()),
         };
         if !sent {
             return Err(session_ended());
@@ -290,7 +341,7 @@ impl SessionState {
     pub(crate) fn echo(&self, prompter: &Caller, input: &AgentInput, delivery: Delivery) -> Echo {
         let skips = delivery.echo_skips(prompter.connection);
         let updates = if skips.is_none_or(|skipped| self.outbound.reaches_beyond(skipped)) {
-            translate::prompt_echo(input, &MediaStore::new(&self.handle.state_dir))
+            translate::prompt_echo(input, &MediaStore::new(self.owner.storage()))
         } else {
             Vec::new()
         };
@@ -388,15 +439,6 @@ impl SessionState {
         model
     }
 
-    pub(crate) fn set_model(&mut self, model: Model) -> Result<(), AcpError> {
-        self.handle
-            .model_tx
-            .send(model.clone())
-            .map_err(|_| session_ended())?;
-        self.follow_model(model);
-        Ok(())
-    }
-
     /// Moves the session onto `model`, which the agent already runs.
     pub(crate) fn follow_model(&mut self, model: Model) {
         self.model = model;
@@ -420,12 +462,19 @@ impl SessionState {
     /// pump answers it `cancelled` once the turn drains. The queue empties,
     /// as the TUI's does, each prompt in it answered `cancelled`.
     pub(crate) fn cancel(&self) {
+        let handle = match &self.owner {
+            Owner::Spawned { handle, .. } => handle,
+            Owner::Adopted { control, .. } => {
+                let _ = control.run_command(AgentCommand::CancelAll);
+                return;
+            }
+        };
         withdraw_asks(self);
         let mut pending = locked(&self.pending);
-        let unstarted = self.handle.pending_inputs.withdraw() > 0;
+        let unstarted = handle.pending_inputs.withdraw() > 0;
         match pending.prompt.take() {
             Some(owed) if unstarted => {
-                owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
+                owed.abandon(&self.outbound, &handle.steering, TurnEnd::cancelled());
             }
             Some(mut owed) => {
                 if let Some(next) = owed.next.take() {
@@ -441,7 +490,7 @@ impl SessionState {
             .queue
             .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         drop(pending);
-        let _ = self.handle.cancel_tx.try_send(());
+        let _ = handle.cancel_tx.try_send(());
     }
 
     /// Stops one running subagent, leaving the turn that delegated to it
@@ -449,9 +498,16 @@ impl SessionState {
     /// is left alone and answered with how it ended.
     pub(crate) fn cancel_subagent(&self, subagent_id: &str) -> Result<StopOutcome, AcpError> {
         if self.children.running(subagent_id) {
-            self.handle
-                .subagent_cancels
-                .cancel_or_precancel(subagent_id.to_owned());
+            match &self.owner {
+                Owner::Spawned { handle, .. } => handle
+                    .subagent_cancels
+                    .cancel_or_precancel(subagent_id.to_owned()),
+                Owner::Adopted { control, .. } => control
+                    .run_command(AgentCommand::CancelSubagent {
+                        tool_use_id: subagent_id.to_owned(),
+                    })
+                    .map_err(control_error)?,
+            }
             return Ok(StopOutcome::Stopped);
         }
         self.children
@@ -473,6 +529,9 @@ impl SessionState {
     /// answer, as the prompt, a steer that joined its turn, or the prompt
     /// waiting behind a cancel.
     pub(crate) fn owes(&self, caller: &Caller) -> bool {
+        if let Owner::Adopted { turns, .. } = &self.owner {
+            return locked(turns).owes(caller);
+        }
         locked(&self.pending).prompt.as_ref().is_some_and(|owed| {
             owed.request == *caller
                 || owed.steers.iter().any(|steer| steer.request == *caller)
@@ -487,30 +546,39 @@ impl SessionState {
     /// agent, so the prompt it owed an answer to is answered here or the
     /// client waits on it forever. Answers the runtime it ran on, and the
     /// session's lease, for the caller to keep until that has stopped too.
-    pub(crate) async fn stop(self) -> (AcpRuntime, Arc<SessionLease>) {
+    pub(crate) async fn stop(
+        self,
+    ) -> Option<(Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>)> {
+        if let Owner::Adopted { turns, .. } = &self.owner {
+            locked(turns).close(&self.outbound, session_ended());
+        }
         {
             let mut pending = locked(&self.pending);
             if let Some(owed) = pending.prompt.take() {
-                owed.abandon(&self.outbound, &self.handle.steering, TurnEnd::cancelled());
+                match &self.owner {
+                    Owner::Spawned { handle, .. } => {
+                        owed.abandon(&self.outbound, &handle.steering, TurnEnd::cancelled());
+                    }
+                    Owner::Adopted { .. } => owed.detach(&self.outbound, TurnEnd::cancelled()),
+                }
             }
             pending
                 .queue
                 .answer_all(&self.outbound, &self.id(), &Ok(StopReason::Cancelled));
         }
-        let InteractiveHandle {
-            input_tx,
-            cancel_tx,
-            task,
-            session_lease,
-            ..
-        } = self.handle;
-        let _ = cancel_tx.try_send(());
-        drop(input_tx);
-        task.await;
+        let stopped = self.owner.stop().await?;
         if let Some(mcp) = self.mcp {
             mcp.shutdown().await;
         }
-        (self.runtime, session_lease)
+        Some(stopped)
+    }
+
+    pub(crate) fn start_pump(&mut self, server: WeakSender<Incoming>, initial_cost: Option<f64>) {
+        let task = smol::spawn(self.event_pump(server, initial_cost).run());
+        match &mut self.owner {
+            Owner::Spawned { .. } => task.detach(),
+            Owner::Adopted { pump, .. } => *pump = Some(task),
+        }
     }
 
     pub(crate) fn event_pump(
@@ -518,23 +586,27 @@ impl SessionState {
         server: WeakSender<Incoming>,
         initial_cost: Option<f64>,
     ) -> EventPump {
-        let background = self.handle.background.clone();
+        let background = self.owner.background().cloned();
         let ends = background
             .clone()
             .filter(|_| self.child_tier == ChildTier::Vendor)
             .map(|tasks| TaskEnds::new(tasks, self.id()));
+        let source = self.pump_source();
+        let events = match &mut self.owner {
+            Owner::Spawned { handle, .. } => {
+                mem::replace(&mut handle.event_rx, NativeSubscription::closed())
+            }
+            Owner::Adopted { events, .. } => events.subscribe(),
+        };
         EventPump {
-            events: mem::replace(&mut self.handle.event_rx, NativeSubscription::closed()),
-            runs: self.handle.run_rx.clone(),
-            cancel: self.handle.cancel_tx.clone(),
-            input: self.handle.input_tx.downgrade(),
-            steering: self.handle.steering.clone(),
+            events,
+            source,
             drain_timeout: DRAIN_TIMEOUT,
             session_id: self.id(),
             outbound: self.outbound.clone(),
             server,
             pending: Arc::clone(&self.pending),
-            permissions: Arc::clone(&self.handle.permissions),
+            permissions: Arc::clone(self.owner.permissions()),
             registry: Arc::clone(&self.runtime.registry),
             cwd: self.cwd.clone(),
             home: paths::home(),
@@ -544,10 +616,33 @@ impl SessionState {
             background,
         }
     }
+
+    pub(crate) fn pump_source(&self) -> PumpSource {
+        match &self.owner {
+            Owner::Spawned { handle, .. } => PumpSource::Spawned {
+                runs: handle.run_rx.clone(),
+                cancel: handle.cancel_tx.clone(),
+                input: handle.input_tx.downgrade(),
+                steering: handle.steering.clone(),
+            },
+            Owner::Adopted {
+                control,
+                resources,
+                turns,
+                ..
+            } => PumpSource::Adopted {
+                control: Arc::clone(control),
+                history: Arc::clone(&resources.history),
+                turns: Arc::clone(turns),
+                media: MediaStore::new(&resources.storage),
+            },
+        }
+    }
 }
 
 /// What wakes the event pump other than an agent event.
 enum Wake {
+    Boundary(SessionSnapshot),
     /// The client cancelled the owed prompt, so its drain wait starts.
     Cancelled,
     /// The cancelled turn did not end within the drain wait.
@@ -563,15 +658,7 @@ enum Wake {
 /// Turns one session's agent events into the client's session updates.
 pub(crate) struct EventPump {
     pub(crate) events: NativeSubscription,
-    /// Each run as it starts, ahead of its events, saying whether a prompt
-    /// started it or the agent did on its own.
-    pub(crate) runs: Receiver<InteractiveRun>,
-    /// Stops a run the client was told failed, so it does not carry on unseen.
-    pub(crate) cancel: Sender<()>,
-    /// Where a steer no turn took starts the next one. Weak, so the agent
-    /// still sees its input close when the session stops.
-    pub(crate) input: WeakSender<AgentInput>,
-    pub(crate) steering: SteeringQueue,
+    pub(crate) source: PumpSource,
     /// How long a cancelled turn may take to report its end.
     pub(crate) drain_timeout: Duration,
     pub(crate) session_id: SessionId,
@@ -594,7 +681,69 @@ pub(crate) struct EventPump {
     pub(crate) background: Option<BackgroundTasks>,
 }
 
+pub(crate) enum PumpSource {
+    Spawned {
+        runs: Receiver<InteractiveRun>,
+        cancel: Sender<()>,
+        input: WeakSender<AgentInput>,
+        steering: SteeringQueue,
+    },
+    Adopted {
+        control: Arc<dyn SessionControl>,
+        history: SharedHistory,
+        turns: SharedTurns,
+        media: MediaStore,
+    },
+}
+
+impl PumpSource {
+    async fn announced(&self) -> Wake {
+        match self {
+            Self::Spawned { runs, .. } => runs
+                .recv_async()
+                .await
+                .map_or(Wake::Unannounced, |run| Wake::Announced(Box::new(run))),
+            Self::Adopted { .. } => future::pending().await,
+        }
+    }
+
+    fn waiting(&self) -> Vec<InteractiveRun> {
+        match self {
+            Self::Spawned { runs, .. } => runs.try_iter().collect(),
+            Self::Adopted { .. } => Vec::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::Spawned { cancel, .. } => {
+                let _ = cancel.try_send(());
+            }
+            Self::Adopted { control, .. } => {
+                let _ = control.run_command(AgentCommand::CancelAll);
+            }
+        }
+    }
+}
+
 impl EventPump {
+    #[cfg(test)]
+    fn with_cancel(mut self, sender: Sender<()>) -> Self {
+        if let PumpSource::Spawned { cancel, .. } = &mut self.source {
+            *cancel = sender;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn with_runs(mut self, receiver: Receiver<InteractiveRun>) -> Self {
+        if let PumpSource::Spawned { runs, .. } = &mut self.source {
+            *runs = receiver;
+        }
+        self
+    }
+
+    #[cfg(test)]
     pub(crate) fn spawn(self) {
         smol::spawn(self.run()).detach();
     }
@@ -602,10 +751,7 @@ impl EventPump {
     async fn run(self) {
         let Self {
             events,
-            runs,
-            cancel,
-            input,
-            steering,
+            source,
             drain_timeout,
             session_id: sid,
             outbound,
@@ -639,8 +785,7 @@ impl EventPump {
             outbound: &outbound,
             sid: &sid,
             pending: &pending,
-            steering: &steering,
-            input: &input,
+            source: &source,
         };
         let cancelled = locked(&pending).cancel_signal.clone();
         let mut cost_total = initial_cost;
@@ -669,7 +814,18 @@ impl EventPump {
 
         loop {
             let wake: Result<Envelope, Wake> = future::or(
-                async { events.recv_async().await.map_err(|_| Wake::Ended) },
+                async {
+                    match events.recv_event_async().await {
+                        Ok(SessionEvent::Envelope(event)) => {
+                            if matches!(source, PumpSource::Adopted { .. }) {
+                                outbound.event_sequence(&sid, event.sequence);
+                            }
+                            Ok(event.into_envelope())
+                        }
+                        Ok(SessionEvent::Boundary(snapshot)) => Err(Wake::Boundary(snapshot)),
+                        Err(_) => Err(Wake::Ended),
+                    }
+                },
                 future::or(
                     async {
                         cancelled.raised().await;
@@ -689,10 +845,7 @@ impl EventPump {
                             if !runs_announced {
                                 return future::pending().await;
                             }
-                            Err(runs
-                                .recv_async()
-                                .await
-                                .map_or(Wake::Unannounced, |run| Wake::Announced(Box::new(run))))
+                            Err(source.announced().await)
                         },
                     ),
                 ),
@@ -708,7 +861,7 @@ impl EventPump {
             };
             // A run is announced before its first event, so every run whose
             // events or drain are handled below is known here.
-            for run in started.into_iter().chain(runs.try_iter()) {
+            for run in started.into_iter().chain(source.waiting()) {
                 if run.closes_interruption {
                     outbound.notify_ext(INTERRUPTION_ENDED_METHOD, json!({ "sessionId": sid }));
                 }
@@ -729,6 +882,25 @@ impl EventPump {
                 ..
             } = match wake {
                 Ok(envelope) => envelope,
+                Err(Wake::Boundary(snapshot)) => {
+                    if matches!(source, PumpSource::Spawned { .. }) {
+                        continue;
+                    }
+                    outbound.boundary(&sid, &snapshot);
+                    if let PumpSource::Adopted { turns, .. } = &source {
+                        locked(turns).close(&outbound, session_ended());
+                    }
+                    turn_run = None;
+                    answerless.clear();
+                    drain_deadline = None;
+                    announced.clear();
+                    plans = PlanDrafts::default();
+                    reply = None;
+                    compaction = None;
+                    turn_spend = translate::TurnSpend::default();
+                    cards = structured::Stream::new(&cwd);
+                    continue;
+                }
                 Err(Wake::Cancelled) => {
                     if turn.cancelled() {
                         drain_deadline.get_or_insert_with(|| Instant::now() + drain_timeout);
@@ -764,7 +936,19 @@ impl EventPump {
                     let mut owed = locked(&pending);
                     owed.agent_gone = true;
                     if let Some(prompt) = owed.prompt.take() {
-                        prompt.abandon(&outbound, &steering, TurnEnd::Failed(session_ended()));
+                        match &source {
+                            PumpSource::Spawned { steering, .. } => prompt.abandon(
+                                &outbound,
+                                steering,
+                                TurnEnd::Failed(session_ended()),
+                            ),
+                            PumpSource::Adopted { .. } => {
+                                prompt.detach(&outbound, TurnEnd::Failed(session_ended()))
+                            }
+                        }
+                    }
+                    if let PumpSource::Adopted { turns, .. } = &source {
+                        locked(turns).close(&outbound, session_ended());
                     }
                     owed.queue
                         .answer_all(&outbound, &sid, &Err(session_ended()));
@@ -802,6 +986,10 @@ impl EventPump {
 
             let card_fields = cards.observe(&event, &registry, &outbound, &sid, run);
             let mut update = match event {
+                AgentEvent::UserExchangeAdmitted { group_id } => {
+                    turn.admitted(group_id, run_id, &registry, &cwd, home.as_deref());
+                    continue;
+                }
                 AgentEvent::MessageStarted { id, .. } => {
                     reply = Some(MessageCursor::new(id.to_string()));
                     continue;
@@ -990,7 +1178,7 @@ impl EventPump {
                         drain_deadline = None;
                         answerless.extend(turn_run.take());
                         turn.answer(TurnEnd::Failed(auth_required(AUTH_REQUIRED_DETAILS)));
-                        let _ = cancel.try_send(());
+                        source.cancel();
                     }
                     continue;
                 }
@@ -1017,12 +1205,14 @@ pub(crate) struct TurnOutput<'a> {
     pub(crate) outbound: &'a Outbound,
     pub(crate) sid: &'a SessionId,
     pub(crate) pending: &'a PendingState,
-    pub(crate) steering: &'a SteeringQueue,
-    pub(crate) input: &'a WeakSender<AgentInput>,
+    pub(crate) source: &'a PumpSource,
 }
 
 impl TurnOutput<'_> {
     fn owed(&self) -> bool {
+        if let PumpSource::Adopted { turns, .. } = self.source {
+            return locked(turns).active();
+        }
         locked(self.pending).prompt.is_some()
     }
 
@@ -1048,7 +1238,53 @@ impl TurnOutput<'_> {
     }
 
     fn meta(&self, owned: bool) -> Option<Meta> {
+        if let PumpSource::Adopted { turns, .. } = self.source {
+            return owned.then(|| locked(turns).meta()).flatten();
+        }
         owned.then(|| locked(self.pending).update_meta()).flatten()
+    }
+
+    fn admitted(
+        &self,
+        group: CaudraId,
+        run: u64,
+        registry: &ToolRegistry,
+        cwd: &Path,
+        home: Option<&Path>,
+    ) {
+        let PumpSource::Adopted {
+            history,
+            turns,
+            media,
+            ..
+        } = self.source
+        else {
+            return;
+        };
+        if let Some((caller, prompt, echo, meta)) = locked(turns).admitted(group, run) {
+            self.outbound.turn_started(self.sid, &caller, &prompt);
+            self.echo(echo, Some(run), &meta);
+            return;
+        }
+        let snapshot = history.load_full();
+        let items = snapshot
+            .messages
+            .iter()
+            .filter(|item| item.group_id == group)
+            .cloned()
+            .collect();
+        match History::restored(items) {
+            Ok(history) => {
+                for update in translate::replay_history(registry, &history, cwd, home, Some(media))
+                {
+                    if matches!(update, SessionUpdate::UserMessageChunk(_)) {
+                        self.outbound
+                            .run_update(self.sid, Some(run), update, None, None);
+                    }
+                }
+            }
+            Err(error) => warn!(%group, %error, "admitted prompt could not be projected"),
+        }
     }
 
     /// Calls still open when their turn ends never finish, so the client is
@@ -1113,6 +1349,10 @@ impl TurnOutput<'_> {
     /// the queue the same way, unless a prompt sent after the cancel runs
     /// next and the queue waits behind it.
     fn answer(&self, end: TurnEnd) {
+        if let PumpSource::Adopted { turns, .. } = self.source {
+            locked(turns).finish(self.outbound, end);
+            return;
+        }
         self.settle(locked(self.pending), end);
     }
 
@@ -1133,6 +1373,28 @@ impl TurnOutput<'_> {
     /// once a run takes it up.
     pub(crate) fn start_owed(&self, caller: &Caller, input: AgentInput, echo: Echo) {
         let mut pending = locked(self.pending);
+        if let PumpSource::Adopted { control, turns, .. } = self.source {
+            if pending
+                .prompt
+                .as_ref()
+                .is_some_and(|owed| owed.request == *caller)
+                && let Some(mut owed) = pending.prompt.take()
+            {
+                owed.echo = echo;
+                if owed.cancelled {
+                    owed.detach(self.outbound, TurnEnd::cancelled());
+                } else {
+                    crate::adopted::submit_retry(
+                        turns,
+                        Arc::clone(control),
+                        self.outbound.clone(),
+                        input,
+                        owed,
+                    );
+                }
+            }
+            return;
+        }
         let Some(owed) = pending
             .prompt
             .as_mut()
@@ -1144,8 +1406,10 @@ impl TurnOutput<'_> {
             return self.settle(pending, TurnEnd::cancelled());
         }
         owed.echo = echo;
-        if !self
-            .input
+        let PumpSource::Spawned { input: sender, .. } = self.source else {
+            return;
+        };
+        if !sender
             .upgrade()
             .is_some_and(|input_tx| input_tx.send(input).is_ok())
         {
@@ -1157,18 +1421,19 @@ impl TurnOutput<'_> {
         let Some(owed) = pending.prompt.take() else {
             return;
         };
-        let (end, mut leftovers) = owed.finish(self.outbound, self.steering, end);
+        let PumpSource::Spawned {
+            steering, input, ..
+        } = self.source
+        else {
+            owed.detach(self.outbound, end);
+            return;
+        };
+        let (end, mut leftovers) = owed.finish(self.outbound, steering, end);
         if leftovers.is_empty() && resumes(&end) {
             leftovers.extend(pending.queue.next(self.outbound, self.sid));
         }
         let waiting = !leftovers.is_empty();
-        pending.prompt = resubmit(
-            leftovers,
-            self.sid,
-            self.outbound,
-            self.steering,
-            self.input,
-        );
+        pending.prompt = resubmit(leftovers, self.sid, self.outbound, steering, input);
         if pending.prompt.is_none() {
             let end = if waiting { Err(session_ended()) } else { end };
             pending.queue.answer_all(self.outbound, self.sid, &end);
@@ -1469,10 +1734,12 @@ mod tests {
         let session_id = SessionId::from(SessionRef::generate().to_string());
         EventPump {
             events,
-            runs: flume::unbounded().1,
-            cancel: flume::unbounded().0,
-            input: flume::unbounded().0.downgrade(),
-            steering: steering_queue().0,
+            source: PumpSource::Spawned {
+                runs: flume::unbounded().1,
+                cancel: flume::unbounded().0,
+                input: flume::unbounded().0.downgrade(),
+                steering: steering_queue().0,
+            },
             drain_timeout: DRAIN_TIMEOUT,
             outbound,
             server: no_server(),
@@ -1745,11 +2012,7 @@ mod tests {
     fn calls_left_open_fail_before_the_prompt_is_answered(end: AgentEvent, answer: &str) {
         let (pending, _cancel_rx, cancel) = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
             vec![shell_start(OPEN_CALL), end],
         );
 
@@ -1776,11 +2039,7 @@ mod tests {
     fn a_refusal_ends_the_prompt_as_refused() {
         let (pending, _cancel_rx, cancel) = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
             vec![done(DoneReason::Refusal)],
         );
         assert_eq!(frames[0]["result"]["stopReason"], REFUSAL);
@@ -1791,11 +2050,7 @@ mod tests {
     fn a_failed_turn_answers_with_its_text(message: &str, code: i32) {
         let (pending, _cancel_rx, cancel) = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
             vec![AgentEvent::Error {
                 message: message.into(),
             }],
@@ -1813,11 +2068,7 @@ mod tests {
     fn a_rejected_credential_mid_turn_asks_for_sign_in_and_stops_the_run() {
         let (pending, cancel_rx, cancel) = prompted();
         let frames = pump_frames(
-            |pump| EventPump {
-                pending,
-                cancel,
-                ..pump
-            },
+            |pump| EventPump { pending, ..pump }.with_cancel(cancel),
             vec![AgentEvent::AuthRequired {
                 request_id: String::new(),
             }],
@@ -1888,8 +2139,8 @@ mod tests {
         let (input_tx, input_rx) = flume::unbounded();
         let (compact_tx, compact_rx) = flume::unbounded();
         let session = test.session_mut();
-        session.handle.input_tx = input_tx;
-        session.handle.compact_tx = compact_tx;
+        session.headless_mut().input_tx = input_tx;
+        session.headless_mut().compact_tx = compact_tx;
         let request = PromptRequest::new(
             session.id(),
             vec![ContentBlock::Text(TextContent::new(text))],
@@ -1930,7 +2181,7 @@ mod tests {
         let plan = restored_plan(
             Some(&stored_local_plan(&path)),
             None,
-            &AcpRuntime::default(),
+            &SessionView::default(),
             &session_ref,
         );
         assert_eq!(plan, Some(PlanTarget::Local(path.clone())));
@@ -2367,9 +2618,9 @@ mod tests {
             ));
             EventPump {
                 pending,
-                runs,
                 ..test_pump(events, outbound)
             }
+            .with_runs(runs)
             .spawn();
 
             run_tx.send(started_run(AUTOMATIC_RUN, true)).unwrap();
@@ -2419,10 +2670,10 @@ mod tests {
             let sid = SessionId::from(SessionRef::generate().to_string());
             outbound.attach(&late, &sid, || Ok(Vec::new())).unwrap();
             EventPump {
-                runs,
                 session_id: sid.clone(),
                 ..test_pump(events, outbound)
             }
+            .with_runs(runs)
             .spawn();
 
             run_tx
@@ -2466,10 +2717,10 @@ mod tests {
             let (pending, _cancel_rx, cancel) = prompted();
             EventPump {
                 pending: Arc::clone(&pending),
-                cancel,
                 drain_timeout: Duration::ZERO,
                 ..test_pump(events, outbound)
             }
+            .with_cancel(cancel)
             .spawn();
             event_tx
                 .send(run_envelope(shell_start(OPEN_CALL), STALE_RUN))

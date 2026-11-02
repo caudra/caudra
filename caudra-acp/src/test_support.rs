@@ -15,6 +15,7 @@ use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
+use caudra_agent::session::control::{SessionController, SessionRequest};
 use caudra_agent::{AgentEvent, AgentMode, AnswerBroker, EventSender};
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
@@ -39,6 +40,7 @@ use crate::elicitation::ReplyFormat;
 use crate::follow::Following;
 use crate::lifecycle::{Incarnation, STOP_WITHIN, StartStep};
 use crate::outbound::{AskKind, Caller, ConnectionId, Frame, Outbound, Pending, PendingState};
+use crate::owner::{Owner, SessionResources};
 use crate::server::{Connection, Hosting, Incoming, Server, SessionSlot};
 use crate::session::SessionState;
 use crate::turn::{Echo, OwedPrompt, PromptIdentity};
@@ -480,7 +482,7 @@ impl AcpAccounts for TestAccounts {
     }
 }
 
-fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
+pub(crate) fn test_params(accounts: Arc<TestAccounts>) -> AcpParams {
     let resolver: AcpRuntimeResolver = Arc::new(|_, _| Ok(AcpRuntime::default()));
     AcpParams {
         model: Model::from_spec(SELECTED_SPEC).unwrap(),
@@ -648,6 +650,23 @@ impl TestServer {
         Self::with_asks(permission_manager(), HashMap::new())
     }
 
+    pub(crate) fn adopt_session_control(&mut self) -> Receiver<SessionRequest> {
+        let (control, requests) = SessionController::channel();
+        let state = self.session_mut();
+        let resources = SessionResources {
+            session: state.owner.session().clone(),
+            history: Arc::default(),
+            storage: state.owner.storage().clone(),
+            permissions: Arc::clone(state.owner.permissions()),
+            answers: Arc::clone(state.owner.answers()),
+            background: state.owner.background().cloned(),
+            workflow: state.owner.workflow().cloned(),
+            aside: state.owner.aside().cloned(),
+        };
+        state.owner = Owner::adopted(Arc::new(control), state.owner.events().clone(), resources);
+        requests
+    }
+
     /// Adds a live session sharing this server's permission broker; the first
     /// one added answers its elicitations on [`Self::answers`].
     pub(crate) fn add_session(&mut self) -> SessionId {
@@ -660,7 +679,10 @@ impl TestServer {
         let handle =
             InteractiveHandle::for_test(state_dir(), lease, Arc::clone(&self.permissions), answers);
         let state = SessionState {
-            handle,
+            owner: crate::owner::Owner::Spawned {
+                handle: Box::new(handle),
+                guard: None,
+            },
             mcp: None,
             current_mode: AgentMode::Build,
             plan: None,
@@ -682,7 +704,7 @@ impl TestServer {
             outbound: self.server.outbound.session(),
             cwd: PathBuf::new(),
             remote: false,
-            runtime: AcpRuntime::default(),
+            runtime: Default::default(),
             model_policy: Arc::new(ModelPolicy::default()),
             btw: Btw::default(),
         };

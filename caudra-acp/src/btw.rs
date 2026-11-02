@@ -258,9 +258,9 @@ impl Server {
             validated(&ask.question)?;
             let state = self.attached(&ask.session_id, caller.connection)?;
             let source = state
-                .handle
-                .aside
-                .clone()
+                .owner
+                .aside()
+                .cloned()
                 .ok_or_else(|| invalid_request(NO_ASIDES))?;
             let relay = Relay {
                 sid: state.id(),
@@ -268,7 +268,7 @@ impl Server {
                 outbound: state.outbound.clone(),
                 pending: Arc::clone(&state.pending),
                 source,
-                permissions: Arc::clone(&state.handle.permissions),
+                permissions: Arc::clone(state.owner.permissions()),
                 asked: HashSet::new(),
             };
             start(&state.btw, relay, ask)

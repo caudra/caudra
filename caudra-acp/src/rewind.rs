@@ -2,12 +2,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::{ContentBlock, Error as AcpError, Meta, SessionId};
+use caudra_agent::AgentInput;
 use caudra_agent::headless::RewindError;
 use caudra_agent::session_fork::BeforePrompt;
-use caudra_agent::{AgentInput, SteeringQueue};
 use caudra_storage::id::CaudraId;
 use caudra_storage::media::MediaStore;
-use flume::WeakSender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,7 +15,7 @@ use crate::errors::{internal, invalid_params, invalid_request, parse_params, ses
 use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
 use crate::server::Server;
-use crate::session::{SessionState, Submission, TurnOutput, mentions_in};
+use crate::session::{PumpSource, SessionState, Submission, TurnOutput, mentions_in};
 use crate::translate::{prompt_blocks, prompt_echo, user_blocks};
 use crate::turn::{Echo, OwedPrompt, PromptDirective, TurnEnd};
 
@@ -91,12 +90,12 @@ impl Server {
         if state.busy() {
             return self.respond(caller, Err(invalid_request(REWIND_BUSY)));
         }
-        let rewinding = state.handle.rewind(Some(target.message_id));
+        let rewinding = state.owner.rewind(Some(target.message_id));
         let outbound = state.outbound.clone();
-        let media = MediaStore::new(&state.handle.state_dir);
+        let media = MediaStore::new(state.owner.storage());
         let root = (!state.remote).then(|| state.cwd.clone());
         let rewound = json!(target);
-        smol::spawn(async move {
+        state.owner.dispatch(async move {
             let result = match rewinding.await {
                 Ok(before) => {
                     outbound.notify_ext(SESSION_REWOUND, rewound);
@@ -113,11 +112,10 @@ impl Server {
                     .await;
                     ext_response(&Rewound { prompt })
                 }
-                Err(error) => Err(refusal(&error)),
+                Err(error) => Err(error),
             };
             outbound.reply(caller, result);
-        })
-        .detach();
+        });
     }
 
     /// Answered as `session/prompt` is, once the rerun turn ends.
@@ -185,13 +183,13 @@ impl SessionState {
             sid: self.id(),
             outbound: self.outbound.clone(),
             pending: Arc::clone(&self.pending),
-            steering: self.handle.steering.clone(),
-            input: self.handle.input_tx.downgrade(),
-            media: MediaStore::new(&self.handle.state_dir),
+            source: self.pump_source(),
+            media: MediaStore::new(self.owner.storage()),
             cwd: self.cwd.clone(),
             remote: self.remote,
         };
-        smol::spawn(retry.run(self.handle.rewind(None), rerun)).detach();
+        self.owner
+            .dispatch(retry.run(self.owner.rewind(None), rerun));
         Ok(())
     }
 }
@@ -209,8 +207,7 @@ struct Retry {
     sid: SessionId,
     outbound: Outbound,
     pending: PendingState,
-    steering: SteeringQueue,
-    input: WeakSender<AgentInput>,
+    source: PumpSource,
     media: MediaStore,
     cwd: PathBuf,
     remote: bool,
@@ -221,19 +218,18 @@ impl Retry {
     /// each is shown, its sender too, since the session wrote it.
     async fn run(
         self,
-        rewinding: impl Future<Output = Result<BeforePrompt, RewindError>>,
+        rewinding: impl Future<Output = Result<BeforePrompt, AcpError>>,
         rerun: Rerun,
     ) {
         let turn = TurnOutput {
             outbound: &self.outbound,
             sid: &self.sid,
             pending: &self.pending,
-            steering: &self.steering,
-            input: &self.input,
+            source: &self.source,
         };
         let before = match rewinding.await {
             Ok(before) => before,
-            Err(error) => return turn.answer_owed(&self.caller, TurnEnd::Failed(refusal(&error))),
+            Err(error) => return turn.answer_owed(&self.caller, TurnEnd::Failed(error)),
         };
         let rewound = RewindTarget {
             session_id: self.sid.clone(),
@@ -271,7 +267,7 @@ impl Retry {
     }
 }
 
-fn refusal(error: &RewindError) -> AcpError {
+pub(crate) fn refusal(error: &RewindError) -> AcpError {
     match error {
         RewindError::UnknownPrompt(_) => invalid_params(error),
         RewindError::NoPrompt | RewindError::PromptsWaiting => invalid_request(&error.to_string()),
@@ -287,6 +283,7 @@ mod tests {
 
     use agent_client_protocol_schema::v1::{ErrorCode, ForkSessionRequest};
     use caudra_agent::mentions::Mention;
+    use caudra_agent::session::control::{ControlError, SessionCommand, SessionRequest};
     use caudra_agent::{History, ImageMediaType, ImageSource, StoredSession};
     use caudra_providers::{DocumentSource, Message};
     use caudra_storage::id::SessionRef;
@@ -317,6 +314,31 @@ mod tests {
 
     fn code(error: ErrorCode) -> Value {
         json!(i32::from(error))
+    }
+
+    #[test]
+    fn rewind_refusal_is_identical_for_spawned_and_adopted_owners() {
+        let mut spawned = TestServer::with_session();
+        let mut adopted = TestServer::with_session();
+        let requests = adopted.adopt_session_control();
+        let message = CaudraId::generate();
+        for test in [&mut spawned, &mut adopted] {
+            test.server.handle_message(request(
+                SESSION_REWIND,
+                json!({"sessionId": test.sid, "messageId": message}),
+            ));
+        }
+        let request = requests.try_recv().unwrap();
+        assert!(
+            matches!(&request, SessionRequest::Command(SessionCommand::Rewind { message: received, .. }) if *received == Some(message))
+        );
+        request.reject(ControlError::Rewind(RewindError::Ended));
+
+        let expected = spawned.awaited_message();
+        let actual = adopted.awaited_message();
+        assert_eq!(actual["error"], expected["error"]);
+        assert_eq!(actual["error"]["code"], code(ErrorCode::InternalError));
+        assert_eq!(actual["error"]["message"], SESSION_ENDED);
     }
 
     #[test]
@@ -464,7 +486,7 @@ mod tests {
     fn a_prompt_is_stored_under_the_message_id_its_client_names() {
         let mut test = TestServer::with_session();
         let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().handle.input_tx = input_tx;
+        test.session_mut().headless_mut().input_tx = input_tx;
         let message = CaudraId::generate();
         let prompt = json!({
             "sessionId": test.sid,

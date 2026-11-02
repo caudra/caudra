@@ -501,7 +501,7 @@ pub(crate) fn settle(session: &SessionState, kind: AskKind, raw: &Value, replace
             exact_project_deny,
             ..
         } => {
-            let permissions = &session.handle.permissions;
+            let permissions = session.owner.permissions();
             let answer = permission_answer(raw, exact_project_deny);
             if !permissions.answer(&request_id, answer)
                 && permissions.pending_request(&request_id).is_some()
@@ -516,8 +516,8 @@ pub(crate) fn settle(session: &SessionState, kind: AskKind, raw: &Value, replace
         AskKind::Elicitation { request_id, reply } => {
             let result = raw.get(RESULT_FIELD).cloned().unwrap_or(Value::Null);
             session
-                .handle
-                .answers
+                .owner
+                .answers()
                 .answer(&request_id, reply.decode(&result));
         }
     }
@@ -766,14 +766,14 @@ pub(crate) fn withdraw_asks(session: &SessionState) {
             AskKind::ResolvedPermission => continue,
             AskKind::Permission { request_id, .. } => {
                 session
-                    .handle
-                    .permissions
+                    .owner
+                    .permissions()
                     .answer(&request_id, PermissionAnswer::Deny);
             }
             AskKind::Elicitation { request_id, reply } => {
                 session
-                    .handle
-                    .answers
+                    .owner
+                    .answers()
                     .answer(&request_id, reply.decode(&Value::Null));
             }
         }

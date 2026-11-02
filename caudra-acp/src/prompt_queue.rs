@@ -344,7 +344,7 @@ mod tests {
     fn running() -> (TestServer, Receiver<AgentInput>) {
         let mut test = TestServer::with_session();
         let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().handle.input_tx = input_tx;
+        test.session_mut().headless_mut().input_tx = input_tx;
         let sid = test.sid.clone();
         test.server
             .handle_message(prompt(PROMPT_ID, &sid, RUNNING, json!({})));
@@ -734,7 +734,7 @@ mod tests {
     fn a_queued_prompt_with_no_turn_running_starts_one() {
         let mut test = TestServer::with_session();
         let (input_tx, inputs) = flume::unbounded();
-        test.session_mut().handle.input_tx = input_tx;
+        test.session_mut().headless_mut().input_tx = input_tx;
 
         queue_all(&mut test, &[FIRST]);
 

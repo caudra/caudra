@@ -49,9 +49,9 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let naming = state.handle.set_title(rename.title.clone());
+        let naming = state.owner.set_title(rename.title.clone());
         let outbound = state.outbound.clone();
-        smol::spawn(async move {
+        state.owner.dispatch(async move {
             let result = match naming.await {
                 Ok(()) => {
                     outbound.notify_ext(SESSION_RENAMED, json!(rename));
@@ -61,15 +61,14 @@ impl Server {
                         title: &rename.title,
                     })
                 }
-                Err(error) => Err(refusal(&error)),
+                Err(error) => Err(error),
             };
             outbound.reply(caller, result);
-        })
-        .detach();
+        });
     }
 }
 
-fn refusal(error: &TitleError) -> AcpError {
+pub(crate) fn refusal(error: &TitleError) -> AcpError {
     match error {
         TitleError::Ended => session_ended(),
         TitleError::TooLong => invalid_params(error),
@@ -80,6 +79,7 @@ fn refusal(error: &TitleError) -> AcpError {
 #[cfg(test)]
 mod tests {
     use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::session::control::{ControlError, SessionCommand, SessionRequest};
     use caudra_storage::sessions::MAX_TITLE_BYTES;
     use test_case::test_case;
 
@@ -129,6 +129,27 @@ mod tests {
         let refused = test.awaited_message();
         assert_eq!(refused["id"], PROMPT_ID);
         assert_eq!(refused["error"]["message"], SESSION_ENDED);
+    }
+
+    #[test]
+    fn title_refusal_is_identical_for_spawned_and_adopted_owners() {
+        let mut spawned = TestServer::with_session();
+        let mut adopted = TestServer::with_session();
+        let requests = adopted.adopt_session_control();
+        let title = TITLE.repeat(MAX_TITLE_BYTES + 1);
+        spawned.server.handle_message(rename(&spawned.sid, &title));
+        adopted.server.handle_message(rename(&adopted.sid, &title));
+        let request = requests.try_recv().unwrap();
+        assert!(
+            matches!(&request, SessionRequest::Command(SessionCommand::SetTitle { title: received, .. }) if received == &title)
+        );
+        request.reject(ControlError::Title(TitleError::TooLong));
+
+        let expected = spawned.awaited_message();
+        let actual = adopted.awaited_message();
+        assert_eq!(actual["error"], expected["error"]);
+        assert_eq!(actual["error"]["code"], i32::from(ErrorCode::InvalidParams));
+        assert_eq!(actual["error"]["data"], TitleError::TooLong.to_string());
     }
 
     /// What the web client parses: the rename it sends, which the session's

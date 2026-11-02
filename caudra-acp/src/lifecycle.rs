@@ -43,6 +43,7 @@ use crate::errors::{
 };
 use crate::mcp_servers::{preflight_mcp, start_mcp};
 use crate::outbound::{Caller, Outbound, PendingState, ReservedReplay};
+use crate::owner::{Owner, SessionView};
 use crate::policy::ConnectionPolicy;
 use crate::restore::{
     Restored, load_history_from, replay, restored_cost, restored_mode, restored_plan,
@@ -227,8 +228,11 @@ pub(crate) fn stop_on(stopping: Task<Option<FailedRuntime>>) {
 /// it does then hears it ended, and nothing of it after.
 async fn stop_session(session: SessionId, state: SessionState) -> Option<FailedRuntime> {
     let outbound = state.outbound.clone();
-    let (runtime, lease) = state.stop().await;
-    let failure = match runtime.guard {
+    let Some((lease, guard)) = state.stop().await else {
+        outbound.end_activity();
+        return None;
+    };
+    let failure = match guard {
         Some(guard) => {
             smol::unblock(move || {
                 let failure = shut_down(session, guard);
@@ -405,7 +409,9 @@ impl StartReport {
     fn send(self, mut result: Result<Started, AcpError>, resolved: Resolved) {
         let failure = match &mut result {
             Ok(started) => {
-                started.state.runtime.guard = resolved;
+                if let Owner::Spawned { guard, .. } = &mut started.state.owner {
+                    *guard = resolved;
+                }
                 None
             }
             Err(_) => resolved.and_then(|guard| shut_down(self.session.clone(), guard)),
@@ -1003,7 +1009,10 @@ impl Starter<'_> {
         let (handle, mcp) = spawn_agent(prepared?, &cwd, &launch.mcp_servers, remote).await?;
         let mut state = SessionState {
             cwd: handle.remote_cwd().map(PathBuf::from).unwrap_or(cwd),
-            handle,
+            owner: Owner::Spawned {
+                handle: Box::new(handle),
+                guard: None,
+            },
             mcp,
             current_mode: AgentMode::Build,
             plan: None,
@@ -1019,13 +1028,13 @@ impl Starter<'_> {
             pending,
             outbound,
             remote,
-            runtime,
+            runtime: SessionView::from(&runtime),
             model_policy: Arc::clone(&self.ctx.params.model_policy),
             btw: Btw::default(),
         };
         state.fit_reasoning();
         if let Some(policy) = &self.ctx.policy {
-            policy.cap(&state.handle.permissions);
+            policy.cap(state.owner.permissions());
         }
         Ok(state)
     }
@@ -1036,7 +1045,12 @@ pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) ->
         methods::load_session_response()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(interrupted_meta(&state.handle, true)),
+            .meta(
+                state
+                    .owner
+                    .spawned()
+                    .and_then(|handle| interrupted_meta(handle, true)),
+            ),
     )
 }
 
@@ -1063,7 +1077,12 @@ fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> Agen
         ResumeSessionResponse::new()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(interrupted_meta(&state.handle, tells)),
+            .meta(
+                state
+                    .owner
+                    .spawned()
+                    .and_then(|handle| interrupted_meta(handle, tells)),
+            ),
     )
 }
 
@@ -1464,9 +1483,9 @@ mod tests {
         let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&test.sid) else {
             panic!("the test session is active");
         };
-        let lease = Arc::downgrade(&state.handle.session_lease);
+        let lease = Arc::downgrade(&state.headless().session_lease);
         let (finished, observed) = flume::bounded(1);
-        state.handle.task = smol::spawn(async move {
+        state.headless_mut().task = smol::spawn(async move {
             finished.send_async(()).await.unwrap();
         });
         let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
@@ -1564,20 +1583,20 @@ mod tests {
         let stops = Arc::new(AtomicUsize::new(0));
         let mut test = TestServer::with_session();
         let other = test.add_session();
-        test.session_mut().runtime = runtime(&stops);
+        *test.session_mut().owner.guard_mut() = runtime(&stops).guard;
         let Some(SessionSlot::Active(state)) = test.server.sessions.remove(&test.sid) else {
             panic!("the test session is active");
         };
         let Some(SessionSlot::Active(other_state)) = test.server.sessions.get_mut(&other) else {
             panic!("the other session is active");
         };
-        other_state.runtime = runtime(&stops);
+        *other_state.owner.guard_mut() = runtime(&stops).guard;
 
         let failure = smol::block_on(close_session(*state, STOP_WITHIN)).stopped();
 
         assert!(failure.is_none());
         assert_eq!(stops.load(Ordering::SeqCst), 1);
-        assert!(test.active(&other).runtime.guard.is_some());
+        assert!(test.active(&other).owner.has_guard());
     }
 
     /// Says it began to stop, then stops once released.
@@ -1604,7 +1623,7 @@ mod tests {
         let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&test.sid) else {
             panic!("the test session is active");
         };
-        state.runtime.guard = Some(Box::new(StopsOnRelease { began, released }));
+        *state.owner.guard_mut() = Some(Box::new(StopsOnRelease { began, released }));
 
         let closing =
             smol::spawn(async move { close_session(*state, STOP_WITHIN).await.stopped() });
@@ -1628,8 +1647,8 @@ mod tests {
         let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&test.sid) else {
             panic!("the test session is active");
         };
-        state.runtime.guard = Some(Box::new(StopsOnRelease { began, released }));
-        let id = state.handle.session_lease.id();
+        *state.owner.guard_mut() = Some(Box::new(StopsOnRelease { began, released }));
+        let id = state.headless().session_lease.id();
 
         let closing =
             smol::spawn(async move { close_session(*state, STOP_WITHIN).await.stopped() });

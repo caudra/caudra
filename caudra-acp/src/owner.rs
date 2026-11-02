@@ -1,0 +1,549 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol_schema::v1::{Error as AcpError, SessionId};
+use caudra_agent::agent::aside::AsideSource;
+use caudra_agent::background::BackgroundTasks;
+use caudra_agent::headless::InteractiveHandle;
+use caudra_agent::mcp::McpHandle;
+use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::control::{
+    ControlError, ControlReply, QueuedMessage, RestoreOutcome, SessionCommand, SessionControl,
+    TaskGuideReceipt,
+};
+use caudra_agent::session::{NativeSubscription, SessionEvents, SessionSnapshot};
+use caudra_agent::session_fork::BeforePrompt;
+use caudra_agent::tools::ToolRegistry;
+use caudra_agent::workflow::WorkflowHandle;
+use caudra_agent::{AgentConfig, AgentMode, AnswerBroker, HistorySnapshot, SharedHistory};
+use caudra_providers::{Model, ThinkingConfig};
+use caudra_storage::StateDir;
+use caudra_storage::id::{CaudraId, SessionRef};
+use caudra_storage::local_documents::LocalDocumentStore;
+use caudra_storage::sessions::SessionLease;
+use caudra_workspace::WorkspaceSession;
+use flume::{Receiver, WeakSender};
+use smol::Task;
+
+use crate::adopted::SharedTurns;
+use crate::errors::{control_error, invalid_request};
+use crate::locked;
+use crate::outbound::Outbound;
+use crate::server::Incoming;
+use crate::{AcpRuntime, AcpRuntimeGuard};
+
+const REWIND_NOT_APPLIED: &str = "the session did not rewind";
+
+type OwnerFuture<T> = Pin<Box<dyn Future<Output = Result<T, AcpError>> + Send>>;
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum AdoptError {
+    #[error("the ACP host has stopped")]
+    Closed,
+    #[error("the ACP host already has this session")]
+    AlreadyHosted,
+    #[error("the session's event hub names a different session")]
+    WrongSession,
+}
+
+/// Keeps an external session registered. Dropping it withdraws ACP access,
+/// without stopping the session or taking over its persistence.
+pub struct Adoption {
+    pub(crate) session: SessionId,
+    pub(crate) outbound: Outbound,
+    pub(crate) events: WeakSender<Incoming>,
+}
+
+impl Drop for Adoption {
+    fn drop(&mut self) {
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(Incoming::Withdraw {
+                session: self.session.clone(),
+                outbound: self.outbound.clone(),
+            });
+        }
+    }
+}
+
+/// An externally owned session exposed through ACP. The owner keeps its lease,
+/// persists its history, and decides when its runtime stops.
+pub struct AdoptedSession {
+    pub control: Arc<dyn SessionControl>,
+    pub events: SessionEvents,
+    pub resources: SessionResources,
+    pub cwd: PathBuf,
+    pub remote: bool,
+    pub model: Model,
+    pub mode: AgentMode,
+    pub thinking: ThinkingConfig,
+    pub fast: bool,
+    pub mcp: Option<McpHandle>,
+    pub runtime: SessionView,
+}
+
+/// ACP's view of a session's tools and workspace, without its shutdown guard or lease.
+#[derive(Default)]
+pub struct SessionView {
+    pub config: AgentConfig,
+    pub registry: Arc<ToolRegistry>,
+    pub workspace_session: Option<WorkspaceSession>,
+    pub local_documents: Option<Arc<LocalDocumentStore>>,
+}
+
+impl From<&AcpRuntime> for SessionView {
+    fn from(runtime: &AcpRuntime) -> Self {
+        Self {
+            config: runtime.config.clone(),
+            registry: Arc::clone(&runtime.registry),
+            workspace_session: runtime.workspace_session.clone(),
+            local_documents: runtime.local_documents.clone(),
+        }
+    }
+}
+
+/// Read-side resources shared with ACP, not ownership of the session runtime.
+pub struct SessionResources {
+    pub session: SessionRef,
+    pub history: SharedHistory,
+    pub storage: StateDir,
+    pub permissions: Arc<PermissionManager>,
+    pub answers: Arc<AnswerBroker>,
+    pub background: Option<BackgroundTasks>,
+    pub workflow: Option<WorkflowHandle>,
+    pub aside: Option<AsideSource>,
+}
+
+pub(crate) struct LiveReplay {
+    pub(crate) events: NativeSubscription,
+    pub(crate) history: Arc<HistorySnapshot>,
+    pub(crate) replayed_groups: HashSet<CaudraId>,
+}
+
+impl LiveReplay {
+    pub(crate) fn read(
+        subscription: NativeSubscription,
+        events: &SessionEvents,
+        history: &SharedHistory,
+    ) -> Result<Self, SessionSnapshot> {
+        let history = history.load_full();
+        let current = events.snapshot();
+        if subscription.snapshot.history_revision != history.rewrite_generation
+            || current.history_revision != history.rewrite_generation
+            || current.epoch != subscription.snapshot.epoch
+            || current.first_run_id != subscription.snapshot.first_run_id
+            || current.session_id != subscription.snapshot.session_id
+        {
+            return Err(current);
+        }
+        let replayed_groups = history.messages.iter().map(|item| item.group_id).collect();
+        Ok(Self {
+            events: subscription,
+            history,
+            replayed_groups,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn echoes(&self, group: CaudraId) -> bool {
+        !self.replayed_groups.contains(&group)
+    }
+
+    pub(crate) fn current(&self, events: &SessionEvents) -> bool {
+        let current = events.snapshot();
+        let captured = &self.events.snapshot;
+        current.history_revision == captured.history_revision
+            && current.epoch == captured.epoch
+            && current.first_run_id == captured.first_run_id
+            && current.session_id == captured.session_id
+    }
+}
+
+pub(crate) enum Owner {
+    Spawned {
+        handle: Box<InteractiveHandle>,
+        guard: Option<Box<dyn AcpRuntimeGuard>>,
+    },
+    Adopted {
+        control: Arc<dyn SessionControl>,
+        events: SessionEvents,
+        resources: Box<SessionResources>,
+        operations: Operations,
+        turns: SharedTurns,
+        pump: Option<Task<()>>,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct Operations {
+    last: Mutex<Option<Receiver<()>>>,
+}
+
+impl Operations {
+    fn dispatch(&self, operation: impl Future<Output = ()> + Send + 'static) {
+        let (done, after) = flume::bounded(1);
+        let before = locked(&self.last).replace(after);
+        smol::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.recv_async().await;
+            }
+            operation.await;
+            drop(done);
+        })
+        .detach();
+    }
+}
+
+impl Owner {
+    pub(crate) fn adopted(
+        control: Arc<dyn SessionControl>,
+        events: SessionEvents,
+        resources: SessionResources,
+    ) -> Self {
+        Self::Adopted {
+            control,
+            events,
+            resources: Box::new(resources),
+            operations: Operations::default(),
+            turns: SharedTurns::default(),
+            pump: None,
+        }
+    }
+
+    pub(crate) fn dispatch(&self, operation: impl Future<Output = ()> + Send + 'static) {
+        match self {
+            Self::Spawned { .. } => smol::spawn(operation).detach(),
+            Self::Adopted { operations, .. } => operations.dispatch(operation),
+        }
+    }
+
+    pub(crate) async fn stop(
+        self,
+    ) -> Option<(Arc<SessionLease>, Option<Box<dyn AcpRuntimeGuard>>)> {
+        let Self::Spawned { handle, guard } = self else {
+            return None;
+        };
+        let InteractiveHandle {
+            input_tx,
+            cancel_tx,
+            task,
+            session_lease,
+            ..
+        } = *handle;
+        let _ = cancel_tx.try_send(());
+        drop(input_tx);
+        task.await;
+        Some((session_lease, guard))
+    }
+
+    pub(crate) fn guide_task(
+        &self,
+        task_id: String,
+        text: String,
+        interrupt: bool,
+    ) -> OwnerFuture<TaskGuideReceipt> {
+        match self {
+            Self::Spawned { handle, .. } => {
+                let guiding = handle.guide_task(task_id, text, interrupt);
+                Box::pin(async move {
+                    guiding
+                        .await
+                        .map(TaskGuideReceipt::from)
+                        .map_err(crate::tasks::refusal)
+                })
+            }
+            Self::Adopted { .. } => {
+                let guiding = self.command(move |reply| SessionCommand::GuideTask {
+                    task_id,
+                    message: QueuedMessage {
+                        text,
+                        images: Vec::new(),
+                        mentions: Vec::new(),
+                        commits: Vec::new(),
+                        paste_ranges: Vec::new(),
+                    },
+                    interrupt,
+                    reply,
+                });
+                Box::pin(async move { guiding.await.map_err(control_error) })
+            }
+        }
+    }
+
+    pub(crate) fn set_title(&self, title: String) -> OwnerFuture<()> {
+        match self {
+            Self::Spawned { handle, .. } => {
+                let naming = handle.set_title(title);
+                Box::pin(
+                    async move { naming.await.map_err(|error| crate::rename::refusal(&error)) },
+                )
+            }
+            Self::Adopted { .. } => {
+                let naming = self.command(move |reply| SessionCommand::SetTitle { title, reply });
+                Box::pin(async move { naming.await.map_err(control_error) })
+            }
+        }
+    }
+
+    pub(crate) fn rewind(&self, message: Option<CaudraId>) -> OwnerFuture<BeforePrompt> {
+        match self {
+            Self::Spawned { handle, .. } => {
+                let rewinding = handle.rewind(message);
+                Box::pin(async move {
+                    rewinding
+                        .await
+                        .map_err(|error| crate::rewind::refusal(&error))
+                })
+            }
+            Self::Adopted { .. } => {
+                let rewinding =
+                    self.command(move |reply| SessionCommand::Rewind { message, reply });
+                Box::pin(async move {
+                    match rewinding.await.map_err(control_error)? {
+                        RestoreOutcome::Rewound(prompt) => Ok(*prompt),
+                        RestoreOutcome::Applied
+                        | RestoreOutcome::Preview
+                        | RestoreOutcome::Unchanged
+                        | RestoreOutcome::Refused => Err(invalid_request(REWIND_NOT_APPLIED)),
+                    }
+                })
+            }
+        }
+    }
+
+    pub(crate) fn command<T: Send + 'static, C: FnOnce(ControlReply<T>) -> SessionCommand>(
+        &self,
+        command: C,
+    ) -> impl Future<Output = Result<T, ControlError>> + Send + use<T, C> {
+        let (reply, response) = ControlReply::channel();
+        let sent = self.control().request(command(reply).into());
+        async move {
+            sent?;
+            response
+                .recv_async()
+                .await
+                .map_err(|_| ControlError::Closed)?
+        }
+    }
+
+    pub(crate) fn spawned(&self) -> Option<&InteractiveHandle> {
+        match self {
+            Self::Spawned { handle, .. } => Some(handle),
+            Self::Adopted { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawned_mut(&mut self) -> &mut InteractiveHandle {
+        match self {
+            Self::Spawned { handle, .. } => handle,
+            Self::Adopted { .. } => panic!("the fixture owns a spawned session"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn guard_mut(&mut self) -> &mut Option<Box<dyn AcpRuntimeGuard>> {
+        match self {
+            Self::Spawned { guard, .. } => guard,
+            Self::Adopted { .. } => panic!("the fixture owns a spawned session"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_guard(&self) -> bool {
+        matches!(self, Self::Spawned { guard: Some(_), .. })
+    }
+
+    pub(crate) fn control(&self) -> &dyn SessionControl {
+        match self {
+            Self::Spawned { handle, .. } => handle.as_ref(),
+            Self::Adopted { control, .. } => control.as_ref(),
+        }
+    }
+
+    pub(crate) fn events(&self) -> &SessionEvents {
+        match self {
+            Self::Spawned { handle, .. } => &handle.events,
+            Self::Adopted { events, .. } => events,
+        }
+    }
+
+    pub(crate) fn session(&self) -> &SessionRef {
+        match self {
+            Self::Spawned { handle, .. } => &handle.session_id,
+            Self::Adopted { resources, .. } => &resources.session,
+        }
+    }
+
+    pub(crate) fn storage(&self) -> &StateDir {
+        match self {
+            Self::Spawned { handle, .. } => &handle.state_dir,
+            Self::Adopted { resources, .. } => &resources.storage,
+        }
+    }
+
+    pub(crate) fn permissions(&self) -> &Arc<PermissionManager> {
+        match self {
+            Self::Spawned { handle, .. } => &handle.permissions,
+            Self::Adopted { resources, .. } => &resources.permissions,
+        }
+    }
+
+    pub(crate) fn answers(&self) -> &Arc<AnswerBroker> {
+        match self {
+            Self::Spawned { handle, .. } => &handle.answers,
+            Self::Adopted { resources, .. } => &resources.answers,
+        }
+    }
+
+    pub(crate) fn background(&self) -> Option<&BackgroundTasks> {
+        match self {
+            Self::Spawned { handle, .. } => handle.background.as_ref(),
+            Self::Adopted { resources, .. } => resources.background.as_ref(),
+        }
+    }
+
+    pub(crate) fn aside(&self) -> Option<&AsideSource> {
+        match self {
+            Self::Spawned { handle, .. } => handle.aside.as_ref(),
+            Self::Adopted { resources, .. } => resources.aside.as_ref(),
+        }
+    }
+
+    pub(crate) fn workflow(&self) -> Option<&WorkflowHandle> {
+        match self {
+            Self::Spawned { handle, .. } => handle.workflow.as_ref(),
+            Self::Adopted { resources, .. } => resources.workflow.as_ref(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agent_client_protocol_schema::v1::SessionUpdate;
+    use caudra_agent::session::{SessionEvent, SessionEvents, SessionSnapshot};
+    use caudra_agent::{AgentEvent, Envelope, History, Message, SharedHistory};
+    use caudra_storage::id::CaudraId;
+    use smol::{Timer, future};
+    use test_case::test_case;
+
+    use super::{LiveReplay, Operations};
+    use crate::translate;
+
+    const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+    const FIRST_REPLY: &str = "first";
+    const SECOND_REPLY: &str = "second";
+    const PROMPT: &str = "same prompt text";
+    const PROJECT: &str = "/project";
+    const RUN_ID: u64 = 7;
+    const NEXT_RUN_ID: u64 = 8;
+    const NEXT_REVISION: u64 = 1;
+    const EVENT_MISSING: &str = "the admitted prompt was not published";
+
+    fn admit(history: &mut History, events: &SessionEvents, group_id: CaudraId) {
+        history.push_in(Message::user(PROMPT.to_owned()), group_id);
+        events
+            .publish(Envelope {
+                event: AgentEvent::UserExchangeAdmitted { group_id },
+                run_id: RUN_ID,
+                subagent: None,
+                workflow: None,
+                task: None,
+            })
+            .unwrap();
+    }
+
+    #[test_case(true; "admitted_between_subscribe_and_read")]
+    #[test_case(false; "admitted_after_read")]
+    fn replay_suppresses_only_user_echoes_already_in_the_snapshot(during_read: bool) {
+        smol::block_on(async {
+            let mirror: SharedHistory = Arc::default();
+            let mut history = History::default().with_mirror(Arc::clone(&mirror));
+            let events = SessionEvents::new(SessionSnapshot::default());
+            let subscription = events.subscribe();
+            let before = subscription.snapshot.sequence;
+            let group = CaudraId::generate();
+            if during_read {
+                admit(&mut history, &events, group);
+            }
+            let replay = LiveReplay::read(subscription, &events, &mirror).unwrap();
+            let restored = History::restored(replay.history.messages.as_ref().clone()).unwrap();
+            let replayed = translate::replay_history(
+                &Default::default(),
+                &restored,
+                Path::new(PROJECT),
+                None,
+                None,
+            )
+            .iter()
+            .filter(|update| matches!(update, SessionUpdate::UserMessageChunk(_)))
+            .count();
+            if !during_read {
+                admit(&mut history, &events, group);
+            }
+            let event = future::race(replay.events.recv_event_async(), async {
+                Timer::after(REPLY_TIMEOUT).await;
+                panic!("{EVENT_MISSING}");
+            })
+            .await
+            .unwrap();
+            let SessionEvent::Envelope(event) = event else {
+                panic!("{EVENT_MISSING}");
+            };
+            assert!(event.sequence > before);
+            assert!(
+                matches!(event.envelope.event, AgentEvent::UserExchangeAdmitted { group_id } if group_id == group)
+            );
+            assert_eq!(replayed + usize::from(replay.echoes(group)), 1);
+
+            let later = CaudraId::generate();
+            admit(&mut history, &events, later);
+            assert!(replay.echoes(later));
+            assert_eq!(replay.history.messages.len(), usize::from(during_read));
+        });
+    }
+
+    #[test_case(true; "history_rewritten_before_boundary_publish")]
+    #[test_case(false; "respawn_without_history_rewrite")]
+    fn a_changed_history_or_owner_requires_a_new_subscription(history_changed: bool) {
+        let mirror: SharedHistory = Arc::default();
+        let history = History::default().with_mirror(Arc::clone(&mirror));
+        let events = SessionEvents::new(SessionSnapshot::default());
+        let subscription = events.subscribe();
+        if history_changed {
+            let _ = history
+                .with_rewrite_generation(NEXT_REVISION)
+                .with_mirror(Arc::clone(&mirror));
+        } else {
+            events.reset(None, NEXT_RUN_ID, 0);
+        }
+        assert!(LiveReplay::read(subscription, &events, &mirror).is_err());
+    }
+
+    #[test_case(false; "first_admission_finishes")]
+    #[test_case(true; "first_admission_channel_closes")]
+    fn a_later_ready_reply_waits_for_the_earlier_admission(closed: bool) {
+        let operations = Operations::default();
+        let (admitted, admission) = flume::bounded(1);
+        let (written, replies) = flume::unbounded();
+        let first = written.clone();
+        operations.dispatch(async move {
+            let _ = admission.recv_async().await;
+            first.send(FIRST_REPLY).unwrap();
+        });
+        operations.dispatch(async move {
+            written.send(SECOND_REPLY).unwrap();
+        });
+        if !closed {
+            admitted.send(()).unwrap();
+        }
+        drop(admitted);
+        assert_eq!(replies.recv_timeout(REPLY_TIMEOUT).unwrap(), FIRST_REPLY);
+        assert_eq!(replies.recv_timeout(REPLY_TIMEOUT).unwrap(), SECOND_REPLY);
+    }
+}

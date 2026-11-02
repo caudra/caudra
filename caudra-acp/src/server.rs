@@ -28,7 +28,7 @@ use crate::auth::AuthOutcome;
 use crate::claims::{
     Activity, ClaimedRoot, Claims, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim, asked_activity,
 };
-use crate::dispatch::{Replayed, Replaying};
+use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{LINE_TOO_LONG, invalid_request};
 use crate::follow::Following;
 use crate::lifecycle::{
@@ -36,6 +36,7 @@ use crate::lifecycle::{
     close_session, close_unrun, spawn_quiet_close, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
+use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
 use crate::policy::ConnectionPolicy;
 use crate::session::SessionState;
 use crate::transport::{
@@ -56,6 +57,11 @@ type Input = Box<dyn AsyncBufRead + Unpin + Send>;
 type Output = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) enum Incoming {
+    Adopt(Box<AdoptedSession>, Sender<Result<Adoption, AdoptError>>),
+    Withdraw {
+        session: SessionId,
+        outbound: Outbound,
+    },
     /// A client the host serves from now on, which takes lines of at most
     /// the bytes it names, held to the policy of the hub it is when it is one.
     Connected(
@@ -88,6 +94,7 @@ pub(crate) enum Incoming {
     },
     Started(Box<StartOutcome>),
     Replayed(Box<Replayed>),
+    SettingsSelected(Box<SettingsSelected>),
     ReplayReleased {
         session: SessionId,
         outbound: Outbound,
@@ -469,7 +476,20 @@ impl AcpHost {
         connection
     }
 
-    /// Every session whose lease the host holds: those it is starting,
+    /// Registers a session run by another owner until the returned handle is dropped.
+    pub fn adopt(
+        &self,
+        session: AdoptedSession,
+    ) -> impl Future<Output = Result<Adoption, AdoptError>> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        let sent = self.events.send(Incoming::Adopt(Box::new(session), reply));
+        async move {
+            sent.map_err(|_| AdoptError::Closed)?;
+            answer.recv_async().await.unwrap_or(Err(AdoptError::Closed))
+        }
+    }
+
+    /// Every session hosted here: those it is starting,
     /// running, or closing, each with the directory it runs in, and a stored
     /// session it is deleting, with none. Empty once the host stopped.
     pub fn sessions(&self) -> impl Future<Output = Vec<OpenSession>> + Send + 'static {
@@ -716,9 +736,14 @@ impl Server {
 
     fn settle(&mut self, incoming: Incoming) {
         match incoming {
+            Incoming::Adopt(_, reply) => {
+                let _ = reply.send(Err(AdoptError::Closed));
+            }
+            Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::FollowFailed => self.following.forget_failed(),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
+            Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
@@ -756,6 +781,10 @@ impl Server {
 
     pub(crate) fn handle_incoming(&mut self, incoming: Incoming) -> ControlFlow<Stop> {
         match incoming {
+            Incoming::Adopt(session, reply) => {
+                let _ = reply.send(self.adopt(*session));
+            }
+            Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::Connected(connection, streams, max_line, policy) => {
                 self.connect(connection, *streams, max_line, policy);
             }
@@ -787,6 +816,7 @@ impl Server {
             Incoming::DefaultFound { replaces, model } => self.adopt_default(&replaces, *model),
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
+            Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
             Incoming::ReplayReleased {
                 session,
                 outbound,
@@ -821,6 +851,50 @@ impl Server {
             Incoming::Shutdown => return ControlFlow::Break(Stop::Shutdown),
         }
         ControlFlow::Continue(())
+    }
+
+    fn adopt(&mut self, session: AdoptedSession) -> Result<Adoption, AdoptError> {
+        if self.stopping {
+            return Err(AdoptError::Closed);
+        }
+        let id = SessionId::from(session.resources.session.id().to_string());
+        if self.sessions.contains_key(&id) || self.failed.contains_key(&id) {
+            return Err(AdoptError::AlreadyHosted);
+        }
+        if session.events.snapshot().session_id != Some(session.resources.session.id()) {
+            return Err(AdoptError::WrongSession);
+        }
+        let mut state = SessionState::adopted(session, Arc::clone(&self.params.model_policy));
+        let adoption = Adoption {
+            session: id.clone(),
+            outbound: state.outbound.clone(),
+            events: self.events.clone(),
+        };
+        if let Some(activity) = &self.activity {
+            state.outbound.report_activity(&id, Arc::clone(activity));
+        }
+        state.start_pump(self.events.clone(), None);
+        self.sessions
+            .insert(id, SessionSlot::Active(Box::new(state)));
+        Ok(adoption)
+    }
+
+    fn withdraw(&mut self, session: SessionId, outbound: &Outbound) {
+        if !matches!(self.sessions.get(&session), Some(SessionSlot::Active(state))
+            if matches!(state.owner, Owner::Adopted { .. }) && state.outbound.same_as(outbound))
+        {
+            return;
+        }
+        if let Some(SessionSlot::Active(state)) = self.sessions.remove(&session) {
+            state.outbound.notify_ext(
+                SESSION_CLOSED_METHOD,
+                json!({ "sessionId": session, "reason": "withdrawn" }),
+            );
+            smol::spawn(async move {
+                state.stop().await;
+            })
+            .detach();
+        }
     }
 
     /// Starts reading and writing a host connection, which the server owns
@@ -991,7 +1065,9 @@ impl Server {
         // Its own write, so the client reads it ahead of anything the session sends.
         state.outbound.respond_flushed(caller.request, Ok(response));
         if let Hosting::Shared { .. } = self.hosting {
-            state.outbound.keep_runs(state.handle.saved_run.clone());
+            if let Some(handle) = state.owner.spawned() {
+                state.outbound.keep_runs(handle.saved_run.clone());
+            }
             if let Some(activity) = &self.activity {
                 state
                     .outbound
@@ -1001,10 +1077,8 @@ impl Server {
             state
                 .outbound
                 .detach(|id| !self.connections.contains_key(&id));
-        } else {
-            state
-                .outbound
-                .keep_run_output(state.handle.saved_run.clone());
+        } else if let Some(handle) = state.owner.spawned() {
+            state.outbound.keep_run_output(handle.saved_run.clone());
         }
         state.announce_commands();
         if let Some(info) = info {
@@ -1016,7 +1090,7 @@ impl Server {
         if let Some(mcp) = state.mcp.clone() {
             announce_when_ready(mcp, session.clone(), self.events.clone());
         }
-        state.event_pump(self.events.clone(), initial_cost).spawn();
+        state.start_pump(self.events.clone(), initial_cost);
         self.sessions
             .insert(session.clone(), SessionSlot::Active(Box::new(state)));
     }
@@ -1268,18 +1342,23 @@ mod tests {
     use std::time::Duration;
 
     use agent_client_protocol_schema::v1::{AgentResponse, SessionId};
-    use caudra_agent::session::SessionEvents;
+    use caudra_agent::session::control::{
+        ControlReply, SessionCommand, SessionControl, SessionController, SessionRequest,
+    };
+    use caudra_agent::session::{SessionEvents, SessionSnapshot};
     use caudra_agent::types::AgentEvent;
-    use caudra_agent::{Envelope, StoredSession};
-    use caudra_providers::Message;
+    use caudra_agent::{AgentMode, AnswerBroker, Envelope, StoredSession};
     use caudra_providers::accounts::{Reroute, RerouteReason};
-    use caudra_storage::id::CaudraId;
+    use caudra_providers::{Message, Model, ThinkingConfig};
+    use caudra_storage::id::{CaudraId, SessionRef};
     use caudra_storage::sessions::{OpenSession, SessionLease};
     use serde_json::{Value, json};
     use smol::future;
     use test_case::test_case;
 
-    use super::{CUT_OFF, Hosting, Inbound, Incoming, SessionSlot, shutdown_result};
+    use super::{
+        AcpHost, CUT_OFF, Discovery, Hosting, Inbound, Incoming, SessionSlot, shutdown_result,
+    };
     use crate::activity::ActivityChange;
     use crate::catalog::{MODELS_CHANGED, MODELS_LIST};
     use crate::claims::{Activity, ClaimedRoot, IdleClose, SESSION_CLOSED_METHOD, WorktreeClaim};
@@ -1290,15 +1369,17 @@ mod tests {
         Started, close_session,
     };
     use crate::outbound::ConnectionId;
+    use crate::owner::{AdoptError, AdoptedSession, SessionResources, SessionView};
     use crate::session::SessionState;
     use crate::test_support::{
-        AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, DISCOVERED_SPEC, FRAME_TIMEOUT,
-        GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID, RefusingGuard, SECOND_PROMPT_ID,
-        SELECTED_SPEC, StopsInto, TestServer, caller, history_items, logged, owed, project_dir,
-        state_dir,
+        AVAILABLE_COMMANDS_UPDATE, CANCELLED, Connected, CountingGuard, DISCOVERED_SPEC,
+        FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, OFFLINE_SPEC, PROMPT_ID, RefusingGuard,
+        SECOND_PROMPT_ID, SELECTED_SPEC, StopsInto, TestAccounts, TestServer, caller,
+        history_items, logged, owed, permission_manager, project_dir, settled, state_dir,
+        test_params,
     };
     use crate::transport::FELL_BEHIND;
-    use crate::{AcpRuntimeGuard, locked, methods, translate};
+    use crate::{AcpRuntime, AcpRuntimeGuard, locked, methods, translate};
 
     const START_REQUEST_ID: i64 = 3;
     const REPLAY_RUN: u64 = 1;
@@ -1335,6 +1416,152 @@ mod tests {
     const CLOSED_ANOTHER_OPENING: &str =
         "a preload's expiry must leave an opening of the session it did not make";
     const NEVER_FREED: &str = "a preload closed once started must free its lease";
+
+    #[test_case(false; "withdraw")]
+    #[test_case(true; "shutdown")]
+    fn an_adopted_owner_keeps_running_without_guard_or_lease_transfer(shutdown: bool) {
+        smol::block_on(async {
+            let storage = state_dir();
+            let session = SessionRef::from(CaudraId::generate());
+            let lease = SessionLease::acquire(&storage, session.id()).unwrap();
+            let stopped = Arc::new(AtomicUsize::new(0));
+            let runtime = AcpRuntime {
+                guard: Some(Box::new(CountingGuard(Arc::clone(&stopped)))),
+                ..AcpRuntime::default()
+            };
+            let (control, commands) = SessionController::channel();
+            let control = Arc::new(control);
+            let native = smol::spawn(async move {
+                while let Ok(request) = commands.recv_async().await {
+                    match request {
+                        SessionRequest::Command(SessionCommand::SetTitle { reply, .. }) => {
+                            reply.send(Ok(()))
+                        }
+                        _ => panic!("the ACP adapter must not stop the external owner"),
+                    }
+                }
+            });
+            let events = SessionEvents::new(SessionSnapshot {
+                session_id: Some(session.id()),
+                ..SessionSnapshot::default()
+            });
+            let native_events = events.subscribe();
+            let host = AcpHost::start(
+                test_params(TestAccounts::new(true)),
+                storage.clone(),
+                Discovery::Off,
+                CUT_BUDGET,
+                STOP_WITHIN,
+                None,
+            );
+            let adoption = settled(
+                "adopt external session",
+                host.adopt(AdoptedSession {
+                    control: control.clone(),
+                    events: events.clone(),
+                    resources: SessionResources {
+                        session: session.clone(),
+                        history: Arc::default(),
+                        storage: storage.clone(),
+                        permissions: permission_manager(),
+                        answers: Arc::new(AnswerBroker::default()),
+                        background: None,
+                        workflow: None,
+                        aside: None,
+                    },
+                    cwd: PathBuf::from(project_dir()),
+                    remote: false,
+                    model: Model::from_spec(SELECTED_SPEC).unwrap(),
+                    mode: AgentMode::Build,
+                    thinking: ThinkingConfig::Off,
+                    fast: false,
+                    mcp: None,
+                    runtime: SessionView::from(&runtime),
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(host.sessions().await.len(), 1);
+            if shutdown {
+                settled("shutdown adopted host", host.shutdown())
+                    .await
+                    .unwrap();
+                drop(adoption);
+            } else {
+                drop(adoption);
+                assert!(host.sessions().await.is_empty());
+                settled("shutdown withdrawn host", host.shutdown())
+                    .await
+                    .unwrap();
+            }
+            let (reply, answered) = ControlReply::channel();
+            control
+                .request(
+                    SessionCommand::SetTitle {
+                        title: TITLE.to_owned(),
+                        reply,
+                    }
+                    .into(),
+                )
+                .unwrap();
+            settled("external owner still answers", answered.recv_async())
+                .await
+                .unwrap()
+                .unwrap();
+            events
+                .publish(Envelope {
+                    event: AgentEvent::TextDelta {
+                        text: TITLE.to_owned(),
+                    },
+                    run_id: REPLAY_RUN,
+                    subagent: None,
+                    workflow: None,
+                    task: None,
+                })
+                .unwrap();
+            assert!(native_events.try_recv_event().is_ok());
+            assert!(!native.is_finished());
+            assert_eq!(stopped.load(Ordering::SeqCst), 0);
+            assert!(SessionLease::acquire(&storage, session.id()).is_err());
+            drop(lease);
+            drop(native);
+        });
+    }
+
+    #[test]
+    fn a_stopped_host_refuses_adoption_without_touching_the_owner() {
+        let mut test = TestServer::with_session();
+        test.server.stopping = true;
+        let state = test.session();
+        let (control, _commands) = SessionController::channel();
+        let session = AdoptedSession {
+            control: Arc::new(control),
+            events: state.owner.events().clone(),
+            resources: SessionResources {
+                session: state.owner.session().clone(),
+                history: Arc::default(),
+                storage: state_dir(),
+                permissions: permission_manager(),
+                answers: Arc::new(AnswerBroker::default()),
+                background: None,
+                workflow: None,
+                aside: None,
+            },
+            cwd: PathBuf::from(project_dir()),
+            remote: false,
+            model: state.model.clone(),
+            mode: AgentMode::Build,
+            thinking: ThinkingConfig::Off,
+            fast: false,
+            mcp: None,
+            runtime: SessionView::default(),
+        };
+        assert!(matches!(
+            test.server.adopt(session),
+            Err(AdoptError::Closed)
+        ));
+        assert_eq!(test.server.sessions.len(), 1);
+    }
 
     /// A runtime whose guard, once dropped, says so, then waits until
     /// released.
@@ -1585,7 +1812,7 @@ mod tests {
         let mut test = TestServer::with_session();
         assert!(test.server.hosting == Hosting::Single);
         let sid = test.sid.clone();
-        let id = test.session().handle.session_id.id();
+        let id = test.session().headless().session_id.id();
         let mut stored = StoredSession::new(SELECTED_SPEC, project_dir());
         stored.id = id;
         stored.save(&state_dir()).unwrap();
@@ -1601,9 +1828,9 @@ mod tests {
         };
         let (_events, hub, event_rx) = SessionEvents::channel(Default::default());
         let (_runs, run_rx) = flume::unbounded();
-        state.handle.event_rx = event_rx;
-        state.handle.events = hub;
-        state.handle.run_rx = run_rx;
+        state.headless_mut().event_rx = event_rx;
+        state.headless_mut().events = hub;
+        state.headless_mut().run_rx = run_rx;
         test.server.activate(
             &sid,
             caller(START_REQUEST_ID),
@@ -1626,7 +1853,7 @@ mod tests {
             None,
         );
         test.session()
-            .handle
+            .headless()
             .saved_run
             .record(REPLAY_RUN, || {
                 stored.replace_messages(history_items(&[Message::user(WAITING_TEXT.to_owned())]));
@@ -1663,7 +1890,7 @@ mod tests {
         let sid = test.sid.clone();
         if !matches!(end, ReloadEnd::Failed) {
             let mut stored = StoredSession::new(SELECTED_SPEC, project_dir());
-            stored.id = test.session().handle.session_id.id();
+            stored.id = test.session().headless().session_id.id();
             stored.save(&state_dir()).unwrap();
         }
         let held = HeldStarts::hold(Arc::get_mut(&mut test.server.params).unwrap(), |_, step| {
@@ -1924,7 +2151,7 @@ mod tests {
     /// meanwhile.
     fn stops_once_released(test: &mut TestServer) -> flume::Sender<()> {
         let (release, released) = flume::bounded::<()>(1);
-        test.session_mut().handle.task = smol::spawn(async move {
+        test.session_mut().headless_mut().task = smol::spawn(async move {
             let _ = released.recv_async().await;
         });
         release
@@ -2030,7 +2257,7 @@ mod tests {
     fn a_session_whose_late_stop_fails_is_refused_with_why() {
         let mut test = TestServer::with_session();
         test.server.stop_within = SHORT_STOP;
-        test.session_mut().runtime.guard = Some(Box::new(RefusingGuard));
+        *test.session_mut().owner.guard_mut() = Some(Box::new(RefusingGuard));
         let sid = test.sid.clone();
         let release = stops_once_released(&mut test);
         let (_claim, _answer) = close_for_removal(&mut test, &[&sid]);
@@ -2102,7 +2329,7 @@ mod tests {
         let mut test = TestServer::with_session();
         test.server.stop_within = SHORT_STOP;
         let fails = guard.is_some();
-        test.session_mut().runtime.guard = guard;
+        *test.session_mut().owner.guard_mut() = guard;
         let sid = test.sid.clone();
         let release = stops_once_released(&mut test);
         let (_claim, _answer) = close_for_removal(&mut test, &[&sid]);
@@ -2209,7 +2436,7 @@ mod tests {
     #[test]
     fn a_runtime_that_would_not_stop_holds_no_session_open() {
         let mut test = TestServer::with_session();
-        test.session_mut().runtime.guard = Some(Box::new(RefusingGuard));
+        *test.session_mut().owner.guard_mut() = Some(Box::new(RefusingGuard));
         let Some(SessionSlot::Active(state)) = test.server.sessions.remove(&test.sid) else {
             panic!("the test session is active");
         };
@@ -2323,8 +2550,8 @@ mod tests {
             panic!("the session was active");
         };
         let (event_tx, hub, events) = SessionEvents::channel(Default::default());
-        state.handle.event_rx = events;
-        state.handle.events = hub;
+        state.headless_mut().event_rx = events;
+        state.headless_mut().events = hub;
         event_tx
             .send(Envelope {
                 event: AgentEvent::TextDelta {
@@ -2373,7 +2600,7 @@ mod tests {
         let Some(SessionSlot::Active(mut state)) = test.server.sessions.remove(&sid) else {
             panic!("the added session is active");
         };
-        state.runtime.guard = Some(Box::new(guard));
+        *state.owner.guard_mut() = Some(Box::new(guard));
         *state
     }
 

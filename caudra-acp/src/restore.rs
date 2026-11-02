@@ -32,7 +32,7 @@ use tracing::{debug, warn};
 use crate::errors::{internal, json_str, still_replaying};
 use crate::listing::rfc3339;
 use crate::outbound::ReservedReplay;
-use crate::{AcpRuntime, translate};
+use crate::{SessionView, translate};
 
 #[derive(Debug)]
 pub(crate) struct Restored {
@@ -360,7 +360,7 @@ pub(crate) fn restored_usage(history: &History, model: &Model, cost: Option<f64>
 pub(crate) fn restored_plan(
     target: Option<&StoredPlanTarget>,
     legacy_path: Option<&str>,
-    runtime: &AcpRuntime,
+    runtime: &SessionView,
     session: &SessionRef,
 ) -> Option<PlanTarget> {
     let path = match target {
@@ -439,7 +439,7 @@ mod tests {
             }
         };
         let session_ref = SessionRef::from(CaudraId::generate());
-        let plan = restored_plan(Some(&target), None, &AcpRuntime::default(), &session_ref);
+        let plan = restored_plan(Some(&target), None, &SessionView::default(), &session_ref);
         assert_eq!(plan, None);
         assert_eq!(
             restored_mode(Some(StoredMode::Plan), None),

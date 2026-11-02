@@ -1,4 +1,5 @@
 mod activity;
+mod adopted;
 mod asks;
 mod auth;
 mod btw;
@@ -21,6 +22,7 @@ mod mcp_resources;
 mod mcp_servers;
 pub mod methods;
 mod outbound;
+mod owner;
 pub mod permissions;
 mod plan_drafts;
 mod policy;
@@ -71,6 +73,7 @@ pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;
+pub use owner::{AdoptError, AdoptedSession, Adoption, SessionResources, SessionView};
 pub use policy::ConnectionPolicy;
 pub use server::{AcpHost, host};
 

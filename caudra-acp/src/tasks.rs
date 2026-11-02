@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol_schema::v1::{Error as AcpError, SessionId, SessionUpdate};
 use caudra_agent::background::{BackgroundTasks, TranscriptSave};
 use caudra_agent::headless::GuideError;
+use caudra_agent::session::control::TaskGuideState;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::types::WorkflowRunCard;
 use caudra_agent::{History, TaskCard};
@@ -38,6 +39,7 @@ pub(crate) const CURSOR_AND_END: &str = "name a cursor or read from the end, not
 /// often per invocation. A save inside the wait is told when it ends, or at
 /// once when the invocation does.
 pub(crate) const TRANSCRIPT_SAVED_INTERVAL: Duration = Duration::from_secs(1);
+const LIVE_SUBAGENT_STATE: &str = "running";
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,35 +231,36 @@ impl Server {
             Err(error) => return self.respond(caller, Err(error)),
         };
         let guiding = state
-            .handle
+            .owner
             .guide_task(guide.task_id, guide.message, guide.interrupt);
         let outbound = state.outbound.clone();
-        smol::spawn(async move {
+        state.owner.dispatch(async move {
             let result = match guiding.await {
-                Ok(card) => ext_response(&Guided {
-                    task_id: card.task_id,
-                    state: card.state,
+                Ok(receipt) => ext_response(&Guided {
+                    task_id: receipt.task_id,
+                    state: match receipt.state {
+                        TaskGuideState::Managed(state) => state,
+                        TaskGuideState::LiveSubagent => LIVE_SUBAGENT_STATE.into(),
+                    },
                     guidance: match guide.interrupt {
                         true => Guidance::Replacing,
                         false => Guidance::Queued,
                     },
                 }),
-                Err(error) => Err(refusal(error)),
+                Err(error) => Err(error),
             };
             outbound.reply(caller, result);
-        })
-        .detach();
+        });
     }
 
     pub(crate) fn list_tasks(&self, caller: Caller, raw: &Value) {
         let result = parse_params::<SessionTasks>(raw).and_then(|target| {
-            let handle = &self.attached(&target.session_id, caller.connection)?.handle;
-            let tasks = handle
-                .background
-                .as_ref()
+            let owner = &self.attached(&target.session_id, caller.connection)?.owner;
+            let tasks = owner
+                .background()
                 .map(BackgroundTasks::list)
                 .unwrap_or_default();
-            let workflows = handle.workflow.as_ref().map_or_else(Vec::new, |workflow| {
+            let workflows = owner.workflow().map_or_else(Vec::new, |workflow| {
                 workflow
                     .state()
                     .runs
@@ -279,12 +282,12 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let Some(background) = state.handle.background.clone() else {
+        let Some(background) = state.owner.background().cloned() else {
             return self.respond(caller, Err(unknown_task(&request.task_id)));
         };
         let registry = Arc::clone(&state.runtime.registry);
         let cwd = state.cwd.clone();
-        let storage = state.handle.state_dir.clone();
+        let storage = state.owner.storage().clone();
         let outbound = state.outbound.clone();
         smol::spawn(async move {
             let result = async {
@@ -317,7 +320,7 @@ impl Server {
     }
 }
 
-fn refusal(error: GuideError) -> AcpError {
+pub(crate) fn refusal(error: GuideError) -> AcpError {
     match error {
         GuideError::Empty | GuideError::TooLarge => invalid_params(&error),
         GuideError::UnknownTask(task_id) => unknown_task(&task_id),
@@ -353,6 +356,9 @@ mod tests {
     use std::ops::Range;
 
     use agent_client_protocol_schema::v1::ErrorCode;
+    use caudra_agent::session::control::{
+        ControlError, SessionCommand, SessionRequest, TaskGuideReceipt,
+    };
     use caudra_providers::{ContentBlock, Role};
     use caudra_storage::background::{JobKind, JobOwner};
     use serde_json::json;
@@ -376,11 +382,71 @@ mod tests {
     const RUN_ID: &str = "run-1";
     const PHASE: &str = "Review";
     const RUNNING: &str = "running";
+    const QUEUED: &str = "queued";
     const MODE: &str = "build";
     const MAX_GUIDANCE_BYTES: usize = 128 * 1024;
+    const EXPECTED_GUIDANCE: &str = "expected task guidance";
 
     fn request(method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": method, "params": params})
+    }
+
+    #[test]
+    fn guide_refusal_is_identical_for_spawned_and_adopted_owners() {
+        let mut spawned = TestServer::with_session();
+        let mut adopted = TestServer::with_session();
+        let requests = adopted.adopt_session_control();
+        for test in [&mut spawned, &mut adopted] {
+            test.server.handle_message(request(
+                TASK_GUIDE,
+                json!({"sessionId": test.sid, "taskId": TASK, "message": ""}),
+            ));
+        }
+        let request = requests.try_recv().unwrap();
+        assert!(
+            matches!(&request, SessionRequest::Command(SessionCommand::GuideTask { task_id, message, .. }) if task_id == TASK && message.text.is_empty())
+        );
+        request.reject(ControlError::Guide(GuideError::Empty));
+
+        let expected = spawned.awaited_message();
+        let actual = adopted.awaited_message();
+        assert_eq!(actual["error"], expected["error"]);
+        assert_eq!(actual["error"]["code"], i32::from(ErrorCode::InvalidParams));
+        assert_eq!(actual["error"]["data"], GuideError::Empty.to_string());
+    }
+
+    #[test_case(false; "managed_task")]
+    #[test_case(true; "live_subagent")]
+    fn adopted_guidance_keeps_the_owner_receipt_and_wire_shape(live_subagent: bool) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server.handle_message(request(
+            TASK_GUIDE,
+            json!({"sessionId": test.sid, "taskId": TASK, "message": GUIDANCE}),
+        ));
+        let SessionRequest::Command(SessionCommand::GuideTask { reply, .. }) =
+            requests.try_recv().unwrap()
+        else {
+            panic!("{EXPECTED_GUIDANCE}");
+        };
+        reply.send(Ok(TaskGuideReceipt {
+            task_id: TASK.into(),
+            state: if live_subagent {
+                TaskGuideState::LiveSubagent
+            } else {
+                TaskGuideState::Managed(QUEUED.into())
+            },
+        }));
+
+        let response = test.awaited_message();
+        assert_eq!(
+            response["result"],
+            json!({
+                "taskId": TASK,
+                "state": if live_subagent { RUNNING } else { QUEUED },
+                "guidance": QUEUED,
+            })
+        );
     }
 
     #[test_case(" \n ", GuideError::Empty.to_string() ; "an_empty_message")]

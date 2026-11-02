@@ -500,8 +500,8 @@ impl Server {
             Ok(state) => state,
             Err(error) => return self.respond(caller, Err(error)),
         };
-        let storage = state.handle.state_dir.clone();
-        let session = state.handle.session_id.id();
+        let storage = state.owner.storage().clone();
+        let session = state.owner.session().id();
         let registry = Arc::clone(&state.runtime.registry);
         let cwd = state.cwd.clone();
         let outbound = state.outbound.clone();
