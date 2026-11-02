@@ -11,11 +11,13 @@ test-support = []
 
 [dependencies]
 caudra-agent = { workspace = true }
+caudra-automation = { workspace = true }
 caudra-config = { workspace = true }
 caudra-otel = { workspace = true }
 caudra-providers = { workspace = true }
 caudra-storage = { workspace = true }
 caudra-terminal-host = { workspace = true }
+caudra-workflow = { workspace = true }
 caudra-workspace = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 smol = { workspace = true }

@@ -10,8 +10,8 @@ use caudra_agent::headless::InteractiveHandle;
 use caudra_agent::mcp::McpHandle;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
-    ControlError, ControlReply, QueuedMessage, RestoreOutcome, SessionCommand, SessionControl,
-    TaskGuideReceipt,
+    ControlError, ControlReply, ForkedSession, QueuedMessage, RestoreOutcome, SessionCommand,
+    SessionControl, SessionRequest, TaskGuideReceipt,
 };
 use caudra_agent::session::{NativeSubscription, SessionEvents, SessionSnapshot};
 use caudra_agent::session_fork::BeforePrompt;
@@ -36,7 +36,7 @@ use crate::{AcpRuntime, AcpRuntimeGuard};
 
 const REWIND_NOT_APPLIED: &str = "the session did not rewind";
 
-type OwnerFuture<T> = Pin<Box<dyn Future<Output = Result<T, AcpError>> + Send>>;
+pub(crate) type OwnerFuture<T> = Pin<Box<dyn Future<Output = Result<T, AcpError>> + Send>>;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AdoptError {
@@ -81,7 +81,13 @@ pub struct AdoptedSession {
     pub fast: bool,
     pub mcp: Option<McpHandle>,
     pub runtime: SessionView,
+    pub fork: Option<ForkHandoff>,
 }
+
+pub type ForkFuture = Pin<Box<dyn Future<Output = Result<AdoptedSession, String>> + Send>>;
+/// The owner opens the child and retains the receiver. ACP sends its adoption
+/// guard after the callback returns the child's resources.
+pub type ForkHandoff = Arc<dyn Fn(ForkedSession, Receiver<Adoption>) -> ForkFuture + Send + Sync>;
 
 /// ACP's view of a session's tools and workspace, without its shutdown guard or lease.
 #[derive(Default)]
@@ -172,6 +178,7 @@ pub(crate) enum Owner {
         operations: Operations,
         turns: SharedTurns,
         pump: Option<Task<()>>,
+        fork: Option<ForkHandoff>,
     },
 }
 
@@ -200,6 +207,7 @@ impl Owner {
         control: Arc<dyn SessionControl>,
         events: SessionEvents,
         resources: SessionResources,
+        fork: Option<ForkHandoff>,
     ) -> Self {
         Self::Adopted {
             control,
@@ -208,6 +216,7 @@ impl Owner {
             operations: Operations::default(),
             turns: SharedTurns::default(),
             pump: None,
+            fork,
         }
     }
 
@@ -316,8 +325,15 @@ impl Owner {
         &self,
         command: C,
     ) -> impl Future<Output = Result<T, ControlError>> + Send + use<T, C> {
+        self.request(move |reply| command(reply).into())
+    }
+
+    pub(crate) fn request<T: Send + 'static, C: FnOnce(ControlReply<T>) -> SessionRequest>(
+        &self,
+        request: C,
+    ) -> impl Future<Output = Result<T, ControlError>> + Send + use<T, C> {
         let (reply, response) = ControlReply::channel();
-        let request = command(reply).into();
+        let request = request(reply);
         let admission = match self {
             Self::Spawned { .. } => self.control().request(request).map(|()| None),
             Self::Adopted { control, .. } => Ok(Some((Arc::clone(control), request))),

@@ -9,6 +9,7 @@ use agent_client_protocol_schema::v1::{
     SessionForkCapabilities, SessionListCapabilities, SessionMode, SessionModeId, SessionModeState,
     SessionResumeCapabilities,
 };
+use caudra_agent::session::control::UnsupportedControl;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_providers::ThinkingConfig;
 use caudra_providers::manifest::ManifestRegistry;
@@ -17,6 +18,8 @@ use caudra_storage::sessions::PermissionMode;
 use serde_json::{Value, json};
 
 use crate::child_work::META_CHILD_WORK;
+use crate::owner::Owner;
+use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
 use crate::turn::META_STEERING;
 
@@ -68,6 +71,89 @@ pub(crate) const FEATURES: [&str; 17] = [
     "mcp/resources",
     "session/new/model",
 ];
+
+const SESSION_CONTROLS: [&str; 12] = [
+    "workflow",
+    "automation",
+    "goal",
+    "autopilot",
+    "session/revert",
+    "session/unrevert",
+    "session/liveSwitch",
+    "session/retryNow",
+    "session/compact",
+    "session/cancel",
+    "queue/lanes",
+    "btw/tasks",
+];
+
+pub(crate) fn session_meta(state: &SessionState, meta: Option<Meta>) -> Meta {
+    let mut meta = meta.unwrap_or_default();
+    meta.entry(META_NAMESPACE.to_owned())
+        .or_insert_with(|| json!({}))[META_FEATURES] = json!(session_features(state));
+    meta
+}
+
+fn session_features(state: &SessionState) -> Vec<&'static str> {
+    let capabilities = state.owner.control().capabilities();
+    FEATURES
+        .into_iter()
+        .chain(SESSION_CONTROLS)
+        .filter(|feature| {
+            let requires: &[UnsupportedControl] = match *feature {
+                "queue" | "queue/messageId" if state.owner.spawned().is_some() => {
+                    &[UnsupportedControl::Input]
+                }
+                "queue" | "queue/messageId" | "queue/lanes" => &[UnsupportedControl::Queue],
+                "session/fork" if matches!(state.owner, Owner::Adopted { fork: None, .. }) => {
+                    return false;
+                }
+                "session/fork" if state.owner.spawned().is_some() => &[],
+                "session/fork" => &[UnsupportedControl::Fork],
+                "session/rewind" => &[UnsupportedControl::Rewind],
+                "session/retry" if state.owner.spawned().is_some() => {
+                    &[UnsupportedControl::Rewind, UnsupportedControl::Input]
+                }
+                "session/retry" => &[UnsupportedControl::Rewind, UnsupportedControl::Queue],
+                "session/rename" => &[UnsupportedControl::Title],
+                "task/guide" => &[UnsupportedControl::TaskGuidance],
+                "workflow" => &[UnsupportedControl::Workflow],
+                "automation" => &[UnsupportedControl::Automation],
+                "goal" => &[
+                    UnsupportedControl::GoalState,
+                    UnsupportedControl::GoalAdmission,
+                ],
+                "autopilot" => &[
+                    UnsupportedControl::Autopilot,
+                    UnsupportedControl::GoalAdmission,
+                ],
+                "session/revert" => &[UnsupportedControl::Revert],
+                "session/unrevert" => &[UnsupportedControl::Unrevert],
+                "session/liveSwitch" => &[UnsupportedControl::LiveSwitch],
+                "session/retryNow" => &[UnsupportedControl::RetryNow],
+                "session/compact" if matches!(state.owner, Owner::Adopted { .. }) => {
+                    &[UnsupportedControl::Queue, UnsupportedControl::Compact]
+                }
+                "session/compact" => &[UnsupportedControl::Compact],
+                "session/cancel" if state.owner.spawned().is_some() => {
+                    &[UnsupportedControl::CancelAll]
+                }
+                "session/cancel" => &[UnsupportedControl::CancelRun],
+                "btw" if state.owner.spawned().is_some() => return state.owner.aside().is_some(),
+                "btw" | "btw/tasks" => &[UnsupportedControl::AsideThreads],
+                "task/transcript" | "task/transcript/tail"
+                    if state.owner.background().is_none() =>
+                {
+                    return false;
+                }
+                _ => &[],
+            };
+            requires
+                .iter()
+                .all(|capability| capabilities.supports(capability))
+        })
+        .collect()
+}
 
 struct PermissionChoice {
     mode: PermissionMode,
@@ -329,10 +415,56 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::test_support::{FAST_SPEC, LEVELS, OFFLINE_SPEC, SELECTED_SPEC, effort_model};
+    use crate::test_support::{
+        FAST_SPEC, LEVELS, OFFLINE_SPEC, SELECTED_SPEC, TestServer, effort_model,
+    };
 
     const OFF: &str = "off";
     const UNLISTED: &str = "openai/unlisted-model";
+
+    #[test]
+    fn headless_session_features_exclude_controls_its_gate_refuses() {
+        let test = TestServer::with_session();
+        let features = session_features(test.session());
+        assert!(features.contains(&"session/rename"));
+        assert!(features.contains(&"session/rewind"));
+        assert!(features.contains(&"session/compact"));
+        for feature in [
+            "queue",
+            "queue/messageId",
+            "session/fork",
+            "session/retry",
+            "session/cancel",
+        ] {
+            assert!(features.contains(&feature), "{feature}");
+        }
+        for feature in [
+            "queue/lanes",
+            "goal",
+            "autopilot",
+            "session/revert",
+            "session/unrevert",
+            "session/liveSwitch",
+            "session/retryNow",
+            "btw",
+            "btw/tasks",
+            "workflow",
+            "automation",
+        ] {
+            assert!(!features.contains(&feature), "{feature}");
+        }
+    }
+
+    #[test]
+    fn adoption_does_not_advertise_a_fork_without_owner_handoff() {
+        let mut test = TestServer::with_session();
+        let _requests = test.adopt_session_control();
+        let features = session_features(test.session());
+        assert!(!features.contains(&"session/fork"));
+        for feature in SESSION_CONTROLS {
+            assert!(features.contains(&feature), "{feature}");
+        }
+    }
 
     fn settings<'a>(
         model: &'a Model,

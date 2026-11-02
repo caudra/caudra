@@ -14,8 +14,9 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
 use caudra_providers::provider::from_model;
-use caudra_providers::{HistoryItem, Model};
+use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::sessions::{MAX_TITLE_BYTES, normalize_title};
+use caudra_storage::thinking::StoredThinking;
 use flume::{Receiver, TryRecvError};
 
 use crate::agent::ModelSlot;
@@ -470,6 +471,35 @@ impl SessionRuntime {
                 self.handles.automation_signal(signal);
                 reply.send(Ok(()));
             }
+            SessionCommand::SwitchConversation {
+                task_id,
+                model,
+                thinking,
+                reply,
+            } => {
+                let result = (|| {
+                    let route = model
+                        .map(|spec| {
+                            ctx.resolve_model(&spec)
+                                .map(|(model, provider)| (provider, model))
+                        })
+                        .transpose()?;
+                    let thinking = thinking
+                        .map(|thinking| {
+                            StoredThinking::parse_setting(&thinking)
+                                .map(ThinkingConfig::from)
+                                .map_err(|error| error.to_string())
+                        })
+                        .transpose()?;
+                    let change = SettingsChange { route, thinking };
+                    match task_id {
+                        Some(task_id) => self.app.switch_task(&task_id, change),
+                        None => self.app.forward_main(change),
+                    }
+                    Ok(())
+                })();
+                reply.send(result.map_err(ControlError::Failed));
+            }
             SessionCommand::SendInput { input, reply } => {
                 self.send_prepared_input(input, None);
                 reply.send(Ok(()));
@@ -606,6 +636,7 @@ impl SessionRuntime {
             QueueRequest::List { reply } => reply.send(Ok(QueueListing {
                 entries: self.app.queue.snapshot_entries(),
                 revision: queue.revision().get(),
+                delivery: queue.delivery(),
             })),
             QueueRequest::WithdrawController { controller, reply } => {
                 let removed = self.app.withdraw_controller_prompts(controller);
@@ -740,7 +771,9 @@ impl SessionRuntime {
                 self.handles.queue.set_paused(paused);
                 reply.send(Ok(()));
             }
-            QueueRequest::SetDelivery { delivery, reply } => {
+            QueueRequest::SetDelivery {
+                delivery, reply, ..
+            } => {
                 self.app.set_main_queue_delivery(delivery);
                 reply.send(Ok(()));
             }
@@ -2316,12 +2349,17 @@ mod tests {
         use std::sync::Arc;
 
         use caudra_acp::{
-            AcpAccounts, AcpHost, AcpParams, AdoptedSession, SessionResources, SessionView,
+            AcpAccounts, AcpHost, AcpParams, AdoptedSession, Adoption, ForkHandoff,
+            SessionResources, SessionView,
+        };
+        use caudra_agent::session::control::{
+            AsideRequest, ControlCapabilities, ControlError, ForkedSession, SessionCommand,
         };
         use caudra_agent::{AgentEvent, AgentMode, DoneReason, Envelope, History};
         use caudra_providers::{Message, Model};
         use caudra_storage::id::{CaudraId, SessionRef};
         use crossterm::event::KeyCode;
+        use flume::{Receiver, Sender};
         use futures_lite::{
             future,
             io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -2331,7 +2369,8 @@ mod tests {
         use test_case::test_case;
 
         use super::{
-            Mode, Msg, QueueItem, REMOTE_PROMPT, REPLY_DEADLINE, SessionRuntime, SpawnCtx, key,
+            LOCAL_PROMPT, LoadProgress, Mode, Msg, QueueItem, REMOTE_PROMPT, REPLY_DEADLINE,
+            SessionRuntime, SessionTab, SpawnCtx, Status, btw_ready_app, history_runtime, key,
             queue_runtime,
         };
 
@@ -2347,6 +2386,12 @@ mod tests {
         const EXPECTED_INPUT: &str = "expected one prepared input";
         const END_TURN: &str = "end_turn";
         const CANCELLED: &str = "cancelled";
+        const CONTROL: u64 = 20;
+        const COMPACT: u64 = 21;
+        const FORK: u64 = 22;
+        const MISSING_METHOD: i64 = -32601;
+        const FEATURE_TITLE: &str = "controlled through ACP";
+        const ASIDE: u64 = 23;
 
         enum Ending {
             Remove,
@@ -2449,6 +2494,398 @@ mod tests {
                 .unwrap();
         }
 
+        fn host_for(runtime: &SessionRuntime, ctx: &SpawnCtx) -> AcpHost {
+            let model = runtime.app.state.model.clone();
+            AcpHost::without_discovery(
+                AcpParams {
+                    model: model.clone(),
+                    timeouts: ctx.timeouts,
+                    thinking: runtime.app.state.thinking.clone(),
+                    system_prompt_profile_override: None,
+                    permission_mode: None,
+                    model_policy: Arc::clone(&ctx.model_policy),
+                    runtime_resolver: Arc::new(|_, _| Err(NO_SPAWN.into())),
+                    accounts: Arc::new(Accounts(model)),
+                    stored_tools: Arc::default(),
+                    follow: None,
+                },
+                runtime.app.storage.clone(),
+            )
+        }
+
+        fn adoptable(
+            runtime: &SessionRuntime,
+            ctx: &SpawnCtx,
+            fork: Option<ForkHandoff>,
+        ) -> AdoptedSession {
+            AdoptedSession {
+                control: Arc::new(runtime.handles.session_control.clone()),
+                events: runtime.handles.events.clone(),
+                resources: SessionResources {
+                    session: SessionRef::from(runtime.id()),
+                    history: Arc::clone(&runtime.handles.history),
+                    storage: runtime.app.storage.clone(),
+                    permissions: Arc::clone(&runtime.app.permissions),
+                    answers: Arc::clone(&runtime.handles.answers),
+                    background: None,
+                    workflow: None,
+                    aside: None,
+                },
+                cwd: runtime.app.state.session.cwd.clone().into(),
+                remote: false,
+                model: runtime.app.state.model.clone(),
+                mode: AgentMode::Build,
+                thinking: runtime.app.state.thinking.clone(),
+                fast: runtime.app.state.fast,
+                mcp: None,
+                runtime: SessionView {
+                    config: ctx.config.clone(),
+                    ..SessionView::default()
+                },
+                fork,
+            }
+        }
+
+        async fn attach(
+            runtime: &mut SessionRuntime,
+            ctx: &SpawnCtx,
+            host: &AcpHost,
+            fork: Option<ForkHandoff>,
+        ) -> (Adoption, Client, Value) {
+            let adopting = host.adopt(adoptable(runtime, ctx, fork));
+            let adoption = service(runtime, ctx, adopting).await.unwrap();
+            let mut client = Client::connect(host);
+            client.send(json!({"id": INITIALIZE, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}}})).await;
+            assert!(
+                service(runtime, ctx, client.response(INITIALIZE))
+                    .await
+                    .get("error")
+                    .is_none()
+            );
+            client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": runtime.id(), "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
+            let loaded = service(runtime, ctx, client.response(LOAD)).await;
+            assert!(loaded.get("error").is_none(), "{loaded}");
+            (
+                adoption,
+                client,
+                loaded["result"]["_meta"]["caudra"]["features"].clone(),
+            )
+        }
+
+        #[test]
+        fn every_advertised_control_reaches_an_app_backed_owner() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.state.mode = Mode::Build;
+                runtime
+                    .handles
+                    .events
+                    .track_queue(runtime.handles.queue.revision());
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, features) =
+                    attach(&mut runtime, &ctx, &host, None).await;
+                let features = features.as_array().unwrap();
+                assert!(!features.contains(&json!("session/fork")));
+                let unsupported: Vec<_> = ControlCapabilities::all()
+                    .iter()
+                    .map(|capability| ControlError::Unsupported(capability.clone()).to_string())
+                    .collect();
+                for feature in features {
+                    let (method, mut params) = match feature.as_str().unwrap() {
+                        "queue/messageId" | "prompt/pdf" | "session/new/model"
+                        | "session/compact" => continue,
+                        "queue" => ("_caudra/queue/list", json!({})),
+                        "queue/lanes" => (
+                            "_caudra/queue/delivery",
+                            json!({"expectedRevision": runtime.handles.queue.revision().get(), "delivery": "batch"}),
+                        ),
+                        "session/rewind" => (
+                            "_caudra/session/rewind",
+                            json!({"messageId": CaudraId::generate()}),
+                        ),
+                        "session/retry" => ("_caudra/session/retry", json!({})),
+                        "session/rename" => {
+                            ("_caudra/session/rename", json!({"title": FEATURE_TITLE}))
+                        }
+                        "session/list/arrangement" => ("session/list", json!({})),
+                        "models/favorite" => (
+                            "_caudra/models/favorite",
+                            json!({"modelId": runtime.app.state.model.spec(), "favorite": true}),
+                        ),
+                        "task/guide" => (
+                            "_caudra/task/guide",
+                            json!({"taskId": MARKER, "message": REMOTE_PROMPT}),
+                        ),
+                        "task/list" => ("_caudra/task/list", json!({})),
+                        "btw" => ("_caudra/btw/ask", json!({"question": REMOTE_PROMPT})),
+                        "btw/tasks" => (
+                            "_caudra/btw/ask",
+                            json!({"taskId": MARKER, "question": REMOTE_PROMPT}),
+                        ),
+                        "session/changes" => ("_caudra/session/changes", json!({})),
+                        "mcp/resources" => ("_caudra/mcp/resources", json!({})),
+                        "workflow" => (
+                            "_caudra/workflow/control",
+                            json!({"request": {"action": "list"}}),
+                        ),
+                        "automation" => (
+                            "_caudra/automation/control",
+                            json!({"request": {"action": "list"}}),
+                        ),
+                        "goal" => (
+                            "_caudra/goal/control",
+                            json!({"request": {"action": "setContinuationLimit", "limit": 3}}),
+                        ),
+                        "autopilot" => (
+                            "_caudra/autopilot/control",
+                            json!({"request": {"action": "stop"}}),
+                        ),
+                        "session/revert" => (
+                            "_caudra/session/revert",
+                            json!({"itemId": CaudraId::generate(), "mode": "files"}),
+                        ),
+                        "session/unrevert" => ("_caudra/session/unrevert", json!({})),
+                        "session/liveSwitch" => {
+                            ("_caudra/session/liveSwitch", json!({"thinking": "off"}))
+                        }
+                        "session/retryNow" => ("_caudra/session/retryNow", json!({})),
+                        "session/cancel" => ("_caudra/session/cancel", json!({})),
+                        feature => panic!("advertised control has no test: {feature}"),
+                    };
+                    params["sessionId"] = json!(runtime.id());
+                    client
+                        .send(json!({"id": CONTROL, "method": method, "params": params}))
+                        .await;
+                    let response = service(&mut runtime, &ctx, client.response(CONTROL)).await;
+                    assert_ne!(
+                        response["error"]["code"], MISSING_METHOD,
+                        "{feature}: {response}"
+                    );
+                    assert!(
+                        !unsupported
+                            .iter()
+                            .any(|error| response["error"]["message"] == *error),
+                        "{feature}: {response}"
+                    );
+                }
+                assert_eq!(runtime.app.state.session.title, FEATURE_TITLE);
+                assert!(features.contains(&json!("session/compact")));
+                runtime.app.status = Status::Streaming;
+                client.send(json!({"id": COMPACT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": "/compact"}]}})).await;
+                client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
+                let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
+                assert_eq!(listed["result"]["items"][0]["lane"], "compact");
+                client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": runtime.id()}})).await;
+                let cancelled = service(&mut runtime, &ctx, client.response(CANCEL)).await;
+                assert!(cancelled.get("error").is_none());
+                assert_eq!(
+                    client
+                        .frames
+                        .iter()
+                        .find(|frame| frame["id"] == COMPACT)
+                        .unwrap()["result"]["stopReason"],
+                    CANCELLED
+                );
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test]
+        fn native_fork_handoff_adopts_a_new_app_tab_without_reloading_the_parent() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, items) = history_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.state.mode = Mode::Build;
+                runtime.app.status = Status::Streaming;
+                let host = host_for(&runtime, &ctx);
+                let (handoffs, requests) = flume::unbounded::<(
+                    ForkedSession,
+                    Receiver<Adoption>,
+                    Sender<Result<AdoptedSession, String>>,
+                )>();
+                let handoff: ForkHandoff = Arc::new(move |receipt, adoption| {
+                    let handoffs = handoffs.clone();
+                    Box::pin(async move {
+                        let (reply, response) = flume::bounded(1);
+                        handoffs
+                            .send((receipt, adoption, reply))
+                            .map_err(|error| error.to_string())?;
+                        response
+                            .recv_async()
+                            .await
+                            .map_err(|error| error.to_string())?
+                    })
+                });
+                let (adoption, mut client, features) =
+                    attach(&mut runtime, &ctx, &host, Some(handoff)).await;
+                assert!(
+                    features
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("session/fork"))
+                );
+                let parent = runtime.id();
+                client.send(json!({"id": FORK, "method": "session/fork", "params": {"sessionId": parent, "cwd": runtime.app.state.session.cwd, "mcpServers": []}})).await;
+                let mut child = None;
+                let response =
+                    future::race(service(&mut runtime, &ctx, client.response(FORK)), async {
+                        let (receipt, adoption, reply) = requests.recv_async().await.unwrap();
+                        assert_eq!(receipt.session.messages(), &items[..2]);
+                        assert_eq!(receipt.draft.as_ref().unwrap().text, LOCAL_PROMPT);
+                        let opened = Box::new(
+                            ctx.spawn_runtime(
+                                SessionTab {
+                                    session: receipt.session,
+                                    lease: receipt.lease,
+                                    cursor: None,
+                                },
+                                Vec::new(),
+                                LoadProgress::SILENT,
+                            )
+                            .unwrap(),
+                        );
+                        let adopted = adoptable(&opened, &ctx, None);
+                        child = Some((opened, adoption));
+                        reply.send(Ok(adopted)).unwrap();
+                        future::pending().await
+                    })
+                    .await;
+                assert!(response.get("error").is_none(), "{response}");
+                let (mut child, adopted) = child.unwrap();
+                let child_adoption = adopted.try_recv().unwrap();
+                assert_eq!(response["result"]["sessionId"], json!(child.id()));
+                assert_ne!(child.id(), parent);
+                assert_eq!(child.app.input_box.buffer.value(), LOCAL_PROMPT);
+                assert_eq!(runtime.app.state.session.messages(), items);
+                assert_eq!(
+                    response["result"]["_meta"]["caudra"]["fork"]["draft"][0]["text"],
+                    LOCAL_PROMPT
+                );
+                assert_eq!(
+                    response["result"]["_meta"]["caudra"]["fork"]["loadRequired"],
+                    true
+                );
+                assert_eq!(host.sessions().await.len(), 2);
+                drop(adoption);
+                assert_eq!(host.sessions().await.len(), 1);
+                client.send(json!({"id": LOAD, "method": "session/load", "params": {"sessionId": child.id(), "cwd": child.app.state.session.cwd, "mcpServers": []}})).await;
+                assert!(
+                    service(&mut child, &ctx, client.response(LOAD))
+                        .await
+                        .get("error")
+                        .is_none()
+                );
+                drop(child_adoption);
+                assert!(host.sessions().await.is_empty());
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                child.handles.cancel();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test]
+        fn batch_delivery_is_revision_fenced_and_interrupt_prompts_use_the_native_lane() {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.state.mode = Mode::Build;
+                runtime
+                    .handles
+                    .events
+                    .track_queue(runtime.handles.queue.revision());
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                let revision = runtime.handles.queue.revision().get();
+                client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "batch", "expectedRevision": revision}})).await;
+                let applied = service(&mut runtime, &ctx, client.response(CONTROL)).await;
+                assert_eq!(applied["result"]["outcome"]["status"], "applied");
+                assert_eq!(applied["result"]["queue"]["delivery"], "batch");
+                assert!(runtime.handles.queue.revision().get() > revision);
+                client.send(json!({"id": CONTROL, "method": "_caudra/queue/delivery", "params": {"sessionId": runtime.id(), "delivery": "separate", "expectedRevision": revision}})).await;
+                let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
+                assert_eq!(stale["result"]["outcome"]["status"], "stale");
+                assert_eq!(stale["result"]["queue"]["delivery"], "batch");
+                client.send(json!({"id": PROMPT, "method": "session/prompt", "params": {"sessionId": runtime.id(), "prompt": [{"type": "text", "text": REMOTE_PROMPT}], "_meta": {"caudra": {"delivery": "interrupt"}}}})).await;
+                client.send(json!({"id": LIST, "method": "_caudra/queue/list", "params": {"sessionId": runtime.id()}})).await;
+                let listed = service(&mut runtime, &ctx, client.response(LIST)).await;
+                assert_eq!(listed["result"]["items"][0]["lane"], "interrupt");
+                client.send(json!({"id": CANCEL, "method": "_caudra/session/cancel", "params": {"sessionId": runtime.id()}})).await;
+                assert!(
+                    service(&mut runtime, &ctx, client.response(CANCEL))
+                        .await
+                        .get("error")
+                        .is_none()
+                );
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
+        #[test_case(false; "remote_stop")]
+        #[test_case(true; "native_stop")]
+        fn native_aside_completion_reaches_acp_without_blocking_stop(native: bool) {
+            smol::block_on(Box::pin(async {
+                let (runtime, ctx, _receiver) = queue_runtime();
+                let mut runtime = Box::new(runtime);
+                runtime.app.state.mode = Mode::Build;
+                let source = btw_ready_app();
+                runtime.app.task_host = source.task_host;
+                runtime.app.btw_prompt = source.btw_prompt;
+                runtime.app.shared_history = source.shared_history;
+                let host = host_for(&runtime, &ctx);
+                let (adoption, mut client, _) = attach(&mut runtime, &ctx, &host, None).await;
+                client.send(json!({"id": ASIDE, "method": "_caudra/btw/ask", "params": {"sessionId": runtime.id(), "question": REMOTE_PROMPT}})).await;
+                let started = service(&mut runtime, &ctx, client.response(ASIDE)).await;
+                let run_id = started["result"]["runId"].as_u64().unwrap();
+                assert!(runtime.app.btw.is_running());
+                client.send(json!({"id": CONTROL, "method": "_caudra/btw/cancel", "params": {"sessionId": runtime.id(), "runId": run_id + 1}})).await;
+                let stale = service(&mut runtime, &ctx, client.response(CONTROL)).await;
+                assert_eq!(stale["result"]["cancelled"], false);
+                assert!(runtime.app.btw.is_running());
+                if native {
+                    assert!(
+                        runtime
+                            .control(
+                                |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }),
+                                &ctx
+                            )
+                            .unwrap()
+                    );
+                } else {
+                    client.send(json!({"id": CONTROL, "method": "_caudra/btw/cancel", "params": {"sessionId": runtime.id(), "runId": run_id}})).await;
+                    assert_eq!(
+                        service(&mut runtime, &ctx, client.response(CONTROL)).await["result"]["cancelled"],
+                        true
+                    );
+                }
+                service(&mut runtime, &ctx, async {
+                    while !client
+                        .frames
+                        .iter()
+                        .any(|frame| frame["method"] == "_caudra/btw/ended")
+                    {
+                        client.next().await;
+                    }
+                })
+                .await;
+                let ended = client
+                    .frames
+                    .iter()
+                    .find(|frame| frame["method"] == "_caudra/btw/ended")
+                    .unwrap();
+                assert_eq!(ended["params"]["asideId"], run_id.to_string());
+                assert_eq!(ended["params"]["outcome"], CANCELLED);
+                assert!(!runtime.app.btw.is_running());
+                drop(adoption);
+                service(&mut runtime, &ctx, host.shutdown()).await.unwrap();
+                runtime.handles.cancel();
+            }));
+        }
+
         #[test_case(Ending::Remove; "native_removal")]
         #[test_case(Ending::Withdraw; "controller_withdrawal")]
         #[test_case(Ending::Consume; "turn_consumption")]
@@ -2502,6 +2939,7 @@ mod tests {
                         config: ctx.config.clone(),
                         ..SessionView::default()
                     },
+                    fork: None,
                 });
                 let adoption = service(&mut runtime, &ctx, adopting).await.unwrap();
                 let mut client = Client::connect(&host);
@@ -3718,6 +4156,7 @@ mod tests {
                 |reply| {
                     SessionCommand::Queue(QueueRequest::SetDelivery {
                         delivery: QueueDelivery::TogetherNextTurn,
+                        expected_revision: None,
                         reply,
                     })
                 },

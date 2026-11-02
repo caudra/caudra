@@ -438,6 +438,7 @@ pub(crate) fn prompt(
     let admission = match directive.delivery {
         Delivery::Start | Delivery::Queue => PromptAdmission::Queue,
         Delivery::Steer => PromptAdmission::Steer,
+        Delivery::Interrupt => PromptAdmission::Interrupt,
     };
     let submitting = state.owner.command(move |reply| {
         SessionCommand::Queue(QueueRequest::Submit {
@@ -824,6 +825,7 @@ mod tests {
         assert!(locked(turns).prompts.is_empty());
         reply.send(Ok(QueueListing {
             revision: QUEUE_REVISION + 1,
+            delivery: Default::default(),
             entries: Vec::new(),
         }));
         assert_eq!(test.awaited_message()["params"]["items"], json!([]));

@@ -31,6 +31,7 @@ use crate::claims::{
 use crate::dispatch::{Replayed, Replaying, SettingsSelected};
 use crate::errors::{LINE_TOO_LONG, invalid_request};
 use crate::follow::Following;
+use crate::fork::Forked;
 use crate::lifecycle::{
     CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, STOP_WITHIN, StartOutcome, Started,
     close_session, close_unrun, spawn_quiet_close, stop_on,
@@ -58,6 +59,7 @@ type Output = Box<dyn AsyncWrite + Unpin + Send>;
 
 pub(crate) enum Incoming {
     Adopt(Box<AdoptedSession>, Sender<Result<Adoption, AdoptError>>),
+    Forked(Box<Forked>),
     Withdraw {
         session: SessionId,
         outbound: Outbound,
@@ -756,6 +758,7 @@ impl Server {
             Incoming::Started(outcome) => self.settle_start(*outcome),
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
+            Incoming::Forked(outcome) => self.settle_fork(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
@@ -796,6 +799,7 @@ impl Server {
             Incoming::Adopt(session, reply) => {
                 let _ = reply.send(self.adopt(*session));
             }
+            Incoming::Forked(outcome) => self.settle_fork(*outcome),
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::Connected(connection, streams, max_line, policy) => {
                 self.connect(connection, *streams, max_line, policy);
@@ -865,7 +869,7 @@ impl Server {
         ControlFlow::Continue(())
     }
 
-    fn adopt(&mut self, session: AdoptedSession) -> Result<Adoption, AdoptError> {
+    pub(crate) fn adopt(&mut self, session: AdoptedSession) -> Result<Adoption, AdoptError> {
         if self.stopping {
             return Err(AdoptError::Closed);
         }
@@ -877,18 +881,18 @@ impl Server {
             return Err(AdoptError::WrongSession);
         }
         let mut state = SessionState::adopted(session, Arc::clone(&self.params.model_policy));
-        let adoption = Adoption {
-            session: id.clone(),
-            outbound: state.outbound.clone(),
-            events: self.events.clone(),
-        };
+        let outbound = state.outbound.clone();
         if let Some(activity) = &self.activity {
             state.outbound.report_activity(&id, Arc::clone(activity));
         }
         state.start_pump(self.events.clone(), None);
         self.sessions
-            .insert(id, SessionSlot::Active(Box::new(state)));
-        Ok(adoption)
+            .insert(id.clone(), SessionSlot::Active(Box::new(state)));
+        Ok(Adoption {
+            session: id,
+            outbound,
+            events: self.events.clone(),
+        })
     }
 
     fn withdraw(&mut self, session: SessionId, outbound: &Outbound) {
@@ -1490,6 +1494,7 @@ mod tests {
                     fast: false,
                     mcp: None,
                     runtime: SessionView::from(&runtime),
+                    fork: None,
                 }),
             )
             .await
@@ -1568,6 +1573,7 @@ mod tests {
             fast: false,
             mcp: None,
             runtime: SessionView::default(),
+            fork: None,
         };
         assert!(matches!(
             test.server.adopt(session),

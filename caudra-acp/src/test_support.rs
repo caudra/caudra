@@ -672,7 +672,12 @@ impl TestServer {
             workflow: state.owner.workflow().cloned(),
             aside: state.owner.aside().cloned(),
         };
-        state.owner = Owner::adopted(Arc::new(control), state.owner.events().clone(), resources);
+        state.owner = Owner::adopted(
+            Arc::new(control),
+            state.owner.events().clone(),
+            resources,
+            None,
+        );
         requests
     }
 

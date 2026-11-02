@@ -755,6 +755,7 @@ impl Starter<'_> {
             .await?;
         emit::session_started(emit::START_FRESH, Some(session.as_str()));
         let response = methods::new_session_response(session.as_str())
+            .meta(methods::session_meta(&state, None))
             .config_options(state.hand_over_options(&ctx.model_specs));
         Ok(Started {
             state,
@@ -1045,12 +1046,13 @@ pub(crate) fn load_response(state: &mut SessionState, model_specs: &[String]) ->
         methods::load_session_response()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(
+            .meta(methods::session_meta(
+                state,
                 state
                     .owner
                     .spawned()
                     .and_then(|handle| interrupted_meta(handle, true)),
-            ),
+            )),
     )
 }
 
@@ -1077,12 +1079,13 @@ fn resume(state: &mut SessionState, model_specs: &[String], tells: bool) -> Agen
         ResumeSessionResponse::new()
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs))
-            .meta(
+            .meta(methods::session_meta(
+                state,
                 state
                     .owner
                     .spawned()
                     .and_then(|handle| interrupted_meta(handle, tells)),
-            ),
+            )),
     )
 }
 
@@ -1113,6 +1116,7 @@ fn interrupted_meta(handle: &InteractiveHandle, tells: bool) -> Option<Meta> {
 fn fork_response(state: &mut SessionState, model_specs: &[String]) -> AgentResponse {
     AgentResponse::ForkSessionResponse(
         ForkSessionResponse::new(state.id())
+            .meta(methods::session_meta(state, None))
             .modes(methods::mode_state(state.mode_id()))
             .config_options(state.hand_over_options(model_specs)),
     )

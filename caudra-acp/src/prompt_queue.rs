@@ -3,7 +3,8 @@ use caudra_agent::session::control::{
     ControlError, QueueLane, QueueListing, QueueRequest, SessionCommand,
 };
 use caudra_agent::{
-    AgentInput, EditableQueue, EditableQueueReceiver, PromptAdmission, QueueItemId, editable_queue,
+    AgentInput, EditableQueue, EditableQueueReceiver, PromptAdmission, QueueDelivery, QueueItemId,
+    editable_queue,
 };
 use caudra_storage::id::CaudraId;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ pub(crate) const QUEUE_EDIT: &str = "_caudra/queue/edit";
 pub(crate) const QUEUE_REMOVE: &str = "_caudra/queue/remove";
 pub(crate) const QUEUE_MOVE: &str = "_caudra/queue/move";
 pub(crate) const QUEUE_ADMISSION: &str = "_caudra/queue/admission";
+pub(crate) const QUEUE_DELIVERY: &str = "_caudra/queue/delivery";
 /// Tells every connection attached to a session what its queue holds now.
 const QUEUE_CHANGED: &str = "_caudra/queue/changed";
 const QUEUE_COMPACT: &str = "/compact runs at once, so it cannot wait in the queue";
@@ -121,6 +123,20 @@ struct OwnerAdmission {
     #[serde(flatten)]
     target: OwnerTarget,
     admission: PromptAdmission,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnerDelivery {
+    expected_revision: u64,
+    delivery: DeliveryMode,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum DeliveryMode {
+    Separate,
+    Batch,
 }
 
 enum Mutation {
@@ -299,7 +315,11 @@ pub(crate) fn adopted_listing(listing: QueueListing) -> Value {
             })
         })
         .collect();
-    json!({"revision": listing.revision, "items": items})
+    let delivery = match listing.delivery {
+        QueueDelivery::Separate => "separate",
+        QueueDelivery::TogetherNextTurn => "batch",
+    };
+    json!({"revision": listing.revision, "delivery": delivery, "items": items})
 }
 
 impl SessionState {
@@ -318,28 +338,45 @@ impl SessionState {
             });
             return;
         }
-        let parsed = match method {
-            QUEUE_EDIT => parse_params::<OwnerEdit>(raw).and_then(|edit| {
-                let Submission::Turn(input) = self.submission(&edit.prompt, None)? else {
-                    return Err(invalid_request(QUEUE_COMPACT));
-                };
-                Ok((edit.target, Mutation::Edit(input)))
-            }),
-            QUEUE_MOVE => {
-                parse_params::<OwnerMove>(raw).map(|moved| (moved.target, Mutation::Move(moved.up)))
-            }
-            QUEUE_REMOVE => {
-                parse_params::<OwnerTarget>(raw).map(|target| (target, Mutation::Remove))
-            }
-            QUEUE_ADMISSION => parse_params::<OwnerAdmission>(raw)
-                .map(|admission| (admission.target, Mutation::Admission(admission.admission))),
-            _ => Err(AcpError::method_not_found()),
+        let changed: MutationFuture = if method == QUEUE_DELIVERY {
+            let target = match parse_params::<OwnerDelivery>(raw) {
+                Ok(target) => target,
+                Err(error) => return outbound.reply(caller, Err(error)),
+            };
+            let changed = self.owner.command(move |reply| {
+                SessionCommand::Queue(QueueRequest::SetDelivery {
+                    delivery: match target.delivery {
+                        DeliveryMode::Separate => QueueDelivery::Separate,
+                        DeliveryMode::Batch => QueueDelivery::TogetherNextTurn,
+                    },
+                    expected_revision: Some(target.expected_revision),
+                    reply,
+                })
+            });
+            Box::pin(async move { changed.await.map(|()| (true, None)) })
+        } else {
+            let parsed = match method {
+                QUEUE_EDIT => parse_params::<OwnerEdit>(raw).and_then(|edit| {
+                    let Submission::Turn(input) = self.submission(&edit.prompt, None)? else {
+                        return Err(invalid_request(QUEUE_COMPACT));
+                    };
+                    Ok((edit.target, Mutation::Edit(input)))
+                }),
+                QUEUE_MOVE => parse_params::<OwnerMove>(raw)
+                    .map(|moved| (moved.target, Mutation::Move(moved.up))),
+                QUEUE_REMOVE => {
+                    parse_params::<OwnerTarget>(raw).map(|target| (target, Mutation::Remove))
+                }
+                QUEUE_ADMISSION => parse_params::<OwnerAdmission>(raw)
+                    .map(|admission| (admission.target, Mutation::Admission(admission.admission))),
+                _ => Err(AcpError::method_not_found()),
+            };
+            let (target, mutation) = match parsed {
+                Ok(parsed) => parsed,
+                Err(error) => return outbound.reply(caller, Err(error)),
+            };
+            mutation.apply(&self.owner, target)
         };
-        let (target, mutation) = match parsed {
-            Ok(parsed) => parsed,
-            Err(error) => return outbound.reply(caller, Err(error)),
-        };
-        let changed = mutation.apply(&self.owner, target);
         let turns = match &self.owner {
             Owner::Adopted { turns, .. } => Arc::clone(turns),
             Owner::Spawned { .. } => return,
@@ -366,7 +403,7 @@ impl SessionState {
                 };
                 let queue = adopted_listing(listing.await.map_err(control_error)?);
                 if applied {
-                    outbound.notify_ext(QUEUE_CHANGED, json!({"sessionId": sid, "revision": queue["revision"], "items": queue["items"]}));
+                    outbound.notify_ext(QUEUE_CHANGED, json!({"sessionId": sid, "revision": queue["revision"], "delivery": queue["delivery"], "items": queue["items"]}));
                 }
                 ext_response(&json!({"outcome": outcome, "queue": queue}))
             }.await;
@@ -536,6 +573,7 @@ mod tests {
     fn native_listing() -> QueueListing {
         QueueListing {
             revision: NEXT_REVISION,
+            delivery: Default::default(),
             entries: [
                 QueueLane::Submitted,
                 QueueLane::Queue,

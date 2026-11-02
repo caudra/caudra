@@ -10,12 +10,14 @@ mod claims;
 mod commands;
 #[cfg(test)]
 mod conformance;
+mod controls;
 mod dispatch;
 #[cfg(all(test, unix))]
 mod e2e;
 pub mod elicitation;
 mod errors;
 mod follow;
+mod fork;
 mod lifecycle;
 mod listing;
 mod mcp_resources;
@@ -73,7 +75,9 @@ pub use activity::{ActivityChange, ActivitySink, SessionActivity};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;
-pub use owner::{AdoptError, AdoptedSession, Adoption, SessionResources, SessionView};
+pub use owner::{
+    AdoptError, AdoptedSession, Adoption, ForkFuture, ForkHandoff, SessionResources, SessionView,
+};
 pub use policy::ConnectionPolicy;
 pub use server::{AcpHost, host};
 

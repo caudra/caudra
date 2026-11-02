@@ -3724,6 +3724,7 @@ impl InteractiveHandle {
             | SessionCommand::Queue(_)
             | SessionCommand::RunLearner { .. }
             | SessionCommand::Conversation { .. }
+            | SessionCommand::SwitchConversation { .. }
             | SessionCommand::CancelRun { .. }
             | SessionCommand::ResetHistory { .. }
             | SessionCommand::SwitchProfile { .. }

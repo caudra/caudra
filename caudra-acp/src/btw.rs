@@ -11,6 +11,7 @@ use caudra_agent::agent::aside::{
 };
 use caudra_agent::context::RequestPrefix;
 use caudra_agent::permissions::PermissionManager;
+use caudra_agent::session::control::{AsideAdmission, AsidePrompt, AsideRequest, SessionCommand};
 use caudra_agent::{AgentEvent, CancelToken, CancelTrigger, DoneReason, Envelope, EventSender};
 use caudra_providers::Message;
 use caudra_storage::id::CaudraId;
@@ -22,10 +23,12 @@ use crate::asks::{
     PermissionAsker, ask_permission, present_permission_update, resolve_presented_permission,
 };
 use crate::dispatch::ext_response;
-use crate::errors::{internal, invalid_params, invalid_request, parse_params};
+use crate::errors::{control_error, internal, invalid_params, invalid_request, parse_params};
 use crate::locked;
 use crate::outbound::{Caller, Outbound, PendingState};
+use crate::owner::Owner;
 use crate::server::Server;
+use crate::session::SessionState;
 
 pub(crate) const BTW_ASK: &str = "_caudra/btw/ask";
 pub(crate) const BTW_CANCEL: &str = "_caudra/btw/cancel";
@@ -38,6 +41,9 @@ pub(crate) const NO_ASIDES: &str = "this session cannot answer side questions";
 pub(crate) const EMPTY_QUESTION: &str = "the side question is empty";
 pub(crate) const QUESTION_TOO_LARGE: &str = "the side question is over 64 KiB";
 const MAX_QUESTION_BYTES: usize = 64 * 1024;
+const RUN_ID_REQUIRED: &str = "cancelling an adopted side question requires its runId";
+const RETAINED_THREAD: &str =
+    "the session owner retains side threads; newThread is not supported here";
 /// The run id a side question's events carry, which nothing else reads.
 const ASIDE_RUN_ID: u64 = 0;
 
@@ -46,6 +52,8 @@ const ASIDE_RUN_ID: u64 = 0;
 struct Ask {
     session_id: SessionId,
     question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
     #[serde(default)]
     new_thread: bool,
 }
@@ -60,6 +68,8 @@ struct Asked {
 #[serde(rename_all = "camelCase")]
 struct Target {
     session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -251,12 +261,24 @@ impl Relay {
 }
 
 impl Server {
-    /// Answered as soon as the question is asked; the answer streams as
-    /// `_caudra/btw/update` and ends with `_caudra/btw/ended`.
+    /// Answers at admission. Spawned sessions stream updates; both owners
+    /// finish with `_caudra/btw/ended`.
     pub(crate) fn ask_btw(&self, caller: Caller, raw: &Value) {
-        let result = parse_params::<Ask>(raw).and_then(|ask| {
+        let prepared = parse_params::<Ask>(raw).and_then(|ask| {
             validated(&ask.question)?;
-            let state = self.attached(&ask.session_id, caller.connection)?;
+            Ok((self.attached(&ask.session_id, caller.connection)?, ask))
+        });
+        let (state, ask) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        if matches!(state.owner, Owner::Adopted { .. }) {
+            return ask_owner(state, caller, ask);
+        }
+        let result = (|| {
+            if ask.task_id.is_some() {
+                return Err(invalid_request(NO_ASIDES));
+            }
             let source = state
                 .owner
                 .aside()
@@ -272,22 +294,84 @@ impl Server {
                 asked: HashSet::new(),
             };
             start(&state.btw, relay, ask)
-        });
+        })();
         self.respond(caller, result);
     }
 
     pub(crate) fn cancel_btw(&self, caller: Caller, raw: &Value) {
-        let result = parse_params::<Target>(raw).and_then(|target| {
-            let state = self.attached(&target.session_id, caller.connection)?;
-            let mut slot = locked(&state.btw.0);
-            let cancelled = slot.run.take().is_some();
-            if let Some(thread) = slot.thread.as_mut().filter(|_| cancelled) {
-                thread.settle(None);
-            }
-            ext_response(&Cancelled { cancelled })
+        let prepared = parse_params::<Target>(raw).and_then(|target| {
+            Ok((
+                self.attached(&target.session_id, caller.connection)?,
+                target,
+            ))
         });
-        self.respond(caller, result);
+        let (state, target) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return self.respond(caller, Err(error)),
+        };
+        if matches!(state.owner, Owner::Adopted { .. }) {
+            let Some(run_id) = target.run_id else {
+                return self.respond(caller, Err(invalid_params(RUN_ID_REQUIRED)));
+            };
+            let stopping = state
+                .owner
+                .command(move |reply| SessionCommand::Aside(AsideRequest::Stop { run_id, reply }));
+            let outbound = state.outbound.clone();
+            state.owner.dispatch(async move {
+                let result = stopping
+                    .await
+                    .map_err(control_error)
+                    .and_then(|cancelled| ext_response(&Cancelled { cancelled }));
+                outbound.reply(caller, result);
+            });
+            return;
+        }
+        let mut slot = locked(&state.btw.0);
+        let cancelled = slot.run.take().is_some();
+        if let Some(thread) = slot.thread.as_mut().filter(|_| cancelled) {
+            thread.settle(None);
+        }
+        drop(slot);
+        self.respond(caller, ext_response(&Cancelled { cancelled }));
     }
+}
+
+fn ask_owner(state: &SessionState, caller: Caller, ask: Ask) {
+    if ask.new_thread {
+        return state
+            .outbound
+            .reply(caller, Err(invalid_params(RETAINED_THREAD)));
+    }
+    let starting = state.owner.command(|reply| {
+        SessionCommand::Aside(AsideRequest::Start {
+            task_id: ask.task_id,
+            prompt: AsidePrompt::Question(ask.question),
+            reply,
+        })
+    });
+    let outbound = state.outbound.clone();
+    let sid = state.id();
+    state.owner.dispatch(async move {
+        let (run_id, completion) = match starting.await {
+            Ok(AsideAdmission::Started { run_id, completion }) => (run_id, completion),
+            Ok(AsideAdmission::Refused) => {
+                return outbound.reply(caller, Err(invalid_request(NO_ASIDES)));
+            }
+            Err(error) => return outbound.reply(caller, Err(control_error(error))),
+        };
+        outbound.reply(
+            caller,
+            ext_response(&json!({"asideId": run_id.to_string(), "runId": run_id})),
+        );
+        smol::spawn(async move {
+            let ended = match completion.recv_async().await {
+                Ok(reply) => Ended::of(reply).0,
+                Err(_) => Ended::bare(Outcome::Cancelled, None),
+            };
+            outbound.notify_ext(BTW_ENDED, notice(&sid, &run_id.to_string(), &ended));
+        })
+        .detach();
+    });
 }
 
 /// Puts `ask` to the session's thread, caught up with the conversation or
@@ -383,12 +467,13 @@ async fn answer(
 #[cfg(test)]
 mod tests {
     use caudra_agent::ToolStartEvent;
+    use caudra_agent::session::control::SessionRequest;
     use caudra_agent::tools::ToolEffect;
     use caudra_providers::{ContentBlock, Role};
     use test_case::test_case;
 
     use super::*;
-    use crate::test_support::{PROMPT_ID, TestServer, chat_fixture};
+    use crate::test_support::{PROMPT_ID, TestServer, chat_fixture, control_request};
 
     const SID: &str = "4Qm8Mfo2VLLqDxkCzGtGv3";
     const ASIDE_ID: &str = "CUhBfhm2csHNXtpwnyEjF";
@@ -398,6 +483,58 @@ mod tests {
     const TOOL: &str = "file_read";
     const SUMMARY: &str = "src/retry.rs";
     const PROVIDER_DOWN: &str = "the provider is unavailable";
+    const TASK_ID: &str = "native-task";
+    const RUN_ID: u64 = 17;
+
+    #[test]
+    fn an_adopted_task_aside_preserves_its_target_and_final_answer() {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        test.server
+            .handle_message(json!({"id": PROMPT_ID, "method": BTW_ASK, "params": {
+                "sessionId": test.sid, "taskId": TASK_ID, "question": QUESTION,
+            }}));
+        let SessionRequest::Command(SessionCommand::Aside(AsideRequest::Start {
+            task_id,
+            prompt,
+            reply,
+        })) = control_request(&requests)
+        else {
+            panic!("expected native aside request")
+        };
+        assert_eq!(task_id.as_deref(), Some(TASK_ID));
+        assert!(matches!(prompt, AsidePrompt::Question(question) if question == QUESTION));
+        let (finished, completion) = flume::bounded(1);
+        reply.send(Ok(AsideAdmission::Started {
+            run_id: RUN_ID,
+            completion,
+        }));
+        assert_eq!(
+            test.awaited_message()["result"],
+            json!({"asideId": RUN_ID.to_string(), "runId": RUN_ID})
+        );
+        finished.send(answered()).unwrap();
+        let ended = test.awaited_message();
+        assert_eq!(ended["method"], BTW_ENDED);
+        assert_eq!(ended["params"]["answer"], ANSWER);
+        assert_eq!(ended["params"]["asideId"], RUN_ID.to_string());
+    }
+
+    #[test_case(BTW_ASK, json!({"question": QUESTION, "newThread": true}), RETAINED_THREAD; "no_silent_new_thread")]
+    #[test_case(BTW_CANCEL, json!({}), RUN_ID_REQUIRED; "no_unfenced_native_stop")]
+    fn adopted_aside_requests_do_not_silently_change_meaning(
+        method: &str,
+        mut params: Value,
+        error: &str,
+    ) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        params["sessionId"] = json!(test.sid);
+        test.server
+            .handle_message(json!({"id": PROMPT_ID, "method": method, "params": params}));
+        assert_eq!(test.next_message()["error"]["data"], error);
+        assert!(requests.is_empty());
+    }
 
     fn tool_start(summary: &str) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
@@ -504,6 +641,7 @@ mod tests {
         let ask = Ask {
             session_id: sid.clone(),
             question: QUESTION.into(),
+            task_id: None,
             new_thread: false,
         };
         let updates = [

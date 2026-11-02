@@ -53,13 +53,14 @@ use crate::outbound::{
 use crate::owner::{LiveReplay, Owner};
 use crate::policy::ConnectionPolicy;
 use crate::prompt_queue::{
-    META_QUEUE, QUEUE_ADMISSION, QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE, adopted_listing,
+    META_QUEUE, QUEUE_ADMISSION, QUEUE_DELIVERY, QUEUE_EDIT, QUEUE_LIST, QUEUE_MOVE, QUEUE_REMOVE,
+    adopted_listing,
 };
 use crate::restore::{read_stored, replay, replay_stored, size_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
-use crate::{btw, changes, locked, mcp_resources, rename, rewind, tasks};
+use crate::{btw, changes, controls, locked, mcp_resources, rename, rewind, tasks};
 
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -271,6 +272,14 @@ impl Server {
                     rewind::SESSION_RETRY,
                     rename::SESSION_RENAME,
                     SESSION_CANCEL_FENCED,
+                    controls::WORKFLOW_CONTROL,
+                    controls::AUTOMATION_CONTROL,
+                    controls::GOAL_CONTROL,
+                    controls::AUTOPILOT_CONTROL,
+                    controls::SESSION_REVERT,
+                    controls::SESSION_UNREVERT,
+                    controls::LIVE_SWITCH,
+                    controls::RETRY_NOW,
                 ]
                 .contains(&method))
         {
@@ -316,6 +325,14 @@ impl Server {
                 self.respond(caller, result);
             }
             TASK_KILL => self.kill_task(caller, &raw),
+            controls::WORKFLOW_CONTROL
+            | controls::AUTOMATION_CONTROL
+            | controls::GOAL_CONTROL
+            | controls::AUTOPILOT_CONTROL
+            | controls::SESSION_REVERT
+            | controls::SESSION_UNREVERT
+            | controls::LIVE_SWITCH
+            | controls::RETRY_NOW => self.control_request(method, caller, &raw),
             tasks::TASK_GUIDE => self.guide_task(caller, &raw),
             tasks::TASK_LIST => self.list_tasks(caller, &raw),
             tasks::TASK_TRANSCRIPT => self.task_transcript(caller, &raw),
@@ -328,9 +345,8 @@ impl Server {
             AUTHENTICATE => self.authenticate(caller, &raw),
             MODELS_LIST => self.list_models(caller),
             MODELS_FAVORITE => self.mark_favorite(caller, &raw),
-            QUEUE_LIST | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE | QUEUE_ADMISSION => {
-                self.queue_request(method, caller, &raw)
-            }
+            QUEUE_LIST | QUEUE_EDIT | QUEUE_REMOVE | QUEUE_MOVE | QUEUE_ADMISSION
+            | QUEUE_DELIVERY => self.queue_request(method, caller, &raw),
             _ => self.respond(caller, Err(AcpError::method_not_found())),
         }
     }
@@ -762,6 +778,10 @@ impl Server {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if matches!(self.sessions.get(&request.session_id), Some(SessionSlot::Active(state)) if matches!(state.owner, Owner::Adopted { .. }))
+        {
+            return self.fork_adopted(caller, request, before);
+        }
         let fork = SessionRef::generate();
         if let Err(error) = check_additional_directories(
             fork.as_str(),
@@ -2978,6 +2998,7 @@ mod tests {
         let queued = QueueItemId::new();
         reply.send(Ok(QueueListing {
             revision: TURN_RUN,
+            delivery: Default::default(),
             entries: vec![QueueEntrySnapshot {
                 id: queued,
                 message_id: None,
@@ -3031,6 +3052,7 @@ mod tests {
             response["result"]["_meta"][META_NAMESPACE][META_QUEUE],
             json!({
                 "revision": TURN_RUN,
+                "delivery": "separate",
                 "items": [{"id": queued, "messageId": null, "lane": "interrupt", "controller": null, "summary": PROMPT_TEXT, "editing": false}],
             })
         );
@@ -3099,6 +3121,7 @@ mod tests {
         };
         reply.send(Ok(QueueListing {
             revision: TURN_RUN,
+            delivery: Default::default(),
             entries: Vec::new(),
         }));
         let reading = held.next();

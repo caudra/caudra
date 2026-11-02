@@ -19,7 +19,8 @@ use caudra_agent::mcp::McpHandle;
 use caudra_agent::mentions::{self, Mention};
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::session::control::{
-    AgentCommand, CancelOutcome, CancelTarget, ControlReply, SessionCommand, SessionControl,
+    AgentCommand, CancelOutcome, CancelTarget, ControlError, ControlReply, SessionCommand,
+    SessionControl, UnsupportedControl,
 };
 use caudra_agent::session::{NativeSubscription, SessionEvent, SessionSnapshot};
 use caudra_agent::tools::ToolRegistry;
@@ -140,7 +141,12 @@ pub(crate) struct SessionState {
 impl SessionState {
     pub(crate) fn adopted(session: AdoptedSession, model_policy: Arc<ModelPolicy>) -> Self {
         Self {
-            owner: Owner::adopted(session.control, session.events, session.resources),
+            owner: Owner::adopted(
+                session.control,
+                session.events,
+                session.resources,
+                session.fork,
+            ),
             mcp: session.mcp,
             current_mode: session.mode,
             plan: None,
@@ -289,6 +295,11 @@ impl SessionState {
             }
         };
         let directive = PromptDirective::of(request.meta.as_ref())?;
+        if directive.delivery == Delivery::Interrupt {
+            return Err(control_error(ControlError::Unsupported(
+                UnsupportedControl::Queue,
+            )));
+        }
         let mut pending = locked(&self.pending);
         if pending.agent_gone {
             return Err(session_ended());

@@ -23,6 +23,7 @@ pub(crate) const META_STEERING: &str = "steering";
 pub(crate) const META_STEERED_INTO: &str = "steeredInto";
 pub(crate) const DELIVERY_STEER: &str = "steer";
 pub(crate) const DELIVERY_QUEUE: &str = "queue";
+pub(crate) const DELIVERY_INTERRUPT: &str = "interrupt";
 pub(crate) const META_MESSAGE_ID: &str = "messageId";
 const MESSAGE_ID_INVALID: &str = "_meta.caudra.messageId takes 16 bytes in base58";
 /// The longest `_meta.promptId` a client may give a prompt, which every
@@ -70,6 +71,7 @@ pub(crate) enum Delivery {
     Steer,
     /// Waits in the session's queue for a turn of its own.
     Queue,
+    Interrupt,
 }
 
 /// What a `session/prompt` asks for in its `_meta`: the id the client gave it,
@@ -103,6 +105,7 @@ impl PromptDirective {
         {
             Some(DELIVERY_STEER) => Delivery::Steer,
             Some(DELIVERY_QUEUE) => Delivery::Queue,
+            Some(DELIVERY_INTERRUPT) => Delivery::Interrupt,
             _ => Delivery::Start,
         };
         let message = caudra

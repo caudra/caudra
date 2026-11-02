@@ -552,6 +552,12 @@ pub enum SessionCommand {
         command: LiveCommand,
         reply: ControlReply<()>,
     },
+    SwitchConversation {
+        task_id: Option<String>,
+        model: Option<String>,
+        thinking: Option<String>,
+        reply: ControlReply<()>,
+    },
     SendInput {
         input: Box<AgentInput>,
         reply: ControlReply<()>,
@@ -692,7 +698,8 @@ impl SessionCommand {
             Self::Conversation {
                 command: LiveCommand::Switch(_),
                 ..
-            } => UnsupportedControl::LiveSwitch,
+            }
+            | Self::SwitchConversation { .. } => UnsupportedControl::LiveSwitch,
             Self::Conversation {
                 command: LiveCommand::RetryNow,
                 ..
@@ -728,6 +735,7 @@ impl SessionCommand {
             Self::Queue(request) => request.reject(error),
             Self::GuideTask { reply, .. } => reply.send(Err(error)),
             Self::Conversation { reply, .. }
+            | Self::SwitchConversation { reply, .. }
             | Self::SendInput { reply, .. }
             | Self::Compact { reply }
             | Self::Run { reply, .. }
@@ -915,6 +923,7 @@ pub struct QueueEntrySnapshot {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueListing {
     pub revision: u64,
+    pub delivery: QueueDelivery,
     pub entries: Vec<QueueEntrySnapshot>,
 }
 
@@ -1029,6 +1038,7 @@ pub enum QueueRequest {
     },
     SetDelivery {
         delivery: QueueDelivery,
+        expected_revision: Option<u64>,
         reply: ControlReply<()>,
     },
     Hold {
@@ -1064,13 +1074,15 @@ impl QueueRequest {
             }
             | Self::Hold {
                 expected_revision, ..
+            }
+            | Self::SetDelivery {
+                expected_revision, ..
             } => *expected_revision,
             Self::List { .. }
             | Self::WithdrawController { .. }
             | Self::Submit { .. }
             | Self::Compact { .. }
-            | Self::Pause { .. }
-            | Self::SetDelivery { .. } => None,
+            | Self::Pause { .. } => None,
         }
     }
 
