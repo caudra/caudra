@@ -75,6 +75,8 @@ When no provider is signed in and neither `-m` nor `default_model` names a model
 
 ACP session ids are Caudra session ids, the same ones the TUI's session picker and `caudra --resume <id>` use. One `caudra acp` process serves every session the editor opens, and a slow session start never holds up the others. Each session runs its own tools, so sessions in different projects or sandboxes run side by side. One Caudra process can own a session at a time, as [Active sessions](/docs/sessions/#active-sessions) describes, so close a session in the editor before you resume it in a terminal, or fork it.
 
+The table describes sessions ACP starts. An ACP host can also share a [native session](#native-session-controls-experimental) without starting another agent or taking ownership from it.
+
 | Method | What it does |
 | --- | --- |
 | `session/new` | Opens a session in the given working directory. |
@@ -120,7 +122,7 @@ A retry also sends `_caudra/session/rewound`. Then every connection, including t
 
 ### Side questions (experimental)
 
-A side question asks about a session's conversation without adding to it, as `/btw` does in the TUI. The answer runs beside any running turn, with read-only tools, and never enters the transcript.
+A side question asks about a session's conversation without adding to it, as `/btw` does in the TUI. The answer runs beside any running turn, with read-only tools, and never enters the transcript. The table describes sessions started by ACP. Shared native sessions use the [native BTW controls](#native-session-controls-experimental) below.
 
 | Method | What it does |
 | --- | --- |
@@ -148,6 +150,76 @@ Both read the session as saved. `source` is `toolOutputs`: the list comes from t
 | `_caudra/mcp/resource/read` | Takes `sessionId`, `server`, and `uri`. Reads the resource and answers `{"contents", "truncated"}`. Each content has `type` (`text` or `blob`), `uri`, optionally `mimeType`, and its `text`, or a blob's base64 `data`. Text stops at 256 KiB in total and blob data at 1 MiB in total. A blob past that comes without `data` |
 
 A read is the user's own, as an `@server:uri` mention in the TUI is, so it asks no approval. The `uri` must be one the server lists or one its templates match, or the read fails with `invalid_params`. A session without MCP servers lists none and fails a read with `invalid_request`.
+
+### Native session controls (experimental)
+
+An ACP host can expose an existing native session through its own controller. Clients load that session by its existing id and share the owner's live conversation, queue, permissions, and questions. The owner still saves the session and controls its lifetime. Closing or disconnecting an ACP connection detaches it and withdraws its unconsumed prompts, without stopping the native owner or another controller's work. This is separate from the read-only [follow](#following-a-session) subscription.
+
+Read `_meta.caudra.features` on the session's new, load, resume, or fork response before offering a control. It lists the controls that session supports, rather than everything the ACP server knows. An unsupported control fails with `invalid_request`, not a successful no-op. A control can also be refused because the session is busy, its target ended, or its runtime is unavailable.
+
+Every request below takes `sessionId`. A `?` marks an optional field. Workflow, automation, goal, and autopilot actions go inside a `request` object.
+
+| Method | Other params | Result |
+| --- | --- | --- |
+| `_caudra/workflow/control` | `request: {action, ...}` from the workflow table below | `{kind, detail?}`, with `kind` such as `catalog`, `started`, `runs`, `run`, `acked`, or `ack` |
+| `_caudra/automation/control` | `request: {action, ...}` from the automation table below | `{kind, detail?}`, with `kind` such as `automations`, `validation`, `automation`, `detail`, `state`, `firings`, or `controls` |
+| `_caudra/goal/control` | `request: {action: "set", condition}`, `{action: "clear"}`, or `{action: "setContinuationLimit", limit}` | Set returns `{status: "started", runId}`, `{status: "pending"}`, or `{status: "refused", reason, detail}`. Clear returns `{cleared}`, the previous condition or `null`. Setting the limit returns `{}` |
+| `_caudra/autopilot/control` | `request: {action: "engage", goal?}` or `{action: "stop"}` | `{engaged, goal}`, where `goal` is a goal-admission result or `null` |
+| `_caudra/session/revert` | `itemId`, `mode: "conversation" \| "files" \| "both"` | `{status}`, one of `applied`, `rewound`, `preview`, `unchanged`, or `refused`. A preview is not an applied revert |
+| `_caudra/session/unrevert` | None | The same status shape as revert |
+| `_caudra/session/liveSwitch` | `taskId?`, `model?`, `thinking?` | `{}`. At least one setting is required. Without `taskId`, it targets the main conversation |
+| `_caudra/session/retryNow` | `taskId?` | `{}`. Wakes the target conversation's current retry delay, rather than sending its last prompt again |
+| `_caudra/session/cancel` | `_meta: {caudra: {runId}}` | `_meta.caudra.cancel` is `{status: "cancelled", runId}`, `{status: "stale", currentRunId}`, or `{status: "idle"}`. A stale id never cancels a later run |
+| `_caudra/btw/ask` | `question`, `taskId?` | `{asideId, runId}`. The native owner chooses the conversation or task context |
+| `_caudra/btw/cancel` | `runId` | `{cancelled}`. The id must name the native aside, so a late stop cannot cancel its replacement |
+
+Native side questions send `_caudra/btw/ended` with their final answer or outcome. They do not yet send `_caudra/btw/update` streaming deltas. `newThread: true` is refused for a native aside rather than silently discarding its thread.
+
+| Workflow `request.action` | Other request fields |
+| --- | --- |
+| `list` | None. Lists the workflow catalog |
+| `start` | `name`, `args?`, `agentBudget?` |
+| `status` | `runId?`. Without it, lists the session's runs |
+| `cancel` | `runId` |
+| `resume` | `runId`, `agentBudget?` |
+| `ack` | `runId`, `revision` |
+
+| Automation `request.action` | Other request fields |
+| --- | --- |
+| `list` | None |
+| `validate`, `disarm`, `inspect` | `name` |
+| `arm` | `name`, `args?` |
+| `setArgs` | `name`, `args` |
+| `setState` | `name`, `state`, `expectedRevision` |
+| `clearState` | `name`, `expectedRevision` |
+| `history` | `name?`, `limit?` |
+| `pause`, `resume` | None |
+
+These action objects reject unknown fields. Automation inspection stays within the attached session, arming uses a manual origin, and these controls cannot grant script trust or shut down a runtime. Response `detail` keeps the native snapshot's field names, such as `run_id`. Workflow and automation errors retain their typed error in `error.data.error`.
+
+A native fork is offered only when the owner can create and retain the child session. It uses the owner's live history, not a saved copy of the parent. Keep the same `cwd` and pass no new MCP servers or additional directories. The fork response supplies the child's id. Its `_meta.caudra.fork` holds `{draft, warning, loadRequired: true}`, so load the child before prompting. Detaching the parent does not detach the child.
+
+### Shared native queues and boundaries
+
+For a session advertising `queue/lanes`, `_caudra/queue/list` returns `{revision, delivery, items}`. Each item has `{id, messageId, lane, controller, summary, editing}`. `messageId` or `controller` can be `null`. A controller has `{id, label}`. The lanes are `submitted`, `queue`, `steer`, `interrupt`, `held`, and `compact`. `delivery` is `separate` or `batch`.
+
+These methods use the queue item's `id`, not a prompt id. Every mutation takes the `expectedRevision` from the last listing, plus `sessionId`.
+
+| Method | Other params | What changes |
+| --- | --- | --- |
+| `_caudra/queue/edit` | `id`, `prompt` | Edits the prompt without discarding its prepared attachments, command context, message id, or controller |
+| `_caudra/queue/remove` | `id` | Removes one entry |
+| `_caudra/queue/move` | `id`, `up` | Moves one entry up or down |
+| `_caudra/queue/admission` | `id`, `admission: "queue" \| "steer" \| "interrupt"` | Changes how the entry is admitted |
+| `_caudra/queue/delivery` | `delivery: "separate" \| "batch"` | Chooses separate turns or a batch for the next turn |
+
+A mutation returns `{outcome, queue}` with the current listing. `outcome.status` is `applied`, `notApplied`, or `stale`. A stale result includes `expectedRevision` and `actualRevision` and changes nothing. An entry open in the native editor returns `notApplied` with `reason: "beingEdited"` and its `id`. Reload the listing instead of retrying an old revision. `_caudra/queue/changed` carries `sessionId` and the same listing fields after an applied remote edit.
+
+Prompts can use `_meta.caudra.delivery: "interrupt"` as well as `queue` and `steer`. Native queue admission keeps the prepared attachments and command context. If a native restart cannot keep that prepared content, a notice names the prompt so it can be resubmitted. `/compact` uses the native compact queue when the session advertises `session/compact`, and its prompt response waits for that compaction to finish. Controller ids and labels identify live submissions and echoes. They are not retained across process restarts.
+
+Both `session/cancel` and `_caudra/session/cancel` accept `_meta.caudra.runId`. Without it, native cancellation withdraws that controller's unconsumed prompts and cancels the current run. A disconnect only withdraws that controller's unconsumed prompts. Another controller's queued prompts remain.
+
+When the native owner replaces its conversation, clients receive `_caudra/session/boundary` with `{sessionId, sequence, epoch, runId, loadRequired: true}`. Clear the old live view and call `session/load` again. The connection receives no further live content until the new replay is attached. `epoch` tracks history rewrites, not every native restart. A restart can advance `sequence` and `runId` without changing `epoch`. If the conversation changes again during replay, load is refused with `-32003` so the client can retry.
 
 ## Config options
 
@@ -208,6 +280,8 @@ A prompt takes text, images, embedded text resources, and PDFs. Caudra cannot pa
 A PDF is a `resource` block whose `mimeType` is `application/pdf` and whose `blob` holds the file in base64. Caudra stores it in the media store and puts it in the request ahead of the prompt's text. A model that cannot read PDFs gets a note in its place with the file's name and page count. The PDFs in one prompt may total 16 MiB. A prompt over that fails with `invalid_params` and `this prompt's PDFs are too large to send`. The pages one request may carry depend on the model, as [`webfetch`](/docs/tools/#webfetch) describes, and fetched and attached PDFs share them. A prompt whose PDFs have more pages fails with `invalid_params` and `this prompt's PDFs have more pages than the model reads in one request`. Caudra counts a PDF's pages from the page objects in the file, or from its size when it cannot read them all, so the count can be higher than the real one.
 
 A client that opted into structured output sees a prompt's PDFs as one more `user_message_chunk` with empty text, under the prompt's `messageId`. Its `_meta.caudra.documents` lists each PDF with `url`, `filename`, `page_count`, and `stored`. `stored` holds the file's `sha256` and `bytes`, and the [media endpoints](/docs/serve/#media-and-html-previews-experimental) serve the file by that hash. The list holds the PDFs sent in the prompt and the ones its resource links and `@` mentions attached. A `session/load` replay sends the chunk after the prompt's text. During a turn, Caudra sends it once the turn has stored the PDFs, after the echo, to every structured client, the prompter's included. Other clients do not receive that chunk.
+
+The cancellation and queue rules below describe sessions started by ACP. Shared native sessions use their owner's [queue and run-fenced cancellation](#shared-native-queues-and-boundaries).
 
 A second prompt to a busy session is refused with `invalid_request` (`-32600`), unless its turn was cancelled, or the prompt steers or waits in the [queue](#prompt-queue-experimental).
 
@@ -278,7 +352,7 @@ Opted-in clients receive these fields under `_meta.caudra` on `tool_call` and `t
 
 ### Extension features
 
-The `initialize` answer to an opted-in client also carries `agentCapabilities._meta.caudra.features`, which names the `_caudra` extensions this Caudra serves. A client can hide the controls for extensions missing from the list. A Caudra that sends no list predates all of them. Clients that did not opt in get no list.
+The `initialize` answer to an opted-in client also carries `agentCapabilities._meta.caudra.features`, which names the server's baseline `_caudra` extensions. Clients that did not opt in get no list at initialization. For an open session, use `_meta.caudra.features` from its new, load, resume, or fork response instead. That list excludes controls its owner does not support and can add the native controls below. A missing feature means the client should hide that control.
 
 | Feature | What it names |
 | --- | --- |
@@ -298,6 +372,14 @@ The `initialize` answer to an opted-in client also carries `agentCapabilities._m
 | `btw` | [Side questions](#side-questions-experimental): `_caudra/btw/*` |
 | `session/changes` | [Changed files](#changed-files-experimental): `_caudra/session/changes` and `_caudra/session/changes/diff` |
 | `mcp/resources` | [MCP resources](#mcp-resources-experimental): `_caudra/mcp/resources` and `_caudra/mcp/resource/read` |
+| `session/new/model` | An explicit model spec in the new-session request's `_meta.caudra.model` |
+| `workflow`, `automation`, `goal`, `autopilot` | The corresponding [native control](#native-session-controls-experimental) method |
+| `session/revert`, `session/unrevert` | Conversation and file restore controls |
+| `session/liveSwitch`, `session/retryNow` | Change the active conversation's model or thinking, or wake its retry delay |
+| `session/compact` | `/compact` through the session's supported compaction path |
+| `session/cancel` | Run-fenced cancellation through `_caudra/session/cancel` |
+| `queue/lanes` | The [revisioned native queue](#shared-native-queues-and-boundaries), including admission and batch delivery |
+| `btw/tasks` | Native side questions targeted at a task |
 
 ### Bounded output pages
 
@@ -357,13 +439,17 @@ The `question` tool becomes a native form in an editor that supports ACP form el
 
 The `request_secret` card becomes a form with a masked field when the editor supports form elicitation, and is refused otherwise. See [Secrets](/docs/secrets/#where-secrets-work).
 
+A shared native session sends its questions as `_caudra/question` requests with `{sessionId, question, subagentId}`. The native `question` object carries `request_id`, `questions`, optional `call_id` and `source`, and optional `delivery`. An omitted delivery means blocking. Otherwise it has `{kind: "deferrable"}` or `{kind: "deferred", task_id, docked}`. Answer the JSON-RPC request with `result: {reply}`. A string reply passes through unchanged, and another JSON value is serialized for the native question to decode. Secret fields must remain masked.
+
+The first native or remote answer wins. Every open copy is dismissed by `$/cancel_request` or `_caudra/request/resolved`, including the winning remote card. `_caudra/question/resolved` carries `{sessionId, requestId, status, by}`, where `status` is `answered` or `closed`. `_caudra/permission/resolved` carries `{sessionId, requestId, by}`. `by` is `"user"`, `"autopilot"`, or `{controller: {label}}`, and is `null` for a closed question. Resolution notifications never contain the answer or secret value.
+
 When several connections share sessions, as in `caudra serve`, a session keeps the client capabilities of the connection that opened it. Which updates it sends and which questions its agent may ask stay the same as other connections attach and leave. A permission prompt or question goes to every attached connection that advertised it can show one, including a connection that attaches while it is open. The first answer settles it, and the other connections get `_caudra/request/resolved`, as does the answering connection when it has a line limit, after any copy of the prompt still queued for it. One asked while no such connection is attached waits for the next. It is answered `cancelled` at once only when no connection can be sent it: every connection attached was too small for even a stand-in, or its session or tool call id alone is longer than any browser connection takes and no stdio connection is attached. A permission prompt or form too large for a connection is never shortened. That connection gets a stand-in marked `_meta.caudra.replaced: true`, which offers only the reject options, or only declining, and any other answer from it counts as `cancelled`. When an update changes what an open prompt shows, each connection with a line limit that was asked the prompt, such as a browser, is asked it again under the same id, as it stands after the update. An update that leaves the prompt as it was asks nobody again. A connection sent only a shortened update gets the stand-in, and its answers count the same way. A stdio connection is never asked the same id twice. A connection that attaches later is asked the prompt as it stands after the update.
 
 When `caudra serve` removes a worktree, it first closes its idle sessions there. Each connection attached to one gets the `_caudra/session/closed` notification, with the `sessionId` and the `worktree`, the path of the worktree being removed. The session is then closed, as after `session/close`. Load it again to go on: [`GET /api/sessions/<id>`](/docs/serve/#api) names the directory it works in once the removal has moved it.
 
 ## Subagents and background tasks
 
-Subagents and background shell commands work as they do in the TUI: a task or shell command the model starts with `background: true` runs in the background, and so does a shell command still running at the [foreground limit](/docs/sessions/#execution-policies). Workflows are not available over ACP. Cancelling a turn cancels its subagents and stops the session's background work. Closing a session stops both too.
+Subagents and background shell commands work as they do in the TUI: a task or shell command the model starts with `background: true` runs in the background, and so does a shell command still running at the [foreground limit](/docs/sessions/#execution-policies). A session advertising `workflow` also offers [workflow controls](#native-session-controls-experimental). Cancelling a turn cancels its subagents and stops the session's background work. Closing a session ACP started stops both too. Closing a shared native session only detaches the connection.
 
 Caudra picks one of three ways to show this work, from the editor's `initialize` request:
 
