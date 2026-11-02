@@ -71,7 +71,16 @@ impl Server {
         let events = self.events.clone();
         let media = MediaStore::new(state.owner.storage());
         let root = (!state.remote).then(|| state.cwd.clone());
+        let policy = self
+            .connections
+            .get(&caller.connection)
+            .and_then(|connection| connection.policy.clone());
         state.owner.dispatch(async move {
+            if let Some(policy) = policy.clone()
+                && let Err(error) = smol::unblock(move || policy.admit_new(&request.cwd)).await
+            {
+                return outbound.reply(caller, Err(error));
+            }
             let receipt = match forking.await {
                 Ok(receipt) => receipt,
                 Err(error) => return outbound.reply(caller, Err(control_error(error))),
@@ -90,6 +99,9 @@ impl Server {
                     .and_then(|session| {
                         if session.resources.session.id() != expected {
                             return Err(internal(&AdoptError::WrongSession));
+                        }
+                        if let Some(policy) = &policy {
+                            policy.admit_mode(&session.resources.permissions.mode())?;
                         }
                         Ok((session, offer))
                     });

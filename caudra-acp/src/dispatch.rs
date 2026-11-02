@@ -27,6 +27,7 @@ use serde_json::value::to_raw_value;
 use serde_json::{Value, json};
 use tracing::{debug, warn};
 
+use crate::adopting::SessionOwnership;
 use crate::asks::{ClientProfile, cancel_unsent, settle};
 use crate::auth::{AUTHENTICATE, auth_method};
 use crate::catalog::{MODELS_FAVORITE, MODELS_LIST};
@@ -35,8 +36,8 @@ use crate::child_work::{
 };
 use crate::errors::{
     INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, internal,
-    invalid_params, invalid_request, params, parse_params, replay_changed, request_cancelled,
-    session_ended, still_replaying, still_stopping, unknown_session,
+    invalid_params, invalid_request, not_served, params, parse_params, replay_changed,
+    request_cancelled, session_ended, still_replaying, still_stopping, unknown_session,
 };
 use crate::follow::Join;
 #[cfg(test)]
@@ -471,6 +472,9 @@ impl Server {
             Ok(checked) => checked,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if let Err(error) = self.require_served(&sid) {
+            return self.respond(caller, Err(error));
+        }
         let queued = Queued {
             from: caller.connection,
             message: raw,
@@ -778,6 +782,9 @@ impl Server {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if let Err(error) = self.require_served(&request.session_id) {
+            return self.respond(caller, Err(error));
+        }
         if matches!(self.sessions.get(&request.session_id), Some(SessionSlot::Active(state)) if matches!(state.owner, Owner::Adopted { .. }))
         {
             return self.fork_adopted(caller, request, before);
@@ -828,6 +835,9 @@ impl Server {
             Ok(target) => target,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if let Err(error) = self.require_served(&target.session_id) {
+            return self.respond(caller, Err(error));
+        }
         let Ok(session) = target.session_id.0.parse::<SessionRef>() else {
             return self.respond(caller, Err(unknown_session(&target.session_id)));
         };
@@ -909,6 +919,13 @@ impl Server {
             Ok(request) => request,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if matches!(self.ownership, SessionOwnership::Adopted(_)) {
+            return self.respond(
+                caller,
+                self.list_adopted(&request)
+                    .map(AgentResponse::ListSessionsResponse),
+            );
+        }
         let Some(connection) = self.reach(caller.connection).cloned() else {
             return;
         };
@@ -935,6 +952,9 @@ impl Server {
             Ok(sid) => sid,
             Err(error) => return self.respond(caller, Err(error)),
         };
+        if let Err(error) = self.require_served(&sid) {
+            return self.respond(caller, Err(error));
+        }
         let Some(connection) = self.reach(caller.connection).cloned() else {
             return;
         };
@@ -981,6 +1001,11 @@ impl Server {
     /// Each start holds a thread until it settles, so past
     /// [`MAX_STARTS_IN_FLIGHT`] the caller is asked to try again instead.
     fn start(&mut self, caller: Caller, session: SessionRef, request: StartRequest) {
+        if matches!(self.ownership, SessionOwnership::Adopted(_))
+            && !matches!(request, StartRequest::New(_))
+        {
+            return self.respond(caller, Err(not_served()));
+        }
         let starting = self
             .sessions
             .values()
@@ -1004,7 +1029,12 @@ impl Server {
                 closes_unclaimed: false,
             },
         );
-        spawn_start(ctx, caller, session, request);
+        match (&self.ownership, request) {
+            (SessionOwnership::Adopted(handoff), StartRequest::New(request)) => {
+                self.create_adopted(ctx, caller, session, request, handoff.clone());
+            }
+            (_, request) => spawn_start(ctx, caller, session, request),
+        }
     }
 
     /// The session takes the profile of the connection that opens it, and
@@ -4758,6 +4788,7 @@ mod tests {
         hub.policy = Some(Arc::new(ConnectionPolicy {
             allow_new_sessions: true,
             roots: Vec::new(),
+            tui_cwd: None,
             max_permission_mode: PermissionMode::Auto,
         }));
         let before = test.session().headless().permissions.mode();

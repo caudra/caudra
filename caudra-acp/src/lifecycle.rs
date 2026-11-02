@@ -1215,7 +1215,7 @@ fn resolve_prompt_profile(
 
 /// `_meta.caudra.model` on a `session/new`, so a session opens on the model
 /// its client chose rather than on the default, which may have no account.
-fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, AcpError> {
+pub(crate) fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, AcpError> {
     let Some(requested) = meta
         .and_then(|meta| meta.get(META_NAMESPACE))
         .and_then(|caudra| caudra.get(META_MODEL))
@@ -1234,7 +1234,7 @@ fn requested_model(ctx: &StartContext, meta: Option<&Meta>) -> Result<Model, Acp
 /// Refuses a start whose model no account can serve before anything is
 /// started for it, so the client is asked to sign in up front rather than
 /// failing the first prompt.
-async fn require_credentials(ctx: &StartContext, model: &Model) -> Result<(), AcpError> {
+pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Result<(), AcpError> {
     let accounts = Arc::clone(&ctx.params.accounts);
     let model = model.clone();
     smol::unblock(move || accounts.check(&model))
@@ -1745,6 +1745,7 @@ mod tests {
             policy: Some(Arc::new(ConnectionPolicy {
                 allow_new_sessions: false,
                 roots: vec![root.path().canonicalize().unwrap()],
+                tui_cwd: None,
                 max_permission_mode: PermissionMode::Auto,
             })),
         };

@@ -15,7 +15,7 @@ use crate::translate::META_NAMESPACE;
 
 const PAGE_SIZE: usize = 100;
 pub(crate) const RELATIVE_CWD: &str = "cwd must be an absolute path";
-const INVALID_CURSOR: &str = "cursor was not issued by session/list";
+pub(crate) const INVALID_CURSOR: &str = "cursor was not issued by session/list";
 const ARCHIVED_NOT_BOOLEAN: &str = "_meta.caudra.archived must be true or false";
 const UNTITLED: &str = "Untitled session";
 /// Asks a listing for the archived sessions alone.
@@ -105,7 +105,7 @@ pub(crate) fn rfc3339(seconds: u64) -> Option<String> {
 }
 
 /// Whether `_meta.caudra.archived` asks for the archived sessions alone.
-fn archived_only(meta: Option<&Meta>) -> Result<bool, AcpError> {
+pub(crate) fn archived_only(meta: Option<&Meta>) -> Result<bool, AcpError> {
     match meta
         .and_then(|meta| meta.get(META_NAMESPACE))
         .and_then(|caudra| caudra.get(META_ARCHIVED))

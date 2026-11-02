@@ -33,6 +33,7 @@ use smol::{Timer, future};
 use tempfile::TempDir;
 use tracing::subscriber;
 
+use crate::adopting::SessionOwnership;
 use crate::asks::{ClientProfile, ClientUpdates};
 use crate::btw::Btw;
 use crate::child_work::Children;
@@ -604,6 +605,7 @@ impl TestServer {
         let server = Server {
             connections: HashMap::from([(ConnectionId::TEST, connection)]),
             hosting: Hosting::Single,
+            ownership: SessionOwnership::Spawned,
             default_model: params.model.clone(),
             params: Arc::new(params),
             storage: state_dir(),

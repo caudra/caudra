@@ -58,6 +58,32 @@ pub struct Adoption {
     pub(crate) events: WeakSender<Incoming>,
 }
 
+/// Registers native sessions without keeping their ACP host alive.
+#[derive(Clone)]
+pub struct Adopter {
+    pub(crate) events: WeakSender<Incoming>,
+}
+
+impl Adopter {
+    pub fn adopt(
+        &self,
+        session: AdoptedSession,
+    ) -> impl Future<Output = Result<Adoption, AdoptError>> + Send + use<> {
+        let (reply, answer) = flume::bounded(1);
+        let sent = self.events.upgrade().is_some_and(|events| {
+            events
+                .send(Incoming::Adopt(Box::new(session), reply))
+                .is_ok()
+        });
+        async move {
+            if !sent {
+                return Err(AdoptError::Closed);
+            }
+            answer.recv_async().await.unwrap_or(Err(AdoptError::Closed))
+        }
+    }
+}
+
 impl Drop for Adoption {
     fn drop(&mut self) {
         if let Some(events) = self.events.upgrade() {

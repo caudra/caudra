@@ -12,6 +12,10 @@ pub(crate) const PROMPT_ACTIVE: &str = "session already has an active prompt";
 pub(crate) const STEER_COMPACT: &str = "a running turn cannot be steered with /compact";
 pub(crate) const REQUEST_CANCELLED: &str = "request cancelled";
 pub(crate) const UNKNOWN_SESSION: &str = "unknown session";
+pub(crate) const NOT_SERVED: &str = "session is not served by this process";
+pub(crate) const NOT_SERVED_KIND: &str = "not_served";
+pub(crate) const TUI_DIRECTORY: &str = "This TUI serves only";
+pub(crate) const TUI_DIRECTORY_KIND: &str = "tui_directory";
 pub(crate) const SESSION_ENDED: &str = "session ended";
 pub(crate) const SHUTTING_DOWN: &str = "the ACP server is shutting down";
 pub(crate) const START_FAILED: &str = "session start failed unexpectedly";
@@ -97,6 +101,23 @@ pub(crate) fn unknown_session(id: &SessionId) -> AcpError {
     AcpError::new(
         ErrorCode::ResourceNotFound.into(),
         format!("{UNKNOWN_SESSION}: {id}"),
+    )
+}
+
+pub(crate) fn not_served() -> AcpError {
+    described(
+        ErrorCode::ResourceNotFound,
+        NOT_SERVED,
+        json!({ DATA_DETAILS: NOT_SERVED, DATA_KIND: NOT_SERVED_KIND }),
+    )
+}
+
+pub(crate) fn tui_directory(cwd: &Path) -> AcpError {
+    let text = format!("{TUI_DIRECTORY} {}", cwd.display());
+    described(
+        ErrorCode::InvalidParams,
+        &text,
+        json!({ DATA_DETAILS: text, DATA_KIND: TUI_DIRECTORY_KIND, "cwd": cwd }),
     )
 }
 

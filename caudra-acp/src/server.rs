@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::AcpParams;
 use crate::activity::ActivitySink;
+use crate::adopting::{Created, NewSessionHandoff, SessionOwnership};
 use crate::asks::ClientProfile;
 use crate::auth::AuthOutcome;
 use crate::claims::{
@@ -37,7 +38,7 @@ use crate::lifecycle::{
     close_session, close_unrun, spawn_quiet_close, stop_on,
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
-use crate::owner::{AdoptError, AdoptedSession, Adoption, Owner};
+use crate::owner::{AdoptError, AdoptedSession, Adopter, Adoption, Owner};
 use crate::policy::ConnectionPolicy;
 use crate::session::SessionState;
 use crate::transport::{
@@ -60,6 +61,7 @@ type Output = Box<dyn AsyncWrite + Unpin + Send>;
 pub(crate) enum Incoming {
     Adopt(Box<AdoptedSession>, Sender<Result<Adoption, AdoptError>>),
     Forked(Box<Forked>),
+    Created(Box<Created>),
     Withdraw {
         session: SessionId,
         outbound: Outbound,
@@ -253,6 +255,7 @@ pub(crate) enum Stop {
 pub(crate) struct Server {
     pub(crate) connections: HashMap<ConnectionId, Connection>,
     pub(crate) hosting: Hosting,
+    pub(crate) ownership: SessionOwnership,
     pub(crate) params: Arc<AcpParams>,
     pub(crate) storage: StateDir,
     pub(crate) model_specs: Vec<String>,
@@ -395,6 +398,25 @@ pub fn host(params: AcpParams, storage: StateDir, activity: Option<ActivitySink>
 }
 
 impl AcpHost {
+    /// Serves only sessions registered by their owner. Stored sessions cannot
+    /// be opened, and new sessions are handed back to the owner, never spawned here.
+    pub fn adopting(
+        params: AcpParams,
+        storage: StateDir,
+        activity: Option<ActivitySink>,
+        new_session: Option<NewSessionHandoff>,
+    ) -> Self {
+        Self::start_as(
+            params,
+            storage,
+            Discovery::Live,
+            CONNECTION_BUDGET_BYTES,
+            STOP_WITHIN,
+            activity,
+            SessionOwnership::Adopted(new_session),
+        )
+    }
+
     #[cfg(feature = "test-support")]
     pub fn without_discovery(params: AcpParams, storage: StateDir) -> Self {
         Self::start(
@@ -415,6 +437,26 @@ impl AcpHost {
         stop_within: Duration,
         activity: Option<ActivitySink>,
     ) -> Self {
+        Self::start_as(
+            params,
+            storage,
+            discovery,
+            budget,
+            stop_within,
+            activity,
+            SessionOwnership::Spawned,
+        )
+    }
+
+    fn start_as(
+        params: AcpParams,
+        storage: StateDir,
+        discovery: Discovery,
+        budget: usize,
+        stop_within: Duration,
+        activity: Option<ActivitySink>,
+        ownership: SessionOwnership,
+    ) -> Self {
         let (events, inbox) = flume::unbounded();
         if discovery == Discovery::Live {
             discover_models(Arc::clone(&params.model_policy), events.downgrade());
@@ -427,6 +469,7 @@ impl AcpHost {
         );
         server.stop_within = stop_within;
         server.activity = activity;
+        server.ownership = ownership;
         Self {
             events,
             served: Some(smol::spawn(server.serve(inbox))),
@@ -495,11 +538,12 @@ impl AcpHost {
         &self,
         session: AdoptedSession,
     ) -> impl Future<Output = Result<Adoption, AdoptError>> + Send + use<> {
-        let (reply, answer) = flume::bounded(1);
-        let sent = self.events.send(Incoming::Adopt(Box::new(session), reply));
-        async move {
-            sent.map_err(|_| AdoptError::Closed)?;
-            answer.recv_async().await.unwrap_or(Err(AdoptError::Closed))
+        self.adopter().adopt(session)
+    }
+
+    pub fn adopter(&self) -> Adopter {
+        Adopter {
+            events: self.events.downgrade(),
         }
     }
 
@@ -675,6 +719,7 @@ impl Server {
         let server = Self {
             connections: HashMap::new(),
             hosting,
+            ownership: SessionOwnership::Spawned,
             model_specs: params.accounts.model_specs(),
             favorites: Vec::new(),
             default_model: params.model.clone(),
@@ -759,6 +804,7 @@ impl Server {
             Incoming::Replayed(outcome) => self.settle_replay(*outcome),
             Incoming::SettingsSelected(outcome) => self.settle_settings(*outcome),
             Incoming::Forked(outcome) => self.settle_fork(*outcome),
+            Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Closed(outcome) => self.settle_close(*outcome),
             Incoming::StillStopping(of) => self.settle_still_stopping(of),
             Incoming::Inbound(from, Inbound::Message(raw)) => self.handle_message(from, raw),
@@ -800,6 +846,7 @@ impl Server {
                 let _ = reply.send(self.adopt(*session));
             }
             Incoming::Forked(outcome) => self.settle_fork(*outcome),
+            Incoming::Created(outcome) => self.settle_created(*outcome),
             Incoming::Withdraw { session, outbound } => self.withdraw(session, &outbound),
             Incoming::Connected(connection, streams, max_line, policy) => {
                 self.connect(connection, *streams, max_line, policy);

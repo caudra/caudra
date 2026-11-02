@@ -107,6 +107,7 @@ fn node_parts(
         ConnectionPolicy {
             allow_new_sessions: policy.allow_new_sessions,
             roots: policy.roots.paths().to_vec(),
+            tui_cwd: None,
             max_permission_mode: policy.max_permission_mode.clone(),
         },
     ));

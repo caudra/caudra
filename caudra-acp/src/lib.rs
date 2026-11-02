@@ -1,5 +1,6 @@
 mod activity;
 mod adopted;
+mod adopting;
 mod asks;
 mod auth;
 mod btw;
@@ -72,11 +73,13 @@ use flume::Sender;
 use lifecycle::{StartHook, ThreadHook};
 
 pub use activity::{ActivityChange, ActivitySink, SessionActivity};
+pub use adopting::{NewSession, NewSessionHandoff};
 pub use auth::{AcpAccounts, check_credentials};
 pub use claims::{Activity, IdleClose, WorktreeClaim};
 pub use outbound::ConnectionId;
 pub use owner::{
-    AdoptError, AdoptedSession, Adoption, ForkFuture, ForkHandoff, SessionResources, SessionView,
+    AdoptError, AdoptedSession, Adopter, Adoption, ForkFuture, ForkHandoff, SessionResources,
+    SessionView,
 };
 pub use policy::ConnectionPolicy;
 pub use server::{AcpHost, host};
