@@ -44,7 +44,7 @@ use caudra_storage::sessions::{
     PendingConversationRevert, SessionArrangement, SessionDatabase, SessionError, SessionLease,
     SessionLocation, SessionMeta, StoredImage, StoredMode, StoredPasteRange, StoredPlanTarget,
     StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt, StoredSubagent,
-    StoredSubagentOutcome, StoredSubagentTaskSpec,
+    StoredSubagentOutcome, StoredSubagentTaskSpec, private_sessions,
 };
 use caudra_storage::worktrees::{self, CheckoutSessions};
 use flume::{Receiver, TryRecvError};
@@ -1144,7 +1144,11 @@ impl App {
 
     fn prepare_session_reset(&self) -> Result<PreparedSessionReset, String> {
         let replacement = self.replacement_session()?;
-        let lease = SessionLease::acquire(&self.storage, replacement.id).map_err(reserve_failed)?;
+        let private = private_sessions(&self.storage)
+            .map_err(reserve_failed)?
+            .contains(&self.state.session.id);
+        let lease = SessionLease::acquire_private(&self.storage, replacement.id, private)
+            .map_err(reserve_failed)?;
         Ok(self.prepared_reset(replacement, lease))
     }
 

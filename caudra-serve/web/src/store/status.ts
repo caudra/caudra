@@ -103,6 +103,10 @@ export function createStatusSlice(deps: StatusDeps): StateCreator<AppState, [], 
             : {}),
         })
         routeOwners([event.status])
+        if (!previous || previous.holder !== event.status.holder || previous.node !== event.status.node) {
+          void get().refreshProjects()
+          void get().refreshSessions()
+        }
       } else if (event.kind === NODE_EVENT) {
         get().hearNodes(event.presences)
       } else if (event.kind === RENEW_EVENT) {

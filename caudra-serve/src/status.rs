@@ -40,7 +40,7 @@ use crate::lifetime::{Hold, Lifetime};
 use crate::link::{InstanceView, LinkHub};
 use crate::node::SELF_NODE;
 use crate::routes::AppState;
-use crate::sessions::split_holders;
+use crate::sessions::{SessionVisibility, split_holders};
 
 pub(crate) const STATUS_PATH: &str = "/api/status";
 /// The most subagents a session lists; the rest it only counts.
@@ -385,6 +385,7 @@ struct Sources {
 /// The sessions open anywhere as last asked.
 #[derive(Default)]
 struct Seen {
+    visible: SessionVisibility,
     own: HashSet<CaudraId>,
     stopping: HashSet<CaudraId>,
     elsewhere: Vec<CaudraId>,
@@ -510,8 +511,15 @@ impl Sources {
         let terminals = Arc::clone(&self.feed.0.terminals);
         let asked_at = Instant::now();
         polls.spawn_blocking(move || {
-            let (own, elsewhere) = split_holders(|| session_holders(&state_dir), host.as_ref());
-            let visible = host.session_visibility();
+            let visible = host
+                .session_visibility()
+                .snapshot(&state_dir)
+                .unwrap_or_else(|error| {
+                    tracing::error!(%error, "could not read session visibility");
+                    SessionVisibility::Only(HashSet::new())
+                });
+            let (own, elsewhere) =
+                split_holders(|| session_holders(&state_dir), host.as_ref(), &visible);
             let stopping = if own.is_empty() {
                 HashSet::new()
             } else {
@@ -528,6 +536,7 @@ impl Sources {
                     .into_iter()
                     .filter(|session| visible.contains(session.id))
                     .collect(),
+                visible,
             };
             (asked_at, seen)
         });
@@ -612,6 +621,7 @@ impl Seen {
                 statuses.insert(status.session, status);
             }
         }
+        statuses.retain(|session, _| self.visible.contains(*session));
         statuses
     }
 }
@@ -733,7 +743,7 @@ mod tests {
 
     use axum::body::to_bytes;
     use caudra_agent::peers::MAX_LABEL_BYTES;
-    use caudra_storage::sessions::OpenSession;
+    use caudra_storage::sessions::{OpenSession, SessionLease};
     use caudra_terminal_host::status::BlockKind;
     use http::Method;
     use reqwest::Response as Reply;
@@ -1047,6 +1057,24 @@ mod tests {
         );
         host.show_only([]);
         assert!(Events::open(&server).snapshot(&server).is_empty());
+    }
+
+    #[test]
+    fn privacy_removes_live_status_as_an_ordinary_close_and_public_restores_it() {
+        let id = CaudraId::generate();
+        let (server, feed, terminals) = serve(vec![id], SERVE_LIMITS);
+        let lease = SessionLease::acquire(&server.state_dir, id).unwrap();
+        feed.hosted(id, working());
+        terminals.list(vec![listed(id, blocked())]);
+        let mut events = Events::open(&server);
+        let [public]: [SessionStatus; 1] = events.snapshot(&server).try_into().unwrap();
+        lease.set_private(true).unwrap();
+        assert_eq!(events.change(&server), public.closed());
+        assert!(Events::open(&server).snapshot(&server).is_empty());
+        lease.set_private(false).unwrap();
+        let restored = events.change(&server);
+        assert_eq!(restored.session, public.session);
+        assert_eq!(restored.holder, public.holder);
     }
 
     #[test]

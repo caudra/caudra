@@ -252,6 +252,12 @@ const = "PROTOCOL_VERSION"
 kind = "protocol"
 
 [[tracked]]
+name = "session-lease-owner"
+path = "caudra-storage/src/sessions/lease.rs"
+const = "LEASE_OWNER_VERSION"
+kind = "record"
+
+[[tracked]]
 name = "browser-stream-protocol"
 path = "caudra-browser/src/wire.rs"
 const = "STREAM_PROTOCOL_VERSION"

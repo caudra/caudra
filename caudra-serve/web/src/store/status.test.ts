@@ -100,6 +100,7 @@ function statusStore(answers: (() => Promise<Response>)[]) {
       return () => undefined
     },
   })
+  store.setState({ refreshProjects: async () => undefined, refreshSessions: async () => undefined })
   return { store, timers }
 }
 
@@ -170,6 +171,29 @@ test("a session open nowhere drops out", async () => {
   opened.send(frame(STATUS_EVENT, status("s1", null, null)))
 
   await until(() => !Object.hasOwn(store.getState().statuses, "s1"))
+})
+
+test("holder changes refresh session and project lists, ordinary activity does not", async () => {
+  const opened = stream()
+  const { store } = statusStore([async () => opened.response])
+  let projects = 0
+  let sessions = 0
+  store.setState({
+    refreshProjects: async () => { projects++ },
+    refreshSessions: async () => { sessions++ },
+  })
+  store.getState().followStatus()
+  opened.send(frame(SNAPSHOT_EVENT, [status("s1", "working")]))
+  opened.send(frame(STATUS_EVENT, status("s1", "idle")))
+  await until(() => store.getState().statuses.s1?.state === "idle")
+  expect([projects, sessions]).toEqual([0, 0])
+  opened.send(frame(STATUS_EVENT, status("s1", null, null)))
+  await until(() => !Object.hasOwn(store.getState().statuses, "s1"))
+  expect([projects, sessions]).toEqual([1, 1])
+  opened.send(frame(STATUS_EVENT, status("s1", "idle", "terminal")))
+  await until(() => store.getState().statuses.s1?.holder === "terminal")
+  expect([projects, sessions]).toEqual([2, 2])
+  store.getState().stopStatus()
 })
 
 test("reconnects back off to a cap, and start over once a stream opens", async () => {

@@ -692,7 +692,7 @@ impl SessionRuntime {
     /// its current id: a new id lists anew, so a session left behind is no
     /// longer listed.
     fn report_presence(&mut self, host: &PeerHost) {
-        if !lists_status(&self.app) {
+        if self.lease.is_private() || !lists_status(&self.app) {
             self.presence = None;
             return;
         }
@@ -1420,6 +1420,10 @@ impl SessionRuntime {
         only_tab: bool,
         ctx: &SpawnCtx,
     ) -> ReleaseProgress {
+        if self.lease.is_private() {
+            release.refuse(UNKNOWN_SESSION.into());
+            return ReleaseProgress::Ended;
+        }
         match mem::replace(&mut release.stage, Stage::Asked) {
             Stage::Saving(saving) => {
                 return self.finish_release_save(
@@ -2167,6 +2171,21 @@ mod tests {
             let (request, answer) =
                 ReleaseRequest::asked(runtime.id(), when, SystemTime::now() + WAIT);
             (Release::new(request), answer)
+        }
+
+        #[test_case(ReleaseWhen::Idle; "idle")]
+        #[test_case(ReleaseWhen::Now; "now")]
+        fn private_tabs_refuse_peer_release_without_naming_privacy(when: ReleaseWhen) {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (release, answer) = asked(&runtime, when);
+            runtime.lease.set_private(true).unwrap();
+            assert!(matches!(
+                runtime.advance_release(release, None, false, &ctx),
+                ReleaseProgress::Ended
+            ));
+            assert_eq!(answer.try_recv(), Ok(Err(UNKNOWN_SESSION.into())));
+            assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
+            runtime.handles.cancel();
         }
 
         /// Holds the writer on a job of its own until the sender sends.

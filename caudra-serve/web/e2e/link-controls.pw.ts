@@ -54,7 +54,7 @@ async function stop(child: ChildProcess) {
   try { await ended } finally { clearTimeout(force) }
 }
 
-test("a same-state TUI accepts linked prompts and approvals, then Take over after unlinking", async ({ page }, info) => {
+test("a same-state TUI accepts linked control, hides private tabs, and offers Take over after unlinking", async ({ page }, info) => {
   test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
   test.setTimeout(90_000)
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -106,7 +106,8 @@ allow_new_sessions = false
                 observed.linkStatuses = Object.fromEntries((JSON.parse(data) as SessionStatus[]).map((status) => [status.session, status]))
               } else if (event === "status") {
                 const status = JSON.parse(data) as SessionStatus
-                observed.linkStatuses[status.session] = status
+                if (status.holder === null) delete observed.linkStatuses[status.session]
+                else observed.linkStatuses[status.session] = status
               }
             }
           }
@@ -168,6 +169,32 @@ allow_new_sessions = false
     expect(new URL(route.url).searchParams.get("node")).toBe(status.node)
     expect(new URL(route.url).searchParams.get("instance")).toBe(status.held_by!.instance)
     await expect(page.getByTestId("held-banner")).toHaveCount(0)
+
+    const row = page.locator(`[data-testid="session-row"][data-session-id="${status.session}"]`)
+    const phone = info.project.name === "phone"
+    if (phone) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+    await expect(row).toBeVisible()
+    command("/link private")
+    await expect.poll(() => page.evaluate((id) => window.linkStatuses[id], status.session)).toBeUndefined()
+    await expect(row).toHaveCount(0)
+    const hidden = await page.evaluate(async ({ id, key }) => {
+      const headers = { Authorization: `Bearer ${localStorage.getItem(key)}` }
+      const detail = await fetch(`/api/n/self/sessions/${id}`, { headers })
+      const held = await fetch("/api/n/self/sessions/held", { headers }).then((response) => response.json())
+      const projects = await fetch("/api/n/self/projects", { headers }).then((response) => response.json())
+      return { detail: detail.status, held, projects }
+    }, { id: status.session, key: DEVICE_TOKEN })
+    expect(hidden.detail).toBe(404)
+    expect(hidden.held).not.toContainEqual(expect.objectContaining({ id: status.session }))
+    expect(JSON.stringify(hidden.projects)).not.toContain(status.session)
+    if (phone) await page.keyboard.press("Escape")
+    await page.goto(`/sessions/${status.session}`)
+    await expect(page.getByTestId("held-banner")).toHaveCount(0)
+    await expect(page.getByText(IMAGE_REPLY, { exact: true })).toHaveCount(0)
+    command("/link public")
+    await expect.poll(owner).toMatchObject({ session: status.session, held_by: { pid } })
+    await page.goto(`/sessions/${status.session}`)
+    await expect(page.getByText(NODE_REPLY, { exact: true })).toBeVisible()
 
     command("/link off")
     await expect.poll(() => page.evaluate((id) => window.linkStatuses[id], status.session)).toMatchObject({ node: "self", holder: "terminal" })

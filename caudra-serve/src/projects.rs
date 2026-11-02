@@ -599,7 +599,11 @@ impl SessionDirectories {
             let host = Arc::clone(&self.host);
             async move {
                 task::spawn_blocking(move || {
-                    if !host.session_visibility().contains(session) {
+                    if !host
+                        .session_visibility()
+                        .snapshot(&storage)?
+                        .contains(session)
+                    {
                         return Ok(None);
                     }
                     Ok(SessionDatabase::open_state(&storage)?.session_cwd(session)?)
@@ -809,7 +813,7 @@ impl Projects {
             state::get(&self.storage, SCOPE_GLOBAL, ADDED_PROJECTS)?.unwrap_or_default();
         let open = self.host.open_sessions().unwrap_or_default();
         let sessions = SessionDatabase::open_state(&self.storage)?.local_session_locations()?;
-        let visible = self.host.session_visibility();
+        let visible = self.host.session_visibility().snapshot(&self.storage)?;
         let mut found: BTreeMap<PathBuf, Found> = BTreeMap::new();
         let directories = added.iter().map(PathBuf::as_path).chain(
             open.iter()
@@ -912,8 +916,9 @@ impl Projects {
                 carry: false,
             },
         )?;
+        let visible = self.host.session_visibility().snapshot(&self.storage)?;
         if let Err(error) = recorded::reconcile_repository_where(&self.storage, &repository, |id| {
-            self.host.session_visibility().contains(id)
+            visible.contains(id)
         }) {
             tracing::warn!(%error, root = %created.root.display(), "could not record worktrees");
         }
@@ -974,6 +979,13 @@ impl Projects {
                 })?;
         let bare = project.root == repository.as_path();
         let leaving = self.leaving(&worktree.root, &project.root, bare)?;
+        let visible = self.host.session_visibility().snapshot(&self.storage)?;
+        if leaving
+            .iter()
+            .any(|leaving| !visible.contains(leaving.session().id))
+        {
+            return Err(ProjectError::UnknownWorktree(worktree_id.to_owned()));
+        }
         let holding = self.hold(&name, &worktree.root, leaving, &claim)?;
         removing.moving(holding.moves.iter().map(|moving| moving.lease.id()));
         #[cfg(test)]
@@ -1975,6 +1987,25 @@ mod tests {
         );
         assert!(created.root.is_dir());
         assert_eq!(fixture.cwd_of(id), created.root);
+    }
+
+    #[test]
+    fn a_worktree_with_a_private_session_stays_without_naming_the_session() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(MAIN);
+        let created = fixture.create(&main, Some(BRANCH));
+        let id = fixture.session_in(&created.root);
+        let lease = SessionLease::acquire_private(&fixture.state_dir, id, true).unwrap();
+        let error = fixture.projects.remove(&created.id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            ProjectError::UnknownWorktree(created.id.clone()).to_string()
+        );
+        assert!(created.root.is_dir());
+        assert_eq!(fixture.cwd_of(id), created.root);
+        drop(lease);
+        fixture.projects.remove(&created.id).unwrap();
+        assert_eq!(fixture.cwd_of(id), main);
     }
 
     /// A terminal holds the worktree it started in, at its root, in a

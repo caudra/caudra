@@ -5,7 +5,9 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionRef;
-use caudra_storage::sessions::{ListingKey, SessionDatabase, SessionListing, SessionPreview};
+use caudra_storage::sessions::{
+    ListingKey, SessionDatabase, SessionListing, SessionPreview, private_sessions,
+};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tracing::warn;
@@ -35,7 +37,7 @@ pub(crate) fn list_sessions(
         cwd => cwd.map(Path::to_string_lossy),
     };
     let archived = archived_only(request.meta.as_ref())?;
-    let after = request
+    let mut after = request
         .cursor
         .as_deref()
         .map(|cursor| {
@@ -45,9 +47,19 @@ pub(crate) fn list_sessions(
         })
         .transpose()?;
     let database = SessionDatabase::open_state(storage).map_err(|error| internal(&error))?;
-    let mut page = database
-        .local_session_page(cwd.as_deref(), archived, after.as_ref(), PAGE_SIZE + 1)
-        .map_err(|error| internal(&error))?;
+    let private = private_sessions(storage).map_err(|error| internal(&error))?;
+    let mut page = Vec::new();
+    loop {
+        let rows = database
+            .local_session_page(cwd.as_deref(), archived, after.as_ref(), PAGE_SIZE + 1)
+            .map_err(|error| internal(&error))?;
+        let last_page = rows.len() <= PAGE_SIZE;
+        after = rows.last().map(SessionListing::key);
+        page.extend(rows.into_iter().filter(|row| !private.contains(&row.id)));
+        if last_page || page.len() > PAGE_SIZE {
+            break;
+        }
+    }
     let next_cursor = if page.len() > PAGE_SIZE {
         page.truncate(PAGE_SIZE);
         page.last().map(|row| row.key().to_string())
@@ -119,6 +131,7 @@ pub(crate) fn archived_only(meta: Option<&Meta>) -> Result<bool, AcpError> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::thread;
 
     use caudra_agent::StoredSession;
     use caudra_providers::{Message, expand_message};
@@ -127,10 +140,10 @@ mod tests {
     use test_case::test_case;
 
     use caudra_storage::id::CaudraId;
-    use caudra_storage::sessions::{Pin, SessionArrangement};
+    use caudra_storage::sessions::{Pin, SessionArrangement, SessionLease, hold_lease_catalog};
 
     use super::*;
-    use crate::test_support::{FIXTURE_SESSION_ID, OFFLINE_SPEC, web_fixture};
+    use crate::test_support::{FIXTURE_SESSION_ID, FRAME_TIMEOUT, OFFLINE_SPEC, web_fixture};
 
     const PROJECT: &str = "/project";
     const ELSEWHERE: &str = "/elsewhere";
@@ -378,6 +391,88 @@ mod tests {
             .map(|info| info.session_id.clone())
             .collect();
         assert_eq!(paged, saved);
+    }
+
+    #[test_case(false; "unarchived")]
+    #[test_case(true; "archived")]
+    fn private_leases_are_excluded_before_paging_and_restore_when_released(archived: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let mut public = Vec::new();
+        let mut private = Vec::new();
+        for offset in 0..=PAGE_SIZE as u64 {
+            let id = save(&storage, PROJECT, UPDATED_AT + offset, TITLE);
+            arrange(&storage, &id, None, archived);
+            public.push(id);
+            let hidden = save(&storage, PROJECT, UPDATED_AT + offset, TITLE);
+            arrange(&storage, &hidden, Some(PIN_PLACE), archived);
+            private.push(
+                SessionLease::acquire_private(
+                    &storage,
+                    hidden.0.parse::<SessionRef>().unwrap().id(),
+                    true,
+                )
+                .unwrap(),
+            );
+        }
+        public.reverse();
+        let request = asking_archived(json!(archived));
+        let first = listed(&storage, request.clone());
+        assert_eq!(first.sessions.len(), PAGE_SIZE);
+        let second = listed(&storage, request.clone().cursor(first.next_cursor));
+        assert!(second.next_cursor.is_none());
+        let ids: Vec<_> = first
+            .sessions
+            .into_iter()
+            .chain(second.sessions)
+            .map(|session| session.session_id)
+            .collect();
+        assert_eq!(ids, public);
+        let restored = SessionId::from(SessionRef::from(private[0].id()).to_string());
+        private[0].set_private(false).unwrap();
+        assert!(
+            listed(&storage, request.clone())
+                .sessions
+                .iter()
+                .any(|row| row.session_id == restored)
+        );
+        drop(private);
+        assert!(
+            listed(&storage, request)
+                .sessions
+                .iter()
+                .all(|row| !public.contains(&row.session_id))
+        );
+    }
+
+    #[test]
+    fn a_private_catalog_lock_refuses_listing_without_hanging_or_revealing_sessions() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let hidden = save(&storage, PROJECT, UPDATED_AT, TITLE);
+        let _lease = SessionLease::acquire_private(
+            &storage,
+            hidden.0.parse::<SessionRef>().unwrap().id(),
+            true,
+        )
+        .unwrap();
+        let catalog = hold_lease_catalog(&storage).unwrap();
+        let error = thread::scope(|scope| {
+            let (sender, receiver) = flume::bounded(1);
+            let storage = &storage;
+            scope.spawn(move || {
+                sender
+                    .send(list_sessions(storage, &ListSessionsRequest::new()))
+                    .unwrap();
+            });
+            let result = receiver.recv_timeout(FRAME_TIMEOUT);
+            drop(catalog);
+            result.unwrap().unwrap_err()
+        });
+        assert_eq!(error.code, AcpError::internal_error().code);
+        let wire = serde_json::to_string(&error).unwrap();
+        assert!(!wire.contains(TITLE));
+        assert!(!wire.contains(hidden.0.as_ref()));
     }
 
     #[test_case(ListSessionsRequest::new().cwd(PathBuf::from("relative/project")), RELATIVE_CWD ; "relative_cwd")]

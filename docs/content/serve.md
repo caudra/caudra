@@ -506,7 +506,7 @@ The hub reaches only the tabs this TUI has open and shares. A fork opens a nativ
 | `/link <invitation>` | Pair with the hub using its one-time invitation, without saving the invitation in input history. Start linking if the hub matches this TUI's selection and linking is on |
 | `/link off` | Refuse remote requests locally, close this instance's links and chat, terminal, and browser sockets, and stop dialing. Other TUIs keep their links |
 | `/link on` | Resume dialing the selected hubs with the same process and policy |
-| `/link private` | Hide the current tab from every linked hub without stopping it |
+| `/link private` | Hide the current tab from every browser and hub while the TUI holds it, without stopping it |
 | `/link public` | Share the current tab again |
 | `/link pause` | Refuse remote changes while keeping reads and native controls available |
 | `/link resume` | Allow remote changes again within the policy |
@@ -514,6 +514,8 @@ The hub reaches only the tabs this TUI has open and shares. A fork opens a nativ
 The status bar shows linked chat viewers, or **off**, **paused**, **offline**, or **private**. Each ACP chat connection to this TUI counts as a viewer. Opening its tab in the browser increases the count; the hub connection alone does not. Click the indicator for details. Notices for remote prompts and answers name the controller, without copying the answer into the notice.
 
 Off, pause, and tab privacy survive `/reload` in memory, but are not saved across a process restart. Use `[link]` for persistent policy. Making a tab private also survives an agent respawn. An existing remote view loses that tab and gets no later events. Turning linking off closes its sockets with code `1008` and reason `linking turned off in the TUI`. It leaves native sessions running. A revoked hub is not retried by `/link on`.
+
+A private tab is absent from session lists, search, status, and Take over, including on a server that shares its state directory. Requests for it answer as if it did not exist. `/link public` restores access. Privacy lasts only while the TUI holds the tab open. After the tab closes or the TUI exits, it is a normal saved session again. If Caudra cannot publish the privacy change to its state directory, it refuses the command.
 
 A different state directory, including another `XDG_STATE_HOME`, user, or Caudra namespace, has its own node identity and paired hubs. It does not link to this directory's local server automatically. Each TUI dials its hubs directly and opens no inbound port for linking.
 

@@ -24,7 +24,7 @@ use caudra_providers::model::Model;
 use caudra_providers::{HistoryItem, ThinkingConfig};
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::permission_state::PermissionRuleRecord;
-use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease};
+use caudra_storage::sessions::{PermissionMode, SessionError, SessionLease, private_sessions};
 use caudra_storage::workspace_binding::StoredWorkspaceBinding;
 use caudra_storage::{StateDir, StorageError};
 use flume::{SendError, Sender};
@@ -596,7 +596,7 @@ pub(crate) fn spawn_quiet_close(
 /// Deletes under the session's lease, as the TUI does, so no other process
 /// writes the session back meanwhile.
 fn delete_stored(storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
-    let _lease = SessionLease::acquire(storage, session.id()).map_err(session_lease_error)?;
+    let _lease = acquire_session_lease(storage, session.id())?;
     StoredSession::delete(session.id(), storage).map_err(|error| match error {
         SessionError::Storage(StorageError::NotFound(_)) => {
             unknown_session(&SessionId::from(session.to_string()))
@@ -606,6 +606,7 @@ fn delete_stored(storage: &StateDir, session: &SessionRef) -> Result<(), AcpErro
 }
 
 fn open_source(storage: &StateDir, source: &SessionRef) -> Result<StoredSession, AcpError> {
+    require_public(storage, source.id())?;
     open_stored_session(source.id(), storage).map_err(|error| {
         AcpError::resource_not_found(Some(source.to_string())).data(json_str(&error))
     })
@@ -1243,9 +1244,22 @@ pub(crate) async fn require_credentials(ctx: &StartContext, model: &Model) -> Re
 }
 
 fn acquire_session_lease(storage: &StateDir, id: CaudraId) -> Result<Arc<SessionLease>, AcpError> {
+    require_public(storage, id)?;
     SessionLease::acquire(storage, id)
         .map(Arc::new)
         .map_err(session_lease_error)
+}
+
+fn require_public(storage: &StateDir, id: CaudraId) -> Result<(), AcpError> {
+    if private_sessions(storage)
+        .map_err(|error| internal(&error))?
+        .contains(&id)
+    {
+        return Err(unknown_session(&SessionId::from(
+            SessionRef::from_id(id).to_string(),
+        )));
+    }
+    Ok(())
 }
 
 fn session_lease_error(error: SessionError) -> AcpError {
@@ -1506,6 +1520,41 @@ mod tests {
 
         assert_eq!(error.code, ErrorCode::Other(SESSION_IN_USE_ERROR_CODE));
         assert!(error.message.contains(&id.to_string()));
+    }
+
+    #[test_case(false; "public_again")]
+    #[test_case(true; "closed")]
+    fn a_private_lease_refuses_load_fork_and_delete_as_unknown(closed: bool) {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let mut source = StoredSession::new(OFFLINE_SPEC, FORK_CWD);
+        source.save(&storage).unwrap();
+        let session = SessionRef::from_id(source.id);
+        let lease = SessionLease::acquire_private(&storage, source.id, true).unwrap();
+        let expected = unknown_session(&SessionId::from(session.to_string()));
+        for error in [
+            acquire_session_lease(&storage, source.id).unwrap_err(),
+            open_source(&storage, &session).unwrap_err(),
+            delete_stored(&storage, &session).unwrap_err(),
+        ] {
+            assert_eq!(
+                serde_json::to_value(error).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+        }
+        if closed {
+            drop(lease);
+            assert!(acquire_session_lease(&storage, source.id).is_ok());
+        } else {
+            lease.set_private(false).unwrap();
+            assert_eq!(
+                acquire_session_lease(&storage, source.id).unwrap_err().code,
+                ErrorCode::Other(SESSION_IN_USE_ERROR_CODE)
+            );
+            drop(lease);
+        }
+        assert!(open_source(&storage, &session).is_ok());
+        delete_stored(&storage, &session).unwrap();
     }
 
     #[test_case(None, PermissionMode::Yolo ; "stored_source_keeps_its_mode")]

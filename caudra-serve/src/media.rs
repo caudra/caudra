@@ -438,7 +438,11 @@ async fn open(
     tokio::task::spawn_blocking(move || -> Result<MediaFile, Refusal> {
         let database =
             SessionDatabase::open_read_only(&state.state_dir).map_err(|_| StatusCode::NOT_FOUND)?;
-        let visible = state.host.session_visibility();
+        let visible = state
+            .host
+            .session_visibility()
+            .snapshot(&state.state_dir)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let referenced = match delivery {
             Delivery::Html => {
                 database.references_html_render_where(&hash, |id| visible.contains(id))
@@ -574,7 +578,7 @@ mod tests {
     use caudra_agent::{StoredSession, ToolOutput};
     use caudra_storage::id::CaudraId;
     use caudra_storage::media::{MediaHash, MediaStore};
-    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::sessions::{SessionDatabase, SessionLease};
     use http::header::{
         ACCEPT_RANGES, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE,
         CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, REFERRER_POLICY,
@@ -734,11 +738,23 @@ mod tests {
         assert_eq!(reply.headers[X_CONTENT_TYPE_OPTIONS], NO_SNIFF);
     }
 
-    #[test_case(HTML.as_bytes(), FRAME_TICKET; "html_frame")]
-    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET; "svg_frame")]
-    #[test_case(VIDEO, PLAY_TICKET; "video_playback")]
-    fn restricted_media_withdraws_downloads_and_tickets(bytes: &[u8], minting: &str) {
-        let (server, host) = TestServer::start_restricted();
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, false; "html_frame")]
+    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET, false; "svg_frame")]
+    #[test_case(VIDEO, PLAY_TICKET, false; "video_playback")]
+    #[test_case(HTML.as_bytes(), FRAME_TICKET, true; "private_html_frame")]
+    #[test_case(SVG.as_bytes(), SVG_FRAME_TICKET, true; "private_svg_frame")]
+    #[test_case(VIDEO, PLAY_TICKET, true; "private_video_playback")]
+    fn restricted_media_withdraws_downloads_and_tickets(
+        bytes: &[u8],
+        minting: &str,
+        private: bool,
+    ) {
+        let (server, host) = if private {
+            (TestServer::start(), None)
+        } else {
+            let (server, host) = TestServer::start_restricted();
+            (server, Some(host))
+        };
         let media = MediaStore::new(&server.state_dir).put(bytes).unwrap();
         let path = format!("{SELF_PREFIX}{PREFIX}{}", media.sha256);
         let id = save(
@@ -749,7 +765,9 @@ mod tests {
                 title: None,
             },
         );
-        host.show_only([id]);
+        if let Some(host) = &host {
+            host.show_only([id]);
+        }
         let token = server.device_token();
         let url = ticket(&server, &path, minting, &token);
         assert_eq!(
@@ -759,7 +777,11 @@ mod tests {
             StatusCode::OK
         );
 
-        host.show_only([]);
+        let _lease =
+            private.then(|| SessionLease::acquire_private(&server.state_dir, id, true).unwrap());
+        if let Some(host) = &host {
+            host.show_only([]);
+        }
         for path in [
             path.clone(),
             format!("{SELF_PREFIX}{PREFIX}{}", MediaHash::of(FIXTURE_BYTES)),

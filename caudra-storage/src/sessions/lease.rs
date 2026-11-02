@@ -5,13 +5,16 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::id::CaudraId;
 use crate::{
-    StateClass, StateDir, StorageError, shared_state_lock, try_exclusive_existing_state_lock,
-    try_exclusive_state_lock,
+    StateClass, StateDir, StorageError, atomic_write_permissions, shared_state_lock,
+    try_exclusive_existing_state_lock, try_exclusive_state_lock,
 };
 use crate::{exclusive_state_lock, exclusive_state_lock_within};
 
@@ -24,16 +27,27 @@ const ACTIVE_LEASE_SUFFIX: &str = ".lock";
 const ACTIVE_LEASE_CATALOG: &str = "caudra.db.active.lock";
 const OWNER_FILE_MODE: u32 = 0o600;
 const MAX_PID_BYTES: u64 = 16;
-/// Ends the file beside a lease that names its process on Windows.
-#[cfg(windows)]
-const OWNER_SUFFIX: &str = ".pid";
+const OWNER_SUFFIX: &str = ".owner";
+const LEASE_OWNER_VERSION: u32 = 1;
+const MAX_OWNER_BYTES: u64 = 256;
+const UNKNOWN_OWNER_VERSION: &str = "unsupported session lease owner version";
+const PRIVACY_LOCK_WITHIN: Duration = Duration::from_secs(2);
 
 type LeaseKey = (PathBuf, CaudraId);
 
 static PROCESS_LEASES: OnceLock<Mutex<HashSet<LeaseKey>>> = OnceLock::new();
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct LeaseOwner {
+    version: u32,
+    pid: u32,
+    private: bool,
+}
+
 pub struct SessionLease {
     id: CaudraId,
+    private: AtomicBool,
     process_key: LeaseKey,
     active_path: PathBuf,
     active_lock: Option<File>,
@@ -42,7 +56,16 @@ pub struct SessionLease {
 
 impl SessionLease {
     pub fn acquire(state_dir: &StateDir, id: CaudraId) -> Result<Self, SessionError> {
-        Self::acquire_waiting(state_dir, id, None)
+        Self::acquire_waiting(state_dir, id, None, false)
+    }
+
+    /// Restores same-process privacy before making the new lease observable.
+    pub fn acquire_private(
+        state_dir: &StateDir,
+        id: CaudraId,
+        private: bool,
+    ) -> Result<Self, SessionError> {
+        Self::acquire_waiting(state_dir, id, None, private)
     }
 
     /// [`Self::acquire`], waiting at most `within` for the lock every lease
@@ -53,13 +76,14 @@ impl SessionLease {
         id: CaudraId,
         within: Duration,
     ) -> Result<Self, SessionError> {
-        Self::acquire_waiting(state_dir, id, Some(within))
+        Self::acquire_waiting(state_dir, id, Some(within), false)
     }
 
     fn acquire_waiting(
         state_dir: &StateDir,
         id: CaudraId,
         within: Option<Duration>,
+        private: bool,
     ) -> Result<Self, SessionError> {
         let migration_lock = shared_state_lock(
             &state_dir.path().join(SESSIONS_DB_LOCK_FILE),
@@ -96,24 +120,14 @@ impl SessionLease {
                 return Err(error.into());
             }
         };
-        if let Err(error) = record_owner(&active_lock) {
-            tracing::warn!(
-                path = %lock_path.display(),
-                %error,
-                "could not record the process ID in the session lease"
-            );
-        }
-        #[cfg(windows)]
-        if let Err(error) = fs::write(owner_path(&lock_path), owner_line()) {
-            tracing::warn!(
-                path = %lock_path.display(),
-                %error,
-                "could not record the process ID beside the session lease"
-            );
+        if let Err(error) = write_lease_owner(&lock_path, private) {
+            process_leases().remove(&process_key);
+            return Err(error.into());
         }
 
         Ok(Self {
             id,
+            private: AtomicBool::new(private),
             process_key,
             active_path: lock_path,
             active_lock: Some(active_lock),
@@ -123,6 +137,22 @@ impl SessionLease {
 
     pub fn id(&self) -> CaudraId {
         self.id
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.private.load(Ordering::Acquire)
+    }
+
+    /// Changes only this live lease's browser visibility, with a bounded catalog wait.
+    pub fn set_private(&self, private: bool) -> Result<(), SessionError> {
+        let catalog = self.process_key.0.join(ACTIVE_LEASE_CATALOG);
+        let _catalog = exclusive_state_lock_within(&catalog, OWNER_FILE_MODE, PRIVACY_LOCK_WITHIN)?
+            .ok_or(SessionError::LeaseLockBusy {
+                within: PRIVACY_LOCK_WITHIN,
+            })?;
+        write_lease_owner(&self.active_path, private)?;
+        self.private.store(private, Ordering::Release);
+        Ok(())
     }
 
     pub fn validate(&self, state_dir: &StateDir, id: CaudraId) -> Result<(), SessionError> {
@@ -164,7 +194,6 @@ impl Drop for SessionLease {
                 exclusive_state_lock(&parent.join(ACTIVE_LEASE_CATALOG), OWNER_FILE_MODE)
             && let Some(file) = self.active_lock.take()
         {
-            #[cfg(windows)]
             let _ = fs::remove_file(owner_path(&self.active_path));
             let _ = file.unlock();
             drop(file);
@@ -305,8 +334,43 @@ pub fn session_holder(
 fn held_lease(id: CaudraId, path: &Path) -> HeldSession {
     HeldSession {
         id,
-        pid: read_owner_pid(&owner_path(path)),
+        pid: read_lease_owner(path).ok().flatten().map(|owner| owner.pid),
     }
+}
+
+/// The sessions hidden by a currently held lease. An unlocked crash record hides nothing.
+/// Read once per request, before filtering, paging or counting session results.
+pub fn private_sessions(state_dir: &StateDir) -> Result<HashSet<CaudraId>, SessionError> {
+    private_sessions_within(state_dir, PRIVACY_LOCK_WITHIN)
+}
+
+/// [`private_sessions`] with the caller's catalog-lock budget.
+pub fn private_sessions_within(
+    state_dir: &StateDir,
+    within: Duration,
+) -> Result<HashSet<CaudraId>, SessionError> {
+    let root = state_dir.for_class(StateClass::Persistent);
+    if !root.path().exists() {
+        return Ok(HashSet::new());
+    }
+    let catalog = root.path().join(ACTIVE_LEASE_CATALOG);
+    let _catalog = exclusive_state_lock_within(&catalog, OWNER_FILE_MODE, within)?
+        .ok_or(SessionError::LeaseLockBusy { within })?;
+    let mut private = HashSet::new();
+    for entry in fs::read_dir(root.path()).map_err(StorageError::from)? {
+        let entry = entry.map_err(StorageError::from)?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(lease_session_id) else {
+            continue;
+        };
+        let path = entry.path();
+        if try_exclusive_existing_state_lock(&path)?.is_none()
+            && read_lease_owner(&path)?.is_some_and(|owner| owner.private)
+        {
+            private.insert(id);
+        }
+    }
+    Ok(private)
 }
 
 /// Holds the lock every lease acquire and probe takes until dropped, as a
@@ -364,35 +428,46 @@ fn owner_line() -> String {
     format!("{}\n", process::id())
 }
 
-/// Where the lease at `lock_path` names the process that holds it: in the
-/// lease itself, but on Windows, which locks a held lease against every
-/// other handle, in a file beside it that the holder writes while it holds
-/// the lock and removes before it lets go. Nothing removes that file but
-/// while holding the lease, so a holder that crashed may leave one naming a gone
-/// process, which only makes a follow server refuse its hello until the
-/// next holder writes its own.
-#[cfg(unix)]
-fn owner_path(lock_path: &Path) -> PathBuf {
-    #[cfg(test)]
-    if let Some(path) = tests::TEST_OWNER_PATH.with(|mapping| {
-        mapping
-            .borrow()
-            .as_ref()
-            .and_then(|(lock, owner)| (lock == lock_path).then(|| owner.clone()))
-    }) {
-        return path;
-    }
-    lock_path.to_path_buf()
-}
-
-#[cfg(windows)]
 fn owner_path(lock_path: &Path) -> PathBuf {
     let mut path = lock_path.as_os_str().to_owned();
     path.push(OWNER_SUFFIX);
     PathBuf::from(path)
 }
 
-/// The process ID in an owner record, whether in the lease or its sidecar.
+fn write_lease_owner(lock_path: &Path, private: bool) -> Result<(), StorageError> {
+    let owner = LeaseOwner {
+        version: LEASE_OWNER_VERSION,
+        pid: process::id(),
+        private,
+    };
+    atomic_write_permissions(
+        &owner_path(lock_path),
+        &serde_json::to_vec(&owner)?,
+        OWNER_FILE_MODE,
+    )
+}
+
+fn read_lease_owner(lock_path: &Path) -> Result<Option<LeaseOwner>, StorageError> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+    let file = match options.open(owner_path(lock_path)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let owner: LeaseOwner = serde_json::from_reader(file.take(MAX_OWNER_BYTES))?;
+    if owner.version != LEASE_OWNER_VERSION {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            UNKNOWN_OWNER_VERSION,
+        )));
+    }
+    Ok(Some(owner))
+}
+
+/// The process ID in the serve lock.
 fn read_owner_pid(path: &Path) -> Option<u32> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -472,7 +547,6 @@ fn cleanup_inactive_leases(
         if let Some(file) = try_exclusive_state_lock(&path, OWNER_FILE_MODE)? {
             // The record goes while this holds the lease, so it is never one
             // a process that took the lease since has written.
-            #[cfg(windows)]
             let _ = fs::remove_file(owner_path(&path));
             drop(file);
             match fs::remove_file(&path) {
@@ -487,8 +561,6 @@ fn cleanup_inactive_leases(
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use std::cell::RefCell;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
     use std::time::Instant;
@@ -506,26 +578,24 @@ mod tests {
     const PROBE_WITHIN: Duration = Duration::from_millis(100);
     const PROBE_SLACK: Duration = Duration::from_millis(500);
 
-    #[cfg(unix)]
-    thread_local! {
-        pub(super) static TEST_OWNER_PATH: RefCell<Option<(PathBuf, PathBuf)>> = const { RefCell::new(None) };
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn single_and_listed_holders_read_the_platform_owner_path() {
+    fn single_and_listed_holders_read_the_atomic_owner_record() {
         const SIDECAR_PID: u32 = 4242;
-        const SIDECAR_NAME: &str = "owner-sidecar";
         let (_temp, state_dir) = state_dir();
         let id = CaudraId::generate();
         let lease = SessionLease::acquire(&state_dir, id).unwrap();
-        let sidecar = state_dir.path().join(SIDECAR_NAME);
-        fs::write(&sidecar, format!("{SIDECAR_PID}\n")).unwrap();
-        TEST_OWNER_PATH
-            .with(|mapping| *mapping.borrow_mut() = Some((lease.active_path.clone(), sidecar)));
+        let owner = LeaseOwner {
+            version: LEASE_OWNER_VERSION,
+            pid: SIDECAR_PID,
+            private: false,
+        };
+        fs::write(
+            owner_path(&lease.active_path),
+            serde_json::to_vec(&owner).unwrap(),
+        )
+        .unwrap();
         let single = session_holder(&state_dir, id, PROBE_WITHIN);
         let listed = held_sessions(&state_dir);
-        TEST_OWNER_PATH.with(|mapping| *mapping.borrow_mut() = None);
 
         assert_eq!(
             single.unwrap(),
@@ -656,16 +726,17 @@ mod tests {
             "{ACTIVE_LEASE_PREFIX}{held_id}{ACTIVE_LEASE_SUFFIX}"
         ));
         fs::create_dir_all(state_dir.path()).unwrap();
-        let held = try_exclusive_state_lock(&held_path, OWNER_FILE_MODE)
+        let _held = try_exclusive_state_lock(&held_path, OWNER_FILE_MODE)
             .unwrap()
             .unwrap();
-        record_owner(&held).unwrap();
-        #[cfg(windows)]
-        fs::write(owner_path(&held_path), owner_line()).unwrap();
+        write_lease_owner(&held_path, false).unwrap();
 
         let _lease = SessionLease::acquire(&state_dir, CaudraId::generate()).unwrap();
 
-        assert_eq!(read_owner_pid(&owner_path(&held_path)), Some(process::id()));
+        assert_eq!(
+            read_lease_owner(&held_path).unwrap().unwrap().pid,
+            process::id()
+        );
     }
 
     #[test]
@@ -738,8 +809,6 @@ mod tests {
         assert!(open_instances(&state_dir).is_empty());
     }
 
-    /// R2-W1: a held lease names its process on every platform, which a
-    /// follow server checks the hello against.
     #[test]
     fn a_held_lease_records_its_process_id() {
         let (_temp, state_dir) = state_dir();
@@ -749,10 +818,10 @@ mod tests {
             .path()
             .join(format!("{ACTIVE_LEASE_PREFIX}{id}{ACTIVE_LEASE_SUFFIX}"));
 
-        assert_eq!(
-            fs::read_to_string(owner_path(&lock_path)).unwrap(),
-            owner_line()
-        );
+        let owner = read_lease_owner(&lock_path).unwrap().unwrap();
+        assert_eq!(owner.version, LEASE_OWNER_VERSION);
+        assert_eq!(owner.pid, process::id());
+        assert!(!owner.private);
         assert_eq!(
             session_holder(&state_dir, id, PROBE_WITHIN).unwrap(),
             Some(HeldSession {
@@ -789,7 +858,8 @@ mod tests {
         let state_dir =
             StateDir::from_path(PathBuf::from(std::env::var_os(CHILD_PATH_ENV).unwrap()));
         let id = std::env::var(CHILD_ID_ENV).unwrap().parse().unwrap();
-        let _lease = SessionLease::acquire(&state_dir, id).unwrap();
+        let lease = SessionLease::acquire(&state_dir, id).unwrap();
+        lease.set_private(true).unwrap();
         println!("{CHILD_READY}");
         std::io::stdout().flush().unwrap();
         let mut input = String::new();
@@ -844,9 +914,66 @@ mod tests {
             }]
         );
 
+        assert_eq!(private_sessions(&state_dir).unwrap(), HashSet::from([id]));
         child.kill().unwrap();
         child.wait().unwrap();
 
+        assert!(private_sessions(&state_dir).unwrap().is_empty());
+        let stale = state_dir
+            .path()
+            .join(format!("{ACTIVE_LEASE_PREFIX}{id}{ACTIVE_LEASE_SUFFIX}"));
+        assert!(owner_path(&stale).exists());
+        assert!(read_lease_owner(&stale).unwrap().unwrap().private);
+        let _other = SessionLease::acquire(&state_dir, CaudraId::generate()).unwrap();
+        assert!(!owner_path(&stale).exists());
         assert_eq!(SessionLease::acquire(&state_dir, id).unwrap().id(), id);
+    }
+
+    #[test]
+    fn privacy_tracks_only_the_live_lease_and_public_restores_visibility() {
+        let (_temp, storage) = state_dir();
+        let id = CaudraId::generate();
+        let lease = SessionLease::acquire(&storage, id).unwrap();
+        assert!(private_sessions(&storage).unwrap().is_empty());
+        lease.set_private(true).unwrap();
+        assert_eq!(private_sessions(&storage).unwrap(), HashSet::from([id]));
+        assert!(lease.is_private());
+        lease.set_private(false).unwrap();
+        assert!(private_sessions(&storage).unwrap().is_empty());
+        assert!(!lease.is_private());
+        lease.set_private(true).unwrap();
+        drop(lease);
+        assert!(private_sessions(&storage).unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_privacy_write_is_returned_to_the_caller() {
+        let (_temp, storage) = state_dir();
+        let id = CaudraId::generate();
+        let lease = SessionLease::acquire(&storage, id).unwrap();
+        let sidecar = owner_path(&lease.active_path);
+        fs::remove_file(&sidecar).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        assert!(lease.set_private(true).is_err());
+        assert!(!lease.is_private());
+        fs::remove_dir(&sidecar).unwrap();
+        lease.set_private(false).unwrap();
+        assert!(private_sessions(&storage).unwrap().is_empty());
+    }
+
+    #[test]
+    fn private_snapshot_obeys_the_callers_catalog_budget() {
+        let (_temp, storage) = state_dir();
+        let lease = SessionLease::acquire_private(&storage, CaudraId::generate(), true).unwrap();
+        let catalog = hold_lease_catalog(&storage).unwrap();
+        assert!(matches!(
+            private_sessions_within(&storage, Duration::ZERO),
+            Err(SessionError::LeaseLockBusy { .. })
+        ));
+        drop(catalog);
+        assert_eq!(
+            private_sessions_within(&storage, Duration::ZERO).unwrap(),
+            HashSet::from([lease.id()])
+        );
     }
 }

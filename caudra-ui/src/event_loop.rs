@@ -1482,6 +1482,9 @@ impl SpawnCtx {
         lease
             .validate(&self.storage, session.id)
             .map_err(|error| error.to_string())?;
+        lease
+            .set_private(link_private)
+            .map_err(|error| error.to_string())?;
         let session_id = session.id;
         let workspace_session = if let Some(workspace) = &self.workspace_session {
             let workspace = smol::block_on(caudra_agent::resume_workspace_session(
@@ -1699,7 +1702,7 @@ impl SpawnCtx {
         );
         let (shell_tx, shell_rx) = flume::unbounded::<ShellEvent>();
         Ok(SessionRuntime {
-            link: TabLink::new(link_private),
+            link: TabLink::default(),
             peer: None,
             presence: None,
             app,
@@ -5602,11 +5605,11 @@ impl<'t> EventLoop<'t> {
                 mut app,
                 lease,
                 handles,
-                link,
                 ..
             } = rt;
             app.disconnect_agent_queue();
-            apps.push((app, lease, link.private));
+            let private = lease.is_private();
+            apps.push((app, lease, private));
             agent_tasks.push(handles.into_task());
         }
         let agents_joined = crate::agent::join_all(

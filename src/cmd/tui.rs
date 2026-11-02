@@ -1183,7 +1183,7 @@ fn restore_sandbox_tabs(
     stopped
         .into_iter()
         .map(|(id, link_private)| {
-            let lease = Arc::new(SessionLease::acquire(storage, id)?);
+            let lease = Arc::new(SessionLease::acquire_private(storage, id, link_private)?);
             let session = setup::load_session(id, storage)?;
             StoredWorkspaceBinding::validate_resume_identity(session.workspace_binding(), binding)?;
             Ok(SessionTab {

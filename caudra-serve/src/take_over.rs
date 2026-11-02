@@ -16,7 +16,7 @@ use caudra_agent::peers::{
 };
 use caudra_storage::id::{CaudraId, SessionRef};
 use caudra_storage::sessions::{
-    HeldSession, OpenSession, SessionDatabase, SessionError, session_holder,
+    OpenSession, SessionDatabase, SessionError, private_sessions_within, session_holder,
 };
 use caudra_storage::{StateDir, StorageError};
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -408,9 +408,7 @@ async fn holding(
 
 /// What probing a lease found, the lock it takes kept past the probe's
 /// wait refusing the take-over with why.
-fn probed(
-    probe: Result<Option<HeldSession>, SessionError>,
-) -> Result<Option<HeldSession>, TakeOverRefusal> {
+fn probed<T>(probe: Result<T, SessionError>) -> Result<T, TakeOverRefusal> {
     probe.map_err(|error| match error {
         SessionError::LeaseLockBusy { .. } => TakeOverRefusal::LeaseLocked,
         error => TakeOverRefusal::Store(error),
@@ -583,7 +581,19 @@ pub(crate) async fn take_over(
         .map_err(|_| TakeOverRefusal::Unknown)?
         .id();
     let host = Arc::clone(&state.host);
-    if !task::spawn_blocking(move || host.session_visibility().contains(session)).await? {
+    let storage = state.state_dir.clone();
+    if !task::spawn_blocking(move || {
+        Ok::<_, TakeOverRefusal>(
+            host.session_visibility()
+                .excluding(probed(private_sessions_within(
+                    &storage,
+                    LEASE_PROBE_WITHIN,
+                ))?)
+                .contains(session),
+        )
+    })
+    .await??
+    {
         return Err(TakeOverRefusal::Unknown);
     }
     let _hold = lifetime.hold(HAND_OVER_WITHIN + ANSWER_SLACK);

@@ -31,6 +31,9 @@ const LINK_OFF: &str = "Linking turned off for this TUI. /link on enables it aga
 const LINK_PAUSED: &str = "Remote control paused. /link resume allows remote changes again.";
 const LINK_RESUMED: &str = "Remote control resumed.";
 const PRIVATE_LABEL: &str = "ADE · private";
+const PRIVACY_PENDING: &str = "This tab's privacy update is still running.";
+const PRIVACY_CHANGED_TAB: &str =
+    "The tab changed before its privacy update finished. Run /link private or /link public again.";
 
 pub enum LinkCommand {
     Status,
@@ -210,6 +213,7 @@ impl LinkedTabs {
 pub(super) enum TabRequest {
     LinkChanged,
     LinkResult(CaudraId, Result<String, String>),
+    PrivacyResult(CaudraId, bool, Result<(), String>),
     Model(Sender<Model>),
     Fork(Box<ForkRequest>),
     New(Box<NewRequest>),
@@ -229,7 +233,7 @@ pub(super) struct ForkRequest {
 
 #[derive(Default)]
 pub(super) struct TabLink {
-    pub(super) private: bool,
+    privacy_pending: Option<CaudraId>,
     registration: Option<Registration>,
 }
 
@@ -237,15 +241,6 @@ struct Registration {
     id: CaudraId,
     pending: Option<Receiver<Adoption>>,
     guard: Option<Adoption>,
-}
-
-impl TabLink {
-    pub(super) fn new(private: bool) -> Self {
-        Self {
-            private,
-            registration: None,
-        }
-    }
 }
 
 impl Registration {
@@ -277,9 +272,45 @@ impl Registration {
 }
 
 impl SessionRuntime {
-    fn set_link_private(&mut self, private: bool, ctx: &SpawnCtx, linked: &LinkedTabs) {
-        self.link.private = private;
+    fn request_link_private(&mut self, private: bool, linked: &LinkedTabs) -> Result<(), String> {
+        if self.link.privacy_pending.is_some() {
+            return Err(PRIVACY_PENDING.into());
+        }
+        let id = self.id();
+        self.link.privacy_pending = Some(id);
+        let lease = Arc::clone(&self.lease);
+        let sender = linked.sender.clone();
+        smol::spawn(async move {
+            let result = smol::unblock(move || {
+                lease
+                    .set_private(private)
+                    .map_err(|error| error.to_string())
+            })
+            .await;
+            let _ = sender.send(TabRequest::PrivacyResult(id, private, result));
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn finish_link_private(
+        &mut self,
+        id: CaudraId,
+        private: bool,
+        result: Result<(), String>,
+        ctx: &SpawnCtx,
+        linked: &LinkedTabs,
+    ) -> Result<String, String> {
+        self.link.privacy_pending = None;
+        result?;
+        if self.id() != id {
+            return Err(PRIVACY_CHANGED_TAB.into());
+        }
+        if private {
+            self.presence = None;
+        }
         self.sync_link(ctx, Some(linked));
+        Ok(if private { PRIVATE_TAB } else { PUBLIC_TAB }.to_owned())
     }
 
     pub(super) fn withdraw_link(&mut self) {
@@ -314,7 +345,7 @@ impl SessionRuntime {
     }
 
     pub(super) fn sync_link(&mut self, ctx: &SpawnCtx, linked: Option<&LinkedTabs>) {
-        let Some(linked) = linked.filter(|_| !self.link.private) else {
+        let Some(linked) = linked.filter(|_| !self.lease.is_private()) else {
             self.link.registration = None;
             return;
         };
@@ -363,7 +394,7 @@ impl EventLoop<'_> {
         let result = match command {
             LinkCommand::Status => {
                 let mut detail = control.status().detail;
-                if self.sessions[index].link.private {
+                if self.sessions[index].lease.is_private() {
                     detail.push('\n');
                     detail.push_str(PRIVATE_TAB);
                 }
@@ -376,9 +407,10 @@ impl EventLoop<'_> {
                 .set_paused(paused)
                 .map(|()| if paused { LINK_PAUSED } else { LINK_RESUMED }.to_owned()),
             LinkCommand::Private(private) => {
-                let runtime = &mut self.sessions[index];
-                runtime.set_link_private(private, &self.ctx, linked);
-                Ok(if private { PRIVATE_TAB } else { PUBLIC_TAB }.to_owned())
+                if let Err(error) = self.sessions[index].request_link_private(private, linked) {
+                    self.link_result(index, Err(error));
+                }
+                return;
             }
             LinkCommand::List | LinkCommand::Pair(_) => {
                 let sender = linked.sender.clone();
@@ -417,7 +449,7 @@ impl EventLoop<'_> {
             .map(|control| control.status());
         for runtime in &mut self.sessions {
             let mut status = status.clone();
-            if runtime.link.private
+            if runtime.lease.is_private()
                 && let Some(status) = &mut status
             {
                 status.label = PRIVATE_LABEL.into();
@@ -434,6 +466,19 @@ impl EventLoop<'_> {
             TabRequest::LinkResult(id, result) => {
                 if let Some(index) = self.sessions.iter().position(|runtime| runtime.id() == id) {
                     self.link_result(index, result);
+                }
+            }
+            TabRequest::PrivacyResult(id, private, result) => {
+                if let Some(index) = self
+                    .sessions
+                    .iter()
+                    .position(|runtime| runtime.link.privacy_pending == Some(id))
+                    && let Some(linked) = &self.linked
+                {
+                    let result = self.sessions[index]
+                        .finish_link_private(id, private, result, &self.ctx, linked);
+                    self.link_result(index, result);
+                    self.refresh_link_status();
                 }
             }
             TabRequest::Model(reply) => {
@@ -541,11 +586,17 @@ mod tests {
     use caudra_agent::session::control::SessionCommand;
     use caudra_providers::{Message, Model};
     use caudra_storage::id::SessionRef;
-    use caudra_storage::sessions::{PermissionMode, SessionLease};
+    use caudra_storage::sessions::{
+        PermissionMode, SessionLease, hold_lease_catalog, private_sessions,
+    };
     use serde_json::json;
     use test_case::test_case;
 
-    use super::{LinkedTabs, Registration, STOPPED, TabHandoff, TabRequest};
+    use super::{
+        LinkedTabs, PRIVACY_CHANGED_TAB, PRIVACY_PENDING, Registration, STOPPED, TabHandoff,
+        TabRequest,
+    };
+    use crate::components::Action;
     use crate::event_loop::tests::idle_runtime_with_context;
     use crate::event_loop::{SessionRuntime, SpawnCtx};
 
@@ -612,6 +663,19 @@ mod tests {
         registration.guard = Some(guard);
     }
 
+    async fn privacy_result(
+        runtime: &mut SessionRuntime,
+        ctx: &SpawnCtx,
+        linked: &LinkedTabs,
+    ) -> Result<String, String> {
+        let TabRequest::PrivacyResult(id, private, result) =
+            linked.incoming.recv_async().await.unwrap()
+        else {
+            panic!("expected privacy result");
+        };
+        runtime.finish_link_private(id, private, result, ctx, linked)
+    }
+
     #[test_case(false; "close_exposure")]
     #[test_case(true; "private_tab")]
     fn withdrawing_a_tab_leaves_its_native_lease_and_runtime_owned(private: bool) {
@@ -621,7 +685,7 @@ mod tests {
             runtime.sync_link(&ctx, Some(&linked));
             adopted(&mut runtime).await;
             assert_eq!(host.sessions().await.len(), 1);
-            runtime.link.private = private;
+            runtime.lease.set_private(private).unwrap();
             runtime.sync_link(&ctx, private.then_some(&linked));
             assert!(host.sessions().await.is_empty());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
@@ -797,7 +861,13 @@ mod tests {
             let (host, linked) = host(&runtime, &ctx);
             runtime.sync_link(&ctx, Some(&linked));
             adopted(&mut runtime).await;
-            runtime.set_link_private(true, &ctx, &linked);
+            runtime.request_link_private(true, &linked).unwrap();
+            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            assert!(
+                private_sessions(&ctx.storage)
+                    .unwrap()
+                    .contains(&runtime.id())
+            );
             assert!(host.sessions().await.is_empty());
             runtime
                 .control(
@@ -810,10 +880,92 @@ mod tests {
                 .unwrap();
             runtime.sync_link(&ctx, Some(&linked));
             assert!(host.sessions().await.is_empty());
-            runtime.set_link_private(false, &ctx, &linked);
+            runtime.request_link_private(false, &linked).unwrap();
+            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            assert!(private_sessions(&ctx.storage).unwrap().is_empty());
             adopted(&mut runtime).await;
             assert_eq!(host.sessions().await[0].id, runtime.id());
             assert!(SessionLease::acquire(&ctx.storage, runtime.id()).is_err());
+            runtime.withdraw_link();
+            host.shutdown().await.unwrap();
+            runtime.handles.cancel();
+        }));
+    }
+
+    #[test_case(false; "same_tab")]
+    #[test_case(true; "tab_replaced_before_completion")]
+    fn privacy_publication_waits_off_the_ui_loop_and_serializes_commands(replaced: bool) {
+        smol::block_on(async {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&runtime, &ctx);
+            let catalog = hold_lease_catalog(&ctx.storage).unwrap();
+            runtime.request_link_private(true, &linked).unwrap();
+            assert_eq!(
+                runtime.request_link_private(false, &linked).unwrap_err(),
+                PRIVACY_PENDING
+            );
+            assert!(!runtime.lease.is_private());
+            drop(catalog);
+            if replaced {
+                runtime.app.state.session_mut().id = SessionRef::generate().id();
+            }
+            let result = privacy_result(&mut runtime, &ctx, &linked).await;
+            if replaced {
+                assert_eq!(result.unwrap_err(), PRIVACY_CHANGED_TAB);
+            } else {
+                result.unwrap();
+                assert!(runtime.lease.is_private());
+            }
+            assert!(runtime.link.privacy_pending.is_none());
+            host.shutdown().await.unwrap();
+            runtime.handles.cancel();
+        });
+    }
+
+    #[test]
+    fn failed_privacy_publication_does_not_withdraw_the_tab() {
+        smol::block_on(async {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&runtime, &ctx);
+            runtime.sync_link(&ctx, Some(&linked));
+            adopted(&mut runtime).await;
+            let error = runtime
+                .finish_link_private(runtime.id(), true, Err(STOPPED.into()), &ctx, &linked)
+                .unwrap_err();
+            assert_eq!(error, STOPPED);
+            assert!(!runtime.lease.is_private());
+            assert_eq!(host.sessions().await.len(), 1);
+            runtime.withdraw_link();
+            host.shutdown().await.unwrap();
+            runtime.handles.cancel();
+        });
+    }
+
+    #[test]
+    fn a_replacement_session_inherits_live_lease_privacy() {
+        smol::block_on(Box::pin(async {
+            let (mut runtime, ctx) = idle_runtime_with_context();
+            let (host, linked) = host(&runtime, &ctx);
+            runtime.request_link_private(true, &linked).unwrap();
+            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            let previous = runtime.id();
+            let Some(Action::NewSession(lease)) = runtime.app.reset_session().pop() else {
+                panic!("expected a replacement session");
+            };
+            assert!(lease.is_private());
+            runtime.start_new_session(lease, &ctx);
+            assert_ne!(runtime.id(), previous);
+            runtime.sync_link(&ctx, Some(&linked));
+            assert!(host.sessions().await.is_empty());
+            assert!(
+                private_sessions(&ctx.storage)
+                    .unwrap()
+                    .contains(&runtime.id())
+            );
+            runtime.request_link_private(false, &linked).unwrap();
+            privacy_result(&mut runtime, &ctx, &linked).await.unwrap();
+            adopted(&mut runtime).await;
+            assert_eq!(host.sessions().await[0].id, runtime.id());
             runtime.withdraw_link();
             host.shutdown().await.unwrap();
             runtime.handles.cancel();
