@@ -49,6 +49,7 @@ const KEEP_ALL_SESSIONS_TITLE: &str = "Remember for all sessions";
 const PARAGRAPH: &str = "\n\n";
 
 pub(crate) enum ReplyFormat {
+    Native,
     Question { input: Value, via_permission: bool },
     Secret,
     Mcp,
@@ -57,6 +58,11 @@ pub(crate) enum ReplyFormat {
 impl ReplyFormat {
     pub(crate) fn decode(&self, result: &Value) -> String {
         match self {
+            Self::Native => match result.get("reply") {
+                Some(Value::String(reply)) => reply.clone(),
+                Some(reply) => reply.to_string(),
+                None => QUESTION_DISMISSED_REPLY.to_owned(),
+            },
             Self::Secret => secret_reply(&result.to_string()).encode(),
             Self::Question {
                 input,
@@ -525,6 +531,17 @@ mod tests {
     const MAIN: &str = "main";
     const PASSWORD: &str = "password";
     const SECRET: &str = "hunter2";
+
+    #[test_case(Value::String(QUESTION_DISMISSED_REPLY.into()), QUESTION_DISMISSED_REPLY.into(); "dismissal")]
+    #[test_case(Value::String(SECRET.into()), SECRET.into(); "encoded_reply")]
+    #[test_case(serde_json::json!([[MAIN]]), serde_json::json!([[MAIN]]).to_string(); "answer_sheet")]
+    #[test_case(serde_json::json!({"value": SECRET}), serde_json::json!({"value": SECRET}).to_string(); "secret_reply")]
+    fn native_replies_preserve_the_brokers_payload(reply: Value, expected: String) {
+        assert_eq!(
+            ReplyFormat::Native.decode(&serde_json::json!({"reply": reply})),
+            expected
+        );
+    }
 
     fn questions_input() -> Value {
         serde_json::json!({

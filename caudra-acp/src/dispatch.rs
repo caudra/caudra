@@ -14,6 +14,7 @@ use agent_client_protocol_schema::v1::{
     SetSessionModeResponse,
 };
 use caudra_agent::session::control::{QueueRequest, SessionCommand, SessionModel};
+use caudra_agent::types::Answerer;
 use caudra_agent::{AgentMode, History};
 use caudra_config::ModelPolicy;
 use caudra_providers::ThinkingConfig;
@@ -58,7 +59,7 @@ use crate::restore::{read_stored, replay, replay_stored, size_stored};
 use crate::server::{Incoming, Queued, Server, SessionSlot};
 use crate::session::SessionState;
 use crate::translate::META_NAMESPACE;
-use crate::{btw, changes, mcp_resources, rename, rewind, tasks};
+use crate::{btw, changes, locked, mcp_resources, rename, rewind, tasks};
 
 const INITIALIZE: &str = "initialize";
 const SESSION_NEW: &str = "session/new";
@@ -1346,8 +1347,23 @@ impl Server {
             let SessionSlot::Active(state) = slot else {
                 continue;
             };
-            match state.outbound.answer(&state.pending, id, from) {
-                Answer::First { kind, replaced } => return settle(state, kind, raw, replaced),
+            if !crate::asks::accepts_response(&state.pending, id, raw) {
+                return;
+            }
+            let answer = match &state.owner {
+                Owner::Spawned { .. } => state.outbound.answer(&state.pending, id, from),
+                Owner::Adopted { .. } => state.outbound.answer_all_cards(&state.pending, id, from),
+            };
+            match answer {
+                Answer::First { kind, replaced } => {
+                    let by = match &state.owner {
+                        Owner::Spawned { .. } => Answerer::User,
+                        Owner::Adopted { turns, .. } => Answerer::Controller {
+                            label: locked(turns).controller(from).label,
+                        },
+                    };
+                    return settle(state, kind, raw, replaced, by);
+                }
                 Answer::Late => {
                     return debug!(id, connection = %from, "another connection answered first");
                 }
@@ -1624,6 +1640,7 @@ mod tests {
     use caudra_agent::headless::{PendingInputs, RemoteEnvironment};
     use caudra_agent::mcp::call::Elicitor;
     use caudra_agent::mentions::Mention;
+    use caudra_agent::permissions::PermissionAnswer;
     use caudra_agent::permissions::PermissionManager;
     use caudra_agent::restart::{HeldNotice, InterruptedNotice};
     use caudra_agent::session::control::{
@@ -1656,7 +1673,8 @@ mod tests {
 
     use super::*;
     use crate::asks::{
-        McpElicitor, McpElicitors, PermissionAsker, ask_permission, resolve_presented_permission,
+        McpElicitor, McpElicitors, NATIVE_PERMISSION_RESOLVED, PermissionAsker, ask_permission,
+        resolve_presented_permission,
     };
     use crate::claims::ClaimedRoot;
     use crate::errors::{
@@ -1668,10 +1686,12 @@ mod tests {
         STOP_WITHIN, StartOutcome, StartStep, close_session,
     };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
-    use crate::outbound::{AskKind, Frame, LOAD_ADMITTED_BYTES, Rendering};
+    use crate::outbound::{
+        AskKind, Frame, LOAD_ADMITTED_BYTES, REQUEST_RESOLVED_METHOD, Rendering,
+    };
     use crate::policy::ABOVE_CAP;
     use crate::server::Hosting;
-    use crate::session::LINK_OUTSIDE_TREE;
+    use crate::session::{EventPump, LINK_OUTSIDE_TREE};
     use crate::test_support::{
         ANSWERED_ID, AVAILABLE_COMMANDS_UPDATE, CANCELLED, CAUDRA_REQUEST_ID, CountingGuard,
         FAST_SPEC, FRAME_TIMEOUT, GUARD_REFUSED, HeldStarts, LEVELS, LOGIN_MISSING, MCP_FIELD,
@@ -1706,6 +1726,8 @@ mod tests {
     const STRUCTURED_TEXT: &str = "λ\n";
     const LINKED_FILE: &str = "notes.md";
     const LINKED_DIRECTORY: &str = "project";
+    const PERMISSION_COMMAND: &str = "cargo test";
+    const PERMISSION_PROGRESS: &str = "adopted permission progress";
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
@@ -1805,6 +1827,88 @@ mod tests {
             exact_project_deny: true,
             tool_call_id: request_id.into(),
         }
+    }
+
+    #[test_case(true; "native_wins")]
+    #[test_case(false; "acp_wins")]
+    fn adopted_permissions_resolve_every_card_with_the_brokers_winner(native_wins: bool) {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            }
+            .spawn();
+            let manager = Arc::clone(test.session().owner.permissions());
+            let (call, events) =
+                pending_permission(Arc::clone(&manager), CAUDRA_REQUEST_ID, PERMISSION_COMMAND);
+            publisher
+                .send(
+                    settled(PERMISSION_PROGRESS, events.recv_async())
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+            let opener = settled(PERMISSION_PROGRESS, test.frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+            assert_eq!(opener["method"], PERMISSION_METHOD);
+            assert_eq!(
+                settled(PERMISSION_PROGRESS, other_frames.recv_async())
+                    .await
+                    .unwrap()
+                    .message(),
+                opener
+            );
+            let id = opener["id"].as_i64().unwrap();
+            let by = if native_wins {
+                assert!(manager.answer(CAUDRA_REQUEST_ID, PermissionAnswer::Deny));
+                Answerer::User
+            } else {
+                test.server.server.handle_response(other, &allow_once(id));
+                Answerer::Controller {
+                    label: format!("ACP {other}"),
+                }
+            };
+            test.server.handle_response(&allow_once(id));
+            assert!(!manager.answer(CAUDRA_REQUEST_ID, PermissionAnswer::Deny));
+            assert_eq!(settled(PERMISSION_PROGRESS, call).await, !native_wins);
+            let resolved = settled(PERMISSION_PROGRESS, events.recv_async())
+                .await
+                .unwrap();
+            assert!(
+                matches!(&resolved.event, AgentEvent::PermissionRequestResolved { by: winner, .. } if winner.as_ref() == Some(&by))
+            );
+            publisher.send(resolved).unwrap();
+            for frames in [&test.frames, &other_frames] {
+                let dismissed = settled(PERMISSION_PROGRESS, frames.recv_async())
+                    .await
+                    .unwrap()
+                    .message();
+                assert_eq!(dismissed["method"], REQUEST_RESOLVED_METHOD);
+                assert_eq!(dismissed["params"]["requestId"], id);
+                let resolved = settled(PERMISSION_PROGRESS, frames.recv_async())
+                    .await
+                    .unwrap()
+                    .message();
+                assert_eq!(resolved["method"], NATIVE_PERMISSION_RESOLVED);
+                assert_eq!(
+                    resolved["params"],
+                    json!({"sessionId": test.sid, "requestId": CAUDRA_REQUEST_ID, "by": by})
+                );
+            }
+            drop(publisher);
+        });
     }
 
     #[test]

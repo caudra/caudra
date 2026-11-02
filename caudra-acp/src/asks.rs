@@ -1,5 +1,5 @@
 use caudra_agent::tools::native::question::asked_questions;
-use caudra_agent::types::{QuestionEvent, QuestionSource};
+use caudra_agent::types::{Answerer, QuestionEvent, QuestionSource};
 use caudra_agent::{AnswerBroker, EventSender};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -8,7 +8,7 @@ use std::{iter, mem};
 
 use agent_client_protocol_schema::v1::{
     AgentNotification, AgentRequest, CompleteElicitationNotification, ContentBlock, ElicitationId,
-    InitializeRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    ExtRequest, InitializeRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SessionId, SessionUpdate, TextContent, ToolCallContent, ToolCallId,
     ToolCallUpdate, ToolCallUpdateFields,
 };
@@ -44,6 +44,9 @@ pub(crate) const CLIENT_QUESTIONS_VIA_PERMISSION: &str = "caudra/questionsViaPer
 /// A client that relied on that convention before the flag existed, so it is
 /// still matched by name.
 pub(crate) const PERMISSION_QUESTION_CLIENT: &str = "openmausbot";
+pub(crate) const NATIVE_QUESTION: &str = "_caudra/question";
+pub(crate) const NATIVE_QUESTION_RESOLVED: &str = "_caudra/question/resolved";
+pub(crate) const NATIVE_PERMISSION_RESOLVED: &str = "_caudra/permission/resolved";
 const DECISION_ADVISORY_GUIDANCE: &str = "Decision engine estimates do not authorize this action.";
 /// Joins a call's id to a child's index: a `batch` or `code` child runs as
 /// `<parent>:<n>`, and its own children append another `:<n>`.
@@ -488,12 +491,24 @@ pub(crate) fn cancel_unsent(session: &SessionState, ids: &[i64]) {
                 json!({ ACTION_FIELD: CANCEL_ACTION })
             }
         };
-        settle(session, kind, &json!({ RESULT_FIELD: cancelled }), false);
+        settle(
+            session,
+            kind,
+            &json!({ RESULT_FIELD: cancelled }),
+            false,
+            Answerer::User,
+        );
     }
 }
 
 /// A connection sent a stand-in saw no question, so its acceptance cancels.
-pub(crate) fn settle(session: &SessionState, kind: AskKind, raw: &Value, replaced: bool) {
+pub(crate) fn settle(
+    session: &SessionState,
+    kind: AskKind,
+    raw: &Value,
+    replaced: bool,
+    by: Answerer,
+) {
     let raw = &*as_shown(raw, replaced);
     match kind {
         AskKind::Permission {
@@ -503,11 +518,11 @@ pub(crate) fn settle(session: &SessionState, kind: AskKind, raw: &Value, replace
         } => {
             let permissions = session.owner.permissions();
             let answer = permission_answer(raw, exact_project_deny);
-            if !permissions.answer(&request_id, answer)
+            if !permissions.answer_as(&request_id, answer, by.clone())
                 && permissions.pending_request(&request_id).is_some()
             {
                 warn!(%request_id, "permission response failed; denying request");
-                permissions.answer(&request_id, PermissionAnswer::Deny);
+                permissions.answer_as(&request_id, PermissionAnswer::Deny, by);
             }
         }
         AskKind::ResolvedPermission => {}
@@ -518,7 +533,7 @@ pub(crate) fn settle(session: &SessionState, kind: AskKind, raw: &Value, replace
             session
                 .owner
                 .answers()
-                .answer(&request_id, reply.decode(&result));
+                .answer_as(&request_id, reply.decode(&result), by);
         }
     }
 }
@@ -748,12 +763,62 @@ pub(crate) fn resolve_presented_question(
     pending: &PendingState,
     request_id: &str,
 ) {
-    let ids: Vec<_> = locked(pending).asks.iter().filter_map(|(&id, kind)| {
-        matches!(kind, AskKind::Elicitation { request_id: candidate, .. } if candidate == request_id).then_some(id)
-    }).collect();
+    let ids: Vec<_> = locked(pending)
+        .asks
+        .iter()
+        .filter_map(|(&id, kind)| match kind {
+            AskKind::Elicitation {
+                request_id: candidate,
+                ..
+            } if candidate == request_id => Some(id),
+            _ => None,
+        })
+        .collect();
     for id in ids {
         outbound.forget(pending, id);
     }
+}
+
+pub(crate) fn present_native_question(
+    outbound: &Outbound,
+    pending: &PendingState,
+    sid: &SessionId,
+    question: &QuestionEvent,
+    subagent: Option<&str>,
+) {
+    let payload = json!({"sessionId": sid, "question": question, "subagentId": subagent});
+    let Ok(params) = serde_json::value::to_raw_value(&payload) else {
+        return;
+    };
+    let request_id = &question.request_id;
+    if outbound
+        .ask(
+            pending,
+            AskKind::Elicitation {
+                request_id: request_id.clone(),
+                reply: ReplyFormat::Native,
+            },
+            Rendering::NativeQuestion,
+            AgentRequest::ExtMethodRequest(ExtRequest::new(NATIVE_QUESTION, params.into())),
+            subagent,
+        )
+        .is_err()
+    {
+        warn!(%request_id, "native question could not be sent to ACP clients");
+    }
+}
+
+pub(crate) fn accepts_response(pending: &PendingState, id: i64, raw: &Value) -> bool {
+    !matches!(
+        locked(pending).asks.get(&id),
+        Some(AskKind::Elicitation {
+            reply: ReplyFormat::Native,
+            ..
+        })
+    ) || raw
+        .get(RESULT_FIELD)
+        .and_then(|result| result.get("reply"))
+        .is_some()
 }
 
 /// Takes back every question `session` still has before its client: the
@@ -786,6 +851,7 @@ mod tests {
     use caudra_agent::permissions::PermissionLifetime;
     use caudra_agent::secrets::SecretVaults;
     use caudra_agent::tools::test_support::stub_ctx;
+    use caudra_agent::types::AskedQuestion;
     use caudra_agent::{AgentMode, McpCallFacts, McpServerKind};
     use caudra_storage::StateDir;
     use caudra_storage::id::{CaudraId, SessionRef};
@@ -797,7 +863,8 @@ mod tests {
     use crate::outbound::{Answer, CANCEL_REQUEST_METHOD, ConnectionId};
     use crate::test_support::{
         ADVISORY_PROBABILITY, ANSWERED_ID, CAUDRA_REQUEST_ID, DELETE_CAUTION, MCP_TOOL_CALL,
-        advisory_request, allow_once, mcp_form, permission_manager, selected_permission, settled,
+        TestServer, advisory_request, allow_once, mcp_form, permission_manager,
+        selected_permission, settled,
     };
 
     const UPLOAD_CAUTION: &str = "Decision engine caution: May upload or send data (88%).";
@@ -820,6 +887,82 @@ mod tests {
     const DECLINE_ACTION: &str = "decline";
     /// A line limit no elicitation's routing fits in.
     const SMALL_LINE: usize = 1024;
+    const UNROUTABLE_LINE: usize = 1;
+
+    #[test_case(SMALL_LINE, false; "stand_in_cannot_answer")]
+    #[test_case(UNROUTABLE_LINE, false; "unroutable_question_keeps_native_owner")]
+    #[test_case(UNROUTABLE_LINE, true; "late_unroutable_client_keeps_question_replay")]
+    fn an_unreadable_native_question_waits_for_a_client_that_can_read_it(
+        max_line: usize,
+        late: bool,
+    ) {
+        let mut test = Box::new(TestServer::with_session());
+        let _requests = test.adopt_session_control();
+        test.session_mut().outbound = Outbound::unattached();
+        let (limited, frames) = test.connect_taking(max_line);
+        if !late {
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&limited].outbound)
+                    .is_empty()
+            );
+        }
+        let question = QuestionEvent {
+            request_id: test.answers.request_id().to_owned(),
+            questions: vec![AskedQuestion {
+                question: MCP_NOTE.repeat(SMALL_LINE),
+                ..AskedQuestion::default()
+            }],
+            ..QuestionEvent::default()
+        };
+        present_native_question(
+            &test.session().outbound,
+            &test.session().pending,
+            &test.sid,
+            &question,
+            None,
+        );
+        if late {
+            let unsent = test
+                .session()
+                .outbound
+                .join(&test.server.connections[&limited].outbound);
+            assert!(unsent.is_empty());
+            cancel_unsent(test.session(), &unsent);
+        }
+        if max_line == SMALL_LINE {
+            let shown = frames.try_recv().unwrap().message();
+            assert_eq!(shown["method"], NATIVE_QUESTION);
+            assert_eq!(shown["params"]["_meta"]["caudra"]["replaced"], true);
+            test.server.server.handle_response(
+                limited,
+                &json!({"id": shown["id"], "result": {"reply": MCP_NOTE}}),
+            );
+        } else {
+            assert!(frames.is_empty());
+        }
+        assert!(
+            test.session()
+                .owner
+                .answers()
+                .is_pending(test.answers.request_id())
+        );
+        let (readable, readable_frames) = test.connect();
+        assert!(
+            test.session()
+                .outbound
+                .join(&test.server.connections[&readable].outbound)
+                .is_empty()
+        );
+        let whole = readable_frames.try_recv().unwrap().message();
+        assert_eq!(whole["params"]["question"], json!(question));
+        test.server.server.handle_response(
+            readable,
+            &json!({"id": whole["id"], "result": {"reply": MCP_NOTE}}),
+        );
+        assert_eq!(test.answers.try_recv().unwrap(), MCP_NOTE);
+    }
 
     #[test_case(EngineFlag::Deletes, ADVISORY_PROBABILITY, Some(DELETE_CAUTION); "known_caution")]
     #[test_case(EngineFlag::Uploads, ADVISORY_PROBABILITY, Some(UPLOAD_CAUTION); "upload_caution")]

@@ -51,8 +51,9 @@ use url::Url;
 
 use crate::adopted::SharedTurns;
 use crate::asks::{
-    ClientUpdates, PermissionAsker, present_permission_update, request_permission,
-    resolve_presented_permission, withdraw_asks,
+    ClientUpdates, NATIVE_PERMISSION_RESOLVED, NATIVE_QUESTION_RESOLVED, PermissionAsker,
+    present_native_question, present_permission_update, request_permission,
+    resolve_presented_permission, resolve_presented_question, withdraw_asks,
 };
 use crate::btw::Btw;
 use crate::child_work::{
@@ -1008,6 +1009,55 @@ impl EventPump {
             if let AgentEvent::TurnComplete(tc) = &event {
                 turn_spend.add(tc);
             }
+            if matches!(source, PumpSource::Adopted { .. }) {
+                match &event {
+                    AgentEvent::Question(question) => {
+                        present_native_question(
+                            &outbound,
+                            &pending,
+                            &sid,
+                            question,
+                            subagent.as_ref().map(|info| info.task_id.as_str()),
+                        );
+                        continue;
+                    }
+                    AgentEvent::QuestionResolved { request_id, by } => {
+                        resolve_presented_question(&outbound, &pending, request_id);
+                        outbound.notify_ext(
+                            NATIVE_QUESTION_RESOLVED,
+                            json!({
+                                "sessionId": sid,
+                                "requestId": request_id,
+                                "status": "answered",
+                                "by": by,
+                            }),
+                        );
+                        continue;
+                    }
+                    AgentEvent::QuestionClosed { request_id } => {
+                        resolve_presented_question(&outbound, &pending, request_id);
+                        outbound.notify_ext(
+                            NATIVE_QUESTION_RESOLVED,
+                            json!({
+                                "sessionId": sid,
+                                "requestId": request_id,
+                                "status": "closed",
+                                "by": null,
+                            }),
+                        );
+                        continue;
+                    }
+                    AgentEvent::PermissionRequestResolved { request_id, by, .. } => {
+                        resolve_presented_permission(&outbound, &pending, request_id);
+                        outbound.notify_ext(
+                            NATIVE_PERMISSION_RESOLVED,
+                            json!({"sessionId": sid, "requestId": request_id, "by": by}),
+                        );
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             if let Some(info) = &subagent {
                 let ctx = ChildContext {
                     outbound: &outbound,
@@ -1221,15 +1271,15 @@ impl EventPump {
                     }
                     continue;
                 }
+                AgentEvent::QuestionResolved { request_id, .. }
+                | AgentEvent::QuestionClosed { request_id } => {
+                    resolve_presented_question(&outbound, &pending, &request_id);
+                    continue;
+                }
                 // The agent waits for new credentials, which the client cannot
                 // see; it is told to sign in and the run stops rather than
                 // resuming behind an answered prompt, whose own end then
                 // answers nothing.
-                AgentEvent::QuestionResolved { request_id, .. }
-                | AgentEvent::QuestionClosed { request_id } => {
-                    crate::asks::resolve_presented_question(&outbound, &pending, &request_id);
-                    continue;
-                }
                 AgentEvent::AuthRequired { .. } => {
                     if turn.owed() {
                         turn.settle_open_calls(&mut announced, &mut plans, true, run);
@@ -1683,8 +1733,11 @@ mod tests {
     use caudra_agent::permissions::{EngineFlag, PermissionAdvisory, PermissionRequest};
     use caudra_agent::session::SessionEvents;
     use caudra_agent::tools::{ToolEffect, VIEW_IMAGE_TOOL_NAME, native};
-    use caudra_agent::types::{ToolDoneEvent, ToolStartEvent, TurnCompleteEvent};
-    use caudra_agent::{DoneReason, History, SubagentInfo, steering_queue};
+    use caudra_agent::types::{
+        AnswerKind, Answerer, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionSource,
+        ToolDoneEvent, ToolStartEvent, TurnCompleteEvent,
+    };
+    use caudra_agent::{DoneReason, EventSender, History, SubagentInfo, steering_queue};
     use caudra_config::FeatureFlags;
     use caudra_providers::pdf::{AttachedPdfError, PDF_PAGES_OVER_BUDGET, PDFS_TOO_LARGE};
     use caudra_providers::{
@@ -1700,16 +1753,18 @@ mod tests {
 
     use super::*;
     use crate::activity::{ActivityChange, ActivitySink, SessionActivity};
-    use crate::asks::permission_scope_summary;
+    use crate::asks::{NATIVE_QUESTION, permission_scope_summary};
     use crate::errors::DATA_DETAILS;
     use crate::lifecycle::{STOP_WITHIN, close_session};
-    use crate::outbound::{AskKind, ConnectionId, Frame};
+    use crate::outbound::{
+        AskKind, CANCEL_REQUEST_METHOD, ConnectionId, Frame, REQUEST_RESOLVED_METHOD,
+    };
     use crate::restore::{restored_mode, restored_plan};
     use crate::server::SessionSlot;
     use crate::test_support::{
         ADVISORY_PROBABILITY, CANCELLED, CAUDRA_REQUEST_ID, DELETE_CAUTION, FAST_SPEC, PDF_DATA,
         PDF_NAME, PDF_URI, PLAN_FILE, PROMPT_ID, TestServer, ZIP_MIME, blob_block, caller,
-        no_server, owed, permission_manager, stored_local_plan,
+        no_server, owed, permission_manager, settled, stored_local_plan,
     };
     use crate::turn::{META_DURATION_MS, META_PROMPT_ID, PromptIdentity};
 
@@ -1754,6 +1809,9 @@ mod tests {
     const STALE_END_ANSWERS_NOTHING: &str =
         "the cancelled run's late end must not answer the prompt that followed it";
     const PUMP_DID_NOT_CLOSE: &str = "event pump did not close after its publisher closed";
+    const PRIVATE_ANSWER: &str = "private-native-answer-never-broadcast";
+    const SECRET_NAME: &str = "DEPLOY_TOKEN";
+    const NATIVE_QUESTION_FRAME: &str = "native question frame";
 
     fn envelope(event: AgentEvent) -> Envelope {
         Envelope {
@@ -1827,6 +1885,222 @@ mod tests {
             background: None,
             session_id,
         }
+    }
+
+    async fn native_question_frame(frames: &Receiver<Frame>) -> Value {
+        settled(NATIVE_QUESTION_FRAME, frames.recv_async())
+            .await
+            .unwrap()
+            .message()
+    }
+
+    fn native_question(delivery: QuestionDelivery) -> QuestionEvent {
+        QuestionEvent {
+            questions: vec![
+                AskedQuestion {
+                    question: TITLE.into(),
+                    answer: AnswerKind::Secret {
+                        name: SECRET_NAME.into(),
+                        placeholder: None,
+                        replaces: false,
+                    },
+                    ..AskedQuestion::default()
+                },
+                AskedQuestion {
+                    question: TITLE.into(),
+                    answer: AnswerKind::Boolean,
+                    optional: true,
+                    ..AskedQuestion::default()
+                },
+            ],
+            source: Some(QuestionSource::Mcp {
+                server: SHELL_TOOL.into(),
+                kind: None,
+                message: TITLE.into(),
+                url: None,
+            }),
+            delivery,
+            ..QuestionEvent::default()
+        }
+    }
+
+    #[test_case(false, false, QuestionDelivery::Blocking; "acp_answers_blocking")]
+    #[test_case(true, false, QuestionDelivery::Blocking; "native_answers_blocking")]
+    #[test_case(false, false, QuestionDelivery::Deferrable; "acp_answers_deferrable")]
+    #[test_case(true, false, QuestionDelivery::Deferred { task_id: TASK_CALL.into(), docked: true }; "native_answers_deferred")]
+    #[test_case(false, true, QuestionDelivery::Blocking; "acp_answers_subagent")]
+    #[test_case(true, true, QuestionDelivery::Blocking; "native_answers_subagent")]
+    fn adopted_native_questions_replay_and_resolve_without_broadcasting_answers(
+        native_wins: bool,
+        subagent: bool,
+        delivery: QuestionDelivery,
+    ) {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            };
+            let pump = smol::spawn(pump.run());
+            let (broker_tx, broker_rx) = flume::unbounded();
+            let sender = EventSender::new(broker_tx, PROMPTED_RUN);
+            let broker = Arc::clone(test.session().owner.answers());
+            let mut question = native_question(delivery);
+            let answer = broker.ask(&sender, question.clone()).await;
+            question.request_id = answer.request_id().to_owned();
+            let mut asked = broker_rx.try_recv().unwrap();
+            asked.subagent = subagent.then(|| SubagentInfo {
+                parent_tool_use_id: TASK_CALL.into(),
+                task_id: TASK_CALL.into(),
+                name: TITLE.into(),
+                prompt: None,
+                model: None,
+                thinking: None,
+                fast: false,
+                steer_tx: None,
+                control: None,
+            });
+            let child = asked.subagent.clone();
+            publisher.send(asked).unwrap();
+            let opener = native_question_frame(&test.frames).await;
+            assert_eq!(opener["method"], NATIVE_QUESTION);
+            assert_eq!(opener["params"]["sessionId"], json!(test.sid));
+            assert_eq!(opener["params"]["question"], json!(question));
+            assert_eq!(
+                opener["params"]["subagentId"],
+                json!(subagent.then_some(TASK_CALL))
+            );
+
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            assert_eq!(native_question_frame(&other_frames).await, opener);
+            let id = opener["id"].as_i64().unwrap();
+            test.server.handle_response(
+                &json!({"id": id, "error": {"code": -32601, "message": NATIVE_QUESTION}}),
+            );
+            assert!(broker.is_pending(answer.request_id()));
+            assert!(locked(&test.session().pending).asks.contains_key(&id));
+
+            let raw = json!({"id": id, "result": {"reply": PRIVATE_ANSWER}});
+            let by = if native_wins {
+                assert!(broker.answer(answer.request_id(), PRIVATE_ANSWER.into()));
+                Answerer::User
+            } else {
+                test.server.server.handle_response(other, &raw);
+                Answerer::Controller {
+                    label: format!("ACP {other}"),
+                }
+            };
+            test.server.handle_response(&raw);
+            test.server.server.handle_response(other, &raw);
+            assert!(!broker.answer(answer.request_id(), TITLE.into()));
+            assert_eq!(answer.try_recv().unwrap(), PRIVATE_ANSWER);
+            assert!(answer.try_recv().is_err());
+            let mut resolved = broker_rx.try_recv().unwrap();
+            assert!(
+                matches!(&resolved.event, AgentEvent::QuestionResolved { by: winner, .. } if *winner == by)
+            );
+            resolved.subagent = child;
+            publisher.send(resolved).unwrap();
+
+            for frames in [&test.frames, &other_frames] {
+                let dismissal = native_question_frame(frames).await;
+                // An ACP response may dismiss the cards before the native winner's event is pumped.
+                assert_eq!(dismissal["method"], REQUEST_RESOLVED_METHOD);
+                assert_eq!(dismissal["params"]["requestId"], id);
+                let resolved = native_question_frame(frames).await;
+                assert_eq!(resolved["method"], NATIVE_QUESTION_RESOLVED);
+                assert_eq!(
+                    resolved["params"],
+                    json!({
+                        "sessionId": test.sid,
+                        "requestId": answer.request_id(),
+                        "status": "answered",
+                        "by": by,
+                    })
+                );
+                assert!(!dismissal.to_string().contains(PRIVATE_ANSWER));
+                assert!(!resolved.to_string().contains(PRIVATE_ANSWER));
+                assert!(frames.is_empty());
+            }
+            assert!(locked(&test.session().pending).asks.is_empty());
+            let (late, late_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&late].outbound)
+                    .is_empty()
+            );
+            assert!(late_frames.is_empty());
+            drop(sender);
+            drop(answer);
+            drop(publisher);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
+    }
+
+    #[test_case(true; "answered_natively")]
+    #[test_case(false; "withdrawn_natively")]
+    fn adopted_native_questions_dismiss_cards_without_an_acp_response(answered: bool) {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let (other, other_frames) = test.connect();
+            assert!(
+                test.session()
+                    .outbound
+                    .join(&test.server.connections[&other].outbound)
+                    .is_empty()
+            );
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            let pump = smol::spawn(
+                EventPump {
+                    events,
+                    ..test.session_mut().event_pump(no_server(), None)
+                }
+                .run(),
+            );
+            let sender = EventSender::new(publisher, PROMPTED_RUN);
+            let broker = Arc::clone(test.session().owner.answers());
+            let answer = broker
+                .ask(&sender, native_question(QuestionDelivery::Blocking))
+                .await;
+            let request_id = answer.request_id().to_owned();
+            let opener = native_question_frame(&test.frames).await;
+            assert_eq!(native_question_frame(&other_frames).await, opener);
+            if answered {
+                assert!(broker.answer(&request_id, PRIVATE_ANSWER.into()));
+                assert_eq!(answer.try_recv().unwrap(), PRIVATE_ANSWER);
+            }
+            drop(answer);
+            for frames in [&test.frames, &other_frames] {
+                let dismissal = native_question_frame(frames).await;
+                assert_eq!(dismissal["method"], CANCEL_REQUEST_METHOD);
+                assert_eq!(dismissal["params"]["requestId"], opener["id"]);
+                let resolved = native_question_frame(frames).await;
+                assert_eq!(resolved["method"], NATIVE_QUESTION_RESOLVED);
+                assert_eq!(
+                    resolved["params"],
+                    json!({
+                        "sessionId": test.sid,
+                        "requestId": request_id,
+                        "status": if answered { "answered" } else { "closed" },
+                        "by": answered.then_some(Answerer::User),
+                    })
+                );
+                assert!(!resolved.to_string().contains(PRIVATE_ANSWER));
+            }
+            assert!(locked(&test.session().pending).asks.is_empty());
+            drop(sender);
+            settled(PUMP_DID_NOT_CLOSE, pump).await;
+        });
     }
 
     #[test_case((); "session_runtime_events_are_forwarded_in_order")]

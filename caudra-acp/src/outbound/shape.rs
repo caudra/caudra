@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use tracing::warn;
 
 use super::SESSION_UPDATE_METHOD;
+use crate::asks::NATIVE_QUESTION;
 use crate::errors::internal;
 use crate::follow::ONCE_FIELDS;
 use crate::translate::META_NAMESPACE;
@@ -256,7 +257,7 @@ pub(crate) fn standing_in(line: &str) -> Option<String> {
 fn asks_the_user(message: &Value) -> bool {
     matches!(
         method_of(message),
-        Some(REQUEST_PERMISSION_METHOD | ELICITATION_METHOD)
+        Some(REQUEST_PERMISSION_METHOD | ELICITATION_METHOD | NATIVE_QUESTION)
     )
 }
 
@@ -984,6 +985,10 @@ fn stand_in(message: &Value, bytes: usize) -> Option<Value> {
                 SCHEMA_FIELD.to_owned(),
                 json!({ TYPE_FIELD: "object", "properties": {} }),
             );
+            caudra_meta(&mut kept)?.insert(REPLACED_FIELD.to_owned(), true.into());
+        }
+        Some(NATIVE_QUESTION) => {
+            kept.insert(MESSAGE_FIELD.to_owned(), notice.into());
             caudra_meta(&mut kept)?.insert(REPLACED_FIELD.to_owned(), true.into());
         }
         _ => {}

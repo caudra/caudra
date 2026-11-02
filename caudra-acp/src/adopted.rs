@@ -44,7 +44,7 @@ struct Prompt {
 }
 
 impl Turns {
-    fn controller(&mut self, connection: ConnectionId) -> Controller {
+    pub(crate) fn controller(&mut self, connection: ConnectionId) -> Controller {
         self.controllers
             .entry(connection)
             .or_insert_with(|| Controller {

@@ -1174,14 +1174,12 @@ impl PermissionManager {
         if let Some(delegate) = &delegate {
             delegate.settle(decision.as_ref());
         }
-        if let Some(PendingDecision::Explicit(_, Answerer::Autopilot)) = &decision {
+        if let Some(PendingDecision::Explicit(answer, by)) = &decision {
             let _ = event_tx.send(AgentEvent::PermissionRequestResolved {
                 request_id: request_id.to_owned(),
                 source_request_id: request_id.to_owned(),
-                by: Some(Answerer::Autopilot),
+                by: Some(by.clone()),
             });
-        }
-        if let Some(PendingDecision::Explicit(answer, by)) = &decision {
             let label_advisory = self
                 .decisions()
                 .filter(|service| service.config().log)
@@ -4892,7 +4890,7 @@ pub(super) mod tests {
                 })
             ]
         );
-        assert!(resolved_by(&seen).is_empty());
+        assert_eq!(resolved_by(&seen), [Some(Answerer::User)]);
     }
 
     /// A human taking the prompt stops autopilot's call and clears its note,

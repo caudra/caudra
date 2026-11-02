@@ -153,6 +153,7 @@ pub(crate) type PendingState = Arc<Mutex<Pending>>;
 /// What a connection must render to be asked something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rendering {
+    NativeQuestion,
     Permission,
     Form,
     Url,
@@ -171,7 +172,7 @@ pub(crate) struct AskCaps {
 impl AskCaps {
     fn renders(&self, rendering: Rendering) -> bool {
         match rendering {
-            Rendering::Permission => true,
+            Rendering::Permission | Rendering::NativeQuestion => true,
             Rendering::Form => self.form,
             Rendering::Url => self.url,
             Rendering::QuestionAsPermission => self.questions_as_permission,
@@ -453,7 +454,9 @@ impl Rendering {
     fn block(self) -> BlockKind {
         match self {
             Self::Permission => BlockKind::Permission,
-            Self::Form | Self::Url | Self::QuestionAsPermission => BlockKind::Question,
+            Self::Form | Self::Url | Self::QuestionAsPermission | Self::NativeQuestion => {
+                BlockKind::Question
+            }
         }
     }
 }
@@ -1728,7 +1731,10 @@ impl Outbound {
                 .routable()
                 .unwrap_or_else(|| shape::routable(&line).is_some())
         };
-        if sent_to.is_empty() && (undeliverable > 0 || unroutable()) {
+        if rendering != Rendering::NativeQuestion
+            && sent_to.is_empty()
+            && (undeliverable > 0 || unroutable())
+        {
             warn!(
                 id,
                 method = &*method,
@@ -1761,6 +1767,25 @@ impl Outbound {
     /// lines are limited: it may have been asked again under the same id,
     /// and the notice follows any such request still queued for it.
     pub(crate) fn answer(&self, pending: &PendingState, id: i64, by: ConnectionId) -> Answer {
+        self.answer_with(pending, id, by, false)
+    }
+
+    pub(crate) fn answer_all_cards(
+        &self,
+        pending: &PendingState,
+        id: i64,
+        by: ConnectionId,
+    ) -> Answer {
+        self.answer_with(pending, id, by, true)
+    }
+
+    fn answer_with(
+        &self,
+        pending: &PendingState,
+        id: i64,
+        by: ConnectionId,
+        dismiss_winner: bool,
+    ) -> Answer {
         let mut owed = locked(pending);
         let mut audience = locked(&self.0);
         let reads = audience
@@ -1769,6 +1794,11 @@ impl Outbound {
             .is_some_and(|member| !member.boundary && !member.queue.cut_off());
         let replaced = match audience.asks.get(&id) {
             Some(Ask::Answered) => return Answer::Late,
+            Some(Ask::Open {
+                rendering: Rendering::NativeQuestion,
+                replaced,
+                ..
+            }) if replaced.contains(&by) => return Answer::NotAsked,
             Some(Ask::Open {
                 sent_to, replaced, ..
             }) if reads && sent_to.contains(&by) => replaced.contains(&by),
@@ -1785,7 +1815,8 @@ impl Outbound {
             })
         {
             audience.deliver(&notice, false, |connection, member| {
-                sent_to.contains(&connection) && (connection != by || member.queue.limited())
+                sent_to.contains(&connection)
+                    && (dismiss_winner || connection != by || member.queue.limited())
             });
         }
         audience.tell_activity();
@@ -1879,7 +1910,10 @@ fn admit(audience: &mut Audience, id: ConnectionId, mut member: Member) -> Vec<i
                     let rendered_elsewhere = members
                         .values()
                         .any(|other| other.asks.renders(*rendering) && !other.queue.cut_off());
-                    if sent_to.is_empty() && !rendered_elsewhere {
+                    if *rendering != Rendering::NativeQuestion
+                        && sent_to.is_empty()
+                        && !rendered_elsewhere
+                    {
                         unsent.push(ask_id);
                     }
                     continue;
