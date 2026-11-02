@@ -427,6 +427,14 @@ function apply(session: ChatSession, event: Exclude<ChatEvent, { type: "reset" }
       if (item?.type === "ask") upsert(session, { ...item, settled: true })
       return
     }
+    case "ask-refused": {
+      const item = session.items[session.positions[`ask:${event.requestId}`]]
+      if (item?.type !== "ask") return
+      session.asks = [...session.asks.filter((ask) => ask.requestId !== event.requestId), item.ask]
+      upsert(session, { ...item, settled: false })
+      upsert(session, { type: "notice", key: `ask-refused:${event.requestId}`, text: event.message })
+      return
+    }
     case "subagent": {
       const { report } = event
       const known = session.subagents.find((row) => row.id === report.subagentId)

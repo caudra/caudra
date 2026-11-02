@@ -547,6 +547,11 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
           deliver(sessionId, { type: "turn-ended", promptId, stopReason, error })
         },
         resolved: (requestId) => settle(scoped(requestId), null),
+        refused: ({ sessionId, requestId, message }) => {
+          const id = scoped(requestId)
+          settledAsks.get(sessionId)?.delete(id)
+          deliver(sessionId, { type: "ask-refused", requestId: id, message })
+        },
         subagent: (report) => deliver(report.sessionId, { type: "subagent", report }),
         sessionClosed: ({ sessionId, worktree }) => deliver(sessionId, { type: "closed", worktree }),
         unshown: (sessionId) => deliver(sessionId, { type: "notice", text: UNSHOWN_TEXT }),

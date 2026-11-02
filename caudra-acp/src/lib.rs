@@ -81,7 +81,7 @@ pub use owner::{
     AdoptError, AdoptedSession, Adopter, Adoption, ForkFuture, ForkHandoff, SessionResources,
     SessionView,
 };
-pub use policy::ConnectionPolicy;
+pub use policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 pub use server::{AcpHost, host};
 
 pub struct AcpParams {

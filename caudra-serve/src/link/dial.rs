@@ -25,6 +25,7 @@ use url::Url;
 
 use super::channels::{Served, serve_link};
 use super::now_ms;
+use super::policy::LiveNodePolicy;
 use crate::print_line;
 
 const FIRST_RETRY: Duration = Duration::from_millis(500);
@@ -155,6 +156,7 @@ pub(crate) async fn pair(
 pub(crate) struct Dialer {
     pub store: Arc<LinkStore>,
     pub hello: Hello,
+    pub policy: LiveNodePolicy,
     /// What it serves each hub, made anew for every link.
     pub served: Box<dyn Fn() -> Served + Send + Sync>,
     pub stop: CancellationToken,
@@ -290,7 +292,10 @@ impl Dialer {
     ) -> Result<Option<HubEnd>, LinkError> {
         let peer = session.peer_identity().clone();
         let options = LinkOptions {
-            hello: self.hello.clone(),
+            hello: Hello {
+                policy: self.policy.snapshot().wire(),
+                ..self.hello.clone()
+            },
             link_epoch: Counter(epoch),
             authorize: Arc::new(|_| Ok(())),
         };
@@ -305,7 +310,8 @@ impl Dialer {
         let served = (self.served)();
         let serving = tokio::spawn({
             let link = link.clone();
-            async move { serve_link(link, &peer, served).await }
+            let policy = self.policy.clone();
+            async move { serve_link(link, &peer, served, Some(policy)).await }
         });
         let end = tokio::select! {
             ended = &mut driven => match (ended, hub) {

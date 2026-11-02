@@ -21,7 +21,7 @@ use caudra_link::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::CaudraId;
-use caudra_storage::sessions::OpenSession;
+use caudra_storage::sessions::{OpenSession, PermissionMode};
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -49,6 +49,7 @@ use url::{Url, form_urlencoded};
 use super::api::{INVITATIONS_PATH, NODES_PATH};
 use super::channels::{HostedSessions, NodeSession, Served, SessionSource, serve_link, state_name};
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::headless::NodePolicy;
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
 use super::registry::node_id;
 use super::{LINK_PATH, LinkHub, hello, now_ms, parse_state};
@@ -60,6 +61,7 @@ use crate::devices::{DEVICES_PATH, Devices};
 use crate::instance::{HTTP_SCHEME, SERVE_DIRECTORY};
 use crate::node::{AcpClient, LocalNode, NODES_PREFIX, Node, NodeState, SELF_NODE};
 use crate::projects::PROJECTS_PATH;
+use crate::roots::Roots;
 use crate::routes::{NODE_OFFLINE, UNKNOWN_NODE};
 use crate::status::{NODE_EVENT, NODES_EVENT, STATUS_PATH};
 use crate::take_over::TakeOvers;
@@ -347,7 +349,7 @@ impl TestNode {
                 projects,
                 take_overs: TakeOvers::new(feed.terminals()),
                 prefix,
-                services: None,
+                policy: None,
             });
             let sessions = HostedSessions { host: agent, feed };
             (Arc::new(node) as Arc<dyn Node>, Arc::new(sessions) as _)
@@ -463,7 +465,7 @@ impl TestNode {
             },
         };
         self.runtime
-            .spawn(async move { serve_link(link, &hub, served).await });
+            .spawn(async move { serve_link(link, &hub, served, None).await });
         Ok(OpenLink { driven, link: told })
     }
 
@@ -1306,6 +1308,13 @@ async fn a_hub_dropped_mid_handshake_again_and_again_keeps_the_nodes_pin() {
             ProcessKind::Headless,
         ),
         store: Arc::new(store),
+        policy: NodePolicy {
+            roots: Arc::new(Roots::new(&[]).unwrap()),
+            allow_new_sessions: false,
+            max_permission_mode: PermissionMode::Ask,
+            services: BTreeSet::new(),
+        }
+        .into(),
         served: Box::new(move || Served {
             node: Arc::new(Probe::default()),
             sessions: Arc::new(NoSessions),

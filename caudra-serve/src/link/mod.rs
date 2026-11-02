@@ -10,6 +10,7 @@ mod command;
 mod dial;
 mod headless;
 mod linked;
+mod policy;
 mod registry;
 mod routing;
 #[cfg(test)]
@@ -64,6 +65,11 @@ pub use headless::{
 };
 pub(crate) use linked::HUB_HEADER_PREFIX;
 use linked::{HubLink, LinkedNode};
+pub(crate) use policy::PAUSED;
+#[cfg(test)]
+pub(crate) use policy::POLICY_CHANGED;
+pub(crate) use policy::{ChannelPolicy, PolicyAdmission};
+pub use policy::{LiveNodePolicy, PolicySnapshot};
 use registry::{DEFAULT_SCOPES, NodeRecord, NodeRegistry, node_id};
 pub(crate) use routing::{RoutingRefusal, Selection};
 
@@ -630,6 +636,9 @@ impl LinkHub {
         else {
             return;
         };
+        if policy.revision <= attached.policy.revision {
+            return;
+        }
         attached.policy = policy;
         self.note_presence(id, Some(node), false);
         drop(linked);

@@ -29,6 +29,7 @@ use tokio::time::{self, MissedTickBehavior};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::linked::{CONTROLLER_HEADER, SAME_ORIGIN, SAME_ORIGIN_HEADER};
+use super::policy::LiveNodePolicy;
 use super::registry::node_id;
 use super::{
     BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_QUESTION, DONE, ERROR, IDLE,
@@ -96,7 +97,12 @@ pub(crate) struct Served {
 /// Serves the hub at the other end of `link`, whose key is `hub`, until the
 /// link ends: every channel the hub opens, and the node's sessions as they
 /// change.
-pub(crate) async fn serve_link(link: Link, hub: &PublicIdentity, served: Served) {
+pub(crate) async fn serve_link(
+    link: Link,
+    hub: &PublicIdentity,
+    served: Served,
+    policy: Option<LiveNodePolicy>,
+) {
     let served = Arc::new(served);
     let hub = node_id(hub);
     let accepting = async {
@@ -113,7 +119,26 @@ pub(crate) async fn serve_link(link: Link, hub: &PublicIdentity, served: Served)
             ));
         }
     };
-    let ended = future::or(accepting, future::or(announce(&link, &served), hear(&link))).await;
+    let policies = async {
+        let Some(policy) = policy else {
+            return future::pending().await;
+        };
+        let mut changes = policy.subscribe();
+        loop {
+            let current = changes.borrow_and_update().wire();
+            if let Err(error) = link.control().send(Message::Policy(current)) {
+                return error;
+            }
+            if changes.changed().await.is_err() {
+                return LinkError::Closed(CloseCode::Normal);
+            }
+        }
+    };
+    let ended = future::or(
+        accepting,
+        future::or(policies, future::or(announce(&link, &served), hear(&link))),
+    )
+    .await;
     tracing::debug!(error = %ended, "stopped serving a hub");
     link.close(ended.close_code());
 }

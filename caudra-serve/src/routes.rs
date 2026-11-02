@@ -190,7 +190,9 @@ async fn addressed(
         .unwrap_or_default();
     let Query(selection) = Query::<Selection>::try_from_uri(request.uri())
         .map_err(|error| Box::new(error.into_response()))?;
-    let mut selection = selection.for_http(&path);
+    let mutation =
+        !request.method().is_safe() || request.headers().contains_key(http::header::UPGRADE);
+    let mut selection = selection.for_http(&path, mutation);
     if id != SELF_NODE
         && caller.principal.is_some()
         && request.method() == Method::POST

@@ -19,6 +19,9 @@ pub(crate) const TUI_DIRECTORY_KIND: &str = "tui_directory";
 pub(crate) const TUI_MODEL: &str = "This TUI opens sessions with";
 pub(crate) const TUI_MODEL_REMEDY: &str = "switch models after the session opens";
 pub(crate) const TUI_MODEL_KIND: &str = "tui_model";
+pub(crate) const PAUSED: &str = "Remote control is paused in this process";
+pub(crate) const PAUSED_KIND: &str = "paused";
+pub(crate) const POLICY_DENIED_KIND: &str = "policy_denied";
 pub(crate) const SESSION_ENDED: &str = "session ended";
 pub(crate) const SHUTTING_DOWN: &str = "the ACP server is shutting down";
 pub(crate) const START_FAILED: &str = "session start failed unexpectedly";
@@ -98,6 +101,22 @@ pub(crate) fn request_cancelled() -> AcpError {
 
 pub(crate) fn invalid_request(message: &str) -> AcpError {
     AcpError::new(ErrorCode::InvalidRequest.into(), message)
+}
+
+pub(crate) fn control_paused() -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        PAUSED,
+        json!({ DATA_DETAILS: PAUSED, DATA_KIND: PAUSED_KIND }),
+    )
+}
+
+pub(crate) fn policy_denied(message: &str) -> AcpError {
+    described(
+        ErrorCode::InvalidRequest,
+        message,
+        json!({ DATA_DETAILS: message, DATA_KIND: POLICY_DENIED_KIND }),
+    )
 }
 
 pub(crate) fn unknown_session(id: &SessionId) -> AcpError {

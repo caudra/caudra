@@ -3,12 +3,13 @@
 //! permission mode. Every other connection is held to nothing more.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::permissions::PermissionManager;
 use caudra_storage::sessions::PermissionMode;
 
-use crate::errors::{invalid_request, invalid_target, tui_directory};
+use crate::errors::{invalid_target, policy_denied, tui_directory};
 use crate::lifecycle::StartRequest;
 use crate::methods;
 
@@ -18,6 +19,14 @@ pub(crate) const OUTSIDE_ROOTS: &str =
     "is outside every directory [link] roots lets a hub start sessions in";
 pub(crate) const ABOVE_CAP: &str = "is above the permission mode [link] max_permission_mode \
      lets a hub use on this machine";
+
+#[derive(Clone)]
+pub struct RemotePolicy {
+    pub connection: ConnectionPolicy,
+    pub paused: bool,
+}
+
+pub type PolicySource = Arc<dyn Fn() -> RemotePolicy + Send + Sync>;
 
 /// What a hub's connection may do: start sessions only when
 /// `allow_new_sessions`, each in one of `roots`, and run any session it
@@ -47,7 +56,7 @@ impl ConnectionPolicy {
 
     pub(crate) fn admit_new(&self, cwd: &Path) -> Result<(), AcpError> {
         if !self.allow_new_sessions {
-            return Err(invalid_request(NEW_SESSIONS_OFF));
+            return Err(policy_denied(NEW_SESSIONS_OFF));
         }
         if let Some(served) = &self.tui_cwd
             && !cwd.canonicalize().is_ok_and(|cwd| cwd == *served)
@@ -59,10 +68,7 @@ impl ConnectionPolicy {
 
     fn admit_cwd(&self, cwd: &Path) -> Result<(), AcpError> {
         if !self.holds(cwd) {
-            return Err(invalid_request(&format!(
-                "{} {OUTSIDE_ROOTS}",
-                cwd.display()
-            )));
+            return Err(policy_denied(&format!("{} {OUTSIDE_ROOTS}", cwd.display())));
         }
         Ok(())
     }

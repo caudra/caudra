@@ -4553,6 +4553,10 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;
         }
+        let link_error = self
+            .linked
+            .as_ref()
+            .and_then(|linked| linked.change_directory(&cwd).err());
         let permissions = self
             .checked_permissions(&cwd)
             .unwrap_or_else(|_| fail_closed_permissions());
@@ -4587,7 +4591,9 @@ impl<'t> EventLoop<'t> {
                 save_error = Some(error);
             }
         }
-        if let Some(error) = rebind_error {
+        if let Some(error) = link_error {
+            self.sessions[idx].app.flash(error);
+        } else if let Some(error) = rebind_error {
             self.sessions[idx].app.flash(format!(
                 "cd: changed working directory but failed to rebind every session: {error}"
             ));

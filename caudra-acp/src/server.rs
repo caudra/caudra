@@ -39,7 +39,7 @@ use crate::lifecycle::{
 };
 use crate::outbound::{Caller, ConnectionId, Frames, Outbound};
 use crate::owner::{AdoptError, AdoptedSession, Adopter, Adoption, Owner};
-use crate::policy::ConnectionPolicy;
+use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::session::SessionState;
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
@@ -72,7 +72,7 @@ pub(crate) enum Incoming {
         ConnectionId,
         Box<(Input, Output)>,
         usize,
-        Option<Arc<ConnectionPolicy>>,
+        Option<PolicySource>,
     ),
     Inbound(ConnectionId, Inbound),
     /// The connection's input ended.
@@ -226,6 +226,7 @@ pub(crate) struct Connection {
     pub(crate) replaying: Option<Replaying>,
     /// What a hub's connection may do; `None` holds it to nothing more.
     pub(crate) policy: Option<Arc<ConnectionPolicy>>,
+    pub(crate) policy_source: Option<PolicySource>,
 }
 
 pub(crate) struct Io {
@@ -337,6 +338,7 @@ pub(crate) async fn serve_on(
             io: None,
             replaying: None,
             policy: None,
+            policy_source: None,
         },
     );
     drop(events);
@@ -512,8 +514,21 @@ impl AcpHost {
             Box::new(input),
             Box::new(output),
             max_line,
-            Some(Arc::new(policy)),
+            Some(Arc::new(move || RemotePolicy {
+                connection: policy.clone(),
+                paused: false,
+            })),
         )
+    }
+
+    pub fn connect_under_live(
+        &self,
+        input: impl AsyncBufRead + Unpin + Send + 'static,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+        max_line: usize,
+        policy: PolicySource,
+    ) -> ConnectionId {
+        self.attach(Box::new(input), Box::new(output), max_line, Some(policy))
     }
 
     fn attach(
@@ -521,7 +536,7 @@ impl AcpHost {
         input: Input,
         output: Output,
         max_line: usize,
-        policy: Option<Arc<ConnectionPolicy>>,
+        policy: Option<PolicySource>,
     ) -> ConnectionId {
         let connection = ConnectionId::next();
         let _ = self.events.send(Incoming::Connected(
@@ -967,7 +982,7 @@ impl Server {
         connection: ConnectionId,
         (input, output): (Input, Output),
         max_line: usize,
-        policy: Option<Arc<ConnectionPolicy>>,
+        policy: Option<PolicySource>,
     ) {
         let (Hosting::Shared { budget }, Some(events)) = (self.hosting, self.events.upgrade())
         else {
@@ -987,7 +1002,8 @@ impl Server {
                 client: None,
                 io: Some(Io { reader, writer }),
                 replaying: None,
-                policy,
+                policy: policy.as_ref().map(|source| Arc::new(source().connection)),
+                policy_source: policy,
             },
         );
     }

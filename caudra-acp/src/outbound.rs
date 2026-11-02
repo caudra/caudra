@@ -32,7 +32,7 @@ use self::queue::{HeldLive, Pushed, Queue, Reserved, Shaped, ShapedReplay};
 use self::run_buffer::{RUN_BUFFER_BYTES, RunBuffer};
 use crate::activity::{Activity, ActivitySink, session_state};
 use crate::claims::SESSION_CLOSED_METHOD;
-use crate::errors::{replay_changed, still_replaying};
+use crate::errors::{PAUSED, PAUSED_KIND, replay_changed, still_replaying};
 use crate::locked;
 use crate::prompt_queue::PromptQueue;
 use crate::structured::{OutputCache, OutputRequest};
@@ -42,6 +42,7 @@ const FIRST_OUTGOING_REQUEST_ID: i64 = 1000;
 const REPLAY_READ_ATTEMPTS: usize = 8;
 const SESSION_UPDATE_METHOD: &str = "session/update";
 pub(crate) const CANCEL_REQUEST_METHOD: &str = "$/cancel_request";
+pub(crate) const REQUEST_REFUSED: &str = "_caudra/request/refused";
 /// Tells a connection that another one answered a request both were asked:
 /// `requestId`.
 pub(crate) const REQUEST_RESOLVED_METHOD: &str = "_caudra/request/resolved";
@@ -1403,6 +1404,42 @@ impl Outbound {
                 .as_ref()
                 .is_none_or(|sent_to| sent_to.contains(&connection))
         });
+    }
+
+    pub(crate) fn refuse_answer(&self, sid: &SessionId, id: i64, from: ConnectionId) -> bool {
+        let Some(line) = frame(Notification {
+            method: Arc::from(REQUEST_REFUSED),
+            params: Some(json!({
+                "sessionId": sid,
+                "requestId": id,
+                "kind": PAUSED_KIND,
+                "message": PAUSED,
+            })),
+        }) else {
+            return false;
+        };
+        let mut audience = locked(&self.0);
+        let Audience { members, asks, .. } = &mut *audience;
+        let Some(Ask::Open {
+            sent_to,
+            replaced,
+            request,
+            ..
+        }) = asks.get_mut(&id)
+        else {
+            return false;
+        };
+        if !sent_to.contains(&from) {
+            return false;
+        }
+        if let Some(member) = members.get(&from) {
+            member.queue.push_line(&line, false);
+            // The client already completed this RPC, so give it a new answer callback.
+            if matches!(member.queue.push_line(request, false), Pushed::StandIn) {
+                replaced.insert(from);
+            }
+        }
+        true
     }
 
     /// An extension notification, whose method starts with `_`.

@@ -180,6 +180,7 @@ export type ChatEvent =
     }
   | { type: "ask"; ask: Ask }
   | { type: "ask-settled"; requestId: RequestId }
+  | { type: "ask-refused"; requestId: RequestId; message: string }
   | { type: "subagent"; report: SubagentReport }
   | { type: "config"; configOptions: SessionConfigOption[]; omitted: number | null }
   /** The session's replay is in, so what it shows is current. */

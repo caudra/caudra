@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import type { SessionUpdate } from "@agentclientprotocol/sdk"
 
 import { emptySession, reduce } from "@/chat/reducer"
-import type { ChatEvent, ChatSession, ToolItem } from "@/chat/types"
+import type { Ask, ChatEvent, ChatSession, ToolItem } from "@/chat/types"
 import mediaPrompt from "@/media/fixtures/prompt.json"
 
 const SESSION = "s1"
@@ -12,6 +12,23 @@ const OTHER_PROMPT = "p2"
 const STOPPED_TEXT = "Stopped."
 const HOLDER_PID = 7
 const REPLACEMENT_PID = 8
+const PAUSED = "Remote control is paused in this process"
+const REQUEST = 1000
+
+test("a refused answer reopens the pending card and shows why until its native answer arrives", () => {
+  const ask: Ask = { kind: "permission", requestId: REQUEST, toolCall: { toolCallId: "tool" }, options: [], replaced: false }
+  const answered = reduce(emptySession(SESSION, DIR), [{ type: "ask", ask }, { type: "ask-settled", requestId: REQUEST }])
+
+  const refused = reduce(answered, [{ type: "ask-refused", requestId: REQUEST, message: PAUSED }])
+
+  expect(answered.asks).toEqual([])
+  expect(refused.asks).toEqual([ask])
+  expect(refused.items[refused.positions[`ask:${REQUEST}`]]).toMatchObject({ settled: false })
+  expect(refused.items.at(-1)).toMatchObject({ type: "notice", text: PAUSED })
+  const settled = reduce(refused, [{ type: "ask-settled", requestId: REQUEST }])
+  expect(settled.asks).toEqual([])
+  expect(settled.items[settled.positions[`ask:${REQUEST}`]]).toMatchObject({ settled: true })
+})
 
 test("prompt image and document metadata survives replay without changing row identity", () => {
   const events = mediaPrompt.map(update => ({ type: "update" as const, update: update as SessionUpdate }))

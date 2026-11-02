@@ -9,6 +9,7 @@ export const TICKET_PROTOCOL_PREFIX = "caudra.ticket."
 export const TURN_STARTED = "_caudra/turn/started"
 export const TURN_ENDED = "_caudra/turn/ended"
 export const REQUEST_RESOLVED = "_caudra/request/resolved"
+export const REQUEST_REFUSED = "_caudra/request/refused"
 export const SESSION_CLOSED = "_caudra/session/closed"
 /** Part of a session's turn was too long to route to the browser. */
 export const SESSION_UNSHOWN = "_caudra/session/unshown"

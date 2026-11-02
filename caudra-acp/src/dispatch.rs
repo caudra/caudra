@@ -35,8 +35,8 @@ use crate::child_work::{
     SUBAGENT_CANCEL, StopOutcome, TASK_KILL, shell_stop, split_child_session, unknown_task,
 };
 use crate::errors::{
-    INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, internal,
-    invalid_params, invalid_request, not_served, params, parse_params, replay_changed,
+    INITIALIZE_FIRST, SHUTTING_DOWN, being_removed, busy_starting, control_error, control_paused,
+    internal, invalid_params, invalid_request, not_served, params, parse_params, replay_changed,
     request_cancelled, session_ended, still_replaying, still_stopping, unknown_session,
 };
 use crate::follow::Join;
@@ -226,8 +226,35 @@ impl Drop for Replaying {
 impl Server {
     pub(crate) fn handle_message(&mut self, from: ConnectionId, raw: Value) {
         let id = raw.get("id").map(request_id);
+        let paused = self.connections.get_mut(&from).is_some_and(|connection| {
+            let Some(source) = &connection.policy_source else {
+                return false;
+            };
+            let current = source();
+            connection.policy = Some(Arc::new(current.connection));
+            current.paused
+        });
         if raw.get("result").is_some() || raw.get("error").is_some() {
-            self.handle_response(from, &raw);
+            if paused {
+                self.refuse_answer(from, &raw);
+            } else {
+                self.handle_response(from, &raw);
+            }
+            return;
+        }
+        if paused
+            && let Some(method) = raw.get("method").and_then(Value::as_str)
+            && !self.read_only_request(method, &raw)
+        {
+            if let Some(request) = id {
+                self.respond(
+                    Caller {
+                        connection: from,
+                        request,
+                    },
+                    Err(control_paused()),
+                );
+            }
             return;
         }
         if id.is_some()
@@ -252,6 +279,41 @@ impl Server {
         match caller {
             Some(caller) => self.handle_request(&method, caller, raw),
             None => self.handle_notification(from, &method, raw),
+        }
+    }
+
+    fn read_only_request(&self, method: &str, raw: &Value) -> bool {
+        match method {
+            INITIALIZE
+            | SESSION_LIST
+            | SESSION_READ
+            | SESSION_UNFOLLOW
+            | structured::OUTPUT_METHOD
+            | MODELS_LIST
+            | QUEUE_LIST
+            | tasks::TASK_LIST
+            | tasks::TASK_TRANSCRIPT
+            | changes::SESSION_CHANGES
+            | changes::SESSION_CHANGES_DIFF
+            | mcp_resources::MCP_RESOURCES
+            | mcp_resources::MCP_RESOURCE_READ => true,
+            SESSION_LOAD | SESSION_RESUME => session_scope(raw).is_ok_and(|session| {
+                matches!(self.sessions.get(&session), Some(SessionSlot::Active(_)))
+            }),
+            _ => false,
+        }
+    }
+
+    fn refuse_answer(&self, from: ConnectionId, raw: &Value) {
+        let Some(id) = raw.get("id").and_then(Value::as_i64) else {
+            return;
+        };
+        for slot in self.sessions.values() {
+            if let SessionSlot::Active(state) = slot
+                && state.outbound.refuse_answer(&state.id(), id, from)
+            {
+                return;
+            }
         }
     }
 
@@ -1680,6 +1742,7 @@ fn value_id(value: &SessionConfigOptionValue) -> Result<&str, AcpError> {
 mod tests {
     use std::collections::HashMap;
     use std::fs::{self, File};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
 
@@ -1728,8 +1791,8 @@ mod tests {
     };
     use crate::claims::ClaimedRoot;
     use crate::errors::{
-        BEING_REMOVED, DATA_DETAILS, PROMPT_ACTIVE, REQUEST_CANCELLED, SESSION_ENDED,
-        TRY_AGAIN_ERROR_CODE, UNKNOWN_SESSION,
+        BEING_REMOVED, DATA_DETAILS, PAUSED, PAUSED_KIND, PROMPT_ACTIVE, REQUEST_CANCELLED,
+        SESSION_ENDED, TRY_AGAIN_ERROR_CODE, UNKNOWN_SESSION,
     };
     use crate::lifecycle::{
         META_INTERRUPTED, META_LEAVE_INTERRUPTED, META_MODEL, MODEL_NOT_A_SPEC, NO_DIRECTORY,
@@ -1737,9 +1800,9 @@ mod tests {
     };
     use crate::mcp_servers::REMOTE_SESSION_SERVERS;
     use crate::outbound::{
-        AskKind, Frame, LOAD_ADMITTED_BYTES, REQUEST_RESOLVED_METHOD, Rendering,
+        AskKind, Frame, LOAD_ADMITTED_BYTES, REQUEST_REFUSED, REQUEST_RESOLVED_METHOD, Rendering,
     };
-    use crate::policy::ABOVE_CAP;
+    use crate::policy::{ABOVE_CAP, RemotePolicy};
     use crate::server::Hosting;
     use crate::session::{EventPump, LINK_OUTSIDE_TREE};
     use crate::test_support::{
@@ -1778,6 +1841,187 @@ mod tests {
     const LINKED_DIRECTORY: &str = "project";
     const PERMISSION_COMMAND: &str = "cargo test";
     const PERMISSION_PROGRESS: &str = "adopted permission progress";
+
+    fn live_policy(test: &mut TestServer, paused: bool) -> Arc<Mutex<RemotePolicy>> {
+        let policy = Arc::new(Mutex::new(RemotePolicy {
+            connection: ConnectionPolicy {
+                allow_new_sessions: true,
+                roots: vec![test.session().cwd.clone()],
+                tui_cwd: None,
+                max_permission_mode: PermissionMode::Auto,
+            },
+            paused,
+        }));
+        let source = Arc::clone(&policy);
+        test.server
+            .server
+            .connections
+            .get_mut(&ConnectionId::TEST)
+            .unwrap()
+            .policy_source = Some(Arc::new(move || locked(&source).clone()));
+        policy
+    }
+
+    #[test_case(SESSION_PROMPT; "prompt")]
+    #[test_case(SESSION_CANCEL; "cancel")]
+    #[test_case(SESSION_CANCEL_FENCED; "fenced_cancel")]
+    #[test_case(SESSION_NEW; "new_session")]
+    #[test_case(SESSION_FORK; "fork")]
+    #[test_case(SESSION_SET_MODE; "mode")]
+    #[test_case(SESSION_SET_CONFIG_OPTION; "model_and_permissions")]
+    #[test_case(QUEUE_EDIT; "queue_edit")]
+    #[test_case(QUEUE_REMOVE; "queue_remove")]
+    #[test_case(QUEUE_MOVE; "queue_move")]
+    #[test_case(QUEUE_ADMISSION; "queue_admission")]
+    #[test_case(QUEUE_DELIVERY; "queue_delivery")]
+    #[test_case(controls::WORKFLOW_CONTROL; "workflow")]
+    #[test_case(controls::AUTOMATION_CONTROL; "automation")]
+    #[test_case(controls::GOAL_CONTROL; "goal")]
+    #[test_case(controls::AUTOPILOT_CONTROL; "autopilot")]
+    #[test_case(controls::SESSION_REVERT; "revert")]
+    #[test_case(controls::SESSION_UNREVERT; "unrevert")]
+    #[test_case(controls::LIVE_SWITCH; "live_switch")]
+    #[test_case(controls::RETRY_NOW; "retry_now")]
+    fn paused_remote_mutations_are_refused_before_dispatch(method: &str) {
+        let mut test = TestServer::with_session();
+        let _policy = live_policy(&mut test, true);
+        test.server
+            .handle_message(request(PROMPT_ID, method, json!({ "sessionId": test.sid })));
+        let refused = test.next_message();
+        assert_eq!(refused["error"]["message"], PAUSED);
+        assert_eq!(refused["error"]["data"]["kind"], PAUSED_KIND);
+    }
+
+    #[test]
+    fn a_live_cap_change_reaches_an_existing_connection() {
+        let (mut test, _models) = reasoning_session();
+        let policy = live_policy(&mut test, false);
+        let sid = test.sid.clone();
+        locked(&policy).connection.max_permission_mode = PermissionMode::Ask;
+        test.server.handle_message(set_option(
+            &sid,
+            methods::PERMISSIONS_CONFIG_ID,
+            json!({"value": methods::permission_mode_id(&PermissionMode::Auto)}),
+        ));
+        let refused = test.next_message();
+        assert!(error_of(&refused).1.contains(ABOVE_CAP));
+    }
+
+    #[test_case(SESSION_LIST; "list")]
+    #[test_case(SESSION_RESUME; "resume_open_session")]
+    #[test_case(QUEUE_LIST; "queue_read")]
+    fn a_paused_connection_can_read_its_adopted_session(method: &str) {
+        let mut test = TestServer::with_session();
+        let requests = test.adopt_session_control();
+        let _policy = live_policy(&mut test, true);
+        let params = if method == SESSION_LIST {
+            json!({})
+        } else {
+            json!({ "sessionId": test.sid, "cwd": test.session().cwd, "mcpServers": [] })
+        };
+        test.server
+            .handle_message(request(PROMPT_ID, method, params));
+        if method == QUEUE_LIST {
+            let SessionRequest::Command(SessionCommand::Queue(QueueRequest::List { reply })) =
+                control_request(&requests)
+            else {
+                panic!("{QUEUE_LIST}");
+            };
+            reply.send(Ok(QueueListing {
+                revision: TURN_RUN,
+                delivery: Default::default(),
+                entries: Vec::new(),
+            }));
+        }
+        let response = test.awaited_message();
+        assert!(response["error"].is_null(), "{response}");
+    }
+
+    #[test_case(true; "native_wins_after_resend")]
+    #[test_case(false; "resumed_browser_wins_and_duplicate_is_ignored")]
+    fn a_paused_permission_answer_is_refused_without_settling_the_native_card(native_wins: bool) {
+        smol::block_on(async {
+            let mut test = Box::new(TestServer::with_session());
+            let _requests = test.adopt_session_control();
+            let policy = live_policy(&mut test, true);
+            let (publisher, _, events) = SessionEvents::channel(Default::default());
+            EventPump {
+                events,
+                ..test.session_mut().event_pump(no_server(), None)
+            }
+            .spawn();
+            let manager = Arc::clone(test.session().owner.permissions());
+            let (call, events) =
+                pending_permission(Arc::clone(&manager), CAUDRA_REQUEST_ID, PERMISSION_COMMAND);
+            publisher
+                .send(
+                    settled(PERMISSION_PROGRESS, events.recv_async())
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+            let opener = settled(PERMISSION_PROGRESS, test.frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+            let id = opener["id"].as_i64().unwrap();
+
+            test.server.handle_message(allow_once(id));
+
+            let refused = test.next_message();
+            assert_eq!(refused["method"], REQUEST_REFUSED);
+            assert_eq!(
+                refused["params"],
+                json!({ "sessionId": test.sid, "requestId": id, "kind": PAUSED_KIND, "message": PAUSED })
+            );
+            assert_eq!(test.next_message(), opener);
+            assert_eq!(manager.pending_count(), 1);
+            assert!(locked(&test.session().pending).asks.contains_key(&id));
+            let by = if native_wins {
+                assert!(manager.answer(CAUDRA_REQUEST_ID, PermissionAnswer::Deny));
+                Answerer::User
+            } else {
+                locked(&policy).paused = false;
+                test.server.handle_message(allow_once(id));
+                test.server.handle_message(allow_once(id));
+                assert!(!manager.answer(CAUDRA_REQUEST_ID, PermissionAnswer::Deny));
+                Answerer::Controller {
+                    label: format!("ACP {}", ConnectionId::TEST),
+                }
+            };
+            assert_eq!(settled(PERMISSION_PROGRESS, call).await, !native_wins);
+            let resolved = settled(PERMISSION_PROGRESS, events.recv_async())
+                .await
+                .unwrap();
+            assert!(
+                matches!(&resolved.event, AgentEvent::PermissionRequestResolved { by: winner, .. } if winner.as_ref() == Some(&by))
+            );
+            publisher.send(resolved).unwrap();
+            let dismissed = settled(PERMISSION_PROGRESS, test.frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+            assert_eq!(
+                dismissed["method"],
+                if native_wins {
+                    CANCEL_REQUEST_METHOD
+                } else {
+                    REQUEST_RESOLVED_METHOD
+                }
+            );
+            assert_eq!(dismissed["params"]["requestId"], id);
+            let resolved = settled(PERMISSION_PROGRESS, test.frames.recv_async())
+                .await
+                .unwrap()
+                .message();
+            assert_eq!(resolved["method"], NATIVE_PERMISSION_RESOLVED);
+            assert_eq!(resolved["params"]["by"], serde_json::to_value(by).unwrap());
+            test.server.handle_message(allow_once(id));
+            assert_eq!(manager.pending_count(), 0);
+            assert!(test.frames.is_empty());
+            drop(publisher);
+        });
+    }
 
     fn request(id: i64, method: &str, params: Value) -> Value {
         json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})

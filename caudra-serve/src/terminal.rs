@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use axum::extract::{Path, RawQuery, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
+use caudra_config::LinkService;
 use caudra_storage::id::CaudraId;
 use caudra_storage::paths::{NAMESPACE_ENV, active_app_dir_name};
 use caudra_terminal_host::host_pane_variables;
@@ -50,7 +51,7 @@ use tokio::task::{self, JoinError};
 use tokio::time;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
-use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
 use url::form_urlencoded;
@@ -60,6 +61,7 @@ use crate::acp_socket::{
     unless_stopped,
 };
 use crate::auth::Principal;
+use crate::link::{ChannelPolicy, PolicyAdmission};
 use crate::node::NodeState;
 use crate::removals::{Working, judged};
 use crate::roots::Roots;
@@ -1967,11 +1969,20 @@ impl Terminals {
     }
 
     fn get(&self, id: TerminalId) -> Result<Arc<Terminal>, TerminalRefusal> {
-        self.open()
+        let terminal = self
+            .open()
             .places
             .get(&id)
             .and_then(|place| place.terminal.clone())
-            .ok_or(TerminalRefusal::Unknown(id))
+            .ok_or(TerminalRefusal::Unknown(id))?;
+        if self
+            .roots
+            .as_ref()
+            .is_some_and(|roots| !roots.holds(&terminal.cwd))
+        {
+            return Err(TerminalRefusal::OutsideRoots(terminal.cwd.clone()));
+        }
+        Ok(terminal)
     }
 
     pub(crate) fn list(&self) -> Vec<TerminalInfo> {
@@ -1980,6 +1991,11 @@ impl Terminals {
             .places
             .values()
             .filter_map(|place| place.terminal.as_ref().map(|t| t.info()))
+            .filter(|info| {
+                self.roots
+                    .as_ref()
+                    .is_none_or(|roots| roots.holds(&info.cwd))
+            })
             .collect();
         listed.sort_by_key(|info| info.id.0);
         listed
@@ -2092,6 +2108,7 @@ pub(crate) async fn close(
     State(state): State<Arc<NodeState>>,
     Path(id): Path<TerminalId>,
 ) -> Result<StatusCode, TerminalRefusal> {
+    state.terminals.get(id)?;
     let terminals = Arc::clone(&state.terminals);
     task::spawn_blocking(move || terminals.close(id)).await??;
     Ok(StatusCode::NO_CONTENT)
@@ -2156,6 +2173,14 @@ pub(crate) async fn connect(
         return (StatusCode::SERVICE_UNAVAILABLE, TOO_MANY_SOCKETS).into_response();
     };
     let limits = state.sockets.limits();
+    let policy = if let Some(policy) = &state.policy {
+        let Some(admitted) = request.extensions().get::<PolicyAdmission>().cloned() else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        Some(policy.channel(LinkService::Terminal, &terminal.cwd, admitted))
+    } else {
+        None
+    };
     let closed = accepted.closed;
     tokio::spawn(async move {
         match accepted.upgrading.await {
@@ -2166,7 +2191,7 @@ pub(crate) async fn connect(
                     Some(config()),
                 )
                 .await;
-                bridge(socket, &terminal, cursor, &limits, closed).await;
+                bridge(socket, &terminal, cursor, &limits, closed, policy).await;
             }
             Err(error) => tracing::debug!(%error, "a terminal upgrade did not finish"),
         }
@@ -2196,10 +2221,11 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     cursor: Option<u64>,
     limits: &SocketLimits,
     stop: CancellationToken,
+    policy: Option<ChannelPolicy>,
 ) {
     let (mut sink, mut stream) = socket.split();
     let ended = stop.child_token();
-    let (sent, heard) = tokio::join!(
+    let (sent, heard, refusal) = tokio::join!(
         async {
             let close = pump(&mut sink, &terminal.shared, cursor, limits, &ended).await;
             ended.cancel();
@@ -2210,6 +2236,19 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
             ended.cancel();
             close
         },
+        async {
+            let revoked = async {
+                match &policy {
+                    Some(policy) => policy.revoked().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                reason = revoked => { ended.cancel(); Some(reason) },
+                () = ended.cancelled() => None,
+            }
+        },
     );
     let close = if stop.is_cancelled() {
         Some(CloseCode::Away)
@@ -2219,6 +2258,14 @@ async fn bridge<S: SocketRead + SocketWrite + Unpin>(
     let Ok(mut socket) = sink.reunite(stream) else {
         return;
     };
+    if let Some(reason) = refusal {
+        let closing = socket.close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: reason.into(),
+        }));
+        let _ = time::timeout(limits.close_timeout, closing).await;
+        return;
+    }
     match close {
         Some(code) => {
             let _ = time::timeout(limits.close_timeout, close_with(&mut socket, code)).await;
@@ -4872,7 +4919,7 @@ mod tests {
                     send_timeout: HELD_FOR,
                     ..SOCKET_LIMITS
                 };
-                bridge(socket, &terminal, None, &limits, signed_out).await;
+                bridge(socket, &terminal, None, &limits, signed_out, None).await;
             }
         });
         runtime.block_on(async {
@@ -4917,7 +4964,15 @@ mod tests {
                     close_timeout: WAIT,
                     ..SOCKET_LIMITS
                 };
-                bridge(socket, &terminal, None, &limits, CancellationToken::new()).await;
+                bridge(
+                    socket,
+                    &terminal,
+                    None,
+                    &limits,
+                    CancellationToken::new(),
+                    None,
+                )
+                .await;
             }
         });
         let bound = WebSocketConfig::default().write_buffer_size + CHUNK_BYTES + 2 * TINY_PIPE;

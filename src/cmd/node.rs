@@ -4,11 +4,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use caudra_acp::ConnectionPolicy;
 use caudra_agent::worktree::Backend;
 use caudra_serve::{
-    HeadlessNode, HostSessions, LinkStore, NodeLabel, NodeParts, NodePolicy, Projects, Roots,
-    StatusFeed, print_line,
+    HeadlessNode, HostSessions, LinkStore, LiveNodePolicy, NodeLabel, NodeParts, NodePolicy,
+    Projects, Roots, StatusFeed, print_line,
 };
 use caudra_storage::{StateDir, hold_instance, paths};
 use color_eyre::Result;
@@ -94,23 +93,15 @@ fn node_parts(
         (true, true) => vec![env::current_dir().context("resolve the current directory")?],
     };
     let roots = Arc::new(Roots::new(&roots).context("resolve the node's roots")?);
-    let policy = NodePolicy {
+    let policy = LiveNodePolicy::from(NodePolicy {
         allow_new_sessions: link.allow_new_sessions.unwrap_or(NODE_ALLOWS_NEW_SESSIONS),
         roots,
         max_permission_mode: link.max_permission_mode,
         services: link.services,
-    };
+    });
     let status = StatusFeed::new(Arc::new(PeerTerminals));
     let host = caudra_acp::host(params, storage.clone(), Some(told_to(&status)));
-    let host = Arc::new(SharedHost::for_hubs(
-        host,
-        ConnectionPolicy {
-            allow_new_sessions: policy.allow_new_sessions,
-            roots: policy.roots.paths().to_vec(),
-            tui_cwd: None,
-            max_permission_mode: policy.max_permission_mode.clone(),
-        },
-    ));
+    let host = Arc::new(SharedHost::for_hubs(host, policy.clone()));
     let projects = Projects::new(
         storage.clone(),
         Backend::select(&worktrees, None),

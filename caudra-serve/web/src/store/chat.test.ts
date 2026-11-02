@@ -8,6 +8,7 @@ import { TOO_BIG_CLOSE, type AcpSocket } from "@/acp/socket"
 import {
   INTERRUPTION_ENDED,
   REQUEST_RESOLVED,
+  REQUEST_REFUSED,
   SESSION_CLOSE,
   SESSION_CLOSED,
   SESSION_READ,
@@ -66,6 +67,7 @@ const SECOND_INSTANCE = "i-second"
 
 const SESSION = "s1"
 const REFUSED = "still sending an earlier replay"
+const PAUSED = "Remote control is paused in this process"
 const BUSY = "busy starting other sessions"
 const DIR = "/proj"
 const LINKED_NODE: LinkedNode = {
@@ -508,6 +510,32 @@ test("a permission asked again as a stand-in after a change shown shortened offe
   expect(labels).toEqual(["Reject once", "Reject always", "Dismiss"])
   const cancelled = { jsonrpc: "2.0" as const, id: ASKED, result: CANCELLED }
   expect(await answered(agent, 2)).toEqual([cancelled, cancelled])
+})
+
+test("a paused answer is reopened by refusal and can be answered once after resume", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  await running(store, agent)
+  const asks = () => store.getState().sessions[SESSION]!.asks
+  agent.push(permission(SESSION))
+  await until(() => asks().length === 1)
+  store.getState().answer(ASKED, ALLOWED)
+  await answered(agent)
+  await until(() => asks().length === 0)
+
+  agent.push({ jsonrpc: "2.0", method: REQUEST_REFUSED, params: { sessionId: SESSION, requestId: ASKED, kind: "paused", message: PAUSED } })
+  agent.push(permission(SESSION))
+  await until(() => asks().length === 1)
+
+  expect(store.getState().sessions[SESSION]!.items).toContainEqual(expect.objectContaining({ type: "notice", text: PAUSED }))
+  expect(agent.answers).toEqual([{ jsonrpc: "2.0", id: ASKED, result: ALLOWED }])
+  store.getState().answer(ASKED, ALLOWED)
+  expect(await answered(agent, 2)).toEqual([
+    { jsonrpc: "2.0", id: ASKED, result: ALLOWED },
+    { jsonrpc: "2.0", id: ASKED, result: ALLOWED },
+  ])
+  agent.push({ jsonrpc: "2.0", method: REQUEST_RESOLVED, params: { requestId: ASKED } })
+  await until(() => asks().length === 0)
 })
 
 test("a permission asked again with a change shows the change, and the answer goes to each time it was asked", async () => {

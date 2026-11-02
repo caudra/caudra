@@ -5,11 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(unix))]
 use std::env;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::{io, mem};
 
 use caudra_config::LinkService;
-use caudra_link::control::{Counter, Hello, Holder, NodeLabel, Policy, ProcessKind};
+use caudra_link::control::{Hello, Holder, NodeLabel, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::{HubPin, Invitation, LinkError, TrustState};
 use caudra_storage::StateDir;
@@ -25,6 +26,7 @@ use url::Url;
 use super::channels::{HostedSessions, Served};
 use super::command::timestamp;
 use super::dial::{self, Dialer, Hub, HubEnd, LinkStore};
+use super::policy::LiveNodePolicy;
 use super::registry::node_id;
 use super::{hello, now_ms};
 use crate::acp_socket::{SOCKET_LIMITS, Sockets};
@@ -58,7 +60,6 @@ const PAIRED: &str = "paired";
 const PENDING: &str = "pending";
 const REVOKED: &str = "revoked";
 const EXPIRED: &str = "expired";
-const POLICY_REVISION: Counter = Counter(1);
 #[cfg(not(unix))]
 const HOST_NAME_VAR: &str = "COMPUTERNAME";
 
@@ -199,6 +200,7 @@ fn address(url: &Url) -> String {
 }
 
 /// What a node lets the hubs it links to do.
+#[derive(Clone, Debug)]
 pub struct NodePolicy {
     /// Where a hub's sessions, files, searches, terminals, and browser file
     /// URLs must stay.
@@ -214,7 +216,7 @@ pub struct NodeParts {
     pub acp: Arc<dyn AcpConnector>,
     pub projects: Projects,
     pub status: StatusFeed,
-    pub policy: NodePolicy,
+    pub policy: LiveNodePolicy,
     /// The paired hubs to link to, by id or label; every one not revoked
     /// when empty.
     pub hubs: Vec<String>,
@@ -236,6 +238,7 @@ pub struct LinkedProcess {
     terminals: Arc<Terminals>,
     changing: Arc<Changing>,
     browsers: Arc<Browsers>,
+    policy: LiveNodePolicy,
 }
 
 impl LinkedProcess {
@@ -266,7 +269,8 @@ impl LinkedProcess {
             .enable_all()
             .build()?;
         let stop = CancellationToken::new();
-        let projects = projects.within(Arc::clone(&policy.roots));
+        let roots = Arc::new(Roots::live(policy.clone()));
+        let projects = projects.within(Arc::clone(&roots));
         let (terminals, changing, browsers) = (
             projects.terminals(),
             projects.changing(),
@@ -299,7 +303,7 @@ impl LinkedProcess {
             take_overs: TakeOvers::new(status.terminals()),
             projects,
             prefix: format!("{NODES_PREFIX}{}", node_id(&identity)),
-            services: Some(policy.services.clone()),
+            policy: Some(policy.clone()),
         }));
         let sessions = Arc::new(HostedSessions {
             host: Arc::clone(&acp),
@@ -312,10 +316,11 @@ impl LinkedProcess {
         let dialer = Arc::new(Dialer {
             hello: Hello {
                 label: label.or_else(host_label),
-                policy: told(&policy),
+                policy: policy.snapshot().wire(),
                 ..hello(&identity, holder.instance.clone(), kind)
             },
             store: Arc::new(store),
+            policy: policy.clone(),
             served: Box::new(move || Served {
                 node: Arc::clone(&node),
                 sessions: Arc::clone(&sessions) as _,
@@ -334,12 +339,27 @@ impl LinkedProcess {
             runtime,
             stop,
             links,
-            roots: policy.roots,
+            roots,
             acp,
             terminals,
             changing,
             browsers,
+            policy,
         })
+    }
+
+    pub fn policy(&self) -> LiveNodePolicy {
+        self.policy.clone()
+    }
+
+    pub fn update_policy(
+        &self,
+        policy: NodePolicy,
+        tui_cwd: Option<PathBuf>,
+        paused: bool,
+    ) -> Result<(), NodeError> {
+        self.policy.update(policy, tui_cwd, paused)?;
+        Ok(())
     }
 
     /// Closes every link and remote service without shutting down the host.
@@ -475,30 +495,6 @@ fn chosen(
     #[cfg(not(unix))]
     let _ = (auto_local, state_dir);
     Ok(hubs)
-}
-
-fn told(policy: &NodePolicy) -> Policy {
-    Policy {
-        revision: POLICY_REVISION,
-        allow_new_sessions: policy.allow_new_sessions,
-        roots: policy
-            .roots
-            .paths()
-            .iter()
-            .map(|root| root.display().to_string())
-            .collect(),
-        max_permission_mode: serde_json::to_value(&policy.max_permission_mode)
-            .ok()
-            .and_then(|mode| mode.as_str().map(str::to_owned))
-            .unwrap_or_default(),
-        services: policy
-            .services
-            .iter()
-            .map(|service| service.name().to_owned())
-            .collect(),
-        scopes: BTreeSet::new(),
-        paused: false,
-    }
 }
 
 /// This machine's host name as a node's name, unless it makes no valid one.

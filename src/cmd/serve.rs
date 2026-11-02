@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use caudra_acp::{
     AcpHost, Activity, ActivityChange, ActivitySink, ConnectionPolicy, IdleClose as HostClose,
+    PolicySource, RemotePolicy,
 };
 use caudra_agent::follow::FollowHub;
 use caudra_agent::peers::{self, ReleaseFailure, ReleaseWhen};
@@ -15,9 +16,9 @@ use caudra_agent::worktree::Backend;
 use caudra_serve::{
     Access, AcpConnector, AcpInput, AcpOutput, AcpStopError, Activity as StatusActivity,
     CLOSING_WITHIN, Claim, Holders, HostClaim, HostSessions, IdleClose, Instance, ListedSession,
-    NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE, ServeError, Server,
-    SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node, no_pair_line,
-    node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
+    LiveNodePolicy, NO_HUB_LINE, NO_SERVER_LINE, Projects, RUNNING_LINE, Running, STOPPED_LINE,
+    ServeError, Server, SessionVisibility, StatusFeed, TerminalSessions, VERSION, invite_node,
+    no_pair_line, node_lines, pair_lines, pid_line, print_line, revoke_node, sessions_may_run,
 };
 use caudra_storage::id::CaudraId;
 use caudra_storage::sessions::OpenSession;
@@ -52,7 +53,7 @@ pub(super) struct SharedHost {
     stopping: Arc<AtomicBool>,
     follow: Option<Arc<FollowHub>>,
     /// What every client is held to, when each one is a hub's.
-    policy: Option<ConnectionPolicy>,
+    policy: Option<PolicySource>,
 }
 
 impl SharedHost {
@@ -67,9 +68,20 @@ impl SharedHost {
 
     /// The host of `caudra node`, whose every client comes from a hub and is
     /// held to `policy`.
-    pub(super) fn for_hubs(host: AcpHost, policy: ConnectionPolicy) -> Self {
+    pub(super) fn for_hubs(host: AcpHost, policy: LiveNodePolicy) -> Self {
         Self {
-            policy: Some(policy),
+            policy: Some(Arc::new(move || {
+                let current = policy.snapshot();
+                RemotePolicy {
+                    paused: current.paused,
+                    connection: ConnectionPolicy {
+                        allow_new_sessions: current.policy.allow_new_sessions,
+                        roots: current.policy.roots.paths().into_owned(),
+                        tui_cwd: current.tui_cwd.clone(),
+                        max_permission_mode: current.policy.max_permission_mode.clone(),
+                    },
+                }
+            })),
             ..Self::new(host, None)
         }
     }
@@ -88,7 +100,7 @@ impl HostSessions for SharedHost {
         if self
             .policy
             .as_ref()
-            .is_some_and(|policy| policy.tui_cwd.is_some())
+            .is_some_and(|policy| policy().connection.tui_cwd.is_some())
         {
             SessionVisibility::Only(
                 self.open_sessions()
@@ -220,7 +232,7 @@ impl AcpConnector for SharedHost {
         let host = self.host();
         let host = host.as_ref()?;
         let connection = match &self.policy {
-            Some(policy) => host.connect_under(input, output, max_line, policy.clone()),
+            Some(policy) => host.connect_under_live(input, output, max_line, Arc::clone(policy)),
             None => host.connect(input, output, max_line),
         };
         Some(connection.into())

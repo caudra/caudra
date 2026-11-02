@@ -4,7 +4,6 @@
 //! made relative to that prefix and what it learned of the caller attached.
 //! `caudra serve` holds one node of its own, [`SELF_NODE`], in process.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::Request;
@@ -29,7 +28,9 @@ use tokio_util::sync::CancellationToken;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, Sockets};
 use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
 use crate::grouped::{self, PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
-use crate::link::{LinkHub, LinkingUnavailable, RoutingRefusal, Selection};
+use crate::link::{
+    LinkHub, LinkingUnavailable, LiveNodePolicy, PAUSED, PolicyAdmission, RoutingRefusal, Selection,
+};
 use crate::projects::{self, PROJECT_WORKTREES_PATH, Projects, SESSION_PATH, WORKTREE_PATH};
 use crate::sessions::{self, HELD_PATH, PROJECTS_PATH, SEARCH_PATH};
 use crate::take_over::{self, TAKE_OVER_PATH, TakeOvers};
@@ -47,6 +48,9 @@ pub(crate) const SELF_PREFIX: &str = "/api/n/self";
 pub(crate) const NOT_SERVED: &str =
     "This machine does not serve it to hubs: [link] services leaves out";
 const ERROR_FIELD: &str = "error";
+const KIND_FIELD: &str = "kind";
+const PAUSED_KIND: &str = "paused";
+const SERVICE_DENIED_KIND: &str = "service_denied";
 
 /// Something that holds sessions and serves them to the hub: ACP for each
 /// browser socket, and its HTTP services for every path under its prefix.
@@ -140,7 +144,7 @@ pub(crate) struct NodeState {
     pub take_overs: TakeOvers,
     pub prefix: String,
     /// What a hub across a link may use besides sessions, `None` for all.
-    pub services: Option<BTreeSet<LinkService>>,
+    pub policy: Option<LiveNodePolicy>,
 }
 
 /// A node in the hub's process: its ACP host and the services over it.
@@ -182,13 +186,19 @@ impl Node for LocalNode {
 /// refuses each of its routes.
 fn services(state: Arc<NodeState>) -> Router {
     let serving = |service: LinkService, routes: Router<Arc<NodeState>>| {
-        let served = state
-            .services
-            .as_ref()
-            .is_none_or(|services| services.contains(&service));
-        routes.route_layer(middleware::from_fn(move |request: Request, next: Next| {
-            served_only(served, service, request, next)
-        }))
+        let policy = state.policy.clone();
+        routes.route_layer(middleware::from_fn(
+            move |mut request: Request, next: Next| {
+                let served = policy.as_ref().is_none_or(|policy| {
+                    let snapshot = policy.snapshot();
+                    request
+                        .extensions_mut()
+                        .insert(PolicyAdmission(snapshot.revision));
+                    snapshot.policy.services.contains(&service)
+                });
+                served_only(served, service, request, next)
+            },
+        ))
     };
     let command_line = browser::command_line_routes().route_layer(middleware::from_fn(require_cli));
     let terminals = Router::new()
@@ -232,10 +242,29 @@ fn services(state: Arc<NodeState>) -> Router {
         ))
         .merge(credentialed)
         .route_layer(middleware::from_fn(require_admitted_origin));
+    let policy = state.policy.clone();
     Router::new()
         .merge(serving(LinkService::Browser, browser::frame_routes()))
         .merge(media::routes())
         .merge(same_origin)
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let paused = policy
+                .as_ref()
+                .is_some_and(|policy| policy.snapshot().paused);
+            async move {
+                if paused
+                    && (!request.method().is_safe()
+                        || request.headers().contains_key(http::header::UPGRADE))
+                {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ ERROR_FIELD: PAUSED, KIND_FIELD: PAUSED_KIND })),
+                    )
+                        .into_response();
+                }
+                next.run(request).await
+            }
+        }))
         .with_state(state)
 }
 
@@ -247,7 +276,7 @@ async fn served_only(served: bool, service: LinkService, request: Request, next:
     }
     (
         StatusCode::FORBIDDEN,
-        Json(json!({ ERROR_FIELD: format!("{NOT_SERVED} {}", service.name()) })),
+        Json(json!({ ERROR_FIELD: format!("{NOT_SERVED} {}", service.name()), KIND_FIELD: SERVICE_DENIED_KIND, "service": service.name() })),
     )
         .into_response()
 }

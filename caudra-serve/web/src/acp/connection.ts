@@ -45,6 +45,7 @@ import {
   MODELS_LIST,
   MODELS_CHANGED,
   REQUEST_RESOLVED,
+  REQUEST_REFUSED,
   SESSION_CLOSE,
   SESSION_CLOSED,
   SESSION_READ,
@@ -70,6 +71,7 @@ const CLIENT_TITLE = "Caudra web"
 const renamedSchema = z.object({ sessionId: z.string(), title: z.string() })
 const renameResultSchema = z.object({ title: z.string() })
 const forkedSchema = z.object({ sessionId: z.string() })
+const refusedRequestSchema = z.object({ sessionId: z.string(), requestId: z.union([z.string(), z.number(), z.null()]), kind: z.literal("paused"), message: z.string() })
 const CLIENT_VERSION = "0"
 
 /** What the agent tells the page, each call one frame in arrival order. */
@@ -90,6 +92,7 @@ export interface AcpEvents {
   turnStarted: (notice: TurnNotice) => void
   turnEnded: (notice: TurnNotice) => void
   resolved: (requestId: RequestId) => void
+  refused?: (notice: z.infer<typeof refusedRequestSchema>) => void
   subagent: (report: SubagentReport) => void
   /** The server closed a session because its worktree was removed. */
   sessionClosed: (notice: ClosedNotice) => void
@@ -175,6 +178,11 @@ export function connectAcp(socket: AcpSocket, events: AcpEvents): AcpChannel {
       if (catalog) events.models(catalog)
     })
     .onNotification("session/update", ({ params }) => events.update(params))
+    // SDK dispatch awaits each registered handler, so refusal must precede the re-sent ask handlers.
+    .onNotification(REQUEST_REFUSED, identity, ({ params }) => {
+      const parsed = refusedRequestSchema.safeParse(params)
+      if (parsed.success) events.refused?.(parsed.data)
+    })
     .onRequest("session/request_permission", ({ params, requestId, signal }) =>
       events.ask(
         params.sessionId,

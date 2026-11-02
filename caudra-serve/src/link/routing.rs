@@ -33,6 +33,8 @@ pub(crate) struct Selection {
     pub service: Option<LinkService>,
     #[serde(skip)]
     http: bool,
+    #[serde(skip)]
+    mutation: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -113,8 +115,9 @@ impl IntoResponse for RoutingRefusal {
 }
 
 impl Selection {
-    pub(crate) fn for_http(mut self, path: &str) -> Self {
+    pub(crate) fn for_http(mut self, path: &str, mutation: bool) -> Self {
         self.http = true;
+        self.mutation = mutation;
         let mut parts = path.trim_start_matches('/').split('/');
         self.service = match parts.next() {
             Some("terminals") => Some(LinkService::Terminal),
@@ -134,7 +137,7 @@ impl Selection {
     }
 
     fn reason(&self, policy: &PolicyView, kind: &ProcessKind) -> Option<String> {
-        if policy.paused {
+        if policy.paused && (self.new_session || self.mutation) {
             return Some(CONTROL_PAUSED.to_owned());
         }
         if let Some(service) = self.service

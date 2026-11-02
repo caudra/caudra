@@ -2,16 +2,25 @@
 //! path a node service takes resolves, symlinks and all, before it is judged,
 //! so neither `..` nor a symlink leads out of them.
 
+use std::borrow::Cow;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use url::Url;
 
+use crate::link::LiveNodePolicy;
+
 const FILE_SCHEME: &str = "file";
 const VIEW_SOURCE: &str = "view-source:";
 
 #[derive(Debug)]
-pub struct Roots(Vec<PathBuf>);
+pub struct Roots(RootSource);
+
+#[derive(Debug)]
+enum RootSource {
+    Fixed(Vec<PathBuf>),
+    Live(LiveNodePolicy),
+}
 
 impl Roots {
     /// `roots`, each resolved. Fails on one that does not resolve, since it
@@ -21,18 +30,31 @@ impl Roots {
             .iter()
             .map(|root| root.canonicalize())
             .collect::<io::Result<_>>()
-            .map(Self)
+            .map(|roots| Self(RootSource::Fixed(roots)))
     }
 
     /// Each root as it resolved.
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.0
+    pub fn paths(&self) -> Cow<'_, [PathBuf]> {
+        match &self.0 {
+            RootSource::Fixed(roots) => Cow::Borrowed(roots),
+            RootSource::Live(policy) => {
+                Cow::Owned(policy.snapshot().policy.roots.paths().into_owned())
+            }
+        }
+    }
+
+    pub(crate) fn live(policy: LiveNodePolicy) -> Self {
+        Self(RootSource::Live(policy))
+    }
+
+    pub(crate) fn snapshot(&self) -> Self {
+        Self(RootSource::Fixed(self.paths().into_owned()))
     }
 
     /// `path` resolved, when it resolves under a root.
     pub(crate) fn resolve(&self, path: &Path) -> Option<PathBuf> {
         let resolved = path.canonicalize().ok()?;
-        self.0
+        self.paths()
             .iter()
             .any(|root| resolved.starts_with(root))
             .then_some(resolved)

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use caudra_acp::{
@@ -93,6 +94,7 @@ impl TabHandoff {
             fork: self.fork(),
             incoming: self.receiver,
             adopter,
+            directory_policy: None,
         }
     }
 }
@@ -101,6 +103,25 @@ pub struct LinkedTabs {
     pub(super) incoming: Receiver<TabRequest>,
     fork: ForkHandoff,
     adopter: Adopter,
+    directory_policy: Option<DirectoryPolicy>,
+}
+
+type DirectoryPolicy = Box<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
+impl LinkedTabs {
+    pub fn with_directory_policy(
+        mut self,
+        update: impl Fn(&Path) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.directory_policy = Some(Box::new(update));
+        self
+    }
+
+    pub(super) fn change_directory(&self, cwd: &Path) -> Result<(), String> {
+        self.directory_policy
+            .as_ref()
+            .map_or(Ok(()), |update| update(cwd))
+    }
 }
 
 pub(super) enum TabRequest {
