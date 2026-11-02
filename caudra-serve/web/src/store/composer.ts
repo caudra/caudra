@@ -5,7 +5,7 @@ import { z } from "zod"
 
 import type { ModelCatalog } from "@/composer/catalog"
 import { changeQueue, type QueueItem, type QueueChange } from "@/acp/composer"
-import { COMPACT_FEATURE, COMPACT_PROMPT } from "@/acp/controls"
+import { COMPACT_FEATURE, COMPACT_PROMPT, QUEUE_LANES_FEATURE } from "@/acp/controls"
 import {
   EMPTY_DRAFT,
   MAX_TEXT_BYTES,
@@ -185,7 +185,8 @@ export function createComposerSlice(
           return false
         if (session.turn !== null && delivery !== "steer") {
           const compact = draft.text.trim().split(/\s/)[0] === COMPACT_PROMPT
-          if (compact && !sessionFeatures(state, sessionId).includes(COMPACT_FEATURE)) return false
+          const features = sessionFeatures(state, sessionId)
+          if (compact && !(features.includes(COMPACT_FEATURE) && features.includes(QUEUE_LANES_FEATURE))) return false
           if (!state.queuePrompt(sessionId, promptBlocks(draft), delivery)) return false
         } else {
           const sent =

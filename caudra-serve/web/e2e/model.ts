@@ -108,6 +108,10 @@ export const NODE_PROMPT = "Write the note on the linked node."
 export const NODE_NOTE = "node-note.md"
 export const NODE_NOTE_TEXT = "# Written on the linked node\n"
 export const NODE_REPLY = "The note is written on the linked node."
+export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
+export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
+export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
+export const AFTER_COMPACT_REPLY = "The compacted session still answers."
 export const SCENARIOS: Scenario[] = [{
   prompt: SMOKE_PROMPT,
   turns: [
@@ -179,6 +183,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_FOLLOWUP, turns: [{ text: BTW_FOLLOWUP_ANSWER }] },
   { prompt: BTW_HOLD, turns: [{ text: BTW_HOLD_TEXT, hold: true }] },
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
+  { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
+  { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
   { prompt: CHILD_PROMPT, turns: [{ text: "The timeline child result is verified." }] },
   { prompt: LONG_PROMPT, turns: [{ text: LONG_REPLY }] },
   { prompt: MOBILE_PROMPT, turns: [

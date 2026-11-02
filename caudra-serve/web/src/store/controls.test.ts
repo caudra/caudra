@@ -3,8 +3,10 @@ import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 
 import {
+  CANCEL_FEATURE,
   CANCEL_IDLE_TEXT,
   CANCEL_STALE_TEXT,
+  COMPACT_FEATURE,
   COMPACT_PROMPT,
   NATIVE_QUESTION,
   QUESTION_RESOLVED,
@@ -207,6 +209,7 @@ test.each(["interrupt", "queue"] as const)("a prompt sent to %p while a run goes
 test.each([
   [FEATURES, true],
   [[QUEUE_LANES_FEATURE], false],
+  [[COMPACT_FEATURE, CANCEL_FEATURE], false],
 ])("/compact while a run goes with controls %p waits in the queue: %p", async (features, queued) => {
   const agent = new OwnerAgent()
   agent.answers["session/new"] = { sessionId: SESSION, _meta: { caudra: { features } } }

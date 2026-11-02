@@ -215,7 +215,7 @@ Prompts can use `_meta.caudra.delivery: "interrupt"` as well as `queue` and `ste
 
 Both `session/cancel` and `_caudra/session/cancel` accept `_meta.caudra.runId`. Without it, native cancellation withdraws that controller's unconsumed prompts and cancels the current run. A disconnect only withdraws that controller's unconsumed prompts. Another controller's queued prompts remain.
 
-When the native owner replaces its conversation, clients receive `_caudra/session/boundary` with `{sessionId, sequence, epoch, runId, loadRequired: true}`. Clear the old live view and call `session/load` again. The connection receives no further live content until the new replay is attached. `epoch` tracks history rewrites, not every native restart. A restart can advance `sequence` and `runId` without changing `epoch`. If the conversation changes again during replay, load is refused with `-32003` so the client can retry.
+When the native owner replaces its conversation, clients receive `_caudra/session/boundary` with `{sessionId, sequence, epoch, historyRevision, runId}`. Clear the old live view and call `session/load` again. The connection receives no further live content until the new replay is attached. `epoch` tracks history rewrites, not every native restart. A restart can advance `sequence` and `runId` without changing `epoch`. If the conversation changes again during replay, load is refused with `-32003` so the client can retry.
 
 ## Config options
 
