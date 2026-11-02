@@ -257,6 +257,7 @@ pub(super) fn prepare(
         super::run_storage(storage, cli.ephemeral || config.storage.ephemeral)?;
     super::configure_native_tools(&config);
     caudra_providers::model_data::start_refresh(&config.models);
+    caudra_providers::accounts::start_account_refresh();
     super::install_native_permission_rules(&plugin_host.plugin_rules(), &cwd);
 
     plugin_host.warm_jit();

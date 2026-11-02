@@ -674,6 +674,10 @@ impl Provider for OpenAi {
         })
     }
 
+    fn renew_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        Box::pin(async { self.auth_for_request().await.map(drop) })
+    }
+
     fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         Box::pin(async {
             if self.is_oauth() {

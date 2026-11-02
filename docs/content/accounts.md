@@ -24,6 +24,8 @@ Claude subscription sign-in is experimental. Anthropic's terms limit Pro and Max
 
 `/login` in the TUI offers the same choices. For a provider that already has accounts, it asks first whether to add an account or to sign in again as one of them.
 
+Caudra renews the OAuth token of every signed-in subscription in the background every five minutes, not only the one serving requests. Processes share one renewal through a lock on each credential, so a rotated refresh token is never used twice.
+
 `caudra auth status` lists every provider with its selection and strategy, then each account with its kind, its email or plan, the quota left in each window, and whether it is blocked or signed out. `--refresh` asks each subscription for its quota first.
 
 Each credential is a file of its own under the state directory, `auth/accounts/<provider>/<name>.json`, readable only by you. A credential that an earlier version of Caudra saved becomes the provider's `default` account the first time this version starts. MCP, decision endpoint, [image backend](/docs/providers/#image-endpoints), and Workcell credentials stay where they are.

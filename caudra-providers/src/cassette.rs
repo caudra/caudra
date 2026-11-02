@@ -226,6 +226,10 @@ impl Provider for Recording {
         self.inner.refresh_auth()
     }
 
+    fn renew_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        self.inner.renew_auth()
+    }
+
     fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
         self.inner.reload_auth()
     }
