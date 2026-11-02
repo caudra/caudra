@@ -662,8 +662,8 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     .main_only(),
     BuiltinCommand::new(
         "/btw",
-        "Ask a side question, with follow-ups (read-only tools, nothing enters history)",
-        Node::args(&[Arg::text("question", "Your side question", None).required()]),
+        "Ask a side question, with follow-ups (read-only tools, nothing enters history). Bare /btw opens the window like F2",
+        Node::args(&[Arg::text("question", "Your side question", None)]),
     ),
     BuiltinCommand::new(
         "/catchup",

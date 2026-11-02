@@ -20616,8 +20616,8 @@ fn paste_routing(setup: fn(&mut App), expected_input: &str) {
 }
 
 #[test]
-fn btw_empty_flashes_error() {
-    let mut app = test_app();
+fn btw_without_a_question_opens_the_empty_window() {
+    let mut app = btw_ready_app();
     let actions = app.execute_command(
         ParsedCommand {
             name: "/btw".into(),
@@ -20626,10 +20626,8 @@ fn btw_empty_flashes_error() {
         0,
     );
     assert!(actions.is_empty());
-    assert_eq!(
-        app.status_bar.flash_text().unwrap(),
-        "Usage: /btw <question>"
-    );
+    assert!(app.btw.is_open());
+    assert!(btw_questions(&app).is_empty());
 }
 
 #[test]

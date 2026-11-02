@@ -73,7 +73,7 @@ A command with an Experiment entry exists only while that switch is on under `[e
 | `/login` |  | Authenticate with an LLM provider |  |  |
 | `/cd` | `[directory]` | Change working directory |  |  |
 | `/worktree` | `[new\|close\|remove]` | Open, create, close or remove git worktrees of this repository | Main only |  |
-| `/btw` | `<question>` | Ask a side question, with follow-ups (read-only tools, nothing enters history) |  |  |
+| `/btw` | `[question]` | Ask a side question, with follow-ups (read-only tools, nothing enters history). Bare /btw opens the window like F2 |  |  |
 | `/catchup` | `[focus]` | Bring yourself back up to speed on this session or the focused task (a /btw, nothing enters history) |  |  |
 | `/extract` |  | List the requirements the session has gathered so far (Extract model, copyable, no history pollution) | Main only |  |
 | `/goal` | `[clear\|model\|log\|<condition>]` | Work until a completion condition is met | Main only |  |

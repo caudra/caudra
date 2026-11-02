@@ -6631,7 +6631,7 @@ impl App {
             "/btw" => {
                 let question = cmd.args.trim().to_string();
                 if question.is_empty() {
-                    self.flash("Usage: /btw <question>".into());
+                    self.open_btw_prompt();
                     vec![]
                 } else {
                     vec![Action::Btw(question)]
