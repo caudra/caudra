@@ -240,6 +240,7 @@ fn aligned_hunks(
             after_start,
             lines,
             kind,
+            scope: None,
         });
     }
     Ok(result)

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use budget::Budget;
 use language::Grammar;
+use scope::Parsed;
 use tree::Tree;
 
 use crate::{Diff, Engine, FallbackReason};
@@ -18,21 +19,29 @@ mod classify;
 pub(crate) mod language;
 mod matching;
 mod moves;
+pub(crate) mod scope;
 mod spans;
 mod tree;
 
-pub(crate) fn diff(path: Option<&Path>, before: &str, after: &str) -> Result<Diff, FallbackReason> {
+/// The syntax diff, or why it fell back, plus both parsed sides whenever
+/// parsing itself succeeded, so line-engine hunks still get scopes.
+pub(crate) fn diff(
+    path: Option<&Path>,
+    before: &str,
+    after: &str,
+) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
     let started = Instant::now();
     let mut budget = Budget::default();
     let grammar = path.and_then(Grammar::from_path);
-    let result = grammar
-        .ok_or(FallbackReason::NoGrammar)
-        .and_then(|grammar| run(grammar, before, after, &mut budget));
-    if let Err(reason) = result {
+    let (result, parsed) = match grammar {
+        Some(grammar) => run(grammar, before, after, &mut budget),
+        None => (Err(FallbackReason::NoGrammar), None),
+    };
+    if let Err(reason) = &result {
         tracing::debug!(lang = ?grammar, bytes = before.len() + after.len(), nodes = budget.nodes,
             ?reason, elapsed = ?started.elapsed(), "syntax diff fell back to line diff");
     }
-    result
+    (result, parsed)
 }
 
 fn run(
@@ -40,9 +49,28 @@ fn run(
     before: &str,
     after: &str,
     budget: &mut Budget,
+) -> (Result<Diff, FallbackReason>, Option<Parsed>) {
+    let parsed = tree::parse(before, grammar, budget).and_then(|before_tree| {
+        Ok(Parsed {
+            grammar,
+            before: before_tree,
+            after: tree::parse(after, grammar, budget)?,
+        })
+    });
+    match parsed {
+        Ok(parsed) => (structural(&parsed, before, after, budget), Some(parsed)),
+        Err(reason) => (Err(reason), None),
+    }
+}
+
+fn structural(
+    parsed: &Parsed,
+    before: &str,
+    after: &str,
+    budget: &mut Budget,
 ) -> Result<Diff, FallbackReason> {
-    let before = Tree::parse(before, grammar, budget)?;
-    let after = Tree::parse(after, grammar, budget)?;
+    let before = Tree::new(before, &parsed.before, parsed.grammar, budget)?;
+    let after = Tree::new(after, &parsed.after, parsed.grammar, budget)?;
     let mapping = matching::match_trees(&before, &after, budget)?;
     let mut moves = moves::detect(&before, &after, &mapping, budget)?;
     let hunks = align::hunks(&before, &after, &mapping, &mut moves, budget)?;
@@ -50,7 +78,7 @@ fn run(
     Ok(Diff {
         hunks,
         moves: moves.pairs,
-        engine: Engine::Syntax(grammar),
+        engine: Engine::Syntax(parsed.grammar),
     })
 }
 
@@ -75,7 +103,9 @@ mod tests {
     const RECOVERY: &str = "an inserted sibling must not steal an edited container's match";
 
     fn syntax(grammar: Grammar, before: &str, after: &str) -> Diff {
-        run(grammar, before, after, &mut Budget::deterministic()).expect(PARSE)
+        run(grammar, before, after, &mut Budget::deterministic())
+            .0
+            .expect(PARSE)
     }
 
     fn changed(diff: &Diff, added: bool) -> Vec<String> {
@@ -200,7 +230,9 @@ mod tests {
     fn equal_tokens_skip_matching(before: &str, after: &str, kind: ChangeKind) {
         let mut budget = Budget::deterministic();
         budget.match_nodes = 0;
-        let diff = run(Grammar::Rust, before, after, &mut budget).expect(PARSE);
+        let diff = run(Grammar::Rust, before, after, &mut budget)
+            .0
+            .expect(PARSE);
         assert!(diff.moves.is_empty(), "{MOVED}");
         assert_eq!(diff.hunks[0].kind, kind, "{CHANGED}");
         assert!(
@@ -223,7 +255,7 @@ mod tests {
             budget.tree_nodes = tree_nodes;
             budget.match_nodes = match_nodes;
             assert_eq!(
-                run(Grammar::Rust, before, "fn g() {}", &mut budget).err(),
+                run(Grammar::Rust, before, "fn g() {}", &mut budget).0.err(),
                 Some(expected),
                 "{BUDGET}"
             );

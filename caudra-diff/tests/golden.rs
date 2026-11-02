@@ -220,6 +220,7 @@ fn one_hunk(lines: Vec<DiffLine>) -> Diff {
             after_start: 1,
             kind: ChangeKind::Edited,
             lines,
+            scope: None,
         }],
         moves: Vec::new(),
         engine: Engine::Line(FallbackReason::NoGrammar),

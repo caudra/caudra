@@ -54,6 +54,7 @@ pub fn compute_hunks(before: &str, after: &str) -> Vec<DiffHunk> {
                 after_start: first.new_range().start + 1,
                 kind: ChangeKind::of(&lines),
                 lines,
+                scope: None,
             })
         })
         .collect()

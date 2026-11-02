@@ -17,6 +17,7 @@ use crate::selection::wrap_breaks;
 use crate::theme;
 
 use super::card_decisions::{self, ChildDecisions};
+use super::list_picker::truncate_label;
 use super::mcp_card::McpCall;
 use super::tool_display::{
     ACTIVITY_BODY_PAD, ScrollTail, TREE_BRANCH, TREE_GAP, TREE_LAST, TREE_TRUNK, annotation_spans,
@@ -94,6 +95,8 @@ const PATCH_TRUNCATED: &str = "\u{2026} patch shortened";
 /// as a floor under the budget rather than in place of it, so a reader who
 /// raises `ui.tool_output_lines.write` past it still gets what they asked for.
 const DIFF_CARD_LINES: usize = 60;
+const GAP_MARK: &str = "...";
+const GAP_PAD: &str = "  ";
 const GREP_SUMMARY_INDENT: &str = "  ";
 /// Past this many lines in one hunk, diffing its two sides again costs more
 /// than the grouping it buys, so the wire's own order is drawn instead. A card
@@ -178,8 +181,25 @@ fn gutter(nr_str: &str) -> Span<'static> {
 
 fn gap_ellipsis() -> Line<'static> {
     Line::from(vec![
-        Span::styled("...".to_owned(), theme::current().tool_dim),
-        Span::raw("  ".to_owned()),
+        Span::styled(GAP_MARK.to_owned(), theme::current().tool_dim),
+        Span::raw(GAP_PAD.to_owned()),
+    ])
+}
+
+/// The row above a hunk whose enclosing definition is out of view, naming it.
+fn hunk_separator(scope: &str, width: u16) -> Line<'static> {
+    let label = match width {
+        UNCONSTRAINED_WIDTH => scope.to_owned(),
+        width => truncate_label(
+            scope,
+            usize::from(width).saturating_sub(GAP_MARK.width() + GAP_PAD.width()),
+        ),
+    };
+    let dim = theme::current().tool_dim;
+    Line::from(vec![
+        Span::styled(GAP_MARK.to_owned(), dim),
+        Span::raw(GAP_PAD.to_owned()),
+        Span::styled(label, dim),
     ])
 }
 
@@ -642,8 +662,10 @@ fn render_diff(
 
     let mut lines = Vec::new();
     for (i, hunk) in hunks.iter().enumerate() {
-        if i > 0 {
-            lines.push(gap_ellipsis());
+        match hunk.scope.as_deref() {
+            Some(scope) => lines.push(hunk_separator(scope, width)),
+            None if i > 0 => lines.push(gap_ellipsis()),
+            None => {}
         }
         if let Some((before, after)) = walkers.as_mut() {
             before.skip_to(hunk.before_start);
@@ -984,6 +1006,7 @@ fn render_unified_patch(
                 after_start: 1,
                 lines: hunk.wire_lines(),
                 kind: ChangeKind::Edited,
+                scope: None,
             };
             (vec![wire], Vec::new())
         } else {
@@ -5646,6 +5669,27 @@ mod tests {
             rows.iter()
                 .any(|row| row.contains(MARK_REINDENTED) && row.ends_with("        work();")),
             "{MARGIN_ONLY}: {rows:?}"
+        );
+    }
+
+    const SCOPE_ROW: &str = "a hunk whose definition is out of view is headed by its first line";
+    const SCOPED_BEFORE: &str = "impl Shape {\n    fn area(&self) -> u32 {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n        let d = 4;\n        a + b\n    }\n}\n";
+    const NARROW_SCOPE_WIDTH: u16 = 16;
+
+    #[test_case(UNCONSTRAINED_WIDTH, "...  fn area(&self) -> u32 {" ; "whole")]
+    #[test_case(NARROW_SCOPE_WIDTH, "...  fn area(&s\u{2026}" ; "cut_to_the_body")]
+    fn a_hunk_names_the_definition_it_sits_in(width: u16, expected: &str) {
+        let after = SCOPED_BEFORE.replace("a + b", "a + c");
+        let lines = render_diff(None, Path::new(TEST_RS), SCOPED_BEFORE, &after, width);
+
+        assert_eq!(line_text(&lines[0]), expected, "{SCOPE_ROW}: {lines:?}");
+        assert!(
+            lines[0]
+                .spans
+                .iter()
+                .all(|span| span.content.trim().is_empty()
+                    || span.style == theme::current().tool_dim),
+            "{SCOPE_ROW}: {lines:?}"
         );
     }
 

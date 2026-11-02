@@ -24,6 +24,8 @@ use crate::editor::highlight::MAX_LOOKBACK;
 
 const IDENTICAL: &str = "@@ no changes @@";
 const GAP: &str = "@@ \u{2026} @@";
+const SCOPE_OPEN: &str = "@@ ";
+const SCOPE_CLOSE: &str = " @@";
 /// Past this many lines parsed, colouring costs more than the colour is worth.
 /// Only what the hunks reach is parsed, so this is reached by a change scattered
 /// through a file rather than merely by a large one.
@@ -166,8 +168,13 @@ pub fn unified(path: &str, old: &str, new: &str) -> Diff {
         )
     });
     for (index, hunk) in hunks.iter().enumerate() {
-        if index > 0 {
-            diff.push(GAP.to_owned(), DiffKind::Header);
+        match &hunk.scope {
+            Some(scope) => diff.push(
+                format!("{SCOPE_OPEN}{scope}{SCOPE_CLOSE}"),
+                DiffKind::Header,
+            ),
+            None if index > 0 => diff.push(GAP.to_owned(), DiffKind::Header),
+            None => {}
         }
         let mut cursor = (hunk.before_start, hunk.after_start);
         for line in &hunk.lines {
@@ -300,6 +307,7 @@ mod tests {
     const WINDOW_SPLIT: &str = "hunks within a lookback of each other must be parsed in one pass";
     const WINDOW_MERGED: &str = "hunks a lookback apart must not drag the parse across the gap";
     const STRUCTURE_CHANGED: &str = "structured remote diff rows must be projected exactly";
+    const SCOPED: &str = "a hunk whose definition is out of view is headed by its first line";
 
     #[test_case("move keep", Some(0..4), false; "partial move")]
     #[test_case("move", Some(0..4), true; "whole move")]
@@ -486,6 +494,18 @@ mod tests {
             .count();
 
         assert_eq!(headers, 1, "{HEADER_FIRST}");
+    }
+
+    #[test]
+    fn a_hunk_is_headed_by_the_definition_it_sits_in() {
+        let old = "fn area(width: u32) -> u32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    a + b\n}\n";
+        let new = old.replace("a + b", "a + c");
+
+        assert_eq!(
+            unified(PATH, old, &new).lines()[0],
+            "@@ fn area(width: u32) -> u32 { @@",
+            "{SCOPED}"
+        );
     }
 
     #[test_case("a\n", "a\nb\n"; "append")]

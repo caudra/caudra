@@ -134,6 +134,9 @@ pub struct DiffHunk {
     pub after_start: usize,
     pub lines: Vec<DiffLine>,
     pub kind: ChangeKind,
+    /// The first line of the innermost definition around the hunk's first
+    /// change whose header the hunk's context does not already show.
+    pub scope: Option<String>,
 }
 
 /// The two ends of one moved block, as 1-indexed line ranges of each file.
@@ -177,17 +180,20 @@ pub struct Diff {
 /// The diff a renderer draws. Supported paths use syntax matching within a
 /// bounded budget; unsupported or unaffordable inputs use the line engine.
 pub fn diff(path: Option<&Path>, before: &str, after: &str) -> Diff {
-    let reason = match syntax::diff(path, before, after) {
-        Ok(diff) => return diff,
-        Err(reason) => reason,
-    };
-    let mut hunks = compute_hunks(before, after);
-    let moves = line_moves::line_moves(&mut hunks);
-    Diff {
-        hunks,
-        moves,
-        engine: Engine::Line(reason),
+    let (result, parsed) = syntax::diff(path, before, after);
+    let mut diff = result.unwrap_or_else(|reason| {
+        let mut hunks = compute_hunks(before, after);
+        let moves = line_moves::line_moves(&mut hunks);
+        Diff {
+            hunks,
+            moves,
+            engine: Engine::Line(reason),
+        }
+    });
+    if let (Some(parsed), Some(path)) = (parsed, path) {
+        parsed.annotate(path, before, after, &mut diff.hunks);
     }
+    diff
 }
 
 /// Where the other end of a moved block sits, which the first line of each end

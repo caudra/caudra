@@ -41,45 +41,64 @@ pub(super) struct Tree<'a> {
     pub lines: Vec<Range<usize>>,
 }
 
+pub(super) fn parse(
+    source: &str,
+    grammar: Grammar,
+    budget: &mut Budget,
+) -> Result<ParsedTree, FallbackReason> {
+    budget.gate(source)?;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&grammar.parser())
+        .map_err(|_| FallbackReason::Parser)?;
+    let started = budget.clock.map(|_| Instant::now());
+    let mut progress = |_: &ParseState| {
+        if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE)
+            || budget.deadline().is_err()
+        {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let parsed = parser
+        .parse_with_options(
+            &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
+            None,
+            Some(ParseOptions::new().progress_callback(&mut progress)),
+        )
+        .ok_or_else(|| {
+            budget
+                .deadline()
+                .err()
+                .unwrap_or(FallbackReason::ParseDeadline)
+        })?;
+    budget.deadline()?;
+    if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE) {
+        return Err(FallbackReason::ParseDeadline);
+    }
+    Ok(parsed)
+}
+
 impl<'a> Tree<'a> {
+    #[cfg(test)]
     pub fn parse(
         source: &'a str,
         grammar: Grammar,
         budget: &mut Budget,
     ) -> Result<Self, FallbackReason> {
-        budget.gate(source)?;
-        let mut parser = Parser::new();
-        parser
-            .set_language(&grammar.parser())
-            .map_err(|_| FallbackReason::Parser)?;
-        let started = budget.clock.map(|_| Instant::now());
-        let mut progress = |_: &ParseState| {
-            if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE)
-                || budget.deadline().is_err()
-            {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        };
-        let parsed = parser
-            .parse_with_options(
-                &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
-                None,
-                Some(ParseOptions::new().progress_callback(&mut progress)),
-            )
-            .ok_or_else(|| {
-                budget
-                    .deadline()
-                    .err()
-                    .unwrap_or(FallbackReason::ParseDeadline)
-            })?;
-        budget.deadline()?;
-        if started.is_some_and(|start| start.elapsed() >= PARSE_DEADLINE) {
-            return Err(FallbackReason::ParseDeadline);
-        }
-        inspect(&parsed, source.len(), budget)?;
-        Self::normalize(source, &parsed, grammar, budget)
+        let parsed = parse(source, grammar, budget)?;
+        Self::new(source, &parsed, grammar, budget)
+    }
+
+    pub fn new(
+        source: &'a str,
+        parsed: &ParsedTree,
+        grammar: Grammar,
+        budget: &mut Budget,
+    ) -> Result<Self, FallbackReason> {
+        inspect(parsed, source.len(), budget)?;
+        Self::normalize(source, parsed, grammar, budget)
     }
 
     fn normalize(
