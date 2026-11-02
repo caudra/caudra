@@ -1322,6 +1322,7 @@ impl HighlightRequest {
             && self.region.role == other.region.role
             && self.region.limits.width == other.region.limits.width
             && self.region.limits.budget == other.region.limits.budget
+            && self.region.limits.views == other.region.limits.views
             && self.region.transforms == other.region.transforms
     }
 

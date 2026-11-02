@@ -1,7 +1,9 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
 
 use super::budget::Budget;
+use super::moves::lis;
 use super::tree::Tree;
 use crate::FallbackReason;
 
@@ -10,6 +12,8 @@ const MAX_CANDIDATES: usize = 32;
 const MAX_RECOVERY_CHILDREN: usize = 2000;
 const MIN_DICE: f64 = 0.5;
 const MIN_UPDATE_RATIO: f64 = 0.5;
+const MAX_KEY_BYTES: usize = 256;
+const MIN_REPEATS: usize = 2;
 
 pub(super) struct Mapping {
     pub before: Vec<Option<usize>>,
@@ -336,7 +340,7 @@ fn recover(
         let (mut old, mut new) = (0, 0);
         for (x, y) in pairs.into_iter().chain([(left.len(), right.len())]) {
             budget.check()?;
-            updates(before, after, &left[old..x], &right[new..y], map, budget)?;
+            anchored(before, after, &left[old..x], &right[new..y], map, budget)?;
             if x < left.len() {
                 let (a, b) = (left[x], right[y]);
                 if before.isomorphic(a, after, b, budget)?
@@ -356,6 +360,135 @@ fn recover(
         }
     }
     Ok(())
+}
+
+/// Pairs the siblings that share a leading key no other sibling in the gap
+/// has, such as a table row's first cell, a match arm's pattern or a map key,
+/// keeping the longest run in the same order on both sides, then recovers the
+/// stretches between those anchors by similarity. An inserted row then cannot
+/// shift the pairing of the rows after it. A key pair out of that order still
+/// pairs, as a move, when its tokens are similar. A gap costs `n log n` in its
+/// siblings, with keys capped at [`MAX_KEY_BYTES`].
+fn anchored(
+    before: &Tree<'_>,
+    after: &Tree<'_>,
+    left: &[usize],
+    right: &[usize],
+    map: &mut Mapping,
+    budget: &mut Budget,
+) -> Result<(), FallbackReason> {
+    let left_keys = leading_keys(before, left, budget)?;
+    let right_keys = leading_keys(after, right, budget)?;
+    let mut anchors = Vec::new();
+    for (key, source) in left_keys {
+        budget.check()?;
+        if let Some(source) = source
+            && let Some(&Some(target)) = right_keys.get(&key)
+        {
+            anchors.push((source, target));
+        }
+    }
+    if anchors.is_empty() {
+        return updates(before, after, left, right, map, budget);
+    }
+    anchors.sort_unstable();
+    let targets: Vec<_> = anchors.iter().map(|&(_, target)| target).collect();
+    let mut in_order = vec![false; anchors.len()];
+    for index in lis(&targets, budget)? {
+        in_order[index] = true;
+    }
+    for (&(x, y), &ordered) in anchors.iter().zip(&in_order) {
+        budget.check()?;
+        if ordered || similarity(before, left[x], after, right[y], budget)? >= MIN_DICE {
+            map.pair(left[x], right[y]);
+        }
+    }
+    let (mut old, mut new) = (0, 0);
+    for (&(x, y), _) in anchors
+        .iter()
+        .zip(&in_order)
+        .filter(|&(_, &ordered)| ordered)
+    {
+        gap(before, after, &left[old..x], &right[new..y], map, budget)?;
+        old = x + 1;
+        new = y + 1;
+    }
+    gap(before, after, &left[old..], &right[new..], map, budget)
+}
+
+/// Recovers the siblings of a stretch between anchors that no crossing anchor
+/// claimed.
+fn gap(
+    before: &Tree<'_>,
+    after: &Tree<'_>,
+    left: &[usize],
+    right: &[usize],
+    map: &mut Mapping,
+    budget: &mut Budget,
+) -> Result<(), FallbackReason> {
+    let left = unmapped(left, &map.before, budget)?;
+    let right = unmapped(right, &map.after, budget)?;
+    updates(before, after, &left, &right, map, budget)
+}
+
+fn unmapped(
+    nodes: &[usize],
+    mapped: &[Option<usize>],
+    budget: &mut Budget,
+) -> Result<Vec<usize>, FallbackReason> {
+    let mut result = Vec::with_capacity(nodes.len());
+    for &node in nodes {
+        budget.check()?;
+        if mapped[node].is_none() {
+            result.push(node);
+        }
+    }
+    Ok(result)
+}
+
+type LeadingKey<'a> = (u16, Option<NonZeroU16>, u16, &'a str);
+
+/// Each sibling's first named child's text, bounded in length, mapped to the
+/// sibling's position when no other sibling shares it. Only siblings whose
+/// kind repeats count: a lone statement has no row to be confused with.
+fn leading_keys<'a>(
+    tree: &'a Tree<'_>,
+    siblings: &[usize],
+    budget: &mut Budget,
+) -> Result<BTreeMap<LeadingKey<'a>, Option<usize>>, FallbackReason> {
+    let mut kinds = BTreeMap::<_, usize>::new();
+    for &sibling in siblings {
+        budget.check()?;
+        let node = &tree.nodes[sibling];
+        *kinds.entry((node.kind, node.field)).or_default() += 1;
+    }
+    let mut keys = BTreeMap::new();
+    for (position, &sibling) in siblings.iter().enumerate() {
+        budget.check()?;
+        let node = &tree.nodes[sibling];
+        if node.error || kinds[&(node.kind, node.field)] < MIN_REPEATS {
+            continue;
+        }
+        let mut first = None;
+        for &child in tree.children(sibling) {
+            budget.check()?;
+            if tree.nodes[child].named {
+                first = Some(child);
+                break;
+            }
+        }
+        let Some(first) = first else {
+            continue;
+        };
+        let text = tree.text(first).trim();
+        if text.is_empty() || text.len() > MAX_KEY_BYTES {
+            continue;
+        }
+        keys.entry((node.kind, node.field, tree.nodes[first].kind, text))
+            .and_modify(|value| *value = None)
+            .or_insert(Some(position));
+    }
+    Ok(keys)
 }
 
 fn updates(
@@ -396,17 +529,10 @@ fn updates(
         let mut best = candidates.first().copied();
         if candidates.len() > 1 {
             let tokens = token_counts(before, a, budget)?;
-            let count: usize = tokens.values().sum();
             let mut best_score = 0.0;
             for &(offset, b) in &candidates {
                 let other = token_counts(after, b, budget)?;
-                let mut common = 0;
-                for (token, &count) in &tokens {
-                    budget.check()?;
-                    common += count.min(other.get(token).copied().unwrap_or_default());
-                }
-                let total = count + other.values().sum::<usize>();
-                let score = (2 * common) as f64 / total.max(1) as f64;
+                let score = dice(&tokens, &other, budget)?;
                 if score > best_score {
                     best_score = score;
                     best = Some((offset, b));
@@ -421,11 +547,39 @@ fn updates(
     Ok(())
 }
 
+fn similarity(
+    before: &Tree<'_>,
+    a: usize,
+    after: &Tree<'_>,
+    b: usize,
+    budget: &mut Budget,
+) -> Result<f64, FallbackReason> {
+    let tokens = token_counts(before, a, budget)?;
+    let other = token_counts(after, b, budget)?;
+    dice(&tokens, &other, budget)
+}
+
+type TokenCounts<'a> = BTreeMap<(u16, &'a str), usize>;
+
+fn dice(
+    tokens: &TokenCounts<'_>,
+    other: &TokenCounts<'_>,
+    budget: &mut Budget,
+) -> Result<f64, FallbackReason> {
+    let mut common = 0;
+    for (token, &count) in tokens {
+        budget.check()?;
+        common += count.min(other.get(token).copied().unwrap_or_default());
+    }
+    let total = tokens.values().sum::<usize>() + other.values().sum::<usize>();
+    Ok((2 * common) as f64 / total.max(1) as f64)
+}
+
 fn token_counts<'a>(
     tree: &'a Tree<'_>,
     node: usize,
     budget: &mut Budget,
-) -> Result<BTreeMap<(u16, &'a str), usize>, FallbackReason> {
+) -> Result<TokenCounts<'a>, FallbackReason> {
     let mut counts = BTreeMap::new();
     for index in tree.nodes[node].tokens.clone() {
         budget.check()?;

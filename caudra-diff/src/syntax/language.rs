@@ -303,6 +303,61 @@ impl Grammar {
         }
     }
 
+    /// Whether a line's margin can change what the file means, so a reindent
+    /// in it is never only formatting. Python and Starlark nest blocks by
+    /// indentation, Scala 3 can too, YAML nests mappings by it, Markdown nests
+    /// lists and opens code blocks by it, a Makefile recipe must start with a
+    /// tab, and TLA+ groups a junction list by its column. Margins inside a
+    /// string or heredoc belong to that literal's token, so a change to one is
+    /// already content in every language.
+    pub(crate) fn margin_matters(self) -> bool {
+        let Self::Language(language) = self else {
+            return false;
+        };
+        match language {
+            Language::Python
+            | Language::BazelBuild
+            | Language::BazelModule
+            | Language::BazelBzl
+            | Language::Scala
+            | Language::Yaml
+            | Language::Markdown
+            | Language::Make
+            | Language::TlaPlus => true,
+            Language::Rust
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Gleam
+            | Language::Go
+            | Language::Html
+            | Language::Java
+            | Language::C
+            | Language::Cpp
+            | Language::CSharp
+            | Language::Ruby
+            | Language::Php
+            | Language::Swift
+            | Language::Kotlin
+            | Language::Bash
+            | Language::Lua
+            | Language::Elixir
+            | Language::Zig
+            | Language::Nix
+            | Language::Dart
+            | Language::Toml
+            | Language::Sql
+            | Language::Css
+            | Language::Json
+            | Language::Hcl
+            | Language::Containerfile
+            | Language::Cuda
+            | Language::ObjC
+            | Language::CMake
+            | Language::Protobuf
+            | Language::Xml => false,
+        }
+    }
+
     pub(super) fn atom(self, kind: &str) -> bool {
         self.rules()
             .is_some_and(|rules| rules.atoms.contains(&kind))

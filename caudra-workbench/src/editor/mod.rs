@@ -10,6 +10,7 @@ pub mod text_field;
 mod words;
 
 use std::ffi::OsStr;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -45,6 +46,9 @@ pub enum DiffKind {
     /// removed, so it is tinted like the side it now reads as and marked apart
     /// from both.
     Reindented,
+    /// Stands for a run of lines whose only change is their layout, until the
+    /// reader opens it.
+    Folded,
     Header,
 }
 
@@ -435,8 +439,10 @@ impl Tab {
                 .get(line)
                 .filter(|row| row.before.is_some() || row.after.is_some())
                 .and_then(|row| {
+                    let same =
+                        |landed: &DiffRow| (landed.before, landed.after) == (row.before, row.after);
                     rows.iter()
-                        .position(|landed| (landed.before, landed.after) == (row.before, row.after))
+                        .position(|landed| same(landed) || landed.folded.iter().any(same))
                 })
                 .unwrap_or(line)
         };
@@ -452,6 +458,37 @@ impl Tab {
         self.scroll = scroll.min(self.buffer.line_count().saturating_sub(1));
         self.scroll_row = 0;
         self.refresh_find();
+    }
+
+    /// Puts the rows a folded diff row stands for in its place. The caret lands
+    /// on the first of them, and every row below keeps its place on screen
+    /// relative to the scroll. Reports whether `line` was a folded row.
+    pub(crate) fn open_fold(&mut self, line: usize) -> bool {
+        let Some(rows) = self.diff_rows.as_mut() else {
+            return false;
+        };
+        let Some(folded) = rows
+            .get_mut(line)
+            .map(|row| mem::take(&mut row.folded))
+            .filter(|folded| !folded.is_empty())
+        else {
+            return false;
+        };
+        let opened = folded.len() - 1;
+        rows.splice(line..=line, folded);
+        let texts = rows.iter().map(|row| row.text.clone()).collect();
+        let below = |at: usize| match at > line {
+            true => at + opened,
+            false => at,
+        };
+        let cursor = self.buffer.cursor();
+        self.buffer = Buffer::new(texts);
+        self.changed();
+        self.buffer
+            .set_cursor(Cursor::new(below(cursor.line), cursor.col), false);
+        self.scroll = below(self.scroll);
+        self.refresh_find();
+        true
     }
 
     pub fn is_dirty(&self) -> bool {

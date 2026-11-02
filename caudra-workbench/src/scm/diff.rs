@@ -14,7 +14,7 @@ use std::path::Path;
 
 use caudra_diff::{
     Counterpart, Diff as ComputedDiff, DiffHunk, DiffLine, MovePair, counterpart, diff,
-    emphasis_ranges, is_moved_line, moved_ranges, span_text,
+    emphasis_ranges, is_moved_line, moved_ranges, reformatted, span_text,
 };
 use caudra_highlight::{Highlighter, StyledSegment};
 use caudra_workspace::{ScmDiffLine, ScmDiffLineKind};
@@ -47,6 +47,9 @@ pub struct DiffRow {
     pub moved_line: bool,
     pub counterpart: Option<Counterpart>,
     pub segments: Vec<StyledSegment>,
+    /// The rows a [`DiffKind::Folded`] row stands for, which opening it puts
+    /// back in its place.
+    pub folded: Vec<DiffRow>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -171,6 +174,7 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
         badge: computed.badge(),
         ..Diff::default()
     };
+    let folds = computed.folds();
     let hunks = computed.hunks;
     if hunks.is_empty() {
         diff.push(IDENTICAL.to_owned(), DiffKind::Header);
@@ -186,7 +190,7 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
             side_colours(path, new, &after),
         )
     });
-    for (index, hunk) in hunks.iter().enumerate() {
+    for (index, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
         match &hunk.scope {
             Some(scope) => diff.push(
                 format!("{SCOPE_OPEN}{scope}{SCOPE_CLOSE}"),
@@ -196,10 +200,23 @@ fn rendered(path: &str, old: &str, new: &str, computed: ComputedDiff) -> Diff {
             None => {}
         }
         let mut cursor = (hunk.before_start, hunk.after_start);
-        for line in &hunk.lines {
-            diff.rows
-                .push(row(line, &mut cursor, colours.as_ref(), &computed.moves));
+        let mut rows = hunk
+            .lines
+            .iter()
+            .map(|line| row(line, &mut cursor, colours.as_ref(), &computed.moves));
+        let mut next = 0;
+        for run in runs {
+            diff.rows.extend(rows.by_ref().take(run.start - next));
+            let folded: Vec<DiffRow> = rows.by_ref().take(run.len()).collect();
+            diff.rows.push(DiffRow {
+                text: reformatted(folded.len()),
+                kind: DiffKind::Folded,
+                folded,
+                ..DiffRow::default()
+            });
+            next = run.end;
         }
+        diff.rows.extend(rows);
     }
     diff
 }
@@ -301,6 +318,7 @@ fn row(
         moved_line: is_moved_line(spans),
         counterpart: counterpart(moves, before, after),
         segments,
+        folded: Vec::new(),
     }
 }
 
@@ -309,7 +327,9 @@ mod tests {
     use caudra_workspace::{ScmDiffLine, ScmDiffLineKind, WorkspacePath};
     use test_case::test_case;
 
-    use super::{DiffKind, DiffRow, IDENTICAL, structured, unified, windows};
+    use super::{
+        DiffKind, DiffRow, IDENTICAL, line_unified, reformatted, structured, unified, windows,
+    };
 
     const MOVE_BAND: &str = "a blank line inside a moved block takes the move mark";
 
@@ -327,6 +347,14 @@ mod tests {
     const STRUCTURE_CHANGED: &str = "structured remote diff rows must be projected exactly";
     const BADGED: &str = "a tab names the kind of change every hunk shares";
     const SCOPED: &str = "a hunk whose definition is out of view is headed by its first line";
+    const FOLDED: &str =
+        "only a long syntax-engine formatting run, where margins are layout, folds into one row";
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const SHORT_REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2, 3, 4\n    )\n}\n";
+    const PYTHON_BEFORE: &str = "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n";
+    const PYTHON_AFTER: &str =
+        "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n";
 
     #[test]
     fn a_blank_line_inside_a_moved_block_is_marked_moved() {
@@ -542,6 +570,36 @@ mod tests {
             expected,
             "{BADGED}"
         );
+    }
+
+    #[test_case(unified, PATH, REFLOW_BEFORE, REFLOW_AFTER, Some(4); "long reflow folds")]
+    #[test_case(unified, PATH, REFLOW_BEFORE, SHORT_REFLOW_AFTER, None; "short run stays whole")]
+    #[test_case(line_unified, PATH, REFLOW_BEFORE, REFLOW_AFTER, None; "line engine never folds")]
+    #[test_case(unified, "x.py", PYTHON_BEFORE, PYTHON_AFTER, None; "python reindent stays whole")]
+    fn a_long_formatting_run_folds_into_one_row(
+        render: fn(&str, &str, &str) -> super::Diff,
+        path: &str,
+        old: &str,
+        new: &str,
+        expected: Option<usize>,
+    ) {
+        let diff = render(path, old, new);
+        let folded: Vec<&DiffRow> = diff
+            .rows
+            .iter()
+            .filter(|row| row.kind == DiffKind::Folded)
+            .collect();
+
+        assert_eq!(
+            folded.first().map(|row| row.folded.len()),
+            expected,
+            "{FOLDED}: {:?}",
+            diff.lines()
+        );
+        assert!(folded.len() <= 1, "{FOLDED}");
+        if let Some(row) = folded.first() {
+            assert_eq!(row.text, reformatted(row.folded.len()), "{FOLDED}");
+        }
     }
 
     #[test_case("a\n", "a\nb\n"; "append")]

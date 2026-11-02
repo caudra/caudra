@@ -2317,7 +2317,7 @@ fn diff_gutter(row: &DiffRow, columns: DiffColumns) -> String {
         _ if row.moved_line => MARK_MOVED,
         DiffKind::Added => MARK_ADDED,
         DiffKind::Removed => MARK_REMOVED,
-        DiffKind::Reindented => MARK_REINDENTED,
+        DiffKind::Reindented | DiffKind::Folded => MARK_REINDENTED,
         DiffKind::Context | DiffKind::Header => MARK_UNCHANGED,
     };
     let number = |line: Option<usize>, width: u16| match line {
@@ -2353,6 +2353,7 @@ fn text_row(
         Some(DiffKind::Added | DiffKind::Reindented) => (styles.diff_new, Some(styles.diff_new)),
         Some(DiffKind::Removed) => (styles.diff_old, Some(styles.diff_old)),
         Some(DiffKind::Header) => (styles.title, None),
+        Some(DiffKind::Folded) => (styles.dim, None),
         _ => (styles.text, None),
     };
 

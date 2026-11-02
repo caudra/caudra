@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, SpanKind, diff, diff_untimed, is_moved_line};
+use caudra_diff::{Diff, DiffLine, DiffSpan, Engine, LineClass, SpanKind, diff, diff_untimed};
 use serde::Deserialize;
 
 use golden::{Side, load_cases};
@@ -31,7 +31,7 @@ const MANIFEST: &str = "manifest.jsonl";
 const GOLDEN_SOURCE: &str = "golden";
 const DEFAULT_LABEL: &str = "run";
 const TOTAL: &str = "(all)";
-const COLUMNS: [&str; 19] = [
+const COLUMNS: [&str; 21] = [
     "label",
     "source",
     "lang",
@@ -51,7 +51,12 @@ const COLUMNS: [&str; 19] = [
     "content_bytes",
     "moves",
     "mismatched",
+    "folded_lines",
+    "shown_rows",
 ];
+/// The columns a TSV written before folding was measured has, which still
+/// loads for `--compare`.
+const UNFOLDED_COLUMNS: usize = 19;
 const PERCENTILES: [f64; 3] = [0.50, 0.95, 0.99];
 const NEAR_MATCH_RATIO: f64 = 0.01;
 const MICROS_PER_MILLI: f64 = 1000.0;
@@ -148,6 +153,8 @@ struct Row {
     content_bytes: usize,
     moves: usize,
     mismatched: Option<usize>,
+    folded_lines: usize,
+    shown_rows: usize,
 }
 
 impl Row {
@@ -176,12 +183,15 @@ impl Row {
             self.content_bytes.to_string(),
             self.moves.to_string(),
             mismatched,
+            self.folded_lines.to_string(),
+            self.shown_rows.to_string(),
         ]
         .join("\t")
     }
 
     fn from_tsv(line: &str) -> Result<Self, String> {
-        let fields: Vec<&str> = line.split('\t').collect();
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        let folding = fields.split_off(UNFOLDED_COLUMNS.min(fields.len()));
         let [
             label,
             source,
@@ -211,6 +221,7 @@ impl Row {
                 .parse::<usize>()
                 .map_err(|error| format!("`{field}`: {error}"))
         };
+        let optional = |at: usize| folding.get(at).copied().map_or(Ok(0), number);
         Ok(Self {
             label: label.to_owned(),
             source: source.to_owned(),
@@ -237,6 +248,8 @@ impl Row {
             mismatched: (!mismatched.is_empty())
                 .then(|| number(mismatched))
                 .transpose()?,
+            folded_lines: optional(0)?,
+            shown_rows: optional(1)?,
         })
     }
 
@@ -258,32 +271,40 @@ struct Shown {
     emphasized_bytes: usize,
     moved_bytes: usize,
     content_bytes: usize,
+    /// Hunk rows a renderer folds into a summary row.
+    folded_lines: usize,
+    /// Hunk rows a renderer draws once every fold has its summary row.
+    shown_rows: usize,
 }
 
 impl Shown {
     fn of(diff: &Diff) -> Self {
-        let line_engine = matches!(diff.engine, Engine::Line(_));
-        let mut shown = Self::default();
+        let folds = diff.folds();
+        let folded = folds.iter().flatten();
+        let mut shown = Self {
+            folded_lines: folded.clone().map(|run| run.len()).sum(),
+            shown_rows: diff
+                .hunks
+                .iter()
+                .map(|hunk| hunk.lines.len())
+                .sum::<usize>()
+                - folded.map(|run| run.len() - 1).sum::<usize>(),
+            ..Self::default()
+        };
         for line in diff.hunks.iter().flat_map(|hunk| &hunk.lines) {
-            let (sides, moved): (&[&Vec<DiffSpan>], bool) = match line {
-                DiffLine::Unchanged(_) => continue,
-                DiffLine::Reindented { before, after } => {
-                    shown.format_lines += 1;
-                    (&[before, after], false)
-                }
-                DiffLine::Removed(spans) | DiffLine::Added(spans) => {
-                    let moved = is_moved_line(spans);
-                    if moved {
-                        shown.moved_lines += 1;
-                    } else if spans.iter().all(|span| span.text.trim().is_empty()) {
-                        shown.blank_lines += 1;
-                    } else if changes_content(spans, line_engine) {
-                        shown.content_lines += 1;
-                    } else {
-                        shown.format_lines += 1;
-                    }
-                    (&[spans], moved)
-                }
+            let class = LineClass::of(line, diff.engine);
+            *match class {
+                LineClass::Unchanged => continue,
+                LineClass::Moved => &mut shown.moved_lines,
+                LineClass::Blank => &mut shown.blank_lines,
+                LineClass::Format => &mut shown.format_lines,
+                LineClass::Content => &mut shown.content_lines,
+            } += 1;
+            let moved = class == LineClass::Moved;
+            let sides: &[&Vec<DiffSpan>] = match line {
+                DiffLine::Unchanged(_) => &[],
+                DiffLine::Reindented { before, after } => &[before, after],
+                DiffLine::Removed(spans) | DiffLine::Added(spans) => &[spans],
             };
             shown.changed_lines += 1;
             for span in sides.iter().copied().flatten() {
@@ -301,19 +322,6 @@ impl Shown {
         }
         shown
     }
-}
-
-/// Whether a removed or added line changes content rather than layout: it
-/// emphasizes non-whitespace text, or it is a line-engine whole-line insertion
-/// or deletion, which the line engine leaves entirely plain.
-fn changes_content(spans: &[DiffSpan], line_engine: bool) -> bool {
-    spans
-        .iter()
-        .any(|span| matches!(span.kind, SpanKind::Changed) && !span.text.trim().is_empty())
-        || (line_engine
-            && spans
-                .iter()
-                .all(|span| matches!(span.kind, SpanKind::Plain)))
 }
 
 fn non_whitespace_bytes(text: &str) -> usize {
@@ -368,6 +376,8 @@ fn row(
         content_bytes: shown.content_bytes,
         moves: measured.diff.moves.len(),
         mismatched: None,
+        folded_lines: shown.folded_lines,
+        shown_rows: shown.shown_rows,
     }
 }
 
@@ -443,6 +453,8 @@ struct CorpusSummary {
     moves: usize,
     non_moved_lines: BTreeMap<(String, String), usize>,
     content_lines: BTreeMap<(String, String), usize>,
+    folded_lines: usize,
+    shown_rows: usize,
 }
 
 impl CorpusSummary {
@@ -472,6 +484,8 @@ impl CorpusSummary {
             moves: rows.iter().map(|row| row.moves).sum(),
             non_moved_lines: per_pair(|row| row.changed_lines - row.moved_lines),
             content_lines: per_pair(|row| row.content_lines),
+            folded_lines: rows.iter().map(|row| row.folded_lines).sum(),
+            shown_rows: rows.iter().map(|row| row.shown_rows).sum(),
         }
     }
 }
@@ -559,7 +573,7 @@ impl Summary {
         if !self.corpus.is_empty() {
             let _ = writeln!(
                 out,
-                "corpus\n{:<12} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10} {:>6} {:>8}  fallback reasons",
+                "corpus\n{:<12} {:>6} {:>9} {:>9} {:>9} {:>9} {:>10} {:>6} {:>8} {:>8} {:>8}  fallback reasons",
                 "lang",
                 "pairs",
                 "p50 ms",
@@ -568,7 +582,9 @@ impl Summary {
                 "fallback%",
                 "emphasis%",
                 "moves",
-                "content"
+                "content",
+                "folded",
+                "shown"
             );
             for (lang, corpus) in &self.corpus {
                 let [p50, p95, p99] = corpus.latency_ms;
@@ -579,12 +595,14 @@ impl Summary {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{lang:<12} {:>6} {p50:>9.3} {p95:>9.3} {p99:>9.3} {:>9.1} {:>10.1} {:>6} {:>8}  {}",
+                    "{lang:<12} {:>6} {p50:>9.3} {p95:>9.3} {p99:>9.3} {:>9.1} {:>10.1} {:>6} {:>8} {:>8} {:>8}  {}",
                     corpus.pairs,
                     PERCENT * corpus.fallback_rate,
                     PERCENT * corpus.emphasis_ratio,
                     corpus.moves,
                     corpus.content_lines.values().sum::<usize>(),
+                    corpus.folded_lines,
+                    corpus.shown_rows,
                     reasons.join(","),
                 );
             }
@@ -671,7 +689,8 @@ impl Joined {
 
 fn read_rows(path: &Path) -> Result<Vec<Row>, String> {
     let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if text.lines().next() != Some(COLUMNS.join("\t").as_str()) {
+    let header = text.lines().next().unwrap_or_default();
+    if header != COLUMNS.join("\t") && header != COLUMNS[..UNFOLDED_COLUMNS].join("\t") {
         return Err(format!(
             "{}: incompatible columns; TSVs older than the blank/format/content counters do not load, so rerun diff_eval on the old engine (use --line for the line baseline)",
             path.display()
@@ -734,6 +753,7 @@ mod tests {
     const COMPARISON: &str = "comparisons join source and pair, regardless of row order";
     const TSV: &str = "TSV preserves the per-pair counts";
     const CLASSES: &str = "non-moved changed lines split into blank, format, and content";
+    const FOLDED: &str = "a long format run folds into one shown row";
 
     #[test_case("fn a() {\n    first();\n}\nfn b() {\n    second();\n}\n", "fn b() {\n    second();\n}\nfn a() {\n    first();\n}\n", 6, 6; "whole move")]
     #[test_case("fn f() { first(a,b,c,d,e,f); second(g,h,i,j,k,l); }\n", "fn f() { second(g,h,i,j,k,l); first(a,b,c,d,e,f); }\n", 2, 0; "inline move")]
@@ -813,6 +833,29 @@ mod tests {
             ),
             (blank, format, content, content_bytes),
             "{TSV}"
+        );
+    }
+
+    #[test_case("fn f() {\n    g(1, 2, 3, 4)\n}\n", "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n", (4, 3); "reflow folds")]
+    #[test_case("fn f() {\n    g(1)\n}\n", "fn f() {\n    g(\n        1\n    )\n}\n", (0, 5); "short reflow does not")]
+    fn counts_folded_rows(before: &str, after: &str, (folded, shown): (usize, usize)) {
+        let measured = measure(Path::new("a.rs"), before, after, Mode::Untimed);
+        let row = Row::from_tsv(
+            &row(
+                "test",
+                "corpus",
+                "rust",
+                "pair".to_owned(),
+                before.len() + after.len(),
+                &measured,
+            )
+            .to_tsv(),
+        )
+        .expect(TSV);
+        assert_eq!(
+            (row.folded_lines, row.shown_rows),
+            (folded, shown),
+            "{FOLDED}"
         );
     }
 

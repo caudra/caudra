@@ -2881,7 +2881,10 @@ impl Workbench {
             return;
         }
         match clicks {
-            1 => tab.buffer.set_cursor(cursor, false),
+            1 => {
+                tab.buffer.set_cursor(cursor, false);
+                tab.open_fold(cursor.line);
+            }
             2 => tab.buffer.select_word_at(cursor),
             _ => tab.buffer.select_line_at(cursor.line),
         }
@@ -4328,6 +4331,10 @@ impl Workbench {
             }
             return WorkbenchAction::Consumed;
         }
+        if keys::ACCEPT.matches(key) && tab.open_fold(tab.buffer.cursor().line) {
+            self.follow_cursor();
+            return WorkbenchAction::Consumed;
+        }
         let before = tab.revision();
         if tab.edit_key(key, rows) {
             if tab.revision() != before {
@@ -4910,7 +4917,7 @@ mod tests {
         WorkbenchPath, WorkbenchStyles, keys, layout, layout_sections, scm,
     };
     use crate::chrome::ELLIPSIS;
-    use crate::editor::{VisualRow, buffer::Buffer, render};
+    use crate::editor::{DiffKind, VisualRow, buffer::Buffer, render};
     use crate::fs::backend::tests::{
         RemoteControl, SCOPED_CONTENTS, SCOPED_FILE, SCOPED_ROOT, SHADOW_CONTENTS, SHADOW_FILE,
         scoped_widget_fixture,
@@ -5441,6 +5448,50 @@ mod tests {
         let mut workbench = Workbench::new(WorkbenchStyles::default());
         workbench.open(Path::new("/tmp/project"));
         workbench
+    }
+
+    const REFLOW_PATH: &str = "reflow.rs";
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const FOLD_OPENS: &str =
+        "Enter on a folded diff row opens it in place, the caret on its first line";
+
+    #[test]
+    fn enter_opens_a_folded_diff_row_in_place() {
+        let mut workbench = workbench();
+        let rows = scm::diff::unified(REFLOW_PATH, REFLOW_BEFORE, REFLOW_AFTER).rows;
+        let at = rows
+            .iter()
+            .position(|row| row.kind == DiffKind::Folded)
+            .expect(FOLD_OPENS);
+        let first = rows[at].folded.first().map(|row| (row.before, row.after));
+        let opened = rows.len() + rows[at].folded.len() - 1;
+        workbench.editor.push(Tab::synthetic(
+            Path::new(REFLOW_PATH),
+            REFLOW_PATH.to_owned(),
+            rows,
+            workbench.theme_generation,
+        ));
+        workbench.focus = Focus::Editor;
+        let tab = workbench.editor.active_mut().expect(FOLD_OPENS);
+        tab.buffer.set_cursor(Cursor::new(at, 0), false);
+
+        workbench.handle_key(key(KeyCode::Enter));
+
+        let tab = workbench.editor.active().expect(FOLD_OPENS);
+        let rows = tab.diff_rows().expect(FOLD_OPENS);
+        assert_eq!(rows.len(), opened, "{FOLD_OPENS}");
+        assert_eq!(tab.buffer.line_count(), opened, "{FOLD_OPENS}");
+        assert!(
+            rows.iter().all(|row| row.kind != DiffKind::Folded),
+            "{FOLD_OPENS}"
+        );
+        assert_eq!(tab.buffer.cursor().line, at, "{FOLD_OPENS}");
+        assert_eq!(
+            Some((rows[at].before, rows[at].after)),
+            first,
+            "{FOLD_OPENS}"
+        );
     }
 
     /// A root holding `a.txt` and `sub/b.txt`. Directories sort first, so the

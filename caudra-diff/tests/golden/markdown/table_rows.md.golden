@@ -1,0 +1,20 @@
+=== before
+# Commands
+
+| Command | Description |
+|---------|-------------|
+| `/new`[_ _]| Start a new session |
+[-| `/help` | Show keybindings |
+-]| `/memory`[_ _]| Inspect project memory |
+| `/learn`[_ _]| Review what learning changed |
+| `/tasks` | Browse tasks |
+=== after
+# Commands
+
+| Command {+| Arguments +}| Description |
+|---------{+|-----------+}|-------------|
+| `/new` {+|+}[_  _]| Start a new session |
+| `/memory` {+|+}[_  _]| Inspect project memory |
+{+| `/context` | `[all]` | Inspect active context usage |
++}| `/learn` {+|+}[_  _]| Review what learning changed |
+| `/tasks` {+| `[list]`+} | Browse tasks |

@@ -29,6 +29,7 @@ pub(super) struct Node {
     pub hash: u64,
     pub error: bool,
     pub punct: bool,
+    pub named: bool,
     pub tokens: Range<usize>,
 }
 
@@ -166,6 +167,7 @@ impl<'a> Tree<'a> {
                 hash: 0,
                 error: under_error || node.has_error(),
                 punct: grammar.punctuation(node.kind()),
+                named: node.is_named(),
                 tokens: tree.tokens.len()..tree.tokens.len(),
             });
             if let Some(parent) = parent {
@@ -199,6 +201,7 @@ impl<'a> Tree<'a> {
                         hash: 0,
                         error: under_error,
                         punct: false,
+                        named: false,
                         tokens: tree.tokens.len()..tree.tokens.len() + 1,
                     });
                     tree.nodes[id].children.end += 1;

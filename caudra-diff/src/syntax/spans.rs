@@ -16,13 +16,27 @@ pub(super) fn label(
         budget.check()?;
         let node = &tree.nodes[token.node];
         let counterpart = mapping[token.node];
-        let equal = counterpart.is_some_and(|target| tree.text(token.node) == other.text(target));
-        let kind = if !equal {
+        let text = tree.text(token.node);
+        let theirs = counterpart.map(|target| other.text(target));
+        let padded = theirs.filter(|theirs| {
+            theirs != &text && !text.trim().is_empty() && theirs.trim() == text.trim()
+        });
+        let kind = if theirs != Some(text) && padded.is_none() {
             SpanKind::Changed
         } else {
             moves[index].map_or(SpanKind::Plain, SpanKind::Moved)
         };
         labels[node.bytes.clone()].fill(kind);
+        if let Some(theirs) = padded {
+            let leading = text.len() - text.trim_start().len();
+            let trailing = text.trim_end().len();
+            if text[..leading] != theirs[..theirs.len() - theirs.trim_start().len()] {
+                labels[node.bytes.start..node.bytes.start + leading].fill(SpanKind::Whitespace);
+            }
+            if text[trailing..] != theirs[theirs.trim_end().len()..] {
+                labels[node.bytes.start + trailing..node.bytes.end].fill(SpanKind::Whitespace);
+            }
+        }
         let trivia = &tree.source[token.leading_trivia.clone()];
         if !trivia.is_empty() {
             let trivia_kind = if let Some(target) = counterpart {

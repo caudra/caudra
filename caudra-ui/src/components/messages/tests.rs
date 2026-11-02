@@ -2599,6 +2599,60 @@ fn cards_showing_one_change_share_its_syntax_diff() {
     }
 }
 
+const REFLOW_BEFORE: &str = "fn area() -> u32 {\n    total(1, 2, 3, 4, 5, 6)\n}\n";
+const REFLOW_AFTER: &str =
+    "fn area() -> u32 {\n    total(\n        1, 2,\n        3, 4,\n        5, 6\n    )\n}\n";
+const REFLOW_SUMMARY: &str = "5 lines reformatted";
+const REFLOWED_LINE: &str = "        3, 4,";
+const REFLOW_FOLDED: &str = "a reflow the syntax diff matched draws as one summary row";
+const REFLOW_OPENED: &str = "a click on the summary row shows the reflowed lines";
+const REFLOW_REFOLDED: &str = "a second click folds the reflowed lines again";
+
+#[test]
+fn a_reflow_folds_to_one_row_that_a_click_opens_and_folds_again() {
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.syntax_diffs = SyntaxDiffs::manual();
+    panel.hl_worker = RenderWorker::manual();
+    panel.tool_start(start("t1", FILE_EDIT_TOOL_NAME));
+    panel.tool_done(ToolDoneEvent {
+        output: ToolOutput::Diff {
+            path: SCOPED_PATH.into(),
+            before: REFLOW_BEFORE.into(),
+            after: REFLOW_AFTER.into(),
+            summary: String::new(),
+        },
+        ..edit_done("t1", REFLOW_AFTER)
+    });
+    rebuild(&mut panel);
+    panel.syntax_diffs.finish_next();
+    assert_eq!(panel.tick(), Dirty::YES, "{SYNTAX_DIFF_DRAWN}");
+    render(&mut panel, 80, 24);
+    let area = Rect::new(0, 0, 80, 24);
+    let shown = |panel: &MessagesPanel| seg_text(panel, "t1");
+
+    assert!(
+        shown(&panel).contains(REFLOW_SUMMARY) && !shown(&panel).contains(REFLOWED_LINE),
+        "{REFLOW_FOLDED}: {}",
+        shown(&panel)
+    );
+
+    assert!(panel.toggle_expansion_at(batch_row(&panel, RowTarget::Item(0)), area));
+    render(&mut panel, 80, 24);
+    assert!(
+        shown(&panel).contains(REFLOWED_LINE) && !shown(&panel).contains(REFLOW_SUMMARY),
+        "{REFLOW_OPENED}: {}",
+        shown(&panel)
+    );
+
+    assert!(panel.toggle_expansion_at(batch_row(&panel, RowTarget::Item(0)), area));
+    render(&mut panel, 80, 24);
+    assert!(
+        shown(&panel).contains(REFLOW_SUMMARY),
+        "{REFLOW_REFOLDED}: {}",
+        shown(&panel)
+    );
+}
+
 #[test]
 fn search_text_bash_with_code_input() {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());

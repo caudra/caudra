@@ -46,7 +46,7 @@ use caudra_agent::{
 use caudra_config::ToolOutputLines;
 use caudra_diff::{
     ChangeKind, Diff, DiffHunk, DiffLine, DiffSpan, MovePair, SpanKind, counterpart, diff,
-    is_moved_line,
+    is_moved_line, reformatted,
 };
 use caudra_markdown::Source;
 use caudra_markdown::render::SpanSource;
@@ -683,19 +683,27 @@ fn shown_diff(path: &Path, before: &str, after: &str) -> Arc<Diff> {
     cached.unwrap_or_else(|| Arc::new(diff(None, before, after)))
 }
 
-/// The rows of a diff, and the badge its card's header carries.
+/// The rows of a diff, what a click on each of them toggles, and the badge its
+/// card's header carries. A run of formatting-only lines draws as one summary
+/// row until `views` holds it open, and a click on either form toggles it.
 fn render_diff(
     syntax: Option<&'static SyntaxReference>,
     path: &Path,
     before: &str,
     after: &str,
     width: u16,
-) -> (Vec<Line<'static>>, Option<&'static str>) {
+    views: &BatchViews,
+) -> (
+    Vec<Line<'static>>,
+    Vec<Option<RowTarget>>,
+    Option<&'static str>,
+) {
     let shown = shown_diff(path, before, after);
     let badge = shown.badge();
+    let folds = shown.folds();
     let Diff { hunks, moves, .. } = shown.as_ref();
     if hunks.is_empty() {
-        return (Vec::new(), badge);
+        return (Vec::new(), Vec::new(), badge);
     }
     let (before_max, after_max) = hunk_extents(hunks);
     let gutter = DiffGutter::new(before_max, after_max, width);
@@ -703,19 +711,38 @@ fn render_diff(
     let mut walkers = syntax.map(|s| (FileWalker::new(before, s), FileWalker::new(after, s)));
 
     let mut lines = Vec::new();
-    for (i, hunk) in hunks.iter().enumerate() {
+    let mut rows = Vec::new();
+    let mut first_fold = 0;
+    for (i, (hunk, runs)) in hunks.iter().zip(&folds).enumerate() {
         match hunk.scope.as_deref() {
             Some(scope) => lines.push(hunk_separator(scope, width)),
             None if i > 0 => lines.push(gap_ellipsis()),
             None => {}
         }
-        if let Some((before, after)) = walkers.as_mut() {
-            before.skip_to(hunk.before_start);
-            after.skip_to(hunk.after_start);
-        }
+        rows.resize(lines.len(), None);
 
         let mut cursor = (hunk.before_start, hunk.after_start);
-        for dl in &hunk.lines {
+        for (index, dl) in hunk.lines.iter().enumerate() {
+            let fold = runs
+                .iter()
+                .position(|run| run.contains(&index))
+                .map(|at| (&runs[at], first_fold + at));
+            if let Some((run, id)) = fold
+                && !views.is_open(id)
+            {
+                if index == run.start {
+                    lines.push(folded_row(run.len(), gutter));
+                    rows.push(Some(RowTarget::Item(id)));
+                }
+                let (on_before, on_after) = dl.sides();
+                cursor.0 += usize::from(on_before);
+                cursor.1 += usize::from(on_after);
+                continue;
+            }
+            if let Some((before, after)) = walkers.as_mut() {
+                before.skip_to(cursor.0);
+                after.skip_to(cursor.1);
+            }
             lines.push(render_hunk_line(
                 dl,
                 walkers.as_mut(),
@@ -724,10 +751,21 @@ fn render_diff(
                 width,
                 moves,
             ));
+            rows.push(fold.map(|(_, id)| RowTarget::Item(id)));
         }
+        first_fold += runs.len();
     }
 
-    (lines, badge)
+    (lines, rows, badge)
+}
+
+/// The one row a run of formatting-only lines draws as until it is opened.
+fn folded_row(hidden: usize, gutter: DiffGutter) -> Line<'static> {
+    let theme = theme::current();
+    Line::from(vec![
+        gutter.span(None, None, MARK_REINDENTED, theme.diff_new),
+        Span::styled(reformatted(hidden), theme.tool_dim),
+    ])
 }
 
 /// Unchanged and re-indented lines step both walkers but take spans from
@@ -1438,7 +1476,10 @@ fn render_batch(entries: &[BatchToolEntry], highlight: bool, limits: &RenderLimi
                 spans_out.push(span.shifted(lines.len(), Some(index)));
             }
             images.extend(shifted_images(body.images, lines.len()));
-            let draws_card = matches!(entry.output, Some(ToolOutput::Code(_)));
+            let draws_card = matches!(
+                entry.output,
+                Some(ToolOutput::Code(_) | ToolOutput::Diff { .. })
+            );
             rows.extend((0..body.lines.len()).map(|row| {
                 if draws_card
                     && let Some(Some(inner)) = body.rows.get(row)
@@ -4147,6 +4188,7 @@ impl HighlightRegion {
             limits: RenderLimits {
                 budget,
                 width: limits.width,
+                views: limits.views.clone(),
                 ..RenderLimits::default()
             },
             transforms: Vec::new(),
@@ -4400,13 +4442,15 @@ pub fn render_tool_content(
             after,
             ..
         }) => {
-            let (diff_lines, diff_badge) = render_diff(
+            let (diff_lines, diff_rows, diff_badge) = render_diff(
                 highlight.then(|| caudra_highlight::syntax_for_path(path)),
                 Path::new(path),
                 before,
                 after,
                 limits.width,
+                &limits.views,
             );
+            output_rows = diff_rows;
             badge = diff_badge;
             capped(diff_lines, limits.budget.max(DIFF_CARD_LINES))
         }
@@ -5688,7 +5732,15 @@ mod tests {
     #[test_case(76 ; "wide")]
     #[test_case(44 ; "narrow")]
     fn a_changed_row_fills_the_body_without_overflowing_it(body: u16) {
-        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", body).0;
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            "keep\nold\n",
+            "keep\nnew\n",
+            body,
+            &BatchViews::default(),
+        )
+        .0;
         let widths: Vec<usize> = lines.iter().map(line_width).collect();
 
         assert_eq!(
@@ -5704,7 +5756,15 @@ mod tests {
 
     #[test]
     fn an_unchanged_row_is_not_filled() {
-        let lines = render_diff(None, Path::new(TEST_RS), "keep\nold\n", "keep\nnew\n", 80).0;
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            "keep\nold\n",
+            "keep\nnew\n",
+            80,
+            &BatchViews::default(),
+        )
+        .0;
         let context = &lines[0];
 
         assert!(line_width(context) < 80, "{NO_TINT}");
@@ -5723,6 +5783,7 @@ mod tests {
             "fn f() {\nbody\n}\n",
             "fn f() {\n    body\n}\n",
             width,
+            &BatchViews::default(),
         )
         .0;
         let reindented = lines
@@ -5744,12 +5805,18 @@ mod tests {
     fn a_wrapped_block_draws_one_row_per_line() {
         let before = "fn f() {\n    work();\n}\n";
         let after = "fn f() {\n    if c {\n        work();\n    }\n}\n";
-        let rows: Vec<String> =
-            render_diff(None, Path::new(TEST_RS), before, after, UNCONSTRAINED_WIDTH)
-                .0
-                .iter()
-                .map(line_text)
-                .collect();
+        let rows: Vec<String> = render_diff(
+            None,
+            Path::new(TEST_RS),
+            before,
+            after,
+            UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
+        )
+        .0
+        .iter()
+        .map(line_text)
+        .collect();
 
         assert!(
             !rows.iter().any(|row| row.contains(MARK_REMOVED)),
@@ -5773,7 +5840,15 @@ mod tests {
     fn a_hunk_names_the_definition_it_sits_in(width: u16, expected: &str) {
         let after = SCOPED_BEFORE.replace("a + b", "a + c");
         land_syntax_diff(TEST_RS, SCOPED_BEFORE, &after);
-        let lines = render_diff(None, Path::new(TEST_RS), SCOPED_BEFORE, &after, width).0;
+        let lines = render_diff(
+            None,
+            Path::new(TEST_RS),
+            SCOPED_BEFORE,
+            &after,
+            width,
+            &BatchViews::default(),
+        )
+        .0;
 
         assert_eq!(line_text(&lines[0]), expected, "{SCOPE_ROW}: {lines:?}");
         assert!(
@@ -5801,6 +5876,7 @@ mod tests {
             MOVED_BEFORE,
             MOVED_AFTER,
             MOVED_WIDTH,
+            &BatchViews::default(),
         )
         .0;
         let moved: Vec<&Line> = lines
@@ -5951,6 +6027,7 @@ mod tests {
             before,
             after,
             UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
         )
         .0;
 
@@ -5971,6 +6048,7 @@ mod tests {
             before,
             after,
             UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
         )
         .0;
 
@@ -6180,6 +6258,7 @@ mod tests {
                     SCOPED_BEFORE,
                     &after,
                     UNCONSTRAINED_WIDTH,
+                    &BatchViews::default(),
                 )
                 .0[0],
             )
@@ -6188,6 +6267,75 @@ mod tests {
         assert_ne!(first_row(), SCOPE_HEADER, "{LINE_ENGINE_FIRST}");
         land_syntax_diff(path, SCOPED_BEFORE, &after);
         assert_eq!(first_row(), SCOPE_HEADER, "{SYNTAX_DIFF_LANDS}");
+    }
+
+    const REFLOW_BEFORE: &str = "fn f() {\n    g(1, 2, 3, 4)\n}\n";
+    const REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n";
+    const SHORT_REFLOW_AFTER: &str = "fn f() {\n    g(\n        1, 2, 3, 4\n    )\n}\n";
+    const PYTHON_BEFORE: &str = "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n";
+    const PYTHON_AFTER: &str =
+        "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n";
+    const FOLDED_SUMMARY: &str = "~ 4 lines reformatted";
+    const REFORMATTED_WORDS: &str = "reformatted";
+    const FOLDED: &str = "a long run of reflowed lines draws as one summary row a click opens";
+    const NOT_FOLDED: &str = "a short run, and a reindent where margins carry meaning, draw whole";
+
+    #[test]
+    fn a_long_reflow_folds_to_one_row_until_opened() {
+        let path = "reflow.rs";
+        land_syntax_diff(path, REFLOW_BEFORE, REFLOW_AFTER);
+        let drawn = |views: &BatchViews| {
+            let (lines, rows, _) = render_diff(
+                None,
+                Path::new(path),
+                REFLOW_BEFORE,
+                REFLOW_AFTER,
+                UNCONSTRAINED_WIDTH,
+                views,
+            );
+            let texts: Vec<String> = lines.iter().map(line_text).collect();
+            (texts, rows)
+        };
+
+        let (folded, rows) = drawn(&BatchViews::default());
+        let summary = folded
+            .iter()
+            .position(|row| row.ends_with(FOLDED_SUMMARY))
+            .unwrap_or_else(|| panic!("{FOLDED}: {folded:?}"));
+        assert_eq!(folded.len(), 3, "{FOLDED}: {folded:?}");
+        assert_eq!(rows[summary], Some(RowTarget::Item(0)), "{FOLDED}");
+
+        let (opened, rows) = drawn(&BatchViews::default().toggled(0, false));
+        assert_eq!(opened.len(), 6, "{FOLDED}: {opened:?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| **row == Some(RowTarget::Item(0)))
+                .count(),
+            4,
+            "{FOLDED}"
+        );
+    }
+
+    #[test_case("short.rs", REFLOW_BEFORE, SHORT_REFLOW_AFTER; "short run")]
+    #[test_case("reindent.py", PYTHON_BEFORE, PYTHON_AFTER; "python reindent")]
+    fn a_run_that_must_not_fold_draws_whole(path: &str, before: &str, after: &str) {
+        land_syntax_diff(path, before, after);
+        let (lines, rows, _) = render_diff(
+            None,
+            Path::new(path),
+            before,
+            after,
+            UNCONSTRAINED_WIDTH,
+            &BatchViews::default(),
+        );
+
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line_text(line).contains(REFORMATTED_WORDS)),
+            "{NOT_FOLDED}: {lines:?}"
+        );
+        assert!(rows.iter().all(Option::is_none), "{NOT_FOLDED}");
     }
 
     #[test]

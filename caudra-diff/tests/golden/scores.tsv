@@ -24,6 +24,8 @@ lua/rename.lua	0
 lua/reorder_functions.lua	2
 make/argument.mk	0
 markdown/paragraph_word.md	0
+markdown/table_padding.md	0
+markdown/table_rows.md	0
 nix/rename.nix	0
 proto/rename.proto	0
 python/argument.py	0
@@ -49,6 +51,7 @@ rust/copy_block.rs	0
 rust/crlf.rs	12
 rust/duplicate_ambiguous.rs	30
 rust/extract_function.rs	60
+rust/match_arms.rs	0
 rust/move_into_block.rs	0
 rust/no_final_newline.rs	0
 rust/reflow_call.rs	2
@@ -62,6 +65,7 @@ scala/rename.scala	0
 starlark/argument.bzl	0
 swift/rename.swift	0
 swift/reorder_methods.swift	1
+toml/dependency_removed.toml	0
 toml/value.toml	0
 typescript/argument.ts	0
 typescript/comment_word.ts	0

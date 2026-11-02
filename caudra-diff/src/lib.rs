@@ -31,6 +31,12 @@ const WHITESPACE_ONLY: &str = "whitespace only";
 const FORMATTING_ONLY: &str = "formatting only";
 const MOVED_ONLY: &str = "moved";
 const REWRITTEN: &str = "rewritten";
+const REFORMATTED: &str = "lines reformatted";
+
+/// The fewest rows a renderer folds into one summary row. A shorter run would
+/// save one or two rows at the price of a click to read them, and a run as
+/// short as the three context lines around it is quicker read than opened.
+pub const MIN_FOLDED_LINES: usize = 4;
 
 /// Links the two ends of one moved block: every span of it carries the same id
 /// on both sides, and its [`MovePair`] says where each end sits.
@@ -99,6 +105,76 @@ impl DiffLine {
             Self::Unchanged(_) | Self::Reindented { .. } => false,
         }
     }
+}
+
+/// What one line of a diff amounts to. Every changed line that did not move
+/// is exactly one of blank, format, or content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineClass {
+    Unchanged,
+    Moved,
+    Blank,
+    /// Only its layout changed: a reindent, or a line whose every token the
+    /// syntax engine matched, so only its line breaks or spacing moved.
+    Format,
+    Content,
+}
+
+impl LineClass {
+    pub fn of(line: &DiffLine, engine: Engine) -> Self {
+        let spans = match line {
+            DiffLine::Unchanged(_) => return Self::Unchanged,
+            DiffLine::Reindented { .. } => return Self::Format,
+            DiffLine::Removed(spans) | DiffLine::Added(spans) => spans,
+        };
+        if is_moved_line(spans) {
+            Self::Moved
+        } else if spans.iter().all(|span| span.text.trim().is_empty()) {
+            Self::Blank
+        } else if changes_content(spans, engine) {
+            Self::Content
+        } else {
+            Self::Format
+        }
+    }
+}
+
+/// Whether a removed or added line changes content rather than layout: it
+/// emphasizes non-whitespace text, or it is a line-engine whole-line insertion
+/// or deletion, which the line engine leaves entirely plain.
+fn changes_content(spans: &[DiffSpan], engine: Engine) -> bool {
+    spans
+        .iter()
+        .any(|span| matches!(span.kind, SpanKind::Changed) && !span.text.trim().is_empty())
+        || (matches!(engine, Engine::Line(_))
+            && spans
+                .iter()
+                .all(|span| matches!(span.kind, SpanKind::Plain)))
+}
+
+/// The maximal runs of `lines` that only changed layout. A blank line, changed
+/// or not, may sit inside a run but never opens or closes one.
+pub fn format_runs(lines: &[DiffLine], engine: Engine) -> Vec<Range<usize>> {
+    let mut runs = Vec::new();
+    let mut open: Option<Range<usize>> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let class = LineClass::of(line, engine);
+        let blank = class == LineClass::Blank
+            || matches!(line, DiffLine::Unchanged(text) if text.trim().is_empty());
+        match (class, open.as_mut()) {
+            (LineClass::Format, Some(run)) => run.end = index + 1,
+            (LineClass::Format, None) => open = Some(index..index + 1),
+            _ if blank => {}
+            _ => runs.extend(open.take()),
+        }
+    }
+    runs.extend(open);
+    runs
+}
+
+/// The summary row a folded run is drawn as.
+pub fn reformatted(rows: usize) -> String {
+    format!("{rows} {REFORMATTED}")
 }
 
 /// What a hunk's changed lines amount to, for a reader deciding how closely to
@@ -198,6 +274,24 @@ impl Diff {
             ChangeKind::Rewritten => Some(REWRITTEN),
             ChangeKind::Edited => None,
         }
+    }
+
+    /// The runs of each hunk's lines a renderer may draw as one summary row:
+    /// [`format_runs`] of at least [`MIN_FOLDED_LINES`] rows. Only the syntax
+    /// engine's rows fold, and never in a language whose margins carry
+    /// meaning, where a reindent can change what the code does.
+    pub fn folds(&self) -> Vec<Vec<Range<usize>>> {
+        let foldable = matches!(self.engine, Engine::Syntax(grammar) if !grammar.margin_matters());
+        self.hunks
+            .iter()
+            .map(|hunk| match foldable {
+                true => format_runs(&hunk.lines, self.engine)
+                    .into_iter()
+                    .filter(|run| run.len() >= MIN_FOLDED_LINES)
+                    .collect(),
+                false => Vec::new(),
+            })
+            .collect()
     }
 }
 
@@ -380,12 +474,114 @@ pub fn span_text(spans: &[DiffSpan]) -> String {
 mod tests {
     use super::*;
     use test_case::test_case;
+    use workcell_source_languages::Language;
 
     const REPLACED_LINE_STAT: &str = "+2 -1";
     const REINDENT_ALIGNS: &str = "a re-indented line must stay aligned, not be re-emitted";
     const PATCH_ROUND_TRIPS: &str = "a patch must rebuild both sides byte for byte";
     const MOVE_BAND: &str = "a move band requires every non-trivia span to be moved";
     const BADGE: &str = "a diff is badged only when every hunk is the same unusual kind";
+    const RUNS: &str = "a run is maximal, may hold blank lines, and never starts or ends on one";
+    const FOLDS: &str = "only long syntax-engine runs fold, and never where margins carry meaning";
+    const RUST: Engine = Engine::Syntax(Grammar::Language(Language::Rust));
+    const LINE: Engine = Engine::Line(FallbackReason::NoGrammar);
+
+    fn spans(parts: &[(&str, SpanKind)]) -> Vec<DiffSpan> {
+        parts
+            .iter()
+            .map(|&(text, kind)| DiffSpan {
+                text: text.to_owned(),
+                kind,
+            })
+            .collect()
+    }
+
+    /// One line per character: `F` reindented, `b` a blank insertion, `u` an
+    /// unchanged blank, `k` unchanged code, `c` a content insertion.
+    fn lines(shape: &str) -> Vec<DiffLine> {
+        shape
+            .chars()
+            .map(|class| match class {
+                'F' => DiffLine::Reindented {
+                    before: DiffSpan::one("x"),
+                    after: spans(&[("  ", SpanKind::Whitespace), ("x", SpanKind::Plain)]),
+                },
+                'b' => DiffLine::Added(DiffSpan::one("")),
+                'u' => DiffLine::Unchanged(String::new()),
+                'k' => DiffLine::Unchanged("x".to_owned()),
+                _ => DiffLine::Added(spans(&[("x", SpanKind::Changed)])),
+            })
+            .collect()
+    }
+
+    fn diff_of(shape: &str, engine: Engine) -> Diff {
+        Diff {
+            hunks: vec![DiffHunk {
+                before_start: 1,
+                after_start: 1,
+                lines: lines(shape),
+                kind: ChangeKind::Edited,
+                scope: None,
+            }],
+            moves: Vec::new(),
+            engine,
+        }
+    }
+
+    #[test_case(DiffLine::Unchanged("x".to_owned()), RUST => LineClass::Unchanged; "unchanged")]
+    #[test_case(lines("F").remove(0), RUST => LineClass::Format; "reindented")]
+    #[test_case(lines("F").remove(0), LINE => LineClass::Format; "line engine reindented")]
+    #[test_case(DiffLine::Added(spans(&[("x", SpanKind::Moved(MoveId(0)))])), RUST => LineClass::Moved; "moved")]
+    #[test_case(DiffLine::Removed(spans(&[("  ", SpanKind::Changed)])), RUST => LineClass::Blank; "blank")]
+    #[test_case(DiffLine::Added(spans(&[("x", SpanKind::Changed)])), RUST => LineClass::Content; "changed token")]
+    #[test_case(DiffLine::Added(spans(&[("x", SpanKind::Plain), (" ", SpanKind::Changed)])), RUST => LineClass::Format; "matched tokens")]
+    #[test_case(DiffLine::Added(DiffSpan::one("x")), LINE => LineClass::Content; "line engine whole line")]
+    fn classifies_a_line(line: DiffLine, engine: Engine) -> LineClass {
+        LineClass::of(&line, engine)
+    }
+
+    #[test_case("", &[]; "empty")]
+    #[test_case("FFFF", &[(0, 4)]; "whole hunk")]
+    #[test_case("bFFb", &[(1, 3)]; "blank edges trimmed")]
+    #[test_case("uFbuFu", &[(1, 5)]; "blanks inside kept")]
+    #[test_case("FFcFF", &[(0, 2), (3, 5)]; "content splits")]
+    #[test_case("FkF", &[(0, 1), (2, 3)]; "unchanged code splits")]
+    #[test_case("cbuc", &[]; "blanks alone")]
+    fn finds_format_runs(shape: &str, expected: &[(usize, usize)]) {
+        let expected: Vec<Range<usize>> = expected.iter().map(|&(start, end)| start..end).collect();
+        assert_eq!(format_runs(&lines(shape), RUST), expected, "{RUNS}");
+    }
+
+    #[test_case(RUST, "FFFF", 1; "rust")]
+    #[test_case(Engine::Syntax(Grammar::Tsx), "FFbFF", 1; "tsx with a blank")]
+    #[test_case(RUST, "FFF", 0; "short run")]
+    #[test_case(LINE, "FFFF", 0; "line engine")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Python)), "FFFF", 0; "python")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::BazelBuild)), "FFFF", 0; "bazel build")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::BazelModule)), "FFFF", 0; "bazel module")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::BazelBzl)), "FFFF", 0; "starlark")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Scala)), "FFFF", 0; "scala")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Yaml)), "FFFF", 0; "yaml")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Markdown)), "FFFF", 0; "markdown")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::Make)), "FFFF", 0; "makefile")]
+    #[test_case(Engine::Syntax(Grammar::Language(Language::TlaPlus)), "FFFF", 0; "tla plus")]
+    fn folds_only_long_runs_where_margins_are_layout(engine: Engine, shape: &str, folds: usize) {
+        assert_eq!(diff_of(shape, engine).folds()[0].len(), folds, "{FOLDS}");
+    }
+
+    #[test_case("a.rs", "fn f() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n", "fn f() {\n    if c {\n        let a = 1;\n        let b = 2;\n        let c = 3;\n    }\n}\n", 0; "rust wrap adds content")]
+    #[test_case("a.rs", "fn f() {\n    g(1, 2, 3, 4);\n}\n", "fn f() {\n    g(\n        1,\n        2,\n        3,\n        4,\n    );\n}\n", 1; "a trailing comma ends the run")]
+    #[test_case("a.rs", "fn f() {\n    g(1, 2, 3, 4)\n}\n", "fn f() {\n    g(\n        1, 2,\n        3, 4\n    )\n}\n", 1; "rust reflow")]
+    #[test_case("a.py", "def f():\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n", "def f():\n    if x:\n        a = 1\n        b = 2\n        c = 3\n        d = 4\n", 0; "python reindent")]
+    fn folds_a_real_diff(path: &str, before: &str, after: &str, folds: usize) {
+        let diff = diff_within(
+            Some(Path::new(path)),
+            before,
+            after,
+            Budget::deterministic(),
+        );
+        assert_eq!(diff.folds().concat().len(), folds, "{FOLDS}: {diff:?}");
+    }
 
     #[test_case(&[ChangeKind::Whitespace, ChangeKind::Whitespace], Some(WHITESPACE_ONLY); "every hunk agrees")]
     #[test_case(&[ChangeKind::Moved, ChangeKind::Edited], None; "hunks disagree")]
